@@ -586,3 +586,15 @@ def test_live_collector_counts_residual_abandoned_as_resolved():
     assert settlement["work_state"] == "settled"
     assert settlement["exposure_state"] == "flat"
     assert settlement["unavailable"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason,quantity,required", [
+    ("live_stale_unprotected", 0, False), ("live_stale_unprotected", 75, True), ("other", 0, True),
+])
+async def test_missing_protection_flag_is_moot_only_for_a_flat_book(reason, quantity, required):
+    worker = FakeWorker(token_status="revoked", run={"status": "closed", "runtime_state": {
+        "runtime_recovery": {"reason": reason, "action_required": True},
+    }})
+    paper = FakePaper(_settlement(run_state=_run_state([{"net_quantity": quantity}]), order_count=2))
+    assert (await _collector(worker, paper).collect(_job())).recovery_action_required is required

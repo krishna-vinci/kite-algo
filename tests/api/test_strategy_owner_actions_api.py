@@ -276,6 +276,10 @@ def session_factory():
                 filled_quantity INTEGER, fills_accounted_quantity INTEGER
             );
             CREATE TABLE public.kite_write_claim_orders (claim_id TEXT, broker_order_id TEXT);
+            CREATE TABLE public.live_plan_executions (
+                execution_id TEXT, plan_id TEXT, strategy_id TEXT, account_id TEXT, execution_environment TEXT,
+                lane TEXT, state TEXT, step_spec JSON, detail JSON, updated_at TEXT
+            );
         """)
 
     Base.metadata.create_all(engine)
