@@ -323,6 +323,21 @@ short of another strategy → `blocked HEDGE_PROTECTS_OPEN_SHORT`; confirm token
 - Tests: extend kill-switch tests: manual-only position gets closed; resume after crash does not double-send
   (fake Kite counts); lanes closed again on resume.
 
+### Binding amendments from the Task 4 review (Tasks 5, 6, 7, 8)
+
+1. **Holdings are not positions.** Kite moves settled CNC shares to `holdings()`, which this release never reads (owner
+   decision Q2). When the strategy book is nonzero and the broker position is absent or 0, the executor result is `noop`
+   for sending, but Task 7 must NOT mark the book complete. Manifest item is `blocked` with reason
+   `BROKER_POSITION_ABSENT`; for CNC the message says the shares may be in holdings and must be sold in Kite.
+   Only `noop` with an own book of 0 counts as complete.
+2. **A negative CNC quantity is a sale of holdings, not a short.** The executor never sends a BUY for product CNC:
+   `blocked`, reason `CNC_NEGATIVE_IS_HOLDING_SALE`. Account close and the kill switch list such rows as "nothing to
+   close" and send nothing. Test: account with CNC -10 only -> zero orders.
+3. **MCX is refused.** Kite reports MCX quantity in lots while the catalog lot size may be in units. Exchange `MCX` ->
+   `blocked`, reason `EXCHANGE_NOT_SUPPORTED`, with an alert. Never size it by guess. Other exchanges without verified
+   unit rules (CDS, BCD, NCO) are refused the same way. Supported: NSE, BSE, NFO, BFO.
+4. Account close reports every row it did not close with its reason, and is `complete` only if none is open.
+
 ---
 
 ## Orchestrator-only
