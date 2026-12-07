@@ -1,6 +1,9 @@
+from collections import OrderedDict
+import hashlib
 import logging
 import os
 from datetime import datetime
+from threading import Lock
 from typing import Optional
 
 from fastapi import Depends, HTTPException, Request
@@ -8,7 +11,7 @@ from kiteconnect import KiteConnect
 from sqlalchemy import Column, DateTime, String, or_
 from sqlalchemy.orm import Session
 
-from backend.app.database import Base, get_db
+from backend.app.database import Base, SessionLocal, get_db
 from .kite_auth import API_KEY
 
 
@@ -95,6 +98,55 @@ def make_account_id(broker_user_id: Optional[str]) -> Optional[str]:
     if not value:
         return None
     return f"kite:{value}"
+
+
+_VERIFIED_ACCOUNT_CAPACITY = 128
+_verified_accounts: OrderedDict[bytes, Optional[str]] = OrderedDict()
+_verified_accounts_lock = Lock()
+
+
+def _system_token_account(token: str, session_factory) -> Optional[str]:
+    try:
+        with (session_factory or SessionLocal)() as db:
+            system = db.query(KiteSession).filter_by(session_id="system").first()
+            if system is not None and token == system.access_token:
+                return make_account_id(system.broker_user_id)
+    except Exception:
+        logger.warning("Unable to read the system Kite account")
+    return None
+
+
+def get_client_account_id(kite: KiteConnect, *, session_factory=None) -> Optional[str]:
+    """Resolve the account of the token actually installed on the client."""
+    token = getattr(kite, "access_token", None)
+    if not isinstance(token, str) or not token:
+        return None
+    token_hash = hashlib.sha256(token.encode()).digest()
+    with _verified_accounts_lock:
+        has_cache = token_hash in _verified_accounts
+        cached = _verified_accounts.get(token_hash)
+        if has_cache:
+            _verified_accounts.move_to_end(token_hash)
+    if has_cache:
+        # System-derived identities remain valid only for the current system token.
+        return cached if cached is not None else _system_token_account(token, session_factory)
+    system_fallback = False
+    try:
+        profile = kite.profile()
+        user_id = profile.get("user_id")
+        account = make_account_id(user_id) if isinstance(user_id, str) else None
+    except Exception:
+        logger.warning("Unable to verify Kite client account through profile")
+        account = _system_token_account(token, session_factory)
+        system_fallback = True
+    if account is not None:
+        with _verified_accounts_lock:
+            if not system_fallback or token_hash not in _verified_accounts:
+                _verified_accounts[token_hash] = None if system_fallback else account
+            _verified_accounts.move_to_end(token_hash)
+            if len(_verified_accounts) > _VERIFIED_ACCOUNT_CAPACITY:
+                _verified_accounts.popitem(last=False)
+    return account
 
 
 def get_session_account_id(db: Session, session_id: str) -> Optional[str]:

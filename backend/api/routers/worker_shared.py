@@ -652,7 +652,7 @@ async def _refresh_live_account_state(*, kite: Any, account_id: str, corr_id: st
         raise HTTPException(status_code=503, detail=f"Unable to reconcile live broker positions before exit: {exc}") from exc
 
     try:
-        refresh_result["synced_dirty_orders"] = await order_event_runtime.sync_dirty_orders(kite, realtime_positions_service, batch_size=25)
+        refresh_result["synced_dirty_orders"] = await order_event_runtime.sync_dirty_orders(kite, realtime_positions_service, batch_size=25, account_id=account_id)
     except Exception as exc:
         refresh_result["sync_warning"] = str(exc)
     return refresh_result

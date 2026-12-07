@@ -1,22 +1,27 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Sequence
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from backend.app.database import SessionLocal
+from backend.broker_api.orders.writer import OrderNotSent
 from backend.broker_api.timeline.worker_timeline import worker_timeline_store
+from backend.platform.owner_alerts import alert_owner_nowait
 from backend.shared.serialization import _json_dumps, _json_loads, _row_mapping, _to_int, _utcnow
 
 logger = logging.getLogger(__name__)
 _BRACKET_EXECUTOR_WAKE_EVENT: Optional[asyncio.Event] = None
 
 BRACKET_ACTIVE_STATES = {"entry_submitting", "entry_working", "arming_exits", "armed", "cancelling"}
+_EXIT_PLACEMENT_ACTIONS = {"place_stoploss", "place_target"}
+_NOT_SENT_RETRY_DELAYS = (1, 2, 5, 10)
 BRACKET_STATES = {
     "entry_submitting",
     "entry_working",
@@ -296,6 +301,7 @@ class BracketRuntimeStore:
                     SELECT action_id
                     FROM public.bracket_actions
                     WHERE status = 'pending'
+                      AND (next_attempt_at IS NULL OR datetime(next_attempt_at) <= CURRENT_TIMESTAMP)
                     ORDER BY created_at ASC
                     LIMIT :limit
                     """
@@ -647,6 +653,10 @@ class BracketRuntimeStore:
         }
 
 
+def _active_exit_placement(intent: Optional[Dict[str, Any]]) -> bool:
+    return bool(intent and intent.get("status") in BRACKET_ACTIVE_STATES - {"cancelling"})
+
+
 async def execute_bracket_action_once(
     *,
     action: Dict[str, Any],
@@ -655,7 +665,7 @@ async def execute_bracket_action_once(
     cancel_order_fn,
     max_attempts: int = 3,
 ) -> None:
-    db = SessionLocal()
+    db = store.session_factory()
     try:
         action_id = str(action.get("action_id") or "")
         bracket_intent_id = str(action.get("bracket_intent_id") or "")
@@ -664,10 +674,39 @@ async def execute_bracket_action_once(
         strategy_run_id = str(action.get("strategy_run_id") or "")
         payload = dict(action.get("payload") or {})
         attempt_count = _to_int(action.get("attempt_count")) + 1
+        prior_error = dict(action.get("error") or {})
 
-        if action_type in {"place_stoploss", "place_target"}:
+        if action_type in _EXIT_PLACEMENT_ACTIONS:
             suffix = "stoploss" if action_type == "place_stoploss" else "target"
-            idempotency_key = f"bracket:{bracket_intent_id}:{suffix}:{attempt_count}"
+            intent = store.get_bracket_intent(db, strategy_run_id=strategy_run_id, bracket_intent_id=bracket_intent_id)
+            leg = ((intent or {}).get("config") or {}).get(suffix) or {}
+            if prior_error.get("not_sent") and (not _active_exit_placement(intent) or leg.get("broker_order_id")):
+                store.mark_action_succeeded(db, action_id=action_id, result_payload={"skipped": True})
+                db.commit()
+                return
+            created_at = datetime.fromisoformat(str(action["created_at"]))
+            if created_at.tzinfo is None:
+                created_at = created_at.replace(tzinfo=timezone.utc)
+            should_alert = (
+                action_type == "place_stoploss" and prior_error.get("not_sent")
+                and not prior_error.get("stop_alerted")
+                and (_utcnow() - created_at).total_seconds() >= 30
+            )
+            if should_alert:
+                prior_error["stop_alerted"] = True
+                db.execute(text(f"""
+                    UPDATE public.bracket_actions SET error_json = {_json_bind_clause(db, 'error_json')}
+                    WHERE action_id = :action_id
+                """), {"action_id": action_id, "error_json": _json_dumps(prior_error)})
+            db.commit()
+            if should_alert:
+                alert_owner_nowait(
+                    key=f"bracket-stop-unplaced:{bracket_intent_id}",
+                    title="Bracket stop-loss still unplaced",
+                    message=f"Run {strategy_run_id}, bracket {bracket_intent_id}: the stop-loss has been unplaced for at least 30 seconds.",
+                )
+            idempotency_key = f"bracket:{bracket_intent_id}:{action_id}:{attempt_count}"
+            payload["client_order_ref"] = "KB" + hashlib.sha256(idempotency_key.encode()).hexdigest()[:18].upper()
             result = await place_order_fn(
                 strategy_run_id=strategy_run_id,
                 account_id=account_id,
@@ -737,7 +776,19 @@ async def execute_bracket_action_once(
     except Exception as exc:
         db.rollback()
         attempt_count = _to_int(action.get("attempt_count")) + 1
-        if attempt_count >= max_attempts:
+        if isinstance(exc, OrderNotSent) and action_type in _EXIT_PLACEMENT_ACTIONS:
+            intent = store.get_bracket_intent(db, strategy_run_id=strategy_run_id, bracket_intent_id=bracket_intent_id)
+            if _active_exit_placement(intent):
+                refusals = _to_int(prior_error.get("not_sent_attempts")) + 1
+                delay = _NOT_SENT_RETRY_DELAYS[min(refusals, len(_NOT_SENT_RETRY_DELAYS)) - 1]
+                store.mark_action_retry(
+                    db, action_id=action_id,
+                    error_payload={**prior_error, "error": str(exc), "not_sent": True, "not_sent_attempts": refusals},
+                    next_attempt_at=_utcnow() + timedelta(seconds=delay),
+                )
+            else:
+                store.mark_action_succeeded(db, action_id=action_id, result_payload={"skipped": True, "not_sent": True})
+        elif attempt_count >= max_attempts:
             store.mark_action_failed(db, action_id=str(action.get("action_id") or ""), error_payload={"error": str(exc)})
         else:
             next_attempt_at = _utcnow() + timedelta(seconds=min(10, 2 * attempt_count))
@@ -759,7 +810,7 @@ async def run_bracket_executor_once(
     cancel_order_fn,
     claim_limit: int = 10,
 ) -> int:
-    db = SessionLocal()
+    db = store.session_factory()
     try:
         actions = store.claim_pending_actions(db, limit=claim_limit)
         db.commit()

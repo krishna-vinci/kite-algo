@@ -533,7 +533,7 @@ def live_owner_exit_basket_boundary(request: Any, *, kite: Any):
                 f"option-owner-exit-{uuid4()}",
                 session_id=f"backend:option-owner-exit:{option_run_id}",
                 idempotency_key=idempotency_key,
-                response=Response(),
+                response=Response(), purpose="other", priority="reduction", claim_source="owner_option_exit",
             )
         except Exception as exc:  # noqa: BLE001 - the stage stays unresolved, never re-sent
             return {
@@ -557,6 +557,7 @@ def live_owner_exit_basket_boundary(request: Any, *, kite: Any):
                         if answers.get(index, {}).get("order_id")
                         else None
                     ),
+                    "not_sent": answers.get(index, {}).get("not_sent") is True,
                     "error": (
                         None
                         if answers.get(index, {}).get("order_id")

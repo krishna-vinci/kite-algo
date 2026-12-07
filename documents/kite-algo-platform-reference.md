@@ -71,8 +71,8 @@ plans.
 | mcp-go | `compose.mcp-go.yml:8-34` (profile `mcp`) | Go MCP adapter, 73 tools | 18789:8788 |
 
 - **Migrations.** `alembic upgrade head` runs before uvicorn (`compose.yml:123`, `Dockerfile:42`). The repository head
-  is `20261207_000059` (`backend/alembic/versions/20261207_000059_reduction_executor.py`). It adds the Kite write
-  claims, reduction operations and their orders, and the writer budget.
+  is `20261207_000060`. A1 revisions 000059 and 000060 add the reduction ledger, writer budget, and Kite write
+  claims with durable physical order membership.
   - **PARTIAL:** lifespan startup also executes `backend/schema.sql` (`backend/app/bootstrap.py:48-61,296`,
     `backend/app/database.py:26-33`). There are two schema paths.
 - **Deploy.** Build all images first, then recreate `finance-app` first so it migrates, then the rest. See
@@ -198,10 +198,38 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     refusals. Placement releases its own Redis processing claim and marks the intent failed with not-sent
     evidence. In-flight requests report the broker outcome (`backend/broker_api/orders/writer.py`,
     `backend/broker_api/orders/service.py`, `backend/strategies/live_adapter.py`).
+- **Coordinate admission: EXISTS.** Placements verify the actual Kite account against the system session and any
+  attribution account. They commit a claim under a coordinate advisory lock with a 2 s wait before entering the
+  writer. Pending and unknown claims refuse sends on either side. Existing exits with reduction priority can
+  pass an opposite-side terminal claim while its fills are being booked. A same-side terminal claim still
+  waits for accounting. Entries and normal-priority orders require all prior terminal fills to be booked.
+  Executor reductions also refuse on working claims. Account identity is cached by access-token hash across
+  clients. If Kite profile is unavailable, only the current system token can use its stored account identity.
+  Raw worker single orders, basket legs and bracket entries use the entry readiness gate unless attributed
+  quantities prove a bounded opposite-side exit (`backend/broker_api/orders/admission.py`,
+  `backend/broker_api/orders/service.py`, `backend/api/routers/worker_execution.py`).
+  - Basket results carry typed `not_sent` proof per leg. Bracket actions retry a definite refusal after 1, 2, 5,
+    then every 10 seconds while active. The executor alerts the owner once when a retry observes a stop-loss
+    unplaced for at least 30 seconds. Staged option protection and owner option repair require a failed intent
+    with typed proof and either an absent claim or a claim in `not_sent`. Staging still closes shorts first.
+    Worker exit recovery retries only the proven legs of an exiting run on its existing poll, with the
+    attempt committed before submitting to Kite (`backend/broker_api/orders/bracket_runtime.py`,
+    `backend/options/protection/staged_exit.py`, `backend/api/services/runtime_recovery.py`).
+  - The system account's existing REST order-book poll feeds the canonical projection and claim reconciliation
+    even when order alerts are disabled. Trade syncing is account-scoped and keeps retrying with backoff until
+    broker-reported fills are applied. A claim's accounted quantity counts only applied trades.
+    Pending claims become unknown when the writer takes ownership. Missing orders leave unknown claims open
+    (`backend/app/bootstrap.py`, `backend/broker_api/orders/order_runtime.py`).
+  - The owner can list open claims at `GET /api/platform/write-claims` and resolve an unknown write or a short
+    autoslice at `POST /api/platform/write-claims/{claim_id}/resolve`. Resolution checks a fresh same-account
+    snapshot and records the reason and evidence atomically with the change. Old claims appear in the alert-only
+    stuck-work check (`backend/api/routers/platform.py`, `backend/platform/trading_readiness.py`).
 - **`PlaceOrderRequest`** (`backend/broker_api/orders/models.py:55-65`) has the fields `market_protection`,
   `autoslice`, and `iceberg_legs` (2–10).
   - Live F&O orders set `autoslice=true`; equity and paper sends do not. Kite child slices are linked back to the
-    submitted parent through its `autoslice:<parent>` tag so fills remain step-attributed.
+    submitted parent through its `autoslice:<parent>` tag so fills remain step-attributed. Claims aggregate all
+    known physical children. An explicit partial receipt establishes the accepted membership; the order book
+    supplies the children's quantities. A lost response with a short accounted total needs owner evidence.
 - **Broker REST routes: PARTIAL.** Their decorators were lost by accident in the `c598871` refactor.
   - Phase 0 (`15ab018`) **restored the read-only ones** under `/api`: orders, trades, positions, margins, charges,
     trigger range, realtime positions (initialize, realtime, stream, reconcile), order-runtime status, GTT reads and

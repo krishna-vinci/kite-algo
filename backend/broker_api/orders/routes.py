@@ -33,7 +33,10 @@ async def place_order(
     corr_id: str = Depends(get_correlation_id),
 ):
     sid = get_kite_session_id(request)
-    return await service.place_order(kite, req, corr_id, idempotency_key, sid, response)
+    return await service.place_order(
+        kite, req, corr_id, idempotency_key, sid, response,
+        purpose="other", claim_source="owner_manual", allow_unattributed=True,
+    )
 
 @router.get("/orders", response_model=List[Order], description="Retrieve the list of all orders for the day.")
 def get_orders(kite: KiteConnect = Depends(get_kite), corr_id: str = Depends(get_correlation_id)):
@@ -315,10 +318,14 @@ async def process_order_runtime_now(
     sid = get_kite_session_id(request)
     if not sid:
         raise HTTPException(401, "Session ID required")
-    account_id = get_session_account_id(db, sid)
+    from backend.broker_api.session.kite_session import get_client_account_id
+
+    account_id = await asyncio.to_thread(get_client_account_id, kite)
 
     processed = await order_event_runtime.process_pending_events(batch_size=100)
-    synced = await order_event_runtime.sync_dirty_orders(kite, realtime_positions_service, batch_size=25)
+    synced = await order_event_runtime.sync_dirty_orders(
+        kite, realtime_positions_service, batch_size=25, account_id=account_id,
+    ) if account_id else 0
     reconciled = 0
     if account_id:
         reconciled = await realtime_positions_service.reconcile_account_positions(kite, account_id, corr_id)

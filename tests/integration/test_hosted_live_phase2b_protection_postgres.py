@@ -165,7 +165,10 @@ class _FakeBrokerBoundary:
             self.placed.append(placed)
         return ids
 
-    async def place_basket(self, kite, request, corr_id, *, session_id, idempotency_key, response=None):
+    async def place_basket(
+        self, kite, request, corr_id, *, session_id, idempotency_key, response=None,
+        purpose="other", priority="normal", claim_source="orders_service",
+    ):
         """The production basket boundary: pre-send records, then per-leg answers.
 
         The platform's live order path writes a durable pre-send record for every
@@ -174,7 +177,8 @@ class _FakeBrokerBoundary:
         so it has to write the same rows - they are what the platform's own fence
         reads after a crash.
         """
-        _ = (kite, corr_id, response, session_id)
+        _ = (kite, corr_id, response, session_id, claim_source)
+        assert (purpose, priority) == ("other", "reduction")
         from sqlalchemy import text
 
         if self.fail_before_intent is not None:
@@ -658,8 +662,8 @@ def _broker_reads(monkeypatch):
         _ = (kite, corr_id)
         return {"account_id": account_id, "positions": 0}
 
-    async def _sync(kite, service, batch_size=25):
-        _ = (kite, service, batch_size)
+    async def _sync(kite, service, *, account_id, batch_size=25):
+        _ = (kite, service, account_id, batch_size)
         return 0
 
     monkeypatch.setattr(realtime_positions_service, "reconcile_account_positions", _reconcile)
@@ -799,9 +803,10 @@ def test_generic_exit_timeout_adopts_the_durable_broker_order_on_the_next_tick(p
     assert reconciled["exit_reconciliation"]["broker_order_ids"], reconciled
 
 
-def test_generic_exit_retries_after_absent_pre_send_record_proves_no_acceptance(pg):
+def test_generic_exit_without_pre_send_proof_remains_unresolved(pg):
     broker = _FakeBrokerBoundary()
     broker.fail_before_intent = RuntimeError
+    clock = _MoveableClock(datetime.now(timezone.utc))
     seeded = _seed_live_run(
         pg["factory"],
         legs=[
@@ -817,6 +822,7 @@ def test_generic_exit_retries_after_absent_pre_send_record_proves_no_acceptance(
     runtime, _request = _runtime(
         pg["factory"],
         broker,
+        now_fn=clock,
         pnl_legs=[
             {
                 "tradingsymbol": "NIFTY26SEP25000CE",
@@ -835,12 +841,14 @@ def test_generic_exit_retries_after_absent_pre_send_record_proves_no_acceptance(
     assert _protection_state(pg, seeded["run_id"])["exit_submission_status"] == "unresolved"
 
     broker.fail_before_intent = None
+    clock.advance(180)
     second = asyncio.run(runtime.evaluate_once())
 
-    assert second == {"evaluated": 1, "triggered": 1, "errors": 0}, second
-    assert len(broker.placed) == 1, broker.placed
+    assert second == {"evaluated": 1, "triggered": 0, "errors": 0}, second
+    assert broker.placed == []
     final_state = _protection_state(pg, seeded["run_id"])
-    assert final_state["exit_submitted"] is True, final_state
+    assert final_state["exit_submitted"] is False, final_state
+    assert final_state["exit_submission_status"] == "unresolved", final_state
     assert final_state["exit_reconciliation"]["reason"] == "no_pre_send_record"
 
 
@@ -1527,6 +1535,9 @@ class _AcceptThenLoseResponseKite:
         self.access_token = "fake-access-token"
         self.api_key = "fake-api-key"
 
+    def profile(self):
+        return {"user_id": ACCOUNT.removeprefix("kite:")}
+
     def place_order(self, **params):
         self.placed.append(dict(params))
         raise TimeoutError("broker accepted the order, then the response was lost")
@@ -1562,6 +1573,16 @@ def test_a_post_acceptance_timeout_via_orders_service_is_never_retried(pg, monke
         "backend.broker_api.orders.live_order_intents.SessionLocal", pg["factory"]
     )
     monkeypatch.setattr("backend.broker_api.orders.service.get_redis", lambda: redis)
+    monkeypatch.setattr("backend.broker_api.orders.service.SessionLocal", pg["factory"])
+    from sqlalchemy import text
+
+    with pg["factory"].begin() as db:
+        db.execute(text("""
+            INSERT INTO public.kite_sessions (session_id, access_token, broker_user_id)
+            VALUES ('system', :token, :user)
+            ON CONFLICT (session_id) DO UPDATE SET access_token = EXCLUDED.access_token,
+                broker_user_id = EXCLUDED.broker_user_id
+        """), {"token": live_kite.access_token, "user": ACCOUNT.removeprefix("kite:")})
     service = OrdersService()
     # The cost preview would read the broker over the network; it degrades to
     # UNAVAILABLE on any error anyway, so keep it deterministic here.

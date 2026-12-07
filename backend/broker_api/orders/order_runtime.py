@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import uuid
+from time import monotonic
 from datetime import date, datetime, timedelta, timezone
 from typing import (
     Any,
@@ -29,6 +30,7 @@ from backend.journaling.live_projector import LiveJournalProjector
 from backend.shared.serialization import _to_float, _to_int
 from backend.broker_api.core.redis_events import get_redis, publish_event, pubsub_iter
 from backend.broker_api.session.kite_session import KiteSession, get_session_account_id, make_account_id
+from . import admission
 from .basket_execution import BasketExecutionStore, basket_execution_store
 from .bracket_runtime import BracketRuntimeStore, bracket_runtime_store
 from backend.broker_api.orders.worker_execution_links import WorkerExecutionLinksStore, worker_execution_links_store
@@ -46,12 +48,8 @@ logger = logging.getLogger(__name__)
 
 RAW_EVENT_TABLES = {"order_events", "ws_order_events"}
 
-TERMINAL_ORDER_STATUSES = {
-    "COMPLETE",
-    "CANCELLED",
-    "REJECTED",
-    "LAPSED",
-}
+TERMINAL_ORDER_STATUSES = admission.TERMINAL_ORDER_STATUSES
+_TRADE_RETRY_DELAYS = (1, 2, 5, 15)
 
 POSITION_RECONCILE_LOCK_ID = 87234102
 _ORDER_RUNTIME_SCHEMA_COMPAT_READY = False
@@ -199,6 +197,8 @@ class CanonicalOrderEventRuntime:
         self.basket_store = basket_store
         self.bracket_store = bracket_store
         self.execution_links_store = execution_links_store
+        self._trade_clock = monotonic
+        self._trade_retry: dict[tuple[str, str], tuple[int, float]] = {}
 
     def _event_fingerprint(self, source: str, payload: Dict[str, Any]) -> str:
         stable = {
@@ -229,7 +229,7 @@ class CanonicalOrderEventRuntime:
             "account_id": make_account_id(user_id) or "kite:unknown",
             "user_id": user_id,
             "order_id": str(payload.get("order_id") or "").strip(),
-            "status": str(payload.get("status") or "UNKNOWN").strip() or "UNKNOWN",
+            "status": str(payload.get("status") or "UNKNOWN").strip().upper() or "UNKNOWN",
             "event_timestamp": event_timestamp,
             "exchange_update_timestamp": _parse_timestamp(exchange_update_timestamp) if exchange_update_timestamp else None,
             "exchange": payload.get("exchange"),
@@ -416,6 +416,49 @@ class CanonicalOrderEventRuntime:
             db=None,
         )
 
+    async def ingest_order_book(self, account_id: str, orders: list[dict]) -> None:
+        """Queue canonical REST observations from the already-polled account snapshot."""
+        if not account_id or not isinstance(orders, list) or any(
+            not isinstance(order, dict) or not str(order.get("order_id") or "").strip()
+            or not str(order.get("status") or "").strip() for order in orders
+        ):
+            raise ValueError("Malformed Kite order book")
+        await asyncio.to_thread(self._queue_order_book, account_id, orders)
+
+    def _queue_order_book(self, account_id: str, orders: list[dict]) -> None:
+        if not orders:
+            return
+        observations = []
+        for order in orders:
+            payload = dict(order)
+            # Kite's timezone-less REST datetimes are exchange-local (IST).
+            for key in ("order_timestamp", "exchange_timestamp", "exchange_update_timestamp"):
+                if payload.get(key):
+                    raw = payload[key]
+                    parsed = _parse_timestamp(raw)
+                    if (isinstance(raw, datetime) and raw.tzinfo is None) or (
+                        isinstance(raw, str) and len(raw.strip()) == 19
+                    ):
+                        parsed = parsed.replace(tzinfo=IST)
+                    payload[key] = parsed.isoformat()
+            row = self.normalize_payload("rest", payload)
+            encoded = json.dumps(payload, sort_keys=True, default=str)
+            fingerprint = hashlib.sha256(f"{account_id}:{encoded}".encode()).hexdigest()
+            observations.append({**row, "account_id": account_id, "fingerprint": fingerprint, "json": encoded})
+        with SessionLocal.begin() as db:
+            db.execute(text("""
+                INSERT INTO public.canonical_order_events (
+                    account_id, source, source_event_key, order_id, status, event_timestamp,
+                    exchange_update_timestamp, exchange, tradingsymbol, instrument_token, product,
+                    transaction_type, quantity, filled_quantity, average_price, payload_json
+                ) VALUES (
+                    :account_id, 'rest', :fingerprint, :order_id, :status, :event_timestamp,
+                    :exchange_update_timestamp, :exchange, :tradingsymbol, :instrument_token, :product,
+                    :transaction_type, :quantity, :filled_quantity, :average_price, CAST(:json AS jsonb)
+                )
+                ON CONFLICT (source, source_event_key) DO NOTHING
+            """), observations)
+
     def _claim_pending_events(self, db: Session, limit: int) -> Sequence[Any]:
         result = db.execute(
             text(
@@ -434,7 +477,7 @@ class CanonicalOrderEventRuntime:
                     processing_started_at = NOW()
                 FROM claimed
                 WHERE c.id = claimed.id
-                RETURNING c.id, c.account_id, c.order_id, c.status, c.event_timestamp,
+                RETURNING c.id, c.source, c.account_id, c.order_id, c.status, c.event_timestamp,
                           c.exchange_update_timestamp, c.exchange, c.tradingsymbol,
                           c.instrument_token, c.product, c.transaction_type,
                           c.quantity, c.filled_quantity, c.average_price, c.payload_json
@@ -449,7 +492,8 @@ class CanonicalOrderEventRuntime:
         existing = db.execute(
             text(
                 """
-                SELECT latest_event_timestamp, last_seen_filled_quantity, dirty_for_trade_sync, needs_reconcile
+                SELECT latest_event_timestamp, last_seen_filled_quantity, dirty_for_trade_sync, needs_reconcile,
+                       latest_status
                 FROM order_state_projection
                 WHERE account_id = :account_id AND order_id = :order_id
                 FOR UPDATE
@@ -506,9 +550,13 @@ class CanonicalOrderEventRuntime:
         filled_increased = filled_quantity > prev_filled_quantity
         if filled_quantity < prev_filled_quantity:
             needs_reconcile = True
-        dirty_for_trade_sync = dirty_for_trade_sync or filled_increased or terminal
-
-        latest_status = row.status if event_timestamp >= prev_event_timestamp else None
+        previous_status = existing[4] if len(existing) > 4 else None
+        was_terminal = previous_status in TERMINAL_ORDER_STATUSES
+        dirty_for_trade_sync = dirty_for_trade_sync or filled_increased or (terminal and not was_terminal)
+        is_latest = (not was_terminal or terminal) and (
+            event_timestamp >= prev_event_timestamp or previous_status == "PLACED" or (terminal and not was_terminal)
+        )
+        latest_status = row.status if is_latest else None
         db.execute(
             text(
                 """
@@ -530,7 +578,7 @@ class CanonicalOrderEventRuntime:
                 """
             ),
             {
-                "is_latest": event_timestamp >= prev_event_timestamp,
+                "is_latest": is_latest,
                 "latest_canonical_event_id": row.id,
                 "latest_status": latest_status,
                 "latest_event_timestamp": event_timestamp,
@@ -594,65 +642,20 @@ class CanonicalOrderEventRuntime:
             return 0
         invalidate_connection = False
         try:
-            claimed = self._claim_pending_events(db, batch_size)
-            db.commit()
+            def claim_batch():
+                rows = self._claim_pending_events(db, batch_size)
+                db.commit()
+                return rows
+
+            claimed = await _finish_db_thread(claim_batch)
             processed = 0
             for row in claimed:
-                try:
-                    basket_events: List[Dict[str, Any]] = []
-                    bracket_events: List[Dict[str, Any]] = []
-                    autoslice_link_owned = self._upsert_projection_from_event(db, row)
-                    if not autoslice_link_owned and autoslice_parent_id(
-                        row.payload_json if isinstance(row.payload_json, Mapping) else {}
-                    ):
-                        # A child seen before its parent intent/link existed must
-                        # be replayed; marking it processed would strand its fills.
-                        db.execute(
-                            text(
-                                """
-                                UPDATE canonical_order_events
-                                SET processing_state = 'pending',
-                                    processing_started_at = NULL,
-                                    last_error = 'autoslice parent link unavailable'
-                                WHERE id = :id
-                                """
-                            ),
-                            {"id": row.id},
-                        )
-                        db.commit()
-                        continue
-                    try:
-                        with db.begin_nested():
-                            basket_events = self.basket_store.apply_order_event(db, canonical_event=row)
-                    except Exception:
-                        self.basket_store.mark_projection_inconsistent_if_linked(db, canonical_event=row)
-                    try:
-                        with db.begin_nested():
-                            bracket_events = self.bracket_store.apply_order_event_observation(db, canonical_event=row)
-                    except Exception:
-                        self.bracket_store.mark_projection_inconsistent_if_linked(db, canonical_event=row)
-                    db.execute(
-                        text(
-                            "UPDATE canonical_order_events SET processing_state = 'processed', processed_at = NOW(), last_error = NULL WHERE id = :id"
-                        ),
-                        {"id": row.id},
-                    )
-                    db.commit()
-                    for event in basket_events:
-                        await publish_event(f"worker.execution.events:{event['strategy_run_id']}", event)
-                    for event in bracket_events:
-                        await publish_event(f"worker.execution.events:{event['strategy_run_id']}", event)
-                    processed += 1
-                except Exception as exc:
-                    db.rollback()
-                    db.execute(
-                        text(
-                            "UPDATE canonical_order_events SET processing_state = 'failed', last_error = :last_error WHERE id = :id"
-                        ),
-                        {"id": row.id, "last_error": str(exc)[:1000]},
-                    )
-                    db.commit()
-                    logger.error("Failed to process canonical order event %s", row.id, exc_info=True)
+                events = await _finish_db_thread(self._process_order_event, db, row)
+                if events is None:
+                    continue
+                for event in events:
+                    await publish_event(f"worker.execution.events:{event['strategy_run_id']}", event)
+                processed += 1
             return processed
         finally:
             try:
@@ -663,63 +666,113 @@ class CanonicalOrderEventRuntime:
             finally:
                 _close_locked_session(db, invalidate_connection=invalidate_connection)
 
+    def _process_order_event(self, db, row):
+        try:
+            autoslice_link_owned = self._upsert_projection_from_event(db, row)
+            admission.observe_order(db, row)
+            payload = getattr(row, "payload_json", None)
+            if not autoslice_link_owned and isinstance(payload, Mapping) and autoslice_parent_id(payload):
+                autoslice_link_owned = self._link_autoslice_child(db, row)
+                if not autoslice_link_owned and getattr(row, "source", None) != "rest":
+                    # A child delivered before its parent must be replayed for attribution.
+                    db.execute(text("""
+                        UPDATE canonical_order_events SET processing_state = 'pending',
+                            processing_started_at = NULL, last_error = 'autoslice parent link unavailable'
+                        WHERE id = :id
+                    """), {"id": row.id})
+                    db.commit()
+                    return None
+
+            basket_events = []
+            bracket_events = []
+            try:
+                with db.begin_nested():
+                    basket_events = self.basket_store.apply_order_event(db, canonical_event=row)
+            except Exception:
+                self.basket_store.mark_projection_inconsistent_if_linked(db, canonical_event=row)
+            try:
+                with db.begin_nested():
+                    bracket_events = self.bracket_store.apply_order_event_observation(db, canonical_event=row)
+            except Exception:
+                self.bracket_store.mark_projection_inconsistent_if_linked(db, canonical_event=row)
+            db.execute(text("""
+                UPDATE canonical_order_events SET processing_state = 'processed',
+                    processed_at = NOW(), last_error = NULL WHERE id = :id
+            """), {"id": row.id})
+            db.commit()
+            return [*basket_events, *bracket_events]
+        except Exception as exc:
+            db.rollback()
+            db.execute(text("""
+                UPDATE canonical_order_events SET processing_state = 'failed', last_error = :error WHERE id = :id
+            """), {"id": row.id, "error": str(exc)[:1000]})
+            db.commit()
+            logger.error("Failed to process canonical order event %s", row.id, exc_info=True)
+            return None
+
     async def sync_dirty_orders(
         self,
         kite: KiteConnect,
         positions_service: "RealTimePositionsService",
         batch_size: int = 25,
+        *,
+        account_id: str,
     ) -> int:
+        if not account_id:
+            return 0
         db = await _acquire_advisory_lock_session(POSITION_RECONCILE_LOCK_ID, timeout_seconds=5.0)
         if db is None:
             return 0
         invalidate_connection = False
         try:
-            rows = db.execute(
-                text(
-                    """
-                    SELECT account_id, order_id
+            now = self._trade_clock()
+            skipped = [
+                order_id for (account, order_id), (_, until) in self._trade_retry.items()
+                if account == account_id and until > now
+            ]
+
+            def dirty_orders():
+                rows = db.execute(text("""
+                    SELECT account_id, order_id, last_seen_filled_quantity
                     FROM order_state_projection
-                    WHERE dirty_for_trade_sync = TRUE OR needs_reconcile = TRUE
-                    ORDER BY updated_at ASC
+                    WHERE account_id = :account_id AND (dirty_for_trade_sync OR needs_reconcile)
+                      AND order_id <> ALL(CAST(:skipped AS text[]))
+                    ORDER BY updated_at ASC, order_id
                     LIMIT :limit
-                    """
-                ),
-                {"limit": batch_size},
-            ).fetchall()
+                """), {"account_id": account_id, "skipped": skipped, "limit": batch_size}).fetchall()
+                db.commit()
+                return rows
+
+            rows = await _finish_db_thread(dirty_orders)
             synced = 0
             for row in rows:
                 order_id = row.order_id
-                account_id = row.account_id
+                key = (account_id, order_id)
                 try:
                     trades = await asyncio.to_thread(kite.order_trades, order_id)
-                    inserted = self._store_trade_fills(db, account_id, order_id, trades or [])
-                    applied = self._apply_pending_trade_fills(db, account_id, order_id)
-                    db.execute(
-                        text(
-                            """
-                            UPDATE order_state_projection
-                            SET dirty_for_trade_sync = FALSE,
-                                needs_reconcile = FALSE,
-                                updated_at = NOW()
-                            WHERE account_id = :account_id AND order_id = :order_id
-                            """
-                        ),
-                        {"account_id": account_id, "order_id": order_id},
+                    if not isinstance(trades, list):
+                        raise ValueError("Malformed Kite order trades")
+                    inserted, applied, complete = await _finish_db_thread(
+                        self._sync_order_trades, db, account_id, order_id, trades,
                     )
-                    db.commit()
+                    if complete:
+                        self._trade_retry.pop(key, None)
+                    else:
+                        self._back_off_trade(key, now)
                     if inserted or applied:
                         await positions_service.sync_account_cache_from_db(account_id)
                         await positions_service.publish_snapshot(account_id, reason="trade_sync")
                         try:
-                            LiveJournalProjector().project(batch_size=50)
+                            await asyncio.to_thread(LiveJournalProjector().project, batch_size=50)
                         except Exception:
                             logger.warning("Failed to project live fills into journal", exc_info=True)
                     synced += 1
-                except Exception as exc:
-                    db.rollback()
+                except Exception:
+                    await asyncio.to_thread(db.rollback)
+                    self._back_off_trade(key, now)
                     logger.warning(
                         "Failed to sync dirty order trades",
-                        extra={"account_id": account_id, "order_id": order_id, "error": str(exc)},
+                        extra={"account_id": account_id, "order_id": order_id},
                         exc_info=True,
                     )
             return synced
@@ -731,6 +784,35 @@ class CanonicalOrderEventRuntime:
                 logger.error("Failed to release position runtime lock after dirty sync: %s", exc, exc_info=True)
             finally:
                 _close_locked_session(db, invalidate_connection=invalidate_connection)
+
+    def _back_off_trade(self, key, now):
+        attempt = min(self._trade_retry.get(key, (0, 0))[0], len(_TRADE_RETRY_DELAYS) - 1)
+        self._trade_retry[key] = (attempt + 1, now + _TRADE_RETRY_DELAYS[attempt])
+
+    def _sync_order_trades(self, db, account_id, order_id, trades):
+        # The account and order id are fixed by the request, never by a stray trade.
+        matching = [trade for trade in trades if isinstance(trade, dict) and
+                    str(trade.get("order_id") or order_id) == order_id]
+        inserted = self._store_trade_fills(db, account_id, order_id, matching)
+        applied = self._apply_pending_trade_fills(db, account_id, order_id)
+        counts = db.execute(text("""
+            SELECT p.last_seen_filled_quantity AS expected,
+                   COALESCE((SELECT SUM(f.quantity) FROM order_trade_fills f
+                             WHERE f.account_id = p.account_id AND f.order_id = p.order_id
+                               AND f.applied_to_position), 0) AS applied
+            FROM order_state_projection p
+            WHERE p.account_id = :account_id AND p.order_id = :order_id
+            FOR UPDATE OF p
+        """), {"account_id": account_id, "order_id": order_id}).one()
+        complete = counts.expected == counts.applied
+        db.execute(text("""
+            UPDATE order_state_projection
+            SET dirty_for_trade_sync = :dirty, needs_reconcile = :dirty, updated_at = NOW()
+            WHERE account_id = :account_id AND order_id = :order_id
+        """), {"dirty": not complete, "account_id": account_id, "order_id": order_id})
+        admission.update_accounted_fills(db, account_id, order_id)
+        db.commit()
+        return inserted, applied, complete
 
     def _store_trade_fills(
         self,
@@ -1305,6 +1387,16 @@ class RealTimePositionsService:
                 yield ": heartbeat\n\n"
                 continue
             yield f"data: {json.dumps(message)}\n\n"
+
+
+async def _finish_db_thread(func, *args):
+    # Advisory-lock sessions must not be closed while a thread is using them.
+    work = asyncio.create_task(asyncio.to_thread(func, *args))
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        await work
+        raise
 
 
 def _try_advisory_lock(db: Session, lock_id: int) -> bool:

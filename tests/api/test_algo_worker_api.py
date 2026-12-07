@@ -463,6 +463,12 @@ class _FakeWorkerRepository:
         run["runtime_state"] = dict(runtime_state)
         return dict(run)
 
+    async def update_live_exit_attempt(self, strategy_run_id, status, *, expected, state_patch):
+        run = self.runs[strategy_run_id]
+        if run["status"] not in {"open", "paused", "exiting"} or (run.get("runtime_state") or {}).get("live_exit", {}) != expected:
+            return None
+        return await self.update_run_status(strategy_run_id, status, state_patch=state_patch)
+
     async def update_run_backend_protection(self, strategy_run_id, protection, protection_state, *, expected_generation=None, expected_triggered_rule=None, expected_exit_claim_id=None):
         run = self.runs[strategy_run_id]
         state = dict(run.get("runtime_state") or {})
@@ -5993,3 +5999,20 @@ class LiveExitAutosliceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@pytest.mark.asyncio
+async def test_worker_exit_priority_uses_the_attributed_coordinate_and_available_quantity(monkeypatch):
+    from backend.api.routers import worker_execution
+
+    coordinate = {"exchange": "NSE", "tradingsymbol": "ITC", "product": "MIS"}
+    legs = AsyncMock(return_value=[{**coordinate, "instrument_token": 408065, "net_quantity": 10}])
+    monkeypatch.setattr(worker_execution, "_live_run_legs", legs)
+    orders = [
+        {**coordinate, "transaction_type": "SELL", "quantity": 6},
+        {**coordinate, "transaction_type": "SELL", "quantity": 5},
+        {**coordinate, "transaction_type": "SELL", "quantity": 1},
+    ]
+    assert await worker_execution._live_leg_purposes(None, {}, orders) == ["other", "entry", "entry"]
+    legs.side_effect = OSError("attributed positions unavailable")
+    assert await worker_execution._live_leg_purposes(None, {}, orders) == ["entry"] * 3

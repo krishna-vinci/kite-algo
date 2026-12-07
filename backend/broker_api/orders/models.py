@@ -284,6 +284,7 @@ class BasketOrderResultItem(BaseModel):
     order_id: Optional[str] = None
     status: str  # "success" or "failed"
     error: Optional[str] = None
+    not_sent: bool = False
 
 class BasketOrderResponse(BaseModel):
     """Response for basket order placement"""

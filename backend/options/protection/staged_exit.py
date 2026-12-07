@@ -766,32 +766,10 @@ class StagedStructureExit:
         return True
 
     def _resolve_sending_stage(self, run: Any, claim: Mapping[str, Any]) -> Dict[str, Any]:
-        """Classify a ``sending`` claim from the platform's own pre-send records.
+        """Resolve each leg using its order ID or durable pre-send refusal proof.
 
-        Every planned leg has a deterministic client order reference (written
-        BEFORE the broker call), so the platform can say, per leg, whether the send
-        reached the order path and whether the broker acknowledged it. A leg that
-        is genuinely UNKNOWN keeps the stage unresolved - nothing is re-sent on a
-        guess.
-
-        The trap is a sender paused BETWEEN claiming the stage and creating its
-        pre-send records: "no pre-send record yet" looks exactly like "nothing was
-        sent", and the claim's LEASE cannot tell them apart.
-
-        The lease is an OBSERVATION, never proof of cessation: a sender paused past
-        its lease can still resume and call the broker, because there is no fence at
-        the broker write itself. So an expired lease does NOT let the platform read
-        missing pre-send rows as non-submission, and it is reported for
-        observability only.
-
-        The only way out of this state is durable evidence that covers EVERY leg:
-        the broker's OWN order reference in the pre-send records. An IDLESS row is
-        never non-submission and never earns a retry - not even when it is marked
-        ``failed`` - because the order path records an explicit broker refusal and a
-        post-acceptance ambiguity (a timeout, a socket close, a process death after
-        the broker took the order) under the same ``failed`` status, told apart only
-        by free text in ``error_json``. Anything unresolvable stays ``unknown`` and
-        keeps blocking.
+        A lease is evidence about age only. A paused sender may still resume,
+        so missing intent rows and idless failures without typed proof stay unknown.
         """
         lease_until = claim.get("lease_until")
         if not lease_until:
@@ -818,7 +796,7 @@ class StagedStructureExit:
         }
         legs = [dict(leg or {}) for leg in (claim.get("legs") or [])]
         refs = [str(leg.get("client_order_ref") or "") for leg in legs]
-        if any(not ref for ref in refs):
+        if not refs or any(not ref for ref in refs):
             return {
                 "state": STAGE_UNKNOWN,
                 "reason": "CLIENT_ORDER_REF_MISSING",
@@ -829,9 +807,14 @@ class StagedStructureExit:
                 rows = (
                     session.execute(
                         text(
-                            "SELECT client_order_ref, broker_order_id, status "
-                            "FROM public.live_order_intents "
-                            "WHERE account_id = :account AND client_order_ref = ANY(:refs)"
+                            """
+                            SELECT i.client_order_ref, i.broker_order_id, i.status, i.error_json,
+                                   c.state AS claim_state
+                            FROM public.live_order_intents i
+                            LEFT JOIN public.kite_write_claims c
+                              ON c.account_id = i.account_id AND c.client_order_ref = i.client_order_ref
+                            WHERE i.account_id = :account AND i.client_order_ref = ANY(:refs)
+                            """
                         ),
                         {"account": str(claim.get("account_id") or ""), "refs": refs},
                     )
@@ -847,80 +830,29 @@ class StagedStructureExit:
             }
         by_ref = {str(row["client_order_ref"]): dict(row) for row in rows}
         outcomes: List[Dict[str, Any]] = []
-        unknown = 0
-        accepted = 0
         for index, leg in enumerate(legs):
-            ref = str(leg.get("client_order_ref") or "")
-            row = by_ref.get(ref)
-            if row is None:
-                # NO pre-send record for this leg. That is UNKNOWN, never "not
-                # sent": a paused sender may not have written its row yet.
-                unknown += 1
-                outcomes.append({"index": index, "client_order_ref": ref, "state": "unknown"})
-                continue
-            order_id = str(row.get("broker_order_id") or "")
-            if order_id:
-                accepted += 1
-                outcomes.append(
-                    {
-                        "index": index,
-                        "client_order_ref": ref,
-                        "order_id": order_id,
-                        "state": "accepted",
-                    }
-                )
-                continue
-            # An IDLESS pre-send row is NOT proof of non-submission, whatever its
-            # status says. The order path writes ``failed`` both for an explicit
-            # broker refusal and for an ambiguous failure AFTER the broker may have
-            # accepted (``OrdersService.place_order``'s generic ``except Exception``
-            # calls ``mark_live_order_intent_failed``). Retrying on that would
-            # duplicate an exit that a live order already performs, so the leg stays
-            # UNKNOWN, its status is carried as an observation, and the stage keeps
-            # owning the send.
-            unknown += 1
-            outcomes.append(
-                {
-                    "index": index,
-                    "client_order_ref": ref,
-                    "state": "unknown",
-                    "status": str(row.get("status") or ""),
-                }
+            ref = refs[index]
+            row = by_ref.get(ref, {})
+            order_id = leg.get("order_id") or row.get("broker_order_id")
+            error = row.get("error_json")
+            not_sent = (
+                row.get("status") == "failed" and isinstance(error, Mapping)
+                and error.get("not_sent") is True and row.get("claim_state") in (None, "not_sent")
             )
-        if unknown:
-            # At least one leg is unresolvable: the stage stays UNKNOWN and keeps
-            # blocking. Any references that WERE found are still folded onto their
-            # legs, so their fills are tracked while the rest stays blocked.
-            return {
-                "state": STAGE_UNKNOWN,
-                "reason": "STAGE_OUTCOME_UNKNOWN",
-                "leg_outcomes": outcomes,
-                "legs": [
-                    {**leg, "order_id": outcome.get("order_id")}
-                    for leg, outcome in zip(legs, outcomes)
-                ],
-                **observation,
-            }
-        if accepted:
-            state = STAGE_SUBMITTED if accepted == len(legs) else STAGE_PARTIAL
-            return {
-                "state": state,
-                "reason": "RECONCILED_FROM_PRE_SEND_RECORDS",
-                "leg_outcomes": outcomes,
-                # The discovered references are folded back into the legs, because
-                # they are what a later pass reads the ORDINARY fill facts by.
-                "legs": [
-                    {**leg, "order_id": outcome.get("order_id")}
-                    for leg, outcome in zip(legs, outcomes)
-                ],
-                **observation,
-            }
-        # Nothing was accepted AND nothing was proven not-submitted: there is no
-        # evidence to retry on, so the stage stays UNKNOWN.
+            outcomes.append({
+                "index": index, "client_order_ref": ref, "order_id": order_id,
+                "state": "accepted" if order_id else "not_sent" if not_sent else "unknown",
+            })
+        if any(row["state"] == "unknown" for row in outcomes):
+            state = STAGE_UNKNOWN
+        else:
+            accepted = sum(row["state"] == "accepted" for row in outcomes)
+            state = STAGE_SUBMITTED if accepted == len(legs) else STAGE_PARTIAL if accepted else STAGE_REJECTED
         return {
-            "state": STAGE_UNKNOWN,
-            "reason": "STAGE_OUTCOME_UNKNOWN",
+            "state": state,
+            "reason": "STAGE_OUTCOME_UNKNOWN" if state == STAGE_UNKNOWN else "RECONCILED_FROM_PRE_SEND_RECORDS",
             "leg_outcomes": outcomes,
+            "legs": [{**leg, "order_id": outcome["order_id"]} for leg, outcome in zip(legs, outcomes)],
             **observation,
         }
 
@@ -1294,6 +1226,29 @@ class StagedStructureExit:
             run = self._runs().get_run(str(run.strategy_run_id))
         # 3. Derive the bounded actions for the current evidence.
         orders, detail = self.plan_exit(run)
+        records = self.stage_records(run)
+        if records and records[-1].get("state") in (STAGE_PARTIAL, STAGE_REJECTED):
+            previous = records[-1]
+            refused_refs = {
+                row["client_order_ref"] for row in previous.get("leg_outcomes", [])
+                if row.get("state") == "not_sent"
+            }
+
+            def coordinate(row):
+                return tuple(str(row.get(key) or "").upper()
+                             for key in ("exchange", "tradingsymbol", "product", "transaction_type"))
+
+            refused = {
+                coordinate(leg): int(leg["quantity"]) for leg in previous.get("legs", [])
+                if leg.get("client_order_ref") in refused_refs
+            }
+            retry = [
+                {**row, "quantity": min(int(row["quantity"]), refused[key])}
+                for row in orders if (key := coordinate(row)) in refused
+            ]
+            if retry:
+                orders = retry
+
         flat = self.run_is_flat(run)
         if not orders:
             return {
@@ -1420,7 +1375,7 @@ class StagedStructureExit:
             # "is another claim live?" check and the insert one decision, so two
             # submitters that derived the same stage cannot both reach the broker.
             won, holder = self._runs().claim_stage(
-                str(run.strategy_run_id), claim, now=self._clock()
+                str(run.strategy_run_id), claim, now=self._clock(), expected_stage_records=len(records)
             )
             if not won:
                 return {
@@ -1479,20 +1434,20 @@ class StagedStructureExit:
             }
         payload = dict(result or {}) if isinstance(result, Mapping) else {}
         outcomes = self._leg_outcomes(legs=legs, payload=payload)
-        accepted = sum(1 for row in outcomes if row.get("order_id"))
-        if accepted == len(legs):
+        record_legs = [
+            {**leg, "order_id": outcome.get("order_id"), "error": outcome.get("error")}
+            for leg, outcome in zip(legs, outcomes)
+        ]
+        if all(row.get("order_id") for row in outcomes):
             state = STAGE_SUBMITTED
-        elif accepted:
-            state = STAGE_PARTIAL
+            reason = "submitted"
         else:
-            # NOT ONE leg came back with an order reference. That is NOT proof the
-            # broker placed nothing: the immediate response is idless both for an
-            # explicit refusal and for an ambiguous failure AFTER acceptance (the
-            # order path collapses them). So the stage is resolved to UNKNOWN - it
-            # keeps owning the send - and the next pass reconciles it from the
-            # platform's own durable pre-send records instead of re-sending on a
-            # guess. A rejected basket must never be assumed from an idless answer.
-            state = STAGE_UNKNOWN
+            verdict = self._resolve_sending_stage(run, {**claim, "legs": record_legs})
+            state = str(verdict["state"])
+            reason = str(verdict["reason"])
+            for outcome, resolved in zip(outcomes, verdict.get("leg_outcomes", [])):
+                outcome.update(resolved)
+            record_legs = verdict.get("legs", record_legs)
         blockers = [
             {
                 "tradingsymbol": row.get("tradingsymbol"),
@@ -1506,11 +1461,9 @@ class StagedStructureExit:
         record = {
             **claim,
             "state": state,
-            "legs": [
-                {**leg, "order_id": outcome.get("order_id"), "error": outcome.get("error")}
-                for leg, outcome in zip(legs, outcomes)
-            ],
-            "reason": "submitted" if state != STAGE_UNKNOWN else "ORDER_BOUNDARY_UNRESOLVED",
+            "legs": record_legs,
+            "leg_outcomes": outcomes,
+            "reason": reason,
             "blockers": blockers,
             "ingested_fills": int(ingested.get("recorded") or 0),
             "resolved_at": self._clock().isoformat(),
@@ -1527,13 +1480,11 @@ class StagedStructureExit:
                 "orders": orders,
                 "detail": detail,
             }
-        if state == STAGE_UNKNOWN:
-            # No leg was acknowledged, so NOTHING is claimed as submitted and the
-            # stage stays in flight. The blockers name every leg without a reference.
+        if state in (STAGE_UNKNOWN, STAGE_REJECTED):
             return {
                 "submitted": False,
                 "complete": False,
-                "reason": "stage_send_unknown",
+                "reason": "stage_send_unknown" if state == STAGE_UNKNOWN else "stage_not_sent",
                 "stage_digest": digest,
                 "option_run_id": str(run.strategy_run_id),
                 "orders": orders,
@@ -1559,18 +1510,7 @@ class StagedStructureExit:
     def _leg_outcomes(
         *, legs: Sequence[Mapping[str, Any]], payload: Mapping[str, Any]
     ) -> List[Dict[str, Any]]:
-        """Per-leg acceptance, aligned to the claim's legs by index.
-
-        The broker boundary answers per leg; a leg it did not answer for is NOT
-        silently dropped, because a structure that quietly loses an exit leg is a
-        structure left half-hedged. It is recorded with no order id and a named
-        blocker, and the outstanding-quantity netting lets a later stage pick it up.
-
-        An idless answer is only ever an ABSENCE of an acceptance, never a proof of
-        refusal: the boundary cannot tell an explicit rejection from a failure that
-        happened AFTER the broker took the order. Callers must treat a fully idless
-        answer as UNKNOWN, not as "nothing was placed".
-        """
+        """Align broker IDs and typed refusal observations to the claimed legs."""
         answers = list(payload.get("legs") or [])
         by_index: Dict[int, Dict[str, Any]] = {}
         for position, answer in enumerate(answers):
@@ -1582,7 +1522,7 @@ class StagedStructureExit:
         for index, leg in enumerate(legs):
             answer = by_index.get(index, {})
             order_id = str(answer.get("order_id") or "")
-            if not order_id and index < len(ids):
+            if not answers and len(ids) == len(legs):
                 order_id = ids[index]
             outcomes.append(
                 {
@@ -1592,6 +1532,7 @@ class StagedStructureExit:
                     "transaction_type": str(leg.get("transaction_type") or ""),
                     "quantity": int(leg.get("quantity") or 0),
                     "order_id": order_id or None,
+                    "not_sent": answer.get("not_sent") is True,
                     "error": (
                         None
                         if order_id

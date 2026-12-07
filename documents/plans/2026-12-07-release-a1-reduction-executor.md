@@ -338,6 +338,10 @@ short of another strategy → `blocked HEDGE_PROTECTS_OPEN_SHORT`; confirm token
    unit rules (CDS, BCD, NCO) are refused the same way. Supported: NSE, BSE, NFO, BFO.
 4. Account close reports every row it did not close with its reason, and is `complete` only if none is open.
 
+5. **No freeze quantity exists** in our data. NFO and BFO reductions use Kite autoslice, one claim per round, children tracked by
+   `kite_write_claim_orders`. This replaces every "slice ourselves" rule above and in the spec.
+6. Placement is allowed only on the system account (owner decision 2026-12-07: one account).
+
 ---
 
 ## Orchestrator-only

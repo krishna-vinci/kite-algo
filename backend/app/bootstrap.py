@@ -35,6 +35,7 @@ from backend.broker_api.broker_api import (
 from backend.broker_api.instruments.index_ingestion import refresh_live_metrics_for_indices
 from backend.broker_api.instruments.instruments_repository import InstrumentsRepository
 from backend.broker_api.orders import order_event_runtime, realtime_positions_service, refresh_processing_stuck_rows
+from backend.broker_api.orders import admission as write_admission
 from backend.broker_api.orders.order_runtime import order_loop_interval, order_session_open
 from backend.broker_api.orders.writer import connect_writer_database, kite_writer
 from backend.broker_api.session.kite_auth import API_KEY, login_headless
@@ -434,7 +435,11 @@ async def _app_lifespan(app: FastAPI):
     try:
         # Ensure the schema is applied before any other database operations
         run_schema_migrations()
-        kite_writer.start(partial(connect_writer_database, DATABASE_URL), on_ownership=_kite_writer_health)
+        kite_writer.start(
+            partial(connect_writer_database, DATABASE_URL),
+            on_ownership=_kite_writer_health,
+            before_ownership=lambda conn: write_admission.recover_pending(conn, SessionLocal),
+        )
         # Hosted-strategy decisions join the auto-journal in the app process.
         from backend.strategies import journal_bridge
 
@@ -636,11 +641,11 @@ async def _app_lifespan(app: FastAPI):
         async def _order_runtime_worker():
             last_reconcile_monotonic = 0.0
             # kite.orders() for the REST order-alert fallback: bounded, not every loop.
-            last_order_alert_poll_monotonic = 0.0
+            last_order_book_poll_monotonic = 0.0
             try:
-                order_alert_poll_seconds = max(1.0, float(os.getenv("ORDER_ALERT_POLL_SECONDS", "5")))
+                order_book_poll_seconds = max(1.0, float(os.getenv("ORDER_ALERT_POLL_SECONDS", "5")))
             except ValueError:
-                order_alert_poll_seconds = 5.0
+                order_book_poll_seconds = 5.0
             startup_recovered = False
             cached_token = at
             kite_client = build_kite_client(cached_token, session_id="system")
@@ -653,46 +658,47 @@ async def _app_lifespan(app: FastAPI):
                     poll_seconds, reconcile_seconds = order_loop_interval(
                         datetime.now(timezone.utc), session_open_fn=order_session_open
                     )
-                    await asyncio.sleep(poll_seconds)
-                    db = SessionLocal()
-                    try:
-                        current_token = get_system_access_token(db) or cached_token
-                        system_session = db.query(KiteSession).filter_by(session_id="system").first()
-                        broker_user_id = getattr(system_session, "broker_user_id", None)
-                    finally:
-                        db.close()
 
-                    if current_token != cached_token:
+                    def read_poll_account():
+                        with SessionLocal() as db:
+                            system = db.query(KiteSession).filter_by(session_id="system").first()
+                            account = make_account_id(getattr(system, "broker_user_id", None))
+                            token = getattr(system, "access_token", None)
+                            has_claims = bool(account and write_admission.has_open_claims(db, account))
+                            return token, account, has_claims
+
+                    current_token, account_id, has_claims = await asyncio.to_thread(read_poll_account)
+                    await asyncio.sleep(min(poll_seconds, order_book_poll_seconds) if has_claims else poll_seconds)
+                    # Read the token and account together after sleeping, so a token rotation or
+                    # an account change cannot mislabel this snapshot.
+                    current_token, account_id, _ = await asyncio.to_thread(read_poll_account)
+                    if current_token and current_token != cached_token:
                         kite_client = build_kite_client(current_token, session_id="system")
                         cached_token = current_token
 
-                    processed = await order_event_runtime.process_pending_events(batch_size=100)
-                    synced = await order_event_runtime.sync_dirty_orders(kite_client, realtime_positions_service, batch_size=25)
-
-                    # REST fallback for order outcome alerts: the WS order-update
-                    # feed (market-runtime -> Redis -> MarketDataRuntime) is the
-                    # primary path, but it has gone silent in production with no
-                    # observable cause yet (AGENT_MEMORY.md open gap 1). Polling
-                    # the broker's own order book here and feeding it through the
-                    # SAME listener instance means a fill/rejection still alerts
-                    # the owner even when the WS feed never arrives; the
-                    # listener's (order_id, status) dedupe makes this safe to run
-                    # alongside the WS path without double-alerting.
-                    order_alert_listener = getattr(app.state, "order_alert_listener", None)
-                    alert_poll_now = asyncio.get_running_loop().time()
-                    if order_alert_listener is not None and (
-                        alert_poll_now - last_order_alert_poll_monotonic
-                    ) >= order_alert_poll_seconds:
-                        last_order_alert_poll_monotonic = alert_poll_now
+                    poll_now = asyncio.get_running_loop().time()
+                    if current_token and account_id and poll_now - last_order_book_poll_monotonic >= order_book_poll_seconds:
+                        last_order_book_poll_monotonic = poll_now
                         try:
                             broker_order_book = await asyncio.to_thread(kite_client.orders)
-                            feed_broker_order_book(order_alert_listener, broker_order_book or [])
-                        except Exception as exc:  # noqa: BLE001 - alert feed must never break the worker
-                            logging.warning("REST order alert poll failed: %s", exc, exc_info=True)
+                            await order_event_runtime.ingest_order_book(account_id, broker_order_book)
+                        except Exception:
+                            logging.warning("REST order book poll failed", exc_info=True)
+                        else:
+                            listener = getattr(app.state, "order_alert_listener", None)
+                            if listener is not None:
+                                try:
+                                    feed_broker_order_book(listener, broker_order_book)
+                                except Exception:
+                                    logging.warning("REST order alert feed failed", exc_info=True)
+
+                    processed = await order_event_runtime.process_pending_events(batch_size=100)
+                    synced = await order_event_runtime.sync_dirty_orders(
+                        kite_client, realtime_positions_service, batch_size=25, account_id=account_id,
+                    ) if current_token and account_id else 0
 
                     now_monotonic = asyncio.get_running_loop().time()
-                    account_id = make_account_id(broker_user_id)
-                    if account_id and (now_monotonic - last_reconcile_monotonic) >= reconcile_seconds:
+                    if current_token and account_id and (now_monotonic - last_reconcile_monotonic) >= reconcile_seconds:
                         await realtime_positions_service.reconcile_account_positions(kite_client, account_id, corr_id="periodic_reconcile")
                         last_reconcile_monotonic = now_monotonic
 

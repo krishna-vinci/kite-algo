@@ -87,8 +87,19 @@ def test_restored_routes_are_cookie_protected() -> None:
         assert not auth_exempt_path(path), f"{path} must not be cookie-exempt"
 
 
+@pytest.fixture
+def fake_claims(monkeypatch):
+    from unittest.mock import AsyncMock
+    from backend.broker_api.orders import service
+
+    monkeypatch.setattr(service, "get_client_account_id", lambda *args, **kwargs: "kite:A")
+    monkeypatch.setattr(service.OrdersService, "_claim_placement", lambda *args, **kwargs: "claim-test")
+    monkeypatch.setattr(service.OrdersService, "_record_accepted_claim", AsyncMock())
+    monkeypatch.setattr(service.OrdersService, "_finish_claim", AsyncMock())
+
+
 @pytest.mark.asyncio
-async def test_kite_place_payload_preserves_autoslice(started_kite_writer) -> None:
+async def test_kite_place_payload_preserves_autoslice(started_kite_writer, fake_claims) -> None:
     from backend.broker_api.orders.models import PlaceOrderRequest
     from backend.broker_api.orders.service import OrdersService
 
@@ -173,7 +184,7 @@ def _recording_kite(calls, *, raise_exc=None):
 
 
 @pytest.mark.asyncio
-async def test_market_orders_get_default_market_protection(monkeypatch, started_kite_writer) -> None:
+async def test_market_orders_get_default_market_protection(monkeypatch, started_kite_writer, fake_claims) -> None:
     """Kite refuses API MARKET orders without market protection (2026-09-30)."""
     from backend.broker_api.orders.service import OrdersService
 
@@ -199,7 +210,7 @@ async def test_market_orders_get_default_market_protection(monkeypatch, started_
 
 
 @pytest.mark.asyncio
-async def test_kite_input_exception_is_a_definite_rejection(started_kite_writer) -> None:
+async def test_kite_input_exception_is_a_definite_rejection(started_kite_writer, fake_claims) -> None:
     from backend.broker_api.orders.service import KiteInputException as InputException
     from backend.broker_api.orders.service import OrdersService
 
@@ -213,7 +224,7 @@ async def test_kite_input_exception_is_a_definite_rejection(started_kite_writer)
 
 
 @pytest.mark.asyncio
-async def test_writer_refusal_releases_claim_and_marks_intent_not_sent(monkeypatch):
+async def test_writer_refusal_releases_claim_and_marks_intent_not_sent(monkeypatch, started_kite_writer, fake_claims):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, Mock
 

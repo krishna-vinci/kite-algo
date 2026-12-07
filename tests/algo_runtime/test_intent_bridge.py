@@ -1,5 +1,6 @@
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from tests.support.test_support import install_dependency_stubs
 
@@ -38,10 +39,10 @@ class FakeSessionFactory:
 
 
 class FakeOrdersService:
-    async def place_order(self, kite, req, corr_id, idempotency_key=None, session_id=None, response=None):
+    async def place_order(self, kite, req, corr_id, idempotency_key=None, session_id=None, response=None, **kwargs):
         return SimpleNamespace(model_dump=lambda mode=None: {"order_id": "OID-123", "session_id": session_id, "idempotency_key": idempotency_key})
 
-    async def place_basket(self, kite, req, corr_id, session_id=None, idempotency_key=None, response=None):
+    async def place_basket(self, kite, req, corr_id, session_id=None, idempotency_key=None, response=None, **kwargs):
         return SimpleNamespace(model_dump=lambda mode=None: {"status": "success", "session_id": session_id, "idempotency_key": idempotency_key})
 
 
@@ -75,7 +76,8 @@ class IntentBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(state_patches), 1)
         self.assertEqual(len(noops), 1)
 
-    async def test_kite_orders_handler_uses_existing_orders_service(self):
+    @patch("backend.algo_runtime.intent_bridge.build_kite_client", return_value=SimpleNamespace(access_token="token-123"))
+    async def test_kite_orders_handler_uses_existing_orders_service(self, _build_kite_client):
         handler = KiteOrdersIntentHandler(
             orders_service=FakeOrdersService(),
             session_factory=FakeSessionFactory(SimpleNamespace(access_token="token-123")),

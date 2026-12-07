@@ -35,6 +35,9 @@ class KiteOrdersIntentHandler:
         idempotency_key = intent.dedupe_key or payload.get("idempotency_key")
         response = Response()
 
+        reducing = (context or {}).get("increases_exposure") is False
+        purpose = "other" if reducing else "entry"
+        priority = "reduction" if reducing else "normal"
         if intent.intent_type == "place_order":
             order_payload = payload.get("order") or {}
             req = PlaceOrderRequest.model_validate(order_payload)
@@ -44,7 +47,7 @@ class KiteOrdersIntentHandler:
                 corr_id,
                 idempotency_key=idempotency_key,
                 session_id=session_id,
-                response=response,
+                response=response, purpose=purpose, priority=priority, claim_source="hosted_adapter",
             )
             return {"mode": "live", "intent_type": intent.intent_type, "result": result.model_dump(mode="json")}
 
@@ -57,7 +60,7 @@ class KiteOrdersIntentHandler:
                 corr_id,
                 session_id=session_id,
                 idempotency_key=idempotency_key,
-                response=response,
+                response=response, purpose=purpose, priority=priority, claim_source="hosted_adapter",
             )
             return {"mode": "live", "intent_type": intent.intent_type, "result": result.model_dump(mode="json")}
 
@@ -74,7 +77,7 @@ class KiteOrdersIntentHandler:
                 kite,
                 str(order_payload.get("variety") or "regular"),
                 order_id,
-                corr_id,
+                corr_id, priority="reduction",
             )
             return {"mode": "live", "intent_type": intent.intent_type, "result": result}
 

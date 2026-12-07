@@ -591,7 +591,10 @@ class OrderRuntimeTests(unittest.IsolatedAsyncioTestCase):
         runtime = CanonicalOrderEventRuntime()
         dirty_row = SimpleNamespace(account_id="kite:AB1234", order_id="OID-1")
         db = MagicMock()
-        db.execute.side_effect = [FakeResult(rows=[dirty_row]), FakeResult()]
+        db.execute.side_effect = [
+            FakeResult(rows=[dirty_row]), SimpleNamespace(one=lambda: SimpleNamespace(expected=1, applied=1)),
+            FakeResult(), FakeResult(),
+        ]
         positions_service = SimpleNamespace(
             sync_account_cache_from_db=AsyncMock(),
             publish_snapshot=AsyncMock(),
@@ -611,7 +614,7 @@ class OrderRuntimeTests(unittest.IsolatedAsyncioTestCase):
             projector.project.return_value = {"projected": 1, "imported": 0}
             projector_cls.return_value = projector
 
-            synced = await runtime.sync_dirty_orders(kite, positions_service, batch_size=25)
+            synced = await runtime.sync_dirty_orders(kite, positions_service, batch_size=25, account_id="kite:AB1234")
 
         self.assertEqual(synced, 1)
         positions_service.sync_account_cache_from_db.assert_awaited_once_with("kite:AB1234")

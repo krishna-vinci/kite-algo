@@ -55,7 +55,11 @@ async def connect_writer_database(database_url: str) -> asyncpg.Connection:
     return await asyncpg.connect(dsn, timeout=_DB_TIMEOUT, command_timeout=_DB_TIMEOUT)
 
 
-class KiteWriteNotSent(HTTPException):
+class OrderNotSent(HTTPException):
+    """Definite refusal before the order was handed to the broker."""
+
+
+class KiteWriteNotSent(OrderNotSent):
     """The writer refused the request before handing it to Kite."""
 
     def __init__(self, code: str):
@@ -122,12 +126,14 @@ class KiteWriter:
         connect: Callable[[], Awaitable[asyncpg.Connection]],
         *,
         on_ownership: Callable[[bool], None] | None = None,
+        before_ownership: Callable[[asyncpg.Connection], Awaitable[None]] | None = None,
     ) -> None:
         if self._tasks:
             raise RuntimeError("Kite writer already started")
         self._stopping = False
         self._accepting = True
         self._on_ownership = on_ownership
+        self._before_ownership = before_ownership
         self._db_lock = asyncio.Lock()
         self._wake = asyncio.Event()
         self._recheck = asyncio.Event()
@@ -164,6 +170,9 @@ class KiteWriter:
 
     def owns_writer_lock(self) -> bool:
         return not self._stopping and self._has_connection()
+
+    def ownership_token(self) -> object | None:
+        return self._connection if self.owns_writer_lock() else None
 
     def _report_ownership(self) -> None:
         if self._on_ownership is not None:
@@ -254,6 +263,8 @@ class KiteWriter:
         try:
             if await conn.fetchval("SELECT pg_try_advisory_lock(hashtext('kite-writer'))"):
                 await self._load_budget(conn)
+                if self._before_ownership is not None:
+                    await self._before_ownership(conn)
                 self._connection = conn
                 logger.info("Acquired Kite writer lock")
         finally:

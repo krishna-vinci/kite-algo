@@ -125,7 +125,7 @@ class RuntimeFailureIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 "broker_api.order_runtime.publish_event",
                 AsyncMock(),
             ):
-                synced = await self.runtime.sync_dirty_orders(fake_kite, self.positions_service, batch_size=10)
+                synced = await self.runtime.sync_dirty_orders(fake_kite, self.positions_service, batch_size=10, account_id="kite:AB1234")
         finally:
             await redis_client.aclose()
 

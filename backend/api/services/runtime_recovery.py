@@ -177,6 +177,7 @@ class WorkerRuntimeRecoveryService:
         paper_exit_submitter: Callable[[Dict[str, Any]], Awaitable[Dict[str, Any]]],
         live_flatness_loader: Callable[[Dict[str, Any]], Awaitable[Dict[str, Any]]],
         active_basket_loader: Optional[Callable[[str], bool]] = None,
+        live_exit_retry: Optional[Callable[[Dict[str, Any]], Awaitable[Dict[str, Any]]]] = None,
     ) -> None:
         self.repo = repo
         self.now_fn = now_fn
@@ -185,6 +186,7 @@ class WorkerRuntimeRecoveryService:
         self.paper_exit_submitter = paper_exit_submitter
         self.live_flatness_loader = live_flatness_loader
         self.active_basket_loader = active_basket_loader
+        self.live_exit_retry = live_exit_retry
 
     async def recover_stale_runs_once(self) -> Dict[str, int]:
         rows = await self.repo.list_stale_recovery_runs()
@@ -306,6 +308,12 @@ class WorkerRuntimeRecoveryService:
                     result["closed"] += 1
                     continue
 
+                live_exit = ((run.get("runtime_state") or {}).get("live_exit") or {})
+                if mode == "live" and self.live_exit_retry and live_exit.get("retryable_order_indexes"):
+                    outcome = await self.live_exit_retry(run)
+                    result["closed" if outcome.get("status") == "closed" else "stalled"] += 1
+                    continue
+
                 settlement = await evaluate_worker_run_settlement_status(
                     run=run,
                     repo=self.repo,
@@ -316,25 +324,25 @@ class WorkerRuntimeRecoveryService:
                     await self.repo.update_run_status(
                         strategy_run_id,
                         "closed",
-                        state_patch=_runtime_recovery_patch(
+                        state_patch={"runtime_recovery": _runtime_recovery_patch(
                             run,
                             recovery_status="closed",
                             reason="exiting_live_flat_confirmed",
                             details=dict(settlement.get("details") or {}),
-                        ),
+                        )["runtime_recovery"]},
                     )
                     result["closed"] += 1
                 else:
                     await self.repo.update_run_status(
                         strategy_run_id,
                         "exiting",
-                        state_patch=_runtime_recovery_patch(
+                        state_patch={"runtime_recovery": _runtime_recovery_patch(
                             run,
                             recovery_status="stalled",
                             action_required=True,
                             reason=str(settlement.get("reason") or "live_exposure_not_flat"),
                             details=dict(settlement.get("details") or {}),
-                        ),
+                        )["runtime_recovery"]},
                     )
                     result["stalled"] += 1
             except Exception as exc:
@@ -375,6 +383,15 @@ def build_worker_runtime_recovery_service(app: Any, *, stale_action_seconds: int
     async def _live_flatness_loader(run: Dict[str, Any]) -> Dict[str, Any]:
         return await load_live_run_flatness(request, run)
 
+    async def _live_exit_retry(run: Dict[str, Any]) -> Dict[str, Any]:
+        from backend.api.services.control_plane import exit_control_strategy
+
+        live_exit = run["runtime_state"]["live_exit"]
+        return await exit_control_strategy(
+            request, str(run["strategy_run_id"]), account_scope=str(run["account_scope"]),
+            reason=live_exit.get("reason"),
+        )
+
     from backend.broker_api.orders.basket_execution import basket_execution_store
 
     return WorkerRuntimeRecoveryService(
@@ -385,4 +402,5 @@ def build_worker_runtime_recovery_service(app: Any, *, stale_action_seconds: int
         paper_exit_submitter=_paper_exit_submitter,
         live_flatness_loader=_live_flatness_loader,
         active_basket_loader=basket_execution_store.has_active_basket_execution,
+        live_exit_retry=_live_exit_retry,
     )

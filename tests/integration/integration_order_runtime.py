@@ -127,7 +127,7 @@ class OrderRuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "broker_api.order_runtime.publish_event",
             AsyncMock(),
         ):
-            synced = await self.runtime.sync_dirty_orders(fake_kite, self.positions_service, batch_size=10)
+            synced = await self.runtime.sync_dirty_orders(fake_kite, self.positions_service, batch_size=10, account_id=self.account_id)
 
         self.assertEqual(synced, 1)
 

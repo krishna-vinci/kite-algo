@@ -135,13 +135,17 @@ def _read_backup_last_success() -> datetime | None:
 
 def _read_oldest_unresolved() -> datetime | None:
     from backend.api.services.owner_actions import LIVE_UNRESOLVED_STATES
+    from backend.broker_api.orders.admission import OPEN_CLAIMS
     from backend.strategies.attribution_models import LivePlanSubmission
+    from sqlalchemy import text
 
     with platform_session_factory()() as db:
-        return db.scalar(select(func.min(LivePlanSubmission.created_at)).where(
+        oldest_step = db.scalar(select(func.min(LivePlanSubmission.created_at)).where(
             LivePlanSubmission.execution_environment == "live",
             LivePlanSubmission.state.in_(sorted(LIVE_UNRESOLVED_STATES)),
         ))
+        oldest_claim = db.scalar(text(f"SELECT MIN(created_at) FROM public.kite_write_claims WHERE {OPEN_CLAIMS}"))
+        return min((value for value in (oldest_step, oldest_claim) if value is not None), default=None)
 
 
 async def _components() -> Mapping[str, Any]:
@@ -270,8 +274,8 @@ async def _heartbeats(now: datetime, readers: Readers) -> tuple[str, float | Non
 async def _stuck_work(now: datetime, readers: Readers) -> tuple[str, float | None, str]:
     age = _age_seconds(await readers.oldest_unresolved(), now)
     if age is not None and age > 600:
-        return "degraded", age, "Live work has been unresolved for more than 10 minutes"
-    return "ok", age, "No live work has been unresolved for more than 10 minutes"
+        return "degraded", age, "Live work or a Kite write claim has been open for more than 10 minutes"
+    return "ok", age, "No live work or Kite write claim has been open for more than 10 minutes"
 
 
 async def evaluate(*, now: datetime | None = None, readers: Readers | None = None) -> Readiness:

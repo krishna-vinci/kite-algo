@@ -25,6 +25,34 @@ from backend.broker_api.orders.autoslice import should_autoslice
 
 router = APIRouter(prefix='/algo-workers', tags=['Algo Workers'])
 
+async def _live_leg_purposes(request, run, orders):
+    """Use the run's attributed quantities, consuming exit capacity across basket legs."""
+    def coordinate_of(order):
+        return tuple(str(order.get(key) or "").upper() for key in ("exchange", "tradingsymbol", "product"))
+
+    owned = {}
+    try:
+        for leg in await _live_run_legs(request, run):
+            coordinate = coordinate_of(leg)
+            quantity = leg["net_quantity"]
+            if type(quantity) is not int:
+                continue
+            owned[coordinate] = owned.get(coordinate, 0) + quantity
+    except Exception:
+        return ["entry"] * len(orders)
+    purposes = []
+    for order in orders:
+        coordinate = coordinate_of(order)
+        position = owned.get(coordinate, 0)
+        quantity = int(order["quantity"])
+        delta = quantity if order["transaction_type"] == "BUY" else -quantity
+        is_exit = position * delta < 0 and abs(delta) <= abs(position)
+        if position * delta < 0:
+            owned[coordinate] = position + delta if is_exit else 0
+        purposes.append("other" if is_exit else "entry")
+    return purposes
+
+
 async def _submit_live_worker_intent(*, request: Request, token: WorkerToken, run: Dict[str, Any], payload: WorkerIntentRequest) -> Dict[str, Any]:
     from backend.broker_api.orders import BasketOrderRequest, OrdersService, PlaceOrderRequest
 
@@ -42,13 +70,15 @@ async def _submit_live_worker_intent(*, request: Request, token: WorkerToken, ru
             account_id=str(run["account_scope"]),
             orders=[req.model_dump(mode="json")],
         )
+        purpose, = await _live_leg_purposes(request, run, [req.model_dump(mode="json")])
         result = await orders_service.place_order(
             kite,
             req,
             corr_id,
             idempotency_key=payload.idempotency_key,
             session_id=worker_session_id,
-            response=Response(),
+            response=Response(), purpose=purpose,
+            priority="reduction" if purpose == "other" else "normal", claim_source="worker_intent",
         )
         return {"mode": "live", "intent_type": payload.intent_type, "result": result.model_dump(mode="json")}
 
@@ -109,6 +139,8 @@ async def _submit_live_worker_intent(*, request: Request, token: WorkerToken, ru
                     idempotency_key=payload.idempotency_key,
                     response=Response(),
                     basket_execution_id=basket_execution_id,
+                    leg_purposes=await _live_leg_purposes(request, run, req.model_dump(mode="json")["orders"]),
+                    claim_source="worker_intent",
                 )
                 read_db = SessionLocal()
                 try:
@@ -445,21 +477,46 @@ async def _exit_live_worker_run(*, request: Request, token: WorkerToken, run: Di
         )
         return {"mode": "live", "status": "closed", "message": "Live worker run is already flat", "run": updated}
 
-    _validate_live_exit_legs(legs, reconciliation_detail=_exit_reconciliation_detail(request, account_id))
-    exit_idempotency_key = _live_exit_idempotency_key(
-        strategy_run_id=strategy_run_id,
-        legs=legs,
-        supplied_key=payload.idempotency_key,
-    )
+    repo = _repo(request)
     live_exit_state = dict((run.get("runtime_state") or {}).get("live_exit") or {})
-    if live_exit_state.get("idempotency_key") == exit_idempotency_key and live_exit_state.get("order_result"):
-        return {
-            "mode": "live",
-            "status": str(run.get("status") or "exiting"),
-            "message": "Live exit was already submitted for this position state",
-            "run": run,
-            "exit": live_exit_state,
+    previous_orders = live_exit_state.get("orders") or []
+    retry_indexes = list(live_exit_state.get("retryable_order_indexes") or [])
+    replay = {
+        "mode": "live", "status": str(run.get("status") or "exiting"),
+        "message": "Live exit has no further legs proven safe to submit for this pass",
+        "run": run, "exit": live_exit_state,
+    }
+    if live_exit_state and not payload.dry_run:
+        if not retry_indexes:
+            return replay
+        current_legs = {
+            (leg["exchange"], leg["tradingsymbol"], leg["product"]): leg for leg in legs
         }
+        retry_legs = []
+        selected_indexes = []
+        for index in retry_indexes:
+            previous = previous_orders[index]
+            leg = current_legs.get((previous["exchange"], previous["tradingsymbol"], previous["product"]))
+            if not leg:
+                continue
+            quantity = int(leg["net_quantity"])
+            if quantity == 0 or (quantity > 0) != (previous["transaction_type"] == "SELL"):
+                continue
+            cap = int(previous["quantity"])
+            retry_legs.append({**leg, "net_quantity": max(quantity, -cap) if quantity < 0 else min(quantity, cap)})
+            selected_indexes.append(index)
+        if not retry_legs:
+            return replay
+        legs = retry_legs
+        attempt = int(live_exit_state.get("attempt") or 1) + 1
+        exit_idempotency_key = f"live-exit-retry:{live_exit_state['attempt_id']}:{attempt}"
+    else:
+        attempt = 1
+        selected_indexes = list(range(len(legs)))
+        exit_idempotency_key = _live_exit_idempotency_key(
+            strategy_run_id=strategy_run_id, legs=legs, supplied_key=payload.idempotency_key,
+        )
+    _validate_live_exit_legs(legs, reconciliation_detail=_exit_reconciliation_detail(request, account_id))
 
     attribution = _live_attribution_for_worker_intent(
         token=token,
@@ -485,49 +542,93 @@ async def _exit_live_worker_run(*, request: Request, token: WorkerToken, run: Di
     if payload.dry_run:
         return {"mode": "live", "status": "dry_run", "message": "Live exit dry run built without placing broker orders", "exit": planned_exit}
 
-    await _repo(request).update_run_status(strategy_run_id, "exiting", state_patch={"live_exit": planned_exit, "exit_reason": payload.reason})
+    if live_exit_state:
+        planned_exit = {**live_exit_state, "refresh": refresh_result}
+    planned_exit = {
+        **planned_exit,
+        "attempt_id": live_exit_state.get("attempt_id") or uuid.uuid4().hex,
+        "attempt": attempt,
+        "attempted_at": _utcnow().isoformat(),
+        "retryable_order_indexes": [],
+    }
+    # Commit the in-flight decision before handing any leg to the writer.
+    req = BasketOrderRequest.model_validate({"orders": orders, "all_or_none": False, "dry_run": False})
+    claimed = await repo.update_live_exit_attempt(
+        strategy_run_id, "exiting", expected=live_exit_state,
+        state_patch={"live_exit": planned_exit, "exit_reason": planned_exit["reason"]},
+    )
+    if claimed is None:
+        current = await repo.get_run(strategy_run_id)
+        return {**replay, "status": str((current or run).get("status")), "run": current or run,
+                "exit": ((current or run).get("runtime_state") or {}).get("live_exit") or {}}
+
     orders_service = getattr(request.app.state, "algo_worker_orders_service", None) or OrdersService()
     worker_session_id = f"worker:{token.token_id}:{strategy_run_id}:exit"
-    req = BasketOrderRequest.model_validate({"orders": orders, "all_or_none": False, "dry_run": False})
     result = await orders_service.place_basket(
         kite,
         req,
         corr_id,
         session_id=worker_session_id,
         idempotency_key=exit_idempotency_key,
-        response=Response(),
+        response=Response(), purpose="other", priority="reduction", claim_source="worker_exit",
     )
     result_payload = result.model_dump(mode="json")
-    planned_exit["submitted_at"] = _utcnow().isoformat()
-    planned_exit["order_result"] = result_payload
+    prior_results = (live_exit_state.get("order_result") or {}).get("results", [])
+    results = {row["index"]: dict(row) for row in prior_results}
+    for index in selected_indexes:
+        results.pop(index, None)
+    retryable = [index for index in retry_indexes if index not in selected_indexes]
+    for row in result_payload.get("results", []):
+        index = row.get("index")
+        if type(index) is not int or not 0 <= index < len(selected_indexes):
+            continue
+        original_index = selected_indexes[index]
+        results[original_index] = {**row, "index": original_index}
+    for index in selected_indexes:
+        row = results.get(index, {})
+        if row.get("status") == "failed" and not row.get("order_id") and row.get("not_sent") is True:
+            retryable.append(index)
+    if attempt > 1:
+        accepted = sum(bool(row.get("order_id")) for row in results.values())
+        result_payload = {
+            **result_payload,
+            "status": "success" if accepted == len(previous_orders) else "partial" if accepted else "failed",
+            "results": [results[index] for index in sorted(results)],
+            "errors": [
+                {"index": index, "tradingsymbol": row.get("tradingsymbol"), "error": row.get("error")}
+                for index, row in sorted(results.items()) if row.get("error")
+            ],
+        }
+    submitted_exit = {
+        **planned_exit, "submitted_at": _utcnow().isoformat(), "order_result": result_payload,
+        "retryable_order_indexes": sorted(retryable),
+    }
+    updated = await repo.update_live_exit_attempt(
+        strategy_run_id, "exiting", expected=planned_exit, state_patch={"live_exit": submitted_exit},
+    )
+    if updated is None:
+        current = await repo.get_run(strategy_run_id)
+        return {**replay, "run": current or run, "result": result_payload}
 
     post_refresh = await _refresh_live_account_state(kite=kite, account_id=account_id, corr_id=corr_id)
     remaining_legs = await _live_run_legs(request, run)
-    planned_exit["post_submit_refresh"] = post_refresh
-    planned_exit["remaining_legs"] = remaining_legs
-
+    exit_patch = {"live_exit": {**submitted_exit, "post_submit_refresh": post_refresh, "remaining_legs": remaining_legs}}
     if not remaining_legs:
-        updated = await _repo(request).update_run_status(
-            strategy_run_id,
-            "closed",
-            state_patch={
-                "live_exit": planned_exit,
-                "exit_reason": payload.reason or "live_worker_exit",
-                "live_exit_finalized_at": _utcnow().isoformat(),
-                "live_exit_flat_confirmation": {"source": "live_order_attribution", "refresh": post_refresh},
-            },
+        exit_patch.update(
+            live_exit_finalized_at=_utcnow().isoformat(),
+            live_exit_flat_confirmation={"source": "live_order_attribution", "refresh": post_refresh},
         )
-        return {"mode": "live", "status": "closed", "result": result_payload, "run": updated}
-
-    updated = await _repo(request).update_run_status(strategy_run_id, "exiting", state_patch={"live_exit": planned_exit, "exit_reason": payload.reason})
+    updated = await repo.update_live_exit_attempt(
+        strategy_run_id, "exiting" if remaining_legs else "closed", expected=submitted_exit, state_patch=exit_patch,
+    ) or await repo.get_run(strategy_run_id)
     return {
         "mode": "live",
-        "status": "exiting",
-        "message": "Live exit orders submitted; run remains open until broker fills confirm the strategy is flat",
+        "status": str((updated or run).get("status") or "exiting"),
         "result": result_payload,
         "remaining_legs": remaining_legs,
         "run": updated,
     }
+
 
 async def _place_bracket_entry(
     *,
@@ -563,13 +664,15 @@ async def _place_bracket_entry(
     kite = await asyncio.to_thread(_load_live_kite_for_account, str(run["account_scope"]))
     corr_id = request.headers.get("X-Correlation-ID") or request.headers.get("x-correlation-id") or f"algo-worker-bracket-entry-{uuid.uuid4()}"
     orders_service = getattr(request.app.state, "algo_worker_orders_service", None) or OrdersService()
+    purpose, = await _live_leg_purposes(request, run, [req.model_dump(mode="json")])
     result = await orders_service.place_order(
         kite,
         req,
         corr_id,
         idempotency_key=idempotency_key,
         session_id=f"backend:bracket:{bracket_intent_id}",
-        response=Response(),
+        response=Response(), purpose=purpose,
+        priority="reduction" if purpose == "other" else "normal", claim_source="worker_bracket_entry",
     )
     return {
         "order_id": str(result.order_id),

@@ -4110,3 +4110,21 @@ CREATE TABLE IF NOT EXISTS public.kite_write_budget (
     count integer NOT NULL CONSTRAINT ck_kite_write_budget_count CHECK (count BETWEEN 0 AND 3000),
     minute_window jsonb NOT NULL DEFAULT '[]'::jsonb
 );
+
+-- Durable physical order membership for Kite write claims
+ALTER TABLE public.kite_write_claims
+    ADD COLUMN IF NOT EXISTS autoslice boolean NOT NULL DEFAULT false,
+    ADD COLUMN IF NOT EXISTS receipt_kind text,
+    ADD COLUMN IF NOT EXISTS reconcile_reason text;
+
+CREATE TABLE IF NOT EXISTS public.kite_write_claim_orders (
+    claim_id text NOT NULL CONSTRAINT fk_kite_write_claim_orders_claim
+        REFERENCES public.kite_write_claims (claim_id),
+    account_id text NOT NULL,
+    broker_order_id text NOT NULL,
+    quantity integer,
+    observed_filled_quantity integer,
+    observed_at timestamptz,
+    CONSTRAINT pk_kite_write_claim_orders PRIMARY KEY (account_id, broker_order_id)
+);
+CREATE INDEX IF NOT EXISTS kite_write_claim_orders_claim ON public.kite_write_claim_orders (claim_id);

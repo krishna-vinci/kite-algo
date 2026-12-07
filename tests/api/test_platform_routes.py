@@ -960,3 +960,21 @@ def test_the_pending_route_is_registered_before_the_strategy_id_pattern():
         if getattr(route, "path", "") == relative
     ]
     assert pending == [relative]
+
+
+@pytest.mark.asyncio
+async def test_write_claim_resolution_requires_owner_and_same_origin(client, monkeypatch):
+    from backend.app import auth as auth_module
+    from backend.broker_api.orders import admission
+
+    monkeypatch.setattr(admission, "list_open_claims", lambda db: [{"claim_id": "kwc_test", "state": "unknown"}])
+    response = await client.get(BASE + "/write-claims")
+    assert response.json() == {"claims": [{"claim_id": "kwc_test", "state": "unknown"}]}
+
+    route = BASE + "/write-claims/kwc_test/resolve"
+    payload = {"outcome": "never_created", "reason": "verified", "evidence": "Kite history"}
+    response = await client.post(route, json=payload, headers={"Origin": "https://different.example"})
+    assert response.status_code == 403
+    monkeypatch.setattr(auth_module, "get_optional_app_user", lambda _: None)
+    response = await client.post(route, json=payload)
+    assert response.status_code in (401, 403)

@@ -110,6 +110,7 @@ def test_reduction_schema_upgrade_constraints_and_downgrade(scratch, migration_c
         for table in TABLES:
             assert conn.execute(text("SELECT to_regclass(:name)"), {"name": table}).scalar() is None
         ddl = Path("backend/schema.sql").read_text().split("-- Release A1 reduction executor", 1)[1]
+        ddl = ddl.split("-- Durable physical order membership", 1)[0]
         conn.exec_driver_sql(ddl)
         assert _constraint_names(conn) == migrated_names
         conn.rollback()

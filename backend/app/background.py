@@ -437,6 +437,7 @@ async def _bracket_executor_loop(app: FastAPI):
         kite = await asyncio.to_thread(_load_live_kite_for_account, account_id)
         orders_service = getattr(app.state, "algo_worker_orders_service", None) or OrdersService()
         order_payload = dict(payload or {})
+        client_order_ref = order_payload.pop("client_order_ref")
         order_payload.setdefault("variety", "regular")
         order_payload.setdefault("validity", "DAY")
         order_payload.setdefault("market_protection", -1)
@@ -452,6 +453,7 @@ async def _bracket_executor_loop(app: FastAPI):
             "account_ref": account_id,
             "entry_surface": "backend_bracket_executor",
             "source": "backend_bracket_executor",
+            "client_order_ref": client_order_ref,
             "idempotency_key": idempotency_key,
             "bracket_intent_id": bracket_intent_id,
             "metadata": {"bracket_intent_id": bracket_intent_id},
@@ -463,6 +465,7 @@ async def _bracket_executor_loop(app: FastAPI):
             corr_id=f"bracket-executor-{bracket_intent_id}",
             idempotency_key=idempotency_key,
             session_id=f"backend:bracket:{bracket_intent_id}",
+            purpose="other", priority="reduction", claim_source="bracket_exit",
         )
         return {"order_id": str(result.order_id)}
 
@@ -476,7 +479,7 @@ async def _bracket_executor_loop(app: FastAPI):
             kite,
             "regular",
             order_id,
-            corr_id=f"bracket-executor-cancel-{order_id}",
+            corr_id=f"bracket-executor-cancel-{order_id}", priority="reduction",
         )
 
     while True:

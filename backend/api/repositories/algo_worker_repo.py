@@ -355,6 +355,11 @@ class SqlAlchemyAlgoWorkerRepository:
     async def update_run_status(self, strategy_run_id: str, status: str, *, state_patch: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
         return await asyncio.to_thread(self._update_run_status_sync, strategy_run_id, status, state_patch)
 
+    async def update_live_exit_attempt(
+        self, strategy_run_id: str, status: str, *, expected: Dict[str, Any], state_patch: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        return await asyncio.to_thread(self._update_run_status_sync, strategy_run_id, status, state_patch, expected)
+
     async def claim_run_session(
         self,
         strategy_run_id: str,
@@ -837,7 +842,6 @@ class SqlAlchemyAlgoWorkerRepository:
         state = dict(run.get("runtime_state") or {})
         risk = dict(state.get("risk") or {})
         risk.update(patch)
-        state["risk"] = risk
 
         risk_schema = []
         for field in list(run.get("risk_schema") or []):
@@ -852,7 +856,7 @@ class SqlAlchemyAlgoWorkerRepository:
                 text(
                     """
                     UPDATE public.algo_worker_runs
-                    SET runtime_state_json = CAST(:runtime_state_json AS JSONB),
+                    SET runtime_state_json = jsonb_set(runtime_state_json, '{risk}', CAST(:risk_json AS JSONB)),
                         risk_schema_json = CAST(:risk_schema_json AS JSONB),
                         updated_at = NOW()
                     WHERE strategy_run_id = :strategy_run_id
@@ -861,7 +865,7 @@ class SqlAlchemyAlgoWorkerRepository:
                 ),
                 {
                     "strategy_run_id": strategy_run_id,
-                    "runtime_state_json": _json_dumps(state),
+                    "risk_json": _json_dumps(risk),
                     "risk_schema_json": _json_dumps(risk_schema),
                 },
             ).fetchone()
@@ -873,13 +877,13 @@ class SqlAlchemyAlgoWorkerRepository:
         finally:
             db.close()
 
-    def _update_run_status_sync(self, strategy_run_id: str, status: str, state_patch: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
-        run = self._get_run_sync(strategy_run_id)
-        if run is None:
-            return None
-        state = dict(run.get("runtime_state") or {})
-        if state_patch:
-            state.update(state_patch)
+    def _update_run_status_sync(
+        self, strategy_run_id: str, status: str, state_patch: Optional[Dict[str, Any]] = None,
+        expected_live_exit: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        patch = dict(state_patch or {})
+        if expected_live_exit is None:
+            patch.pop("live_exit", None)
         db = self.session_factory()
         try:
             row = db.execute(
@@ -887,17 +891,24 @@ class SqlAlchemyAlgoWorkerRepository:
                     """
                     UPDATE public.algo_worker_runs
                     SET status = :status,
-                        runtime_state_json = CAST(:runtime_state_json AS JSONB),
+                        runtime_state_json = runtime_state_json || CAST(:state_patch AS JSONB),
                         updated_at = NOW(),
                         closed_at = CASE WHEN :status = 'closed' THEN NOW() ELSE closed_at END
                     WHERE strategy_run_id = :strategy_run_id
+                      AND (CAST(:expected AS JSONB) IS NULL OR (
+                          status IN ('open', 'paused', 'exiting')
+                          AND COALESCE(runtime_state_json -> 'live_exit', '{}'::jsonb) = CAST(:expected AS JSONB)
+                      ))
                     RETURNING *
                     """
                 ),
-                {"strategy_run_id": strategy_run_id, "status": status, "runtime_state_json": _json_dumps(state)},
+                {
+                    "strategy_run_id": strategy_run_id, "status": status, "state_patch": _json_dumps(patch),
+                    "expected": _json_dumps(expected_live_exit) if expected_live_exit is not None else None,
+                },
             ).fetchone()
             db.commit()
-            return self._run_view(row)
+            return self._run_view(row) if row is not None else None
         except Exception:
             db.rollback()
             raise
@@ -1072,7 +1083,10 @@ class SqlAlchemyAlgoWorkerRepository:
                 text(
                     """
                     UPDATE public.algo_worker_runs
-                    SET runtime_state_json = CAST(:runtime_state_json AS JSONB),
+                    SET runtime_state_json = (CAST(:runtime_state_json AS JSONB) - 'live_exit')
+                            || CASE WHEN runtime_state_json ? 'live_exit'
+                                    THEN jsonb_build_object('live_exit', runtime_state_json -> 'live_exit')
+                                    ELSE '{}'::jsonb END,
                         updated_at = NOW()
                     WHERE strategy_run_id = :strategy_run_id
                     RETURNING *

@@ -20,9 +20,11 @@ except ImportError:  # pragma: no cover - test stubs replace kiteconnect with a 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from backend.app.database import get_db
+from backend.app.database import SessionLocal, get_db
 from backend.broker_api.core.redis_events import get_redis, publish_event, pubsub_iter
 from backend.broker_api.instruments.instruments_repository import InstrumentsRepository
+from backend.broker_api.orders import admission
+from backend.broker_api.orders.live_order_intents import make_client_order_ref
 from backend.broker_api.orders.models import *
 from backend.broker_api.orders.order_runtime import PositionPnL, order_event_runtime, realtime_positions_service
 from backend.broker_api.orders.worker_execution_links import worker_execution_links_store
@@ -30,10 +32,11 @@ from backend.broker_api.orders.writer import (
     IDEMPOTENCY_MARGIN_SECONDS,
     IDEMPOTENCY_PROCESSING_TTL_SECONDS,
     KiteWriteNotSent,
+    OrderNotSent,
     WritePriority,
     kite_writer,
 )
-from backend.broker_api.session.kite_session import KITE_HTTP_TIMEOUT_SECONDS, KiteSession, get_kite, get_kite_session_id, get_session_account_id
+from backend.broker_api.session.kite_session import KITE_HTTP_TIMEOUT_SECONDS, KiteSession, get_kite, get_kite_session_id, get_session_account_id, get_client_account_id
 
 logger = logging.getLogger(__name__)
 logger = logging.getLogger(__name__)
@@ -255,6 +258,9 @@ class OrdersService:
         basket_leg_index: Optional[int] = None,
         *,
         priority: WritePriority = "normal",
+        purpose: str = "other",
+        claim_source: str = "orders_service",
+        allow_unattributed: bool = False,
     ) -> PlaceOrderResponse:
         log_ctx = self._log_context(corr_id, kite, variety=req.variety.value, symbol=req.tradingsymbol)
         redis_client = None
@@ -263,6 +269,8 @@ class OrdersService:
         pending_payload = None
         claim_deadline = None
         attribution = None
+        intent_created = False
+        claim_id = None
         
         if idempotency_key and session_id:
             try:
@@ -293,7 +301,8 @@ class OrdersService:
         try:
             params = req.model_dump(exclude_none=True)
             attribution_payload = params.pop("attribution", None)
-            if session_id:
+            account_id = await asyncio.to_thread(get_client_account_id, kite, session_factory=SessionLocal)
+            if attribution_payload or (session_id and not allow_unattributed):
                 from backend.broker_api.orders.live_order_intents import create_live_order_intent, validate_live_order_attribution
                 from backend.execution_accounting.kite_costs import build_live_order_cost_contract
 
@@ -301,28 +310,56 @@ class OrdersService:
                 if idempotency_key and not attribution.idempotency_key:
                     attribution.idempotency_key = idempotency_key
                 params["tag"] = attribution.client_order_ref
-                quote_payload = dict(params)
-                quote_payload.pop("tag", None)
-                cost_contract = build_live_order_cost_contract(
-                    kite=kite,
-                    orders_service=self,
-                    order=quote_payload,
-                    corr_id=corr_id,
-                )
+                cost_contract = {}
+                if account_id and attribution.account_ref == account_id:
+                    quote_payload = {key: value for key, value in params.items() if key != "tag"}
+                    quote = await asyncio.to_thread(
+                        build_live_order_cost_contract, kite=kite, orders_service=self,
+                        order=quote_payload, corr_id=corr_id,
+                    )
+                    cost_contract = quote.journal_payload()
                 bracket_intent_id = None
                 if isinstance(attribution_payload, dict):
                     bracket_intent_id = (
                         attribution_payload.get("bracket_intent_id")
                         or (attribution_payload.get("metadata") or {}).get("bracket_intent_id")
                     )
-                create_live_order_intent(
-                    attribution=attribution,
-                    cost_contract=cost_contract.journal_payload(),
+                await asyncio.to_thread(
+                    create_live_order_intent, attribution=attribution,
+                    cost_contract=cost_contract,
                     idempotency_key=idempotency_key,
                     basket_execution_id=basket_execution_id,
                     basket_leg_index=basket_leg_index,
                     bracket_intent_id=str(bracket_intent_id or "").strip() or None,
                 )
+                intent_created = True
+            if not account_id or (attribution and attribution.account_ref != account_id):
+                raise OrderNotSent(409, "ACCOUNT_NOT_RECONCILED")
+            if not params.get("tag"):
+                params["tag"] = make_client_order_ref("")
+            if purpose == "entry":
+                from backend.platform import trading_readiness
+
+                ready, _ = await trading_readiness.entry_gate()
+                if not ready:
+                    raise OrderNotSent(503, "LIVE_ENTRY_NOT_READY")
+            owner_token = kite_writer.ownership_token()
+            if owner_token is None:
+                raise KiteWriteNotSent("KITE_WRITER_NOT_OWNED")
+            sliced = params.get("autoslice") is True
+            insert = asyncio.create_task(asyncio.to_thread(
+                self._claim_placement, account_id, attribution.account_ref if attribution else None,
+                params, purpose=purpose, priority=priority, source=claim_source, autoslice=sliced,
+            ))
+            try:
+                claim_id = await asyncio.shield(insert)
+            except asyncio.CancelledError:
+                claim_id = await insert
+                await self._finish_claim(claim_id, "not_sent")
+                raise
+            if kite_writer.ownership_token() is not owner_token:
+                raise KiteWriteNotSent("KITE_WRITER_NOT_OWNED")
+
             variety = params.pop('variety')
             variety_value = variety.value if isinstance(variety, Variety) else str(variety)
             # Kite rejects a MARKET / SL-M order that carries no market protection,
@@ -343,13 +380,13 @@ class OrdersService:
                     "order.place",
                     url_args={"variety": variety_value},
                     params=params,
-                )["order_id"]
+                )
             else:
                 send_order = lambda: kite.place_order(
                     variety=variety_value, **params
                 )
             try:
-                order_id = await run_kite_write_action(
+                broker_reply = await run_kite_write_action(
                     "place_order",
                     corr_id,
                     send_order,
@@ -357,6 +394,10 @@ class OrdersService:
                     priority=priority,
                     deadline=claim_deadline,
                 )
+            except asyncio.CancelledError:
+                # The writer propagates cancellation only before callback handoff.
+                await self._finish_claim(claim_id, "not_sent")
+                raise
             except KiteInputException as exc:
                 # The order was NEVER created: Kite refused the request itself.
                 # Raise the typed rejection so the caller can settle the step as
@@ -367,41 +408,27 @@ class OrdersService:
                     extra={**log_ctx, "error": str(exc)},
                 )
                 raise BrokerOrderRejected(str(exc)) from exc
+            receipt = admission.parse_autoslice_receipt(broker_reply) if sliced else None
+            if receipt and receipt.kind == "rejected":
+                raise BrokerOrderRejected("Kite refused every autoslice child")
+            if receipt:
+                order_id = receipt.parent_id or (receipt.children[0] if receipt.children else "")
+            elif isinstance(broker_reply, dict):
+                order_id = broker_reply.get("order_id")
+            else:
+                order_id = broker_reply
+            if not isinstance(order_id, str) or not order_id.strip():
+                raise HTTPException(502, "Kite placement response had no verified order id")
+            await self._record_accepted_claim(claim_id, order_id, receipt)
             log_ctx["order_id"] = order_id
             if attribution and attribution.client_order_ref:
                 try:
-                    from backend.broker_api.orders.live_order_intents import mark_live_order_intent_placed, seed_live_order_state_projection
-                    from backend.broker_api.orders.autoslice import recover_autoslice_children
-                    from backend.app.database import SessionLocal
-
-                    mark_live_order_intent_placed(client_order_ref=attribution.client_order_ref, broker_order_id=str(order_id))
-                    seed_live_order_state_projection(
-                        account_id=attribution.account_ref,
-                        broker_order_id=str(order_id),
-                        status="PLACED",
-                        order_payload=params,
+                    await asyncio.to_thread(
+                        self._record_live_acceptance, attribution, order_id, params,
+                        basket_execution_id, basket_leg_index,
                     )
-                    worker_execution_links_store.upsert_order_link(
-                        strategy_run_id=str(attribution.strategy_run_id),
-                        account_id=str(attribution.account_ref),
-                        broker_order_id=str(order_id),
-                        client_order_ref=str(attribution.client_order_ref),
-                        basket_execution_id=basket_execution_id,
-                        basket_leg_index=basket_leg_index,
-                    )
-                    if params.get("autoslice") == "true":
-                        recover_autoslice_children(
-                            SessionLocal,
-                            account_id=str(attribution.account_ref),
-                            run_id=str(attribution.strategy_run_id),
-                            parent_order_id=str(order_id),
-                        )
-                except Exception as mark_error:
-                    logger.error(
-                        "Failed to mark live order accounting state after broker success",
-                        extra={**log_ctx, "client_order_ref": attribution.client_order_ref, "error": str(mark_error)},
-                        exc_info=True,
-                    )
+                except Exception:
+                    logger.exception("Failed to mark live order accounting state after broker success", extra=log_ctx)
 
             if redis_client and cache_key and body_hash:
                 try:
@@ -413,12 +440,16 @@ class OrdersService:
             logger.info("Order placed successfully", extra=log_ctx)
             return PlaceOrderResponse(order_id=order_id)
         except HTTPException as e:
-            not_sent = isinstance(e, KiteWriteNotSent)
-            if attribution and attribution.client_order_ref and (not_sent or e.status_code in {400, 401, 403, 404, 409, 422}):
+            not_sent = isinstance(e, OrderNotSent)
+            rejected = e.status_code in {400, 401, 403, 404, 422}
+            if claim_id:
+                await self._finish_claim(claim_id, "not_sent" if not_sent else "rejected" if rejected else "unknown")
+            if intent_created and (not_sent or rejected or e.status_code == 409):
                 try:
                     from backend.broker_api.orders.live_order_intents import mark_live_order_intent_failed
 
-                    mark_live_order_intent_failed(
+                    await asyncio.to_thread(
+                        mark_live_order_intent_failed,
                         client_order_ref=attribution.client_order_ref,
                         error={
                             "status_code": e.status_code,
@@ -438,11 +469,14 @@ class OrdersService:
                     logger.error("Failed to update idempotency state after HTTP error", extra={**log_ctx, "error": str(redis_error)}, exc_info=True)
             raise
         except Exception as e:
-            if attribution and attribution.client_order_ref:
+            if claim_id:
+                await self._finish_claim(claim_id, "unknown")
+            if intent_created:
                 try:
                     from backend.broker_api.orders.live_order_intents import mark_live_order_intent_failed
 
-                    mark_live_order_intent_failed(
+                    await asyncio.to_thread(
+                        mark_live_order_intent_failed,
                         client_order_ref=attribution.client_order_ref,
                         error={"error": str(e)},
                     )
@@ -455,6 +489,67 @@ class OrdersService:
                     logger.error("Failed to update idempotency state after exception", extra={**log_ctx, "error": str(redis_error)}, exc_info=True)
             logger.error("Failed to place order", extra={**log_ctx, "error": str(e)}, exc_info=True)
             raise HTTPException(status_code=500, detail=str(e))
+
+    @staticmethod
+    def _record_live_acceptance(attribution, order_id, params, basket_execution_id, basket_leg_index):
+        from backend.broker_api.orders.autoslice import recover_autoslice_children
+        from backend.broker_api.orders.live_order_intents import mark_live_order_intent_placed, seed_live_order_state_projection
+
+        mark_live_order_intent_placed(client_order_ref=attribution.client_order_ref, broker_order_id=order_id)
+        seed_live_order_state_projection(
+            account_id=attribution.account_ref, broker_order_id=order_id, status="PLACED", order_payload=params,
+        )
+        worker_execution_links_store.upsert_order_link(
+            strategy_run_id=str(attribution.strategy_run_id),
+            account_id=str(attribution.account_ref),
+            broker_order_id=order_id,
+            client_order_ref=str(attribution.client_order_ref),
+            basket_execution_id=basket_execution_id,
+            basket_leg_index=basket_leg_index,
+        )
+        if params.get("autoslice") == "true":
+            recover_autoslice_children(
+                SessionLocal, account_id=str(attribution.account_ref),
+                run_id=str(attribution.strategy_run_id), parent_order_id=order_id,
+            )
+
+    def _claim_placement(self, account_id, attributed_account, params, *, purpose, priority, source, autoslice):
+        try:
+            with SessionLocal.begin() as db:
+                admission.verify_account(db, account_id, attributed_account)
+                return admission.claim_write(
+                    db, account_id=account_id, exchange=getattr(params["exchange"], "value", params["exchange"]).upper(),
+                    tradingsymbol=str(params["tradingsymbol"]).upper(), product=getattr(params["product"], "value", params["product"]).upper(),
+                    side=getattr(params["transaction_type"], "value", params["transaction_type"]).upper(), quantity=params["quantity"],
+                    purpose=purpose, priority=priority, client_order_ref=params["tag"], source=source, autoslice=autoslice,
+                )
+        except OrderNotSent:
+            raise
+        except Exception as exc:
+            logger.exception("Could not establish the Kite placement claim")
+            raise OrderNotSent(503, "KITE_WRITE_CLAIM_UNAVAILABLE") from exc
+
+    @staticmethod
+    async def _finish_claim(claim_id, state):
+        def update():
+            with SessionLocal.begin() as db:
+                admission.mark_claim(db, claim_id, state=state)
+
+        try:
+            await asyncio.to_thread(update)
+        except Exception:
+            logger.exception("Could not record Kite claim outcome", extra={"claim_id": claim_id})
+
+    @staticmethod
+    async def _record_accepted_claim(claim_id, order_id, receipt):
+        def update():
+            with SessionLocal.begin() as db:
+                admission.record_accepted(db, claim_id, order_id, receipt)
+
+        try:
+            await asyncio.to_thread(update)
+        except Exception:
+            logger.exception("Kite accepted an order but its claim update failed", extra={"order_id": order_id})
 
     def orders(self, kite: KiteConnect, corr_id: str) -> List[Order]:
         log_ctx = self._log_context(corr_id, kite)
@@ -585,12 +680,24 @@ class OrdersService:
                 lambda: self._raw_request("PUT", f"https://api.kite.trade/orders/{variety}/{order_id}", kite, corr_id, json=payload),
                 meta=log_ctx,
             )
+            if req.quantity is not None:
+                await asyncio.to_thread(self._update_modified_claim, kite, order_id, req.quantity)
             return {"order_id": result.get("data", {}).get("order_id", order_id)}
         except Exception as e:
             logger.error("Failed to modify order", extra={**log_ctx, "error": str(e)}, exc_info=True)
             if not isinstance(e, HTTPException):
                 raise HTTPException(status_code=400, detail=str(e))
             raise e
+
+    @staticmethod
+    def _update_modified_claim(kite, order_id, quantity):
+        try:
+            account_id = get_client_account_id(kite, session_factory=SessionLocal)
+            if account_id:
+                with SessionLocal.begin() as db:
+                    admission.update_modified_quantity(db, account_id, order_id, quantity)
+        except Exception:
+            logger.exception("Kite modified an order but its claim update failed", extra={"order_id": order_id})
 
     async def cancel_order(
         self, kite: KiteConnect, variety: str, order_id: str, corr_id: str,
@@ -681,6 +788,11 @@ class OrdersService:
         idempotency_key: Optional[str] = None,
         response: Optional[Response] = None,
         basket_execution_id: Optional[str] = None,
+        *,
+        purpose: str = "other",
+        priority: WritePriority = "normal",
+        claim_source: str = "orders_service",
+        leg_purposes: list[str] | None = None,
     ) -> BasketOrderResponse:
         """
         Place a basket of orders sequentially.
@@ -752,6 +864,8 @@ class OrdersService:
             try:
                 # Place order using existing service method (with idempotency support)
                 child_idempotency_key = f"{idempotency_key}:{idx}" if idempotency_key and session_id else None
+                leg_purpose = leg_purposes[idx] if leg_purposes is not None else purpose
+                leg_priority = ("reduction" if leg_purpose == "other" else "normal") if leg_purposes is not None else priority
                 place_result = await self.place_order(
                     kite,
                     order_req,
@@ -761,6 +875,7 @@ class OrdersService:
                     response=response,
                     basket_execution_id=basket_execution_id,
                     basket_leg_index=idx if basket_execution_id else None,
+                    purpose=leg_purpose, priority=leg_priority, claim_source=claim_source,
                 )
 
                 if basket_execution_id:
@@ -811,7 +926,8 @@ class OrdersService:
                         index=idx,
                         tradingsymbol=order_req.tradingsymbol,
                         status="failed",
-                        error=err_msg
+                        error=err_msg,
+                        not_sent=isinstance(e, OrderNotSent),
                     )
                 )
 

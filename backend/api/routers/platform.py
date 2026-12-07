@@ -32,7 +32,9 @@ route here.
 from __future__ import annotations
 
 import os
-from typing import Any
+from typing import Any, Literal
+
+from pydantic import BaseModel
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
@@ -269,6 +271,45 @@ async def get_trading_readiness(owner: str = Depends(require_strategy_owner)) ->
         "failing": snapshot.failing,
         "checks": trading_readiness.checks_view(snapshot.checks),
     }
+
+
+class WriteClaimResolution(BaseModel):
+    outcome: Literal["never_created", "accepted_children_only"]
+    reason: str
+    evidence: str
+
+
+@router.get("/platform/write-claims")
+def list_write_claims(
+    owner: str = Depends(require_strategy_owner),
+    session_factory: Any = Depends(_platform_db),
+):
+    from backend.broker_api.orders.admission import list_open_claims
+
+    with session_factory() as db:
+        return {"claims": list_open_claims(db)}
+
+
+@router.post("/platform/write-claims/{claim_id}/resolve")
+def resolve_write_claim(
+    claim_id: str,
+    payload: WriteClaimResolution,
+    request: Request,
+    owner: str = Depends(require_strategy_owner),
+    session_factory: Any = Depends(_platform_db),
+):
+    from backend.broker_api.orders.admission import resolve_claim
+    from backend.broker_api.session.kite_session import build_kite_client, get_system_access_token
+
+    enforce_same_origin(request)
+    if not payload.reason.strip() or not payload.evidence.strip():
+        raise HTTPException(422, "Reason and evidence are required")
+    with session_factory() as db:
+        token = get_system_access_token(db)
+    if not token:
+        raise HTTPException(503, "BROKER_ORDER_BOOK_UNAVAILABLE")
+    kite = build_kite_client(token, session_id="system")
+    return resolve_claim(session_factory, kite, claim_id, actor=owner, **payload.model_dump())
 
 
 @router.get(PENDING_APPROVALS_PATH, response_model=PendingApprovalsResponse)

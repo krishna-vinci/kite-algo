@@ -1535,10 +1535,9 @@ async def reconcile_worker_protection_exit(
 ) -> Dict[str, Any]:
     """Resolve an ambiguous live protection send before any possible retry.
 
-    The order path writes ``live_order_intents`` before every broker call. No row
-    proves the send was never attempted; a broker order id proves acceptance; an
-    idless row requires a complete broker order-book read by its immutable client
-    reference. An unavailable or incomplete read remains unresolved.
+    An intent's broker order id or a broker order-book match proves acceptance.
+    Missing rows and missing matches leave the outcome unresolved. The worker
+    exit's durable per-leg refusal proof governs retries.
     """
     from sqlalchemy import text
 
@@ -1591,7 +1590,7 @@ async def reconcile_worker_protection_exit(
     expected_count = len(expected_orders)
     if not intents:
         return {
-            "status": "not_accepted",
+            "status": "unresolved",
             "reason": "no_pre_send_record",
             "idempotency_key": idempotency_key,
         }
@@ -1670,7 +1669,7 @@ async def reconcile_worker_protection_exit(
             "idempotency_key": idempotency_key,
         }
     return {
-        "status": "not_accepted",
+        "status": "unresolved",
         "reason": "broker_has_no_client_order_ref",
         "client_order_refs": sorted(wanted),
         "idempotency_key": idempotency_key,
@@ -1775,7 +1774,7 @@ async def submit_worker_protection_structure_exit(
                 f"option-protection-{uuid4()}",
                 session_id=f"backend:option-protection:{option_run_id}",
                 idempotency_key=idempotency_key,
-                response=Response(),
+                response=Response(), purpose="other", priority="reduction", claim_source="option_protection",
             )
         except Exception as exc:  # noqa: BLE001 - the stage stays unresolved, never re-sent
             return {
@@ -1803,6 +1802,7 @@ async def submit_worker_protection_structure_exit(
                         if answers.get(index, {}).get("order_id")
                         else None
                     ),
+                    "not_sent": answers.get(index, {}).get("not_sent") is True,
                     "error": (
                         None
                         if answers.get(index, {}).get("order_id")

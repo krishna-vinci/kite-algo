@@ -59,7 +59,7 @@ from backend.broker_api.orders.autoslice import (
     bound_run_for_plan,
     merge_order_ids,
 )
-from backend.broker_api.orders.writer import KiteWriteNotSent
+from backend.broker_api.orders.writer import OrderNotSent
 
 from .admission import AdmissionService, margin_max_age_seconds
 from .approvals import ApprovalService
@@ -2310,9 +2310,9 @@ class LivePlanAdapter:
                 detail={"execution_order": execution_order, "delta": delta, **release_evidence},
             )
         try:
-            result = await self.intent_handler.handle(intent, context={"plan_id": plan_id})
+            result = await self.intent_handler.handle(intent, context={"plan_id": plan_id, "increases_exposure": bool(spec.increases_exposure)})
         except Exception as exc:  # noqa: BLE001 - transport uncertainty is not a retry
-            not_sent = isinstance(exc, KiteWriteNotSent)
+            not_sent = isinstance(exc, OrderNotSent)
             if not_sent or getattr(exc, "definite_rejection", False):
                 self.barrier.record_work_event(
                     account_id=account_id,
@@ -2887,7 +2887,7 @@ class LivePlanAdapter:
             )
             try:
                 result = await self.intent_handler.handle(intent, context={"plan_id": plan_id})
-            except KiteWriteNotSent as exc:
+            except OrderNotSent as exc:
                 results.append({"order_id": order_id, "not_sent": True, "code": exc.detail})
                 refused = True
                 continue

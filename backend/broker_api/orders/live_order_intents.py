@@ -214,16 +214,7 @@ def seed_live_order_state_projection(
                     :transaction_type,
                     NOW()
                 )
-                ON CONFLICT (account_id, order_id) DO UPDATE SET
-                    latest_status = EXCLUDED.latest_status,
-                    latest_event_timestamp = EXCLUDED.latest_event_timestamp,
-                    needs_reconcile = TRUE,
-                    exchange = COALESCE(EXCLUDED.exchange, public.order_state_projection.exchange),
-                    tradingsymbol = COALESCE(EXCLUDED.tradingsymbol, public.order_state_projection.tradingsymbol),
-                    instrument_token = COALESCE(EXCLUDED.instrument_token, public.order_state_projection.instrument_token),
-                    product = COALESCE(EXCLUDED.product, public.order_state_projection.product),
-                    transaction_type = COALESCE(EXCLUDED.transaction_type, public.order_state_projection.transaction_type),
-                    updated_at = NOW()
+                ON CONFLICT (account_id, order_id) DO NOTHING
                 """
             ),
             {
