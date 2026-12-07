@@ -581,6 +581,7 @@ def _strategies_session_factory(app: FastAPI):
 
 
 def start_reduction_recovery(app: FastAPI):
+    from backend.app.database import SessionLocal
     from backend.api.routers.worker_shared import _load_live_kite_for_account
     from backend.broker_api.orders.service import OrdersService
     from backend.execution.reduction.executor import ReductionExecutor
