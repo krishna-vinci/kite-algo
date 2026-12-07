@@ -35,13 +35,16 @@ import hashlib
 import json
 import os
 import uuid
+from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set
 
-from sqlalchemy import select, text
+from sqlalchemy import bindparam, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
+from backend.broker_api.orders.autoslice import should_autoslice
+from backend.broker_api.orders.projection_status import EXPIRED_EOD_DERIVED
 from backend.strategies.attribution_models import (
     EXECUTION_ENVIRONMENTS,
     AccountIngestState,
@@ -169,16 +172,61 @@ def _bound_run_ids(db: Any, *, account_id: str, strategy_id: str, execution_envi
     return {str(row) for row in rows}
 
 
-def _run_execution_inflight(db: Any, *, account_id: str, run_id: str, items: List[InflightItem]) -> None:
-    """(a)+(c) attributed orders non-terminal and links with unresolved execution.
+def _live_book_execution_inflight(
+    db: Any, *, account_id: str, strategy_id: str, items: List[InflightItem]
+) -> None:
+    """Fold linked trades across the live book, then apply each owner line once."""
+    with _guarded("live_book_execution_links"):
+        rows = db.execute(
+            text(
+                """
+                WITH quantities AS (
+                    SELECT otf.exchange, otf.tradingsymbol, otf.product,
+                           CASE WHEN otf.quantity > 0 THEN
+                               CASE UPPER(otf.transaction_type)
+                                   WHEN 'BUY' THEN otf.quantity
+                                   WHEN 'SELL' THEN -otf.quantity
+                               END
+                           END AS signed_quantity
+                    FROM public.worker_live_execution_links wl
+                    JOIN strategy_run_bindings b
+                      ON b.strategy_run_id = wl.strategy_run_id AND b.account_id = wl.account_id
+                    LEFT JOIN public.order_trade_fills otf
+                      ON otf.account_id = wl.account_id AND otf.trade_id = wl.trade_id
+                     AND otf.order_id = wl.broker_order_id
+                    WHERE b.account_id = :account_id AND b.strategy_id = :strategy_id
+                      AND b.execution_environment = 'live' AND wl.trade_id IS NOT NULL
+                    UNION ALL
+                    SELECT al.exchange, al.tradingsymbol, al.product, al.quantity_delta
+                    FROM strategy_attribution_adjustment_lines al
+                    JOIN strategy_attribution_adjustments a
+                      ON a.adjustment_id = al.adjustment_id AND a.account_id = al.account_id
+                    WHERE al.account_id = :account_id AND al.strategy_id = :strategy_id
+                      AND a.adjustment_kind = 'owner_reclassification'
+                )
+                SELECT exchange, tradingsymbol, product,
+                       CASE WHEN COUNT(*) = COUNT(signed_quantity) THEN SUM(signed_quantity) END
+                FROM quantities
+                GROUP BY exchange, tradingsymbol, product
+                """
+            ),
+            {"account_id": account_id, "strategy_id": strategy_id},
+        ).fetchall()
+    for exchange, symbol, product, net in rows:
+        if not all((exchange, symbol, product)):
+            net = None
+        if net != 0:
+            items.append(
+                InflightItem(
+                    "execution_link_unresolved",
+                    f"{exchange or ''}:{symbol or ''}:{product or ''}",
+                    {"exchange": exchange, "tradingsymbol": symbol, "product": product, "net_quantity": net},
+                )
+            )
 
-    Scoped to ONE bound run; the checks reuse the ``has_unresolved_execution_for_run``
-    logic exactly (trade-linked fills netting non-zero; an order link with a
-    missing or non-terminal ``order_state_projection`` row), generalized from a
-    boolean to the concrete items.
-    """
-    # (c-i) trade-linked fills whose net is non-zero: fills exist whose order
-    # lifecycle never resolved cleanly for this run.
+
+def _run_trade_inflight(db: Any, *, account_id: str, run_id: str, items: List[InflightItem]) -> None:
+    """Keep the per-run net check for non-live books."""
     with _guarded(f"execution_links:{run_id}"):
         net_row = db.execute(
             text(
@@ -211,19 +259,23 @@ def _run_execution_inflight(db: Any, *, account_id: str, run_id: str, items: Lis
             )
         )
 
-    # (a) order-level links whose broker outcome is missing or non-terminal.
+
+def _run_execution_inflight(
+    db: Any, *, account_id: str, run_id: str, live_strategy_id: Optional[str], items: List[InflightItem]
+) -> None:
+    """Linked orders whose broker outcome is missing or non-terminal."""
     with _guarded(f"order_state:{run_id}"):
         rows = db.execute(
             text(
                 """
-                SELECT wl.broker_order_id, COALESCE(osp.latest_status, '') AS latest_status
+                SELECT DISTINCT wl.broker_order_id, COALESCE(osp.latest_status, '') AS latest_status
                 FROM public.worker_live_execution_links wl
                 LEFT JOIN public.order_state_projection osp
                   ON osp.account_id = wl.account_id
                  AND osp.order_id = wl.broker_order_id
                 WHERE wl.strategy_run_id = :strategy_run_id
                   AND wl.account_id = :account_id
-                  AND wl.trade_id IS NULL
+                  AND (:live OR wl.trade_id IS NULL)
                   AND wl.broker_order_id IS NOT NULL
                   AND (
                     osp.order_id IS NULL
@@ -232,76 +284,66 @@ def _run_execution_inflight(db: Any, *, account_id: str, run_id: str, items: Lis
                   )
                 """
             ),
-            {"strategy_run_id": run_id, "account_id": account_id},
+            {"strategy_run_id": run_id, "account_id": account_id, "live": live_strategy_id is not None},
         ).fetchall()
-    for row in rows:
+    completed = _orders_completed_by_fills(
+        db, account_id=account_id, live_strategy_id=live_strategy_id,
+        statuses={str(row[0]): row[1] for row in rows},
+    )
+    for order_id, status in rows:
+        if str(order_id) in completed:
+            continue
         items.append(
             InflightItem(
                 "order_non_terminal",
-                f"{run_id}:{str(row[0])}",
-                {"latest_status": str(row[1] or "")},
+                f"{run_id}:{order_id}",
+                {"latest_status": str(status or "")},
             )
         )
 
 
-def _intent_inflight(db: Any, *, account_id: str, bound_run_ids: Set[str], items: List[InflightItem]) -> None:
+def _intent_inflight(
+    db: Any, *, account_id: str, bound_run_ids: Set[str], live_strategy_id: Optional[str],
+    items: List[InflightItem],
+) -> None:
     """(b) placed ``live_order_intents`` without a terminal broker outcome."""
     if not bound_run_ids:
         return
-    postgres = db.bind.dialect.name == "postgresql"
-    if postgres:
-        run_predicate = "li.strategy_run_id = ANY(:run_ids)"
-        params: Dict[str, Any] = {"account_id": account_id, "run_ids": sorted(bound_run_ids)}
-        statement = text(
-            f"""
-            SELECT li.intent_id, COALESCE(li.status, '') AS status,
-                   li.broker_order_id, COALESCE(osp.latest_status, '') AS latest_status
-            FROM public.live_order_intents li
-            LEFT JOIN public.order_state_projection osp
-              ON osp.account_id = li.account_id
-             AND osp.order_id = li.broker_order_id
-            WHERE li.account_id = :account_id
-              AND {run_predicate}
-              AND UPPER(COALESCE(li.status, '')) NOT IN ('FAILED')
-              AND (
-                li.broker_order_id IS NULL
-                OR osp.order_id IS NULL
-                OR UPPER(COALESCE(osp.latest_status, '')) NOT IN
-                   ('COMPLETE', 'CANCELLED', 'REJECTED', 'LAPSED')
-              )
-            """
-        )
-    else:
-        from sqlalchemy import bindparam
-
-        params = {"account_id": account_id}
-        statement = text(
-            """
-            SELECT li.intent_id, COALESCE(li.status, '') AS status,
-                   li.broker_order_id, COALESCE(osp.latest_status, '') AS latest_status
-            FROM public.live_order_intents li
-            LEFT JOIN public.order_state_projection osp
-              ON osp.account_id = li.account_id
-             AND osp.order_id = li.broker_order_id
-            WHERE li.account_id = :account_id
-              AND li.strategy_run_id IN :run_ids
-              AND UPPER(COALESCE(li.status, '')) NOT IN ('FAILED')
-              AND (
-                li.broker_order_id IS NULL
-                OR osp.order_id IS NULL
-                OR UPPER(COALESCE(osp.latest_status, '')) NOT IN
-                   ('COMPLETE', 'CANCELLED', 'REJECTED', 'LAPSED')
-              )
-            """
-        ).bindparams(bindparam("run_ids", value=sorted(bound_run_ids), expanding=True))
+    statement = text(
+        """
+        SELECT li.intent_id, COALESCE(li.status, '') AS status,
+               li.broker_order_id, COALESCE(osp.latest_status, '') AS latest_status
+        FROM public.live_order_intents li
+        LEFT JOIN public.order_state_projection osp
+          ON osp.account_id = li.account_id
+         AND osp.order_id = li.broker_order_id
+        WHERE li.account_id = :account_id
+          AND li.strategy_run_id IN :run_ids
+          AND UPPER(COALESCE(li.status, '')) NOT IN ('FAILED')
+          AND (
+            li.broker_order_id IS NULL
+            OR osp.order_id IS NULL
+            OR UPPER(COALESCE(osp.latest_status, '')) NOT IN
+               ('COMPLETE', 'CANCELLED', 'REJECTED', 'LAPSED')
+          )
+        """
+    ).bindparams(bindparam("run_ids", expanding=True))
     with _guarded("live_order_intents"):
-        rows = db.execute(statement, params).fetchall()
-    for row in rows:
+        rows = db.execute(
+            statement, {"account_id": account_id, "run_ids": sorted(bound_run_ids)}
+        ).fetchall()
+    completed = _orders_completed_by_fills(
+        db, account_id=account_id, live_strategy_id=live_strategy_id,
+        statuses={str(row[2]): row[3] for row in rows if row[2]},
+    )
+    for intent_id, status, order_id, latest_status in rows:
+        if order_id is not None and str(order_id) in completed:
+            continue
         items.append(
             InflightItem(
                 "intent_unresolved",
-                str(row[0]),
-                {"status": str(row[1] or ""), "latest_status": str(row[3] or "")},
+                str(intent_id),
+                {"status": str(status or ""), "latest_status": str(latest_status or "")},
             )
         )
 
@@ -360,6 +402,132 @@ def _reconciliation_inflight(
         )
 
 
+def _orders_completed_by_fills(
+    db: Any, *, account_id: str, live_strategy_id: Optional[str], statuses: Dict[str, str]
+) -> Set[str]:
+    """Prove a live order filled exactly its durable ordered quantity."""
+    order_ids = sorted(
+        order_id for order_id, status in statuses.items() if str(status or "").upper() != EXPIRED_EOD_DERIVED
+    )
+    if live_strategy_id is None or not order_ids:
+        return set()
+    params = {"account_id": account_id, "order_ids": order_ids}
+    with _guarded("order_trade_fills"):
+        rows = db.execute(
+            text(
+                """
+                SELECT order_id, exchange, tradingsymbol, product, UPPER(transaction_type),
+                       SUM(quantity), CASE WHEN COUNT(*) = COUNT(quantity) THEN MIN(quantity) END
+                FROM public.order_trade_fills
+                WHERE account_id = :account_id AND order_id IN :order_ids
+                GROUP BY order_id, exchange, tradingsymbol, product, UPPER(transaction_type)
+                """
+            ).bindparams(bindparam("order_ids", expanding=True)),
+            params,
+        ).fetchall()
+    fills = defaultdict(list)
+    for order_id, exchange, symbol, product, side, total, smallest_fill in rows:
+        fills[order_id].append((exchange, symbol, product, side, total, smallest_fill))
+    if not fills:
+        return set()
+
+    # Prefer broker-reported order size, which can reflect broker-side changes.
+    params["order_ids"] = sorted(fills)
+    with _guarded("canonical_order_events"):
+        rows = db.execute(
+            text(
+                """
+                SELECT order_id, exchange, tradingsymbol, product, UPPER(transaction_type), quantity
+                FROM (
+                    SELECT *, ROW_NUMBER() OVER (
+                        PARTITION BY order_id ORDER BY event_timestamp DESC, id DESC
+                    ) AS newest
+                    FROM public.canonical_order_events
+                    WHERE account_id = :account_id AND order_id IN :order_ids
+                ) orders
+                WHERE newest = 1
+                """
+            ).bindparams(bindparam("order_ids", expanding=True)),
+            params,
+        ).fetchall()
+    ordered = {order_id: (exchange, symbol, product, side, quantity)
+               for order_id, exchange, symbol, product, side, quantity in rows}
+    missing = sorted(fills.keys() - ordered.keys())
+    if missing:
+        ordered.update(
+            _submitted_order_quantities(
+                db, account_id=account_id, strategy_id=live_strategy_id, order_ids=missing,
+            )
+        )
+    completed = set()
+    for order_id, (exchange, symbol, product, side, quantity) in ordered.items():
+        if not all((exchange, symbol, product)) or side not in ("BUY", "SELL"):
+            continue
+        if type(quantity) is not int or quantity <= 0 or len(fills[order_id]) != 1:
+            continue
+        (fill,) = fills[order_id]
+        if fill[:-1] == (exchange, symbol, product, side, quantity) and (fill[-1] or 0) > 0:
+            completed.add(order_id)
+    return completed
+
+
+def _submitted_order_quantities(
+    db: Any, *, account_id: str, strategy_id: str, order_ids: List[str]
+) -> Dict[str, tuple[Any, Any, Any, Any, Any]]:
+    """A step's quantity belongs to a physical order only for an unsliced singleton."""
+    with _guarded("live_plan_submissions"):
+        rows = db.execute(
+            text(
+                """
+                SELECT broker_order_ids, delta_snapshot, detail
+                FROM public.live_plan_submissions
+                WHERE account_id = :account_id AND strategy_id = :strategy_id
+                  AND execution_environment = 'live' AND broker_order_ids ->> 0 IN :order_ids
+                """
+            ).bindparams(bindparam("order_ids", expanding=True)),
+            {"account_id": account_id, "strategy_id": strategy_id, "order_ids": order_ids},
+        ).fetchall()
+    candidates = defaultdict(list)
+    sqlite = db.bind.dialect.name == "sqlite"
+    for ids, delta, detail in rows:
+        if sqlite:
+            try:
+                ids, delta, detail = (json.loads(value) for value in (ids, delta, detail))
+            except (TypeError, ValueError):
+                continue
+        if not isinstance(ids, list) or not ids:
+            continue
+        candidates[str(ids[0])].append((ids, delta, detail))
+
+    ordered = {}
+    for order_id, submissions in candidates.items():
+        if len(submissions) != 1:
+            continue
+        ids, delta, detail = submissions[0]
+        if len(ids) != 1 or not isinstance(delta, dict) or not isinstance(detail, dict):
+            continue
+        spec = detail.get("step_spec")
+        if not isinstance(spec, dict):
+            continue
+        exchange = spec.get("broker_exchange") or spec.get("exchange")
+        if should_autoslice(exchange):
+            continue
+        side, quantity = delta.get("side"), delta.get("quantity")
+        if "released_quantity" in detail:
+            # MIS and roll release size can differ from the frozen snapshot.
+            attributed = detail.get("attributed_quantity")
+            if type(attributed) is not int or not attributed:
+                continue
+            side = "SELL" if attributed > 0 else "BUY"
+            quantity = detail["released_quantity"]
+        elif spec.get("release_rule") in ("mis_squareoff", "roll_close_released"):
+            continue
+        ordered[order_id] = (
+            exchange, spec.get("broker_symbol") or spec.get("tradingsymbol"), spec.get("product"), side, quantity
+        )
+    return ordered
+
+
 def _live_submission_inflight(
     db: Any,
     *,
@@ -392,11 +560,9 @@ def _live_submission_inflight(
     must block a quiet proof by default instead of silently counting as
     resolved.
 
-    The item NAMES the bound order ids that are not yet covered by an
-    authoritative terminal ``order_state_projection`` row, so "unresolved" is
-    actionable evidence rather than a bare state name. A ``withheld`` leg has no
-    orders to cover by construction - its unresolved work is the unreleased
-    dependency itself.
+    The item names the bound order ids without terminal order proof. A
+    ``withheld`` leg has no orders to cover by construction - its unresolved
+    work is the unreleased dependency itself.
     """
     inflight_states = (
         "pending",
@@ -408,8 +574,6 @@ def _live_submission_inflight(
         "uncertain",
         "repair_required",
     )
-    from sqlalchemy import bindparam as _bindparam
-
     with _guarded("live_plan_submissions"):
         rows = db.execute(
             text(
@@ -422,7 +586,7 @@ def _live_submission_inflight(
                   AND state IN :states
                 ORDER BY step_ref
                 """
-            ).bindparams(_bindparam("states", expanding=True)),
+            ).bindparams(bindparam("states", expanding=True)),
             {
                 "account_id": account_id,
                 "strategy_id": strategy_id,
@@ -434,7 +598,10 @@ def _live_submission_inflight(
         state = str(row[1])
         order_ids = _as_order_ids(row[3])
         uncovered = (
-            _uncovered_live_order_ids(db, account_id=account_id, order_ids=order_ids)
+            _uncovered_live_order_ids(
+                db, account_id=account_id, order_ids=order_ids,
+                live_strategy_id=strategy_id if execution_environment == "live" else None,
+            )
             if order_ids
             else []
         )
@@ -477,18 +644,17 @@ def _as_order_ids(value: Any) -> List[str]:
 
 
 def _uncovered_live_order_ids(
-    db: Any, *, account_id: str, order_ids: Sequence[str]
+    db: Any, *, account_id: str, order_ids: Sequence[str], live_strategy_id: Optional[str]
 ) -> List[str]:
-    """Bound live order ids with no authoritative TERMINAL status row yet.
+    """Bound order ids without a terminal broker status or exact fill proof.
 
     Fail closed: an unreadable source reports EVERY id as uncovered, because
     "could not read the evidence" is never "the order is resolved".
     """
     if not order_ids:
         return []
+    statuses = {str(order_id): "" for order_id in order_ids}
     try:
-        from sqlalchemy import bindparam as _bindparam
-
         rows = db.execute(
             text(
                 """
@@ -496,17 +662,20 @@ def _uncovered_live_order_ids(
                 FROM public.order_state_projection
                 WHERE account_id = :account_id AND order_id IN :order_ids
                 """
-            ).bindparams(_bindparam("order_ids", expanding=True)),
+            ).bindparams(bindparam("order_ids", expanding=True)),
             {"account_id": account_id, "order_ids": list(order_ids)},
         ).fetchall()
+        for order_id, status, terminal in rows:
+            if terminal and str(status or "").upper() in TERMINAL_ORDER_STATUSES:
+                statuses.pop(str(order_id), None)
+            else:
+                statuses[str(order_id)] = str(status or "")
+        completed = _orders_completed_by_fills(
+            db, account_id=account_id, live_strategy_id=live_strategy_id, statuses=statuses,
+        )
     except Exception:  # noqa: BLE001 - unreadable evidence is not "resolved"
         return sorted({str(value) for value in order_ids})
-    terminal = {
-        str(row[0])
-        for row in rows
-        if bool(row[2]) and str(row[1] or "").upper() in TERMINAL_ORDER_STATUSES
-    }
-    return sorted({str(value) for value in order_ids if str(value) not in terminal})
+    return sorted(statuses.keys() - completed)
 
 
 def _live_execution_inflight(
@@ -583,9 +752,20 @@ def enumerate_inflight_work(
     bound = _bound_run_ids(
         db, account_id=account_id, strategy_id=strategy_id, execution_environment=execution_environment
     )
+    live_strategy_id = strategy_id if execution_environment == "live" else None
+    if live_strategy_id is not None:
+        _live_book_execution_inflight(
+            db, account_id=account_id, strategy_id=live_strategy_id, items=items,
+        )
     for run_id in sorted(bound):
-        _run_execution_inflight(db, account_id=account_id, run_id=run_id, items=items)
-    _intent_inflight(db, account_id=account_id, bound_run_ids=bound, items=items)
+        if live_strategy_id is None:
+            _run_trade_inflight(db, account_id=account_id, run_id=run_id, items=items)
+        _run_execution_inflight(
+            db, account_id=account_id, run_id=run_id, live_strategy_id=live_strategy_id, items=items,
+        )
+    _intent_inflight(
+        db, account_id=account_id, bound_run_ids=bound, live_strategy_id=live_strategy_id, items=items,
+    )
     _reconciliation_inflight(
         db,
         account_id=account_id,

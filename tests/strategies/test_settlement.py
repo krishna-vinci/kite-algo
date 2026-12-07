@@ -64,8 +64,18 @@ class SettlementTestCase(unittest.TestCase):
                 """
                 CREATE TABLE public.order_state_projection (
                     account_id TEXT NOT NULL, order_id TEXT NOT NULL,
-                    latest_status TEXT, updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                    latest_status TEXT, terminal BOOLEAN NOT NULL DEFAULT FALSE,
+                    updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
                     PRIMARY KEY (account_id, order_id)
+                )
+                """
+            )
+            cursor.execute(
+                """
+                CREATE TABLE public.canonical_order_events (
+                    id INTEGER PRIMARY KEY, account_id TEXT NOT NULL, order_id TEXT NOT NULL,
+                    event_timestamp TEXT NOT NULL, exchange TEXT, tradingsymbol TEXT,
+                    product TEXT, transaction_type TEXT, quantity INTEGER
                 )
                 """
             )
@@ -666,15 +676,17 @@ class InflightEnumerationTests(SettlementTestCase):
         self._fill("T-1", side="BUY", qty=100)
         self._fill("T-2", order_id="OID-2", side="SELL", qty=40)
         self._order_link("OID-2", trade_id="T-2")
-        self.assertIn(("execution_link_unresolved", "run-1"), self._enumerate())
+        self.assertIn(("execution_link_unresolved", "NSE:RELIANCE:CNC"), self._enumerate())
 
     def test_balanced_trade_links_are_not_in_flight(self):
         self._bind("run-1")
         self._order_link("OID-1", trade_id="T-1")
         self._fill("T-1", side="BUY", qty=100)
-        self._fill("T-2", order_id="OID-1", side="SELL", qty=100)
+        self._fill("T-2", order_id="OID-2", side="SELL", qty=100)
         self._order_link("OID-2", trade_id="T-2")
-        self.assertNotIn(("execution_link_unresolved", "run-1"), self._enumerate())
+        self._order_state("OID-1", "COMPLETE")
+        self._order_state("OID-2", "COMPLETE")
+        self.assertEqual(self._enumerate(), set())
 
     def test_non_aligned_reconciliation_coordinate_of_the_book_is_in_flight(self):
         self._bind("run-1")
