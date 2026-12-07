@@ -108,11 +108,12 @@ plans.
 | 02:00 | fundamentals |
 | 05:45 | exchange calendar |
 | 06:30 | index refresh check (runs monthly) |
-| 07:00 | instruments |
 | 08:00 | token refresh, retried every 30 s |
+| 08:20 | instruments |
 | 16:00 | daily candle finalisation |
 
-Sources: `schedulers.py:50-320`, `broker_api.py:1079`, `daily_candle_finalization.py:346`.
+Sources: `backend/app/schedulers.py:50-320`, `backend/broker_api/broker_api.py:1045-1055`,
+`backend/broker_api/market/daily_candle_finalization.py:346`.
 
 **Runtime efficiency (finance-app):** Rare-path heavy libraries stay lazy (`mibian` and the fundamentals/pandas
 chain), while the tick and option-snapshot JSON paths use `orjson` through `backend/shared/fastjson.py`.
@@ -137,6 +138,16 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   `SharedTickFanout` and one Redis `market:ticks` reader (`backend/workflows/runtime.py`).
 - **Candles: EXISTS.** `backend/broker_api/market/candle_aggregator.py` consumes ticks and writes
   `candle:{token}:{interval}:current|latest`, then publishes `realtime_candles:*` (`:242,365-415`).
+- **Instrument refresh: EXISTS.** The catalog compares each exchange's payload with the identities from its
+  last accepted snapshot that are still unexpired on the current IST date, including undated listings.
+  The coverage floor applies to both the payload size and identity overlap. A retained exchange keeps its
+  original accepted timestamp and count, even when other exchanges advance the published generation.
+  Acceptance marks missing contracts expired or retired and keeps the rows
+  (`backend/broker_api/instruments/catalog.py:436-521,581-590,758-768,1000-1010`).
+  After two consecutive trading days on retained data, the publisher schedules one owner alert per exchange
+  per trading day, including on failed refresh attempts. Alerts require verified calendar coverage. NSE, BSE,
+  NFO and BFO use NSE/CM, and MCX uses MCX/COM
+  (`backend/broker_api/instruments/catalog.py:548-558,592-632`, `backend/strategies/market_session.py:59-75`).
 - **Option chain and Greeks: EXISTS, hybrid always-on/on-demand lifecycle.**
   - An `OptionsSession` per underlying recomputes on its contract ticks at least every configured minimum interval
     (default **1 s**), with the configured cadence (default **5 s**) as the ceiling. Tick-driven computation can be

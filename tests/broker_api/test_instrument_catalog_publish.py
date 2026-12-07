@@ -119,16 +119,23 @@ def stage_recorder(monkeypatch):
 
 
 def _full_results(*, previous_published=True, prev_sources=(("NSE", 2, G1), ("MCX", 1, G1))):
-    prev = [
-        (G1, PUBLISHED_AT),
+    sources = [
+        (ex, {"source_generation": gen, "record_count": n, "observed_at": PUBLISHED_AT.isoformat()})
+        for ex, n, gen in prev_sources
     ] if previous_published else []
-    sources = [(ex, n, gen, PUBLISHED_AT) for (ex, n, gen) in prev_sources]
+    nse_rows = [_record(), _record(token=738562, symbol="TCS")]
+    baseline = [
+        (normalize_broker_record(row, source_exchange="NSE")["identity_key"],)
+        for row in nse_rows
+    ]
+    nse_count = next((n for ex, n, _ in prev_sources if ex == "NSE"), 0)
+    baseline.extend((f"identity-{i}",) for i in range(len(baseline), nse_count))
     return {
         "SELECT pg_advisory_xact_lock (%s)": [(True,)],
-        "SELECT id, published_at FROM public.instrument_catalog_generations WHERE status IN ('published', 'degraded') AND published_at IS NOT NULL ORDER BY published_at DESC, created_at DESC LIMIT 1": prev,
-        "SELECT r.exchange, COUNT(*) AS record_count, MAX(r.current_generation_id::text) AS source_generation, MAX(g.published_at) AS observed_at FROM public.instrument_catalog_records r JOIN public.instrument_catalog_generations g ON g.id = r.current_generation_id WHERE r.current_generation_id = %s AND r.lifecycle_status <> 'retired' GROUP BY r.exchange": sources,
+        " ".join(catalog_module._LAST_ACCEPTANCE_SQL.format(as_of="'infinity'::timestamptz").split()): sources,
+        "SELECT identity_key FROM public.instrument_catalog_staging WHERE generation_id = %s AND source_exchange = %s AND (expiry IS NULL OR expiry >= %s)": baseline,
         "INSERT INTO public.instrument_catalog_generations (status, requested_exchanges, validation_summary) VALUES ('staging', %s, %s) RETURNING id": [(G2,)],
-        "INSERT INTO public.instrument_catalog_generations (status, requested_exchanges, retained_exchanges, validation_summary, completed_at) VALUES ('failed', %s, %s, %s, NOW()) RETURNING id": [(G2,)],
+        "INSERT INTO public.instrument_catalog_generations (status, requested_exchanges, retained_exchanges, validation_summary, exchange_sources, completed_at) VALUES ('failed', %s, %s, %s, %s, NOW()) RETURNING id": [(G2,)],
         "SELECT instrument_id, identity_key FROM public.instrument_catalog_records WHERE public_key = %s FOR UPDATE": [],
         "SELECT instrument_id FROM public.instrument_catalog_records WHERE identity_key = %s FOR UPDATE": [],
         "INSERT INTO public.instrument_catalog_records (identity_key, public_key, exchange, segment, tradingsymbol, name, instrument_type, underlying, option_type, expiry, strike, tick_size, lot_size, lifecycle_status, current_generation_id) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CASE WHEN %s IS NOT NULL AND %s < CURRENT_DATE THEN 'expired' ELSE 'active' END, %s) RETURNING instrument_id": [(IID,)],
@@ -164,7 +171,7 @@ def test_c3_scoped_refresh_bumps_untouched_exchanges_to_new_generation(stage_rec
     assert exchange_sources["NSE"]["state"] == "accepted"
     assert exchange_sources["MCX"]["state"] == "retained"
     assert exchange_sources["MCX"]["source_generation"] == G1
-    assert exchange_sources["MCX"]["observed_at"] is not None
+    assert exchange_sources["MCX"]["observed_at"] == PUBLISHED_AT.isoformat()
 
 
 def test_c3_scoped_refresh_single_generation_with_zero_previous(stage_recorder):
