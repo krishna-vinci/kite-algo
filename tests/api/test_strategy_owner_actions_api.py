@@ -2837,6 +2837,8 @@ async def test_flatten_still_refuses_for_a_never_submitted_but_still_queued_plan
     ("releasing", "pending", False), ("releasing", "failed", False),
 ])
 async def test_live_flatten_fences_hosted_release_leftovers(session_factory, monkeypatch, claim_state, intent_status, proof):
+    from backend.api.services.owner_actions import OwnerActionsService
+
     live_account = "kite:liveuser"
     monkeypatch.setenv("HOSTED_STRATEGY_ACCOUNT_SCOPES", live_account)
     async with _client(session_factory, monkeypatch) as client:
@@ -2864,6 +2866,10 @@ async def test_live_flatten_fences_hosted_release_leftovers(session_factory, mon
         if intent_status is None or proof:
             assert claim.state == "rejected" and claim.detail["not_sent"] is True
             assert _flatten_item(response.json(), "nonoption_reduction")
+            service = OwnerActionsService(session_factory=session_factory, repository=None)
+            step = {"plan_id": "released-plan", "step_no": 1}
+            scope = {"account_id": live_account, "strategy_id": strategy_id, "execution_environment": "live"}
+            assert service._without_resolved_submissions(scope, [step, {**step, "step_no": 2}]) == [{**step, "step_no": 2}]
         else:
             assert claim.state == "releasing"
             assert any(item["reason_code"] == "FLATTEN_RELEASE_SETTLING" for item in response.json()["items"])

@@ -1359,8 +1359,9 @@ async def test_account_close_keeps_stop_when_first_strategy_book_is_unreadable(c
 async def test_account_close_settles_unsettled_claim_before_sizing(context, monkeypatch):
     closer = account_close(context)
     preview = await closer.preview("owner")
-    unsettled = Mock(side_effect=[True, False, False])
-    monkeypatch.setattr(closer.store, "unsettled", unsettled)
+    answers = iter([True])
+    monkeypatch.setattr(closer.store, "unsettled", lambda *args, retired=None, **kwargs:
+                        False if retired else next(answers, False))
     sync = AsyncMock(wraps=closer.executor._sync)
     monkeypatch.setattr(closer.executor, "_sync", sync)
     result = await closer.start("owner", preview["confirm_token"], "Close")
