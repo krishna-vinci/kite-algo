@@ -3296,6 +3296,22 @@ class OwnerActionsService:
             detail=detail,
         )
 
+    def _without_resolved_submissions(self, scope, steps):
+        """The submission row is authoritative; the plan trail can miss its terminal event."""
+        try:
+            with self.session_factory() as session:
+                resolved = {(str(plan_id), int(step_no)) for plan_id, step_no in session.execute(
+                    select(LivePlanSubmission.plan_id, LivePlanSubmission.step_no).where(
+                        LivePlanSubmission.account_id == scope["account_id"],
+                        LivePlanSubmission.strategy_id == scope["strategy_id"],
+                        LivePlanSubmission.execution_environment == "live",
+                        LivePlanSubmission.state.in_(("filled", "rejected", "no_op", "residual_abandoned")),
+                    )
+                )}
+        except Exception:  # noqa: BLE001 - unreadable evidence resolves nothing
+            return steps
+        return [step for step in steps if (str(step["plan_id"]), int(step["step_no"])) not in resolved]
+
     def _done_conditions(self, scope: Mapping[str, Any]) -> Dict[str, Any]:
         """§3's done conditions, each with its own evidence.
 
@@ -3314,6 +3330,8 @@ class OwnerActionsService:
             "evidence": {"eligible": len(eligible)},
         }
         outstanding = self._outstanding_plan_steps(scope)
+        if outstanding and scope["execution_environment"] == "live":
+            outstanding = self._without_resolved_submissions(scope, outstanding)
         live_claims: Optional[List[Dict[str, Any]]] = None
         try:
             with self.session_factory() as session:
