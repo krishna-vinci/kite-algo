@@ -172,7 +172,7 @@ const ERROR_COPY: Record<string, string> = {
     "This is staged protective exit work; it resolves through the protective exit, not this disposition.",
   FLATTEN_EVALUATION_ACTIVE: "An active evaluation could not be proven stopped, so flatten was refused.",
   FLATTEN_LIVE_NONOPTION_UNSUPPORTED:
-    "Live flatten for non-option positions is not supported yet; option work already completed is still reported as done.",
+    "This earlier attempt could not close live shares or futures. A new Flatten can close them.",
   DEAD_SUBMISSION_UNRESOLVED:
     "This strategy has unanswered submissions that must be resolved before flatten can proceed. Resolve each listed step, then resume.",
   FLATTEN_OPERATION_NONE: "No flatten operation has been started for this strategy yet.",
@@ -620,9 +620,13 @@ export function flattenItemLabel(item: FlattenManifestItem): string {
       return runId ? `Option run ${runId}` : "Option structure";
     }
     case "nonoption_reduction": {
+      const book = detail.book;
+      const symbol = book && typeof book === "object" && "tradingsymbol" in book &&
+        typeof book.tradingsymbol === "string" ? book.tradingsymbol : null;
       const instrumentId = typeof detail.instrument_id === "string" ? detail.instrument_id : null;
       const product = typeof detail.product === "string" ? detail.product : null;
-      return instrumentId ? `${instrumentId}${product ? ` (${product})` : ""}` : "Position";
+      const name = symbol ?? instrumentId;
+      return name ? `${name}${product ? ` (${product})` : ""}` : "Position";
     }
     default:
       return item.key;

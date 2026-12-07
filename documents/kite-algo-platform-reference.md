@@ -347,9 +347,15 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   - A params form generated from the schema (`hosted-params-editor.tsx`).
   - The detail page has: new version, run now, an authorization panel (mode, grants, admission policy), an
     execution-requests panel with approve and reject, a schedule panel and an options panel.
-    - The options panel covers runs, repair, exit, cancel-pending, flatten and stop (`hosted-options-panel.tsx`).
+    - The options panel covers runs, repair, exit, cancel-pending, flatten and stop. Flatten displays the
+      remaining quantities and reasons returned for books and option legs (`hosted-options-panel.tsx`).
   - The job detail page shows stop, logs (streamed live by the runner; the page polls every 5 s and can read
     incrementally by `after_seq`), notifications and reconciliation.
+- **Safety page.** The owner uses `/safety` to review an account close, start the kill switch, and resolve
+  orders with unknown results or a short autoslice. The page reads readiness and discovers running work
+  from the server. It refreshes the progress of running operations every two seconds and shows the remaining
+  positions the server can identify (`frontend-next/features/platform/components/safety-page.tsx`,
+  `frontend-next/features/platform/hooks/use-safety-queries.ts`).
 
 ### 4.3 Runtime (supervisor)
 

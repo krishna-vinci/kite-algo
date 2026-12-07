@@ -1194,12 +1194,17 @@ function FlattenManifestTable({ items }: Readonly<{ items: FlattenManifestItem[]
           <TableHead>Item</TableHead>
           <TableHead>Kind</TableHead>
           <TableHead>State</TableHead>
-          <TableHead>Reason</TableHead>
+          <TableHead>Quantity left and reason</TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>
         {items.map((item) => {
           const reasonCode = flattenItemReasonCode(item);
+          const detail = item.detail ?? {};
+          const quantity = "quantity_left" in detail ? detail.quantity_left
+            : item.kind === "nonoption_reduction" ? detail.remaining_quantity : undefined;
+          const reason = typeof detail.reason === "string" && detail.reason ? detail.reason : null;
+          const legs = Array.isArray(detail.stage_items) ? (detail.stage_items as Record<string, unknown>[]) : [];
           return (
             <TableRow key={item.key} data-testid="flatten-manifest-row">
               <TableCell className="text-sm">
@@ -1216,15 +1221,27 @@ function FlattenManifestTable({ items }: Readonly<{ items: FlattenManifestItem[]
                   {flattenItemStateLabel(item.state)}
                 </span>
               </TableCell>
-              <TableCell className="text-xs text-muted-foreground">
+              <TableCell className="min-w-36 whitespace-normal text-xs text-muted-foreground">
+                {quantity === null || typeof quantity === "number"
+                  ? <p>Quantity left: {quantity ?? "Unknown"}</p> : null}
                 {item.state === "blocked" ? (
                   <div className="flex flex-col gap-1" data-testid={`flatten-item-blocked-${item.key}`}>
-                    <span>{reasonCode ? withRefusalCopy(reasonCode) : "Blocked."}</span>
+                    <span>{reason ?? (reasonCode ? withRefusalCopy(reasonCode) : "Blocked.")}</span>
                     {blockedItemGuidance(item)}
                   </div>
-                ) : (
-                  "—"
+                ) : reason && <p>{reason}</p>}
+                {legs.length > 0 && (
+                  <ul className="space-y-1">
+                    {legs.map((leg, index) => typeof leg?.tradingsymbol === "string" && (
+                      <li key={`${leg.tradingsymbol}:${index}`} className="break-words">
+                        <span className="font-medium">{leg.tradingsymbol}</span>
+                        {typeof leg.quantity_left === "number" ? ` · ${leg.quantity_left} left` : " · Quantity left unknown"}
+                        {typeof leg.reason === "string" && leg.reason && <span className="block">{leg.reason}</span>}
+                      </li>
+                    ))}
+                  </ul>
                 )}
+                {quantity === undefined && !reason && item.state !== "blocked" && !legs.length && "—"}
               </TableCell>
             </TableRow>
           );

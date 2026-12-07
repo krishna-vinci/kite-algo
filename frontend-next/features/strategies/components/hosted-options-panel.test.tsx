@@ -602,7 +602,24 @@ describe("hosted options panel: flatten (B2.6b S3)", () => {
           key: "option_exit:opt_run_1",
           state: "blocked",
           reason_code: "OPTION_RUN_EVIDENCE_AMBIGUOUS",
-          detail: { option_run_id: "opt_run_1", rejection_reason: "OPTION_RUN_EVIDENCE_AMBIGUOUS" },
+          detail: {
+            option_run_id: "opt_run_1",
+            rejection_reason: "OPTION_RUN_EVIDENCE_AMBIGUOUS",
+            stage_items: [
+              { tradingsymbol: "NIFTY26NOV22500CE", quantity_left: 25, reason: "The short option must close first." },
+            ],
+          },
+        },
+        {
+          kind: "nonoption_reduction",
+          key: "reduction:NSE:ITC:MIS",
+          state: "in_progress",
+          detail: {
+            book: { tradingsymbol: "ITC" },
+            product: "MIS",
+            quantity_left: 4,
+            reason: "Checking this book and its orders.",
+          },
         },
         {
           kind: "cancel_pending",
@@ -624,6 +641,11 @@ describe("hosted options panel: flatten (B2.6b S3)", () => {
     // Label is derived from kind + detail, not a server-sent label field.
     expect(await screen.findByText("Option run opt_run_1")).toBeInTheDocument();
     expect(screen.getByText("Pending entry plan-entry step 1")).toBeInTheDocument();
+    expect(screen.getByText("ITC (MIS)")).toBeVisible();
+    expect(screen.getByText("Quantity left: 4")).toBeVisible();
+    expect(screen.getByText("Checking this book and its orders.")).toBeVisible();
+    expect(screen.getByText("NIFTY26NOV22500CE").parentElement).toHaveTextContent("25 left");
+    expect(screen.getByText("The short option must close first.")).toBeVisible();
 
     const blocked = screen.getByTestId("flatten-item-blocked-option_exit:opt_run_1");
     expect(blocked).toHaveTextContent(/cannot read this run's own fills/i);

@@ -63,3 +63,94 @@ export type PlatformStatus = {
   strategy_runner: { state: PlatformComponentState; last_seen_age_s: number | null };
   live: { enabled: boolean; lanes_open: string[] };
 };
+export type TradingReadiness = {
+  entry_open: boolean;
+};
+
+export type SafetyPosition = {
+  symbol: string;
+  exchange: string;
+  product: string;
+  quantity_left: number | null;
+};
+
+export type AccountCloseOrder = {
+  order_id: string;
+  transaction_type: string | null;
+  order_type: string | null;
+  pending_quantity: number | null;
+};
+
+export type AccountClosePreviewRow = {
+  tradingsymbol: string;
+  exchange: string;
+  product: string;
+  quantity_at_start: number;
+  phase: number;
+  state: string;
+  code: string;
+  orders: AccountCloseOrder[];
+};
+
+export type AccountCloseGtt = {
+  id: number | string;
+  status: string;
+  condition?: { tradingsymbol?: string };
+};
+
+export type AccountClosePreview = {
+  confirm_token: string;
+  rows: AccountClosePreviewRow[];
+  gtts: AccountCloseGtt[];
+  gtt_warning: string;
+};
+
+export type AccountCloseAccepted = {
+  operation_id: string;
+  state: string;
+};
+
+export type AccountCloseStatus = AccountCloseAccepted & {
+  complete: boolean;
+  rows: (SafetyPosition & {
+    quantity_at_start: number;
+    state: string;
+    reason: string;
+    reason_code: string | null;
+  })[];
+  reason: string | null;
+  gtt_warning: string;
+};
+
+export type KillSwitchStatus = {
+  operation_id: string;
+  status: string;
+  live_state?: string;
+  account_close: (Partial<AccountCloseStatus> & {
+    error?: string;
+    remaining?: {
+      positions: SafetyPosition[];
+      orders: { symbol: string; order_id: string }[];
+      unsettled: boolean;
+    };
+  }) | null;
+  strategies: { execution_environment: string; status: string }[];
+};
+
+export type WriteClaim = {
+  claim_id: string;
+  tradingsymbol: string;
+  product: string;
+  exchange: string;
+  side: "BUY" | "SELL";
+  quantity: number;
+  age_seconds: number;
+  state: string;
+  reconcile_reason: string | null;
+};
+
+export type WriteClaimResolution = {
+  outcome: "never_created" | "accepted_children_only";
+  reason: string;
+  evidence: string;
+};

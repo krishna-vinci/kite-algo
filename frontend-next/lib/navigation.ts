@@ -12,5 +12,6 @@ export const navigation: NavigationItem[] = [
   { label: "Strategies", short: "S", href: "/strategies", description: "live paper and operator controls" },
   { label: "Options", short: "O", href: "/options", description: "chain, analytics and payoff builder" },
   { label: "Journal", short: "J", href: "/journal", description: "review and analytics" },
+  { label: "Safety", short: "S", href: "/safety", description: "account close and kill switch" },
   { label: "Settings", short: "⚙", href: "/settings", description: "defaults and sessions" },
 ];

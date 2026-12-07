@@ -148,6 +148,18 @@ describe("secondary reference pages", () => {
     expect(screen.getByRole("heading", { name: /index baselines/i })).toBeInTheDocument();
   });
 
+  it("opens the Live trading tab from the Safety page link", () => {
+    const previousUrl = window.location.pathname + window.location.search;
+    window.history.replaceState({}, "", "/settings?tab=live-trading");
+    try {
+      renderWithQueryClient(<SettingsPage />);
+      expect(screen.getByRole("tab", { name: "Live trading" })).toHaveAttribute("aria-selected", "true");
+      expect(screen.getByRole("tabpanel", { name: "Live trading" })).toBeVisible();
+    } finally {
+      window.history.replaceState({}, "", previousUrl);
+    }
+  });
+
   it("switches to the APIs tab and shows the placeholder panel", async () => {
     const user = userEvent.setup();
     renderWithQueryClient(<SettingsPage />);

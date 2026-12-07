@@ -1,6 +1,7 @@
 "use client";
 
 import { useRef, useState } from "react";
+import { useSearchParams } from "next/navigation";
 import { AlgoWorkerAccessPanel } from "@/components/settings/algo-worker-access-panel";
 import { IndexBaselinesPanel } from "@/components/settings/index-baselines-panel";
 import { LiveTradingPanel } from "@/components/settings/live-trading-panel";
@@ -52,7 +53,10 @@ const TABS: { id: TabId; label: string; description: string }[] = [
 // ---------------------------------------------------------------------------
 
 export default function SettingsPage() {
-  const [activeTab, setActiveTab] = useState<TabId>("reference-data");
+  const searchParams = useSearchParams();
+  const [activeTab, setActiveTab] = useState<TabId>(() =>
+    TABS.find((tab) => tab.id === searchParams.get("tab"))?.id ?? "reference-data",
+  );
   const tabRefs = useRef<Record<TabId, HTMLButtonElement | null>>({
     "reference-data": null,
     "worker-access": null,

@@ -55,7 +55,7 @@ describe("AppShell", () => {
     expect(screen.getByRole("heading", { name: "Strategies" })).toBeInTheDocument();
   });
 
-  it("includes Journal in the navigation rail", () => {
+  it("includes Journal and Safety in the navigation rail", () => {
     renderWithQueryClient(
       <AppShell navigation={navigation} activeHref="/dashboard">
         <div>content</div>
@@ -65,6 +65,7 @@ describe("AppShell", () => {
     const journalLink = screen.getByTitle("Journal");
     expect(journalLink).toBeInTheDocument();
     expect(journalLink).toHaveAttribute("href", "/journal");
+    expect(screen.getByRole("link", { name: "Safety" })).toHaveAttribute("href", "/safety");
   });
 
   it("does not render trading dock on journal workspace", () => {
