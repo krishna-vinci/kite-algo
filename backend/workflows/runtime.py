@@ -1319,13 +1319,13 @@ class EvaluationWorker:
 
     async def run(self) -> None:
         """Run until cancelled; SIGTERM handling lives in the entrypoint."""
-        await self.start()
-        self._bg_tasks = [
-            asyncio.create_task(self._refresh_loop(), name="subscription-refresh"),
-            asyncio.create_task(self._renewal_loop(), name="ownership-renewal"),
-            asyncio.create_task(self._health_loop(), name="health-reporter"),
-        ]
         try:
+            await self.start()
+            self._bg_tasks = [
+                asyncio.create_task(self._refresh_loop(), name="subscription-refresh"),
+                asyncio.create_task(self._renewal_loop(), name="ownership-renewal"),
+                asyncio.create_task(self._health_loop(), name="health-reporter"),
+            ]
             while self._running:
                 progressed = await self.poll_once()
                 if not progressed:

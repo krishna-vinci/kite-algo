@@ -142,6 +142,10 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   original accepted timestamp and count, even when other exchanges advance the published generation.
   Acceptance marks missing contracts expired or retired and keeps the rows
   (`backend/broker_api/instruments/catalog.py:436-521,581-590,758-768,1000-1010`).
+  The scheduled and manual job downloads, publishes, upserts the legacy instrument table, and backfills on
+  a worker thread. Its PostgreSQL lock spans the job through Go's cache reload acknowledgement. The API
+  returns HTTP 409 while it is running, and a cancelled caller leaves the worker to finish with its own
+  connections (`backend/broker_api/broker_api.py:318-432`).
   After two consecutive trading days on retained data, the publisher schedules one owner alert per exchange
   per trading day, including on failed refresh attempts. Alerts require verified calendar coverage. NSE, BSE,
   NFO and BFO use NSE/CM, and MCX uses MCX/COM
@@ -694,7 +698,10 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 - **Alerts and workflows: EXISTS** (`backend/workflows`).
   - They run inside finance-app by default (`ALERTS_EMBEDDED=true`) and share its SQLAlchemy engine and tick bus.
     The standalone worker remains available through the `alerts-standalone` Compose profile. Both modes contend
-    for the same refreshed Redis lease `alerts:engine:owner`, so evaluation and delivery cannot overlap.
+    for the same refreshed Redis lease `alerts:engine:owner`. A PostgreSQL session lock blocks takeover while
+    the previous engine drains. On lease loss, the embedded engine stops its components, alerts the owner, backs
+    off, and waits to acquire ownership again. The standalone engine exits with an error after lease loss
+    (`backend/workflows/worker_entry.py:436-560,1244-1357`, `backend/app/bootstrap.py:1014-1021`).
   - Component crashes restart with 1–60 s exponential back-off; five crashes in ten minutes stop that component
     and alert the owner. Finance-app publishes one-minute event-loop lag p50/p99 and pauses only screeners for ten
     minutes when sustained lag coincides with an alerts evaluation/screener run.

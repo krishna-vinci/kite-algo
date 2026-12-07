@@ -434,9 +434,10 @@ class AlertsComponents:
 
 
 class AlertsEngineOwnerLock:
-    """Redis lease preventing embedded and standalone alert engines overlapping."""
+    """Redis lease and a PostgreSQL guard held until the engine drains."""
 
     KEY = "alerts:engine:owner"
+    DATABASE_LOCK_KEY = 700100202
 
     def __init__(
         self,
@@ -445,17 +446,53 @@ class AlertsEngineOwnerLock:
         ttl_s: int = 30,
         refresh_s: float = 10.0,
         token: Optional[str] = None,
+        engine: Any = None,
     ) -> None:
         self.redis = redis_client
         self.ttl_s = max(3, int(ttl_s))
         self.refresh_s = max(1.0, float(refresh_s))
         self.token = token or str(uuid.uuid4())
         self.lost_reason: Optional[str] = None
+        self.engine = engine
+        self._owner_connection = None
 
     async def acquire(self) -> bool:
-        return bool(
-            await self.redis.set(self.KEY, self.token, nx=True, ex=self.ttl_s)
-        )
+        if self._owner_connection is not None:
+            return False
+        if self.engine is not None:
+            from backend.shared.advisory_lock import try_session_lock
+
+            # A Redis TTL can expire before the previous engine has observed
+            # the loss and drained. The database session spans that gap.
+            claim = asyncio.create_task(asyncio.to_thread(
+                try_session_lock, self.engine, self.DATABASE_LOCK_KEY,
+            ))
+            try:
+                self._owner_connection = await asyncio.shield(claim)
+            except asyncio.CancelledError:
+                connection = await claim
+                if connection is not None:
+                    connection.close()
+                raise
+            if self._owner_connection is None:
+                return False
+        acquired = False
+        try:
+            acquired = bool(await asyncio.wait_for(
+                self.redis.set(self.KEY, self.token, nx=True, ex=self.ttl_s),
+                timeout=self.refresh_s,
+            ))
+            if acquired:
+                self.lost_reason = None
+            return acquired
+        finally:
+            if not acquired:
+                self._release_database_lock()
+
+    def _release_database_lock(self) -> None:
+        if self._owner_connection is not None:
+            self._owner_connection.close()
+            self._owner_connection = None
 
     async def wait_acquire(self, stop: asyncio.Event, retry_s: float = 5.0) -> bool:
         """Retry until the lease is ours or ``stop`` is set.
@@ -489,13 +526,19 @@ class AlertsEngineOwnerLock:
         return bool(result)
 
     async def release(self) -> None:
-        await self.redis.eval(
-            "if redis.call('get', KEYS[1]) == ARGV[1] then "
-            "return redis.call('del', KEYS[1]) else return 0 end",
-            1,
-            self.KEY,
-            self.token,
-        )
+        try:
+            await asyncio.wait_for(
+                self.redis.eval(
+                    "if redis.call('get', KEYS[1]) == ARGV[1] then "
+                    "return redis.call('del', KEYS[1]) else return 0 end",
+                    1,
+                    self.KEY,
+                    self.token,
+                ),
+                timeout=self.refresh_s,
+            )
+        finally:
+            self._release_database_lock()
 
     async def keepalive(self, stop: asyncio.Event) -> None:
         while not stop.is_set():
@@ -505,7 +548,7 @@ class AlertsEngineOwnerLock:
             except asyncio.TimeoutError:
                 pass
             try:
-                if not await self.refresh():
+                if not await asyncio.wait_for(self.refresh(), timeout=self.refresh_s):
                     self.lost_reason = "owner lock lost"
                     logger.error("alerts engine owner lock lost; stopping components")
                     stop.set()
@@ -1185,7 +1228,9 @@ async def build_alerts_components(
         engine=engine,
         owns_engine=owns_engine,
         redis_client=redis_client,
-        owner_lock=AlertsEngineOwnerLock(redis_client),
+        owner_lock=AlertsEngineOwnerLock(
+            redis_client, engine=engine if engine.dialect.name == "postgresql" else None,
+        ),
         start_owner=sync_market_runtime_snapshot,
         release_owner=release_runtime_owner,
         stats_extras=_stats_extras,
@@ -1193,79 +1238,99 @@ async def build_alerts_components(
     )
 
 
+OWNER_LOCK_RECOVERY_BACKOFF_S = 5.0
+
+
 async def run_alerts(components: AlertsComponents, stop: asyncio.Event) -> list:
-    """Run assembled components under lock and crash-isolating supervision."""
+    """Run one ownership cycle at a time, retrying lost leases in the app."""
     set_component_status = None
     if components.embedded:
-        from backend.app.monitor import set_component_status as _set_component_status
-
-        set_component_status = _set_component_status
-
-    try:
-        acquired = await components.owner_lock.acquire()
-    except Exception as exc:
-        logger.error("alerts engine owner lock unavailable", exc_info=True)
-        if set_component_status is not None:
-            set_component_status("alerts", "degraded", detail=str(exc))
-        await components.release_owner()
-        if components.owns_engine:
-            components.engine.dispose()
-        return [("engine-lock", f"{type(exc).__name__}: {exc}")]
-    if not acquired:
-        detail = "alerts engine owner lock is held by another process; waiting for it"
-        logger.warning(detail)
-        if set_component_status is not None:
-            set_component_status("alerts", "blocked", detail=detail)
-        acquired = await components.owner_lock.wait_acquire(stop)
-        if acquired:
-            logger.info("alerts engine owner lock acquired after waiting")
-    if not acquired:
-        detail = "alerts engine stopped before its owner lock was free"
-        await components.release_owner()
-        if components.owns_engine:
-            components.engine.dispose()
-        return [("engine-lock", detail)]
+        from backend.app.monitor import set_component_status
+        from backend.platform.owner_alerts import alert_owner_nowait
 
     try:
-        await components.start_owner()
-    except Exception as exc:
-        logger.error("alerts market-runtime owner registration failed", exc_info=True)
-        try:
-            await components.owner_lock.release()
-        except Exception:
-            logger.warning("alerts engine owner lock release failed", exc_info=True)
-        await components.release_owner()
+        while not stop.is_set():
+            try:
+                acquired = await components.owner_lock.acquire()
+            except Exception as exc:
+                logger.error("alerts engine owner lock unavailable", exc_info=True)
+                if not components.embedded:
+                    return [("engine-lock", f"{type(exc).__name__}: {exc}")]
+                acquired = False
+            if not acquired:
+                detail = "Waiting for the alerts engine owner lock"
+                logger.warning(detail)
+                if set_component_status is not None:
+                    set_component_status("alerts", "blocked", detail=detail)
+                acquired = await components.owner_lock.wait_acquire(stop)
+            if not acquired:
+                if not components.embedded:
+                    return [("engine-lock", "alerts engine stopped before its owner lock was free")]
+                break
+
+            if set_component_status is not None:
+                set_component_status("alerts", "starting", detail="Embedded alerts runtime starting")
+            results = await _run_owned_alerts(components, stop)
+            lost_reason = getattr(components.owner_lock, "lost_reason", None)
+            if not lost_reason:
+                return results
+            if not components.embedded:
+                return [*results, ("engine-lock", lost_reason)]
+            if stop.is_set():
+                break
+
+            set_component_status("alerts", "degraded", detail=lost_reason)
+            alert_owner_nowait(
+                key="embedded-alerts-owner-lock-lost",
+                title="Alerts engine lost its lock",
+                message="The embedded alerts engine stopped after losing its owner lock. "
+                        "It will restart once it can acquire the lock again.",
+                tags=["warning"],
+            )
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=OWNER_LOCK_RECOVERY_BACKOFF_S)
+            except asyncio.TimeoutError:
+                pass
+        return []
+    finally:
         if components.owns_engine:
             components.engine.dispose()
-        return [("market-runtime-owner", f"{type(exc).__name__}: {exc}")]
+        if set_component_status is not None:
+            set_component_status("alerts", "stopped", detail="Embedded alerts runtime stopped")
 
-    if set_component_status is not None:
-        set_component_status(
-            "alerts", "starting", detail="Embedded alerts runtime starting"
-        )
+
+async def _run_owned_alerts(components: AlertsComponents, stop: asyncio.Event) -> list:
     internal_stop = asyncio.Event()
 
     async def mirror_stop() -> None:
         await stop.wait()
         internal_stop.set()
 
-    stop_task = asyncio.create_task(mirror_stop(), name="alerts-stop-bridge")
-    lock_task = asyncio.create_task(
-        components.owner_lock.keepalive(internal_stop),
-        name="alerts-engine-owner-lock",
-    )
-    stats_task = asyncio.create_task(
-        run_stats_sampler(
-            logger,
-            interval_s=float(os.environ.get("ALERTS_STATS_INTERVAL_S", "60")),
-            stop=internal_stop,
-            extras=components.stats_extras,
-            component="alerts-embedded" if components.embedded else "alerts-worker",
-        ),
-        name="alerts-runtime-stats-sampler",
-    )
+    tasks = [
+        asyncio.create_task(mirror_stop(), name="alerts-stop-bridge"),
+        asyncio.create_task(components.owner_lock.keepalive(internal_stop), name="alerts-engine-owner-lock"),
+    ]
     try:
-        results = await supervise(
+        if stop.is_set():
+            return []
+        try:
+            await components.start_owner()
+        except Exception as exc:
+            logger.error("alerts market-runtime owner registration failed", exc_info=True)
+            return [("market-runtime-owner", f"{type(exc).__name__}: {exc}")]
+        if internal_stop.is_set():
+            return []
+        tasks.append(asyncio.create_task(
+            run_stats_sampler(
+                logger,
+                interval_s=float(os.environ.get("ALERTS_STATS_INTERVAL_S", "60")),
+                stop=internal_stop,
+                extras=components.stats_extras,
+                component="alerts-embedded" if components.embedded else "alerts-worker",
+            ),
+            name="alerts-runtime-stats-sampler",
+        ))
+        return await supervise(
             components.worker,
             components.delivery_worker,
             stop=internal_stop,
@@ -1276,33 +1341,21 @@ async def run_alerts(components: AlertsComponents, stop: asyncio.Event) -> list:
             release_owner=(None if components.embedded else components.release_owner),
             start_owner=(None if components.embedded else components.start_owner),
         )
-        lost_reason = getattr(components.owner_lock, "lost_reason", None)
-        if lost_reason:
-            results.append(("engine-lock", lost_reason))
     except Exception:
         logger.error("alerts supervisor failed", exc_info=True)
-        results = [("supervisor", "unexpected supervisor failure")]
+        return [("supervisor", "unexpected supervisor failure")]
     finally:
         internal_stop.set()
-        for task in (stop_task, lock_task, stats_task):
+        for task in tasks:
             task.cancel()
-        await asyncio.gather(stop_task, lock_task, stats_task, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
         try:
-            await components.owner_lock.release()
-        except Exception:
-            logger.warning("alerts engine owner lock release failed", exc_info=True)
-        await components.release_owner()
-        if components.owns_engine:
-            components.engine.dispose()
-        if set_component_status is not None:
-            lost_reason = getattr(components.owner_lock, "lost_reason", None)
-            if lost_reason:
-                set_component_status(
-                    "alerts", "degraded", detail=lost_reason
-                )
-            else:
-                set_component_status("alerts", "stopped", detail="Embedded alerts runtime stopped")
-    return results
+            await components.release_owner()
+        finally:
+            try:
+                await components.owner_lock.release()
+            except Exception:
+                logger.warning("alerts engine owner lock release failed", exc_info=True)
 
 
 async def main(extra_tokens: Optional[Dict[str, int]] = None) -> int:

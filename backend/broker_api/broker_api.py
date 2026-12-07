@@ -7,7 +7,7 @@ import os
 import re
 import uuid
 from datetime import date, datetime, timedelta
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import httpx
 import psycopg2
@@ -33,6 +33,7 @@ from sqlalchemy import (
     String,
     create_engine,
 )
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import Session, relationship, sessionmaker
 
@@ -49,6 +50,7 @@ from backend.broker_api.session.kite_session import (
     upsert_kite_session,
 )
 from backend.broker_api.instruments.catalog import CatalogRefreshPublisher, RefreshFailure
+from backend.shared.advisory_lock import try_session_lock
 
 # Configure logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -317,123 +319,122 @@ def get_psql_conn():
     """
     Fallback raw psycopg2 connection for ad-hoc queries.
     """
-    return psycopg2.connect(DATABASE_URL)
+    url = make_url(DATABASE_URL).set(drivername="postgresql")
+    return psycopg2.connect(url.render_as_string(hide_password=False))
 MEILI_INSTRUMENT_MARKET_DATE_SQL = "(CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::date"
 
 KITE_INSTRUMENT_IMPORT_EXCHANGES = ["NSE", "NFO", "BSE", "BFO", "CDS", "BCD", "MCX"]
 
 
 
+_INSTRUMENT_MAINTENANCE_LOCK = 700100201
+_instrument_maintenance_task: Optional[asyncio.Task] = None
+
+
+def _run_locked_instrument_job(operation: Callable, args: tuple):
+    lock = try_session_lock(engine, _INSTRUMENT_MAINTENANCE_LOCK)
+    if lock is None:
+        raise HTTPException(status_code=409, detail="Instrument maintenance is already running")
+    try:
+        return operation(*args)
+    finally:
+        lock.close()
+
+
+def _instrument_job_done(task: asyncio.Task) -> None:
+    global _instrument_maintenance_task
+    if _instrument_maintenance_task is task:
+        _instrument_maintenance_task = None
+    if not task.cancelled():
+        task.exception()  # Retrieve errors even if the requesting task was cancelled.
+
+
+async def _submit_instrument_job(operation: Callable, *args):
+    global _instrument_maintenance_task
+    if _instrument_maintenance_task is not None and not _instrument_maintenance_task.done():
+        raise HTTPException(status_code=409, detail="Instrument maintenance is already running")
+    task = asyncio.create_task(asyncio.to_thread(_run_locked_instrument_job, operation, args))
+    _instrument_maintenance_task = task
+    task.add_done_callback(_instrument_job_done)
+    # The worker owns its connections and must finish even if the caller disconnects.
+    return await asyncio.shield(task)
+
+
 async def sync_and_reindex_orchestrator(
-    session: Session,
     refresh_from_broker: bool,
     backfill_only_nulls: bool,
     reindex: bool,
-    background_tasks: Optional[BackgroundTasks] = None
-) -> Dict[str, Optional[int]]:
-    """
-    Orchestrates optional instrument refresh and backfill of underlying/option_type.
-    """
-    refreshed_count: Optional[int] = None
-    catalog_generation: Optional[str] = None
-    backfilled_counts: Dict[str, int] = {"processed": 0, "updated": 0, "skipped": 0}
-    go_reload: Dict[str, object] = {"notified": False}
+) -> Dict[str, Any]:
+    return await _submit_instrument_job(
+        _sync_instruments, refresh_from_broker, backfill_only_nulls,
+    )
 
-    try:
-        # 1. Refresh instruments from broker
-        if refresh_from_broker:
-            logger.info("Initiating instruments refresh from broker (orchestrator)...")
-            # We need a KiteConnect instance for import_all_instruments.
-            # For internal calls, we'll create a temporary one using the system token.
-            _db = None
-            try:
-                _db = SessionLocal()
-                access_token = get_system_access_token(_db)
-                if not access_token:
-                    logger.warning("No system access token found for instrument refresh. Skipping.")
-                    refreshed_count = 0
-                else:
-                    kite_instance = build_kite_client(access_token, session_id="system")
-                    
-                    # Call import_all_instruments directly
-                    refresh_results = await import_all_instruments(kite_instance)
-                    catalog_generation = refresh_results.get("catalog_generation")
-                    total_imported = 0
-                    for res in refresh_results.get("results", []):
-                        if "message" in res and "Imported" in res["message"]:
-                            match = re.search(r"Imported (\d+) instruments", res["message"])
-                            if match:
-                                total_imported += int(match.group(1))
-                    refreshed_count = total_imported
-                    logger.info(f"Instruments refresh completed. Total imported: {refreshed_count}.")
-            except Exception as e:
-                logger.error(f"Error during instrument refresh in orchestrator: {e}", exc_info=True)
-                refreshed_count = 0 # Indicate failure
-            finally:
-                if _db:
-                    _db.close()
+
+def _sync_instruments(refresh_from_broker: bool, backfill_only_nulls: bool) -> Dict[str, Any]:
+    refreshed_count = None
+    catalog_generation = None
+    legacy_import_errors = {}
+    if refresh_from_broker:
+        logger.info("Initiating instruments refresh from broker (orchestrator)...")
+        refreshed_count = 0
+        with SessionLocal() as session:
+            access_token = get_system_access_token(session)
+        if access_token:
+            kite = build_kite_client(access_token, session_id="system")
+            refresh_results = _import_all_instruments(kite)
+            catalog_generation = refresh_results["catalog_generation"]
+            refreshed_count = sum(row.get("imported", 0) for row in refresh_results["results"])
+            legacy_import_errors = refresh_results["legacy_import_errors"]
+            logger.info("Instruments refresh completed. Total imported: %s.", refreshed_count)
         else:
-            logger.info("Instruments refresh skipped as per orchestrator request.")
+            logger.warning("No system access token found for instrument refresh. Skipping.")
 
-        # 2. Backfill underlying and option_type
-        logger.info("Initiating backfill for underlying and option_type (orchestrator)...")
-        backfilled_counts = await _parse_and_backfill_underlying(session, only_nulls=backfill_only_nulls)
-        logger.info(f"Backfill completed: Processed {backfilled_counts['processed']}, Updated {backfilled_counts['updated']}, Skipped {backfilled_counts['skipped']}.")
+    with SessionLocal() as session:
+        backfilled_counts = _parse_and_backfill_underlying(session, only_nulls=backfill_only_nulls)
 
-        # 3. Notify Go market-runtime to refresh instrument cache. The reload
-        # acknowledgement must identify the generation Go actually loaded
-        # (C3): a mismatch between the published generation and Go's cache is
-        # reported explicitly instead of being silently accepted.
-        try:
-            import httpx
-            runtime_url = os.getenv("MARKET_RUNTIME_HTTP_URL", "http://market-runtime:8780")
-            async with httpx.AsyncClient(timeout=30) as client:
-                resp = await client.post(f"{runtime_url}/internal/market-runtime/instruments/refresh")
-                if resp.status_code == 200:
-                    payload = resp.json() if resp.content else {}
-                    go_generation = payload.get("generation")
-                    go_count = payload.get("count")
-                    go_reload = {
-                        "notified": True,
-                        "status": "ok",
-                        "generation": go_generation,
-                        "count": go_count,
-                        "matches_publication": (
-                            None if not go_generation or not catalog_generation
-                            else go_generation == catalog_generation
-                        ),
-                    }
-                    logger.info(
-                        "Go instrument store reloaded generation=%s count=%s",
-                        go_generation, go_count,
-                    )
-                    if catalog_generation and go_generation != catalog_generation:
-                        logger.warning(
-                            "Go cache generation %s does not match published "
-                            "catalog generation %s; Go is serving a stale "
-                            "instrument view",
-                            go_generation, catalog_generation,
-                        )
-                else:
-                    go_reload = {"notified": True, "status": f"http_{resp.status_code}"}
-                    logger.warning(f"Go instrument store refresh returned {resp.status_code}")
-        except Exception as e:
-            go_reload = {"notified": False, "status": "unreachable", "error": str(e)}
-            logger.warning(f"Failed to notify Go market-runtime of instrument refresh: {e}")
+    # Keep the job locked through the generation acknowledgement.
+    go_reload: Dict[str, Any]
+    try:
+        runtime_url = os.getenv("MARKET_RUNTIME_HTTP_URL", "http://market-runtime:8780")
+        with httpx.Client(timeout=30) as client:
+            resp = client.post(f"{runtime_url}/internal/market-runtime/instruments/refresh")
+        if resp.status_code == 200:
+            payload = resp.json() if resp.content else {}
+            go_generation = payload.get("generation")
+            go_count = payload.get("count")
+            go_reload = {
+                "notified": True,
+                "status": "ok",
+                "generation": go_generation,
+                "count": go_count,
+                "matches_publication": (
+                    None if not go_generation or not catalog_generation
+                    else go_generation == catalog_generation
+                ),
+            }
+            logger.info("Go instrument store reloaded generation=%s count=%s", go_generation, go_count)
+            if catalog_generation and go_generation != catalog_generation:
+                logger.warning(
+                    "Go cache generation %s does not match published catalog generation %s",
+                    go_generation, catalog_generation,
+                )
+        else:
+            go_reload = {"notified": True, "status": f"http_{resp.status_code}"}
+            logger.warning("Go instrument store refresh returned %s", resp.status_code)
+    except Exception as exc:
+        go_reload = {"notified": False, "status": "unreachable", "error": str(exc)}
+        logger.warning("Failed to notify Go market-runtime of instrument refresh: %s", exc)
 
-        return {
-            "refreshed": refreshed_count,
-            "catalog_generation": catalog_generation,
-            "go_reload": go_reload,
-            "backfilled": backfilled_counts["processed"],
-            "updated": backfilled_counts["updated"],
-            "skipped": backfilled_counts["skipped"]
-        }
+    return {
+        "refreshed": refreshed_count,
+        "catalog_generation": catalog_generation,
+        "legacy_import_errors": legacy_import_errors,
+        "go_reload": go_reload,
+        "backfilled": backfilled_counts["processed"],
+        "updated": backfilled_counts["updated"],
+        "skipped": backfilled_counts["skipped"],
+    }
 
-    except Exception as e:
-        logger.error(f"Error in sync-and-reindex orchestrator operation: {e}", exc_info=True)
-        # Re-raise or handle as appropriate for a helper function
-        raise e
 
 ######kite
 
@@ -681,18 +682,25 @@ def batch_upsert_instruments(records: list, batch_size: int = 1000):
         conn.close()
 
 async def import_instruments_for_exchange(exchange: str, kite: KiteConnect):
-    """Import instruments for a specific exchange"""
+    """Import instruments for a specific exchange."""
+    return await _submit_instrument_job(_import_instruments_for_exchange, exchange, kite)
+
+
+def _import_instruments_for_exchange(exchange: str, kite: KiteConnect):
     try:
         instruments = kite.instruments(exchange)
         count = batch_upsert_instruments(instruments, batch_size=1000)
         return {"message": f"Imported {count} instruments for exchange {exchange}"}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to import instruments: {str(e)}")
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to import instruments: {exc}") from exc
 
-# ─────────── Instruments endpoints ───────────
 
 async def import_all_instruments(kite: KiteConnect = Depends(get_kite)):
     """Download, validate, and publish all configured exchange masters."""
+    return await _submit_instrument_job(_import_all_instruments, kite)
+
+
+def _import_all_instruments(kite: KiteConnect):
     results = []
     exchange_records = {}
     failures = []
@@ -704,6 +712,7 @@ async def import_all_instruments(kite: KiteConnect = Depends(get_kite)):
             failures.append(RefreshFailure(exchange, str(e)))
 
     refresh = CatalogRefreshPublisher().publish(exchange_records, failures)
+    legacy_import_errors = {}
     for exchange in refresh.accepted_exchanges:
         records = exchange_records[exchange]
         try:
@@ -711,8 +720,11 @@ async def import_all_instruments(kite: KiteConnect = Depends(get_kite)):
             results.append({
                 "exchange": exchange,
                 "message": f"Imported {count} instruments for exchange {exchange}",
+                "imported": count,
             })
         except Exception as exc:
+            logger.exception("Legacy instrument import failed for %s", exchange)
+            legacy_import_errors[exchange] = str(exc)
             results.append({"exchange": exchange, "error": str(exc)})
     for failure in failures:
         results.append({"exchange": failure.exchange, "error": failure.reason, "retained": True})
@@ -722,10 +734,11 @@ async def import_all_instruments(kite: KiteConnect = Depends(get_kite)):
         "catalog_generation": refresh.generation_id,
         "catalog_status": refresh.status,
         "catalog": refresh.to_dict(),
+        "legacy_import_errors": legacy_import_errors,
         "results": results,
     }
 
-async def _parse_and_backfill_underlying(session: Session, only_nulls: bool = True) -> Dict[str, int]:
+def _parse_and_backfill_underlying(session: Session, only_nulls: bool = True) -> Dict[str, int]:
     """
     Internal helper to populate 'underlying' and 'option_type' columns in 'kite_instruments'.
     
@@ -1001,35 +1014,24 @@ class SyncAndReindexRequest(BaseModel):
     backfill_only_nulls: bool = True
     reindex: bool = True  # DEPRECATED: Meilisearch removed
 
-    # refresh_from_broker=True calls an internal import/refresh function (e.g., import_all_instruments) directly if present;
-    # it does not call any HTTP endpoint. If no internal refresh function exists, this endpoint still backfills
-    # underlying/option_type for current DB records and reindexes Meilisearch.
+
 @router.post("/instruments/sync-and-reindex")
 async def sync_and_reindex_instruments(
-    background_tasks: BackgroundTasks,
     request: Optional[SyncAndReindexRequest] = Body(default=None),
-    db: Session = Depends(get_db),
-    # kite: KiteConnect = Depends(get_kite) # KiteConnect instance is handled internally by orchestrator for refresh
 ):
-    """
-    Orchestrates instrument refresh from broker, backfill of underlying/option_type, and Meilisearch reindex.
-
-    If the request body is omitted, this performs the full maintenance flow by default.
-    """
+    """Refresh the catalog and backfill underlying and option type."""
     try:
         request = request or SyncAndReindexRequest()
-        # Delegate to the centralized orchestrator
-        results = await sync_and_reindex_orchestrator(
-            session=db,
+        return await sync_and_reindex_orchestrator(
             refresh_from_broker=request.refresh_from_broker,
             backfill_only_nulls=request.backfill_only_nulls,
             reindex=request.reindex,
-            background_tasks=background_tasks # Pass background_tasks if needed for future async operations
         )
-        return results
-    except Exception as e:
-        logger.error(f"Error in unified sync-and-reindex endpoint: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Sync and reindex operation failed: {e}")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Error in unified instrument maintenance")
+        raise HTTPException(status_code=500, detail=f"Instrument maintenance failed: {exc}") from exc
 
 @router.get("/instruments/fuzzy-search")
 async def fuzzy_search_instruments(
@@ -1078,35 +1080,37 @@ async def update_all_instruments_daily():
     Runs unified instruments maintenance: optional refresh from broker, backfill underlying/option_type, and Meilisearch reindex via sync_and_reindex_orchestrator().
     """
     logger.info("Daily instruments maintenance job started.")
-    db = None
     try:
-        db = SessionLocal()
-        # Invoke the unified orchestrator for daily maintenance.
-        # This handles refreshing from broker, backfilling data, and reindexing.
         counts = await sync_and_reindex_orchestrator(
-            session=db,
             refresh_from_broker=True,
             backfill_only_nulls=True,
-            # No search index is deployed; the daily job refreshes and backfills.
             reindex=False,
-            background_tasks=None
         )
-        logger.info(f"Daily instruments maintenance completed successfully. Counts: {counts}")
+    except Exception as exc:
+        if isinstance(exc, HTTPException) and exc.status_code == 409:
+            logger.info("Daily instruments maintenance skipped because another refresh is running.")
+            return
+        logger.exception("Error during daily instruments maintenance")
         await send_ntfy_notification(
-            f"Daily instrument maintenance finished. Details: {counts}",
-            title="Scheduler Success",
-            tags=["success", "instruments"]
-        )
-    except Exception as e:
-        logger.error(f"Error during daily instruments maintenance: {e}", exc_info=True)
-        await send_ntfy_notification(
-            f"Daily instrument maintenance failed: {e}",
+            f"Daily instrument maintenance failed: {exc}",
             title="Scheduler Failure",
-            tags=["failure", "instruments"]
+            tags=["failure", "instruments"],
         )
-    finally:
-        if db:
-            db.close()
+    else:
+        if counts.get("legacy_import_errors"):
+            logger.error("Daily instruments maintenance legacy import errors: %s", counts["legacy_import_errors"])
+            await send_ntfy_notification(
+                f"Daily instrument maintenance finished with legacy import errors. Details: {counts}",
+                title="Scheduler Failure",
+                tags=["failure", "instruments"],
+            )
+        else:
+            logger.info("Daily instruments maintenance completed. Counts: %s", counts)
+            await send_ntfy_notification(
+                f"Daily instrument maintenance finished. Details: {counts}",
+                title="Scheduler Success",
+                tags=["success", "instruments"],
+            )
 
 def month_window(year: int, month: int) -> tuple[date, date]:
     """Computes the first day of a month and the first day of the next month."""

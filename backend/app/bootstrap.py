@@ -1015,11 +1015,10 @@ async def combined_lifespan(app: FastAPI):
         alerts_stop.set()
     if alerts_task is not None:
         try:
-            await asyncio.wait_for(alerts_task, timeout=10.0)
+            await asyncio.wait_for(asyncio.shield(alerts_task), timeout=10.0)
         except asyncio.TimeoutError:
-            logging.warning("Embedded alerts shutdown exceeded 10 seconds; cancelling")
-            alerts_task.cancel()
-            await asyncio.gather(alerts_task, return_exceptions=True)
+            logging.warning("Embedded alerts shutdown exceeded 10 seconds; waiting for components to drain")
+            await alerts_task
     try:
         if 'stats_sampler_task' in locals() and stats_sampler_task:
             stats_sampler_task.cancel()
