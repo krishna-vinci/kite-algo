@@ -34,6 +34,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -148,6 +149,8 @@ ITEM_STATE_PENDING = "pending"
 ITEM_STATE_DONE = "done"
 ITEM_STATE_IN_PROGRESS = "in_progress"
 ITEM_STATE_BLOCKED = "blocked"
+
+logger = logging.getLogger(__name__)
 
 #: §3's done conditions, one name each. ``complete`` requires ALL of them.
 DONE_NO_PENDING_ENTRY = "no_qualifying_pending_entry"
@@ -3515,8 +3518,10 @@ class OwnerActionsService:
     def _flatten_release_fence(self, scope):
         """Fence a releasing step only on durable proof that no send was attempted."""
         from backend.api.services.flatten_fence import intent_not_sent, write_evidence
+        from backend.strategies.live_repair import LiveRepairService
         from backend.strategies.settlement import ExecutionBarrier
 
+        repair = LiveRepairService(self.session_factory)
         with self.session_factory() as session:
             # Book and coordinate locks precede submission-row locks. Reading
             # committed claim evidence here takes no claim or coordinate lock.
@@ -3553,8 +3558,28 @@ class OwnerActionsService:
                         "SUBMISSION_FENCED" if row.state == "releasing" else "OWNER_FLATTEN_WITHHELD"
                     ), "not_sent": True}
                     row.state = "rejected"
+                    session.flush()
+                    repair.sequence.record_leg_outcome(
+                        plan_id=str(row.plan_id), step_no=row.step_no, outcome="rejected", filled=0,
+                        ordered=abs(int((row.delta_snapshot or {}).get("quantity") or 0)), db=session,
+                    )
             session.commit()
-            return releasing
+            fenced = {str(plan_id) for plan_id, detail in session.execute(
+                select(LivePlanSubmission.plan_id, LivePlanSubmission.detail).where(
+                    LivePlanSubmission.account_id == scope["account_id"],
+                    LivePlanSubmission.strategy_id == scope["strategy_id"],
+                    LivePlanSubmission.execution_environment == "live",
+                    LivePlanSubmission.state == "rejected",
+                )
+            ) if (detail or {}).get("reason_code") in {"SUBMISSION_FENCED", "OWNER_FLATTEN_WITHHELD"}}
+        # Idempotent, and repeated on every Flatten, so a failure here cannot
+        # leave the parent plan executing or its reservation held for ever.
+        for plan_id in sorted(fenced):
+            try:
+                repair.sequence.settle_parent_if_complete(plan_id=plan_id, actor_id="owner-flatten")
+            except Exception:  # noqa: BLE001 - settlement never blocks the exit itself
+                logger.exception("Could not settle the fenced plan %s", plan_id)
+        return releasing
 
     def _live_submission_blockers(self, scope, steps):
         from backend.api.services.flatten_fence import coordinates, settled, write_evidence
