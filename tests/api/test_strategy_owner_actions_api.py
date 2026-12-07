@@ -1872,6 +1872,29 @@ async def test_flatten_stops_a_queued_evaluator_and_records_the_stop(
 
 
 @pytest.mark.asyncio
+async def test_flatten_starts_a_new_operation_after_cancellation(session_factory, monkeypatch):
+    async with _client(session_factory, monkeypatch) as client:
+        strategy_id = await _create(client)
+        first = await _post_flatten(client, strategy_id)
+        assert first.status_code == 200, first.text
+        old_id = first.json()["operation_id"]
+        with session_factory.begin() as db:
+            db.execute(
+                text("UPDATE strategy_flatten_operations SET status = 'cancelled' WHERE operation_id = :id"),
+                {"id": old_id},
+            )
+        second = await _post_flatten(client, strategy_id)
+        assert second.status_code == 200, second.text
+        new_id = second.json()["operation_id"]
+        assert new_id != old_id
+
+    rows = _rows(session_factory, "SELECT operation_id, status FROM strategy_flatten_operations")
+    assert {row["operation_id"]: row["status"] for row in rows} == {
+        old_id: "cancelled", new_id: "complete",
+    }
+
+
+@pytest.mark.asyncio
 async def test_reducing_pending_work_survives_the_flatten_cancel_step(
     session_factory, monkeypatch
 ):

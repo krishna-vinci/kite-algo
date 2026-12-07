@@ -2936,7 +2936,7 @@ CREATE TABLE IF NOT EXISTS public.strategy_flatten_operations (
     account_id            TEXT NOT NULL,
     execution_environment TEXT NOT NULL,
     status                TEXT NOT NULL
-        CHECK (status IN ('complete','in_progress','blocked')),
+        CONSTRAINT ck_sfo_status CHECK (status IN ('complete','in_progress','blocked','cancelled')),
     reason                TEXT NOT NULL DEFAULT '',
     actor_id              TEXT NOT NULL DEFAULT '',
     evidence_digest       TEXT NOT NULL DEFAULT '',
@@ -2954,7 +2954,7 @@ CREATE INDEX IF NOT EXISTS idx_sfo_scope ON public.strategy_flatten_operations
     (account_id, strategy_id, execution_environment);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_sfo_open_scope
     ON public.strategy_flatten_operations (account_id, strategy_id, execution_environment)
-    WHERE status <> 'complete';
+    WHERE status NOT IN ('complete', 'cancelled');
 
 -- The durable claim/outcome row for one live plan step (internal live adapter,
 -- public live routes remain closed). The UNIQUE (plan_id, step_no) claim is what
