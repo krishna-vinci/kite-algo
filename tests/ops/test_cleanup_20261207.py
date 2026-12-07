@@ -374,3 +374,21 @@ def test_owner_audit_failure_rolls_back_service_writes(scenario, capsys, monkeyp
         assert db.execute(text(
             "SELECT COUNT(*) FROM public.strategy_plan_execution_events WHERE event = 'rejected'"
         )).scalar_one() == 0
+
+
+def test_consumer_poll_keeps_the_hash_but_new_step_evidence_changes_it(scenario, capsys):
+    factory, _, evidence = scenario
+    _, plan = _cli(factory, evidence, capsys, "--dry-run")
+
+    def touch(assignment):
+        with factory.begin() as db:
+            db.execute(text(
+                f"UPDATE public.live_plan_submissions SET {assignment} WHERE submission_id = :id"
+            ), {"id": cleanup.UNCERTAIN_STEP})
+
+    touch("""broker_order_ids = '["found-order"]'::jsonb, updated_at = clock_timestamp()""")
+    assert cleanup.preview(factory)["hash"] != plan["hash"]
+    touch("broker_order_ids = '[]'::jsonb, updated_at = clock_timestamp()")
+    code, report = _cli(factory, evidence, capsys, "--apply", "--hash", plan["hash"])
+    assert code == 0, report
+    assert {item["status"] for item in report["items"]} == {"applied"}

@@ -36,7 +36,8 @@ ITC = {"exchange": "NSE", "tradingsymbol": "ITC", "product": "MIS"}
 REFUSAL_CODE = "RESOLVED_NO_FILL_OWNER_EVIDENCE"
 
 STEP = """
-    SELECT state, updated_at, strategy_id, account_id, step_no, step_ref, detail
+    SELECT state, updated_at, strategy_id, account_id, step_no, step_ref, detail,
+           md5(jsonb_build_array(broker_order_ids, delta_snapshot, detail)::text) AS content
     FROM public.live_plan_submissions
     WHERE submission_id = :id AND plan_id = :plan_id
 """
@@ -129,6 +130,9 @@ def preview(session_factory):
             }
             if row and action == "release_reservation":
                 item["xmin"] = row["xmin"]
+            if row and action == "resolve_uncertain":
+                # The outcome consumer bumps updated_at on every poll of this step.
+                item["content"] = row["content"]
             if row and action == "correct_book" and row["nonzero_lines"] and not item["state"]:
                 item["state"] = "offsetting_lines"
             items.append(item)
@@ -139,7 +143,10 @@ def preview(session_factory):
                 "account_id": row["account_id"], "order_id": row["order_id"],
             })
     versions = [
-        {key: item[key] for key in ("id", "state", "updated_at", "xmin", "terminal") if key in item}
+        {
+            key: item[key] for key in ("id", "state", "updated_at", "xmin", "terminal", "content")
+            if key in item and not (key == "updated_at" and "content" in item)
+        }
         for item in items
     ]
     digest = sha256(json.dumps(versions, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -148,7 +155,9 @@ def preview(session_factory):
 
 def _check_version(row, item):
     if (
-        row is None or row["state"] != item["state"] or _updated_at(row) != item["updated_at"]
+        row is None or row["state"] != item["state"]
+        or ("content" not in item and _updated_at(row) != item["updated_at"])
+        or ("content" in item and row["content"] != item["content"])
         or ("xmin" in item and row["xmin"] != item["xmin"])
         or ("terminal" in item and row["terminal"] != item["terminal"])
     ):
@@ -156,10 +165,13 @@ def _check_version(row, item):
 
 
 def _locked_row(db, query, item, **params):
-    row = _row(
-        db, f"{query} AND updated_at = :seen FOR UPDATE",
-        seen=item["updated_at"], **params,
-    )
+    if "content" in item:
+        row = _row(db, f"{query} FOR UPDATE", **params)
+    else:
+        row = _row(
+            db, f"{query} AND updated_at = :seen FOR UPDATE",
+            seen=item["updated_at"], **params,
+        )
     _check_version(row, item)
     return row
 

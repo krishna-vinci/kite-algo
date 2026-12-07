@@ -85,15 +85,12 @@ def _read_system_user_id() -> str | None:
 
 
 def _read_ingest_states() -> list[Mapping[str, Any]]:
-    from backend.api.services.hosted_strategy_authz import authorized_account_scopes
     from backend.broker_api.session.kite_session import make_account_id
     from backend.strategies.attribution_models import AccountIngestState
 
     configured = os.getenv("ACCOUNT_INGEST_ACCOUNT_SCOPES", "").split(",")
-    accounts = {
-        scope for scope in map(str.strip, (*configured, *authorized_account_scopes()))
-        if scope.startswith("kite:")
-    }
+    # The hosted allowlist also names paper-only accounts, which are never ingested.
+    accounts = {scope for scope in map(str.strip, configured) if scope.startswith("kite:")}
     with platform_session_factory()() as db:
         system_account = make_account_id(_system_user_id(db))
         if system_account:

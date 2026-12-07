@@ -242,3 +242,14 @@ def test_system_broker_probe_uses_the_system_token_and_profile_identity(monkeypa
     assert background._probe_system_broker() == (
         False, None, "Broker profile probe failed (ConnectionError)",
     )
+
+
+def test_ingest_accounts_exclude_the_paper_only_hosted_allowlist(monkeypatch):
+    monkeypatch.setenv("ACCOUNT_INGEST_ACCOUNT_SCOPES", "kite:A")
+    monkeypatch.setenv("HOSTED_STRATEGY_ACCOUNT_SCOPES", "kite:paper-a,kite:A")
+    db = Mock()
+    db.execute.return_value.mappings.return_value = []
+    monkeypatch.setattr(readiness, "platform_session_factory", lambda: lambda: nullcontext(db))
+    monkeypatch.setattr(readiness, "_system_user_id", lambda _db: "B")
+
+    assert [row["account_id"] for row in readiness._read_ingest_states()] == ["kite:A", "kite:B"]
