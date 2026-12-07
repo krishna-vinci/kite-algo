@@ -271,6 +271,7 @@ class OrdersService:
         claim_source: str = "orders_service",
         allow_unattributed: bool = False,
         on_claim=None,
+        send_guard=None,
         before_send=None,
     ) -> PlaceOrderResponse:
         log_ctx = self._log_context(corr_id, kite, variety=req.variety.value, symbol=req.tradingsymbol)
@@ -408,11 +409,15 @@ class OrdersService:
                 send_order = lambda: kite.place_order(
                     variety=variety_value, **params
                 )
+            def guarded_send():
+                send_guard()
+                return send_order()
+
             try:
                 broker_reply = await run_kite_write_action(
                     "place_order",
                     corr_id,
-                    send_order,
+                    guarded_send if send_guard is not None else send_order,
                     meta=log_ctx,
                     priority=priority,
                     deadline=claim_deadline,

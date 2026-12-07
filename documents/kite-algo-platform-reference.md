@@ -652,7 +652,7 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 | Dead-submission disposition | EXISTS | EXISTS | |
 | Option owner exit | EXISTS | EXISTS | Via `option_run_repair.py:427-621` |
 | Flatten | EXISTS | EXISTS | Live non-option books use the attributed reduction executor and durable attempts. The request returns in progress after ten seconds while the status route reports each book. Live owner option exits account for every physical child and keep hedges until shorts are settled. Paper uses the governed plan path (`owner_actions.py`, `option_run_repair.py`). |
-| Kill switch (`POST` and `GET /api/platform/kill-switch`) | EXISTS | EXISTS | Owner session and same-origin POST with `confirm: "FLATTEN ALL"`. Persists the operation, closes all live lanes, requests every active job stop, runs account close including manual positions and working orders, then flattens paper books. Status includes the account-close rows, reasons, remaining exposure and GTT warning. |
+| Kill switch (`POST` and `GET /api/platform/kill-switch`) | EXISTS | EXISTS | Owner session and same-origin POST with `confirm: "FLATTEN ALL"`. Persists the operation, closes all live lanes, requests every active job stop, runs account close including manual positions and working orders, then flattens paper books. POST waits up to ten seconds. GET shows live finality, account-close rows, reasons, remaining exposure and the GTT warning. |
 
 - **Live Flatten send fence.** The hosted adapter locks its submission inside the Kite claim transaction and
   attaches the claim before handoff. Flatten takes the strategy book lock, then submission row locks in plan
@@ -663,12 +663,15 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   Unresolved protective stages hold their run and books of the affected underlying
   (`backend/api/services/owner_actions.py`, `backend/api/services/flatten_fence.py`, `backend/strategies/live_adapter.py`).
 - **Kill-switch recovery.** The owner-action journal links each manifest atomically to the live close. An
-  existing owner account close is adopted. Restart or repeat POST rechecks the lanes and job stops before
-  advancing the same operation. A fresh manifest can follow settled work up to three account closes, with
-  an owner alert naming the remaining positions. Uncertain sends wait for reconciliation. A closed exchange
-  keeps its positions listed and requires the owner to run the switch again when it opens. There is no AMO.
-  Completion requires fresh live account-close evidence, stopped jobs and flat paper books
-  (`backend/api/services/kill_switch.py`, `backend/execution/reduction/account_close.py`).
+  existing owner account close is adopted. Recovery reasserts lane closure and job stops only while the
+  live part is active on the original IST day. A settings-route lane change records `ended_by_owner` with
+  the actor, audit ID and time. It ends the live part, as do verified completion, the three-close limit,
+  a closed exchange and exposure that needs owner action. A fresh confirmed POST after any final live state
+  starts a new operation. Previously sent orders keep reconciling from broker evidence without new placements
+  or cancellations by the retired close. Their claims fence the affected coordinates. An interrupted paper
+  pass resumes books it had yet to attempt. Failed job stops or paper books keep the overall result incomplete
+  and remain visible for the owner. A closed exchange keeps its positions listed for a new confirmation after
+  it opens. There is no AMO (`backend/api/services/kill_switch.py`, `backend/execution/reduction/account_close.py`).
 
 - **2026-12-07 cleanup.** `python -m backend.ops.cleanup_20261207 --dry-run` previews the database changes and
   returns the hash required by `--apply --hash … --actor … --evidence …`. Each changed item records the prior

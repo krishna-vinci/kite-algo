@@ -18,9 +18,10 @@ from backend.api.services.owner_actions import (
     OwnerActionRefusal,
     owner_action_scope,
 )
+from backend.execution.reduction.executor import ReductionBlocked
 from backend.execution.reduction.recovery import lock_operation
 from backend.platform.owner_alerts import alert_owner_nowait
-from backend.platform.settings import LIVE_LANE_KEYS, read_live_settings, update_live_settings
+from backend.platform.settings import LIVE_LANE_KEYS, owner_lane_change, read_live_settings, update_live_settings
 from backend.strategies.attribution_models import (
     LivePlanSubmission,
     StrategyPositionProjection,
@@ -53,6 +54,13 @@ KILL_SWITCH_TARGET_KIND = "kill_switch_target"
 KILL_SWITCH_LINK = "kill_switch_account_close"
 KILL_SWITCH_CHECKPOINT = "kill_switch_checkpoint"
 MAX_ACCOUNT_CLOSES = 3
+POST_WAIT_SECONDS = 10
+_OWNER_CLOSE_REASONS = {
+    "ACCOUNT_NOT_RECONCILED", "ACCOUNT_CLOSE_UNAVAILABLE", "ACCOUNT_CLOSE_LINK_UNREADABLE",
+    "BROKER_OUTCOME_UNKNOWN", "INSTRUMENT_METADATA_MISSING", "KITE_SESSION_UNAVAILABLE",
+    "KITE_SESSION_INVALID", "STRATEGY_BOOK_UNAVAILABLE", "UNKNOWN_HEDGE", "UNKNOWN_ORDER_STATUS",
+    "SUB_LOT", "CNC_NEGATIVE_IS_HOLDING_SALE", "EXCHANGE_NOT_SUPPORTED",
+}
 #: The header row's ``strategy_id``. Empty on purpose: the header is a
 #: platform-scoped record, and no real strategy id equals the empty string.
 KILL_SWITCH_HEADER_STRATEGY = ""
@@ -92,6 +100,11 @@ def _start_lock() -> asyncio.Lock:
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _started_at(operation):
+    started = datetime.fromisoformat(operation["header"]["created_at"])
+    return started if started.tzinfo is not None else started.replace(tzinfo=timezone.utc)
 
 
 class KillSwitchRefusal(RuntimeError):
@@ -283,7 +296,8 @@ class KillSwitchStore:
             operation_id = session.execute(
                 select(StrategyProposalJournal.evaluation_id)
                 .where(
-                    StrategyProposalJournal.reason_code == KILL_SWITCH_REASON_CODE
+                    StrategyProposalJournal.reason_code == KILL_SWITCH_REASON_CODE,
+                    StrategyProposalJournal.strategy_id == KILL_SWITCH_HEADER_STRATEGY,
                 )
                 .order_by(
                     StrategyProposalJournal.created_at.desc(),
@@ -352,7 +366,14 @@ class KillSwitchStore:
             )
         )
         return {"header": header, "targets": targets, "links": sorted(links, key=lambda row: row["attempt"]),
-                **checkpoint}
+                "progress": {}, **checkpoint}
+
+    def owner_override(self, operation, db=None):
+        since = _started_at(operation)
+        if db is not None:
+            return owner_lane_change(db, since)
+        with self.session_factory() as session:
+            return owner_lane_change(session, since)
 
 
 class KillSwitchService:
@@ -385,14 +406,13 @@ class KillSwitchService:
 
     # ------------------------------------------------------------- helpers
 
-    def _default_close_lanes(
-        self, reason: str, actor: str, session_factory: Any
-    ) -> Dict[str, bool]:
+    def _default_close_lanes(self, reason, actor, session_factory, *, on_write) -> Dict[str, bool]:
         settings = update_live_settings(
             {lane: False for lane in LIVE_LANE_KEYS},
-            actor_id=str(actor),
+            actor_id=f"kill-switch:{actor}",
             reason=str(reason or ""),
             session_factory=session_factory,
+            on_write=on_write,
         )
         return dict(settings.lanes)
 
@@ -616,6 +636,9 @@ class KillSwitchService:
     @staticmethod
     def _close_state(operation, close):
         progress = operation.get("progress", {})
+        live_state = progress.get("live_state")
+        if live_state and live_state not in {"active", "complete"}:
+            return STATUS_BLOCKED
         if progress.get("live_error") or (close and close["state"] == "blocked"):
             return STATUS_BLOCKED
         if close and close["complete"] and progress.get("live_verified"):
@@ -630,7 +653,7 @@ class KillSwitchService:
         statuses = {live_state, *(row["status"] for row in paper)}
         if saved.get("paper_coverage_unknown"):
             statuses.add(STATUS_BLOCKED)
-        if not self._jobs_stopped():
+        if not saved.get("completed") and not self._jobs_stopped():
             statuses.add(STATUS_BLOCKED if any(row["outcome"] in {"failed", "unreadable"}
                                                for row in saved.get("jobs", [])) else STATUS_IN_PROGRESS)
         status = STATUS_BLOCKED if STATUS_BLOCKED in statuses else (
@@ -645,6 +668,7 @@ class KillSwitchService:
             "operation_id": header["operation_id"], "status": status, "idempotent": idempotent,
             "actor_id": header.get("actor_id"), "reason": header.get("reason", ""), "created_at": header.get("created_at"),
             "strategies": progress, "jobs": saved.get("jobs", []), "lanes_closed": saved.get("lanes_closed"),
+            "live_state": saved.get("live_state", "active"), "ended_by_owner": saved.get("ended_by_owner"),
             "account_close": account_status or None,
         }
 
@@ -700,10 +724,19 @@ class KillSwitchService:
         if confirm != KILL_SWITCH_CONFIRM:
             raise KillSwitchRefusal(KILL_SWITCH_CONFIRM_REQUIRED, {"expected": KILL_SWITCH_CONFIRM}, status_code=422)
 
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + POST_WAIT_SECONDS
+        accepted = {}
+
         async def locked():
+            if _start_lock().locked():
+                result = await asyncio.to_thread(self.latest)
+                if result is not None:
+                    return {**result, "idempotent": True}
+                raise KillSwitchRefusal("KILL_SWITCH_START_IN_PROGRESS")
             async with self._lock() as acquired:
                 if acquired:
-                    return await self._start(owner, reason)
+                    return await self._start(owner, reason, accepted)
                 result = await asyncio.to_thread(self.latest)
                 if result is None:
                     raise KillSwitchRefusal("KILL_SWITCH_START_IN_PROGRESS")
@@ -718,57 +751,105 @@ class KillSwitchService:
                 done.exception()
 
         task.add_done_callback(finished)
-        return await asyncio.shield(task)
+        # Leave a small portion of the budget for a read-only progress snapshot.
+        done, _ = await asyncio.wait((task,), timeout=max(0, POST_WAIT_SECONDS - 0.2))
+        if done:
+            return task.result()
+        try:
+            result = await asyncio.wait_for(asyncio.to_thread(self.latest), max(0, deadline - loop.time()))
+        except TimeoutError:
+            result = None
+        if task.done():
+            return task.result()
+        if not accepted and result is None:
+            raise KillSwitchRefusal("KILL_SWITCH_START_IN_PROGRESS", status_code=503)
+        return {**(result or accepted), "status": STATUS_IN_PROGRESS}
 
     async def recover(self):
+        if _start_lock().locked():
+            return
         async with self._lock() as acquired:
             if not acquired:
                 return
             operation = await asyncio.to_thread(self.store.latest)
-            if (operation is None or operation.get("progress", {}).get("completed")
-                    or not (operation["header"]["account_close_enabled"] or operation["progress"].get("confirmed"))):
+            if operation is None or not (operation["header"]["account_close_enabled"]
+                                         or operation["progress"].get("confirmed")):
                 return
-            await self._resume(operation, idempotent=True, recovering=True)
+            if await self._check_final(operation, inspect_link=True):
+                if self._paper_pending(operation):
+                    await self._finish_operation(operation, idempotent=True)
+                else:
+                    await self._release_live_close(operation)
+            else:
+                await self._resume(operation, idempotent=True, recovering=True)
 
-    async def _ensure_closed_lanes(self, reason, owner):
+    async def _ensure_closed_lanes(self, operation):
         lanes = await asyncio.to_thread(read_live_settings, self.session_factory)
         if not lanes or any(lanes.lanes.values()):
-            return await asyncio.to_thread(self._close_lanes, reason, owner, self.session_factory)
+            def check_owner(db):
+                if self.store.owner_override(operation, db):
+                    raise KillSwitchRefusal("KILL_SWITCH_ENDED_BY_OWNER")
+
+            header = operation["header"]
+            return await asyncio.to_thread(self._close_lanes, header["reason"], header["actor_id"],
+                                           self.session_factory, on_write=check_owner)
         return lanes.lanes
 
-    async def _start(self, owner, reason):
+    async def _start(self, owner, reason, accepted):
         operation = await asyncio.to_thread(self.store.latest)
-        if operation and operation.get("progress", {}).get("completed"):
-            # Duplicate confirmation of a completed stop is harmless. A new
-            # exposure or job requires a fresh operator-confirmed operation.
-            links = operation["links"]
-            try:
-                remainder = await self._remainder(links[-1]["account_id"] if links else None)
-                targets = await asyncio.to_thread(self._target_manifest)
-                flat = not (remainder["positions"] or remainder["orders"] or remainder["unsettled"])
-            except Exception:
-                flat = False
-            if flat and await asyncio.to_thread(self._jobs_stopped) and not any(
-                target["execution_environment"] == "paper" for target in targets
-            ):
-                closed = await self._ensure_closed_lanes(operation["header"]["reason"], owner)
-                await asyncio.to_thread(self.store.checkpoint, operation, {"lanes_closed": closed})
-                return {**await asyncio.to_thread(self.latest), "idempotent": True}
+        if operation and await self._check_final(operation, inspect_link=True):
+            await self._release_live_close(operation)
             operation = None
         idempotent = operation is not None
         if operation is None:
-            # Persist the command even if a strategy exposure read is unavailable.
-            try:
-                targets = await asyncio.to_thread(self._target_manifest)
-            except Exception:
-                logger.exception("Kill switch target report unavailable")
-                targets = []
+            # Persist confirmation before any slow exposure discovery.
             await asyncio.to_thread(
                 self.store.record, operation_id=str(uuid.uuid4()), actor_id=owner, reason=reason,
-                confirm=KILL_SWITCH_CONFIRM, targets=targets, created_at=self._clock(),
+                confirm=KILL_SWITCH_CONFIRM, targets=[], created_at=self._clock(),
             )
             operation = await asyncio.to_thread(self.store.latest)
+        accepted.update(operation["header"], idempotent=idempotent)
         return await self._resume(operation, idempotent=idempotent)
+
+    def _same_day(self, operation):
+        return _started_at(operation).astimezone(IST).date() == self._clock().astimezone(IST).date()
+
+    async def _check_final(self, operation, *, inspect_link=False):
+        progress = operation["progress"]
+        state = progress.get("live_state")
+        if state == "ended_by_owner":
+            return True
+        override = await asyncio.to_thread(self.store.owner_override, operation)
+        if override:
+            await asyncio.to_thread(self.store.checkpoint, operation,
+                                    {"live_state": "ended_by_owner", "ended_by_owner": override})
+            return True
+        if state and state != "active":
+            return True
+        close = await asyncio.to_thread(self._live_status, operation) if inspect_link and operation["links"] else None
+        if progress.get("live_verified") or progress.get("completed"):
+            final = "complete"
+        elif progress.get("live_error") == "ACCOUNT_CLOSE_ATTEMPT_LIMIT":
+            final = "attempt_limit"
+        elif progress.get("market_closed_alert") or (close and self._market_closed(close)):
+            final = "market_closed"
+        elif not self._same_day(operation):
+            final = "day_changed"
+        elif close and self._close_needs_owner(close):
+            final = "owner_action_required"
+        else:
+            return False
+        await asyncio.to_thread(self.store.checkpoint, operation, {"live_state": final})
+        if final == "market_closed" and close:
+            await asyncio.to_thread(self._alert_blocked, operation, close, market_closed=True)
+        return True
+
+    async def _release_live_close(self, operation):
+        close = await asyncio.to_thread(self._live_status, operation)
+        if close and close["state"] in {"open", "working"}:
+            await self.account_close.retire_internal(close["operation_id"])
+            return await asyncio.to_thread(self._live_status, operation)
+        return close
 
     async def _remainder(self, account):
         if self.account_close is None:
@@ -781,12 +862,19 @@ class KillSwitchService:
 
     async def _resume(self, operation, *, idempotent, recovering=False):
         header = operation["header"]
-        owner, reason = header["actor_id"], header["reason"]
+        owner = header["actor_id"]
         if not header["account_close_enabled"] and not operation["progress"].get("confirmed"):
             # A new owner confirmation can resume a record written by the
             # pre-A1 switch, which never included manual account positions.
             await asyncio.to_thread(self.store.checkpoint, operation, {"confirmed": True})
-        closed = await self._ensure_closed_lanes(reason, owner)
+        try:
+            closed = await self._ensure_closed_lanes(operation)
+        except KillSwitchRefusal:
+            if await self._check_final(operation):
+                return await self._finish_operation(operation, idempotent=idempotent)
+            raise
+        if await self._check_final(operation):
+            return await self._finish_operation(operation, idempotent=idempotent)
         if set(closed) != set(LIVE_LANE_KEYS) or any(closed.values()):
             raise KillSwitchRefusal("LIVE_LANES_NOT_CLOSED")
         await asyncio.to_thread(self.store.checkpoint, operation, {"lanes_closed": closed})
@@ -804,10 +892,33 @@ class KillSwitchService:
             close = await self._close_account(operation, recovering)
         except Exception as exc:
             logger.exception("Kill switch live close could not advance")
-            await asyncio.to_thread(self.store.checkpoint, operation,
-                                    {"live_verified": False, "live_error": str(getattr(exc, "detail", type(exc).__name__))})
+            error = str(exc) if isinstance(exc, (ReductionBlocked, KillSwitchRefusal)) else str(
+                getattr(exc, "detail", type(exc).__name__)
+            )
+            await asyncio.to_thread(self.store.checkpoint, operation, {
+                "live_verified": False, "live_error": error,
+                "live_state": "owner_action_required" if error in _OWNER_CLOSE_REASONS else "active",
+            })
             close = await asyncio.to_thread(self._live_status, operation)
 
+        if await self._check_final(operation):
+            return await self._finish_operation(operation, idempotent=idempotent)
+        reports = await asyncio.to_thread(self._target_progress, operation, close)
+        return await asyncio.to_thread(self._snapshot, operation, reports, idempotent=idempotent, close=close)
+
+    def _paper_pending(self, operation):
+        progress = operation["progress"]
+        return (self._same_day(operation) and not (progress.get("paper_finished") or progress.get("completed"))
+                and progress["live_state"] not in {"day_changed", "ended_by_owner"})
+
+    async def _finish_operation(self, operation, *, idempotent):
+        close = await self._release_live_close(operation)
+        if not self._paper_pending(operation):
+            reports = await asyncio.to_thread(self._target_progress, operation, close)
+            return await asyncio.to_thread(self._snapshot, operation, reports, idempotent=idempotent, close=close)
+
+        header = operation["header"]
+        owner, reason = header["actor_id"], header["reason"]
         try:
             current_targets = await asyncio.to_thread(self._target_manifest)
             known = {(row["strategy_id"], row["account_id"], row["execution_environment"])
@@ -823,11 +934,23 @@ class KillSwitchService:
             paper_coverage_unknown = True
         await asyncio.to_thread(self.store.checkpoint, operation, {"paper_coverage_unknown": paper_coverage_unknown})
         reports = []
+        attempted = set(operation["progress"].get("paper_attempted", []))
         for target in operation["targets"]:
             if target["execution_environment"] == "paper":
+                key = f"{target['strategy_id']}:{target['account_id']}"
+                if key in attempted:
+                    reports.append(await asyncio.to_thread(self._progress, target))
+                    continue
+                if not self._same_day(operation) or await asyncio.to_thread(self.store.owner_override, operation):
+                    break
+                # Resume unattempted books after a crash. A book already handed
+                # to Flatten keeps its recorded outcome for the owner to review.
+                attempted.add(key)
+                await asyncio.to_thread(self.store.checkpoint, operation, {"paper_attempted": sorted(attempted)})
                 reports.append(await self._run(target, owner, reason))
+        reported = {(row["strategy_id"], row["account_id"], row["execution_environment"]) for row in reports}
         reports.extend(row for row in await asyncio.to_thread(self._target_progress, operation, close)
-                       if row["execution_environment"] == "live")
+                       if (row["strategy_id"], row["account_id"], row["execution_environment"]) not in reported)
         result = await asyncio.to_thread(self._snapshot, operation, reports, idempotent=idempotent, close=close)
         paper_blocked = [row for row in reports if row["execution_environment"] == "paper"
                          and row["status"] == STATUS_BLOCKED]
@@ -838,8 +961,9 @@ class KillSwitchService:
                 message="Paper books still need attention for strategies "
                         + ", ".join(row["strategy_id"] for row in paper_blocked[:10]) + ".",
             )
-        if result["status"] == STATUS_COMPLETE:
-            await asyncio.to_thread(self.store.checkpoint, operation, {"completed": True})
+        await asyncio.to_thread(self.store.checkpoint, operation, {
+            "paper_finished": True, "completed": result["status"] == STATUS_COMPLETE,
+        })
         return result
 
     async def _close_account(self, operation, recovering):
@@ -851,40 +975,56 @@ class KillSwitchService:
         close = await asyncio.to_thread(self._live_status, operation)
         if links and close is None:
             raise KillSwitchRefusal("ACCOUNT_CLOSE_LINK_UNREADABLE")
-        if close and close["state"] in {"open", "working"}:
+        if await self._check_final(operation):
+            return close
+        if close and close["state"] in {"open", "working"} and not self._close_needs_owner(close):
             close = await self.account_close.continue_internal(close["operation_id"], recovering=recovering)
-        old_day = datetime.fromisoformat(header["created_at"]).astimezone(IST).date() != self._clock().astimezone(IST).date()
         while True:
+            if await self._check_final(operation):
+                return close
             if close:
-                if close["state"] in {"open", "working"} or any(row["state"] == "uncertain" for row in close["rows"]):
+                if self._market_closed(close):
+                    await asyncio.to_thread(self.store.checkpoint, operation, {"live_state": "market_closed"})
+                    await asyncio.to_thread(self._alert_blocked, operation, close, market_closed=True)
+                    return close
+                if self._close_needs_owner(close):
+                    await asyncio.to_thread(self.store.checkpoint, operation, {"live_state": "owner_action_required"})
+                    return close
+                if close["state"] in {"open", "working"}:
                     await asyncio.to_thread(self.store.checkpoint, operation, {"live_error": None, "live_verified": False})
                     return close
                 fresh = await self._remainder(account)
-                has_work = bool(fresh["positions"] or fresh["orders"])
-                verified = close["complete"] and not has_work and not fresh["unsettled"]
+                verified = close["complete"] and not (fresh["positions"] or fresh["orders"] or fresh["unsettled"])
                 await asyncio.to_thread(self.store.checkpoint, operation,
-                                        {"live_error": None, "live_verified": verified, "remainder": fresh})
-                if verified or fresh["unsettled"]:
+                                        {"live_error": None, "live_verified": verified, "remainder": fresh,
+                                         "live_state": "complete" if verified else "active"})
+                if verified:
                     return close
-                market_closed = any(row.get("reason_code") == "MARKET_CLOSED" for row in close["rows"])
-                if market_closed and has_work and (recovering or not await self.account_close.market_reopened(close["rows"])):
-                    await asyncio.to_thread(self._alert_blocked, operation, close, market_closed=True)
+                if fresh["unsettled"]:
+                    await asyncio.to_thread(self.store.checkpoint, operation, {"live_state": "owner_action_required"})
                     return close
                 if len(links) >= MAX_ACCOUNT_CLOSES:
-                    await asyncio.to_thread(self.store.checkpoint, operation, {"live_error": "ACCOUNT_CLOSE_ATTEMPT_LIMIT"})
+                    await asyncio.to_thread(self.store.checkpoint, operation, {
+                        "live_state": "attempt_limit", "live_error": "ACCOUNT_CLOSE_ATTEMPT_LIMIT",
+                    })
                     await asyncio.to_thread(self._alert_blocked, operation, close)
                     return close
-            if recovering and old_day:
-                return close
             # The link is inserted inside the account-close manifest transaction.
             link = partial(self.store.link_close, header["operation_id"], len(links) + 1)
             close = await self.account_close.start_internal(header["actor_id"], header["reason"],
                                                             link=link, expected_account=account)
             account = close["account_id"]
             links.append({"operation_id": close["operation_id"], "account_id": account})
-            if any(row.get("reason_code") == "MARKET_CLOSED" for row in close["rows"]):
-                fresh = await self._remainder(account)
-                await asyncio.to_thread(self.store.checkpoint, operation,
-                                        {"live_error": None, "live_verified": False, "remainder": fresh})
-                await asyncio.to_thread(self._alert_blocked, operation, close, market_closed=True)
-                return close
+
+    @staticmethod
+    def _market_closed(close):
+        return any(row.get("reason_code") == "MARKET_CLOSED" for row in close["rows"])
+
+    @staticmethod
+    def _close_needs_owner(close):
+        if close.get("reason_code") in _OWNER_CLOSE_REASONS or close.get("awaiting_settlement") or any(
+            row["state"] == "uncertain" or row.get("reason_code") == "BROKER_OUTCOME_UNKNOWN" for row in close["rows"]
+        ):
+            return True
+        remaining = [row for row in close["rows"] if row["state"] not in {"closed", "noop"}]
+        return bool(remaining and all(row.get("reason_code") in _OWNER_CLOSE_REASONS for row in remaining))

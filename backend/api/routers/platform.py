@@ -395,6 +395,8 @@ def _kill_switch_body(result: Any) -> KillSwitchResponse:
         jobs=[KillSwitchJobOutcome(**row) for row in (result.get("jobs") or [])],
         lanes_closed=result.get("lanes_closed"),
         account_close=result.get("account_close"),
+        live_state=result.get("live_state", "active"),
+        ended_by_owner=result.get("ended_by_owner"),
     )
 
 
