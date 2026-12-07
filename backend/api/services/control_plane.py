@@ -502,7 +502,7 @@ async def _paper_strategy_exists(service: Any, *, account_scope: str, strategy_r
     return False
 
 
-async def _exit_worker_control_strategy(request: Any, run: Dict[str, Any], *, reason: Optional[str], dry_run: bool, idempotency_key: Optional[str] = None) -> Dict[str, Any]:
+async def _exit_worker_control_strategy(request: Any, run: Dict[str, Any], *, reason: Optional[str], dry_run: bool, idempotency_key: Optional[str] = None, automatic: bool = False) -> Dict[str, Any]:
     from backend.api.schemas.worker import WorkerExitRequest
     from backend.api.repositories.algo_worker_repo import WorkerToken
     from backend.api.routers.worker_execution import _exit_live_worker_run
@@ -534,6 +534,8 @@ async def _exit_worker_control_strategy(request: Any, run: Dict[str, Any], *, re
             allowed_actions=["runs:exit"],
             allowed_templates=[],
         )
+        if automatic:
+            return await _exit_live_worker_run(request=request, token=token, run=run, payload=payload, automatic=True)
         return await _exit_live_worker_run(request=request, token=token, run=run, payload=payload)
     raise HTTPException(status_code=400, detail=f"Unsupported strategy execution mode '{mode}'")
 

@@ -309,7 +309,7 @@ class WorkerRuntimeRecoveryService:
                     continue
 
                 live_exit = ((run.get("runtime_state") or {}).get("live_exit") or {})
-                if mode == "live" and self.live_exit_retry and live_exit.get("retryable_order_indexes"):
+                if mode == "live" and self.live_exit_retry and live_exit.get("attempt_id"):
                     outcome = await self.live_exit_retry(run)
                     result["closed" if outcome.get("status") == "closed" else "stalled"] += 1
                     continue
@@ -384,12 +384,11 @@ def build_worker_runtime_recovery_service(app: Any, *, stale_action_seconds: int
         return await load_live_run_flatness(request, run)
 
     async def _live_exit_retry(run: Dict[str, Any]) -> Dict[str, Any]:
-        from backend.api.services.control_plane import exit_control_strategy
+        from backend.api.services.control_plane import _exit_worker_control_strategy
 
         live_exit = run["runtime_state"]["live_exit"]
-        return await exit_control_strategy(
-            request, str(run["strategy_run_id"]), account_scope=str(run["account_scope"]),
-            reason=live_exit.get("reason"),
+        return await _exit_worker_control_strategy(
+            request, run, reason=live_exit.get("reason"), dry_run=False, automatic=True,
         )
 
     from backend.broker_api.orders.basket_execution import basket_execution_store

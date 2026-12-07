@@ -50,7 +50,7 @@ plans.
     by the code, but no test proves it.
   - Option index, premium and MTM stops use fresh live snapshots; position Greeks remain unavailable.
   - **No position Greeks.**
-  - **No freeze-quantity slicing.**
+  - No local freeze-quantity data. Supported derivative reductions use Kite autoslice.
   - **A live daily loss budget blocks all live admissions** once it is set.
   - **No market-hours gate** in the pipeline.
   - **No real live order has been placed yet.** Everything live has been proven with a fake broker only.
@@ -91,6 +91,7 @@ plans.
 | **worker protection** | **250 ms tick debounce and order updates; 5 s watchdog** | background.py:123-221, api/services/protection_scheduler.py |
 | stale-run recovery | 30 s | background.py:167 |
 | exiting-run recovery | 10 s | background.py:191 |
+| reduction recovery | startup, then 15 s between passes | `backend/execution/reduction/recovery.py`, `backend/app/bootstrap.py` |
 | bracket executor | 1 s | background.py:215 |
 | **strategy schedule loop** | 60 s | background.py:295-350 |
 | **hosted execution dispatcher** | 5 s, 10 requests per pass | strategies/execution_dispatcher.py:25-39 |
@@ -212,8 +213,11 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     then every 10 seconds while active. The executor alerts the owner once when a retry observes a stop-loss
     unplaced for at least 30 seconds. Staged option protection and owner option repair require a failed intent
     with typed proof and either an absent claim or a claim in `not_sent`. Staging still closes shorts first.
-    Worker exit recovery retries only the proven legs of an exiting run on its existing poll, with the
-    attempt committed before submitting to Kite (`backend/broker_api/orders/bracket_runtime.py`,
+    Worker exit recovery retries proven pre-send refusals and fully accounted cancellation remainders on its
+    existing poll. Automatic cancellation restarts cap at three attempts and alert once. A new explicit exit
+    or protection trigger can restart broker-rejected legs after every prior leg has finished. Missing evidence
+    after an interrupted attempt keeps the run fenced. Each send attempt is committed before submitting to Kite
+    (`backend/broker_api/orders/bracket_runtime.py`,
     `backend/options/protection/staged_exit.py`, `backend/api/services/runtime_recovery.py`).
   - The system account's existing REST order-book poll feeds the canonical projection and claim reconciliation
     even when order alerts are disabled. Trade syncing is account-scoped and keeps retrying with backoff until
@@ -224,6 +228,14 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     autoslice at `POST /api/platform/write-claims/{claim_id}/resolve`. Resolution checks a fresh same-account
     snapshot and records the reason and evidence atomically with the change. Old claims appear in the alert-only
     stuck-work check (`backend/api/routers/platform.py`, `backend/platform/trading_readiness.py`).
+- **Reduction executor core.** Each operation holds a dedicated PostgreSQL session lock on its chain and records
+  the round in the placement claim transaction. The writer rechecks the session, position size and current strategy
+  book at the queue head. It sends protected MARKET orders with Kite autoslice for NFO and BFO and whole orders
+  for NSE and BSE. Recovery adopts orders by tag, waits for physical child orders to finish, accounts applied
+  fills and republishes the strategy book. Further recovery sends require a current-day operation in an open
+  exchange session. A quantity of `-1` in an unsized result means the remainder is unknown.
+  Flatten, account close, hedge ordering and kill-switch integration are later tasks
+  (`backend/execution/reduction/{executor,store,recovery}.py`).
 - **`PlaceOrderRequest`** (`backend/broker_api/orders/models.py:55-65`) has the fields `market_protection`,
   `autoslice`, and `iceberg_legs` (2–10).
   - Live F&O orders set `autoslice=true`; equity and paper sends do not. Kite child slices are linked back to the
@@ -695,9 +707,9 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     (`protection_runtime.py:58-313,633-784`).
   - Exit orders are MARKET with Kite `market_protection=-1`; live F&O exits also use Kite autoslice
     (`protection_runtime.py`, `options/protection/exit_builder.py`).
-  - An exception after a generic exit send is persisted as unresolved. Later ticks reconcile the durable
-    `live_order_intents` idempotency/client references and retry only when the absence of a pre-send record, or a
-    complete broker order-book read, proves non-acceptance (`protection_runtime.py`).
+  - An exception after a generic exit send is persisted as unresolved. Later ticks reconcile durable order
+    references against the intent and broker book. Missing evidence leaves the attempt unresolved
+    (`protection_runtime.py`).
   - A fresh exit claim has a 2 s in-flight grace. After that, an incomplete staged exit continues under the same
     claim even if its triggering metric has cleared; metric-only writes are limited to once per 5 s per run.
   - The `worker_protection` heartbeat records `last_breach_to_submit_ms`, measured from the scheduling tick through
@@ -844,17 +856,17 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 ## 12. Known gaps, ranked by production risk
 
 1. **No real broker round trip yet.** Every live claim is fake-broker proven (C2 not started).
-2. **Freeze limits.** Nothing slices orders, including protective exits. `autoslice` exists in the order model but
-   is never set.
+2. **Freeze limits.** The catalog has no freeze quantities. Existing F&O exits and the reduction executor use
+   Kite autoslice. The executor stops on a broker slice-count or size refusal.
 3. **Position Greeks remain unavailable.** There is no rupee rule in the generic runtime; option index, premium and
    MTM rules now use fresh live snapshots.
 4. **A live daily loss budget blocks all live plans.** There is no account-wide loss cap and no single kill switch.
    Stopping a job does not flatten, and live non-option flatten is refused.
 5. **Intraday cadence.** Schedules fire once a day. The run-now loop is unproven. `continuous` is only a label. One
    child per runner. The 1 h CPU limit. Logs only after exit. Execution dies with the attempt.
-6. **Market-hours gating is admission-only.** A live plan that opens or grows exposure is refused while its
-   exchange is shut (§5.3), and daily/weekly occurrences on a weekend or NSE holiday are recorded skipped (§4.4) -
-   but a schedule's own `at_time` is still not clamped to the session, and nothing gates a live *reduction*.
+6. **Market-hours gating is partial.** A live plan that opens or grows exposure is refused while its exchange is
+   shut (§5.3), and daily/weekly occurrences on a weekend or NSE holiday are recorded skipped (§4.4). The reduction
+   executor gates sends by exchange session. Schedule `at_time` and existing exit surfaces have separate paths.
 7. **Relative legs are not part of the frozen plan**, because no `chain_resolver` is injected.
 8. **Phase 0 fixed** (2026-09-26): Greeks T in IST; the one weight-sizing rule; the resolver lot size;
    owner-policy rules blocking adjusts; scheduled children reading their occurrence; read-only broker routes; and

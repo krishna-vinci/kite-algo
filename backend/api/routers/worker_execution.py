@@ -430,7 +430,72 @@ async def _require_worker_order_ownership(
 
     raise _not_found()
 
-async def _exit_live_worker_run(*, request: Request, token: WorkerToken, run: Dict[str, Any], payload: WorkerExitRequest) -> Dict[str, Any]:
+def _finished_live_exit(repo, run, exit_state):
+    """Classify a previous basket from account-scoped durable evidence."""
+    refs = exit_state.get("order_refs") or {}
+    results = {row["index"]: row for row in (exit_state.get("order_result") or {}).get("results", [])}
+    orders = exit_state.get("orders") or []
+    if not orders:
+        return None
+    statuses = set()
+    cancelled_remainders = {}
+    try:
+        with repo.session_factory() as db:
+            for index, order in enumerate(orders):
+                result = results.get(index, {})
+                ref = refs.get(str(index)) or (order.get("attribution") or {}).get("client_order_ref")
+                oid = result.get("order_id")
+                key = exit_state.get("idempotency_key")
+                rows = db.execute(text("""
+                    SELECT DISTINCT c.claim_id, c.state, c.broker_status, c.filled_quantity,
+                           c.fills_accounted_quantity,
+                           ARRAY(
+                               SELECT p.latest_status FROM kite_write_claim_orders o
+                               JOIN order_state_projection p
+                                 ON p.account_id = o.account_id AND p.order_id = o.broker_order_id
+                               WHERE o.claim_id = c.claim_id
+                           ) AS physical_statuses
+                    FROM kite_write_claims c
+                    WHERE c.account_id = :account AND (
+                        c.client_order_ref = COALESCE(:ref, (
+                            SELECT i.client_order_ref FROM live_order_intents i
+                            WHERE i.account_id = :account AND i.strategy_run_id = :run
+                              AND i.idempotency_key = :leg_key
+                        ))
+                        OR c.broker_order_id = :oid
+                        OR EXISTS (SELECT 1 FROM kite_write_claim_orders o WHERE o.claim_id = c.claim_id
+                                   AND o.broker_order_id = :oid)
+                    )
+                """), {"account": run["account_scope"], "run": run["strategy_run_id"],
+                        "ref": ref, "leg_key": f"{key}:{index}" if key else None, "oid": oid}).mappings().all()
+                if not rows and result.get("not_sent") is True and not oid:
+                    intent = db.execute(text("""
+                        SELECT 1 FROM live_order_intents WHERE account_id = :account AND strategy_run_id = :run
+                        AND (client_order_ref = :ref OR idempotency_key = :leg_key) LIMIT 1
+                    """), {"account": run["account_scope"], "run": run["strategy_run_id"],
+                            "ref": ref, "leg_key": f"{key}:{index}" if key else None}).first()
+                    if not intent:
+                        continue
+                if len(rows) != 1:
+                    return None
+                row = rows[0]
+                if row["state"] in {"rejected", "not_sent"}:
+                    statuses.add(row["state"].upper())
+                elif row["state"] == "terminal" and row["filled_quantity"] == row["fills_accounted_quantity"]:
+                    leg_statuses = set(row["physical_statuses"] or [row["broker_status"]])
+                    statuses.update(leg_statuses)
+                    if leg_statuses.intersection({"CANCELLED", "CANCELED", "LAPSED"}):
+                        coordinate = tuple(order[key] for key in ("exchange", "tradingsymbol", "product"))
+                        amount = max(0, int(order["quantity"]) - row["filled_quantity"])
+                        cancelled_remainders[coordinate] = amount if order["transaction_type"] == "SELL" else -amount
+                else:
+                    return None
+        return statuses, cancelled_remainders
+    except Exception:
+        return None
+
+
+async def _exit_live_worker_run(*, request: Request, token: WorkerToken, run: Dict[str, Any], payload: WorkerExitRequest, automatic: bool = False) -> Dict[str, Any]:
     from backend.broker_api.orders import BasketOrderRequest, OrdersService
 
     strategy_run_id = str(run["strategy_run_id"])
@@ -438,10 +503,59 @@ async def _exit_live_worker_run(*, request: Request, token: WorkerToken, run: Di
         return {"mode": "live", "status": "closed", "message": "Live worker run is already closed", "run": run}
 
     account_id = str(run["account_scope"])
+    repo = _repo(request)
+    live_exit_state = dict((run.get("runtime_state") or {}).get("live_exit") or {})
+    previous_orders = live_exit_state.get("orders") or []
+    retry_indexes = list(live_exit_state.get("retryable_order_indexes") or [])
+    replay = {
+        "mode": "live", "status": str(run.get("status") or "exiting"),
+        "message": "Live exit has no further legs proven safe to submit for this pass",
+        "run": run, "exit": live_exit_state,
+    }
+    restart = bool(live_exit_state and not retry_indexes and not payload.dry_run)
+    cancelled_remainders = {}
+    if restart:
+        finished = await asyncio.to_thread(_finished_live_exit, repo, run, live_exit_state)
+        if finished is None:
+            return replay
+        statuses, cancelled_remainders = finished
+        if automatic and "REJECTED" in statuses:
+            return replay
     kite = await asyncio.to_thread(_load_live_kite_for_account, account_id)
     corr_id = request.headers.get("X-Correlation-ID") or request.headers.get("x-correlation-id") or f"algo-worker-live-exit-{uuid.uuid4()}"
     refresh_result = await _refresh_live_account_state(kite=kite, account_id=account_id, corr_id=corr_id)
     legs = await _live_run_legs(request, run)
+
+    if restart and automatic and legs:
+        if not cancelled_remainders:
+            return replay
+        retry_legs = []
+        for leg in legs:
+            coordinate = tuple(leg[key] for key in ("exchange", "tradingsymbol", "product"))
+            remainder = cancelled_remainders.get(coordinate, 0)
+            quantity = int(leg["net_quantity"])
+            if quantity * remainder > 0:
+                retry_legs.append({**leg, "net_quantity": max(quantity, remainder) if quantity < 0
+                                   else min(quantity, remainder)})
+        if not retry_legs:
+            return replay
+        legs = retry_legs
+        if int(live_exit_state.get("round") or 1) >= 3:
+            if not live_exit_state.get("remainder_alerted"):
+                updated = await repo.update_live_exit_attempt(
+                    strategy_run_id, "exiting", expected=live_exit_state,
+                    state_patch={"live_exit": {**live_exit_state, "remainder_alerted": True}},
+                )
+                if updated:
+                    from backend.platform.owner_alerts import alert_owner_nowait
+
+                    remainder = ", ".join(f"{leg['tradingsymbol']} {abs(leg['net_quantity'])}" for leg in legs)
+                    alert_owner_nowait(
+                        key=f"worker-exit-remainder:{strategy_run_id}",
+                        title="Worker exit still has an open position",
+                        message=f"Run {strategy_run_id} still has {remainder} after three exit attempts. Check and close the remainder in Kite.",
+                    )
+            return replay
 
     if not legs:
         attribution_refs = await _worker_run_live_attribution_refs(request, run)
@@ -477,18 +591,8 @@ async def _exit_live_worker_run(*, request: Request, token: WorkerToken, run: Di
         )
         return {"mode": "live", "status": "closed", "message": "Live worker run is already flat", "run": updated}
 
-    repo = _repo(request)
-    live_exit_state = dict((run.get("runtime_state") or {}).get("live_exit") or {})
-    previous_orders = live_exit_state.get("orders") or []
-    retry_indexes = list(live_exit_state.get("retryable_order_indexes") or [])
-    replay = {
-        "mode": "live", "status": str(run.get("status") or "exiting"),
-        "message": "Live exit has no further legs proven safe to submit for this pass",
-        "run": run, "exit": live_exit_state,
-    }
-    if live_exit_state and not payload.dry_run:
-        if not retry_indexes:
-            return replay
+    retrying = bool(live_exit_state and retry_indexes and not payload.dry_run)
+    if retrying:
         current_legs = {
             (leg["exchange"], leg["tradingsymbol"], leg["product"]): leg for leg in legs
         }
@@ -516,6 +620,9 @@ async def _exit_live_worker_run(*, request: Request, token: WorkerToken, run: Di
         exit_idempotency_key = _live_exit_idempotency_key(
             strategy_run_id=strategy_run_id, legs=legs, supplied_key=payload.idempotency_key,
         )
+    attempt_id = live_exit_state["attempt_id"] if retrying else uuid.uuid4().hex
+    if restart:
+        exit_idempotency_key = f"live-exit:{attempt_id}"
     _validate_live_exit_legs(legs, reconciliation_detail=_exit_reconciliation_detail(request, account_id))
 
     attribution = _live_attribution_for_worker_intent(
@@ -542,14 +649,26 @@ async def _exit_live_worker_run(*, request: Request, token: WorkerToken, run: Di
     if payload.dry_run:
         return {"mode": "live", "status": "dry_run", "message": "Live exit dry run built without placing broker orders", "exit": planned_exit}
 
-    if live_exit_state:
+    order_refs = dict(live_exit_state.get("order_refs") or {}) if retrying else {}
+    for index, order in zip(selected_indexes, orders):
+        ref = "KW" + hashlib.sha256(f"{attempt_id}:{attempt}:{index}".encode()).hexdigest()[:18].upper()
+        order["attribution"]["client_order_ref"] = ref
+        order_refs[str(index)] = ref
+    previous_result = (live_exit_state.get("order_result") or {}) if retrying else {}
+    if retrying:
         planned_exit = {**live_exit_state, "refresh": refresh_result}
     planned_exit = {
         **planned_exit,
-        "attempt_id": live_exit_state.get("attempt_id") or uuid.uuid4().hex,
+        "attempt_id": attempt_id,
         "attempt": attempt,
+        "round": int(live_exit_state.get("round") or 1) + 1 if restart else int(live_exit_state.get("round") or 1),
         "attempted_at": _utcnow().isoformat(),
         "retryable_order_indexes": [],
+        "order_refs": order_refs,
+        "remainder_alerted": bool(live_exit_state.get("remainder_alerted")),
+        "order_result": {**previous_result, "results": [
+            row for row in previous_result.get("results", []) if row["index"] not in selected_indexes
+        ]},
     }
     # Commit the in-flight decision before handing any leg to the writer.
     req = BasketOrderRequest.model_validate({"orders": orders, "all_or_none": False, "dry_run": False})
@@ -573,7 +692,7 @@ async def _exit_live_worker_run(*, request: Request, token: WorkerToken, run: Di
         response=Response(), purpose="other", priority="reduction", claim_source="worker_exit",
     )
     result_payload = result.model_dump(mode="json")
-    prior_results = (live_exit_state.get("order_result") or {}).get("results", [])
+    prior_results = previous_result.get("results", [])
     results = {row["index"]: dict(row) for row in prior_results}
     for index in selected_indexes:
         results.pop(index, None)
@@ -588,7 +707,7 @@ async def _exit_live_worker_run(*, request: Request, token: WorkerToken, run: Di
         row = results.get(index, {})
         if row.get("status") == "failed" and not row.get("order_id") and row.get("not_sent") is True:
             retryable.append(index)
-    if attempt > 1:
+    if retrying:
         accepted = sum(bool(row.get("order_id")) for row in results.values())
         result_payload = {
             **result_payload,

@@ -26,6 +26,8 @@ from backend.app.background import (
     _worker_runtime_recovery_exit_loop,
     _worker_runtime_recovery_runs_loop,
     ensure_attribution_state,
+    start_reduction_recovery,
+    stop_reduction_recovery,
 )
 from backend.app.schedulers import daily_token_ready, _schedule_daily_token_refresh, _schedule_exchange_calendar_refresh, _schedule_fundamentals_nightly_refresh, _schedule_monthly_index_refresh
 from backend.broker_api.broker_api import (
@@ -401,6 +403,7 @@ async def combined_lifespan(app: FastAPI):
         async with _app_lifespan(app):
             yield
     finally:
+        await stop_reduction_recovery(app)
         await kite_writer.stop()
         set_component_status("kite_writer", "stopped", detail="Kite writer stopped")
 
@@ -1021,6 +1024,8 @@ async def _app_lifespan(app: FastAPI):
         )
     )
 
+    start_reduction_recovery(app)
+
     # Keep long-lived startup objects out of future GC collections.
     gc.collect()
     gc.freeze()
@@ -1031,6 +1036,7 @@ async def _app_lifespan(app: FastAPI):
     set_component_status("app", "stopping", detail="Application shutdown in progress")
     # Drain handed-off callbacks before cancelling their calling loops. The
     # writer keeps its lock until the rest of the lifespan has stopped.
+    await stop_reduction_recovery(app)
     await kite_writer.quiesce()
     if trading_readiness_task is not None:
         trading_readiness_task.cancel()

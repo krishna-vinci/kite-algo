@@ -5,7 +5,7 @@ from collections import OrderedDict
 from datetime import datetime, timezone
 import os
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 from alembic import command
@@ -667,3 +667,82 @@ async def test_exiting_worker_recovery_sends_only_refused_leg(factory, monkeypat
     await worker_execution._exit_live_worker_run(request=request, token=token, run=await repo.get_run(run_id),
                                                   payload=WorkerExitRequest(reason="different key", idempotency_key="again"))
     assert place.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["cancelled", "rejected", "unknown", "crash", "exhausted"])
+async def test_worker_exit_can_restart_only_from_finished_claims(factory, monkeypatch, outcome):
+    from backend.api.repositories.algo_worker_repo import SqlAlchemyAlgoWorkerRepository, WorkerToken
+    from backend.api.routers import worker_execution
+    from backend.api.schemas.worker import WorkerExitRequest
+    from backend.api.services.runtime_recovery import build_worker_runtime_recovery_service
+
+    run_id = f"restart-{uuid4().hex}"
+    token = WorkerToken("worker", "worker", ACCOUNT, ["live"], ["runs:exit"], [])
+    with factory.begin() as db:
+        db.execute(text("DELETE FROM algo_worker_runs WHERE strategy_run_id LIKE 'restart-%'"))
+        db.execute(text("""
+            INSERT INTO algo_worker_runs (strategy_run_id, token_id, template_id, account_scope, execution_mode, metadata_json)
+            VALUES (:run, 'worker', 'test', :account, 'live',
+                    '{"strategy_family":"indicator_strategy","strategy_name":"test"}')
+        """), {"run": run_id, "account": ACCOUNT})
+    leg = {"instrument_token": 408065, "exchange": "NSE", "tradingsymbol": "ITC", "product": "MIS",
+           "net_quantity": 10, "broker_net_quantity": 10}
+    monkeypatch.setattr(worker_execution, "_load_live_kite_for_account", lambda _: Kite(factory))
+    monkeypatch.setattr(worker_execution, "_refresh_live_account_state", AsyncMock(return_value={}))
+    monkeypatch.setattr(worker_execution, "_live_run_legs", AsyncMock(side_effect=lambda *_: [dict(leg)]))
+    repo = SqlAlchemyAlgoWorkerRepository(factory)
+    alert = Mock()
+    monkeypatch.setattr("backend.platform.owner_alerts.alert_owner_nowait", alert)
+    tags = []
+
+    async def place(_kite, req, _corr, **kwargs):
+        if outcome == "crash":
+            raise RuntimeError("crash before intent")
+        tag = (req.orders[0].attribution or {}).get("client_order_ref") or uuid4().hex[:12]
+        tags.append(tag)
+        oid = f"BROKER-{len(tags)}" if outcome != "rejected" else None
+        with factory.begin() as db:
+            cid = admission.claim_write(db, **COORD, side="SELL", quantity=req.orders[0].quantity,
+                                        purpose="other", client_order_ref=tag, source="test")
+            state = {"cancelled": "terminal", "exhausted": "terminal", "rejected": "rejected", "unknown": "unknown"}[outcome]
+            filled = 6 if outcome == "cancelled" and len(tags) == 1 else 0
+            admission.mark_claim(db, cid, state=state, broker_order_id=oid, filled_quantity=filled,
+                                 fills_accounted_quantity=filled, broker_status="CANCELLED" if state == "terminal" else None)
+        return SimpleNamespace(model_dump=lambda **_: {"status": "success" if oid else "failed", "results": [
+            {"index": 0, "order_id": oid, "status": "success" if oid else "failed"},
+        ]})
+
+    orders = AsyncMock(side_effect=place)
+    app = SimpleNamespace(state=SimpleNamespace(algo_worker_repository=repo,
+                                                algo_worker_orders_service=SimpleNamespace(place_basket=orders)))
+    request = SimpleNamespace(app=app, headers={})
+
+    async def manual():
+        return await worker_execution._exit_live_worker_run(request=request, token=token, run=await repo.get_run(run_id),
+                                                             payload=WorkerExitRequest(reason="test"))
+
+    if outcome == "crash":
+        with pytest.raises(RuntimeError, match="crash before intent"):
+            await manual()
+    else:
+        await manual()
+    if outcome == "cancelled":
+        leg.update(net_quantity=4, broker_net_quantity=4)
+    rec = build_worker_runtime_recovery_service(app, stale_action_seconds=10, claimed_without_heartbeat_seconds=10)
+    rec.live_flatness_loader = AsyncMock(return_value={"is_flat": False})
+    rec.active_basket_loader = lambda _: False
+    for _ in range(4 if outcome == "exhausted" else 1):
+        await rec.recover_exiting_runs_once()
+    if outcome == "cancelled":
+        assert [call.args[1].orders[0].quantity for call in orders.await_args_list] == [10, 4]
+    elif outcome == "exhausted":
+        assert orders.await_count == 3
+        assert alert.call_count == 1
+    else:
+        assert orders.await_count == 1
+        await manual()
+        assert orders.await_count == (2 if outcome == "rejected" else 1)
+    if len(tags) > 1:
+        assert len(set(tags)) == len(tags)
+        assert len({call.kwargs["idempotency_key"] for call in orders.await_args_list}) == len(tags)

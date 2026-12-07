@@ -13,10 +13,17 @@ from fastapi import HTTPException, Request, Response
 from kiteconnect import KiteConnect
 try:
     from kiteconnect.exceptions import InputException as KiteInputException
+    from kiteconnect.exceptions import KiteException, TokenException as KiteTokenException
 except ImportError:  # pragma: no cover - test stubs replace kiteconnect with a bare module
 
-    class KiteInputException(Exception):
+    class KiteException(Exception):
+        pass
+
+    class KiteInputException(KiteException):
         """Stand-in so the module imports where kiteconnect is stubbed."""
+
+    class KiteTokenException(KiteException):
+        pass
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -107,8 +114,10 @@ async def run_kite_write_action(
     meta: Optional[Dict[str, Any]] = None,
     priority: WritePriority = "normal",
     deadline: float | None = None,
+    before_send=None,
 ) -> Any:
-    return await kite_writer.execute(action_name, corr_id, func, meta=meta, priority=priority, deadline=deadline)
+    options = {"before_send": before_send} if before_send is not None else {}
+    return await kite_writer.execute(action_name, corr_id, func, meta=meta, priority=priority, deadline=deadline, **options)
 
 
 class OrdersService:
@@ -261,6 +270,8 @@ class OrdersService:
         purpose: str = "other",
         claim_source: str = "orders_service",
         allow_unattributed: bool = False,
+        on_claim=None,
+        before_send=None,
     ) -> PlaceOrderResponse:
         log_ctx = self._log_context(corr_id, kite, variety=req.variety.value, symbol=req.tradingsymbol)
         redis_client = None
@@ -350,6 +361,7 @@ class OrdersService:
             insert = asyncio.create_task(asyncio.to_thread(
                 self._claim_placement, account_id, attribution.account_ref if attribution else None,
                 params, purpose=purpose, priority=priority, source=claim_source, autoslice=sliced,
+                **({"on_claim": on_claim} if on_claim is not None else {}),
             ))
             try:
                 claim_id = await asyncio.shield(insert)
@@ -393,12 +405,19 @@ class OrdersService:
                     meta=log_ctx,
                     priority=priority,
                     deadline=claim_deadline,
+                    **({"before_send": before_send} if before_send is not None else {}),
                 )
             except asyncio.CancelledError:
                 # The writer propagates cancellation only before callback handoff.
                 await self._finish_claim(claim_id, "not_sent")
                 raise
-            except KiteInputException as exc:
+            except KiteException as exc:
+                if getattr(exc, "code", None) == 429:
+                    raise BrokerOrderRejected(str(exc), broker_code="RATE_LIMIT") from exc
+                if purpose == "reduction" and isinstance(exc, KiteTokenException) and exc.code == 403:
+                    raise BrokerOrderRejected(str(exc), broker_code="SESSION_INVALID") from exc
+                if not isinstance(exc, KiteInputException):
+                    raise
                 # The order was NEVER created: Kite refused the request itself.
                 # Raise the typed rejection so the caller can settle the step as
                 # ``rejected`` instead of reading a definite refusal as an unknown
@@ -443,7 +462,11 @@ class OrdersService:
             not_sent = isinstance(e, OrderNotSent)
             rejected = e.status_code in {400, 401, 403, 404, 422}
             if claim_id:
-                await self._finish_claim(claim_id, "not_sent" if not_sent else "rejected" if rejected else "unknown")
+                status = e.broker_code if isinstance(e, BrokerOrderRejected) else None
+                await self._finish_claim(
+                    claim_id, "not_sent" if not_sent else "rejected" if rejected else "unknown",
+                    **({"broker_status": status} if status else {}),
+                )
             if intent_created and (not_sent or rejected or e.status_code == 409):
                 try:
                     from backend.broker_api.orders.live_order_intents import mark_live_order_intent_failed
@@ -513,16 +536,19 @@ class OrdersService:
                 run_id=str(attribution.strategy_run_id), parent_order_id=order_id,
             )
 
-    def _claim_placement(self, account_id, attributed_account, params, *, purpose, priority, source, autoslice):
+    def _claim_placement(self, account_id, attributed_account, params, *, purpose, priority, source, autoslice, on_claim=None):
         try:
             with SessionLocal.begin() as db:
                 admission.verify_account(db, account_id, attributed_account)
-                return admission.claim_write(
+                claim_id = admission.claim_write(
                     db, account_id=account_id, exchange=getattr(params["exchange"], "value", params["exchange"]).upper(),
                     tradingsymbol=str(params["tradingsymbol"]).upper(), product=getattr(params["product"], "value", params["product"]).upper(),
                     side=getattr(params["transaction_type"], "value", params["transaction_type"]).upper(), quantity=params["quantity"],
                     purpose=purpose, priority=priority, client_order_ref=params["tag"], source=source, autoslice=autoslice,
                 )
+                if on_claim is not None:
+                    on_claim(db, claim_id)
+                return claim_id
         except OrderNotSent:
             raise
         except Exception as exc:
@@ -530,10 +556,10 @@ class OrdersService:
             raise OrderNotSent(503, "KITE_WRITE_CLAIM_UNAVAILABLE") from exc
 
     @staticmethod
-    async def _finish_claim(claim_id, state):
+    async def _finish_claim(claim_id, state, *, broker_status=None):
         def update():
             with SessionLocal.begin() as db:
-                admission.mark_claim(db, claim_id, state=state)
+                admission.mark_claim(db, claim_id, state=state, broker_status=broker_status)
 
         try:
             await asyncio.to_thread(update)

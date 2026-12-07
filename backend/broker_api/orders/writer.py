@@ -74,6 +74,7 @@ class _Write:
     cancellations: int
     priority: WritePriority
     deadline: float
+    before_send: Callable[[], Awaitable[None]] | None = None
     gate: threading.Lock = field(default_factory=threading.Lock)
     started: bool = False
     cancelled: bool = False
@@ -190,6 +191,7 @@ class KiteWriter:
         priority: WritePriority = "normal",
         meta: dict | None = None,
         deadline: float | None = None,
+        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> Any:
         if not self._accepting or not self.owns_writer_lock():
             raise KiteWriteNotSent("KITE_WRITER_NOT_OWNED")
@@ -204,7 +206,7 @@ class KiteWriter:
 
         loop = asyncio.get_running_loop()
         caller = asyncio.current_task()
-        request = _Write(func, loop.create_future(), caller, caller.cancelling(), priority, expires_at)
+        request = _Write(func, loop.create_future(), caller, caller.cancelling(), priority, expires_at, before_send)
         logger.debug("Queued Kite write", extra={"action": action, "correlation_id": corr_id, "kite_meta": meta})
         expiry = loop.call_later(expires_at - now, self._expire, request)
         self._queues[priority].append(request)
@@ -439,6 +441,8 @@ class KiteWriter:
     def _send(self, loop: asyncio.AbstractEventLoop, conn: asyncpg.Connection, request: _Write) -> Any:
         # Run the final live-session check from the actual send thread.
         try:
+            if request.before_send is not None:
+                asyncio.run_coroutine_threadsafe(request.before_send(), loop).result()
             day = asyncio.run_coroutine_threadsafe(self._reserve(conn, request), loop).result()
         finally:
             loop.call_soon_threadsafe(self._prepared)

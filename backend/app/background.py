@@ -572,3 +572,27 @@ def _strategies_session_factory(app: FastAPI):
     from backend.app.database import SessionLocal
 
     return SessionLocal
+
+
+def start_reduction_recovery(app: FastAPI):
+    from backend.api.routers.worker_shared import _load_live_kite_for_account
+    from backend.broker_api.orders.service import OrdersService
+    from backend.execution.reduction.executor import ReductionExecutor
+    from backend.execution.reduction.recovery import recovery_loop
+    from backend.strategies.attribution import SqlAttributionStore, StrategyAttributionService
+
+    executor = ReductionExecutor(
+        session_factory=SessionLocal, kite_for_account=_load_live_kite_for_account, orders_service=OrdersService(),
+        attribution_service=StrategyAttributionService(SqlAttributionStore(session_factory=SessionLocal)),
+    )
+    app.state.reduction_executor = executor
+    app.state.reduction_recovery_task = asyncio.create_task(recovery_loop(executor), name="reduction-recovery")
+
+
+async def stop_reduction_recovery(app: FastAPI):
+    task = getattr(app.state, "reduction_recovery_task", None)
+    if task is not None:
+        app.state.reduction_recovery_task = None
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await app.state.reduction_executor.stop()

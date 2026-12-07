@@ -717,6 +717,7 @@ class CanonicalOrderEventRuntime:
         batch_size: int = 25,
         *,
         account_id: str,
+        order_ids: list[str] | None = None,
     ) -> int:
         if not account_id:
             return 0
@@ -737,9 +738,10 @@ class CanonicalOrderEventRuntime:
                     FROM order_state_projection
                     WHERE account_id = :account_id AND (dirty_for_trade_sync OR needs_reconcile)
                       AND order_id <> ALL(CAST(:skipped AS text[]))
+                      AND (CAST(:orders AS text[]) IS NULL OR order_id = ANY(CAST(:orders AS text[])))
                     ORDER BY updated_at ASC, order_id
                     LIMIT :limit
-                """), {"account_id": account_id, "skipped": skipped, "limit": batch_size}).fetchall()
+                """), {"account_id": account_id, "skipped": skipped, "limit": batch_size, "orders": order_ids}).fetchall()
                 db.commit()
                 return rows
 
