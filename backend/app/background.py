@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import uuid
+from datetime import datetime, timezone
 from typing import Any, Dict
 
 from fastapi import FastAPI
@@ -16,6 +17,51 @@ from backend.api.repositories.algo_worker_repo import (
 from backend.api.services.runtime_recovery import build_worker_runtime_recovery_service
 from backend.broker_api.orders import bracket_runtime_store, get_bracket_executor_wakeup_event, run_bracket_executor_once
 from backend.app.monitor import heartbeat, set_component_status
+
+
+def _probe_system_broker() -> tuple[bool, str | None, str]:
+    from backend.app.database import SessionLocal
+    from backend.broker_api.session.kite_session import build_kite_client, get_system_access_token
+
+    try:
+        with SessionLocal() as db:
+            token = get_system_access_token(db)
+        if not token:
+            return False, None, "No system broker token is recorded"
+        profile = build_kite_client(token, session_id="system").profile()
+        user_id = str((profile or {}).get("user_id") or "").strip()
+        if not user_id:
+            return False, None, "Broker profile lacked a user id"
+    except Exception as exc:
+        return False, None, f"Broker profile probe failed ({type(exc).__name__})"
+    return True, user_id, "Broker profile verified"
+
+
+async def _broker_probe_loop() -> None:
+    from backend.platform import trading_readiness
+
+    interval = trading_readiness.BROKER_PROBE_INTERVAL_S
+    while True:
+        started = asyncio.get_running_loop().time()
+        ok, user_id, detail = await asyncio.to_thread(_probe_system_broker)
+        trading_readiness.record_broker_probe(
+            ok=ok, user_id=user_id, detail=detail, at=datetime.now(timezone.utc)
+        )
+        heartbeat("broker_probe", detail=detail, meta={"interval_seconds": interval})
+        await asyncio.sleep(max(0.0, interval - (asyncio.get_running_loop().time() - started)))
+
+
+async def _trading_readiness_loop() -> None:
+    from backend.platform import trading_readiness
+
+    async def refresh():
+        while True:
+            # Use the same evaluation as order entry, even when nobody is submitting work.
+            await trading_readiness.entry_gate()
+            await asyncio.sleep(trading_readiness.REFRESH_INTERVAL_S)
+
+    await asyncio.gather(_broker_probe_loop(), refresh())
+
 
 def _worker_protection_squareoff_schedule() -> dict[str, str]:
     defaults = {

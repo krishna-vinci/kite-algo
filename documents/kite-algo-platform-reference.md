@@ -86,6 +86,7 @@ plans.
 | position subscription sync | 10 s | bootstrap.py:463-504 |
 | system token watcher | 30–60 s | bootstrap.py:506-534 |
 | account ingest | 60 s | background.py:51-54 |
+| trading readiness | 10 s refresh, 5 min broker profile probe | `backend/app/background.py:40-64` |
 | **worker protection** | **250 ms tick debounce and order updates; 5 s watchdog** | background.py:123-221, api/services/protection_scheduler.py |
 | stale-run recovery | 30 s | background.py:167 |
 | exiting-run recovery | 10 s | background.py:191 |
@@ -508,6 +509,13 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   - **Lane gate** `HOSTED_LIVE_LANES` (committed `25beed9`):
     - Default deny.
     - Refuses `LIVE_LANE_NOT_ENABLED` for exposure-increasing plans and releases; reductions are never blocked.
+  - **Trading readiness** (`backend/strategies/live_service.py:269-272,837-847`). Exposure-increasing hosted
+    plans and withheld steps are refused with
+    `LIVE_ENTRY_NOT_READY` when Redis is unreachable, the system broker profile is unverified or stale, live
+    account ingestion is stale, an execution outcome is unknown, or the market-runtime tick is stale during the
+    NSE session. Reducing hosted plans and steps bypass this gate. The owner-only `GET /api/platform/readiness`
+    reports check status, age and detail, including advisory backup, heartbeat and unresolved-work checks
+    (`backend/api/routers/platform.py:263-272`, `backend/platform/trading_readiness.py:275-302`).
 - **Lanes** (`live_sequence.py:351-356`, `live_service.py:1342-1347`):
 
   | Lane | Plan kinds |
@@ -518,7 +526,8 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   | `options` | `option_structure` |
 
   - Single, MIS and futures take **one leg** (`LIVE_PLAN_COMPOUND_UNSUPPORTED`).
-- **Quotes** must be ≤5 s old (`live_adapter.py:93,1187-1206`).
+- **Quotes** must be ≤5 s old. Deferred dispatch awaits the live quote reader before freshness validation
+  (`backend/strategies/live_adapter.py:1295-1314,2174-2182`).
 - **Order types.**
   - Gated dependent legs use a **bounded LIMIT** (`live_limit_orders.py`): drift is 0.5%
     (`LIVE_OPTION_LIMIT_MAX_DRIFT_PCT` / `LIVE_STAGED_BUY_MAX_PRICE_DRIFT_PCT`), passive tick rounding, and a 10 s

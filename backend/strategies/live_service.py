@@ -28,6 +28,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional
 from sqlalchemy import text
 
 from backend.app.database import SessionLocal
+from backend.platform import trading_readiness
 from backend.strategies.execution import ExecutionRefusal, PaperPlanExecutor
 from backend.strategies.live_adapter import LivePlanAdapter, LiveRefusal
 from backend.strategies.live_authority import LiveAuthorityRefusal, derive_live_authority, live_authority_reader
@@ -265,6 +266,10 @@ class LivePlanExecutor:
                         lane=lane, plan_id=plan_id, environ=self._environ
                     ),
                 )
+            if increasing:
+                ready, detail = await trading_readiness.entry_gate()
+                if not ready:
+                    raise ExecutionRefusal("LIVE_ENTRY_NOT_READY", detail)
             if increasing or reservation is not None:
                 self._reservation_preconditions(reservation)
         except ExecutionRefusal as exc:
@@ -817,20 +822,29 @@ class LivePlanExecutor:
             # exits, the MIS square-off, repair and flatten - never see this
             # gate, so closing a lane cannot block risk reduction.
             plan_lane = lane_for_plan(plan)
-            if bool(getattr(spec, "increases_exposure", False)) and not live_lane_enabled(
-                plan_lane, self._environ
-            ):
-                self.sequence.record_release_blocker(
-                    plan_id=plan_id,
-                    step_no=step_no,
-                    reason_code="LIVE_LANE_NOT_ENABLED",
-                    detail=live_lane_disabled_detail(
-                        lane=plan_lane, plan_id=plan_id, environ=self._environ
+            if bool(getattr(spec, "increases_exposure", False)):
+                if not live_lane_enabled(plan_lane, self._environ):
+                    self.sequence.record_release_blocker(
+                        plan_id=plan_id,
+                        step_no=step_no,
+                        reason_code="LIVE_LANE_NOT_ENABLED",
+                        detail=live_lane_disabled_detail(
+                            lane=plan_lane, plan_id=plan_id, environ=self._environ
+                        )
+                        | {"step_no": step_no},
                     )
-                    | {"step_no": step_no},
-                )
-                counts["blocked"] += 1
-                continue
+                    counts["blocked"] += 1
+                    continue
+                ready, detail = await trading_readiness.entry_gate()
+                if not ready:
+                    self.sequence.record_release_blocker(
+                        plan_id=plan_id,
+                        step_no=step_no,
+                        reason_code="LIVE_ENTRY_NOT_READY",
+                        detail=detail,
+                    )
+                    counts["blocked"] += 1
+                    continue
 
             # The authority must re-derive from PERSISTED records on every pass:
             # an expired attempt, a revoked token or a moved lease epoch refuses.

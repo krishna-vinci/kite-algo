@@ -18,11 +18,14 @@ Everything here runs on fakes: no broker, no network, no database.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from backend.platform import trading_readiness
 from backend.strategies import live_service
 from backend.strategies.execution import ExecutionRefusal
 from backend.strategies.live_service import (
@@ -42,6 +45,8 @@ NOW = datetime(2026, 9, 25, 10, 0, tzinfo=timezone.utc)
 
 #: 2026-09-25 09:00 UTC == 14:30 IST: BEFORE the NSE MIS square-off (15:20 IST).
 BEFORE_SQUAREOFF = datetime(2026, 9, 25, 9, 0, tzinfo=timezone.utc)
+
+NOT_READY = {"failing": ["broker"], "checks": {}}
 
 
 # -- the reader --------------------------------------------------------------
@@ -375,6 +380,45 @@ def _counts() -> dict:
     return {"scanned": 1, "released": 0, "blocked": 0, "no_op": 0, "errors": 0}
 
 
+@pytest.mark.asyncio
+async def test_dispatch_step_awaits_async_quote_reader():
+    from backend.strategies.live_adapter import LivePlanAdapter
+
+    reader = AsyncMock(return_value={"ltp": 1500.0, "as_of": NOW.isoformat()})
+    handler = SimpleNamespace(handle=AsyncMock(return_value={"result": {"order_id": "O-1"}}))
+    submissions = SimpleNamespace(record_outcome=Mock(side_effect=lambda **row: row))
+    adapter = LivePlanAdapter(
+        session_factory=lambda: None,
+        admission=object(),
+        approvals=object(),
+        ledger=object(),
+        barrier=object(),
+        submissions=submissions,
+        intent_handler=handler,
+        clock=lambda: NOW,
+    )
+    spec = replace(
+        _spec(lane="single_instrument", side="SELL", increases=False, quantity=1),
+        target_quantity=0,
+        delta=-1,
+    )
+
+    outcome = await adapter.dispatch_step(
+        _plan(plan_kind="single_instrument", legs=[]),
+        spec,
+        binding={"strategy_run_id": "run-1"},
+        account_id="kite:A",
+        strategy_id="stg-1",
+        released_by="live-sequence",
+        quote_reader=reader,
+    )
+
+    reader.assert_awaited_once()
+    handler.handle.assert_awaited_once()
+    assert handler.handle.await_args.args[0].payload["order"]["transaction_type"] == "SELL"
+    assert outcome["state"] == "pending"
+
+
 # -- admission ---------------------------------------------------------------
 
 
@@ -431,6 +475,7 @@ def test_a_refusal_with_a_live_submission_keeps_the_reservation(monkeypatch):
 def test_a_forbidden_release_never_masks_the_refusal(monkeypatch):
     from backend.strategies.reservations import ReleaseForbidden
 
+    monkeypatch.setattr(trading_readiness, "entry_gate", AsyncMock(return_value=(True, {})))
     adapter = _FakeAdapter()
     reservation = _reservation()
     reservation["status"] = "consumed"
@@ -458,10 +503,16 @@ def test_a_forbidden_release_never_masks_the_refusal(monkeypatch):
     assert len(ledger.release_calls) == 1
 
 
-def test_the_same_plan_in_an_open_lane_is_admitted(monkeypatch):
+@pytest.mark.parametrize("ready", [True, False])
+def test_readiness_gates_exposure_in_an_open_lane(monkeypatch, ready):
+    detail = {} if ready else NOT_READY
+    gate = AsyncMock(return_value=(ready, detail))
+    monkeypatch.setattr(trading_readiness, "entry_gate", gate)
     adapter = _FakeAdapter()
+    ledger = _FakeLedger(_reservation())
     executor = _executor(
-        lanes="cnc,options", adapter=adapter, ledger=_FakeLedger(_reservation())
+        lanes="cnc,options", adapter=adapter, ledger=ledger,
+        session_factory=_CountingSessionFactory(0),
     )
     _stub_authority(monkeypatch, executor)
     plan = _plan(
@@ -469,16 +520,26 @@ def test_the_same_plan_in_an_open_lane_is_admitted(monkeypatch):
         legs=[{"signed_quantity": 75, "_current_quantity": 0, "product": "NRML"}],
     )
 
-    result = asyncio.run(executor.execute(plan, actor="owner"))
+    if ready:
+        result = asyncio.run(executor.execute(plan, actor="owner"))
+        assert result["status"] == "submitted"
+        assert adapter.submissions[0]["lane"] == "option_structure"
+    else:
+        with pytest.raises(ExecutionRefusal) as refused:
+            asyncio.run(executor.execute(plan, actor="owner"))
+        assert refused.value.reason_code == "LIVE_ENTRY_NOT_READY"
+        assert refused.value.detail == detail
+        assert adapter.submissions == []
+        assert ledger.releases == [("res-1", "refused_before_submission")]
+    gate.assert_awaited_once()
 
-    assert result["status"] == "submitted"
-    assert adapter.submissions[0]["lane"] == "option_structure"
 
-
-def test_a_reduce_only_plan_is_admitted_while_its_lane_is_closed(monkeypatch):
-    """Closing a lane stops NEW exposure, never an exit or a reduction."""
+@pytest.mark.parametrize("lanes", ["mis", "cnc"])
+def test_a_reduce_only_plan_is_admitted_when_readiness_is_closed(monkeypatch, lanes):
+    gate = AsyncMock(return_value=(False, NOT_READY))
+    monkeypatch.setattr(trading_readiness, "entry_gate", gate)
     adapter = _FakeAdapter()
-    executor = _executor(lanes="mis", adapter=adapter)
+    executor = _executor(lanes=lanes, adapter=adapter)
     _stub_authority(monkeypatch, executor)
     plan = _plan(
         plan_kind="target_weights",
@@ -489,6 +550,7 @@ def test_a_reduce_only_plan_is_admitted_while_its_lane_is_closed(monkeypatch):
 
     assert result["status"] == "submitted"
     assert adapter.submissions[0]["lane"] == "target_weights"
+    gate.assert_not_awaited()
 
 
 # -- release -----------------------------------------------------------------
@@ -522,6 +584,45 @@ def test_an_increasing_release_in_a_lane_closed_after_admission_is_refused(monke
     assert sequence.blockers[0]["reason_code"] == "LIVE_LANE_NOT_ENABLED"
     assert sequence.blockers[0]["detail"]["lane"] == "cnc"
     assert sequence.blockers[0]["detail"]["enabled_lanes"] == ["mis"]
+
+
+@pytest.mark.parametrize("increases, ready", [(True, False), (True, True), (False, False)])
+def test_readiness_gates_only_exposure_increasing_releases(monkeypatch, increases, ready):
+    detail = {} if ready else NOT_READY
+    gate = AsyncMock(return_value=(ready, detail))
+    monkeypatch.setattr(trading_readiness, "entry_gate", gate)
+    adapter = _FakeAdapter()
+    sequence = _FakeSequence(states={1: "filled"}, withheld=[2])
+    executor = _executor(lanes="cnc", adapter=adapter, sequence=sequence)
+    _stub_authority(monkeypatch, executor)
+    spec = _spec(
+        step_no=2, increases=increases, side="BUY" if increases else "SELL",
+        rule=RULE_ALL_PREREQUISITES_FILLED, depends_on=(1,),
+    )
+    plan = _plan(plan_kind="target_weights", legs=[{
+        "signed_quantity": 100 if increases else 0,
+        "_current_quantity": 0 if increases else 100,
+        "product": "CNC",
+    }])
+    counts = _counts()
+
+    asyncio.run(executor._release_parent(
+        {"plan_id": plan["plan_id"], "lane": "cnc", "step_spec": [spec]},
+        plan, counts=counts, actor="live-sequence",
+    ))
+
+    if increases and not ready:
+        assert (counts["released"], counts["blocked"]) == (0, 1)
+        assert adapter.releases == []
+        assert sequence.blockers == [{
+            "plan_id": plan["plan_id"], "step_no": 2,
+            "reason_code": "LIVE_ENTRY_NOT_READY", "detail": detail,
+        }]
+    else:
+        assert (counts["released"], counts["blocked"]) == (1, 0)
+        assert sequence.blockers == []
+        assert adapter.releases[0]["spec"] is spec
+    assert gate.await_count == int(increases)
 
 
 def test_a_reduction_release_still_proceeds_in_the_same_closed_lane(monkeypatch):

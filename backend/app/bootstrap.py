@@ -18,6 +18,7 @@ from backend.api.repositories.algo_worker_repo import (
 from backend.app.background import (
     _account_ingest_loop,
     _strategy_schedule_loop,
+    _trading_readiness_loop,
     _bracket_executor_loop,
     _expiry_watch_loop,
     _worker_protection_loop,
@@ -127,6 +128,7 @@ async def start_live_outcome_consumer(app: FastAPI) -> Optional[asyncio.Task]:
                 str(snapshot.get("state") or "unknown"),
                 detail=str(snapshot.get("last_error") or "") or None,
                 meta={
+                    "interval_seconds": consumer.interval_seconds,
                     "resolved_total": snapshot.get("resolved_total"),
                     "partial_total": snapshot.get("partial_total"),
                     "repair_required_total": snapshot.get("repair_required_total"),
@@ -239,6 +241,7 @@ async def start_hosted_execution_dispatcher(app: FastAPI) -> Optional[asyncio.Ta
                 str(snapshot.get("state") or "unknown"),
                 detail=str(snapshot.get("last_error") or "") or None,
                 meta={
+                    "interval_seconds": snapshot.get("interval_seconds"),
                     "enabled": snapshot.get("enabled"),
                     "last_pass_at": snapshot.get("last_pass_at"),
                     "last_counts": snapshot.get("last_counts"),
@@ -404,6 +407,7 @@ async def combined_lifespan(app: FastAPI):
     alerts_task = None
     loop_lag_stop = None
     loop_lag_task = None
+    trading_readiness_task = None
     set_component_status("app", "starting", detail="Application startup in progress")
     try:
         # Ensure the schema is applied before any other database operations
@@ -950,6 +954,8 @@ async def combined_lifespan(app: FastAPI):
         else:
             set_component_status("account_ingest", "disabled", detail="Account ingest disabled by ACCOUNT_INGEST_ENABLED")
 
+        trading_readiness_task = asyncio.create_task(_trading_readiness_loop(), name="trading-readiness")
+
         if os.getenv("WORKER_PROTECTION_ENABLED", "true").lower() in {"1", "true", "yes"}:
             worker_protection_task = asyncio.create_task(_worker_protection_loop(app))
         else:
@@ -993,8 +999,10 @@ async def combined_lifespan(app: FastAPI):
     yield
     
     # Cleanup on shutdown
-    # Cancel token watcher first
     set_component_status("app", "stopping", detail="Application shutdown in progress")
+    if trading_readiness_task is not None:
+        trading_readiness_task.cancel()
+        await asyncio.gather(trading_readiness_task, return_exceptions=True)
     if loop_lag_stop is not None:
         loop_lag_stop.set()
     if loop_lag_task is not None:

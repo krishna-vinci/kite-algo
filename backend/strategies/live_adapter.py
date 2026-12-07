@@ -2172,9 +2172,11 @@ class LivePlanAdapter:
         step_no = int(spec.step_no)
         step_ref = str(spec.step_ref)
         leg = self._leg_view(spec)
-        quote = quote if quote is not None else (
-            quote_reader(leg) if callable(quote_reader) else None
-        )
+        if quote is None and callable(quote_reader):
+            candidate = quote_reader(leg)
+            if hasattr(candidate, "__await__"):
+                candidate = await candidate
+            quote = candidate
         if quote is not None:
             self._check_quote(plan, leg, quote)
         elif spec.quantity:

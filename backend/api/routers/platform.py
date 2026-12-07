@@ -1,6 +1,6 @@
 """Platform control plane: live settings, platform status, approvals inbox.
 
-Three owner surfaces that span every hosted strategy rather than one:
+Owner surfaces that span every hosted strategy:
 
 ``GET/PUT /api/platform/live-settings``
     Which live lanes may take NEW exposure. ``HOSTED_LIVE_ENABLED`` stays a
@@ -12,6 +12,9 @@ Three owner surfaces that span every hosted strategy rather than one:
     One honest state per component (broker, market data, strategy runner) plus
     the derived ``live``/``paper`` mode. A component with no evidence reports
     ``unknown``/``down`` rather than being guessed from a neighbour.
+
+``GET /api/platform/readiness``
+    Live entry readiness and the evidence for each check.
 
 ``GET /api/strategies/approvals/pending``
     Every execution request awaiting THIS owner's decision, across strategies.
@@ -61,6 +64,7 @@ from backend.api.services.kill_switch import (
     KillSwitchRefusal,
     KillSwitchService,
 )
+from backend.platform import trading_readiness
 from backend.platform.settings import (
     LIVE_LANE_KEYS,
     UNSET,
@@ -254,6 +258,17 @@ async def get_platform_status(
             loop_lag_ms=app_meta.get("loop_lag_ms") or {"p50": 0.0, "p99": 0.0}
         ),
     )
+
+
+@router.get("/platform/readiness")
+async def get_trading_readiness(owner: str = Depends(require_strategy_owner)) -> dict:
+    snapshot = await trading_readiness.current()
+    return {
+        "checked_at": snapshot.checked_at,
+        "entry_open": snapshot.entry_open,
+        "failing": snapshot.failing,
+        "checks": trading_readiness.checks_view(snapshot.checks),
+    }
 
 
 @router.get(PENDING_APPROVALS_PATH, response_model=PendingApprovalsResponse)

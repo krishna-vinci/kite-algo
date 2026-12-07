@@ -4346,6 +4346,29 @@ class AlgoWorkerProtectionApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctx.exception.status_code, 409)
         self.assertIn("open strategy runs", ctx.exception.detail)
 
+    async def test_dry_run_worker_intent_bypasses_closed_entry_readiness(self):
+        repo = _FakeWorkerRepository()
+        repo.runs["run-dry"] = {
+            "strategy_run_id": "run-dry",
+            "token_id": "worker-1",
+            "account_scope": "kite:paper-a",
+            "execution_mode": "dry_run",
+            "status": "open",
+        }
+        gate = AsyncMock(return_value=(False, {"failing": ["broker"], "checks": {}}))
+        with patch("backend.platform.trading_readiness.entry_gate", gate):
+            result = await submit_worker_intent(
+                self._request(repo),
+                "run-dry",
+                WorkerIntentRequest(
+                    intent_type="place_order", idempotency_key="dry-run-0001", payload={"order": {}},
+                ),
+            )
+
+        self.assertEqual(result["result"]["status"], "validated")
+        self.assertFalse(result["result"]["mutated_state"])
+        gate.assert_not_awaited()
+
     async def test_paper_worker_exit_does_not_close_run_when_exit_is_blocked(self):
         repo = _FakeWorkerRepository()
         repo.runs["run-paper-blocked"] = {
@@ -4564,7 +4587,10 @@ class AlgoWorkerProtectionApiTests(unittest.IsolatedAsyncioTestCase):
         request = self._request(repo)
         request.app.state.algo_worker_orders_service = live_orders
 
-        with patch("backend.api.routers.worker_execution._load_live_kite_for_account", return_value=SimpleNamespace(access_token="token")), patch(
+        gate = AsyncMock(return_value=(False, {"failing": ["broker"], "checks": {}}))
+        with patch("backend.platform.trading_readiness.entry_gate", gate), patch(
+            "backend.api.routers.worker_execution._load_live_kite_for_account", return_value=SimpleNamespace(access_token="token"),
+        ), patch(
             "backend.api.routers.worker_execution._refresh_live_account_state",
             AsyncMock(return_value={"account_id": "kite:AB1234", "reconciled_positions": 1}),
         ), patch("backend.api.routers.worker_execution.asyncio.to_thread", _run_to_thread_inline):
@@ -4573,6 +4599,7 @@ class AlgoWorkerProtectionApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response["mode"], "live")
         self.assertEqual(response["status"], "exiting")
         self.assertEqual(repo.runs["run-live"]["status"], "exiting")
+        gate.assert_not_awaited()
         live_orders.place_basket.assert_awaited_once()
         planned_orders = repo.runs["run-live"]["runtime_state"]["live_exit"]["orders"]
         self.assertEqual(planned_orders[0]["transaction_type"], "SELL")

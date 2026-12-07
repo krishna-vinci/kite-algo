@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import os
 from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -541,6 +542,45 @@ async def test_the_platform_routes_require_an_app_session(session_factory, monke
 # ---------------------------------------------------------------------------
 # platform status
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_trading_readiness_exposes_cached_evidence_to_owner_only(client, monkeypatch):
+    from backend.app import auth as auth_module
+    from backend.platform import trading_readiness
+
+    readers = trading_readiness.Readers(
+        redis_ping=AsyncMock(return_value=True),
+        ingest_states=AsyncMock(return_value=[{
+            "account_id": "kite:A", "status": "idle", "last_complete_ingest_at": NOW,
+        }]),
+        nse_session=AsyncMock(return_value={"open": False, "reason": "after_close"}),
+        unknown_outcomes=AsyncMock(return_value={}),
+        backup_last_success=AsyncMock(return_value=None),
+        components=AsyncMock(return_value={}),
+        oldest_unresolved=AsyncMock(return_value=None),
+    )
+    evaluate = trading_readiness.evaluate
+    monkeypatch.setattr(trading_readiness, "evaluate", lambda: evaluate(now=NOW, readers=readers))
+    monkeypatch.setattr(trading_readiness, "_broker_probe", None)
+    monkeypatch.setattr(trading_readiness, "_cache", None)
+    monkeypatch.setattr(trading_readiness, "_last_entry_open", None)
+    response = await client.get(f"{BASE}/readiness")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert datetime.fromisoformat(body["checked_at"]) == NOW
+    assert body["entry_open"] is False
+    assert body["failing"] == ["broker"]
+    assert body["checks"]["broker"] == {
+        "status": "down", "age_s": None,
+        "detail": "Broker profile probe has not run", "gates_entries": True,
+    }
+    assert body["checks"]["ticks"]["status"] == "skipped"
+    assert body["checks"]["backups"]["status"] == "degraded"
+
+    monkeypatch.setattr(auth_module, "get_optional_app_user", lambda _request: None)
+    assert (await client.get(f"{BASE}/readiness")).status_code == 401
 
 
 @pytest.mark.asyncio
