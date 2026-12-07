@@ -59,6 +59,7 @@ from backend.broker_api.orders.autoslice import (
     bound_run_for_plan,
     merge_order_ids,
 )
+from backend.broker_api.orders.writer import KiteWriteNotSent
 
 from .admission import AdmissionService, margin_max_age_seconds
 from .approvals import ApprovalService
@@ -2311,18 +2312,15 @@ class LivePlanAdapter:
         try:
             result = await self.intent_handler.handle(intent, context={"plan_id": plan_id})
         except Exception as exc:  # noqa: BLE001 - transport uncertainty is not a retry
-            if getattr(exc, "definite_rejection", False):
-                # A DEFINITE broker refusal (Kite validation: HTTP 400, and the
-                # order was never created) is a rejection, not transport
-                # uncertainty. The broker boundary marks the exception
-                # explicitly; the message is never string-matched here.
+            not_sent = isinstance(exc, KiteWriteNotSent)
+            if not_sent or getattr(exc, "definite_rejection", False):
                 self.barrier.record_work_event(
                     account_id=account_id,
                     strategy_id=strategy_id,
                     execution_environment="live",
                     event="work_resolved",
                     ref=step_ref,
-                    detail={"plan_id": plan_id, "outcome": "rejected"},
+                    detail={"plan_id": plan_id, "outcome": "not_sent" if not_sent else "rejected"},
                 )
                 stored = self.submissions.record_outcome(
                     plan_id=plan_id,
@@ -2331,7 +2329,8 @@ class LivePlanAdapter:
                     detail={
                         "delta": delta,
                         "error": str(exc),
-                        "broker_rejection": True,
+                        "broker_rejection": not not_sent,
+                        **({"not_sent": True} if not_sent else {}),
                         **release_evidence,
                         **({"execution_order": execution_order} if execution_order else {}),
                     },
@@ -2637,6 +2636,19 @@ class LivePlanAdapter:
             )
             return {"tag": "uncertain"}
 
+        if results and all(isinstance(result, dict) and result.get("not_sent") for result in results):
+            self.submissions.record_outcome(
+                plan_id=plan_id,
+                step_no=step_no,
+                state=state,
+                detail={
+                    "execution_order": execution_order,
+                    "limit_timeout": {**attempt, "cancel_state": "not_sent", "cancel_results": results},
+                },
+                consumer_token=sweep_token,
+            )
+            return {"tag": "skipped"}
+
         ingested_fills = self._confirmed_fill_total(plan_id=plan_id, orders=orders)
         broker_states = self._authoritative_order_states(results, orders=orders)
         resolved = {
@@ -2873,7 +2885,12 @@ class LivePlanAdapter:
                 },
                 dedupe_key=dedupe_key,
             )
-            result = await self.intent_handler.handle(intent, context={"plan_id": plan_id})
+            try:
+                result = await self.intent_handler.handle(intent, context={"plan_id": plan_id})
+            except KiteWriteNotSent as exc:
+                results.append({"order_id": order_id, "not_sent": True, "code": exc.detail})
+                refused = True
+                continue
             results.append(result)
             if self._cancel_acknowledged(result):
                 acknowledged = True

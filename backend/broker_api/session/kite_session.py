@@ -43,18 +43,13 @@ def build_kite_client(access_token: str, *, session_id: Optional[str] = None) ->
     if not access_token:
         raise HTTPException(status_code=401, detail="Missing Kite access token")
 
-    kite = KiteConnect(api_key=API_KEY)
+    kite = KiteConnect(api_key=API_KEY, timeout=KITE_HTTP_TIMEOUT_SECONDS)
     kite.set_access_token(access_token)
 
     try:
         kite.set_session_expiry_hook(lambda: _handle_session_expiry(session_id))
     except Exception:
         logger.debug("Unable to register Kite session expiry hook", exc_info=True)
-
-    try:
-        kite.set_timeout(KITE_HTTP_TIMEOUT_SECONDS)
-    except Exception:
-        logger.debug("Unable to set Kite timeout", exc_info=True)
 
     return kite
 

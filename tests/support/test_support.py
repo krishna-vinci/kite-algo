@@ -154,7 +154,7 @@ def install_dependency_stubs(*, stub_kite_orders: bool = True) -> None:
         def get_correlation_id():
             return "test-corr-id"
 
-        async def run_kite_write_action(_action, _corr_id, callback, meta=None):
+        async def run_kite_write_action(_action, _corr_id, callback, meta=None, *, priority="normal", deadline=None):
             return callback()
 
         class PlaceOrderRequest(BaseModel):

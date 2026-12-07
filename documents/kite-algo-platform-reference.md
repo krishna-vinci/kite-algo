@@ -70,8 +70,9 @@ plans.
 | strategy-runner | `compose.supervisor.yml:13-67`, `Dockerfile.supervisor` | hosted-strategy supervisor; has **no DB credentials** and talks only to the lifecycle API | — |
 | mcp-go | `compose.mcp-go.yml:8-34` (profile `mcp`) | Go MCP adapter, 73 tools | 18789:8788 |
 
-- **Migrations.** `alembic upgrade head` runs before uvicorn (`compose.yml:123`, `Dockerfile:42`). The current head
-  is `20261207_000058` (`backend/alembic/versions/20261207_000058_flatten_cancelled.py`).
+- **Migrations.** `alembic upgrade head` runs before uvicorn (`compose.yml:123`, `Dockerfile:42`). The repository head
+  is `20261207_000059` (`backend/alembic/versions/20261207_000059_reduction_executor.py`). It adds the Kite write
+  claims, reduction operations and their orders, and the writer budget.
   - **PARTIAL:** lifespan startup also executes `backend/schema.sql` (`backend/app/bootstrap.py:48-61,296`,
     `backend/app/database.py:26-33`). There are two schema paths.
 - **Deploy.** Build all images first, then recreate `finance-app` first so it migrates, then the rest. See
@@ -179,18 +180,24 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   (`backend/broker_api/session/kite_auth.py:17-172`). There is one `system` session.
   - The app **will not boot without Kite** (`bootstrap.py:307-372,718-729`).
   - The access token is stored in plain text (`kite_session.py:24`).
-- **Order rate limiting: EXISTS.** Every Kite write goes through `run_kite_write_action` → `KiteWriteThrottler`
-  (`backend/broker_api/orders/service.py:45-163`). That covers place (`:359`), modify (`:563`), cancel (`:584`), the
-  per-order basket calls, GTT (`:944`, `:1026`, `:1055`) and mutual funds (`kite_mutual_funds.py:173-243`).
-  - **How it works:** a global slot scheduler in Redis. A Lua script reserves the next free slot, spaced
-    `1/rate` apart (`:58-105`). The rate is `KITE_WRITE_OPS_PER_SEC`, default 9, with a hard cap of 10 and a floor
-    of 1 (`:46-47,154`).
-  - **Excess orders queue, they are not dropped.** A write whose slot is later waits for it: the 11th order in a
-    burst goes in the next second. The lock is shared across processes through Redis, so all services share one
-    budget.
-  - **Limits on the queue:** a write whose wait would exceed `KITE_WRITE_LIMIT_MAX_WAIT_SECONDS` (default 30 s) is
-    refused with 503 "Order queue is too long". Redis is required by default (`KITE_WRITE_LIMIT_REQUIRE_REDIS=true`);
-    there is a local-lock fallback (`:78-87`).
+- **Kite writer: EXISTS.** `run_kite_write_action` sends place, basket legs, modify, cancel, GTT, position
+  conversion, and mutual-fund writes through the finance-app writer
+  (`backend/broker_api/orders/service.py`, `backend/broker_api/mutual_funds/kite_mutual_funds.py:173-243`).
+  - The app holds `pg_try_advisory_lock(hashtext('kite-writer'))` on a dedicated PostgreSQL session. It starts
+    serving reads while waiting for ownership, retries every 3 s, checks the session before each handoff,
+    and releases it on shutdown. Lock health appears in the alert-only readiness heartbeat check
+    (`backend/app/bootstrap.py`, `backend/broker_api/orders/writer.py`, `backend/platform/trading_readiness.py`).
+  - The writer reserves at most 9 writes per rolling second and persists quota reservations before send.
+    Normal writes get up to 180 per rolling minute and 2,900 per IST calendar day. Reductions may use the
+    full 200/minute and 3,000/day. Reductions are dequeued first and can use the fourth in-flight slot when
+    three normal writes are already in flight. Placement and cancellation accept a priority argument that
+    defaults to normal.
+  - Queue deadlines are 20 s for normal and 45 s for reduction, clamped to fit the Redis processing claim's
+    TTL after allowing for the configured Kite HTTP timeout. At the daily cap the writer refuses immediately.
+    `KITE_WRITER_NOT_OWNED`, `KITE_WRITE_QUEUE_TIMEOUT`, and `KITE_WRITE_DAILY_LIMIT` are definite pre-send
+    refusals. Placement releases its own Redis processing claim and marks the intent failed with not-sent
+    evidence. In-flight requests report the broker outcome (`backend/broker_api/orders/writer.py`,
+    `backend/broker_api/orders/service.py`, `backend/strategies/live_adapter.py`).
 - **`PlaceOrderRequest`** (`backend/broker_api/orders/models.py:55-65`) has the fields `market_protection`,
   `autoslice`, and `iceberg_legs` (2–10).
   - Live F&O orders set `autoslice=true`; equity and paper sends do not. Kite child slices are linked back to the
@@ -776,7 +783,7 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 | `PROTECTION_MAX_CONCURRENCY` | 8 |
 | `PROTECTION_METRICS_PERSIST_SECONDS` | 5 |
 | `ACCOUNT_INGEST_*` | — |
-| `KITE_WRITE_OPS_PER_SEC` | 9 |
+| `KITE_WRITE_OPS_PER_SEC` | 9 (ceiling 9) |
 | `HOSTED_SUPERVISOR_*` | — |
 | `ALERTS_EMBEDDED` | true |
 
@@ -830,7 +837,7 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     - Risk policy is API-only.
     - No chain or payoff UI.
     - No inbound Telegram commands.
-    - No count cap on orders per plan or day. Only the rate limit (≤10/s, queued) exists.
+    - The writer enforces shared rolling-minute and IST daily limits. There is no cap per plan.
 
 ## 13. Corrections to earlier claims (2026-09-26 session)
 
@@ -838,9 +845,8 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   the SDK. They are only missing *inside* the frozen proposal.
 - **"No weekly/monthly roll."** Wrong. The expiry selectors and the governed option roll exist. What is missing is
   a platform-driven roll or expiry scheduler.
-- **"Orders capped at 10."** The owner means the **order rate limit**: at most 10 Kite writes per second, with the
-  rest queued into the next slots (see §3). That exists and applies to every order path. There is **no** cap on
-  the total number of orders per plan or per day.
+- **"Orders capped at 10."** The original reference described a per-second rate. The A1 writer enforces 9/s
+  with shared rolling-minute and IST daily budgets (see §3).
 
 ## 14. Working conventions
 

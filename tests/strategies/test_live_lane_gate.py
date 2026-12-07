@@ -762,3 +762,41 @@ def test_the_live_send_gate_excludes_the_plans_own_reservation():
     assert len(admission.calls) == 1
     assert admission.calls[0]["exclude_plan_id"] == "plan-77"
     assert admission.calls[0]["execution_environment"] == "live"
+
+
+@pytest.mark.asyncio
+async def test_dispatch_step_records_writer_refusal_as_definitely_not_sent():
+    from backend.broker_api.orders.writer import KiteWriteNotSent
+    from backend.strategies.live_adapter import LivePlanAdapter
+
+    handler = SimpleNamespace(handle=AsyncMock(side_effect=KiteWriteNotSent("KITE_WRITE_QUEUE_TIMEOUT")))
+    barrier = SimpleNamespace(record_work_event=Mock())
+    adapter = LivePlanAdapter(
+        session_factory=lambda: None,
+        admission=object(),
+        approvals=object(),
+        ledger=object(),
+        barrier=barrier,
+        submissions=SimpleNamespace(record_outcome=Mock(side_effect=lambda **row: row)),
+        intent_handler=handler,
+        clock=lambda: NOW,
+    )
+    spec = replace(
+        _spec(lane="single_instrument", side="SELL", increases=False, quantity=1),
+        target_quantity=0,
+        delta=-1,
+    )
+    outcome = await adapter.dispatch_step(
+        _plan(plan_kind="single_instrument", legs=[]),
+        spec,
+        binding={"strategy_run_id": "run-1"},
+        account_id="kite:A",
+        strategy_id="stg-1",
+        released_by="live-sequence",
+        quote_reader=AsyncMock(return_value={"ltp": 1500.0, "as_of": NOW.isoformat()}),
+    )
+
+    assert outcome["state"] == "rejected"
+    assert outcome["detail"]["not_sent"] is True
+    assert outcome["detail"]["broker_rejection"] is False
+    assert barrier.record_work_event.call_args.kwargs["event"] == "work_resolved"

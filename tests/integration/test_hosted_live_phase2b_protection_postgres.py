@@ -33,6 +33,7 @@ import pytest
 # The suite drives its own clock in a disposable database with no imported NSE
 # calendar, so the market session is supplied as EVIDENCE through the production
 # seam rather than guessed (see tests/support/market_session_stub.py).
+from tests.support.kite_writer import fake_kite_writer  # noqa: F401
 from tests.support.market_session_stub import open_market_session  # noqa: F401
 
 PG_ADMIN = os.environ.get("RECONCILIATION_PG_ADMIN") or os.environ.get(
@@ -1539,7 +1540,7 @@ class _AcceptThenLoseResponseKite:
         raise TimeoutError("broker accepted the order, then the response was lost")
 
 
-def test_a_post_acceptance_timeout_via_orders_service_is_never_retried(pg, monkeypatch):
+def test_a_post_acceptance_timeout_via_orders_service_is_never_retried(pg, monkeypatch, fake_kite_writer):
     """The REAL OrdersService is IDLESS for a timeout AFTER the broker accepted.
 
     ``OrdersService.place_order`` catches a generic exception and calls
@@ -1555,9 +1556,7 @@ def test_a_post_acceptance_timeout_via_orders_service_is_never_retried(pg, monke
     clock = _MoveableClock(datetime.now(timezone.utc))
     live_kite = _AcceptThenLoseResponseKite()
     redis = _FakeAsyncRedis()
-    # The production order path's own durable writes and its idempotency/limiter
-    # client are redirected at the test database and a fake redis. Nothing else
-    # about the service is stubbed.
+    # Point durable writes at the scratch database and idempotency at fake Redis.
     monkeypatch.setattr("backend.app.database.SessionLocal", pg["factory"])
     monkeypatch.setattr(
         "backend.broker_api.orders.live_order_intents.SessionLocal", pg["factory"]
@@ -1578,7 +1577,11 @@ def test_a_post_acceptance_timeout_via_orders_service_is_never_retried(pg, monke
         live_kite=live_kite,
     )
 
-    first = asyncio.run(runtime.evaluate_once())
+    async def evaluate():
+        async with fake_kite_writer():
+            return await runtime.evaluate_once()
+
+    first = asyncio.run(evaluate())
     assert first["errors"] == 0, first
     # The broker DID take the order; the platform never got the reference back.
     assert len(live_kite.placed) == 1, live_kite.placed
@@ -1598,7 +1601,7 @@ def test_a_post_acceptance_timeout_via_orders_service_is_never_retried(pg, monke
     # -- the repeat pass must NOT send again: an idless ``failed`` is ambiguous,
     #    not a refusal, so no second physical order and no new stage claim.
     clock.advance(180)
-    repeat = asyncio.run(runtime.evaluate_once())
+    repeat = asyncio.run(evaluate())
     assert repeat["errors"] == 0, repeat
     assert len(live_kite.placed) == 1, live_kite.placed
     assert [state for _digest, state in _stage_states(pg, option_run.strategy_run_id)] == [

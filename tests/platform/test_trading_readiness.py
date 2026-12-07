@@ -253,3 +253,18 @@ def test_ingest_accounts_exclude_the_paper_only_hosted_allowlist(monkeypatch):
     monkeypatch.setattr(readiness, "_system_user_id", lambda _db: "B")
 
     assert [row["account_id"] for row in readiness._read_ingest_states()] == ["kite:A", "kite:B"]
+
+
+@pytest.mark.asyncio
+async def test_lost_kite_writer_lock_is_visible_and_alert_only(readers):
+    readers.components.return_value = {
+        "kite_writer": {
+            "status": "degraded",
+            "last_heartbeat": NOW.isoformat(),
+            "meta": {"interval_seconds": 10},
+        }
+    }
+    result = await readiness.evaluate(now=NOW, readers=readers)
+    assert result.entry_open
+    assert result.checks["heartbeats"].status == "degraded"
+    assert "kite_writer" in result.checks["heartbeats"].detail

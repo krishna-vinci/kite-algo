@@ -6,6 +6,7 @@ from fastapi import FastAPI
 import pytest
 from starlette.routing import Route
 
+from tests.support.kite_writer import fake_kite_writer, started_kite_writer  # noqa: F401
 from tests.support.test_support import install_dependency_stubs, iter_mounted_routes
 
 os.environ.setdefault("DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/kite_algo_test")
@@ -87,7 +88,7 @@ def test_restored_routes_are_cookie_protected() -> None:
 
 
 @pytest.mark.asyncio
-async def test_kite_place_payload_preserves_autoslice(monkeypatch) -> None:
+async def test_kite_place_payload_preserves_autoslice(started_kite_writer) -> None:
     from backend.broker_api.orders.models import PlaceOrderRequest
     from backend.broker_api.orders.service import OrdersService
 
@@ -104,12 +105,6 @@ async def test_kite_place_payload_preserves_autoslice(monkeypatch) -> None:
             calls.append(("place_order", {}, dict(params)))
             return "EQUITY-1"
 
-    async def _immediate(_action, _corr_id, func, **_kwargs):
-        return func()
-
-    monkeypatch.setattr(
-        "backend.broker_api.orders.service.run_kite_write_action", _immediate
-    )
     fno = PlaceOrderRequest.model_validate(
         {
             "exchange": "NFO",
@@ -178,14 +173,10 @@ def _recording_kite(calls, *, raise_exc=None):
 
 
 @pytest.mark.asyncio
-async def test_market_orders_get_default_market_protection(monkeypatch) -> None:
+async def test_market_orders_get_default_market_protection(monkeypatch, started_kite_writer) -> None:
     """Kite refuses API MARKET orders without market protection (2026-09-30)."""
     from backend.broker_api.orders.service import OrdersService
 
-    async def _immediate(_action, _corr_id, func, **_kwargs):
-        return func()
-
-    monkeypatch.setattr("backend.broker_api.orders.service.run_kite_write_action", _immediate)
     monkeypatch.delenv("KITE_DEFAULT_MARKET_PROTECTION", raising=False)
     calls = []
 
@@ -208,14 +199,10 @@ async def test_market_orders_get_default_market_protection(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_kite_input_exception_is_a_definite_rejection(monkeypatch) -> None:
+async def test_kite_input_exception_is_a_definite_rejection(started_kite_writer) -> None:
     from backend.broker_api.orders.service import KiteInputException as InputException
     from backend.broker_api.orders.service import OrdersService
 
-    async def _immediate(_action, _corr_id, func, **_kwargs):
-        return func()
-
-    monkeypatch.setattr("backend.broker_api.orders.service.run_kite_write_action", _immediate)
     kite = _recording_kite([], raise_exc=InputException("Market orders without market protection are not allowed via API."))
 
     with pytest.raises(Exception) as caught:
@@ -223,3 +210,43 @@ async def test_kite_input_exception_is_a_definite_rejection(monkeypatch) -> None
 
     assert getattr(caught.value, "definite_rejection", False) is True
     assert caught.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_writer_refusal_releases_claim_and_marks_intent_not_sent(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from backend.broker_api.orders import live_order_intents, service
+    from backend.broker_api.orders.writer import KiteWriteNotSent
+    from backend.execution_accounting import kite_costs
+
+    redis = SimpleNamespace(set=AsyncMock(return_value=True), eval=AsyncMock(return_value=1))
+    create_intent = Mock()
+    mark_failed = Mock()
+    monkeypatch.setattr(service, "get_redis", lambda: redis)
+    monkeypatch.setattr(live_order_intents, "create_live_order_intent", create_intent)
+    monkeypatch.setattr(live_order_intents, "mark_live_order_intent_failed", mark_failed)
+    monkeypatch.setattr(kite_costs, "build_live_order_cost_contract", lambda **_: SimpleNamespace(journal_payload=dict))
+    refuse = AsyncMock(side_effect=KiteWriteNotSent("KITE_WRITE_QUEUE_TIMEOUT"))
+    monkeypatch.setattr(service, "run_kite_write_action", refuse)
+    calls = []
+    order = _order("MARKET", attribution={
+        "strategy_run_id": "run-1", "strategy_family": "test", "strategy_name": "test",
+        "execution_mode": "live", "account_ref": "kite:A", "entry_surface": "test",
+        "client_order_ref": "KA123",
+    })
+
+    with pytest.raises(KiteWriteNotSent):
+        await service.OrdersService().place_order(
+            _recording_kite(calls), order, "corr", "key", "session", priority="reduction",
+        )
+
+    assert not calls
+    create_intent.assert_called_once()
+    assert mark_failed.call_args.kwargs["error"]["not_sent"] is True
+    assert refuse.await_args.kwargs["priority"] == "reduction"
+    assert refuse.await_args.kwargs["deadline"] is not None
+    redis.set.assert_awaited_once()
+    redis.eval.assert_awaited_once()
+    assert redis.eval.await_args.args[-2:] == redis.set.await_args.args

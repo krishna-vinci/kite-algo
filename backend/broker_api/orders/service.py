@@ -17,7 +17,6 @@ except ImportError:  # pragma: no cover - test stubs replace kiteconnect with a 
 
     class KiteInputException(Exception):
         """Stand-in so the module imports where kiteconnect is stubbed."""
-from redis.exceptions import ConnectionError as RedisConnectionError
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -27,14 +26,19 @@ from backend.broker_api.instruments.instruments_repository import InstrumentsRep
 from backend.broker_api.orders.models import *
 from backend.broker_api.orders.order_runtime import PositionPnL, order_event_runtime, realtime_positions_service
 from backend.broker_api.orders.worker_execution_links import worker_execution_links_store
-from backend.broker_api.session.kite_session import KiteSession, get_kite, get_kite_session_id, get_session_account_id
+from backend.broker_api.orders.writer import (
+    IDEMPOTENCY_MARGIN_SECONDS,
+    IDEMPOTENCY_PROCESSING_TTL_SECONDS,
+    KiteWriteNotSent,
+    WritePriority,
+    kite_writer,
+)
+from backend.broker_api.session.kite_session import KITE_HTTP_TIMEOUT_SECONDS, KiteSession, get_kite, get_kite_session_id, get_session_account_id
 
 logger = logging.getLogger(__name__)
 logger = logging.getLogger(__name__)
 
 API_KEY = os.getenv("KITE_API_KEY")
-
-IDEMPOTENCY_PROCESSING_TTL_SECONDS = max(30, int(os.getenv("KITE_ORDER_IDEMPOTENCY_PROCESSING_TTL_SECONDS", "120")))
 
 IDEMPOTENCY_COMPLETED_TTL_SECONDS = max(
     IDEMPOTENCY_PROCESSING_TTL_SECONDS,
@@ -92,125 +96,17 @@ class BrokerOrderRejected(HTTPException):
         self.broker_code = broker_code
 
 
-class KiteWriteThrottler:
-    def __init__(self, rate_per_second: float):
-        capped_rate = min(10.0, max(1.0, rate_per_second))
-        self.rate_per_second = capped_rate
-        self.min_interval_seconds = 1.0 / capped_rate
-        self.interval_ms = max(1, int(self.min_interval_seconds * 1000))
-        self.redis_key = os.getenv("KITE_WRITE_LIMIT_REDIS_KEY", "kite:write_limit:next_slot_ms")
-        self.redis_ttl_ms = max(5000, int(os.getenv("KITE_WRITE_LIMIT_REDIS_TTL_MS", "60000")))
-        self.require_redis = os.getenv("KITE_WRITE_LIMIT_REQUIRE_REDIS", "true").lower() == "true"
-        self.max_wait_seconds = max(1.0, float(os.getenv("KITE_WRITE_LIMIT_MAX_WAIT_SECONDS", "30")))
-        self._local_fallback_lock = asyncio.Lock()
-        self._local_next_slot_at = 0.0
-
-    _RESERVE_SLOT_SCRIPT = """
-local interval_ms = tonumber(ARGV[1])
-local ttl_ms = tonumber(ARGV[2])
-local max_wait_ms = tonumber(ARGV[3])
-local t = redis.call('TIME')
-local now_ms = (tonumber(t[1]) * 1000) + math.floor(tonumber(t[2]) / 1000)
-local current = tonumber(redis.call('GET', KEYS[1]) or '0')
-local scheduled_ms = now_ms
-if current > now_ms then
-    scheduled_ms = current
-end
-local wait_ms = scheduled_ms - now_ms
-if wait_ms > max_wait_ms then
-    return {-1, now_ms, wait_ms}
-end
-local next_slot_ms = scheduled_ms + interval_ms
-redis.call('PSETEX', KEYS[1], ttl_ms, tostring(next_slot_ms))
-return {scheduled_ms, now_ms, wait_ms}
-"""
-
-    async def _reserve_local_slot(self) -> tuple[float, int]:
-        async with self._local_fallback_lock:
-            now = monotonic()
-            scheduled = max(now, self._local_next_slot_at)
-            wait_seconds = max(0.0, scheduled - now)
-            queue_depth = max(0, int(round(wait_seconds / self.min_interval_seconds)))
-            if wait_seconds > self.max_wait_seconds:
-                raise HTTPException(status_code=503, detail="Order queue is too long. Please retry.")
-            self._local_next_slot_at = scheduled + self.min_interval_seconds
-            return wait_seconds, queue_depth
-
-    async def _reserve_global_slot(self) -> tuple[float, int]:
-        redis = get_redis()
-        result = await redis.eval(
-            self._RESERVE_SLOT_SCRIPT,
-            1,
-            self.redis_key,
-            self.interval_ms,
-            self.redis_ttl_ms,
-            int(self.max_wait_seconds * 1000),
-        )
-        scheduled_ms = int(result[0])
-        if scheduled_ms < 0:
-            raise HTTPException(status_code=503, detail="Order queue is too long. Please retry.")
-        now_ms = int(result[1])
-        wait_ms = max(0, int(result[2]))
-        queue_depth = max(0, int(wait_ms // self.interval_ms))
-        return wait_ms / 1000.0, queue_depth
-
-    async def execute(
-        self,
-        action_name: str,
-        corr_id: str,
-        func: Callable[[], Any],
-        *,
-        meta: Optional[Dict[str, Any]] = None,
-    ) -> Any:
-        limiter_mode = "redis"
-        try:
-            wait_seconds, queue_depth = await self._reserve_global_slot()
-        except (RedisConnectionError, OSError) as exc:
-            if self.require_redis:
-                logger.error(
-                    "Redis write limiter unavailable; rejecting Kite write",
-                    extra={"action": action_name, "correlation_id": corr_id, "error": str(exc), **(meta or {})},
-                )
-                raise HTTPException(status_code=503, detail="Order dispatcher unavailable. Please retry.")
-            limiter_mode = "local-fallback"
-            wait_seconds, queue_depth = await self._reserve_local_slot()
-        except Exception as exc:
-            if self.require_redis:
-                logger.error(
-                    "Unexpected Redis limiter error; rejecting Kite write",
-                    extra={"action": action_name, "correlation_id": corr_id, "error": str(exc), **(meta or {})},
-                    exc_info=True,
-                )
-                raise HTTPException(status_code=503, detail="Order dispatcher unavailable. Please retry.")
-            limiter_mode = "local-fallback"
-            wait_seconds, queue_depth = await self._reserve_local_slot()
-
-        if wait_seconds > 0:
-            logger.info(
-                "Throttling Kite write action",
-                extra={
-                    "action": action_name,
-                    "correlation_id": corr_id,
-                    "limiter_mode": limiter_mode,
-                    "wait_seconds": round(wait_seconds, 4),
-                    "queue_depth": queue_depth,
-                    **(meta or {}),
-                },
-            )
-            await asyncio.sleep(wait_seconds)
-
-        return await asyncio.to_thread(func)
-
-write_throttler = KiteWriteThrottler(float(os.getenv("KITE_WRITE_OPS_PER_SEC", "9")))
-
 async def run_kite_write_action(
     action_name: str,
     corr_id: str,
     func: Callable[[], Any],
     *,
     meta: Optional[Dict[str, Any]] = None,
+    priority: WritePriority = "normal",
+    deadline: float | None = None,
 ) -> Any:
-    return await write_throttler.execute(action_name, corr_id, func, meta=meta)
+    return await kite_writer.execute(action_name, corr_id, func, meta=meta, priority=priority, deadline=deadline)
+
 
 class OrdersService:
     def _log_context(self, corr_id: str, kite: KiteConnect, **kwargs) -> Dict[str, Any]:
@@ -235,12 +131,13 @@ class OrdersService:
         body_hash: str,
         response: Optional[Response],
         log_ctx: Dict[str, Any],
-    ) -> tuple[Optional[str], Optional[PlaceOrderResponse]]:
+    ) -> tuple[str, str | None, PlaceOrderResponse | None]:
         redis_key = self._idempotency_redis_key(session_id, idempotency_key)
         now = datetime.now(timezone.utc).isoformat()
         pending_payload = json.dumps(
             {
                 "status": "processing",
+                "claim_token": uuid.uuid4().hex,
                 "body_hash": body_hash,
                 "created_at": now,
                 "updated_at": now,
@@ -249,7 +146,7 @@ class OrdersService:
 
         claimed = await redis_client.set(redis_key, pending_payload, ex=IDEMPOTENCY_PROCESSING_TTL_SECONDS, nx=True)
         if claimed:
-            return redis_key, None
+            return redis_key, pending_payload, None
 
         current_raw = await redis_client.get(redis_key)
         if not current_raw:
@@ -269,7 +166,7 @@ class OrdersService:
             logger.info("Idempotent replay", extra={**log_ctx, "replay": True, "order_id": order_id})
             if response:
                 response.headers["Idempotent-Replay"] = "true"
-            return redis_key, PlaceOrderResponse(order_id=order_id)
+            return redis_key, None, PlaceOrderResponse(order_id=order_id)
 
         raise HTTPException(
             status_code=409,
@@ -300,8 +197,19 @@ class OrdersService:
         )
         await redis_client.set(redis_key, payload, ex=IDEMPOTENCY_COMPLETED_TTL_SECONDS)
 
-    async def _clear_idempotent_order(self, redis_client, redis_key: str) -> None:
-        await redis_client.delete(redis_key)
+    async def _clear_idempotent_order(self, redis_client, redis_key: str, pending_payload: str) -> None:
+        # A delayed waiter must never delete a replacement claim.
+        await redis_client.eval(
+            """
+            if redis.call('GET', KEYS[1]) == ARGV[1] then
+                return redis.call('DEL', KEYS[1])
+            end
+            return 0
+            """,
+            1,
+            redis_key,
+            pending_payload,
+        )
 
     def _raw_request(self, method: str, url: str, kite: KiteConnect, corr_id: str, **kwargs) -> Any:
         headers = {
@@ -316,6 +224,8 @@ class OrdersService:
         logger.info(f"Raw request sent", extra=log_ctx)
 
         try:
+            if method != "GET":
+                kwargs.setdefault("timeout", KITE_HTTP_TIMEOUT_SECONDS)
             resp = requests.request(method, url, headers=headers, **kwargs)
             resp.raise_for_status()
             return resp.json()
@@ -343,18 +253,27 @@ class OrdersService:
         response: Optional[Response] = None,
         basket_execution_id: Optional[str] = None,
         basket_leg_index: Optional[int] = None,
+        *,
+        priority: WritePriority = "normal",
     ) -> PlaceOrderResponse:
         log_ctx = self._log_context(corr_id, kite, variety=req.variety.value, symbol=req.tradingsymbol)
         redis_client = None
         cache_key = None
         body_hash = None
+        pending_payload = None
+        claim_deadline = None
         attribution = None
         
         if idempotency_key and session_id:
             try:
                 redis_client = get_redis()
                 body_hash = self._idempotency_body_hash(req)
-                cache_key, replay_response = await self._begin_idempotent_order(
+                # Include all pre-enqueue work in the processing claim's lifetime.
+                claim_deadline = (
+                    monotonic() + IDEMPOTENCY_PROCESSING_TTL_SECONDS
+                    - KITE_HTTP_TIMEOUT_SECONDS - IDEMPOTENCY_MARGIN_SECONDS
+                )
+                cache_key, pending_payload, replay_response = await self._begin_idempotent_order(
                     redis_client,
                     session_id,
                     idempotency_key,
@@ -435,6 +354,8 @@ class OrdersService:
                     corr_id,
                     send_order,
                     meta=log_ctx,
+                    priority=priority,
+                    deadline=claim_deadline,
                 )
             except KiteInputException as exc:
                 # The order was NEVER created: Kite refused the request itself.
@@ -492,20 +413,25 @@ class OrdersService:
             logger.info("Order placed successfully", extra=log_ctx)
             return PlaceOrderResponse(order_id=order_id)
         except HTTPException as e:
-            if attribution and attribution.client_order_ref and e.status_code in {400, 401, 403, 404, 409, 422}:
+            not_sent = isinstance(e, KiteWriteNotSent)
+            if attribution and attribution.client_order_ref and (not_sent or e.status_code in {400, 401, 403, 404, 409, 422}):
                 try:
                     from backend.broker_api.orders.live_order_intents import mark_live_order_intent_failed
 
                     mark_live_order_intent_failed(
                         client_order_ref=attribution.client_order_ref,
-                        error={"status_code": e.status_code, "detail": e.detail},
+                        error={
+                            "status_code": e.status_code,
+                            "detail": e.detail,
+                            **({"not_sent": True} if not_sent else {}),
+                        },
                     )
                 except Exception as mark_error:
                     logger.error("Failed to mark live order intent failed", extra={**log_ctx, "error": str(mark_error)}, exc_info=True)
             if redis_client and cache_key:
                 try:
-                    if e.status_code in {400, 401, 403, 404, 409, 422}:
-                        await self._clear_idempotent_order(redis_client, cache_key)
+                    if not_sent or e.status_code in {400, 401, 403, 404, 409, 422}:
+                        await self._clear_idempotent_order(redis_client, cache_key, pending_payload)
                     else:
                         await self._store_uncertain_idempotent_order(redis_client, cache_key, body_hash or "", str(e.detail))
                 except Exception as redis_error:
@@ -666,7 +592,10 @@ class OrdersService:
                 raise HTTPException(status_code=400, detail=str(e))
             raise e
 
-    async def cancel_order(self, kite: KiteConnect, variety: str, order_id: str, corr_id: str, parent_order_id: Optional[str] = None) -> dict:
+    async def cancel_order(
+        self, kite: KiteConnect, variety: str, order_id: str, corr_id: str,
+        parent_order_id: Optional[str] = None, *, priority: WritePriority = "normal",
+    ) -> dict:
         log_ctx = self._log_context(corr_id, kite, variety=variety, order_id=order_id, parent_order_id=parent_order_id)
         logger.info("Cancelling order", extra=log_ctx)
         try:
@@ -679,6 +608,7 @@ class OrdersService:
                 corr_id,
                 lambda: self._raw_request("DELETE", f"https://api.kite.trade/orders/{variety}/{order_id}", kite, corr_id, params=params),
                 meta=log_ctx,
+                priority=priority,
             )
             return {"order_id": result.get("data", {}).get("order_id", order_id)}
         except Exception as e:
@@ -1004,6 +934,8 @@ class GTTService:
         logger.info(f"GTT raw request sent", extra=log_ctx)
 
         try:
+            if method != "GET":
+                kwargs.setdefault("timeout", KITE_HTTP_TIMEOUT_SECONDS)
             resp = requests.request(method, url, headers=headers, **kwargs)
             resp.raise_for_status()
             return resp.json()

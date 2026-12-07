@@ -244,6 +244,7 @@ async def _backups(now: datetime, readers: Readers) -> tuple[str, float | None, 
 async def _heartbeats(now: datetime, readers: Readers) -> tuple[str, float | None, str]:
     ages = []
     late = []
+    issues = []
     for name, component in sorted((await readers.components()).items()):
         meta = component.get("meta") or {}
         interval = meta.get("interval_seconds") or meta.get("poll_seconds")
@@ -254,9 +255,13 @@ async def _heartbeats(now: datetime, readers: Readers) -> tuple[str, float | Non
             ages.append(age)
         if age is None or age > 3 * float(interval):
             late.append(name)
+        elif name == "kite_writer" and component.get("status") == "degraded":
+            issues.append("kite_writer does not own the write lock")
     oldest = max(ages, default=None)
     if late:
-        return "degraded", oldest, "Late or missing heartbeats for " + ", ".join(late)
+        issues.append("Late or missing heartbeats for " + ", ".join(late))
+    if issues:
+        return "degraded", oldest, ". ".join(issues)
     if not ages:
         return "degraded", None, "No monitored heartbeat intervals are available"
     return "ok", oldest, "Monitored component heartbeats are current"

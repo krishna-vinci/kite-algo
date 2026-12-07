@@ -6,6 +6,7 @@ import logging
 import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from functools import partial
 from typing import Any, Dict, Optional
 
 from fastapi import FastAPI
@@ -35,13 +36,14 @@ from backend.broker_api.instruments.index_ingestion import refresh_live_metrics_
 from backend.broker_api.instruments.instruments_repository import InstrumentsRepository
 from backend.broker_api.orders import order_event_runtime, realtime_positions_service, refresh_processing_stuck_rows
 from backend.broker_api.orders.order_runtime import order_loop_interval, order_session_open
+from backend.broker_api.orders.writer import connect_writer_database, kite_writer
 from backend.broker_api.session.kite_auth import API_KEY, login_headless
 from backend.broker_api.session.kite_session import KiteSession, build_kite_client, get_system_access_token, make_account_id, rotate_broker_access_token
 from backend.broker_api.orders.market_runtime_client import MarketDataRuntime, market_runtime_enabled
 from backend.platform.order_alerts import OrderAlertListener, feed_broker_order_book, order_alerts_enabled
 from backend.broker_api.options.options_greeks import prewarm_options_engine
 from backend.shared.runtime_stats import run_stats_sampler
-from backend.app.database import SessionLocal, database as async_db, get_db_connection
+from backend.app.database import DATABASE_URL, SessionLocal, database as async_db, get_db_connection
 from backend.journaling.runtime import JournalRuntimeWorker
 from backend.journaling.service import JournalService
 from backend.app.monitor import heartbeat, set_component_status, set_meta
@@ -383,7 +385,27 @@ async def _paper_broker_ltp_fallback(exchange: str, tradingsymbol: str) -> Optio
         return None
 
 
+def _kite_writer_health(owned: bool) -> None:
+    set_component_status(
+        "kite_writer",
+        "healthy" if owned else "degraded",
+        detail="Kite writer lock held" if owned else "Kite writer lock unavailable",
+        meta={"interval_seconds": 10},
+    )
+
+
+@asynccontextmanager
 async def combined_lifespan(app: FastAPI):
+    try:
+        async with _app_lifespan(app):
+            yield
+    finally:
+        await kite_writer.stop()
+        set_component_status("kite_writer", "stopped", detail="Kite writer stopped")
+
+
+@asynccontextmanager
+async def _app_lifespan(app: FastAPI):
     global market_data_runtime
     # Perform headless login at startup and store the KiteConnect instance
     token_watcher_task = None
@@ -412,6 +434,7 @@ async def combined_lifespan(app: FastAPI):
     try:
         # Ensure the schema is applied before any other database operations
         run_schema_migrations()
+        kite_writer.start(partial(connect_writer_database, DATABASE_URL), on_ownership=_kite_writer_health)
         # Hosted-strategy decisions join the auto-journal in the app process.
         from backend.strategies import journal_bridge
 
@@ -1000,6 +1023,9 @@ async def combined_lifespan(app: FastAPI):
     
     # Cleanup on shutdown
     set_component_status("app", "stopping", detail="Application shutdown in progress")
+    # Drain handed-off callbacks before cancelling their calling loops. The
+    # writer keeps its lock until the rest of the lifespan has stopped.
+    await kite_writer.quiesce()
     if trading_readiness_task is not None:
         trading_readiness_task.cancel()
         await asyncio.gather(trading_readiness_task, return_exceptions=True)
@@ -1034,7 +1060,7 @@ async def combined_lifespan(app: FastAPI):
             token_watcher_task.cancel()
             try:
                 await token_watcher_task
-            except Exception:
+            except (asyncio.CancelledError, Exception):
                 pass
     except Exception:
         pass
@@ -1044,7 +1070,7 @@ async def combined_lifespan(app: FastAPI):
             scheduler_task.cancel()
             try:
                 await scheduler_task
-            except Exception:
+            except (asyncio.CancelledError, Exception):
                 pass
     except Exception:
         pass
@@ -1054,7 +1080,7 @@ async def combined_lifespan(app: FastAPI):
             daily_instruments_refresh_task.cancel()
             try:
                 await daily_instruments_refresh_task
-            except Exception:
+            except (asyncio.CancelledError, Exception):
                 pass
     except Exception:
         pass
@@ -1064,7 +1090,7 @@ async def combined_lifespan(app: FastAPI):
             index_refresh_task.cancel()
             try:
                 await index_refresh_task
-            except Exception:
+            except (asyncio.CancelledError, Exception):
                 pass
     except Exception:
         pass
@@ -1080,7 +1106,7 @@ async def combined_lifespan(app: FastAPI):
             calendar_refresh_task.cancel()
             try:
                 await calendar_refresh_task
-            except Exception:
+            except (asyncio.CancelledError, Exception):
                 pass
     except Exception:
         pass
@@ -1090,7 +1116,7 @@ async def combined_lifespan(app: FastAPI):
             fundamentals_sync_task.cancel()
             try:
                 await fundamentals_sync_task
-            except Exception:
+            except (asyncio.CancelledError, Exception):
                 pass
     except Exception:
         pass
@@ -1112,7 +1138,7 @@ async def combined_lifespan(app: FastAPI):
             order_runtime_task.cancel()
             try:
                 await order_runtime_task
-            except Exception:
+            except (asyncio.CancelledError, Exception):
                 pass
     except Exception:
         pass
@@ -1122,7 +1148,7 @@ async def combined_lifespan(app: FastAPI):
             positions_runtime_task.cancel()
             try:
                 await positions_runtime_task
-            except Exception:
+            except (asyncio.CancelledError, Exception):
                 pass
     except Exception:
         pass
@@ -1132,7 +1158,7 @@ async def combined_lifespan(app: FastAPI):
             worker_protection_task.cancel()
             try:
                 await worker_protection_task
-            except Exception:
+            except (asyncio.CancelledError, Exception):
                 pass
     except Exception:
         pass
@@ -1142,7 +1168,7 @@ async def combined_lifespan(app: FastAPI):
             expiry_watch_task.cancel()
             try:
                 await expiry_watch_task
-            except Exception:
+            except (asyncio.CancelledError, Exception):
                 pass
     except Exception:
         pass
@@ -1152,7 +1178,7 @@ async def combined_lifespan(app: FastAPI):
             worker_runtime_stale_recovery_task.cancel()
             try:
                 await worker_runtime_stale_recovery_task
-            except Exception:
+            except (asyncio.CancelledError, Exception):
                 pass
     except Exception:
         pass
@@ -1162,7 +1188,7 @@ async def combined_lifespan(app: FastAPI):
             worker_runtime_exiting_recovery_task.cancel()
             try:
                 await worker_runtime_exiting_recovery_task
-            except Exception:
+            except (asyncio.CancelledError, Exception):
                 pass
     except Exception:
         pass
@@ -1172,7 +1198,7 @@ async def combined_lifespan(app: FastAPI):
             bracket_executor_task.cancel()
             try:
                 await bracket_executor_task
-            except Exception:
+            except (asyncio.CancelledError, Exception):
                 pass
     except Exception:
         pass

@@ -578,6 +578,21 @@ class LimitTimeoutTests(unittest.TestCase):
         self.assertEqual(stored["state"], "pending", "uncertain work must stay unresolved")
         self.assertEqual(stored["detail"]["limit_timeout"]["cancel_state"], "uncertain")
 
+    def test_writer_refusal_leaves_the_order_working_and_records_cancel_not_sent(self):
+        from backend.broker_api.orders.writer import KiteWriteNotSent
+
+        class RefusingWriter(_FakeBroker):
+            async def handle(self, intent, **kwargs):
+                raise KiteWriteNotSent("KITE_WRITER_NOT_OWNED")
+
+        submissions = _FakeSubmissions([self._row()])
+        adapter = _adapter(broker=RefusingWriter(), submissions=submissions, fill_reader=lambda **_: [])
+        counts = asyncio.run(adapter.expire_timed_out_limits())
+        self.assertEqual(counts["uncertain"], 0)
+        stored = submissions.rows[("plan-1", 2)]
+        self.assertEqual(stored["state"], "pending")
+        self.assertEqual(stored["detail"]["limit_timeout"]["cancel_state"], "not_sent")
+
     def test_a_restarted_process_never_sends_a_second_cancel(self):
         submissions = _FakeSubmissions([self._row()])
         broker = _FakeBroker(fail_cancel=True)
