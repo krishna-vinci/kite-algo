@@ -471,6 +471,10 @@ class ReconciliationEvidenceCollector:
             protection_state = "active" if protection.get("exit_submitted") else "settled"
             recovery = dict(runtime_state.get("runtime_recovery") or {})
             recovery_action_required = bool(recovery.get("action_required"))
+            if (recovery.get("reason") == "live_stale_unprotected" and exposure_state == "flat"
+                    and work_state in ("none", "settled")):
+                # That flag asks for protection of an exposure. A proven flat book has none.
+                recovery_action_required = False
         elif not launched:
             protection_state = "settled"
 
