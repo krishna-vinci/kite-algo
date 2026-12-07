@@ -40,7 +40,7 @@ from sqlalchemy import create_engine, text  # noqa: E402
 from sqlalchemy.orm import sessionmaker  # noqa: E402
 
 from backend.strategies.attribution import SqlAttributionStore  # noqa: E402
-from backend.strategies.settlement import ExecutionBarrier, SettlementService  # noqa: E402
+from backend.strategies.settlement import ExecutionBarrier, SettlementService, enumerate_inflight_work  # noqa: E402
 
 PG_URL = os.environ.get("SETTLEMENT_PG_URL") or os.environ.get("ALERTS_TEST_DATABASE_URL", "")
 
@@ -223,19 +223,59 @@ def seed_order_state(sf, *, order_id="OID-1", status="OPEN", account=ACCOUNT):
         "INSERT INTO public.order_state_projection "
         "(account_id, order_id, latest_status, latest_event_timestamp, terminal) "
         "VALUES (:account, :order_id, :status, NOW(), :terminal)",
-        {"account": account, "order_id": order_id, "status": status, "terminal": status in ("COMPLETE", "CANCELLED", "REJECTED", "LAPSED")},
+        {"account": account, "order_id": order_id, "status": status, "terminal": status in (
+            "COMPLETE", "CANCELLED", "REJECTED", "LAPSED", "COMPLETE_FROM_FILLS", "EXPIRED_EOD_DERIVED",
+        )},
     )
 
 
-def seed_fill(sf, *, account=ACCOUNT, order_id="OID-1", trade_id="T-1", side="BUY", qty=100):
+def seed_fill(sf, *, account=ACCOUNT, order_id="OID-1", trade_id="T-1", side="BUY", qty=100,
+              symbol="RELIANCE"):
     _exec(
         sf,
         "INSERT INTO public.order_trade_fills "
         "(account_id, trade_id, order_id, instrument_token, exchange, tradingsymbol, product, "
         " transaction_type, quantity, price, fill_timestamp, payload_json) "
-        "VALUES (:account, :trade_id, :order_id, 738561, 'NSE', 'RELIANCE', 'CNC', "
+        "VALUES (:account, :trade_id, :order_id, 738561, 'NSE', :symbol, 'CNC', "
         " :side, :qty, 100.0, NOW(), '{}')",
-        {"account": account, "order_id": order_id, "trade_id": trade_id, "side": side, "qty": qty},
+        {"account": account, "order_id": order_id, "trade_id": trade_id, "side": side, "qty": qty,
+         "symbol": symbol},
+    )
+
+
+def seed_adjustment(sf, *, quantity, sid=STRATEGY, symbol="RELIANCE"):
+    SqlAttributionStore(session_factory=sf).create_reclassification(
+        account_id=ACCOUNT, strategy_id=sid, owner_id=OWNER, reason_code="manual_close",
+        created_by=OWNER, evidence={"broker_net_quantity": 0},
+        lines=[{"instrument_token": 738561, "exchange": "NSE", "tradingsymbol": symbol,
+                "product": "CNC", "quantity_delta": quantity}],
+    )
+
+
+def seed_hosted_submission(sf):
+    plan_id = str(uuid.uuid4())
+    _exec(
+        sf,
+        """
+        INSERT INTO instrument_catalog_generations (id, status) VALUES (:plan, 'published');
+        INSERT INTO strategy_proposals (
+            proposal_id, strategy_id, account_id, evaluation_id, evaluation_kind,
+            strategy_run_id, target_kind, payload, payload_sha256, status
+        ) VALUES (:plan, :sid, :account, 'eval', 'run_now', 'run-1',
+                  'single_instrument', '{}', 'sha', 'validated');
+        INSERT INTO strategy_plans (
+            plan_id, proposal_id, strategy_id, account_id, plan_kind, plan_hash,
+            logical_plan, resolved_plan, pinned_catalog_generation
+        ) VALUES (:plan, :plan, :sid, :account, 'single_instrument', 'hash',
+                  '{}', '{}', :plan);
+        INSERT INTO public.live_plan_submissions (
+            submission_id, plan_id, step_no, step_ref, strategy_id, account_id,
+            execution_environment, state, broker_order_ids, delta_snapshot, detail
+        ) VALUES ('submission', :plan, 0, 'step', :sid, :account, 'live', 'filled', '["OID-1"]',
+                  '{"quantity": 2, "side": "BUY"}',
+                  '{"step_spec":{"broker_exchange":"NSE","broker_symbol":"RELIANCE","product":"CNC"}}')
+        """,
+        {"plan": plan_id, "sid": STRATEGY, "account": ACCOUNT},
     )
 
 
@@ -461,6 +501,125 @@ def test_partial_cancellation_keeps_in_flight_nonempty(disposable_db):
     barrier = ExecutionBarrier(session_factory=sf)
     result = barrier.record_proof(account_id=ACCOUNT, strategy_id=STRATEGY, execution_environment="live")
     assert not result.recorded
+
+
+def test_hosted_order_fills_and_audited_manual_close_allow_quiescence(disposable_db):
+    sf = disposable_db
+    seed_strategy(sf)
+    seed_run(sf)
+    seed_binding(sf)
+    seed_hosted_submission(sf)
+    seed_link(sf)
+    seed_order_state(sf, status="COMPLETE_FROM_FILLS")
+    _exec(
+        sf,
+        """
+        INSERT INTO public.live_order_intents (
+            intent_id, client_order_ref, account_id, strategy_run_id, strategy_family,
+            strategy_name, entry_surface, broker_order_id, status
+        ) VALUES ('intent', 'tag', :account, 'run-1', 'hosted', 'strategy', 'hosted_plan', 'OID-1', 'placed')
+        """,
+        {"account": ACCOUNT},
+    )
+    for trade_id in ("T-1", "T-2"):
+        seed_fill(sf, trade_id=trade_id, qty=1)
+        seed_link(sf, trade_id=trade_id)
+    seed_adjustment(sf, quantity=-2)
+
+    barrier = ExecutionBarrier(session_factory=sf)
+    book = dict(account_id=ACCOUNT, strategy_id=STRATEGY, execution_environment="live")
+    result = barrier.record_proof(**book)
+    assert result.recorded, result.inflight
+
+    # Order coverage in a pending submission uses the same fill proof, but
+    # the submission itself remains outstanding until its durable state advances.
+    _exec(sf, "UPDATE live_plan_submissions SET state = 'pending'")
+    with sf() as db:
+        (item,) = enumerate_inflight_work(**book, db=db)
+    assert item.kind == "live_submission_pending"
+    assert item.detail["uncovered_order_ids"] == []
+
+    _exec(sf, """UPDATE live_plan_submissions SET broker_order_ids = '["OID-1", "OID-2"]'""")
+    with sf() as db:
+        items = enumerate_inflight_work(**book, db=db)
+    submission = next(item for item in items if item.kind == "live_submission_pending")
+    assert submission.detail["uncovered_order_ids"] == ["OID-1", "OID-2"]
+
+
+def test_fill_proof_requires_exact_quantity_and_matching_order_identity(disposable_db):
+    sf = disposable_db
+    seed_strategy(sf)
+    seed_run(sf)
+    seed_binding(sf)
+    cases = [
+        ("exact", "OPEN", 2, "RELIANCE", "BUY", ACCOUNT),
+        ("label-only", "COMPLETE_FROM_FILLS", 0, "RELIANCE", "BUY", ACCOUNT),
+        ("partial", "COMPLETE_FROM_FILLS", 1, "RELIANCE", "BUY", ACCOUNT),
+        ("overfill", "COMPLETE_FROM_FILLS", 3, "RELIANCE", "BUY", ACCOUNT),
+        ("wrong-symbol", "COMPLETE_FROM_FILLS", 2, "SBIN", "BUY", ACCOUNT),
+        ("wrong-side", "COMPLETE_FROM_FILLS", 2, "RELIANCE", "SELL", ACCOUNT),
+        ("wrong-account", "COMPLETE_FROM_FILLS", 2, "RELIANCE", "BUY", "kite:OTHER"),
+        ("expired", "EXPIRED_EOD_DERIVED", 2, "RELIANCE", "BUY", ACCOUNT),
+        ("missing-order", "COMPLETE_FROM_FILLS", 2, "RELIANCE", "BUY", ACCOUNT),
+    ]
+    for oid, status, qty, symbol, side, account in cases:
+        seed_link(sf, order_id=oid)
+        seed_order_state(sf, order_id=oid, status=status)
+        if oid != "missing-order":
+            _exec(
+                sf,
+                """
+                INSERT INTO canonical_order_events (
+                    account_id, source, source_event_key, order_id, status, event_timestamp,
+                    exchange, tradingsymbol, product, transaction_type, quantity, payload_json
+                ) VALUES (:account, 'ws', :oid, :oid, 'OPEN', NOW(), 'NSE', 'RELIANCE', 'CNC', 'BUY', 2, '{}')
+                """,
+                {"account": ACCOUNT, "oid": oid},
+            )
+        if qty:
+            seed_fill(sf, account=account, order_id=oid, trade_id=oid, qty=qty, side=side, symbol=symbol)
+
+    with sf() as db:
+        items = enumerate_inflight_work(
+            account_id=ACCOUNT, strategy_id=STRATEGY, execution_environment="live", db=db
+        )
+    assert {(item.kind, item.ref) for item in items} == {
+        ("order_non_terminal", f"run-1:{oid}") for oid, *_ in cases if oid != "exact"
+    }
+
+
+def test_owner_adjustments_apply_once_per_book_and_never_cross_coordinates(disposable_db):
+    sf = disposable_db
+    seed_strategy(sf)
+    seed_strategy(sf, sid="other")
+    for run_id, side, symbol in [
+        ("run-1", "BUY", "RELIANCE"),
+        ("run-2", "BUY", "RELIANCE"),
+        ("run-3", "SELL", "SBIN"),
+    ]:
+        seed_run(sf, run_id=run_id)
+        seed_binding(sf, run_id=run_id)
+        seed_fill(sf, order_id=run_id, trade_id=run_id, side=side, qty=1, symbol=symbol)
+        seed_link(sf, run_id=run_id, order_id=run_id, trade_id=run_id)
+        seed_order_state(sf, order_id=run_id, status="COMPLETE")
+    seed_adjustment(sf, quantity=-1)
+    seed_adjustment(sf, quantity=-1, sid="other")
+    barrier = ExecutionBarrier(session_factory=sf)
+    book = dict(account_id=ACCOUNT, strategy_id=STRATEGY, execution_environment="live")
+    result = barrier.record_proof(**book)
+    assert not result.recorded
+    assert {item.detail["tradingsymbol"]: item.detail["net_quantity"] for item in result.inflight} == {
+        "RELIANCE": 1, "SBIN": -1,
+    }
+
+    seed_adjustment(sf, quantity=-1)
+    seed_adjustment(sf, quantity=1, symbol="SBIN")
+    assert barrier.record_proof(**book).recorded
+
+    _exec(sf, "UPDATE order_state_projection SET latest_status = 'OPEN' WHERE order_id = 'run-2'")
+    result = barrier.record_proof(**book)
+    assert not result.recorded
+    assert [(item.kind, item.ref) for item in result.inflight] == [("order_non_terminal", "run-2:run-2")]
 
 
 def test_delayed_fill_after_a_terminal_order_is_caught_after_the_proof(disposable_db):

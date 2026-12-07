@@ -571,10 +571,18 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   row version and evidence digest in the owner-action journal. The reservation uses PostgreSQL `xmin` under the
   ledger's account lock. ITC adjustments require fresh flat broker positions and a successful publication
   (`backend/ops/cleanup_20261207.py:119`, `:229`, `:255`). Historical order projections can carry locally derived
-  terminal statuses. Settlement, owner repair and staged protection still require broker terminal proof
-  (`backend/ops/cleanup_20261207.py:304`, `backend/strategies/live_ingestion.py:367`,
-  `backend/strategies/settlement.py:269`, `backend/api/services/owner_actions.py:540`,
+  terminal statuses. Owner repair and staged protection require broker terminal proof
+  (`backend/api/services/owner_actions.py:540`,
   `backend/options/protection/staged_exit.py:599`).
+- **Live recovery.** Settlement and continuation share the in-flight checks. An order is covered by a broker
+  terminal status or by ingested trades that match its account, order ID, side and coordinate and sum to
+  exactly its durable ordered quantity. The quantity comes from a broker order event or, when no event exists,
+  a hosted submission for one unsliced order. Partial fills, overfills, and an `EXPIRED_EOD_DERIVED` projection
+  cannot provide fill-based proof (`backend/strategies/settlement.py:405`, `backend/strategies/continuation.py:1184`).
+  Linked trades across all bound live runs and audited owner reclassifications are added once per book and
+  exchange/symbol/product. Any nonzero coordinate keeps execution work outstanding
+  (`backend/strategies/settlement.py:175`). A reconciliation blocked by outstanding work returns HTTP 409
+  and records the previous proof time as ISO text in its blocked audit (`backend/api/routers/strategies.py:2929`).
 
 ---
 

@@ -31,6 +31,7 @@ from datetime import date, datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
+from fastapi.encoders import jsonable_encoder
 from pydantic import ValidationError
 
 from backend.strategies.proposals import plan_invalidation_state
@@ -2941,7 +2942,7 @@ async def reconcile_job(
             run_id=job.run_id,
             outcome="blocked",
             reason_code=reason_code,
-            evidence={"settlement_barrier": proof_refusal, "barrier_state": barrier_state},
+            evidence=jsonable_encoder({"settlement_barrier": proof_refusal, "barrier_state": barrier_state}),
             actor_id=owner,
         )
         raise HTTPException(

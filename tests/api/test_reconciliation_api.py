@@ -29,6 +29,7 @@ from backend.api.routers import strategies as strategies_router  # noqa: E402
 from backend.app.auth import AppUser  # noqa: E402
 from backend.strategies import models  # noqa: F401,E402
 from backend.strategies import service as strategy_service  # noqa: E402
+from backend.strategies import settlement  # noqa: E402
 from backend.strategies.reconciliation import ReconciliationEvidence  # noqa: E402
 from backend.strategies.repository import (  # noqa: E402
     SqlAlchemyStrategyRepository,
@@ -225,6 +226,35 @@ async def test_an_injected_quiescence_claim_does_not_unblock_without_a_durable_p
     }
     refreshed = repo.get_job(OWNER, job.id)
     assert refreshed.status == "recovery_required" and refreshed.reconciled_at is None
+
+
+@pytest.mark.asyncio
+async def test_outstanding_work_after_previous_proof_is_audited(session_factory, monkeypatch):
+    repo = _repo(session_factory)
+    strategy, job = _make_job(repo)
+    barrier = settlement.ExecutionBarrier(session_factory=session_factory)
+    monkeypatch.setattr(strategies_router, "_settlement_barrier", lambda _: barrier)
+    book = dict(account_id="kite:paper", strategy_id=strategy.id, execution_environment="paper")
+    inflight = []
+    monkeypatch.setattr(settlement, "enumerate_inflight_work", lambda **_: inflight)
+    assert barrier.record_proof(**book).recorded
+    barrier.record_work_event(**book, event="work_created")
+    inflight.append(settlement.InflightItem("intent_unresolved", "new-intent"))
+    last_proof_at = barrier.state(**book)["last_proof_at"].isoformat()
+
+    async with _client(session_factory, monkeypatch, StubCollector(_evidence())) as client:
+        response = await client.post(
+            f"{BASE}/{strategy.id}/jobs/{job.id}/reconciliation", json={"attempt": 1}
+        )
+
+    assert response.status_code == 409, response.text
+    detail = response.json()["detail"]
+    assert detail["rejection_reason"] == "EXECUTION_WORK_OUTSTANDING"
+    (audit,) = repo.list_reconciliations(job.id)
+    assert audit.id == detail["audit_id"]
+    assert audit.outcome == "blocked"
+    assert audit.evidence_json["barrier_state"]["last_proof_at"] == last_proof_at
+    assert repo.get_job(OWNER, job.id).status == "recovery_required"
 
 
 @pytest.mark.asyncio
