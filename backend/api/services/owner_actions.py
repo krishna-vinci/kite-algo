@@ -60,6 +60,7 @@ from backend.strategies.attribution_models import (
     StrategyRunBinding,
 )
 from backend.strategies.models import HostedExecutionRequest
+from backend.strategies.live_states import LIVE_UNRESOLVED_STATES
 
 #: Coverage verdict. ``unknown`` means the list is NOT complete.
 COVERAGE_KNOWN = "known"
@@ -174,12 +175,6 @@ REASON_LIVE_BOUNDARY_UNAVAILABLE = "live_broker_cancel_boundary_unavailable"
 
 #: The statuses a paper order can no longer leave.
 PAPER_TERMINAL_STATUSES = frozenset({"filled", "cancelled", "rejected", "expired"})
-
-#: Live claim states with no outcome yet, so the step is still somebody's work.
-LIVE_UNRESOLVED_STATES = frozenset(
-    {"pending", "withheld", "releasing", "partial", "finalizing", "rejecting",
-     "repair_required", "uncertain"}
-)
 
 #: The trail events the plan-execution fold treats as a TERMINAL outcome
 #: (``backend.options.execution.plan_binding``). A disposition writes one of

@@ -443,3 +443,146 @@ def test_attributed_order_query_filters_by_strategy_and_flags_truncation():
     # Truncation is reported as incomplete coverage, never as "settled".
     orders, complete = repo.list_orders_for_strategy("kite:paper", "run_1", limit=1)
     assert len(orders) == 1 and complete is False
+
+
+def test_live_collector_counts_residual_abandoned_as_resolved():
+    from sqlalchemy import create_engine, event, text
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+
+    engine = create_engine(
+        "sqlite+pysqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+
+    @event.listens_for(engine, "connect")
+    def _attach(dbapi_connection, connection_record):
+        _ = connection_record
+        cursor = dbapi_connection.cursor()
+        cursor.execute("ATTACH DATABASE ':memory:' AS public")
+        cursor.close()
+
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                """
+                CREATE TABLE public.strategy_run_bindings (
+                    strategy_run_id TEXT PRIMARY KEY,
+                    strategy_id TEXT NOT NULL,
+                    owner_id TEXT NOT NULL,
+                    account_id TEXT NOT NULL,
+                    execution_environment TEXT NOT NULL
+                )
+                """
+            )
+        )
+        conn.execute(
+            text(
+                """
+                CREATE TABLE public.strategy_projection_state (
+                    account_id TEXT NOT NULL,
+                    strategy_id TEXT NOT NULL,
+                    execution_environment TEXT NOT NULL,
+                    projection_version INTEGER NOT NULL
+                )
+                """
+            )
+        )
+        conn.execute(
+            text(
+                """
+                CREATE TABLE public.strategy_position_projection (
+                    account_id TEXT NOT NULL,
+                    strategy_id TEXT NOT NULL,
+                    execution_environment TEXT NOT NULL,
+                    net_quantity INTEGER NOT NULL
+                )
+                """
+            )
+        )
+        conn.execute(
+            text(
+                """
+                CREATE TABLE public.live_plan_submissions (
+                    account_id TEXT NOT NULL,
+                    strategy_id TEXT NOT NULL,
+                    execution_environment TEXT NOT NULL,
+                    state TEXT NOT NULL
+                )
+                """
+            )
+        )
+        conn.execute(
+            text(
+                """
+                CREATE TABLE public.account_ingest_state (
+                    account_id TEXT PRIMARY KEY,
+                    status TEXT NOT NULL,
+                    last_complete_ingest_at TEXT
+                )
+                """
+            )
+        )
+        params = {
+            "account": "kite:live",
+            "strategy": "hs_live",
+            "run": "run_live",
+        }
+        conn.execute(
+            text(
+                """
+                INSERT INTO public.strategy_run_bindings
+                    (strategy_run_id, strategy_id, owner_id, account_id, execution_environment)
+                VALUES (:run, :strategy, 'owner', :account, 'live')
+                """
+            ),
+            params,
+        )
+        conn.execute(
+            text(
+                """
+                INSERT INTO public.strategy_projection_state
+                    (account_id, strategy_id, execution_environment, projection_version)
+                VALUES (:account, :strategy, 'live', 1)
+                """
+            ),
+            params,
+        )
+        conn.execute(
+            text(
+                """
+                INSERT INTO public.live_plan_submissions
+                    (account_id, strategy_id, execution_environment, state)
+                VALUES (:account, :strategy, 'live', 'residual_abandoned')
+                """
+            ),
+            params,
+        )
+        conn.execute(
+            text(
+                """
+                INSERT INTO public.account_ingest_state
+                    (account_id, status, last_complete_ingest_at)
+                VALUES (:account, 'idle', '2026-12-07T04:30:00+00:00')
+                """
+            ),
+            params,
+        )
+
+    collector = ReconciliationEvidenceCollector(
+        worker_repo=None,
+        session_factory=sessionmaker(bind=engine),
+    )
+    settlement = collector._live_settlement(
+        _job(
+            strategy_id="hs_live",
+            account_scope="kite:live",
+            run_id="run_live",
+            execution_mode="live",
+        )
+    )
+
+    assert settlement["work_state"] == "settled"
+    assert settlement["exposure_state"] == "flat"
+    assert settlement["unavailable"] == []
