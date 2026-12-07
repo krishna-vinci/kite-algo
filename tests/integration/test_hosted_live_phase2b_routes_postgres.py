@@ -37,11 +37,11 @@ APP_JWT_SECRET = "phase2b-jwt-secret"
 APP_ADMIN_PASSWORD = "phase2b-operator-password"
 
 FUT_OLD = "NIFTY26SEPFUT"
-FUT_NEW = "NIFTY26OCTFUT"
+FUT_NEW = "NIFTY30OCTFUT"
 FUT_OLD_TOKEN = 601
 FUT_NEW_TOKEN = 602
-OPT_SHORT = "NIFTY26OCT25000CE"
-OPT_HEDGE = "NIFTY26OCT30000CE"
+OPT_SHORT = "NIFTY30OCT25000CE"
+OPT_HEDGE = "NIFTY30OCT30000CE"
 OPT_SHORT_TOKEN = 900001
 OPT_HEDGE_TOKEN = 900002
 LOT = 75
@@ -186,9 +186,9 @@ def _seed_catalog(factory) -> dict:
     instruments: dict = {}
     specs = [
         (FUT_OLD, FUT_OLD_TOKEN, "NFO", "NFO", "FUT", "2026-09-24", None, None, None),
-        (FUT_NEW, FUT_NEW_TOKEN, "NFO", "NFO", "FUT", "2026-10-29", None, None, None),
-        (OPT_SHORT, OPT_SHORT_TOKEN, "NFO", "NFO", "CE", "2026-10-29", 25000.0, "CE", "NIFTY"),
-        (OPT_HEDGE, OPT_HEDGE_TOKEN, "NFO", "NFO", "CE", "2026-10-29", 30000.0, "CE", "NIFTY"),
+        (FUT_NEW, FUT_NEW_TOKEN, "NFO", "NFO", "FUT", "2030-10-31", None, None, None),
+        (OPT_SHORT, OPT_SHORT_TOKEN, "NFO", "NFO", "CE", "2030-10-31", 25000.0, "CE", "NIFTY"),
+        (OPT_HEDGE, OPT_HEDGE_TOKEN, "NFO", "NFO", "CE", "2030-10-31", 30000.0, "CE", "NIFTY"),
     ]
     with factory() as session:
         session.execute(
@@ -294,9 +294,9 @@ class _FakeOptionsManager:
         ]
         return {
             "underlying": "NIFTY",
-            "expiries": ["2026-10-29", self.soon],
+            "expiries": ["2030-10-31", self.soon],
             "per_expiry": {
-                "2026-10-29": {"rows": rows},
+                "2030-10-31": {"rows": rows},
                 self.soon: {"rows": rows},
             },
             "updated_at": self.clock(),
@@ -671,7 +671,7 @@ def _futures_payload(
 
 
 def _option_payload(
-    *, phase: str, expiry: str = "2026-10-29", option_run_id: str | None = None
+    *, phase: str, expiry: str = "2030-10-31", option_run_id: str | None = None
 ) -> dict:
     legs = [
         {
