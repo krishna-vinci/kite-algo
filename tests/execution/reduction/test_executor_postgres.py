@@ -1680,3 +1680,78 @@ async def test_owner_option_executor_accounts_physical_children_before_any_hedge
     else:
         assert net["NFO", hedge, "NRML"]["quantity"] == 2
         assert outcome["reduction_status"] == "exhausted"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("winner", ["flatten", "sender"])
+async def test_flatten_and_hosted_claim_have_one_winner(context, monkeypatch, winner):
+    import asyncio
+    from threading import Event
+    from backend.api.services.owner_actions import OwnerActionsService
+    from backend.broker_api.orders.writer import OrderNotSent
+    from backend.strategies.live_adapter import LiveSubmissionStore
+    from backend.strategies.attribution_models import LivePlanSubmission
+
+    target, _, _ = attributed_context(context, monkeypatch)
+    plan, proposal, generation = (str(uuid4()) for _ in range(3))
+    args = {"plan": plan, "proposal": proposal, "strategy": target.strategy_id, "account": ACCOUNT,
+            "run": target.run_id, "generation": generation}
+    with context.factory.begin() as db:
+        db.execute(text("INSERT INTO instrument_catalog_generations (id, status) VALUES (:generation, 'published')"), args)
+        db.execute(text("""
+            INSERT INTO strategy_proposals (proposal_id, strategy_id, account_id, evaluation_id, evaluation_kind,
+                                            strategy_run_id, target_kind, payload, payload_sha256, status)
+            VALUES (:proposal, :strategy, :account, 'test', 'run_now', :run, 'single_instrument', '{}', 'test', 'validated')
+        """), args)
+        db.execute(text("""
+            INSERT INTO strategy_plans (plan_id, proposal_id, strategy_id, account_id, plan_kind, plan_hash,
+                                        logical_plan, resolved_plan, pinned_catalog_generation)
+            VALUES (:plan, :proposal, :strategy, :account, 'single_instrument', 'test', '{}', '{}', :generation)
+        """), args)
+    submissions = LiveSubmissionStore(session_factory=context.factory)
+    ref = f"{plan}:1"
+    submissions.claim(plan_id=plan, step_no=1, step_ref=ref, strategy_id=target.strategy_id, account_id=ACCOUNT,
+                      execution_environment="live", delta_snapshot={}, state="releasing")
+    scope = dict(strategy_id=target.strategy_id, account_id=ACCOUNT, execution_environment="live")
+    service = OwnerActionsService(session_factory=context.factory)
+    intent_params = dict(exchange="NSE", tradingsymbol="ITC", product="MIS", transaction_type="SELL", quantity=1,
+                         tag="RACE")
+    entered, release = Event(), Event()
+
+    def attach(db, claim_id):
+        if winner == "flatten":
+            entered.set()
+            assert release.wait(5)
+        submissions.fence_placement(db, plan_id=plan, step_no=1, step_ref=ref, claim_id=claim_id)
+        if winner == "sender":
+            entered.set()
+            assert release.wait(5)
+
+    async def send():
+        return await asyncio.to_thread(context.orders_service._claim_placement, ACCOUNT, ACCOUNT, intent_params,
+                                       purpose="other", priority="reduction", source="hosted_adapter",
+                                       autoslice=False, on_claim=attach)
+
+    send_task = asyncio.create_task(send())
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        fence_task = asyncio.create_task(asyncio.to_thread(service._flatten_release_fence, scope))
+        if winner == "flatten":
+            assert not await fence_task
+            release.set()
+            with pytest.raises(OrderNotSent, match="SUBMISSION_FENCED"):
+                await send_task
+        else:
+            release.set()
+            claim = await send_task
+            await fence_task
+            assert submissions.get(plan_id=plan, step_no=1)["detail"]["kite_write_claim_id"] == claim
+    finally:
+        release.set()
+    with context.factory() as db:
+        assert db.execute(text("SELECT count(*) FROM kite_write_claims WHERE client_order_ref='RACE'")).scalar_one() == (
+            1 if winner == "sender" else 0
+        )
+        assert db.query(LivePlanSubmission).filter_by(plan_id=plan).one().state == (
+            "releasing" if winner == "sender" else "rejected"
+        )

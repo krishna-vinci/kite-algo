@@ -8,11 +8,11 @@ from dataclasses import asdict
 from uuid import uuid4
 
 from fastapi import HTTPException
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
 
 from backend.broker_api.orders import admission
 
-from .models import ReductionResult
+from .models import ACCOUNT_CLOSE_AUTHORITIES, ReductionResult, is_account_close
 
 
 class ReductionStore:
@@ -80,14 +80,15 @@ class ReductionStore:
             return list(db.execute(text("""
                 SELECT op_id FROM public.reduction_operations
                 WHERE (state IN ('open', 'working', 'partial') OR NOT accounting_complete)
-                  AND NOT (authority_kind = 'account_close' AND starts_with(COALESCE(parent_id, ''), 'ac_'))
+                  AND NOT (authority_kind IN :close_kinds AND starts_with(COALESCE(parent_id, ''), 'ac_'))
                   AND (
                       (created_at AT TIME ZONE 'Asia/Kolkata')::date = (:now AT TIME ZONE 'Asia/Kolkata')::date
                       OR COALESCE((last_error ->> 'recovery_checked_at')::timestamptz, '-infinity') <=
                          :now - interval '10 minutes'
                   )
                 ORDER BY updated_at, op_id LIMIT :limit
-            """), {"limit": limit, "now": now}).scalars())
+            """).bindparams(bindparam("close_kinds", expanding=True)),
+                {"limit": limit, "now": now, "close_kinds": ACCOUNT_CLOSE_AUTHORITIES}).scalars())
 
     def claim_old_recovery_check(self, op_id, now):
         with self.session_factory.begin() as db:
@@ -315,7 +316,7 @@ class ReductionStore:
             """), {**op, "id": payload["order_id"]}).mappings().all()
             if any(row["purpose"] == "reduction" and not row["this_reduction"] for row in rows):
                 return "other_reduction"
-            allowed = op["authority_kind"] == "account_close" or (
+            allowed = is_account_close(op["authority_kind"]) or (
                 op["strategy_id"] and len(rows) == 1 and rows[0]["strategy_id"] == op["strategy_id"]
             )
             if not allowed:

@@ -265,6 +265,19 @@ def session_factory():
             """
         )
 
+        cursor.executescript("""
+            CREATE TABLE public.live_order_intents (
+                account_id TEXT, idempotency_key TEXT, client_order_ref TEXT,
+                broker_order_id TEXT, status TEXT, error_json JSON
+            );
+            CREATE TABLE public.kite_write_claims (
+                claim_id TEXT, account_id TEXT, client_order_ref TEXT, broker_order_id TEXT,
+                exchange TEXT, tradingsymbol TEXT, product TEXT, state TEXT,
+                filled_quantity INTEGER, fills_accounted_quantity INTEGER
+            );
+            CREATE TABLE public.kite_write_claim_orders (claim_id TEXT, broker_order_id TEXT);
+        """)
+
     Base.metadata.create_all(engine)
     yield sessionmaker(bind=engine, expire_on_commit=False)
     engine.dispose()
@@ -2819,8 +2832,11 @@ async def test_flatten_still_refuses_for_a_never_submitted_but_still_queued_plan
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("claim_state", ["withheld", "releasing"])
-async def test_live_flatten_fences_hosted_release_leftovers(session_factory, monkeypatch, claim_state):
+@pytest.mark.parametrize("claim_state,intent_status,proof", [
+    ("withheld", None, False), ("releasing", None, False), ("releasing", "failed", True),
+    ("releasing", "pending", False), ("releasing", "failed", False),
+])
+async def test_live_flatten_fences_hosted_release_leftovers(session_factory, monkeypatch, claim_state, intent_status, proof):
     live_account = "kite:liveuser"
     monkeypatch.setenv("HOSTED_STRATEGY_ACCOUNT_SCOPES", live_account)
     async with _client(session_factory, monkeypatch) as client:
@@ -2831,6 +2847,12 @@ async def test_live_flatten_fences_hosted_release_leftovers(session_factory, mon
                      order_id="", state=claim_state)
     with session_factory.begin() as db:
         db.query(LivePlanSubmission).filter_by(plan_id="released-plan").one().broker_order_ids = []
+        if intent_status is not None:
+            db.execute(text("""
+                INSERT INTO public.live_order_intents (account_id, idempotency_key, status, error_json)
+                VALUES (:account, 'released-plan:1', :status, :error)
+            """), {"account": live_account, "status": intent_status,
+                   "error": '{"not_sent": true}' if proof else '{}'})
     _seed_projection(session_factory, strategy_id=strategy_id, instrument_id=EQ_ID, product="MIS",
                      net_quantity=1, environment="live", account=live_account)
     _seed_catalog(session_factory)
@@ -2839,14 +2861,75 @@ async def test_live_flatten_fences_hosted_release_leftovers(session_factory, mon
     assert response.status_code == 200, response.text
     with session_factory() as db:
         claim = db.query(LivePlanSubmission).filter_by(plan_id="released-plan").one()
-        if claim_state == "withheld":
+        if intent_status is None or proof:
             assert claim.state == "rejected" and claim.detail["not_sent"] is True
             assert _flatten_item(response.json(), "nonoption_reduction")
         else:
             assert claim.state == "releasing"
             assert any(item["reason_code"] == "FLATTEN_RELEASE_SETTLING" for item in response.json()["items"])
-            assert response.json()["status"] == "in_progress"
-            assert all(item["kind"] != "nonoption_reduction" for item in response.json()["items"])
+            assert response.json()["status"] == "blocked"
+            reduction = _flatten_item(response.json(), "nonoption_reduction")
+            assert reduction["reason_code"] == "DEAD_SUBMISSION_UNRESOLVED"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("evidence", ["absent", "unknown", "settled", "protective"])
+async def test_live_flatten_reduces_other_books_when_one_submission_is_dead(session_factory, monkeypatch, evidence):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from backend.api.services import flatten_reduction
+    from backend.api.services.owner_actions import OwnerActionsService
+
+    account = "kite:liveuser"
+    monkeypatch.setenv("HOSTED_STRATEGY_ACCOUNT_SCOPES", account)
+    async with _client(session_factory, monkeypatch) as client:
+        strategy_id = await _create_live_strategy(client, account)
+    resolved = {"legs": [{"broker_exchange": "NSE", "broker_symbol": EQ, "product": "MIS"}]}
+    _seed_plan(session_factory, strategy_id=strategy_id, plan_id="dead-live", resolved=resolved, account=account)
+    if evidence != "protective":
+        _seed_live_claim(session_factory, strategy_id=strategy_id, plan_id="dead-live", account=account,
+                         order_id="", quantity=0, state="uncertain")
+        with session_factory.begin() as db:
+            submission = db.query(LivePlanSubmission).filter_by(plan_id="dead-live").one()
+            submission.broker_order_ids = []
+            if evidence in {"unknown", "settled"}:
+                submission.detail = {"kite_write_claim_id": "write-dead"}
+                db.execute(text("""
+                    INSERT INTO public.kite_write_claims
+                        (claim_id, account_id, exchange, tradingsymbol, product, state, filled_quantity, fills_accounted_quantity)
+                    VALUES ('write-dead', :account, 'NSE', :symbol, 'MIS', :state, 1, 1)
+                """), {"account": account, "symbol": EQ, "state": "terminal" if evidence == "settled" else evidence})
+    for instrument, symbol, token in ((EQ_ID, EQ, 408065), ("NSE:TCS", "TCS", 2953217)):
+        _seed_catalog(session_factory, instrument_id=instrument, symbol=symbol, broker_token=token)
+        _seed_projection(session_factory, strategy_id=strategy_id, instrument_id=instrument, product="MIS",
+                         net_quantity=1, environment="live", account=account, tradingsymbol=symbol, instrument_token=token)
+
+    if evidence == "protective":
+        run = SimpleNamespace(legs=[dict(leg_id="short", exchange="NFO", tradingsymbol="SHORT",
+                                         product="NRML", instrument_token=7)])
+        monkeypatch.setattr(OwnerActionsService, "_run_store", lambda _: _FakeRunStore({"run-1": run}))
+        monkeypatch.setattr(OwnerActionsService, "option_runs_for_scope",
+                            lambda *_: ([{"option_run_id": "run-1", "protective_exit_unresolved": True}], {"coverage": "known"}))
+    reducer = SimpleNamespace(
+        _kite=AsyncMock(return_value=object()),
+        metadata=SimpleNamespace(resolve=AsyncMock(side_effect=lambda _, token, venue, symbol:
+                                                   SimpleNamespace(underlying_key=EQ if symbol == "SHORT" else symbol))),
+    )
+    reduced = []
+
+    async def close_book(_service, _scope, book, *_args):
+        reduced.append(book["tradingsymbol"])
+        return "done", None, {"book": book, "quantity_left": 0}
+
+    monkeypatch.setattr(flatten_reduction, "close_book", close_book)
+    async with _client(session_factory, monkeypatch, reduction_executor=reducer) as client:
+        response = await _post_flatten(client, strategy_id)
+    assert response.status_code == 200, response.text
+    assert sorted(reduced) == (sorted([EQ, "TCS"]) if evidence == "settled" else ["TCS"])
+    items = response.json()["items"]
+    assert any(row["key"] == ("option_exit:run-1" if evidence == "protective" else "dead:dead-live:1")
+               and row["state"] == "blocked" for row in items)
 
 
 def test_live_flatten_manifest_keeps_option_progress_across_stages():

@@ -2866,7 +2866,7 @@ class OwnerActionsService:
         return items
 
     async def _flatten_option_exit_items(
-        self, scope: Mapping[str, Any], *, reason: str
+        self, scope: Mapping[str, Any], *, reason: str, blocked_runs=(), blockers=None
     ) -> List[Dict[str, Any]]:
         """Exit option runs ONE AT A TIME through the S2 path (§3 step 4).
 
@@ -2895,6 +2895,31 @@ class OwnerActionsService:
             if not option_run_id:
                 continue
             key = f"option_exit:{option_run_id}"
+            if option_run_id in blocked_runs:
+                items.append(_flatten_item(FLATTEN_ITEM_OPTION_EXIT, key, ITEM_STATE_BLOCKED,
+                                           reason_code=DEAD_SUBMISSION_UNRESOLVED,
+                                           detail={"option_run_id": option_run_id, "reason": "An option exit stage is unresolved."}))
+                continue
+            if blockers:
+                from backend.options.protection.staged_exit import StagedStructureExit
+
+                try:
+                    run = await asyncio.to_thread(self._run_store().get_run, option_run_id)
+                    legs = StagedStructureExit.known_run_legs(run)
+                    affected = not legs
+                    for leg in legs:
+                        if await self._flatten_book_blocker(scope, leg, blockers):
+                            affected = True
+                            break
+                except Exception:
+                    affected = True
+                if affected:
+                    items.append(_flatten_item(
+                        FLATTEN_ITEM_OPTION_EXIT, key, ITEM_STATE_BLOCKED,
+                        reason_code=DEAD_SUBMISSION_UNRESOLVED,
+                        detail={"option_run_id": option_run_id, "reason": "An order or protective stage overlaps this run."},
+                    ))
+                    continue
             try:
                 result = await self._run_option_exit(
                     scope, option_run_id=option_run_id, reason=str(reason or "")
@@ -3013,6 +3038,7 @@ class OwnerActionsService:
         actor: str,
         previous=None,
         checkpoint=None,
+        blockers=None,
     ) -> List[Dict[str, Any]]:
         """Select canonical non-option books for the environment's close path.
 
@@ -3082,6 +3108,17 @@ class OwnerActionsService:
                 continue
             if live:
                 from backend.api.services.flatten_reduction import close_book
+
+                if blockers:
+                    refusal = await self._flatten_book_blocker(scope, book, blockers)
+                    if refusal:
+                        items.append(_flatten_item(
+                            FLATTEN_ITEM_REDUCTION, key, ITEM_STATE_BLOCKED, reason_code=refusal,
+                            detail={"book": dict(book), "quantity_at_start": abs(book["net_quantity"]),
+                                    "quantity_left": abs(book["net_quantity"]),
+                                    "reason": "Resolve the hosted order or protective stage for this position first."},
+                        ))
+                        continue
 
                 old = ((previous or {}).get(key) or {}).get("detail", {})
                 if checkpoint is not None:
@@ -3458,11 +3495,15 @@ class OwnerActionsService:
                                  done={}, missing=[DONE_NO_INFLIGHT_WORK], audit_id=None)
 
     def _flatten_release_fence(self, scope):
-        """Dispose only never-released steps under the same lock as the release CAS."""
+        """Fence a releasing step only on durable proof that no send was attempted."""
+        from backend.api.services.flatten_fence import intent_not_sent, write_evidence
         from backend.strategies.settlement import ExecutionBarrier
 
         with self.session_factory() as session:
-            ExecutionBarrier(session_factory=self.session_factory).lock_book(
+            # Book and coordinate locks precede submission-row locks. Reading
+            # committed claim evidence here takes no claim or coordinate lock.
+            barrier = ExecutionBarrier(session_factory=self.session_factory)
+            barrier.lock_book(
                 session, account_id=scope["account_id"], strategy_id=scope["strategy_id"], execution_environment="live",
             )
             rows = session.execute(select(LivePlanSubmission).where(
@@ -3470,16 +3511,99 @@ class OwnerActionsService:
                 LivePlanSubmission.strategy_id == scope["strategy_id"],
                 LivePlanSubmission.execution_environment == "live",
                 LivePlanSubmission.state.in_(("withheld", "releasing")),
-            )).scalars().all()
+            ).order_by(LivePlanSubmission.plan_id, LivePlanSubmission.step_no).with_for_update()).scalars().all()
             releasing = []
             for row in rows:
-                if row.state == "releasing" or row.broker_order_ids:
+                detail = row.detail or {}
+                if row.state == "releasing":
+                    intents, claims = write_evidence(session, row.account_id, row.step_ref, row.broker_order_ids or [],
+                                                     detail.get("kite_write_claim_id"))
+                    safe = (not claims and not detail.get("kite_write_claim_id")
+                            and all(intent_not_sent(intent) for intent in intents))
+                else:
+                    safe = not detail.get("kite_write_claim_id")
+                if not safe or row.broker_order_ids:
                     releasing.append({"plan_id": str(row.plan_id), "step_no": row.step_no})
                 else:
+                    if row.state == "releasing":
+                        barrier.record_work_event_once(
+                            account_id=row.account_id, strategy_id=row.strategy_id, execution_environment="live",
+                            event="work_resolved", ref=row.step_ref, db=session,
+                            detail={"plan_id": str(row.plan_id), "outcome": "not_sent"},
+                        )
+                    row.detail = {**detail, "reason_code": (
+                        "SUBMISSION_FENCED" if row.state == "releasing" else "OWNER_FLATTEN_WITHHELD"
+                    ), "not_sent": True}
                     row.state = "rejected"
-                    row.detail = {**(row.detail or {}), "reason_code": "OWNER_FLATTEN_WITHHELD", "not_sent": True}
             session.commit()
             return releasing
+
+    def _live_submission_blockers(self, scope, steps):
+        from backend.api.services.flatten_fence import coordinates, settled, write_evidence
+
+        if not steps:
+            return {}
+        books = self._attribute_books(scope) or []
+        plans = {row["plan_id"]: row["resolved_plan"] for row in self._plan_rows(scope)}
+        blockers = {}
+        with self.session_factory() as session:
+            for entry in steps:
+                plan_id, step_no = entry["plan_id"], entry["step_no"]
+                row = session.execute(select(LivePlanSubmission).where(
+                    LivePlanSubmission.plan_id == plan_id, LivePlanSubmission.step_no == step_no,
+                    LivePlanSubmission.account_id == scope["account_id"],
+                )).scalar_one_or_none()
+                if row is None:
+                    claims = []
+                else:
+                    _, claims = write_evidence(session, row.account_id, row.step_ref, row.broker_order_ids or [],
+                                               (row.detail or {}).get("kite_write_claim_id"))
+                    if (not claims and not row.broker_order_ids and not (row.detail or {}).get("kite_write_claim_id")
+                            and row.state == "rejected" and (row.detail or {}).get("not_sent") is True):
+                        continue
+                leg = _frozen_leg(plans.get(plan_id, {}), step_no)
+                if claims and (entry.get("settle_in_executor") or all(settled(claim) for claim in claims)):
+                    continue
+                for coordinate in coordinates(session, leg, claims, books):
+                    blockers[coordinate] = DEAD_SUBMISSION_UNRESOLVED
+        return blockers
+
+    async def _flatten_live_blockers(self, scope, steps, protective):
+        blockers = await asyncio.to_thread(self._live_submission_blockers, scope, steps)
+        if not protective:
+            return blockers
+        from backend.options.protection.staged_exit import StagedStructureExit
+
+        executor = self.reduction_executor
+        try:
+            kite = await executor._kite(scope)
+            for entry in protective:
+                run = await asyncio.to_thread(self._run_store().get_run, entry["option_run_id"])
+                legs = StagedStructureExit.known_run_legs(run)
+                if not legs:
+                    raise ValueError("Option run has no instrument identities")
+                for leg in legs:
+                    instrument = await executor.metadata.resolve(kite, leg.get("instrument_token"),
+                                                                  leg.get("exchange"), leg.get("tradingsymbol"))
+                    blockers[instrument.underlying_key] = DEAD_SUBMISSION_UNRESOLVED
+        except Exception:
+            blockers[None] = DEAD_SUBMISSION_UNRESOLVED
+        return blockers
+
+    async def _flatten_book_blocker(self, scope, book, blockers):
+        direct = blockers.get(None) or blockers.get((book.get("exchange"), book.get("tradingsymbol"), book.get("product")))
+        if direct:
+            return direct
+        if any(isinstance(key, str) for key in blockers):
+            try:
+                executor = self.reduction_executor
+                kite = await executor._kite(scope)
+                instrument = await executor.metadata.resolve(kite, book["instrument_token"],
+                                                              book.get("exchange"), book.get("tradingsymbol"))
+            except Exception:
+                return "FLATTEN_REDUCTION_INSTRUMENT_UNKNOWN"
+            return blockers.get(instrument.underlying_key)
+        return None
 
     async def _run_flatten(
         self,
@@ -3500,11 +3624,11 @@ class OwnerActionsService:
         stop_args = dict(stop_evaluator=bool(stop_evaluator), actor=str(actor), reason=str(reason or ""))
         if live_operation:
             stop = await asyncio.to_thread(self.stop_evaluator, scope, **stop_args)
-            preflight = await asyncio.to_thread(self._flatten_preflight, scope)
+            preflight = {}
         else:
             stop = self.stop_evaluator(scope, **stop_args)
             preflight = self._flatten_preflight(scope)
-        if preflight["dead"] or preflight["protective_stages"]:
+        if not live_operation and (preflight["dead"] or preflight["protective_stages"]):
             raise OwnerActionRefusal(
                 DEAD_SUBMISSION_UNRESOLVED,
                 {
@@ -3550,33 +3674,49 @@ class OwnerActionsService:
                 scope, reason=str(reason or ""), actor=str(actor)
             )
         )
-        releasing = await asyncio.to_thread(self._flatten_release_fence, scope) if live_operation else []
-        if releasing:
+        args = dict(operation_id=str(operation["operation_id"]), actor=str(actor))
+        if live_operation:
+            releasing = await asyncio.to_thread(self._flatten_release_fence, scope)
+            preflight = await asyncio.to_thread(self._flatten_preflight, scope)
+            dead = preflight["dead"]
+            protective = preflight["protective_stages"]
+            dead_steps = {(row["plan_id"], row["step_no"]) for row in dead}
+            releasing = [row for row in releasing if (row["plan_id"], row["step_no"]) not in dead_steps]
+            dead_keys = {f"cancel:{row['plan_id']}:{row['step_no']}" for row in dead}
+            items = [item for item in items if item["key"] not in dead_keys]
+            items.extend(_flatten_item(
+                FLATTEN_ITEM_CANCEL, f"dead:{row['plan_id']}:{row['step_no']}", ITEM_STATE_BLOCKED,
+                reason_code=DEAD_SUBMISSION_UNRESOLVED, detail=row,
+            ) for row in dead)
             items.extend(_flatten_item(
                 FLATTEN_ITEM_CANCEL, f"release:{row['plan_id']}:{row['step_no']}", ITEM_STATE_IN_PROGRESS,
                 reason_code="FLATTEN_RELEASE_SETTLING", detail=row,
             ) for row in releasing)
-        else:
-            options = await self._flatten_option_exit_items(scope, reason=str(reason or ""))
-            if live_operation:
-                from backend.api.services.flatten_reduction import merge_option_stage_items
+            blockers = await self._flatten_live_blockers(
+                scope, [*dead, *(dict(row, settle_in_executor=True) for row in releasing)], protective,
+            )
+            options = await self._flatten_option_exit_items(
+                scope, reason=str(reason or ""), blocked_runs={row["option_run_id"] for row in protective},
+                blockers=blockers,
+            )
+            from backend.api.services.flatten_reduction import merge_option_stage_items
 
-                for item in options:
-                    old = (previous.get(item["key"]) or {}).get("detail", {})
-                    detail = item["detail"]
-                    detail["stage_items"] = merge_option_stage_items(
-                        old.get("stage_items", []), detail.get("stage_items", []), detail.get("withheld_hedges", []),
-                    )
+            for item in options:
+                old = (previous.get(item["key"]) or {}).get("detail", {})
+                detail = item["detail"]
+                detail["stage_items"] = merge_option_stage_items(
+                    old.get("stage_items", []), detail.get("stage_items", []), detail.get("withheld_hedges", []),
+                )
             items.extend(options)
-            args = dict(operation_id=str(operation["operation_id"]), actor=str(actor))
-            if live_operation:
-                async def checkpoint(item):
-                    previous[item["key"]] = item
-                    await asyncio.to_thread(store.save, operation["operation_id"],
-                                            manifest={"items": list(previous.values())})
+            async def checkpoint(item):
+                previous[item["key"]] = item
+                await asyncio.to_thread(store.save, operation["operation_id"],
+                                        manifest={"items": list(previous.values())})
 
-                args.update(previous=previous, checkpoint=checkpoint)
-            items.extend(await self._flatten_reduction_items(scope, **args))
+            args.update(previous=previous, checkpoint=checkpoint, blockers=blockers)
+        else:
+            items.extend(await self._flatten_option_exit_items(scope, reason=str(reason or "")))
+        items.extend(await self._flatten_reduction_items(scope, **args))
         merged = _merge_flatten_items(previous, items)
         done = await asyncio.to_thread(self._done_conditions, scope) if live_operation else self._done_conditions(scope)
         if live_operation and any(item["kind"] == FLATTEN_ITEM_REDUCTION and not

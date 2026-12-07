@@ -23,7 +23,7 @@ from backend.strategies import market_session as sessions
 from backend.strategies.attribution import SqlAttributionStore
 
 from .metadata import InstrumentMetadataResolver, MetadataMissing, SUPPORTED_EXCHANGES
-from .models import ReductionResult
+from .models import ReductionResult, is_account_close
 from .ordering import phase_of
 from .positions import PositionsUnavailable, read_positions
 from .recovery import lock_operation
@@ -240,7 +240,7 @@ class ReductionExecutor:
             return False
 
     async def _assert_send_session(self, op, recovering):
-        if op.get("authority_kind") == "account_close" and (op.get("parent_id") or "").startswith("ac_"):
+        if is_account_close(op.get("authority_kind")) and (op.get("parent_id") or "").startswith("ac_"):
             started = await self._db(self.store.account_close_phase_start, op)
             if started is None or self.clock() >= datetime.fromisoformat(started) + timedelta(seconds=120):
                 raise ReductionBlocked("PHASE_TIMED_OUT")
@@ -314,7 +314,7 @@ class ReductionExecutor:
                                     original_side=op["close_side"], lot_size=instrument.lot_size, attributed=bool(op["strategy_id"]))
             if sizing.outcome != "send":
                 return sizing, own, broker
-            if op["strategy_id"] and op["authority_kind"] != "account_close" and phase_of(row, instrument) > 1:
+            if op["strategy_id"] and not is_account_close(op["authority_kind"]) and phase_of(row, instrument) > 1:
                 await self.per_strategy_hedge_block(op, kite, instrument, positions, placement_tag)
             midnight = datetime.combine(self.clock().astimezone(sessions.IST).date(), time.min, sessions.IST)
             accounted = await self._db(self.store.accounted_today, op, sizing.side, midnight, midnight + timedelta(days=1))
@@ -436,7 +436,7 @@ class ReductionExecutor:
             scope = await self._db(self.store.order_cancel_scope, op, row, preparing_cancel=False)
             if scope in {"other_reduction", "working"}:
                 raise admission.CoordinateWorking()
-            parent_orders = op["authority_kind"] == "account_close" and (op.get("parent_id") or "").startswith("ac_")
+            parent_orders = is_account_close(op["authority_kind"]) and (op.get("parent_id") or "").startswith("ac_")
             if not working or not cancel or scope != "allowed" or parent_orders:
                 raise ReductionBlocked("BROKER_ORDER_WORKING")
             allowed_orders.append(row)

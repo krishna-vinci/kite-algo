@@ -587,6 +587,8 @@ def start_reduction_recovery(app: FastAPI):
     from backend.execution.reduction.account_close import AccountCloseService
     from backend.execution.reduction.recovery import recovery_loop
     from backend.strategies.attribution import SqlAttributionStore, StrategyAttributionService
+    from backend.api.routers.platform import _kill_switch_service
+    from types import SimpleNamespace
 
     executor = ReductionExecutor(
         session_factory=SessionLocal, kite_for_account=_load_live_kite_for_account, orders_service=OrdersService(),
@@ -596,11 +598,14 @@ def start_reduction_recovery(app: FastAPI):
     app.state.account_close_service = AccountCloseService(executor)
     app.state.reduction_metadata_task = asyncio.create_task(executor.warm_metadata(), name="reduction-metadata")
     app.state.reduction_recovery_task = asyncio.create_task(
-        recovery_loop(executor, app.state.account_close_service), name="reduction-recovery",
+        recovery_loop(executor, app.state.account_close_service,
+                      _kill_switch_service(SimpleNamespace(app=app), SessionLocal)), name="reduction-recovery",
     )
 
 
 async def stop_reduction_recovery(app: FastAPI):
+    from backend.api.services.kill_switch import drain_kill_switch
+
     task = getattr(app.state, "reduction_recovery_task", None)
     if task is not None:
         app.state.reduction_recovery_task = None
@@ -609,5 +614,6 @@ async def stop_reduction_recovery(app: FastAPI):
         warm_task = app.state.reduction_metadata_task
         warm_task.cancel()
         await asyncio.gather(warm_task, return_exceptions=True)
+        await drain_kill_switch()
         await app.state.account_close_service.stop()
         await app.state.reduction_executor.stop()

@@ -3,7 +3,9 @@
 import json
 from uuid import uuid4
 
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
+
+from .models import ACCOUNT_CLOSE_AUTHORITIES
 
 
 class AccountCloseStore:
@@ -24,7 +26,7 @@ class AccountCloseStore:
             """), {"account": account_id}).mappings().one_or_none()
             return dict(row) if row else None
 
-    def create(self, account_id, actor, reason, day, manifest, now):
+    def create(self, account_id, actor, reason, day, manifest, now, *, on_create=None):
         operation_id = "ac_" + uuid4().hex
         with self.session_factory.begin() as db:
             db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
@@ -32,15 +34,18 @@ class AccountCloseStore:
             row = db.execute(text("""
                 INSERT INTO public.account_close_operations
                     (operation_id, account_id, actor, reason, trading_day, previous_id,
-                     state, manifest, created_at, updated_at)
+                     state, manifest, progress, created_at, updated_at)
                 VALUES (:id, :account, :actor, :reason, :day,
                     (SELECT CASE WHEN state = 'blocked' THEN operation_id END FROM public.account_close_operations
                      WHERE account_id = :account
                      ORDER BY created_at DESC, operation_id DESC LIMIT 1),
-                    'open', CAST(:manifest AS jsonb), :now, :now)
+                    'open', CAST(:manifest AS jsonb), CAST(:progress AS jsonb), :now, :now)
                 RETURNING *
             """), dict(id=operation_id, account=account_id, actor=actor, reason=reason, day=day,
-                       manifest=json.dumps(manifest), now=now)).mappings().one()
+                       manifest=json.dumps(manifest), now=now,
+                       progress=json.dumps({"lanes_closed": True} if on_create else {}))).mappings().one()
+            if on_create:
+                on_create(db, row["operation_id"], account_id)
             return dict(row)
 
     def save(self, operation_id, now, changes, *, state=None):
@@ -63,10 +68,15 @@ class AccountCloseStore:
     def active_ids(self, now, day):
         with self.session_factory() as db:
             return list(db.execute(text("""
-                SELECT operation_id FROM public.account_close_operations
-                WHERE state IN ('open', 'working')
-                  AND (trading_day = :day OR updated_at <= :now - interval '10 minutes')
-                ORDER BY updated_at, operation_id LIMIT 100
+                SELECT a.operation_id FROM public.account_close_operations a
+                WHERE a.state IN ('open', 'working')
+                  AND (a.trading_day = :day OR a.updated_at <= :now - interval '10 minutes')
+                  AND NOT EXISTS (
+                    SELECT 1 FROM public.strategy_proposal_journal j
+                    WHERE j.reason_code = 'kill_switch_account_close'
+                      AND j.detail->>'operation_id' = a.operation_id
+                  )
+                ORDER BY a.updated_at, a.operation_id LIMIT 100
             """), dict(now=now, day=day)).scalars())
 
     def books(self, account_id):
@@ -90,8 +100,9 @@ class AccountCloseStore:
         with self.session_factory() as db:
             row = db.execute(text("""
                 SELECT op_id, state, accounting_complete, filled_qty FROM public.reduction_operations
-                WHERE operation_id = :id AND authority_kind = 'account_close'
-            """), {"id": authority_id}).mappings().one_or_none()
+                WHERE operation_id = :id AND authority_kind IN :close_kinds
+            """).bindparams(bindparam("close_kinds", expanding=True)),
+                {"id": authority_id, "close_kinds": ACCOUNT_CLOSE_AUTHORITIES}).mappings().one_or_none()
             return dict(row) if row else None
 
     def unsettled(self, account_id, coordinate=None, *, ignored_orders=()):

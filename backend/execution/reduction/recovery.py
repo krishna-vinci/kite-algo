@@ -29,11 +29,16 @@ async def lock_operation(session_factory, chain_key):
             logger.warning("Reduction lock connection did not close cleanly")
 
 
-async def recovery_loop(executor, account_close=None):
+async def recovery_loop(executor, account_close=None, kill_switch=None):
     while True:
         try:
             counts = await executor.recover()
             heartbeat("reduction_executor", detail="Reconciled reduction operations", meta=counts)
+            if kill_switch is not None:
+                try:
+                    await kill_switch.recover()
+                except Exception:
+                    logger.exception("Kill switch recovery failed")
             if account_close is not None:
                 await account_close.recover()
         except Exception:

@@ -335,13 +335,7 @@ def list_pending_approvals(
 def _kill_switch_service(
     request: Any, session_factory: Any
 ) -> KillSwitchService:
-    """The kill switch over the SAME governed owner actions the routes use.
-
-    Flatten and its status read are wired through
-    ``build_owner_actions_service`` so the kill switch, the per-strategy flatten
-    route and stop-and-flatten share ONE orchestration, one option-exit runner
-    and one reduction pipeline.
-    """
+    """Use the platform account-close service for live and owner Flatten for paper."""
     from backend.api.routers.strategy_owner_actions import build_owner_actions_service
     from backend.strategies.repository import SqlAlchemyStrategyRepository
 
@@ -382,6 +376,7 @@ def _kill_switch_service(
         repository=repo,
         flatten=flatten,
         flatten_status=flatten_status,
+        account_close=getattr(request.app.state, "account_close_service", None),
     )
 
 
@@ -399,6 +394,7 @@ def _kill_switch_body(result: Any) -> KillSwitchResponse:
         ],
         jobs=[KillSwitchJobOutcome(**row) for row in (result.get("jobs") or [])],
         lanes_closed=result.get("lanes_closed"),
+        account_close=result.get("account_close"),
     )
 
 

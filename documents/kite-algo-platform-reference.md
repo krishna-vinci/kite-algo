@@ -268,6 +268,11 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   After 120 seconds a working row holds its dependent hedges while independent underlyings continue.
   Recovery keeps settling tracked orders. A final fresh broker read determines completion
   (`backend/api/routers/platform.py`, `backend/execution/reduction/account_close.py`).
+  Strategy books on a coordinate are closed one at a time before any manual remainder, using a fresh broker
+  position for each send. Equal and opposite quantities of offsetting books are reserved and reported. The
+  executor sizes from the broker net and never trades the offsetting shares or contracts against the market.
+  A failed short protects later rows of its underlying. Missing derivative metadata holds long options when
+  a short cannot be identified.
 - **`PlaceOrderRequest`** (`backend/broker_api/orders/models.py:55-65`) has the fields `market_protection`,
   `autoslice`, and `iceberg_legs` (2–10).
   - Live F&O orders set `autoslice=true`; equity and paper sends do not. Kite child slices are linked back to the
@@ -642,8 +647,24 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 | Cancel pending | EXISTS | EXISTS | Reductions and protective legs cannot be cancelled |
 | Dead-submission disposition | EXISTS | EXISTS | |
 | Option owner exit | EXISTS | EXISTS | Via `option_run_repair.py:427-621` |
-| Flatten | EXISTS | EXISTS | Live non-option books use the attributed reduction executor and its durable attempts. The request returns in progress after ten seconds while the status route reports each book. Live owner option exits map every physical broker order into the staged run. Paper keeps its governed plan path (`owner_actions.py`, `option_run_repair.py`). |
-| Kill switch (`POST /api/platform/kill-switch`) | EXISTS | EXISTS | Owner+same-origin, body `confirm: "FLATTEN ALL"`; stops every active job, flattens every exposed strategy (a non-zero book or an unresolved live order, whose unfilled remainder is cancelled), closes all live lanes |
+| Flatten | EXISTS | EXISTS | Live non-option books use the attributed reduction executor and durable attempts. The request returns in progress after ten seconds while the status route reports each book. Live owner option exits account for every physical child and keep hedges until shorts are settled. Paper uses the governed plan path (`owner_actions.py`, `option_run_repair.py`). |
+| Kill switch (`POST` and `GET /api/platform/kill-switch`) | EXISTS | EXISTS | Owner session and same-origin POST with `confirm: "FLATTEN ALL"`. Persists the operation, closes all live lanes, requests every active job stop, runs account close including manual positions and working orders, then flattens paper books. Status includes the account-close rows, reasons, remaining exposure and GTT warning. |
+
+- **Live Flatten send fence.** The hosted adapter locks its submission inside the Kite claim transaction and
+  attaches the claim before handoff. Flatten takes the strategy book lock, then submission row locks in plan
+  and step order. The writer takes the account-entry lock when required, then the coordinate lock, then
+  the submission row. Flatten reads claims without taking writer locks. A releasing submission can be
+  rejected when no broker ID or claim exists and its intent is absent or has a typed failed-send proof.
+  Dead submissions stay visible as individual blocked items. Affected books wait for proven claim settlement.
+  Unresolved protective stages hold their run and books of the affected underlying
+  (`backend/api/services/owner_actions.py`, `backend/api/services/flatten_fence.py`, `backend/strategies/live_adapter.py`).
+- **Kill-switch recovery.** The owner-action journal links each manifest atomically to the live close. An
+  existing owner account close is adopted. Restart or repeat POST rechecks the lanes and job stops before
+  advancing the same operation. A fresh manifest can follow settled work up to three account closes, with
+  an owner alert naming the remaining positions. Uncertain sends wait for reconciliation. A closed exchange
+  keeps its positions listed and requires the owner to run the switch again when it opens. There is no AMO.
+  Completion requires fresh live account-close evidence, stopped jobs and flat paper books
+  (`backend/api/services/kill_switch.py`, `backend/execution/reduction/account_close.py`).
 
 - **2026-12-07 cleanup.** `python -m backend.ops.cleanup_20261207 --dry-run` previews the database changes and
   returns the hash required by `--apply --hash … --actor … --evidence …`. Each changed item records the prior
@@ -892,8 +913,10 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
    Kite autoslice. The executor stops on a broker slice-count or size refusal.
 3. **Position Greeks remain unavailable.** There is no rupee rule in the generic runtime; option index, premium and
    MTM rules now use fresh live snapshots.
-4. **A live daily loss budget blocks all live plans.** There is no account-wide loss cap and no single kill switch.
-   A plain stop leaves positions open. Explicit owner Flatten can close an attributed live book through the reduction executor.
+4. **A plain stop leaves positions open.** Owner Flatten closes attributed live books. Account close and the kill
+   switch operate on the current system account's supported NSE, BSE, NFO and BFO positions. Holdings, flat CNC
+   sell orders and GTTs stay in Kite. Unsupported exchanges are reported. Ambiguous placements need durable
+   settlement evidence, and old work may reconcile without starting a new round.
 5. **Intraday cadence.** Schedules fire once a day. The run-now loop is unproven. `continuous` is only a label. One
    child per runner. The 1 h CPU limit. Logs only after exit. Execution dies with the attempt.
 6. **Market-hours gating is partial.** A live plan that opens or grows exposure is refused while its exchange is

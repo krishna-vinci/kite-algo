@@ -93,6 +93,21 @@ class _PerBookPipeline(_FakeReductionPipeline):
         return {"status": "filled", "steps": [{"step_no": 1, "filled_quantity": 150}]}
 
 
+class _FlatAccount:
+    account_id = "kite:fake"
+
+    def snapshot(self, operation_id):
+        return dict(operation_id=operation_id, state="complete", complete=True, rows=[],
+                    account_id=self.account_id, gtt_warning="GTTs stay active in Kite.")
+
+    async def start_internal(self, actor, reason, *, link, expected_account):
+        link(None, "ac_fake", self.account_id)
+        return self.snapshot("ac_fake")
+
+    async def live_remainder(self, _):
+        return {"positions": [], "orders": []}
+
+
 def _app(session_factory, monkeypatch, username="admin", **state):
     from backend.app import auth as auth_module
 
@@ -111,6 +126,7 @@ def _app(session_factory, monkeypatch, username="admin", **state):
         session_factory
     )
     app.state.platform_session_factory = session_factory
+    app.state.account_close_service = _FlatAccount()
     for name, value in state.items():
         if value is not None:
             setattr(app.state, name, value)
@@ -422,3 +438,17 @@ def test_a_flat_strategy_with_a_working_live_order_is_a_target():
         {"strategy_id": "stg-working", "account_id": "kite:A", "execution_environment": "live"}
     ]
     engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_kill_switch_closes_manual_account_even_without_strategy_targets(session_factory, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    account = _FlatAccount()
+    close = AsyncMock(wraps=account.start_internal)
+    account.start_internal = close
+    async with _client(session_factory, monkeypatch, account_close_service=account) as client:
+        response = await client.post(KILL_URL, json={"confirm": CONFIRM})
+    assert response.status_code == 200
+    assert close.await_count == 1
+    assert response.json()["account_close"]["operation_id"] == "ac_fake"

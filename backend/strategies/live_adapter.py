@@ -43,6 +43,7 @@ from that delta), floored to the pinned lot and recorded as the delta snapshot.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from dataclasses import dataclass, field
@@ -241,6 +242,21 @@ class LiveSubmissionStore:
             if owns:
                 session.close()
         return None if row is None else self._row(dict(row))
+
+    def fence_placement(self, db, *, plan_id, step_no, step_ref, claim_id):
+        """Bind a Kite claim while holding the submission row through commit."""
+        lock = "" if self._dialect(db) == "sqlite" else " FOR UPDATE"
+        row = db.execute(text(
+            f"SELECT {self._SELECT_COLUMNS} FROM public.live_plan_submissions "
+            "WHERE plan_id = :plan_id AND step_no = :step_no AND step_ref = :step_ref" + lock
+        ), dict(plan_id=plan_id, step_no=step_no, step_ref=step_ref)).mappings().one_or_none()
+        step = self._row(row) if row is not None else {}
+        detail = step.get("detail", {})
+        if (step.get("state") not in {"pending", "releasing"} or step.get("broker_order_ids")
+                or detail.get("kite_write_claim_id")):
+            raise OrderNotSent(409, "SUBMISSION_FENCED")
+        self.record_outcome(plan_id=plan_id, step_no=step_no, state=step["state"], db=db,
+                            detail={"kite_write_claim_id": claim_id})
 
     def working_limit_steps(self, *, limit: int = 100) -> List[Dict[str, Any]]:
         """Non-terminal GATED LIMIT claims, oldest first.
@@ -2309,10 +2325,21 @@ class LivePlanAdapter:
                 state="releasing",
                 detail={"execution_order": execution_order, "delta": delta, **release_evidence},
             )
+
+        def on_claim(db, claim_id):
+            self.submissions.fence_placement(db, plan_id=plan_id, step_no=step_no, step_ref=step_ref, claim_id=claim_id)
+
         try:
-            result = await self.intent_handler.handle(intent, context={"plan_id": plan_id, "increases_exposure": bool(spec.increases_exposure)})
+            result = await self.intent_handler.handle(intent, context={
+                "plan_id": plan_id, "increases_exposure": bool(spec.increases_exposure), "on_claim": on_claim,
+            })
         except Exception as exc:  # noqa: BLE001 - transport uncertainty is not a retry
             not_sent = isinstance(exc, OrderNotSent)
+            if not_sent and exc.detail == "SUBMISSION_FENCED":
+                # The locked submission already belongs to Flatten or another
+                # sender. Leave that owner's outcome and work event intact.
+                stored = await asyncio.to_thread(self.submissions.get, plan_id=plan_id, step_no=step_no)
+                return dict(stored or {})
             if not_sent or getattr(exc, "definite_rejection", False):
                 self.barrier.record_work_event(
                     account_id=account_id,

@@ -170,6 +170,7 @@ class KillSwitchResponse(BaseModel):
     strategies: List[KillSwitchStrategyProgress] = Field(default_factory=list)
     jobs: List[KillSwitchJobOutcome] = Field(default_factory=list)
     lanes_closed: Optional[Dict[str, bool]] = None
+    account_close: Optional[Dict[str, Any]] = None
 
 
 class PlatformBrokerStatus(BaseModel):

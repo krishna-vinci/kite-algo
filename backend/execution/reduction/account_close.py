@@ -35,7 +35,7 @@ _ORDER_FIELDS = (*_COORDINATE, "order_id", "instrument_token", "transaction_type
                  "trigger_price", "variety", "parent_order_id", "tag", "tags", "validity", "disclosed_quantity")
 _REASONS = {
     "ACCOUNT_NOT_RECONCILED": "The original system trading account cannot be verified.",
-    "MARKET_CLOSED": "The exchange session is closed. No order was placed for a later session.",
+    "MARKET_CLOSED": "The exchange is closed. No order was placed for a later session.",
     "OPERATION_STALE": "This confirmation is from an earlier trading day. Review and confirm a fresh preview.",
     "INSTRUMENT_METADATA_MISSING": "The instrument identity or lot size could not be verified.",
     "CNC_NEGATIVE_IS_HOLDING_SALE": "This is a CNC holding sale. There is nothing to buy back.",
@@ -233,17 +233,83 @@ class AccountCloseService:
             rows.append(dict(symbol=approved["tradingsymbol"], exchange=approved["exchange"],
                              product=approved["product"], quantity_at_start=approved["quantity_at_start"],
                              quantity_left=current.get("left", approved["quantity_at_start"]),
-                             state=current.get("state", approved["state"]), reason=reason))
+                             state=current.get("state", approved["state"]), reason=reason, reason_code=code or None))
         return dict(operation_id=op["operation_id"], account_id=op["account_id"], state=op["state"],
                     complete=op["state"] == "complete", rows=rows, phase=progress.get("phase", 0),
                     gtts=op["manifest"]["gtts"], gtt_warning=op["manifest"]["gtt_warning"],
                     reason=_reason(progress["code"]) if progress.get("code") else None)
 
+    def snapshot(self, operation_id):
+        op = self.store.get(operation_id)
+        return self._response(op) if op is not None else None
+
     async def status(self, operation_id):
-        op = await asyncio.to_thread(self.store.get, operation_id)
-        if op is None:
+        response = await asyncio.to_thread(self.snapshot, operation_id)
+        if response is None:
             raise HTTPException(404, "ACCOUNT_CLOSE_NOT_FOUND")
-        return self._response(op)
+        return response
+
+    async def start_internal(self, actor, reason, *, link, expected_account=None):
+        """Start the already-confirmed kill switch or durably adopt an open close."""
+        account = await self._account()
+        if expected_account is not None and account != expected_account:
+            raise HTTPException(409, "ACCOUNT_NOT_RECONCILED")
+        for _ in range(25):
+            async with lock_operation(self.store.session_factory, f"account-close:{account}") as lock:
+                op = await asyncio.to_thread(self.store.active, account)
+                if op is not None:
+                    await asyncio.to_thread(link, None, op["operation_id"], account)
+                    if lock is None:
+                        return self._response(op)
+                elif lock is not None:
+                    kite = await self.executor._kite({"account_id": account})
+                    manifest = await self._manifest(kite, account)
+                    manifest["authority_kind"] = "kill_switch"
+                    await lock.fetchval("SELECT 1")
+                    op = await asyncio.to_thread(self.store.create, account, actor, reason, self.day(), manifest,
+                                                 self.clock(), on_create=link)
+                if op is not None:
+                    return await self._drive(op, lock)
+            await asyncio.sleep(0.2)
+        raise HTTPException(409, "ACCOUNT_CLOSE_CONFIRMATION_IN_PROGRESS")
+
+    async def continue_internal(self, operation_id, *, recovering=False):
+        await self._recover_one(operation_id, throttle_old=recovering)
+        return await self.status(operation_id)
+
+    @staticmethod
+    def _open_working_orders(orders, positions):
+        return [row for row in orders if row["status"] not in TERMINAL_ORDER_STATUSES
+                and row["exchange"] in SUPPORTED_EXCHANGES
+                and not (row["status"] in _WORKING_STATUSES and _holding_order(
+                    row, positions[_coordinate(row)].quantity if _coordinate(row) in positions else 0
+                ))]
+
+    async def live_remainder(self, expected_account=None):
+        """Fresh completion/retry evidence, scoped to the same system account."""
+        account = await self._account()
+        if expected_account is not None and account != expected_account:
+            raise HTTPException(409, "ACCOUNT_NOT_RECONCILED")
+        kite = await self.executor._kite({"account_id": account})
+        positions, orders = await asyncio.gather(self._positions(kite), self.executor._orders(kite))
+        open_positions = [
+            dict(symbol=row.tradingsymbol, exchange=row.exchange, product=row.product, quantity_left=row.quantity)
+            for row in positions.values() if _supported_position(row)
+        ]
+        working = self._open_working_orders(orders, positions)
+        working_ids = {row["order_id"] for row in working}
+        holdings = [row["order_id"] for row in orders if row["order_id"] not in working_ids
+                    and row["status"] in _WORKING_STATUSES and _holding_order(
+                        row, positions[_coordinate(row)].quantity if _coordinate(row) in positions else 0
+                    )]
+        unsettled = await asyncio.to_thread(self.store.unsettled, account, ignored_orders=holdings)
+        return {"positions": open_positions, "orders": working, "unsettled": unsettled}
+
+    async def market_reopened(self, rows):
+        for row in rows:
+            if row.get("reason_code") == "MARKET_CLOSED" and not await self.executor._session_open(row):
+                return False
+        return True
 
     async def _save(self, op, changes, *, state=None):
         await asyncio.to_thread(self.store.save, op["operation_id"], self.clock(), changes, state=state)
@@ -344,12 +410,14 @@ class AccountCloseService:
             except Exception:
                 logger.exception("Could not recover account close %s", operation_id)
 
-    async def _recover_one(self, operation_id):
+    async def _recover_one(self, operation_id, *, throttle_old=False):
         op = await asyncio.to_thread(self.store.get, operation_id)
         async with lock_operation(self.store.session_factory, f"account-close:{op['account_id']}") as lock:
             if lock is not None:
                 op = await asyncio.to_thread(self.store.get, operation_id)
-                if op["state"] in _ACTIVE:
+                recently_checked = (throttle_old and op["trading_day"] != self.day()
+                                    and self.clock() - op["updated_at"] < timedelta(minutes=10))
+                if op["state"] in _ACTIVE and not recently_checked:
                     await self._drive(op, lock)
 
     async def _drive(self, op, lock):
@@ -470,8 +538,7 @@ class AccountCloseService:
             remaining = [row for row in positions.values() if _supported_position(row)]
             holdings = {row["order_id"] for row in orders if row["status"] in _WORKING_STATUSES and
                         _holding_order(row, positions[_coordinate(row)].quantity if _coordinate(row) in positions else 0)}
-            working = any(row["status"] not in TERMINAL_ORDER_STATUSES and row["order_id"] not in holdings
-                          and row["exchange"] in SUPPORTED_EXCHANGES for row in orders)
+            working = self._open_working_orders(orders, positions)
             unsettled = await asyncio.to_thread(self.store.unsettled, account_id, ignored_orders=sorted(holdings))
         except ReductionBlocked as exc:
             await self._save(op, {"code": str(exc)})
@@ -567,8 +634,9 @@ class AccountCloseService:
         initial = row["quantity_at_start"]
         side = "SELL" if initial > 0 else "BUY"
         left = None
+        authority_kind = op.get("manifest", {}).get("authority_kind", "account_close")
         local = {**row, "op_id": op["operation_id"], "account_id": op["account_id"],
-                 "authority_kind": "account_close", "strategy_id": None}
+                 "authority_kind": authority_kind, "strategy_id": None}
         steps = progress["steps"]
         prior_steps = ((previous or {}).get("progress", {}).get(key) or {}).get("steps", {})
 
@@ -718,7 +786,7 @@ class AccountCloseService:
                 reduction_target = ReductionTarget(op["account_id"], *coordinate[:2], row["instrument_token"],
                                                    coordinate[2], step["quantity"], target["strategy_id"],
                                                    target["run_id"], side, row["retained_books"].get(strategy, 0))
-                authority = ReductionAuthority("account_close", step["authority_id"], op["operation_id"],
+                authority = ReductionAuthority(authority_kind, step["authority_id"], op["operation_id"],
                                                op["actor"], op["reason"])
                 result = await self.executor.reduce(reduction_target, authority)
                 evidence = await asyncio.to_thread(self.store.child, step["authority_id"])

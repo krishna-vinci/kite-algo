@@ -48,6 +48,7 @@ class KiteOrdersIntentHandler:
                 idempotency_key=idempotency_key,
                 session_id=session_id,
                 response=response, purpose=purpose, priority=priority, claim_source="hosted_adapter",
+                **({"on_claim": context["on_claim"]} if context and context.get("on_claim") is not None else {}),
             )
             return {"mode": "live", "intent_type": intent.intent_type, "result": result.model_dump(mode="json")}
 
