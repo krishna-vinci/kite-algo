@@ -57,6 +57,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 from sqlalchemy import text
 
 from backend.app.database import SessionLocal
+from backend.broker_api.orders.projection_status import DERIVED_ORDER_STATUSES
 
 #: Stage states. ``sending`` is the durable pre-send claim; the others are the
 #: outcomes it resolves to. An unresolved ``sending`` stage NEVER re-sends.
@@ -595,12 +596,12 @@ class StagedStructureExit:
                 .mappings()
                 .all()
             )
-        return {
-            str(row["order_id"]): (
-                str(row["latest_status"] or "").upper() + ("|TERMINAL" if row["terminal"] else "")
-            )
-            for row in rows
-        }
+        result = {}
+        for row in rows:
+            status = str(row["latest_status"] or "").upper()
+            terminal = row["terminal"] and status not in DERIVED_ORDER_STATUSES
+            result[str(row["order_id"])] = status + ("|TERMINAL" if terminal else "")
+        return result
 
     # -- durable stage records ----------------------------------------------
 

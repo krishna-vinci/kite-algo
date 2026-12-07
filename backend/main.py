@@ -8,10 +8,13 @@ from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
+from sqlalchemy import text
 
 from backend.api.config.openapi import OPENAPI_TAGS
 from backend.app.bootstrap import combined_lifespan
+from backend.app.database import SessionLocal
 from backend.app.middleware import setup_middleware
 
 from backend.api.routers import ALL_ROUTERS
@@ -110,6 +113,23 @@ app.include_router(options_execution_router)
 app.include_router(options_protection_router)
 
 logger = logging.getLogger(__name__)
+
+
 @app.get("/", tags=["System"])
 async def root():
     return {"message": "Welcome to Kite App API!"}
+
+
+def _database_probe() -> None:
+    with SessionLocal() as session:
+        session.execute(text("SELECT 1"))
+
+
+@app.get("/api/health/ready", tags=["System"])
+async def health_ready():
+    try:
+        await asyncio.wait_for(asyncio.to_thread(_database_probe), timeout=2.0)
+    except Exception as exc:
+        logger.warning("readiness database probe failed: %s", exc)
+        return JSONResponse(status_code=503, content={"ok": False})
+    return {"ok": True}

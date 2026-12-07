@@ -1435,7 +1435,8 @@ class LivePlanSequence:
         return self.get_execution(plan_id)
 
     def settle_parent_if_complete(
-        self, *, plan_id: str, db: Any = None, actor_id: str = "live-sequence"
+        self, *, plan_id: str, db: Any = None, actor_id: str = "live-sequence",
+        release_reason: str = "terminal_unfilled",
     ) -> Dict[str, Any]:
         """Settle the parent reservation ONCE, and ONLY on proven terminal legs.
 
@@ -1539,7 +1540,7 @@ class LivePlanSequence:
                         try:
                             self.ledger.release(
                                 str(reservation["reservation_id"]),
-                                reason="terminal_unfilled",
+                                reason=release_reason,
                                 actor_id=actor_id,
                             )
                         except Exception as exc:  # noqa: BLE001 - retried on the next pass

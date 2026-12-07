@@ -41,6 +41,7 @@ from fastapi import HTTPException
 from sqlalchemy import select, text
 
 from backend.api.services.hosted_strategy_authz import authorize_account_scope
+from backend.broker_api.orders.projection_status import DERIVED_ORDER_STATUSES
 from backend.options.execution.repair import (
     STATE_FLAT,
     TERMINAL_RUN_STATUSES,
@@ -60,6 +61,7 @@ from backend.strategies.attribution_models import (
     StrategyRunBinding,
 )
 from backend.strategies.models import HostedExecutionRequest
+from backend.strategies.live_states import LIVE_UNRESOLVED_STATES
 
 #: Coverage verdict. ``unknown`` means the list is NOT complete.
 COVERAGE_KNOWN = "known"
@@ -71,6 +73,7 @@ INELIGIBLE = "ineligible"
 
 #: The shared response statuses (§5).
 STATUS_COMPLETE = "complete"
+STATUS_CANCELLED = "cancelled"
 STATUS_BLOCKED = "blocked"
 
 #: The one cancel disposition the trail records for the cancelled remainder.
@@ -174,12 +177,6 @@ REASON_LIVE_BOUNDARY_UNAVAILABLE = "live_broker_cancel_boundary_unavailable"
 
 #: The statuses a paper order can no longer leave.
 PAPER_TERMINAL_STATUSES = frozenset({"filled", "cancelled", "rejected", "expired"})
-
-#: Live claim states with no outcome yet, so the step is still somebody's work.
-LIVE_UNRESOLVED_STATES = frozenset(
-    {"pending", "withheld", "releasing", "partial", "finalizing", "rejecting",
-     "repair_required", "uncertain"}
-)
 
 #: The trail events the plan-execution fold treats as a TERMINAL outcome
 #: (``backend.options.execution.plan_binding``). A disposition writes one of
@@ -535,7 +532,10 @@ def _broker_projection(session: Any, account_id: str, order_ids: Sequence[str]) 
     if any(order_id not in found for order_id in wanted):
         # An order the projection cannot see is unknown, not cancelled.
         return {"terminal": False, "status": "", "filled_quantity": 0, "known": sorted(found)}
-    terminal = all(bool(row["terminal"]) for row in found.values())
+    terminal = all(
+        bool(row["terminal"]) and str(row["latest_status"] or "").upper() not in DERIVED_ORDER_STATUSES
+        for row in found.values()
+    )
     return {
         "terminal": terminal,
         "status": str(next(iter(found.values()))["latest_status"] or "") if found else "",
@@ -3826,7 +3826,9 @@ class FlattenOperationStore:
             == str(scope["execution_environment"]),
         )
         if open_only:
-            stmt = stmt.where(StrategyFlattenOperation.status != STATUS_COMPLETE)
+            stmt = stmt.where(
+                StrategyFlattenOperation.status.notin_((STATUS_COMPLETE, STATUS_CANCELLED))
+            )
         stmt = stmt.order_by(
             StrategyFlattenOperation.created_at.desc(),
             StrategyFlattenOperation.operation_id.desc(),

@@ -71,7 +71,7 @@ plans.
 | mcp-go | `compose.mcp-go.yml:8-34` (profile `mcp`) | Go MCP adapter, 73 tools | 18789:8788 |
 
 - **Migrations.** `alembic upgrade head` runs before uvicorn (`compose.yml:123`, `Dockerfile:42`). The current head
-  is `20260928_000057_platform_options_settings`.
+  is `20261207_000058` (`backend/alembic/versions/20261207_000058_flatten_cancelled.py`).
   - **PARTIAL:** lifespan startup also executes `backend/schema.sql` (`backend/app/bootstrap.py:48-61,296`,
     `backend/app/database.py:26-33`). There are two schema paths.
 - **Deploy.** Build all images first, then recreate `finance-app` first so it migrates, then the rest. See
@@ -538,7 +538,8 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   are read under the account lock.
 - **Ingestion, ledger and repair.** `live_ingestion.py` handles broker fills through the barrier, attribution and
   consumption. `live_lane_ledger.py` records lane-owned fill effects. `live_repair.py` offers abandon residual and
-  abandon staged dependent, and never re-sends.
+  abandon staged dependent. The dated cleanup can resolve an uncertain step from an owner's broker evidence
+  file when the failed intents carry no broker order (`live_repair.py:634`). These repairs never re-send.
 - **Weight sizing: one rule.** `financing.weight_target_quantity` (weight × buffered capital / price, floored to
   the lot) is shared by admission, paper and live. Fixed in Phase 0 (`3ceed0e`); live used to round a sub-lot
   weight up to 1 lot.
@@ -562,8 +563,18 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 | Cancel pending | EXISTS | EXISTS | Reductions and protective legs cannot be cancelled |
 | Dead-submission disposition | EXISTS | EXISTS | |
 | Option owner exit | EXISTS | EXISTS | Via `option_run_repair.py:427-621` |
-| Flatten | EXISTS | EXISTS | Live non-option books reduce through the live executor via `PlanExecutionPipeline` |
+| Flatten | EXISTS | EXISTS | Live non-option books reduce through the live executor via `PlanExecutionPipeline`. Completed and cancelled operations are closed to resume (`owner_actions.py:3824`). |
 | Kill switch (`POST /api/platform/kill-switch`) | EXISTS | EXISTS | Owner+same-origin, body `confirm: "FLATTEN ALL"`; stops every active job, flattens every exposed strategy (a non-zero book or an unresolved live order, whose unfilled remainder is cancelled), closes all live lanes |
+
+- **2026-12-07 cleanup.** `python -m backend.ops.cleanup_20261207 --dry-run` previews the database changes and
+  returns the hash required by `--apply --hash … --actor … --evidence …`. Each changed item records the prior
+  row version and evidence digest in the owner-action journal. The reservation uses PostgreSQL `xmin` under the
+  ledger's account lock. ITC adjustments require fresh flat broker positions and a successful publication
+  (`backend/ops/cleanup_20261207.py:119`, `:229`, `:255`). Historical order projections can carry locally derived
+  terminal statuses. Settlement, owner repair and staged protection still require broker terminal proof
+  (`backend/ops/cleanup_20261207.py:304`, `backend/strategies/live_ingestion.py:367`,
+  `backend/strategies/settlement.py:269`, `backend/api/services/owner_actions.py:540`,
+  `backend/options/protection/staged_exit.py:599`).
 
 ---
 

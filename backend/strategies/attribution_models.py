@@ -1286,7 +1286,7 @@ class StrategyFlattenOperation(Base):
     strategy_id = Column(Text, nullable=False)
     account_id = Column(Text, nullable=False)
     execution_environment = Column(Text, nullable=False)
-    #: ``complete`` | ``in_progress`` | ``blocked``.
+    #: ``complete`` | ``in_progress`` | ``blocked`` | ``cancelled``.
     status = Column(Text, nullable=False)
     reason = Column(Text, nullable=False, server_default="")
     actor_id = Column(Text, nullable=False, server_default="")
@@ -1309,7 +1309,7 @@ class StrategyFlattenOperation(Base):
 
     __table_args__ = (
         CheckConstraint(
-            "status IN ('complete', 'in_progress', 'blocked')",
+            "status IN ('complete', 'in_progress', 'blocked', 'cancelled')",
             name="ck_sfo_status",
         ),
         CheckConstraint(
@@ -1327,8 +1327,8 @@ class StrategyFlattenOperation(Base):
             "strategy_id",
             "execution_environment",
             unique=True,
-            sqlite_where=text("status <> 'complete'"),
-            postgresql_where=text("status <> 'complete'"),
+            sqlite_where=text("status NOT IN ('complete', 'cancelled')"),
+            postgresql_where=text("status NOT IN ('complete', 'cancelled')"),
         ),
     )
 

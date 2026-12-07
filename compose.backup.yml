@@ -1,6 +1,10 @@
 # Nightly database backups. Start with:
 #   docker compose -f compose.yml -f compose.backup.yml up -d db-backup
 services:
+  finance-app:
+    volumes:
+      - ${BACKUP_DIR:-/home/krishna/kite-algo-backups}:/backup-status:ro
+
   db-backup:
     image: postgres:16-alpine
     container_name: kite-db-backup

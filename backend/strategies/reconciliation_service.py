@@ -17,6 +17,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from backend.strategies import service as strategy_service
 from backend.strategies.account_truth import INGEST_IDLE
+from backend.strategies.live_states import LIVE_UNRESOLVED_STATES
 from backend.strategies.reconciliation import ReconciliationEvidence, barrier_quiescence_state
 
 __all__ = ["ReconciliationEvidenceCollector"]
@@ -195,7 +196,7 @@ class ReconciliationEvidenceCollector:
           book is treated as read; missing/unrefreshable truth is ``unknown``,
           never flat.
         """
-        from sqlalchemy import text
+        from sqlalchemy import bindparam, text
 
         account_id = str(job.account_scope or "")
         strategy_id = str(job.strategy_id or "")
@@ -258,10 +259,14 @@ class ReconciliationEvidenceCollector:
                     SELECT COUNT(*) FROM public.live_plan_submissions
                     WHERE account_id = :account_id AND strategy_id = :strategy_id
                       AND execution_environment = 'live'
-                      AND state NOT IN ('filled', 'rejected', 'no_op')
+                      AND state IN :unresolved
                     """
-                ),
-                {"account_id": account_id, "strategy_id": strategy_id},
+                ).bindparams(bindparam("unresolved", expanding=True)),
+                {
+                    "account_id": account_id,
+                    "strategy_id": strategy_id,
+                    "unresolved": sorted(LIVE_UNRESOLVED_STATES),
+                },
             ).scalar()
             ingest = session.execute(
                 text(

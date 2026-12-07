@@ -33,7 +33,7 @@ services:
     image: redis:7-alpine
     container_name: kite-redis
     restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes"]
+    command: ["redis-server", "--appendonly", "yes", "--aof-load-truncated", "yes"]
     ports:
       - "127.0.0.1:16379:6379"
     volumes:
@@ -135,7 +135,7 @@ services:
           "CMD",
           "python",
           "-c",
-          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8777/').read()",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8777/api/health/ready').read()",
         ]
       interval: 30s
       timeout: 5s
