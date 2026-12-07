@@ -5,7 +5,20 @@ from uuid import uuid4
 
 from sqlalchemy import bindparam, text
 
+from backend.platform.settings import owner_lane_change
+
 from .models import ACCOUNT_CLOSE_AUTHORITIES
+
+
+def linked_owner_override(db, operation_id):
+    started = db.execute(text("""
+        SELECT max(h.created_at)
+        FROM public.strategy_proposal_journal l
+        JOIN public.strategy_proposal_journal h USING (evaluation_id)
+        WHERE l.reason_code = 'kill_switch_account_close' AND l.detail->>'operation_id' = :id
+          AND h.reason_code = 'kill_switch' AND h.strategy_id = ''
+    """), {"id": operation_id}).scalar_one()
+    return owner_lane_change(db, started) if started is not None else None
 
 
 class AccountCloseStore:
@@ -53,7 +66,8 @@ class AccountCloseStore:
             db.execute(text("""
                 UPDATE public.account_close_operations
                 SET progress = progress || CAST(:changes AS jsonb), updated_at = :now,
-                    state = COALESCE(:state, state)
+                    state = CASE WHEN progress->>'settlement_only' = 'true' THEN 'blocked'
+                                 ELSE COALESCE(:state, state) END
                 WHERE operation_id = :id
             """), dict(id=operation_id, changes=json.dumps(changes), now=now, state=state))
 
@@ -69,15 +83,25 @@ class AccountCloseStore:
         with self.session_factory() as db:
             return list(db.execute(text("""
                 SELECT a.operation_id FROM public.account_close_operations a
-                WHERE a.state IN ('open', 'working')
-                  AND (a.trading_day = :day OR a.updated_at <= :now - interval '10 minutes')
-                  AND NOT EXISTS (
+                WHERE (a.trading_day = :day OR a.updated_at <= :now - interval '10 minutes')
+                  AND (a.progress->>'settlement_pending' = 'true' OR (
+                    a.state IN ('open', 'working') AND NOT EXISTS (
                     SELECT 1 FROM public.strategy_proposal_journal j
                     WHERE j.reason_code = 'kill_switch_account_close'
                       AND j.detail->>'operation_id' = a.operation_id
-                  )
+                  )))
                 ORDER BY a.updated_at, a.operation_id LIMIT 100
             """), dict(now=now, day=day)).scalars())
+
+    def retire(self, operation_id, now):
+        with self.session_factory.begin() as db:
+            db.execute(text("""
+                UPDATE public.account_close_operations
+                SET state = 'blocked', updated_at = :now,
+                    progress = progress || '{"settlement_only": true, "settlement_pending": true,
+                                             "code": "ACCOUNT_CLOSE_ENDED"}'::jsonb
+                WHERE operation_id = :id AND state IN ('open', 'working')
+            """), {"id": operation_id, "now": now})
 
     def books(self, account_id):
         with self.session_factory() as db:
@@ -105,17 +129,24 @@ class AccountCloseStore:
                 {"id": authority_id, "close_kinds": ACCOUNT_CLOSE_AUTHORITIES}).mappings().one_or_none()
             return dict(row) if row else None
 
-    def unsettled(self, account_id, coordinate=None, *, ignored_orders=()):
+    def unsettled(self, account_id, coordinate=None, *, ignored_orders=(), retired=None):
         with self.session_factory() as db:
             return db.execute(text("""
-                SELECT 1 FROM public.kite_write_claims
+                SELECT 1 FROM public.kite_write_claims c
                 WHERE account_id = :account
                   AND (CAST(:exchange AS text) IS NULL OR
                        (exchange, tradingsymbol, product) = (:exchange, :symbol, :product))
                   AND (state IN ('pending', 'unknown') OR
                        (state = 'terminal' AND fills_accounted_quantity < filled_quantity) OR
-                       (CAST(:exchange AS text) IS NULL AND state IN ('placed', 'working')
+                       ((CAST(:exchange AS text) IS NULL OR :retired IS TRUE) AND state IN ('placed', 'working')
                         AND NOT COALESCE(broker_order_id = ANY(:ignored), false)))
+                  AND (CAST(:retired AS boolean) IS NULL OR :retired = EXISTS (
+                    SELECT 1 FROM public.reduction_operation_orders o
+                    JOIN public.reduction_operations r USING (op_id)
+                    JOIN public.account_close_operations a ON a.operation_id = r.parent_id
+                    WHERE o.claim_id = c.claim_id AND a.progress->>'settlement_only' = 'true'
+                  ))
                 LIMIT 1
-            """), dict(account=account_id, ignored=list(ignored_orders), **dict(zip(("exchange", "symbol", "product"),
+            """), dict(account=account_id, ignored=list(ignored_orders), retired=retired,
+                       **dict(zip(("exchange", "symbol", "product"),
                                                      coordinate or (None, None, None))))).first() is not None

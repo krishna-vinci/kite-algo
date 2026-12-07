@@ -11,7 +11,7 @@ from fastapi import HTTPException
 from sqlalchemy import bindparam, text
 
 from backend.broker_api.orders import admission
-
+from .account_close_store import linked_owner_override
 from .models import ACCOUNT_CLOSE_AUTHORITIES, ReductionResult, is_account_close
 
 
@@ -49,17 +49,20 @@ class ReductionStore:
                 raise HTTPException(409, "REDUCTION_FINGERPRINT_MISMATCH")
             return dict(row)
 
-    def account_close_phase_start(self, op):
+    def account_close_phase_start(self, op, day):
         with self.session_factory() as db:
-            return db.execute(text("""
+            started = db.execute(text("""
                 SELECT a.progress->>('phase_started:' || (r.row->>'phase'))
                 FROM public.account_close_operations a
                 CROSS JOIN LATERAL jsonb_array_elements(a.manifest->'rows') AS r(row)
                 WHERE a.operation_id = :parent_id AND a.state IN ('open', 'working')
-                  AND a.account_id = :account_id
+                  AND a.account_id = :account_id AND a.trading_day = :day
                   AND (r.row->>'exchange', r.row->>'tradingsymbol', r.row->>'product')
                       = (:exchange, :tradingsymbol, :product)
-            """), op).scalar_one_or_none()
+            """), {**op, "day": day}).scalar_one_or_none()
+            if started and not linked_owner_override(db, op["parent_id"]):
+                return started
+            return None
 
     def owner_attempts(self, parent_id, kind):
         with self.session_factory() as db:
@@ -68,6 +71,13 @@ class ReductionStore:
                 WHERE parent_id = :parent AND authority_kind = :kind
                 ORDER BY created_at, op_id
             """), {"parent": parent_id, "kind": kind}).mappings()]
+
+    def account_close_retired(self, parent_id):
+        with self.session_factory() as db:
+            return db.execute(text("""
+                SELECT progress->>'settlement_only' = 'true' FROM public.account_close_operations
+                WHERE operation_id = :id
+            """), {"id": parent_id}).scalar_one_or_none() is True
 
     def operation(self, op_id):
         with self.session_factory() as db:

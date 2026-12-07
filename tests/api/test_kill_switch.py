@@ -229,7 +229,7 @@ async def test_kill_switch_stops_jobs_flattens_every_strategy_and_closes_lanes(
         ).all()
     assert len(audit) == 1
     assert audit[0].reason == "operator_abort"
-    assert audit[0].actor_id == "app:admin"
+    assert audit[0].actor_id == "kill-switch:app:admin"
     # The jobs really stopped and the operation is durable.
     assert {
         row["status"]
@@ -288,12 +288,10 @@ async def test_kill_switch_requires_the_exact_confirm_phrase(
 
 
 @pytest.mark.asyncio
-async def test_kill_switch_is_idempotent_while_the_operation_is_open(
+async def test_kill_switch_can_restart_after_live_close_with_a_blocked_paper_book(
     session_factory, monkeypatch
 ):
-    """A second confirmed call returns the SAME running operation."""
-    # A book that never reaches zero leaves the flatten open, so the operation
-    # stays open across the two calls.
+    """A blocked paper book leaves the report incomplete after live closes."""
     pipeline = _FakeReductionPipeline(session_factory, zero_book=False)
     async with _client(session_factory, monkeypatch) as client:
         strategy_id, _job_id = await _seed_paper_strategy_with_exposure(
@@ -324,12 +322,11 @@ async def test_kill_switch_is_idempotent_while_the_operation_is_open(
         assert second.status_code == 200, second.text
         second_body = second.json()
 
-    assert second_body["idempotent"] is True
-    assert second_body["operation_id"] == first_body["operation_id"]
-    assert second_body["reason"] == "abort"  # the FIRST operation's reason stands
+    assert second_body["idempotent"] is False
+    assert second_body["operation_id"] != first_body["operation_id"]
+    assert second_body["reason"] == "abort again"
     assert {row["strategy_id"] for row in second_body["strategies"]} == {strategy_id}
-    # No parallel operation was created, and the lanes were closed exactly once.
-    assert len(_kill_rows(session_factory)) == 2  # header + one target
+    assert len(_kill_rows(session_factory)) == 4  # two headers and two targets
     with session_factory() as session:
         assert session.query(PlatformLiveSettingAudit).count() == 1
 

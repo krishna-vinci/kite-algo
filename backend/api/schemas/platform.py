@@ -171,6 +171,8 @@ class KillSwitchResponse(BaseModel):
     jobs: List[KillSwitchJobOutcome] = Field(default_factory=list)
     lanes_closed: Optional[Dict[str, bool]] = None
     account_close: Optional[Dict[str, Any]] = None
+    live_state: str = "active"
+    ended_by_owner: Optional[Dict[str, Any]] = None
 
 
 class PlatformBrokerStatus(BaseModel):

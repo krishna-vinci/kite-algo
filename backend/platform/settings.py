@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Mapping, Optional
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 
 from backend.platform.models import (
@@ -250,6 +250,8 @@ def update_live_settings(
     for attempt in (1, 2):
         try:
             with factory() as session:
+                if session.get_bind().dialect.name == "postgresql":
+                    session.execute(text("SELECT pg_advisory_xact_lock(hashtext('platform-live-settings'))"))
                 _previous_cap, stored_cap = _write_once(
                     session,
                     settings,
@@ -275,6 +277,18 @@ def update_live_settings(
         updated_by=actor,
         account_daily_loss_cap_inr=stored_cap,
     )
+
+
+def owner_lane_change(session, since):
+    """First authenticated lane change after a command, excluding automatic writes."""
+    rows = session.execute(select(PlatformLiveSettingAudit).where(
+        PlatformLiveSettingAudit.actor_id.like("app:%"),
+        PlatformLiveSettingAudit.created_at >= since,
+    ).order_by(PlatformLiveSettingAudit.created_at, PlatformLiveSettingAudit.audit_id)).scalars()
+    for row in rows:
+        if normalise_lanes(row.previous_lanes) != normalise_lanes(row.lanes):
+            return {"actor_id": row.actor_id, "audit_id": row.audit_id, "created_at": row.created_at.isoformat()}
+    return None
 
 
 __all__ = [

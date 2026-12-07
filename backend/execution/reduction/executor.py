@@ -241,7 +241,7 @@ class ReductionExecutor:
 
     async def _assert_send_session(self, op, recovering):
         if is_account_close(op.get("authority_kind")) and (op.get("parent_id") or "").startswith("ac_"):
-            started = await self._db(self.store.account_close_phase_start, op)
+            started = await self._db(self.store.account_close_phase_start, op, self.clock().astimezone(sessions.IST).date())
             if started is None or self.clock() >= datetime.fromisoformat(started) + timedelta(seconds=120):
                 raise ReductionBlocked("PHASE_TIMED_OUT")
         open_now = await self._session_open(op)
@@ -529,6 +529,10 @@ class ReductionExecutor:
             if terminal_evidence(current, children):
                 break
             if cancellation_deadline is None and self.clock() >= deadline:
+                if is_account_close(op["authority_kind"]) and (op.get("parent_id") or "").startswith("ac_") and (
+                    await self._db(self.store.account_close_retired, op["parent_id"])
+                ):
+                    return None, "working", "TERMINAL_EVIDENCE_MISSING"
                 physical = {child["broker_order_id"] for child in children}
                 cancel_rows = [row for row in observed if row["order_id"] in physical
                                and row.get("status") in _WORKING_STATUSES]
@@ -702,6 +706,14 @@ class ReductionExecutor:
         self.store.record_order(db, op_id=op["op_id"], round_no=round_no, claim_id=claim_id, tag=tag,
                                 qty=sizing.quantity, side=sizing.side, ceiling=ceiling)
 
+    def _guard_account_send(self, op):
+        try:
+            started = self.store.account_close_phase_start(op, self.clock().astimezone(sessions.IST).date())
+        except Exception as exc:
+            raise OrderNotSent(409, "ACCOUNT_CLOSE_ENDED") from exc
+        if started is None or self.clock() >= datetime.fromisoformat(started) + timedelta(seconds=120):
+            raise OrderNotSent(409, "ACCOUNT_CLOSE_ENDED")
+
     async def _place(self, op, kite, tag, sizing, round_no, record, before_send):
         attribution = None
         if op["strategy_id"]:
@@ -720,4 +732,6 @@ class ReductionExecutor:
             kite, order, op["op_id"], idempotency_key=f"{op['op_id']}:{round_no}:{tag}",
             session_id="system" if attribution else None, purpose="reduction", priority="reduction",
             claim_source="reduction", before_send=before_send, on_claim=record,
+            **({"send_guard": partial(self._guard_account_send, op)}
+               if is_account_close(op["authority_kind"]) and (op.get("parent_id") or "").startswith("ac_") else {}),
         )
