@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import re
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence
 
 import psycopg2
@@ -23,6 +24,35 @@ from sqlalchemy.orm import Session
 
 from backend.app.database import SessionLocal
 from backend.database_url import resolve_database_url
+from backend.platform import owner_alerts
+from backend.strategies.market_session import (
+    CALENDAR_SOURCE,
+    IST,
+    MCX_CALENDAR_SOURCE,
+    is_calendar_backed_exchange,
+)
+
+logger = logging.getLogger(__name__)
+
+_LAST_ACCEPTANCE_SQL = """
+    SELECT DISTINCT ON (accepted.exchange) accepted.exchange,
+           jsonb_build_object(
+               'source_generation', g.id,
+               'record_count', COALESCE(
+                   (g.exchange_sources -> accepted.exchange ->> 'record_count')::integer,
+                   (SELECT count(*) FROM public.instrument_catalog_staging s
+                    WHERE s.generation_id = g.id AND s.source_exchange = accepted.exchange)
+               ),
+               'observed_at', COALESCE(
+                   to_jsonb(g.exchange_sources -> accepted.exchange ->> 'observed_at'),
+                   to_jsonb(g.published_at)
+               )
+           ) AS source
+    FROM public.instrument_catalog_generations g
+    CROSS JOIN LATERAL unnest(g.accepted_exchanges) AS accepted(exchange)
+    WHERE g.status IN ('published', 'degraded') AND g.published_at <= {as_of}
+    ORDER BY accepted.exchange, g.published_at DESC, g.created_at DESC
+"""
 
 
 def _default_connection():
@@ -337,10 +367,9 @@ class CatalogRefreshPublisher:
     generation where that exchange was last accepted (with its original
     observation generation and time).
 
-    Completeness (C4): a payload for an exchange whose previous accepted
-    snapshot held ``N`` records must hold at least
-    ``ceil(N * coverage_floor_ratio)`` records; smaller payloads are rejected
-    as suspiciously truncated and that exchange retains its previous data.
+    Completeness (C4): if the last accepted exchange payload had ``N`` contracts
+    unexpired on today's IST date (including undated rows), at least
+    ``ceil(N * coverage_floor_ratio)`` of their identities must recur.
     ``force_exchanges`` explicitly waives the check for known exceptional
     changes (delisting waves, exchange segmentation changes).
 
@@ -402,43 +431,60 @@ class CatalogRefreshPublisher:
                 # so validation, staging, and publication share one snapshot.
                 cur.execute("SELECT pg_advisory_xact_lock(%s)", (self.ADVISORY_LOCK_KEY,))
 
-                previous = self._previous_publication(cur)
-                previous_sources = self._previous_exchange_sources(cur, previous)
+                # Use the acceptances themselves. Legacy retainers rewrote the
+                # source generation and time when carrying records forward.
+                cur.execute(_LAST_ACCEPTANCE_SQL.format(as_of="'infinity'::timestamptz"))
+                previous_sources = dict(cur.fetchall())
+                today = datetime.fromisoformat(_utcnow_iso()).astimezone(IST).date()
 
                 # C4: reject suspiciously truncated payloads against the
                 # previous accepted coverage, before any publication happens.
                 for exchange in list(accepted):
-                    if exchange in forced:
+                    if exchange in forced or exchange not in previous_sources:
                         continue
-                    previous_count = int(previous_sources.get(exchange, {}).get("record_count") or 0)
-                    if previous_count <= 0:
-                        continue
-                    floor = max(
-                        self.minimum_count,
-                        math.ceil(previous_count * self.coverage_floor_ratio),
+                    baseline = self._live_baseline(
+                        cur, exchange, previous_sources[exchange]["source_generation"], today,
                     )
-                    new_count = len(accepted[exchange])
+                    floor = math.ceil(len(baseline) * self.coverage_floor_ratio)
+                    new_identities = {row["identity_key"] for row in accepted[exchange]}
+                    new_count = len(new_identities)
                     if new_count < floor:
                         validation_errors[exchange] = (
                             f"suspiciously truncated payload: {new_count} records vs "
-                            f"{previous_count} previously accepted for {exchange}"
+                            f"{len(baseline)} previously accepted and still live for {exchange}"
+                        )
+                        accepted.pop(exchange)
+                        continue
+                    overlap = len(baseline & new_identities)
+                    if overlap < floor:
+                        validation_errors[exchange] = (
+                            f"insufficient identity coverage for {exchange}: matched {overlap} of "
+                            f"{len(baseline)} previously accepted live identities, need at least {floor}"
                         )
                         accepted.pop(exchange)
 
                 status = "failed"
                 record_count = 0
-                exchange_sources: Dict[str, Dict[str, Any]] = {}
+                exchange_sources = {
+                    exchange: {**source, "state": "retained"}
+                    for exchange, source in previous_sources.items() if exchange not in accepted
+                }
+                for exchange, source in exchange_sources.items():
+                    if exchange in validation_errors:
+                        source["reason"] = validation_errors[exchange]
+                stale_alerts = self._claim_stale_alerts(conn, cur, exchange_sources, today)
                 retained_requested = sorted(set(requested) - set(accepted))
 
                 if not accepted:
                     cur.execute(
                         """
                         INSERT INTO public.instrument_catalog_generations
-                            (status, requested_exchanges, retained_exchanges, validation_summary, completed_at)
-                        VALUES ('failed', %s, %s, %s, NOW())
+                            (status, requested_exchanges, retained_exchanges, validation_summary,
+                             exchange_sources, completed_at)
+                        VALUES ('failed', %s, %s, %s, %s, NOW())
                         RETURNING id
                         """,
-                        (requested, requested, json.dumps(validation_errors)),
+                        (requested, requested, json.dumps(validation_errors), json.dumps(exchange_sources)),
                     )
                     generation_id = str(cur.fetchone()[0])
                 else:
@@ -461,7 +507,7 @@ class CatalogRefreshPublisher:
                     # that was not accepted now also points at the new
                     # generation (retained data; its original observation
                     # provenance is preserved in exchange_sources).
-                    untouched = sorted(set(previous_sources) - set(accepted))
+                    untouched = sorted(exchange_sources)
                     if untouched:
                         cur.execute(
                             """
@@ -472,20 +518,13 @@ class CatalogRefreshPublisher:
                             (generation_id, untouched),
                         )
 
-                    for exchange in sorted(set(accepted) | set(previous_sources)):
-                        if exchange in accepted:
-                            exchange_sources[exchange] = {
-                                "state": "accepted",
-                                "source_generation": generation_id,
-                                "record_count": len(accepted[exchange]),
-                                "observed_at": _utcnow_iso(),
-                            }
-                        else:
-                            source = dict(previous_sources[exchange])
-                            source["state"] = "retained"
-                            if exchange in validation_errors:
-                                source["reason"] = validation_errors[exchange]
-                            exchange_sources[exchange] = source
+                    for exchange, rows in accepted.items():
+                        exchange_sources[exchange] = {
+                            "state": "accepted",
+                            "source_generation": generation_id,
+                            "record_count": len(rows),
+                            "observed_at": _utcnow_iso(),
+                        }
 
                     status = "degraded" if validation_errors else "published"
                     cur.execute(
@@ -513,6 +552,16 @@ class CatalogRefreshPublisher:
                     )
                     record_count = int(cur.fetchone()[0] or 0)
             conn.commit()
+            for exchange, stale_since, last_accepted in stale_alerts:
+                owner_alerts.alert_owner_nowait(
+                    key=f"instrument-catalog-stale:{exchange}:{today}",
+                    title=f"{exchange} instrument catalog is stale",
+                    message=(
+                        f"The {exchange} instrument catalog has been stale since {stale_since}. "
+                        f"The last accepted refresh was on {last_accepted} (IST)."
+                    ),
+                    tags=["warning", "instruments"],
+                )
             return RefreshResult(
                 generation_id,
                 status,
@@ -529,48 +578,59 @@ class CatalogRefreshPublisher:
         finally:
             conn.close()
 
-    def _previous_publication(self, cur: Any) -> Optional[Dict[str, Any]]:
+    def _live_baseline(self, cur: Any, exchange: str, generation_id: str, today: date) -> set[str]:
         cur.execute(
             """
-            SELECT id, published_at
-            FROM public.instrument_catalog_generations
-            WHERE status IN ('published', 'degraded') AND published_at IS NOT NULL
-            ORDER BY published_at DESC, created_at DESC
-            LIMIT 1
-            """
-        )
-        row = cur.fetchone()
-        if row is None:
-            return None
-        return {"id": str(row[0]), "published_at": row[1]}
-
-    def _previous_exchange_sources(self, cur: Any, previous: Optional[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
-        """Per-exchange coverage of the last usable publication."""
-        if previous is None:
-            return {}
-        cur.execute(
-            """
-            SELECT r.exchange,
-                   COUNT(*) AS record_count,
-                   MAX(r.current_generation_id::text) AS source_generation,
-                   MAX(g.published_at) AS observed_at
-            FROM public.instrument_catalog_records r
-            JOIN public.instrument_catalog_generations g
-              ON g.id = r.current_generation_id
-            WHERE r.current_generation_id = %s
-              AND r.lifecycle_status <> 'retired'
-            GROUP BY r.exchange
+            SELECT identity_key FROM public.instrument_catalog_staging
+            WHERE generation_id = %s AND source_exchange = %s
+              AND (expiry IS NULL OR expiry >= %s)
             """,
-            (previous["id"],),
+            (generation_id, exchange, today),
         )
-        sources: Dict[str, Dict[str, Any]] = {}
-        for exchange, record_count, source_generation, observed_at in cur.fetchall():
-            sources[str(exchange).strip().upper()] = {
-                "record_count": int(record_count or 0),
-                "source_generation": str(source_generation) if source_generation else None,
-                "observed_at": observed_at.isoformat() if observed_at is not None else None,
-            }
-        return sources
+        return {identity for (identity,) in cur.fetchall()}
+
+    def _claim_stale_alerts(
+        self, conn: Any, cur: Any, sources: Dict[str, Dict[str, Any]], today: date,
+    ) -> list[tuple[str, str, date]]:
+        from backend.broker_api.market.exchange_calendar import CalendarUnavailable, get_calendar_sessions
+
+        alerts = []
+        for exchange, source in sources.items():
+            last_accepted = datetime.fromisoformat(source["observed_at"]).astimezone(IST).date()
+            if (today - last_accepted).days < 2:
+                continue
+            if is_calendar_backed_exchange(exchange):
+                calendar_exchange, segment = CALENDAR_SOURCE
+            elif exchange == "MCX":
+                calendar_exchange, segment = MCX_CALENDAR_SOURCE
+            else:
+                continue  # The platform has no calendar source for this exchange.
+            try:
+                days = get_calendar_sessions(
+                    conn, exchange=calendar_exchange, segment=segment,
+                    from_date=last_accepted + timedelta(days=1), to_date=today,
+                )["sessions"]
+            except CalendarUnavailable as exc:
+                logger.warning("Cannot check %s instrument catalog staleness: %s", exchange, exc)
+                continue
+            trading_days = [day for day in days if day["session_type"] in {"REGULAR", "SPECIAL"}]
+            if len(trading_days) < 2 or trading_days[-1]["session_date"] != today.isoformat():
+                continue
+
+            # Claim under the publication lock and persist the day with the attempt,
+            # so other processes and restarts cannot repeat the day's alert.
+            cur.execute(
+                """
+                SELECT 1 FROM public.instrument_catalog_generations
+                WHERE exchange_sources -> %s ->> 'stale_alert_on' = %s
+                LIMIT 1
+                """,
+                (exchange, today.isoformat()),
+            )
+            if cur.fetchone() is None:
+                source["stale_alert_on"] = today.isoformat()
+                alerts.append((exchange, trading_days[0]["session_date"], last_accepted))
+        return alerts
 
     def _stage_rows(self, cur: Any, generation_id: str, exchange: str, rows: Sequence[Mapping[str, Any]]) -> None:
         values = [
@@ -937,6 +997,16 @@ class InstrumentCatalog:
                 "latest_attempt": latest_attempt,
             }
         row = published_rows[0]
+        exchange_sources = _row_value(row, "exchange_sources", {}) or {}
+        if any(source.get("state") == "retained" for source in exchange_sources.values()):
+            acceptances = self._query(
+                _LAST_ACCEPTANCE_SQL.format(as_of=":published_at"),
+                {"published_at": _row_value(row, "published_at")},
+            )
+            for acceptance in acceptances:
+                source = exchange_sources.get(acceptance["exchange"], {})
+                if source.get("state") == "retained":
+                    source.update(acceptance["source"])
         health: Dict[str, Any] = {
             "status": _row_value(row, "status"),
             "generation": str(_row_value(row, "id")) if _row_value(row, "id") else None,
@@ -945,7 +1015,7 @@ class InstrumentCatalog:
             "accepted_exchanges": list(_row_value(row, "accepted_exchanges", []) or []),
             "retained_exchanges": list(_row_value(row, "retained_exchanges", []) or []),
             "validation_summary": _row_value(row, "validation_summary", {}) or {},
-            "exchange_sources": _row_value(row, "exchange_sources", {}) or {},
+            "exchange_sources": exchange_sources,
             "published_at": _row_value(row, "published_at"),
         }
         if attempt_rows and _row_value(attempt_rows[0], "id") != _row_value(row, "id"):
