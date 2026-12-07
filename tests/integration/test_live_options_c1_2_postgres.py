@@ -75,7 +75,7 @@ def _adjust_payload(
     option_run_id: str,
     based_on_generation: int,
     structure_units: int = 2,
-    expiry: str = "2026-10-29",
+    expiry: str = "2030-10-31",
     short_symbol: str = OPT_SHORT,
     short_token: int = OPT_SHORT_TOKEN,
     hedge_symbol: str = OPT_HEDGE,
@@ -147,15 +147,15 @@ def _option_run(factory, plan_id: str) -> dict:
 def _seed_roll_catalog(factory) -> None:
     """Add the replacement generation to the already-pinned catalog."""
     base = _seed_catalog(factory)
-    if "NIFTY26NOV25000CE" in base["instruments"]:
+    if "NIFTY30NOV25000CE" in base["instruments"]:
         return
     import uuid
 
     from sqlalchemy import text
 
     specs = [
-        ("NIFTY26NOV25000CE", 900003, 25000.0),
-        ("NIFTY26NOV30000CE", 900004, 30000.0),
+        ("NIFTY30NOV25000CE", 900003, 25000.0),
+        ("NIFTY30NOV30000CE", 900004, 30000.0),
     ]
     with factory() as session:
         for symbol, token, strike in specs:
@@ -168,7 +168,7 @@ def _seed_roll_catalog(factory) -> None:
                     " lifecycle_status, instrument_type, lot_size, tick_size, expiry, "
                     " strike, option_type, underlying, current_generation_id) "
                     "VALUES (:iid, :key, :key, 'NFO', :symbol, 'active', 'CE', "
-                    " :lot, 0.05, '2026-11-26', :strike, 'CE', 'NIFTY', :gen)"
+                    " :lot, 0.05, '2030-11-28', :strike, 'CE', 'NIFTY', :gen)"
                 ),
                 {
                     "iid": instrument_id,
@@ -203,11 +203,11 @@ class _RollOptionsManager(_FakeOptionsManager):
     def __init__(self, clock):
         super().__init__(clock)
         self.packets[900003] = {
-            "token": 900003, "tsym": "NIFTY26NOV25000CE", "ltp": 110.0,
+            "token": 900003, "tsym": "NIFTY30NOV25000CE", "ltp": 110.0,
             "iv": 0.15, "delta": 0.41, "updated_at": clock(),
         }
         self.packets[900004] = {
-            "token": 900004, "tsym": "NIFTY26NOV30000CE", "ltp": 45.0,
+            "token": 900004, "tsym": "NIFTY30NOV30000CE", "ltp": 45.0,
             "iv": 0.17, "delta": 0.62, "updated_at": clock(),
         }
 
@@ -226,10 +226,10 @@ class _RollOptionsManager(_FakeOptionsManager):
         ]
         return {
             "underlying": "NIFTY",
-            "expiries": ["2026-10-29", "2026-11-26"],
+            "expiries": ["2030-10-31", "2030-11-28"],
             "per_expiry": {
-                "2026-10-29": {"rows": rows},
-                "2026-11-26": {"rows": new_rows},
+                "2030-10-31": {"rows": rows},
+                "2030-11-28": {"rows": new_rows},
             },
             "updated_at": self.clock(),
         }
@@ -546,7 +546,7 @@ async def test_fresh_evidence_dispatches_and_a_stale_release_records_a_blocker(p
         assert evidence["snapshot_digest"]
         assert set(evidence["legs"]) == {
             _CATALOG["instruments"][name]
-            for name in ("NIFTY26OCT25000CE", "NIFTY26OCT30000CE")
+            for name in ("NIFTY30OCT25000CE", "NIFTY30OCT30000CE")
         }
 
         executed, _reservation = await _execute(client, attempt["strategy_id"], plan["plan_id"])
@@ -562,7 +562,7 @@ async def test_fresh_evidence_dispatches_and_a_stale_release_records_a_blocker(p
             trade_id="TR-C12-HEDGE",
             quantity=75,
             side="BUY",
-            symbol="NIFTY26OCT30000CE",
+            symbol="NIFTY30OCT30000CE",
             token=900002,
         )
         from backend.strategies.live_ingestion import LiveOutcomeConsumer
@@ -793,21 +793,21 @@ async def test_live_options_resize_roll_and_protective_exit_end_to_end(
                 option_run_id=run_id,
                 based_on_generation=2,
                 structure_units=2,
-                expiry="2026-11-26",
-                short_symbol="NIFTY26NOV25000CE",
+                expiry="2030-11-28",
+                short_symbol="NIFTY30NOV25000CE",
                 short_token=900003,
-                hedge_symbol="NIFTY26NOV30000CE",
+                hedge_symbol="NIFTY30NOV30000CE",
                 hedge_token=900004,
             )
         )
-        assert broker_calls[-1].payload["order"]["tradingsymbol"] == "NIFTY26NOV30000CE"
+        assert broker_calls[-1].payload["order"]["tradingsymbol"] == "NIFTY30NOV30000CE"
         rolled_size = LOT * 2
         counts = await lane_fill(
-            5, "TR-S5-ROLL-ACQ-HEDGE", rolled_size, "BUY", "NIFTY26NOV30000CE", 900004
+            5, "TR-S5-ROLL-ACQ-HEDGE", rolled_size, "BUY", "NIFTY30NOV30000CE", 900004
         )
         assert counts["sequence_released"] >= 1, counts
         counts = await lane_fill(
-            6, "TR-S5-ROLL-ACQ-SHORT", rolled_size, "SELL", "NIFTY26NOV25000CE", 900003
+            6, "TR-S5-ROLL-ACQ-SHORT", rolled_size, "SELL", "NIFTY30NOV25000CE", 900003
         )
         assert counts["sequence_released"] >= 1, counts
         counts = await lane_fill(
@@ -823,7 +823,7 @@ async def test_live_options_resize_roll_and_protective_exit_end_to_end(
         assert int(rolled["metadata"]["structure_generation"]) == 3, rolled["metadata"]
         rolled_owner = _owner_row(pg["factory"], run_id)
         assert _owner_row_count(pg["factory"], run_id) == 1
-        assert rolled_owner["policy"]["expiry"] == "2026-11-26", rolled_owner["policy"]
+        assert rolled_owner["policy"]["expiry"] == "2030-11-28", rolled_owner["policy"]
         assert rolled_owner["policy_version"] == option_protection_policy_version(
             rolled_owner["policy"]
         )
@@ -859,11 +859,11 @@ async def test_live_options_resize_roll_and_protective_exit_end_to_end(
         assert [
             (row["tradingsymbol"], row["transaction_type"], row["quantity"])
             for row in basket.placed
-        ] == [("NIFTY26NOV25000CE", "BUY", rolled_size)], basket.placed
+        ] == [("NIFTY30NOV25000CE", "BUY", rolled_size)], basket.placed
         assert _owner_row(pg["factory"], run_id)["action_state"] == "staging"
         assert _owner_row_count(pg["factory"], run_id) == 1
         stage_one = fill_stage("TR-S5-PROT-SHORT")
-        assert [leg["tradingsymbol"] for leg in stage_one] == ["NIFTY26NOV25000CE"]
+        assert [leg["tradingsymbol"] for leg in stage_one] == ["NIFTY30NOV25000CE"]
 
         # Stage 2: the short is PROVEN closed, so the hedge releases once.
         protection_clock.advance(120)
@@ -873,8 +873,8 @@ async def test_live_options_resize_roll_and_protective_exit_end_to_end(
             (row["tradingsymbol"], row["transaction_type"], row["quantity"])
             for row in basket.placed
         ] == [
-            ("NIFTY26NOV25000CE", "BUY", rolled_size),
-            ("NIFTY26NOV30000CE", "SELL", rolled_size),
+            ("NIFTY30NOV25000CE", "BUY", rolled_size),
+            ("NIFTY30NOV30000CE", "SELL", rolled_size),
         ], basket.placed
         fill_stage("TR-S5-PROT-HEDGE")
 
@@ -1133,10 +1133,12 @@ class _ProtectionBasket:
         self.placed: list[dict] = []
 
     async def place_basket(
-        self, kite, request, corr_id, *, session_id, idempotency_key, response=None
+        self, kite, request, corr_id, *, session_id, idempotency_key, response=None,
+        purpose="entry", priority="normal", claim_source=None,
     ):
         from sqlalchemy import text
 
+        assert (purpose, priority, claim_source) == ("other", "reduction", "option_protection")
         _ = (kite, corr_id, response, session_id)
         results = []
         for index, order in enumerate(request.orders):
@@ -1313,8 +1315,8 @@ class _S5Clock:
 _S5_TOKEN_BY_SYMBOL = {
     OPT_SHORT: OPT_SHORT_TOKEN,
     OPT_HEDGE: OPT_HEDGE_TOKEN,
-    "NIFTY26NOV25000CE": 900003,
-    "NIFTY26NOV30000CE": 900004,
+    "NIFTY30NOV25000CE": 900003,
+    "NIFTY30NOV30000CE": 900004,
 }
 
 
@@ -1771,7 +1773,7 @@ async def test_live_option_resize_partial_hedge_releases_nothing_full_hedge_rele
         assert proposed.status_code < 400, proposed.text
         plan = proposed.json()["plan"]
         # A resize stays inside the run's HELD generation: same expiry, larger size.
-        assert plan["resolved_plan"]["expiry"] == "2026-10-29", plan["resolved_plan"]
+        assert plan["resolved_plan"]["expiry"] == "2030-10-31", plan["resolved_plan"]
         executed, _reservation = await _execute(
             client, attempt["strategy_id"], plan["plan_id"]
         )
@@ -1859,10 +1861,10 @@ async def test_live_roll_partial_acquisition_holds_old_generation_then_releases_
                     run["metadata"].get("structure_generation") or 1
                 ),
                 structure_units=1,
-                expiry="2026-11-26",
-                short_symbol="NIFTY26NOV25000CE",
+                expiry="2030-11-28",
+                short_symbol="NIFTY30NOV25000CE",
                 short_token=900003,
-                hedge_symbol="NIFTY26NOV30000CE",
+                hedge_symbol="NIFTY30NOV30000CE",
                 hedge_token=900004,
             ),
             account_scope=live_env["account_scope"],
@@ -1874,7 +1876,7 @@ async def test_live_roll_partial_acquisition_holds_old_generation_then_releases_
         )
         assert executed.status_code < 400, executed.text
         assert len(broker_calls) == 3, "roll did not acquire its hedge first"
-        assert broker_calls[-1].payload["order"]["tradingsymbol"] == "NIFTY26NOV30000CE"
+        assert broker_calls[-1].payload["order"]["tradingsymbol"] == "NIFTY30NOV30000CE"
 
         from backend.strategies.live_ingestion import LiveOutcomeConsumer
 
@@ -1900,7 +1902,7 @@ async def test_live_roll_partial_acquisition_holds_old_generation_then_releases_
             return await consumer.poll_once()
 
         counts = await fill(
-            3, "TR-ROLL-ACQUIRE-PART", 40, "BUY", "NIFTY26NOV30000CE", 900004,
+            3, "TR-ROLL-ACQUIRE-PART", 40, "BUY", "NIFTY30NOV30000CE", 900004,
             terminal=False,
         )
         assert counts["partial"] == 1, counts
@@ -1917,14 +1919,14 @@ async def test_live_roll_partial_acquisition_holds_old_generation_then_releases_
 
         # The remaining 35 lots complete the acquisition hedge (40 + 35 = 75).
         counts = await fill(
-            3, "TR-ROLL-ACQUIRE-HEDGE", LOT - 40, "BUY", "NIFTY26NOV30000CE", 900004
+            3, "TR-ROLL-ACQUIRE-HEDGE", LOT - 40, "BUY", "NIFTY30NOV30000CE", 900004
         )
         assert counts["sequence_released"] == 1, counts
         assert len(broker_calls) == 4
-        assert broker_calls[-1].payload["order"]["tradingsymbol"] == "NIFTY26NOV25000CE"
+        assert broker_calls[-1].payload["order"]["tradingsymbol"] == "NIFTY30NOV25000CE"
 
         counts = await fill(
-            4, "TR-ROLL-ACQUIRE-SHORT", LOT, "SELL", "NIFTY26NOV25000CE", 900003
+            4, "TR-ROLL-ACQUIRE-SHORT", LOT, "SELL", "NIFTY30NOV25000CE", 900003
         )
         assert counts["sequence_released"] == 1, (
             counts,
@@ -1955,7 +1957,7 @@ async def test_live_roll_partial_acquisition_holds_old_generation_then_releases_
 
         owner = _owner_row(pg["factory"], run["id"])
         assert owner["state"] == "active", owner
-        assert owner["policy"]["expiry"] == "2026-11-26", owner["policy"]
+        assert owner["policy"]["expiry"] == "2030-11-28", owner["policy"]
         assert owner["policy_version"] == option_protection_policy_version(
             owner["policy"]
         ), owner
@@ -2192,10 +2194,10 @@ async def test_live_roll_ledger_divergence_holds_the_old_generation(
                     run["metadata"].get("structure_generation") or 1
                 ),
                 structure_units=1,
-                expiry="2026-11-26",
-                short_symbol="NIFTY26NOV25000CE",
+                expiry="2030-11-28",
+                short_symbol="NIFTY30NOV25000CE",
                 short_token=900003,
-                hedge_symbol="NIFTY26NOV30000CE",
+                hedge_symbol="NIFTY30NOV30000CE",
                 hedge_token=900004,
             ),
             account_scope=live_env["account_scope"],
@@ -2229,7 +2231,7 @@ async def test_live_roll_ledger_divergence_holds_the_old_generation(
             trade_id="TR-DIV-ACQ-HEDGE",
             quantity=LOT,
             side="BUY",
-            symbol="NIFTY26NOV30000CE",
+            symbol="NIFTY30NOV30000CE",
             token=900004,
         )
         counts = await consumer.poll_once()
@@ -2246,7 +2248,7 @@ async def test_live_roll_ledger_divergence_holds_the_old_generation(
             trade_id="TR-DIV-ACQ-SHORT",
             quantity=LOT,
             side="SELL",
-            symbol="NIFTY26NOV25000CE",
+            symbol="NIFTY30NOV25000CE",
             token=900003,
         )
         counts = await quiet.poll_once()
@@ -2354,7 +2356,7 @@ async def test_gated_option_legs_are_bounded_limits_and_a_timeout_cancels_once(
             trade_id="TR-C12-S4-HEDGE",
             quantity=75,
             side="BUY",
-            symbol="NIFTY26OCT30000CE",
+            symbol="NIFTY30OCT30000CE",
             token=900002,
         )
         from backend.strategies.live_ingestion import LiveOutcomeConsumer
@@ -2472,7 +2474,7 @@ async def test_a_released_reservation_blocks_the_gated_release_by_name(
             trade_id="TR-C12-S3-HEDGE",
             quantity=75,
             side="BUY",
-            symbol="NIFTY26OCT30000CE",
+            symbol="NIFTY30OCT30000CE",
             token=900002,
         )
 
