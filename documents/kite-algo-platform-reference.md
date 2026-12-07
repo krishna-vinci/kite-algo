@@ -193,6 +193,10 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     full 200/minute and 3,000/day. Reductions are dequeued first and can use the fourth in-flight slot when
     three normal writes are already in flight. Placement and cancellation accept a priority argument that
     defaults to normal.
+  - Reduction preflight reads occupy at most three in-flight slots without holding the dispatcher. Stop-loss
+    placements and cancels without a preflight can use the fourth slot. A ready preflight waits for pacing
+    and refreshes once if its evidence is older than two seconds. Reduction cost quotes have a two-second
+    deadline and use the unavailable cost contract on timeout.
   - Queue deadlines are 20 s for normal and 45 s for reduction, clamped to fit the Redis processing claim's
     TTL after allowing for the configured Kite HTTP timeout. At the daily cap the writer refuses immediately.
     `KITE_WRITER_NOT_OWNED`, `KITE_WRITE_QUEUE_TIMEOUT`, and `KITE_WRITE_DAILY_LIMIT` are definite pre-send
@@ -233,7 +237,10 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   book at the queue head. It sends protected MARKET orders with Kite autoslice for NFO and BFO and whole orders
   for NSE and BSE. Recovery adopts orders by tag, waits for physical child orders to finish, accounts applied
   fills and republishes the strategy book. Further recovery sends require a current-day operation in an open
-  exchange session. A quantity of `-1` in an unsized result means the remainder is unknown.
+  exchange session. Earlier-day operations are checked at most once every ten minutes. Transient sizing
+  and order-book reads back off before consuming a round. The executor can cancel and account working
+  orders owned by the reducing strategy, including protective stops and targets, and fences their brackets
+  against rearming. A quantity of `-1` in an unsized result means the remainder is unknown.
   Flatten, account close, hedge ordering and kill-switch integration are later tasks
   (`backend/execution/reduction/{executor,store,recovery}.py`).
 - **`PlaceOrderRequest`** (`backend/broker_api/orders/models.py:55-65`) has the fields `market_protection`,

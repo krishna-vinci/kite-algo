@@ -15,7 +15,7 @@ from backend.broker_api.orders import admission, order_event_runtime, realtime_p
 from backend.broker_api.orders.autoslice import autoslice_parent_id, should_autoslice
 from backend.broker_api.orders.models import PlaceOrderRequest
 from backend.broker_api.orders.admission import TERMINAL_ORDER_STATUSES
-from backend.broker_api.orders.service import BrokerOrderRejected
+from backend.broker_api.orders.service import BrokerOrderRejected, KiteTokenException
 from backend.broker_api.orders.writer import KiteWriteNotSent, OrderNotSent
 from backend.broker_api.session.kite_session import get_client_account_id
 from backend.platform.owner_alerts import alert_owner_nowait
@@ -36,6 +36,10 @@ _WORKING_STATUSES = {
     "MODIFY PENDING", "MODIFY VALIDATION PENDING", "CANCEL PENDING", "TRIGGER PENDING", "AMO REQ RECEIVED",
 }
 _RETRY_DELAYS = (1, 2, 4)
+_TRANSIENT_READS = {
+    "POSITIONS_UNAVAILABLE", "ORDER_BOOK_UNAVAILABLE", "KITE_SESSION_UNAVAILABLE",
+    "STRATEGY_BOOK_UNAVAILABLE", "REDUCTION_PREFLIGHT_UNAVAILABLE", "ORDER_FILLS_NOT_ACCOUNTED",
+}
 _ALERT_STATES = {"blocked", "uncertain", "exhausted", "mismatch", "sign_changed"}
 
 
@@ -67,6 +71,20 @@ class ReductionExecutor:
     async def _db(func, *args, **kwargs):
         return await asyncio.to_thread(func, *args, **kwargs)
 
+    async def _retry_reads(self, read, *args, **kwargs):
+        for attempt in range(len(_RETRY_DELAYS) + 1):
+            try:
+                return await read(*args, **kwargs)
+            except ReductionBlocked as exc:
+                cause = exc.__cause__
+                while cause is not None:
+                    if isinstance(cause, KiteTokenException):
+                        raise ReductionBlocked("KITE_SESSION_INVALID") from cause
+                    cause = cause.__cause__
+                if str(exc) not in _TRANSIENT_READS or attempt >= len(_RETRY_DELAYS):
+                    raise
+                await self.sleep(_RETRY_DELAYS[attempt])
+
     async def _tracked(self, op_id, *, recovering):
         if self._stopping:
             return await self._db(self.store.result, op_id)
@@ -96,7 +114,7 @@ class ReductionExecutor:
         counts = {"scanned": 0, "recovered": 0, "errors": 0}
         if self._stopping:
             return counts
-        pending = await self._db(self.store.recoverable)
+        pending = await self._db(self.store.recoverable, self.clock())
         counts["scanned"] = len(pending)
         gate = asyncio.Semaphore(4)
 
@@ -174,11 +192,18 @@ class ReductionExecutor:
             op = await self._db(self.store.operation, op_id)
             if op["state"] not in {"open", "working", "partial"} and op["accounting_complete"]:
                 return await self._db(self.store.result, op_id)
+            if recovering:
+                now = self.clock()
+                if (op["created_at"].astimezone(sessions.IST).date() < now.astimezone(sessions.IST).date()
+                        and not await self._db(self.store.claim_old_recovery_check, op_id, now)):
+                    return await self._db(self.store.result, op_id)
             try:
                 if op["exchange"] not in _EXCHANGES:
                     raise ReductionBlocked("EXCHANGE_NOT_SUPPORTED")
-                kite = await self._kite(op)
+                kite = await self._retry_reads(self._kite, op)
                 return await self._loop(op, kite, conn, recovering)
+            except admission.CoordinateWorking:
+                return await self._finish(op, "working", "COORDINATE_WORKING")
             except ReductionBlocked as exc:
                 op = await self._db(self.store.operation, op_id)
                 accounted = op["rounds_used"] == 0 or op["accounting_complete"]
@@ -313,9 +338,13 @@ class ReductionExecutor:
             )
 
     async def _clear_working_orders(self, op, kite, *, cancel):
-        for row in await self._orders(kite):
-            if self._coordinate(row) != self._coordinate(op):
-                continue
+        orders = [row for row in await self._orders(kite) if self._coordinate(row) == self._coordinate(op)]
+        if cancel:
+            tagged = [row for row in orders if row["status"] in _WORKING_STATUSES and admission._tags(row)]
+            if tagged:
+                await self._observe(op, tagged)
+        allowed_orders = []
+        for row in orders:
             if row["status"] in TERMINAL_ORDER_STATUSES:
                 filled = admission._number(row.get("filled_quantity"))
                 if filled is None:
@@ -327,10 +356,20 @@ class ReductionExecutor:
                     if not await self._db(self.store.order_accounted, op, row["order_id"], filled):
                         raise ReductionBlocked("ORDER_FILLS_NOT_ACCOUNTED")
                 continue
-            if row["status"] not in _WORKING_STATUSES or not cancel or not (
-                op["authority_kind"] == "account_close" or await self._db(self.store.order_is_own_entry, op, row)
-            ):
+            working = row["status"] in _WORKING_STATUSES
+            scope = await self._db(self.store.order_cancel_scope, op, row, preparing_cancel=False)
+            if scope in {"other_reduction", "working"}:
+                raise admission.CoordinateWorking()
+            if not working or not cancel or scope != "allowed":
                 raise ReductionBlocked("BROKER_ORDER_WORKING")
+            allowed_orders.append(row)
+        for row in allowed_orders:
+            scope = await self._db(self.store.order_cancel_scope, op, row, preparing_cancel=True)
+            if scope in {"other_reduction", "working"}:
+                raise admission.CoordinateWorking()
+            if scope != "allowed":
+                raise ReductionBlocked("BROKER_ORDER_WORKING")
+        for row in allowed_orders:
             await self._cancel(op, kite, row)
             deadline = self.clock() + timedelta(seconds=15)
             while True:
@@ -474,8 +513,8 @@ class ReductionExecutor:
                 binding = await self._db(self.binding_store.run_binding, strategy_run_id=op["run_id"])
                 if not binding or any(binding.get(k) != v for k, v in self._book_scope(op).items()):
                     raise ReductionBlocked("STRATEGY_RUN_NOT_BOUND")
-            await self._clear_working_orders(op, kite, cancel=True)
-            sizing, own, broker = await self._sizing(op, kite, lot)
+            await self._retry_reads(self._clear_working_orders, op, kite, cancel=True)
+            sizing, own, broker = await self._retry_reads(self._sizing, op, kite, lot)
             if sizing.outcome == "noop":
                 if op["strategy_id"] and own and not broker:
                     return await self._finish(op, "noop", "BROKER_POSITION_ABSENT", remaining=abs(own), accounted=True)
@@ -493,7 +532,7 @@ class ReductionExecutor:
             ceiling = min(abs(own), abs(broker)) if op["strategy_id"] else abs(broker)
             record = partial(self._record_claim, op, round_no, tag, sizing, ceiling)
 
-            async def before_send():
+            async def read_preflight():
                 try:
                     await conn.fetchval("SELECT 1")
                     if self._stopping:
@@ -508,15 +547,24 @@ class ReductionExecutor:
                         raise ReductionBlocked("POSITIONS_CHANGED")
                     await self._assert_send_session(op, recovering)
                     await conn.fetchval("SELECT 1")
+                except (ReductionBlocked, OrderNotSent):
+                    raise
+                except Exception as exc:
+                    raise ReductionBlocked("REDUCTION_PREFLIGHT_UNAVAILABLE") from exc
+
+            async def before_send():
+                try:
+                    await self._retry_reads(read_preflight)
                 except ReductionBlocked as exc:
                     raise OrderNotSent(409, str(exc)) from exc
-                except Exception as exc:
-                    raise OrderNotSent(503, "REDUCTION_PREFLIGHT_UNAVAILABLE") from exc
 
             try:
                 await self._place(op, kite, tag, sizing, round_no, record, before_send)
                 unstable = refusals = 0
             except admission.CoordinateWorking:
+                if await self._db(self.store.round, op["op_id"], round_no) is not None:
+                    if not await self._db(self.store.release_unsent, op["op_id"], round_no):
+                        return await self._finish(op, "uncertain", "PRE_SEND_OUTCOME_NOT_RECORDED")
                 return await self._finish(op, "working", "COORDINATE_WORKING", remaining=sizing.quantity)
             except (OrderNotSent, BrokerOrderRejected) as exc:
                 rate_limited = isinstance(exc, BrokerOrderRejected) and exc.broker_code == "RATE_LIMIT"

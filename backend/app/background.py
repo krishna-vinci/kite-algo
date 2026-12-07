@@ -459,13 +459,19 @@ async def _bracket_executor_loop(app: FastAPI):
             "metadata": {"bracket_intent_id": bracket_intent_id},
         }
         req = PlaceOrderRequest.model_validate(order_payload)
+
+        def guard_exit(db, _claim_id):
+            bracket_runtime_store.require_active_exit(
+                db, strategy_run_id=strategy_run_id, bracket_intent_id=bracket_intent_id,
+            )
+
         result = await orders_service.place_order(
             kite,
             req,
             corr_id=f"bracket-executor-{bracket_intent_id}",
             idempotency_key=idempotency_key,
             session_id=f"backend:bracket:{bracket_intent_id}",
-            purpose="other", priority="reduction", claim_source="bracket_exit",
+            purpose="other", priority="reduction", claim_source="bracket_exit", on_claim=guard_exit,
         )
         return {"order_id": str(result.order_id)}
 

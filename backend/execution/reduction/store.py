@@ -51,13 +51,29 @@ class ReductionStore:
                 "SELECT * FROM public.reduction_operations WHERE op_id = :op"
             ), {"op": op_id}).mappings().one())
 
-    def recoverable(self, limit=100):
+    def recoverable(self, now, limit=100):
         with self.session_factory() as db:
             return list(db.execute(text("""
                 SELECT op_id FROM public.reduction_operations
-                WHERE state IN ('open', 'working', 'partial') OR NOT accounting_complete
+                WHERE (state IN ('open', 'working', 'partial') OR NOT accounting_complete)
+                  AND (
+                      (created_at AT TIME ZONE 'Asia/Kolkata')::date = (:now AT TIME ZONE 'Asia/Kolkata')::date
+                      OR COALESCE((last_error ->> 'recovery_checked_at')::timestamptz, '-infinity') <=
+                         :now - interval '10 minutes'
+                  )
                 ORDER BY updated_at, op_id LIMIT :limit
-            """), {"limit": limit}).scalars())
+            """), {"limit": limit, "now": now}).scalars())
+
+    def claim_old_recovery_check(self, op_id, now):
+        with self.session_factory.begin() as db:
+            return db.execute(text("""
+                UPDATE public.reduction_operations
+                SET last_error = last_error || jsonb_build_object('recovery_checked_at', CAST(:checked AS text))
+                WHERE op_id = :op
+                  AND COALESCE((last_error ->> 'recovery_checked_at')::timestamptz, '-infinity') <=
+                     :now - interval '10 minutes'
+                RETURNING op_id
+            """), {"op": op_id, "checked": now.isoformat(), "now": now}).scalar_one_or_none() is not None
 
     def record_order(self, db, *, op_id, round_no, claim_id, tag, qty, side, ceiling):
         """Join the placement claim's transaction before it is enqueued."""
@@ -187,6 +203,8 @@ class ReductionStore:
             if first_alert:
                 notified.add(state)
             error = {"code": detail, "alerts": sorted(notified)}
+            if old.get("recovery_checked_at"):
+                error["recovery_checked_at"] = old["recovery_checked_at"]
             if remaining is not None:
                 error["remaining"] = remaining
             db.execute(text("""
@@ -230,23 +248,55 @@ class ReductionStore:
                 )
             """), {**op, "side": side, "since": since, "until": until}).scalar_one()
 
-    def order_is_own_entry(self, op, payload):
-        if not op["strategy_id"]:
-            return False
-        with self.session_factory() as db:
-            return bool(db.execute(text("""
-                SELECT 1 FROM public.kite_write_claims c
-                JOIN public.live_order_intents i ON i.account_id = c.account_id
+    def order_cancel_scope(self, op, payload, *, preparing_cancel):
+        with self.session_factory.begin() as db:
+            rows = db.execute(text("""
+                SELECT c.purpose, i.bracket_intent_id, b.strategy_id,
+                       EXISTS (SELECT 1 FROM public.reduction_operation_orders r
+                               WHERE r.op_id = :op_id AND r.claim_id = c.claim_id) AS this_reduction
+                FROM public.kite_write_claims c
+                LEFT JOIN public.live_order_intents i ON i.account_id = c.account_id
                     AND i.client_order_ref = c.client_order_ref
-                JOIN public.strategy_run_bindings b ON b.strategy_run_id = i.strategy_run_id
-                WHERE c.account_id = :account_id AND c.exchange = :exchange AND c.tradingsymbol = :tradingsymbol
-                  AND c.product = :product AND c.purpose = 'entry'
-                  AND b.strategy_id = :strategy_id AND b.account_id = :account_id AND b.execution_environment = 'live'
+                LEFT JOIN public.strategy_run_bindings b ON b.strategy_run_id = i.strategy_run_id
+                    AND b.account_id = c.account_id AND b.execution_environment = 'live'
+                WHERE c.account_id = :account_id AND c.exchange = :exchange
+                  AND c.tradingsymbol = :tradingsymbol AND c.product = :product
                   AND (c.broker_order_id = :id OR EXISTS (
                       SELECT 1 FROM public.kite_write_claim_orders o
                       WHERE o.claim_id = c.claim_id AND o.broker_order_id = :id
                   ))
-            """), {**op, "id": payload["order_id"]}).first())
+            """), {**op, "id": payload["order_id"]}).mappings().all()
+            if any(row["purpose"] == "reduction" and not row["this_reduction"] for row in rows):
+                return "other_reduction"
+            allowed = op["authority_kind"] == "account_close" or (
+                op["strategy_id"] and len(rows) == 1 and rows[0]["strategy_id"] == op["strategy_id"]
+            )
+            if not allowed:
+                return "foreign"
+            if preparing_cancel:
+                bracket_ids = sorted({row["bracket_intent_id"] for row in rows if row["bracket_intent_id"]})
+                if bracket_ids:
+                    db.execute(text("""
+                        SELECT bracket_intent_id FROM public.bracket_intents
+                        WHERE account_id = :account AND bracket_intent_id = ANY(:ids)
+                        ORDER BY bracket_intent_id FOR UPDATE
+                    """), {"ids": bracket_ids, "account": op["account_id"]}).all()
+                    if db.execute(text("""
+                        SELECT 1 FROM public.live_order_intents i
+                        JOIN public.kite_write_claims c ON c.account_id = i.account_id
+                            AND c.client_order_ref = i.client_order_ref
+                        WHERE i.account_id = :account AND i.bracket_intent_id = ANY(:ids)
+                          AND c.state IN ('pending', 'unknown')
+                        LIMIT 1
+                    """), {"ids": bracket_ids, "account": op["account_id"]}).first():
+                        return "working"
+                    db.execute(text("""
+                        UPDATE public.bracket_intents
+                        SET status = 'cancelling', action_reason = 'cancelled_for_reduction', updated_at = NOW()
+                        WHERE bracket_intent_id = ANY(:ids) AND account_id = :account
+                          AND status IN ('entry_submitting', 'entry_working', 'arming_exits', 'armed')
+                    """), {"ids": bracket_ids, "account": op["account_id"]})
+            return "allowed"
 
     def order_accounted(self, op, order_id, expected=None):
         with self.session_factory() as db:

@@ -120,7 +120,10 @@ class BracketRuntimeStore:
         ).fetchall()
         return [self._intent_view(row) for row in rows]
 
-    def get_bracket_intent(self, db: Session, *, strategy_run_id: str, bracket_intent_id: str) -> Optional[Dict[str, Any]]:
+    def get_bracket_intent(
+        self, db: Session, *, strategy_run_id: str, bracket_intent_id: str, lock: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        lock_clause = " FOR UPDATE" if lock and db.bind.dialect.name == "postgresql" else ""
         row = db.execute(
             text(
                 """
@@ -128,11 +131,20 @@ class BracketRuntimeStore:
                 FROM public.bracket_intents
                 WHERE strategy_run_id = :strategy_run_id
                   AND bracket_intent_id = :bracket_intent_id
-                """
+                """ + lock_clause
             ),
             {"strategy_run_id": strategy_run_id, "bracket_intent_id": bracket_intent_id},
         ).fetchone()
         return self._intent_view(row) if row else None
+
+    def require_active_exit(self, db: Session, *, strategy_run_id: str, bracket_intent_id: str) -> None:
+        # The row lock serializes a broker-write claim with a reduction's
+        # transition to cancelling.
+        intent = self.get_bracket_intent(
+            db, strategy_run_id=strategy_run_id, bracket_intent_id=bracket_intent_id, lock=True,
+        )
+        if not _active_exit_placement(intent):
+            raise OrderNotSent(409, "BRACKET_EXIT_CANCELLED")
 
     def update_bracket_status(
         self,
@@ -481,19 +493,17 @@ class BracketRuntimeStore:
         if not strategy_run_id or not bracket_intent_id:
             return []
 
-        intent_row = db.execute(
-            text("SELECT config_json, status, account_id FROM public.bracket_intents WHERE bracket_intent_id = :bracket_intent_id"),
-            {"bracket_intent_id": bracket_intent_id},
-        ).fetchone()
-        if not intent_row:
+        intent = self.get_bracket_intent(
+            db, strategy_run_id=strategy_run_id, bracket_intent_id=bracket_intent_id, lock=True,
+        )
+        if not intent:
             return []
-        intent = _row_mapping(intent_row)
-        config = _json_loads(intent.get("config_json"), {})
+        config = intent.get("config") or {}
         entry_order_id = str(((config.get("entry") or {}).get("broker_order_id") or "")).strip()
         current_status = str(intent.get("status") or "")
         emitted: List[Dict[str, Any]] = []
 
-        if entry_order_id and order_id == entry_order_id:
+        if entry_order_id and order_id == entry_order_id and current_status not in {"cancelling", "completed"}:
             quantity_requested = _to_int(((config.get("entry") or {}).get("quantity") or 0))
             filled_quantity = _to_int(event.get("filled_quantity"))
             if status in {"REJECTED", "CANCELLED", "LAPSED"} and filled_quantity == 0:
@@ -680,7 +690,7 @@ async def execute_bracket_action_once(
             suffix = "stoploss" if action_type == "place_stoploss" else "target"
             intent = store.get_bracket_intent(db, strategy_run_id=strategy_run_id, bracket_intent_id=bracket_intent_id)
             leg = ((intent or {}).get("config") or {}).get(suffix) or {}
-            if prior_error.get("not_sent") and (not _active_exit_placement(intent) or leg.get("broker_order_id")):
+            if not _active_exit_placement(intent) or leg.get("broker_order_id"):
                 store.mark_action_succeeded(db, action_id=action_id, result_payload={"skipped": True})
                 db.commit()
                 return
@@ -716,7 +726,9 @@ async def execute_bracket_action_once(
                 idempotency_key=idempotency_key,
             )
             store.mark_action_succeeded(db, action_id=action_id, result_payload=result)
-            intent = store.get_bracket_intent(db, strategy_run_id=strategy_run_id, bracket_intent_id=bracket_intent_id)
+            intent = store.get_bracket_intent(
+                db, strategy_run_id=strategy_run_id, bracket_intent_id=bracket_intent_id, lock=True,
+            )
             cfg = dict((intent or {}).get("config") or {})
             if action_type == "place_stoploss":
                 cfg.setdefault("stoploss", {})["broker_order_id"] = result.get("order_id")
@@ -746,7 +758,7 @@ async def execute_bracket_action_once(
                 ),
                 {"bracket_intent_id": bracket_intent_id},
             ).fetchone()
-            if not pending:
+            if not pending and _active_exit_placement(intent):
                 store.update_bracket_status(
                     db,
                     bracket_intent_id=bracket_intent_id,

@@ -324,10 +324,21 @@ class OrdersService:
                 cost_contract = {}
                 if account_id and attribution.account_ref == account_id:
                     quote_payload = {key: value for key, value in params.items() if key != "tag"}
-                    quote = await asyncio.to_thread(
+                    quote_work = asyncio.to_thread(
                         build_live_order_cost_contract, kite=kite, orders_service=self,
                         order=quote_payload, corr_id=corr_id,
                     )
+                    if priority == "reduction":
+                        try:
+                            quote = await asyncio.wait_for(quote_work, timeout=2)
+                        except TimeoutError:
+                            from backend.execution_accounting.contracts import ChargesStatus, ExecutionCostContract
+
+                            quote = ExecutionCostContract(
+                                charges_status=ChargesStatus.UNAVAILABLE, raw={"error": "Kite cost quote timed out"},
+                            )
+                    else:
+                        quote = await quote_work
                     cost_contract = quote.journal_payload()
                 bracket_intent_id = None
                 if isinstance(attribution_payload, dict):

@@ -1,0 +1,53 @@
+# A1 Task 6 account-close implementation plan
+
+Scope covers ordering, account close, its recovery loop, and owner preview, confirmation and status. Flatten and kill-switch wiring belong to Tasks 7 and 8.
+
+## 1. Published instrument identity
+
+- Add `backend/execution/reduction/ordering.py`. Resolve each open row by `InstrumentCatalog.resolve_broker_token` and verify the returned token, exchange and symbol against the broker row. Read the instrument type and underlying from the descriptor. A missing or inconsistent descriptor produces a blocked manifest row.
+- Assign short options to phase 1, futures and cash equity to phase 2, and long options to phase 3. Carry the published underlying on each row and use that key for dependency checks. ITC equity and its options share `ITC`. NIFTY options and futures share `NIFTY`. Test both against the published catalog interface.
+- A row with missing metadata suppresses phase 3 for the entire account-close operation. A failed short with a known underlying suppresses phase 2 and phase 3 rows for that underlying. Independent underlyings continue after the phase barrier.
+- Report unsupported exchanges and issue an owner alert. Classify negative CNC positions as nothing to close and exclude holdings from the operation. An attributed CNC book with no broker position is reported separately, with a reason explaining that settled holdings may need attention in Kite.
+- Add `per_strategy_hedge_block` and call it from the executor sizing path for authorities other than account close, including queue-head sizing. A working short or a short with unsettled fills still protects its related long option, future or cash position. Keep account-close dependency checks in the parent coordinator.
+
+**Catalog limitation.** The published descriptor has an underlying field. Some source rows populate it through the catalog's legacy symbol-inference fallback, and the descriptor carries no provenance for that field. Task 6 will read the published key and will have no symbol parser. If the requirement extends to proving that the catalog never inferred a key, provenance or authoritative metadata must be available before those rows can be treated as verified. [catalog.py](/home/krishna/kite-algo-worktrees/a1-core/backend/broker_api/instruments/catalog.py:243)
+
+## 2. Durable parent, confirmation and retry
+
+- Add migration `20261207_000061` and corresponding schema SQL for `account_close_operations`. Give it an operation ID, account, actor, reason, IST trading day, immutable approved preview, mutable progress, and timestamps. Enforce one open parent per account with a partial unique index. The existing flatten table has a required strategy foreign key and represents a different scope. [schema.sql](/home/krishna/kite-algo-worktrees/a1-core/backend/schema.sql:2933)
+- Build `preview` from fresh system-account broker positions and working orders, and the account's published live strategy books plus bound run IDs. Sort the canonical representation by coordinate, order ID and strategy ID. Include signed quantities, order identities and relevant order fields, and book quantity and identity in the digest. Include GTTs in the display with a warning that their orders stay active in Kite.
+- Reuse the application signing secret to authenticate the SHA-256 digest, account, actor, and 120-second expiry. Authenticate the owner on every endpoint and enforce same origin on POST. On POST, take the account-close advisory session lock, return the existing open operation if one is present, otherwise rebuild the preview and compare the fresh digest. Return 409 with the fresh preview on a changed or expired confirmation. Persist the approved target list before closing lanes, cancelling, or calling the executor. [platform.py](/home/krishna/kite-algo-worktrees/a1-core/backend/api/routers/platform.py:139)
+- Record stable per-row executor operation IDs as part of progress. Put attempt-number selection in a shared reduction helper for Task 7. Given the previous operation, reuse its key while it is working, uncertain, or incompletely accounted. An explicit owner retry can increment the attempt for a final, fully accounted blocked or exhausted result. Persist that selection before dispatch to make crash recovery use the same key. A fresh confirmation is required for a changed target list. If it creates a successor parent, persist its link to the prior attempt so a fresh parent ID cannot reset an unfinished child.
+
+## 3. Execution, cancellation and phase barriers
+
+1. Under the parent lock, close all live lane settings through `update_live_settings`, preserve the daily loss cap, and audit the owner's reason. Persist that step before cancellation. Existing lane settings govern hosted execution. Verify entry admission during tests so raw worker increases cannot be confused with hosted lane closure. [settings.py](/home/krishna/kite-algo-worktrees/a1-core/backend/platform/settings.py:209) [service.py](/home/krishna/kite-algo-worktrees/a1-core/backend/broker_api/orders/service.py:362)
+2. Cancel each confirmed working order on a target coordinate, including other strategies' orders and manual orders. Include working orders on flat coordinates because their fills can create new exposure. Recheck the individual order immediately before cancellation, wait for a terminal result, and account any fills. A live claim belonging to another reduction operation keeps the affected row working until its outcome is reconciled. A new, unconfirmed order blocks the affected row. Never cancel GTTs or call holdings.
+3. Drive phases 1, 2 and 3 sequentially. Within a phase, use at most three coordinate workers. A coordinate with work still in flight holds the phase open. A final failed row releases the barrier for independent underlyings and keeps the corresponding dependencies blocked. Start each child through the reduction executor so the canonical claim, writer preflight, and fill-accounting fences still apply.
+4. Persist each child outcome and the phase on the parent. Recovery takes the same account lock and resumes a confirmed parent within its original IST trading day. Parent-owned children must stay under parent phase control. Adjust the standalone child recovery scan so it never decides when to start an account-close round independently of that parent. For older parents, reconcile existing order and fill evidence and require a fresh owner decision for new sends. [executor.py](/home/krishna/kite-algo-worktrees/a1-core/backend/execution/reduction/executor.py:114)
+5. Expose `GET /api/platform/account-close/preview`, `POST /api/platform/account-close`, and `GET /api/platform/account-close/{operation_id}`. Return symbol, signed quantity at the start, quantity left, state and a plain-English reason per row. Report successful completion only after the final fresh positions read verifies that no supported open exposure remains. Report offsets, unsupported rows, and unreadable results explicitly.
+
+## 4. Per-coordinate offset and sizing rule
+
+For a position with broker direction `s`, reserve the internal offset `min(total long strategy quantity, total absolute short strategy quantity)`. Match those offset quantities across the two sides in stable strategy-ID order and include each retained quantity in the manifest. Never place an order for a matched quantity.
+
+Close only the unmatched quantities in books that share the broker's sign, one book at a time. Cap each target at the smaller of its unmatched quantity, the fresh same-sign broker position, and the coordinate's approved quantity remaining. Reconcile and apply its fills before starting the next book. After the books finish, size one unattributed residual using another fresh positions read and the same remaining cap. A sign reversal, an unaccounted child, or unavailable evidence holds the coordinate. Alert on opposite-sign books, including when the broker is already flat.
+
+Example with broker long 7 and books `+8, +4, -5`. Protect 5 units of internal offset. Close at most 7 unmatched long units, attributed in book order. If only 4 of those units are safe to attribute, the unattributed residual can close at most 3. The short book generates no BUY. For broker flat and books `+10, -10`, report the offset and place no order.
+
+## 5. Acceptance tests
+
+| Decision | Test |
+| --- | --- |
+| Published ordering and identity | Look up by token, reject token/coordinate mismatches, match ITC equity/options and NIFTY options/futures, and hold unrelated long options when a row lacks metadata. |
+| Durable parent | Simulate restart after parent insert, lane closure, cancellation and a child send. Concurrent POSTs return one open parent. Same-day recovery maintains the phase barrier. |
+| Confirmation | Change signed quantity, a working order, or a book. Each gives 409 and a replacement preview with no lane write, cancel, or placement. Test expiry and authenticated route scope. |
+| Cancel scope and GTT | Close lanes before any cancel, include working orders on flat coordinates, cancel confirmed owned and manual orders, and return the GTT warning without a GTT mutation. |
+| Phase barrier and concurrency | Hold three work items in one phase, verify a fourth waits, and hold later phases until all rows settle or fail. Failed short blocks its underlying while another underlying proceeds. |
+| Offsets and quantity cap | Exercise zero-net offsets, mixed signs with residual, and position changes between books. Generate random broker positions and up to four books, including delayed fills, and assert every fake placement stays on the closing side and the cumulative quantity stays within the starting exposure. |
+| Instrument exclusions | Negative CNC produces no BUY. Missing CNC broker positions preserve the holdings caveat. Unsupported exchange rows are reported and alerted. |
+| Durable owner retry | Working and uncertain children retain their key. Final fully accounted blocked and exhausted children receive the next attempt number only on owner retry. |
+| Status and completion | Validate row payloads after restart and verify that a nonzero final fresh supported position, a failed final read, or an unaccounted order keeps the operation incomplete. |
+| Existing hedge rule | A per-strategy long option or hedge position is refused while the same underlying has an open short, including a short attributed to a different strategy. |
+
+Run the scoped execution, broker writer and admission, bracket, platform API, and startup import suites. Run the opt-in files separately against disposable PostgreSQL to keep Alembic logging isolated from unit log-capture tests.

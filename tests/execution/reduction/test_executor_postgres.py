@@ -512,7 +512,7 @@ async def test_strategy_book_is_republished_and_scoped_to_the_stopped_run(contex
     if fail:
         assert (result.status, result.detail) == ("blocked", "STRATEGY_BOOK_UNAVAILABLE")
         assert not context.kite.sent
-        assert book.open_positions.await_count == int(fail == "read")
+        assert book.open_positions.await_count == (4 if fail == "read" else 0)
     else:
         assert result.status == "closed"
         assert [row["quantity"] for row in context.kite.sent] == [1]
@@ -657,3 +657,166 @@ async def test_engine_does_not_send_through_unknown_terminal_fill(context, monke
     assert not kite.sent
     with context.factory() as db:
         assert db.execute(text("SELECT count(*) FROM kite_write_claims")).scalar_one() == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("at_head", [False, True])
+async def test_transient_positions_reads_back_off_without_consuming_rounds(context, monkeypatch, at_head):
+    kite = context.kite
+    positions = kite.positions
+    reads = 0
+
+    def flaky():
+        nonlocal reads
+        reads += 1
+        if int(at_head) < reads <= 3 + int(at_head):
+            raise OSError("temporarily unavailable")
+        return positions()
+
+    monkeypatch.setattr(kite, "positions", flaky)
+    result = await make_executor(context).reduce(context.target, context.authority)
+    assert result.status == "closed"
+    assert context.clock.elapsed == 7
+    assert len(kite.sent) == 1
+    with context.factory() as db:
+        assert db.execute(text("SELECT rounds_used FROM reduction_operations")).scalar_one() == 1
+
+
+@pytest.mark.asyncio
+async def test_token_rejection_during_position_read_is_not_retried(context, monkeypatch):
+    from kiteconnect.exceptions import TokenException
+
+    positions = Mock(side_effect=TokenException("expired", code=403))
+    monkeypatch.setattr(context.kite, "positions", positions)
+    result = await make_executor(context).reduce(context.target, context.authority)
+    assert (result.status, result.detail) == ("blocked", "KITE_SESSION_INVALID")
+    assert positions.call_count == 1 and context.clock.elapsed == 0
+
+
+@pytest.mark.asyncio
+async def test_old_uncertain_recovery_checks_at_most_once_each_ten_minutes(context, monkeypatch):
+    kite = context.kite
+    send = kite.place_order
+
+    def lose_reply(**params):
+        send(**params)
+        kite.hide_until = 200000
+        raise TimeoutError
+
+    monkeypatch.setattr(kite, "place_order", lose_reply)
+    executor = make_executor(context)
+    assert (await executor.reduce(context.target, context.authority)).status == "uncertain"
+    await context.clock.sleep(86400)
+    assert (await executor.recover())["scanned"] == 1
+    assert (await executor.recover())["scanned"] == 0
+    await context.clock.sleep(600)
+    assert (await executor.recover())["scanned"] == 1
+    assert len(kite.sent) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("other_order", [None, "reduction", "manual"])
+async def test_protection_order_cancellation_fences_bracket_rearming(context, monkeypatch, other_order):
+    from dataclasses import replace
+
+    from backend.broker_api.orders import admission, bracket_runtime
+
+    target, book, _ = attributed_context(context, monkeypatch)
+    authority = replace(context.authority, kind="owner_flatten")
+    store = bracket_runtime.BracketRuntimeStore(context.factory)
+    kite = context.kite
+    with context.factory.begin() as db:
+        bracket = store.create_bracket_intent(
+            db, strategy_run_id=target.run_id, account_id=ACCOUNT,
+            config={"entry": {"broker_order_id": "ENTRY", "quantity": 1}, "target": {"quantity": 1}},
+        )
+        bracket_id = bracket["bracket_intent_id"]
+        store.update_bracket_status(db, bracket_intent_id=bracket_id, status="arming_exits")
+        action = store.enqueue_action(db, bracket_intent_id=bracket_id, strategy_run_id=target.run_id,
+                                      account_id=ACCOUNT, action_type="place_target")
+        db.execute(text("""
+            INSERT INTO live_order_intents
+              (intent_id, account_id, strategy_run_id, client_order_ref, broker_order_id, strategy_family,
+               strategy_name, execution_mode, entry_surface, bracket_intent_id, status)
+            VALUES (:id, :account, :run, :tag, 'STOP', 'indicator_strategy',
+                    'test', 'live', 'worker_bracket', :bracket, 'placed')
+        """), {"id": uuid4().hex, "tag": uuid4().hex[:12], "run": target.run_id,
+                "account": ACCOUNT, "bracket": bracket_id})
+        tag = db.execute(text("SELECT client_order_ref FROM live_order_intents WHERE bracket_intent_id=:id"),
+                         {"id": bracket_id}).scalar_one()
+        cid = admission.claim_write(
+            db, account_id=ACCOUNT, exchange="NSE", tradingsymbol="ITC", product="MIS",
+            quantity=1, side="SELL", purpose="reduction" if other_order == "reduction" else "other",
+            source="test", client_order_ref=tag,
+        )
+        admission.record_accepted(db, cid, "STOP")
+    kite.orders_by_id["STOP"] = {
+        "order_id": "STOP", "tag": tag, "status": "TRIGGER PENDING", "exchange": "NSE",
+        "tradingsymbol": "ITC", "product": "MIS", "instrument_token": 408065, "transaction_type": "SELL",
+        "quantity": 1, "filled_quantity": 0, "order_timestamp": context.clock(),
+    }
+    if other_order == "manual":
+        kite.orders_by_id["MANUAL"] = {**kite.orders_by_id["STOP"], "order_id": "MANUAL", "tag": ""}
+    result = await make_executor(context, attribution_service=book).reduce(target, authority)
+    if other_order:
+        assert result.status == ("working" if other_order == "reduction" else "blocked")
+        assert not kite.cancelled and not kite.sent
+        with context.factory() as db:
+            assert store.get_bracket_intent(db, strategy_run_id=target.run_id, bracket_intent_id=bracket_id)["status"] == "arming_exits"
+        return
+    assert result.status == "closed" and kite.cancelled == ["STOP"]
+    place = AsyncMock()
+    await bracket_runtime.execute_bracket_action_once(
+        action=action, store=store, place_order_fn=place, cancel_order_fn=AsyncMock(),
+    )
+    place.assert_not_awaited()
+    with context.factory() as db:
+        assert store.get_bracket_intent(db, strategy_run_id=target.run_id, bracket_intent_id=bracket_id)["status"] in {
+            "cancelling", "completed",
+        }
+
+
+@pytest.mark.asyncio
+async def test_reduction_cost_quote_yields_unavailable_contract_after_two_seconds(context, monkeypatch):
+    import asyncio
+    import threading
+
+    release = threading.Event()
+    began = threading.Event()
+
+    def stalled_quote(**kwargs):
+        began.set()
+        release.wait(5)
+        return SimpleNamespace(journal_payload=lambda: {"charges_status": "broker_quoted"})
+
+    target, book, _ = attributed_context(context, monkeypatch)
+    monkeypatch.setattr("backend.execution_accounting.kite_costs.build_live_order_cost_contract", stalled_quote)
+    try:
+        result = await asyncio.wait_for(make_executor(context, attribution_service=book).reduce(target, context.authority), 4)
+        assert result.status == "closed" and began.is_set() and not release.is_set()
+        with context.factory() as db:
+            assert db.execute(text("SELECT cost_contract_json->>'charges_status' FROM live_order_intents")).scalar_one() == "unavailable"
+    finally:
+        release.set()
+
+
+@pytest.mark.asyncio
+async def test_permanent_head_read_refunds_the_round(context, monkeypatch):
+    kite = context.kite
+    positions = kite.positions
+    reads = 0
+
+    def unavailable_at_head():
+        nonlocal reads
+        reads += 1
+        if reads > 1:
+            raise OSError("positions unavailable")
+        return positions()
+
+    monkeypatch.setattr(kite, "positions", unavailable_at_head)
+    result = await make_executor(context).reduce(context.target, context.authority)
+    assert (result.status, result.detail) == ("blocked", "POSITIONS_UNAVAILABLE")
+    assert not kite.sent and reads == 5 and context.clock.elapsed == 7
+    with context.factory() as db:
+        assert db.execute(text("SELECT rounds_used FROM reduction_operations")).scalar_one() == 0
+        assert db.execute(text("SELECT state FROM kite_write_claims")).scalar_one() == "not_sent"

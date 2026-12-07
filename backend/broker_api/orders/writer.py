@@ -37,6 +37,8 @@ IDEMPOTENCY_MARGIN_SECONDS = 1
 _HEALTH_SECONDS = 10
 _DB_TIMEOUT = 3
 _REQUEUE = object()
+_REFRESH_PREFLIGHT = object()
+_PREFLIGHT_MAX_AGE = 2.0
 
 _SAVE_BUDGET = """
     WITH old_day AS (DELETE FROM public.kite_write_budget WHERE day <> $1)
@@ -348,14 +350,18 @@ class KiteWriter:
                 continue
 
             normal_in_flight = sum(request.priority == "normal" for request in self._in_flight.values())
-            queue = self._queues["reduction"]
-            if not queue and normal_in_flight < _MAX_NORMAL_IN_FLIGHT:
-                queue = self._queues["normal"]
-            if not queue:
+            preflights = sum(request.before_send is not None for request in self._in_flight.values())
+            request = next(
+                (item for priority in ("reduction", "normal")
+                 if priority == "reduction" or normal_in_flight < _MAX_NORMAL_IN_FLIGHT
+                 for item in self._queues[priority]
+                 if item.before_send is None or preflights < _MAX_IN_FLIGHT - 1),
+                None,
+            )
+            if request is None:
                 await self._wake.wait()
                 continue
 
-            request = queue[0]
             remaining = request.deadline - self._deadline_clock()
             if remaining <= 0:
                 self._expire(request)
@@ -365,8 +371,8 @@ class KiteWriter:
                 await self._wait_for_slot(min(delay, remaining))
                 continue
 
-            queue.popleft()
-            self._preparing = True
+            self._queues[request.priority].remove(request)
+            self._preparing = request.before_send is None
             future = loop.run_in_executor(self._executor, self._send, loop, self._connection, request)
             self._in_flight[future] = request
             future.add_done_callback(self._complete)
@@ -407,7 +413,7 @@ class KiteWriter:
             wake.cancel()
             await asyncio.gather(timer, wake, return_exceptions=True)
 
-    async def _reserve(self, conn: asyncpg.Connection, request: _Write) -> date | None:
+    async def _reserve(self, conn: asyncpg.Connection, request: _Write, preflight_at: float | None = None):
         async with self._db_lock:
             if self._connection is not conn or not self._accepting or not self.owns_writer_lock():
                 raise KiteWriteNotSent("KITE_WRITER_NOT_OWNED")
@@ -421,6 +427,8 @@ class KiteWriter:
                 raise KiteWriteNotSent("KITE_WRITE_DAILY_LIMIT")
             if self._delay(now, request.priority):
                 return None
+            if preflight_at is not None and self._deadline_clock() - preflight_at > _PREFLIGHT_MAX_AGE:
+                return _REFRESH_PREFLIGHT
             day = datetime.fromtimestamp(now, _IST).date()
             if day != self._day:
                 self._day, self._count = day, 0
@@ -438,14 +446,46 @@ class KiteWriter:
                 raise KiteWriteNotSent("KITE_WRITER_NOT_OWNED") from exc
             return day
 
+    async def _reserve_after_preflight(self, conn: asyncpg.Connection, request: _Write):
+        before_send = request.before_send
+        assert before_send is not None
+        for attempt in range(2):
+            remaining = request.deadline - self._deadline_clock()
+            if remaining <= 0:
+                raise KiteWriteNotSent("KITE_WRITE_QUEUE_TIMEOUT")
+            try:
+                await asyncio.wait_for(before_send(), timeout=remaining)
+            except TimeoutError as exc:
+                raise KiteWriteNotSent("KITE_WRITE_QUEUE_TIMEOUT") from exc
+            preflight_at = self._deadline_clock()
+            while not request.result.done():
+                day = await self._reserve(conn, request, preflight_at)
+                if day is _REFRESH_PREFLIGHT:
+                    break
+                if day is not None:
+                    if self._deadline_clock() - preflight_at <= _PREFLIGHT_MAX_AGE:
+                        return day
+                    break
+                if request.caller.cancelling() > request.cancellations:
+                    return None
+                delay = self._delay(self._clock(), request.priority)
+                remaining = request.deadline - self._deadline_clock()
+                if remaining <= 0:
+                    raise KiteWriteNotSent("KITE_WRITE_QUEUE_TIMEOUT")
+                await self._sleep(min(delay, remaining))
+            if request.result.done():
+                return None
+        raise KiteWriteNotSent("REDUCTION_PREFLIGHT_UNAVAILABLE")
+
     def _send(self, loop: asyncio.AbstractEventLoop, conn: asyncpg.Connection, request: _Write) -> Any:
         # Run the final live-session check from the actual send thread.
-        try:
-            if request.before_send is not None:
-                asyncio.run_coroutine_threadsafe(request.before_send(), loop).result()
-            day = asyncio.run_coroutine_threadsafe(self._reserve(conn, request), loop).result()
-        finally:
-            loop.call_soon_threadsafe(self._prepared)
+        if request.before_send is not None:
+            day = asyncio.run_coroutine_threadsafe(self._reserve_after_preflight(conn, request), loop).result()
+        else:
+            try:
+                day = asyncio.run_coroutine_threadsafe(self._reserve(conn, request), loop).result()
+            finally:
+                loop.call_soon_threadsafe(self._prepared)
 
         with request.gate:
             if request.cancelled or request.caller.cancelling() > request.cancellations:
@@ -455,6 +495,8 @@ class KiteWriter:
             if self._deadline_clock() >= request.deadline:
                 raise KiteWriteNotSent("KITE_WRITE_QUEUE_TIMEOUT")
             if day != datetime.fromtimestamp(self._clock(), _IST).date():
+                if request.before_send is not None:
+                    raise KiteWriteNotSent("KITE_WRITE_QUEUE_TIMEOUT")
                 return _REQUEUE
             request.started = True
         return request.func()

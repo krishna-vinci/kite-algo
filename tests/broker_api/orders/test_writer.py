@@ -272,3 +272,75 @@ async def test_cancellation_during_final_ownership_check_prevents_send():
     finally:
         release.set()
         await writer.stop()
+
+
+@pytest.mark.asyncio
+async def test_slow_preflights_leave_the_fourth_slot_for_stoploss_and_cancel():
+    db, clock = Database(), Clock()
+    writer = make_writer(db, clock)
+    release = asyncio.Event()
+    entered = 0
+    sent = []
+
+    async def preflight():
+        nonlocal entered
+        entered += 1
+        await release.wait()
+
+    tasks = []
+    try:
+        await until(writer.owns_writer_lock)
+        tasks = [asyncio.create_task(writer.execute(
+            "reduce", str(i), lambda i=i: sent.append(i), priority="reduction", before_send=preflight,
+        )) for i in range(4)]
+        await until(lambda: entered == 3)
+        start = clock()
+        stop = writer.execute("place_stoploss", "stop", lambda: sent.append("stop"), priority="reduction")
+        cancel = writer.execute("cancel_order", "cancel", lambda: sent.append("cancel"), priority="reduction")
+        await asyncio.wait_for(asyncio.gather(stop, cancel), 1)
+        assert sent == ["stop", "cancel"]
+        assert clock() - start < 1
+        assert entered == 3
+        clock.now += 5
+        release.set()
+        await asyncio.gather(*tasks)
+        assert sorted(sent[2:]) == list(range(4))
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await writer.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rate, preflight_count", [(9, 1), (1, 2)])
+async def test_ready_preflight_waits_for_pacing_and_refreshes_once(rate, preflight_count):
+    db, clock = Database(), Clock()
+    writer = KiteWriter(clock=clock, deadline_clock=clock, sleep=clock.sleep, rate_per_second=rate)
+    writer.start(db.connect)
+    started, release = asyncio.Event(), asyncio.Event()
+    checked = []
+
+    async def preflight():
+        checked.append(clock())
+        started.set()
+        await release.wait()
+
+    try:
+        await until(writer.owns_writer_lock)
+        task = asyncio.create_task(writer.execute(
+            "reduce", "preflight", clock, priority="reduction", before_send=preflight,
+        ))
+        await started.wait()
+        # Inject reservations from competing writes after this request has
+        # reached the head, so the minute limit briefly delays its handoff.
+        if rate == 1:
+            writer._recent.extend([clock() - 56] * 200)
+        else:
+            writer._recent.append(clock())
+        release.set()
+        await task
+        assert len(checked) == preflight_count
+        assert len(db.reservations) == 1
+    finally:
+        release.set()
+        await writer.stop()
