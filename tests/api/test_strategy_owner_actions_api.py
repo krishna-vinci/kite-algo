@@ -2342,12 +2342,7 @@ async def _create_live_strategy(client, live_account, name="live-flatten"):
 async def test_live_nonoption_flatten_cancels_pending_first_then_reduces(
     session_factory, monkeypatch
 ):
-    """Section 3.5, live: pending entry cancelled first, then a reduce-only plan.
-
-    The live book takes the SAME governed path the paper book does: the pipeline
-    dispatches the frozen target-zero plan to the live executor, and the item is
-    ``done`` only when the strategy's own attributed quantity is zero.
-    """
+    """The live pending entry is cancelled before the attributed reduction."""
     from backend.strategies.attribution_models import StrategyRunBinding  # noqa: F401
 
     live_account = "kite:liveuser"
@@ -2420,6 +2415,25 @@ async def test_live_nonoption_flatten_cancels_pending_first_then_reduces(
     )
     events: list = []
     boundary = _FakeLiveCancelBoundary(session_factory, events=events)
+    from types import SimpleNamespace
+    from backend.execution.reduction.models import ReductionResult
+
+    _seed_bound_run(session_factory, strategy_id=strategy_id, environment="live", account=live_account)
+    attempts = []
+
+    async def reduce(target, authority):
+        events.append("reduce:ITC")
+        assert target.strategy_id == strategy_id and target.run_id == "run-bound-1"
+        assert target.close_side == "SELL" and target.target_qty is None
+        assert authority.kind == "owner_flatten"
+        attempts.append(dict(operation_id=authority.operation_id, exchange=target.exchange,
+                             tradingsymbol=target.tradingsymbol, product=target.product, accounting_complete=True))
+        with session_factory.begin() as db:
+            db.execute(text("UPDATE strategy_position_projection SET net_quantity=0 WHERE strategy_id=:strategy"),
+                       {"strategy": strategy_id})
+        return ReductionResult("closed", 0, [], "TARGET_ACCOUNTED")
+
+    reduction_executor = SimpleNamespace(reduce=reduce, store=SimpleNamespace(owner_attempts=lambda *_: attempts))
     pipeline = _FakeReductionPipeline(session_factory, events=events)
 
     async with _client(
@@ -2431,6 +2445,7 @@ async def test_live_nonoption_flatten_cancels_pending_first_then_reduces(
         owner_action_broker_cancel=boundary,
         owner_action_reduction_plan_builder=_canned_reduction_builder(),
         owner_action_reduction_pipeline=pipeline,
+        reduction_executor=reduction_executor,
     ) as client:
         response = await _post_flatten(client, strategy_id)
         assert response.status_code == 200, response.text
@@ -2445,16 +2460,15 @@ async def test_live_nonoption_flatten_cancels_pending_first_then_reduces(
     assert cancelled["state"] == "done", cancelled
     assert cancelled["detail"]["outcome"] == "cancelled"
     assert boundary.calls == [(live_account, "LIVE-ENTRY-1")]
-    # ...and the live non-option book was reduced by a target-zero plan that went
-    # through the LIVE executor path, never the ``..._UNSUPPORTED`` refusal.
+    # The live book closed through the executor without creating a plan.
     reduction = _flatten_item(body, "nonoption_reduction")
     assert reduction["state"] == "done", reduction
     assert reduction["reason_code"] is None
-    assert reduction["detail"]["target_quantity"] == 0
-    assert pipeline.environments == ["live"]
-    assert len(pipeline.executed) == 1
+    assert reduction["detail"]["quantity_left"] == 0
+    assert pipeline.environments == []
+    assert not pipeline.executed
     # Cancel happened BEFORE the reduction.
-    assert events == ["cancel:LIVE-ENTRY-1", "reduce:plan-flatten-eq"]
+    assert events == ["cancel:LIVE-ENTRY-1", "reduce:ITC"]
     # The broker cancel is proven, but the live claim itself is resolved only when
     # the outcome consumer ingests it, so flatten is honestly still ``in_progress``.
     assert body["status"] == "in_progress", body["items"]
@@ -2465,15 +2479,15 @@ async def test_live_nonoption_flatten_cancels_pending_first_then_reduces(
         "done"
     )
     assert _flatten_item(again, "nonoption_reduction")["state"] == "done"
-    assert len(pipeline.executed) == 1
+    assert len(attempts) == 1
     assert len(boundary.calls) == 1
 
 
 @pytest.mark.asyncio
-async def test_live_flatten_refuses_an_increasing_plan_before_admission(
+async def test_live_flatten_without_an_executor_never_falls_back_to_a_plan(
     session_factory, monkeypatch
 ):
-    """Live flatten may only reduce: an increasing plan never reaches admission."""
+    """A missing live executor cannot fall back to a plan or admit it."""
     live_account = "kite:liveuser"
     monkeypatch.setenv("HOSTED_STRATEGY_ACCOUNT_SCOPES", f"{ACCOUNT},{live_account}")
     async with _client(session_factory, monkeypatch) as client:
@@ -2502,7 +2516,7 @@ async def test_live_flatten_refuses_an_increasing_plan_before_admission(
 
     reduction = _flatten_item(body, "nonoption_reduction")
     assert reduction["state"] == "blocked", reduction
-    assert reduction["reason_code"] == "FLATTEN_PLAN_INCREASES_EXPOSURE"
+    assert reduction["reason_code"] == "FLATTEN_REDUCTION_EXECUTOR_UNAVAILABLE"
     assert pipeline.admit_calls == 0
     assert pipeline.executed == []
 
@@ -2802,3 +2816,57 @@ async def test_flatten_still_refuses_for_a_never_submitted_but_still_queued_plan
 
     assert detail["rejection_reason"] == "FLATTEN_EVALUATION_ACTIVE"
     assert detail["stop"]["approvals"] == ["approval-queued"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("claim_state", ["withheld", "releasing"])
+async def test_live_flatten_fences_hosted_release_leftovers(session_factory, monkeypatch, claim_state):
+    live_account = "kite:liveuser"
+    monkeypatch.setenv("HOSTED_STRATEGY_ACCOUNT_SCOPES", live_account)
+    async with _client(session_factory, monkeypatch) as client:
+        strategy_id = await _create_live_strategy(client, live_account)
+    _seed_plan(session_factory, strategy_id=strategy_id, plan_id="released-plan", resolved=_resolved_plan(),
+               account=live_account)
+    _seed_live_claim(session_factory, strategy_id=strategy_id, plan_id="released-plan", account=live_account,
+                     order_id="", state=claim_state)
+    with session_factory.begin() as db:
+        db.query(LivePlanSubmission).filter_by(plan_id="released-plan").one().broker_order_ids = []
+    _seed_projection(session_factory, strategy_id=strategy_id, instrument_id=EQ_ID, product="MIS",
+                     net_quantity=1, environment="live", account=live_account)
+    _seed_catalog(session_factory)
+    async with _client(session_factory, monkeypatch) as client:
+        response = await _post_flatten(client, strategy_id)
+    assert response.status_code == 200, response.text
+    with session_factory() as db:
+        claim = db.query(LivePlanSubmission).filter_by(plan_id="released-plan").one()
+        if claim_state == "withheld":
+            assert claim.state == "rejected" and claim.detail["not_sent"] is True
+            assert _flatten_item(response.json(), "nonoption_reduction")
+        else:
+            assert claim.state == "releasing"
+            assert any(item["reason_code"] == "FLATTEN_RELEASE_SETTLING" for item in response.json()["items"])
+            assert response.json()["status"] == "in_progress"
+            assert all(item["kind"] != "nonoption_reduction" for item in response.json()["items"])
+
+
+def test_live_flatten_manifest_keeps_option_progress_across_stages():
+    from backend.api.services.flatten_reduction import merge_option_stage_items
+
+    short = dict(tradingsymbol="SHORT", transaction_type="BUY", quantity_at_start=4, quantity_left=2,
+                 physical_orders=[dict(order_id="A", filled_quantity=2)], state="accepted", reason="Short partly filled.")
+    initial = merge_option_stage_items([], [short], [{"tradingsymbol": "HEDGE", "quantity": 4}])
+    by_symbol = {row["tradingsymbol"]: row for row in initial}
+    assert by_symbol["HEDGE"]["quantity_at_start"] == by_symbol["HEDGE"]["quantity_left"] == 4
+    assert by_symbol["HEDGE"]["state"] == "pending"
+    retry = dict(short, quantity_at_start=2, quantity_left=0,
+                 physical_orders=[dict(order_id="B", filled_quantity=2)])
+    continued = merge_option_stage_items(initial, [retry], [])
+    released = merge_option_stage_items(continued, [
+        dict(tradingsymbol="HEDGE", transaction_type="SELL", quantity_at_start=4, quantity_left=0,
+             physical_orders=[dict(order_id="C", filled_quantity=4)], state="accepted", reason="Hedge filled."),
+    ], [])
+    by_symbol = {row["tradingsymbol"]: row for row in released}
+    assert by_symbol["SHORT"]["quantity_at_start"] == 4
+    assert by_symbol["SHORT"]["filled_quantity"] == 4 and by_symbol["SHORT"]["quantity_left"] == 0
+    assert [order["order_id"] for order in by_symbol["SHORT"]["physical_orders"]] == ["A", "B"]
+    assert by_symbol["HEDGE"]["quantity_left"] == 0

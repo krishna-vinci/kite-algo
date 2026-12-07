@@ -67,6 +67,14 @@ def claim_write(db, *, account_id, exchange, tradingsymbol, product, side, quant
                 WHERE account_id = :account AND state IN ('open', 'working')
             """), {"account": account_id}).first():
                 raise OrderNotSent(503, "ACCOUNT_CLOSE_IN_PROGRESS")
+            from backend.platform.settings import live_entry_lanes_open
+
+            try:
+                lanes_open = live_entry_lanes_open(db)
+            except Exception as exc:
+                raise OrderNotSent(503, "LIVE_LANES_CLOSED") from exc
+            if not lanes_open:
+                raise OrderNotSent(503, "LIVE_LANES_CLOSED")
         db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": lock_key})
         existing_exit = purpose == "other" and priority == "reduction"
         blocking = [dict(row) for row in open_claims(db, **coordinate) if (

@@ -45,7 +45,9 @@ _ALERT_STATES = {"blocked", "uncertain", "exhausted", "mismatch", "sign_changed"
 
 
 class ReductionBlocked(Exception):
-    pass
+    def __init__(self, code, *, blocking_short=None):
+        super().__init__(code)
+        self.blocking_short = blocking_short
 
 
 class ReductionExecutor:
@@ -86,10 +88,10 @@ class ReductionExecutor:
                     raise
                 await self.sleep(_RETRY_DELAYS[attempt])
 
-    async def _tracked(self, op_id, *, recovering):
+    async def _tracked(self, op_id, *, recovering, settle_only=False):
         if self._stopping:
             return await self._db(self.store.result, op_id)
-        task = asyncio.create_task(self._run(op_id, recovering=recovering))
+        task = asyncio.create_task(self._run(op_id, recovering=recovering, **({"settle_only": True} if settle_only else {})))
         self._tasks.add(task)
 
         def done(finished):
@@ -115,8 +117,8 @@ class ReductionExecutor:
         op = await self._db(self.store.open_or_resume, target, authority, self.clock())
         return await self._tracked(op["op_id"], recovering=False)
 
-    async def resume(self, op_id):
-        return await self._tracked(op_id, recovering=True)
+    async def resume(self, op_id, *, settle_only=False):
+        return await self._tracked(op_id, recovering=True, settle_only=settle_only)
 
     async def warm_metadata(self):
         try:
@@ -153,10 +155,10 @@ class ReductionExecutor:
             for task in pending:
                 task.cancel()
 
-    async def _finish(self, op, state, reason, *, remaining=None, accounted=None):
+    async def _finish(self, op, state, reason, *, remaining=None, accounted=None, blocking_short=None):
         op_id = op["op_id"]
         notify, protection = await self._db(self.store.finish, op_id, state, reason, remaining=remaining,
-                                accounted=accounted, alert=state in _ALERT_STATES)
+                                accounted=accounted, alert=state in _ALERT_STATES, blocking_short=blocking_short)
         result = await self._db(self.store.result, op_id)
         if notify:
             quantity = str(result.remaining) if result.remaining >= 0 else "unknown"
@@ -206,7 +208,7 @@ class ReductionExecutor:
             raise ReductionBlocked("ACCOUNT_NOT_RECONCILED")
         return kite
 
-    async def _run(self, op_id, *, recovering):
+    async def _run(self, op_id, *, recovering, settle_only=False):
         op = await self._db(self.store.operation, op_id)
         async with lock_operation(self.store.session_factory, op["chain_key"]) as conn:
             if conn is None:
@@ -223,13 +225,13 @@ class ReductionExecutor:
                 if op["exchange"] not in SUPPORTED_EXCHANGES:
                     raise ReductionBlocked("EXCHANGE_NOT_SUPPORTED")
                 kite = await self._retry_reads(self._kite, op)
-                return await self._loop(op, kite, conn, recovering)
+                return await self._loop(op, kite, conn, recovering, settle_only=settle_only)
             except admission.CoordinateWorking:
                 return await self._finish(op, "working", "COORDINATE_WORKING")
             except ReductionBlocked as exc:
                 op = await self._db(self.store.operation, op_id)
                 accounted = op["rounds_used"] == 0 or op["accounting_complete"]
-                return await self._finish(op, "blocked", str(exc), accounted=accounted)
+                return await self._finish(op, "blocked", str(exc), accounted=accounted, blocking_short=exc.blocking_short)
 
     async def _session_open(self, op):
         try:
@@ -238,6 +240,10 @@ class ReductionExecutor:
             return False
 
     async def _assert_send_session(self, op, recovering):
+        if op.get("authority_kind") == "account_close" and (op.get("parent_id") or "").startswith("ac_"):
+            started = await self._db(self.store.account_close_phase_start, op)
+            if started is None or self.clock() >= datetime.fromisoformat(started) + timedelta(seconds=120):
+                raise ReductionBlocked("PHASE_TIMED_OUT")
         open_now = await self._session_open(op)
         if recovering and (
             op["created_at"].astimezone(sessions.IST).date() != self.clock().astimezone(sessions.IST).date()
@@ -330,7 +336,7 @@ class ReductionExecutor:
             if row.quantity < 0 and row.exchange in {"NFO", "BFO"} and await is_related_option(
                 row.instrument_token, row.exchange, row.tradingsymbol,
             ):
-                raise ReductionBlocked("HEDGE_PROTECTS_OPEN_SHORT")
+                raise ReductionBlocked("HEDGE_PROTECTS_OPEN_SHORT", blocking_short=row.tradingsymbol)
 
         book = await self._orders(kite)
         visible_tags = {(self._coordinate(order), tag) for order in book for tag in admission._tags(order)}
@@ -344,7 +350,7 @@ class ReductionExecutor:
             if position is None or await is_related_option(
                 position.instrument_token, position.exchange, position.tradingsymbol,
             ):
-                raise ReductionBlocked("HEDGE_PROTECTS_OPEN_SHORT")
+                raise ReductionBlocked("HEDGE_PROTECTS_OPEN_SHORT", blocking_short=claim["tradingsymbol"])
 
         for order in book:
             if order["exchange"] not in {"NFO", "BFO"} or order.get("transaction_type") != "SELL":
@@ -361,18 +367,19 @@ class ReductionExecutor:
                 if pending is not None and current and current.quantity >= pending:
                     continue
             if await is_related_option(order.get("instrument_token"), order["exchange"], order["tradingsymbol"]):
-                raise ReductionBlocked("HEDGE_PROTECTS_OPEN_SHORT")
+                raise ReductionBlocked("HEDGE_PROTECTS_OPEN_SHORT", blocking_short=order["tradingsymbol"])
 
     async def _orders(self, kite):
         try:
             orders = await self._db(kite.orders)
             if not isinstance(orders, list) or any(
-                not isinstance(row, dict) or not row.get("order_id") or not row.get("status")
+                not isinstance(row, dict) or not row.get("order_id")
                 or not all(row.get(key) for key in ("exchange", "tradingsymbol", "product"))
                 for row in orders
             ):
                 raise ValueError("order book shape")
-            return orders
+            return [row if isinstance(row.get("status"), str) and row["status"] else {**row, "status": "UNKNOWN"}
+                    for row in orders]
         except Exception as exc:
             raise ReductionBlocked("ORDER_BOOK_UNAVAILABLE") from exc
 
@@ -553,7 +560,7 @@ class ReductionExecutor:
             return current, "blocked", "BROKER_REJECTED"
         return current, None, None
 
-    async def _loop(self, op, kite, conn, recovering):
+    async def _loop(self, op, kite, conn, recovering, *, settle_only=False):
         interrupted = op["state"]
         unstable = refusals = 0
         while True:
@@ -588,6 +595,8 @@ class ReductionExecutor:
                 return await self._finish(op, "closed", "TARGET_ACCOUNTED", remaining=0, accounted=True)
             if interrupted not in {"open", "working", "partial", "uncertain"}:
                 return await self._db(self.store.result, op["op_id"])
+            if settle_only:
+                return await self._finish(op, "blocked", "PHASE_TIMED_OUT", accounted=True)
             if self._stopping:
                 return await self._finish(op, "working", "REDUCTION_EXECUTOR_STOPPING")
             await self._assert_send_session(op, recovering)
@@ -681,7 +690,8 @@ class ReductionExecutor:
                         refusals += 1
                         continue
                 detail = "BROKER_RATE_LIMIT" if rate_limited else str(exc.detail)
-                return await self._finish(op, "blocked", detail, remaining=sizing.quantity, accounted=True)
+                return await self._finish(op, "blocked", detail, remaining=sizing.quantity, accounted=True,
+                                          blocking_short=getattr(exc.__cause__, "blocking_short", None))
             except Exception:
                 if await self._db(self.store.round, op["op_id"], round_no) is None:
                     return await self._finish(op, "blocked", "PLACEMENT_UNAVAILABLE", remaining=sizing.quantity, accounted=True)

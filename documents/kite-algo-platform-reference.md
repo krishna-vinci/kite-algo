@@ -247,17 +247,16 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   available when the fetch fails. Derivatives use Kite's instrument name as their underlying key, and cash equity
   uses its trading symbol. The per-strategy hedge check protects related shorts during sizing and again at handoff
   (`backend/execution/reduction/{executor,metadata,ordering,store,recovery}.py`).
-- **Account close.** Owner-only `GET /api/platform/account-close/preview`, `POST /api/platform/account-close`,
-  and `GET /api/platform/account-close/{operation_id}`. Confirmation expires after 120 seconds and covers
-  signed positions, working orders and strategy books. The persisted operation closes live lanes with an audit
-  entry before cancellation and fences new platform entries while it is open. Confirmed working orders on eligible
-  coordinates can be cancelled, including orphan entries. GTTs stay active in Kite and settled holdings are outside
-  the operation. Short options finish before cash and futures, then long options. Up to three coordinates run at
-  once within a phase. Failed shorts hold related hedges, and missing instrument identity holds all long options.
-  Opposing strategy books retain their matched quantities. The remaining same-sign books go first, then the
-  unattributed broker residual. Recovery keeps the approved phase order, and earlier-day work can only settle already
-  started broker activity. Status reports each coordinate and requires a final fresh broker read for completion
-  (`backend/api/routers/platform.py`, `backend/execution/reduction/{account_close,account_close_store}.py`).
+- **Account close.** Owner-only preview, confirmation and status under `/api/platform/account-close`.
+  Confirming returns HTTP 202 after the approved operation is stored. `GET /active` returns the open operation.
+  Live lanes close with an audit before cancellation. All entry placements remain gated while all effective
+  lanes are closed. With no saved settings row, the existing deployment allowlist applies and defaults to
+  closed when unset. Approved orders on a flat coordinate include stops. A flat CNC sell remains in Kite as a
+  holdings order. GTTs remain informational and their availability does not affect confirmation.
+  Short options precede cash and futures, then long options, with up to three coordinates per phase.
+  After 120 seconds a working row holds its dependent hedges while independent underlyings continue.
+  Recovery keeps settling tracked orders. A final fresh broker read determines completion
+  (`backend/api/routers/platform.py`, `backend/execution/reduction/account_close.py`).
 - **`PlaceOrderRequest`** (`backend/broker_api/orders/models.py:55-65`) has the fields `market_protection`,
   `autoslice`, and `iceberg_legs` (2–10).
   - Live F&O orders set `autoslice=true`; equity and paper sends do not. Kite child slices are linked back to the
@@ -632,7 +631,7 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 | Cancel pending | EXISTS | EXISTS | Reductions and protective legs cannot be cancelled |
 | Dead-submission disposition | EXISTS | EXISTS | |
 | Option owner exit | EXISTS | EXISTS | Via `option_run_repair.py:427-621` |
-| Flatten | EXISTS | EXISTS | Live non-option books reduce through the live executor via `PlanExecutionPipeline`. Completed and cancelled operations are closed to resume (`owner_actions.py:3824`). |
+| Flatten | EXISTS | EXISTS | Live non-option books use the attributed reduction executor and its durable attempts. The request returns in progress after ten seconds while the status route reports each book. Live owner option exits map every physical broker order into the staged run. Paper keeps its governed plan path (`owner_actions.py`, `option_run_repair.py`). |
 | Kill switch (`POST /api/platform/kill-switch`) | EXISTS | EXISTS | Owner+same-origin, body `confirm: "FLATTEN ALL"`; stops every active job, flattens every exposed strategy (a non-zero book or an unresolved live order, whose unfilled remainder is cancelled), closes all live lanes |
 
 - **2026-12-07 cleanup.** `python -m backend.ops.cleanup_20261207 --dry-run` previews the database changes and
@@ -883,7 +882,7 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 3. **Position Greeks remain unavailable.** There is no rupee rule in the generic runtime; option index, premium and
    MTM rules now use fresh live snapshots.
 4. **A live daily loss budget blocks all live plans.** There is no account-wide loss cap and no single kill switch.
-   Stopping a job does not flatten, and live non-option flatten is refused.
+   A plain stop leaves positions open. Explicit owner Flatten can close an attributed live book through the reduction executor.
 5. **Intraday cadence.** Schedules fire once a day. The run-now loop is unproven. `continuous` is only a label. One
    child per runner. The 1 h CPU limit. Logs only after exit. Execution dies with the attempt.
 6. **Market-hours gating is partial.** A live plan that opens or grows exposure is refused while its exchange is

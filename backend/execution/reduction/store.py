@@ -49,6 +49,26 @@ class ReductionStore:
                 raise HTTPException(409, "REDUCTION_FINGERPRINT_MISMATCH")
             return dict(row)
 
+    def account_close_phase_start(self, op):
+        with self.session_factory() as db:
+            return db.execute(text("""
+                SELECT a.progress->>('phase_started:' || (r.row->>'phase'))
+                FROM public.account_close_operations a
+                CROSS JOIN LATERAL jsonb_array_elements(a.manifest->'rows') AS r(row)
+                WHERE a.operation_id = :parent_id AND a.state IN ('open', 'working')
+                  AND a.account_id = :account_id
+                  AND (r.row->>'exchange', r.row->>'tradingsymbol', r.row->>'product')
+                      = (:exchange, :tradingsymbol, :product)
+            """), op).scalar_one_or_none()
+
+    def owner_attempts(self, parent_id, kind):
+        with self.session_factory() as db:
+            return [dict(row) for row in db.execute(text("""
+                SELECT * FROM public.reduction_operations
+                WHERE parent_id = :parent AND authority_kind = :kind
+                ORDER BY created_at, op_id
+            """), {"parent": parent_id, "kind": kind}).mappings()]
+
     def operation(self, op_id):
         with self.session_factory() as db:
             return dict(db.execute(text(
@@ -206,7 +226,7 @@ class ReductionStore:
                 WHERE op_id = :op AND COALESCE(last_error->>'protection', '') <> 'cancelled'
             """), {"op": op_id, "state": state})
 
-    def finish(self, op_id, state, detail, *, remaining=None, accounted=None, alert=False):
+    def finish(self, op_id, state, detail, *, remaining=None, accounted=None, alert=False, blocking_short=None):
         with self.session_factory.begin() as db:
             old = db.execute(text(
                 "SELECT last_error FROM public.reduction_operations WHERE op_id = :op FOR UPDATE"
@@ -223,6 +243,8 @@ class ReductionStore:
             error.update(code=detail, alerts=sorted(notified))
             if remaining is not None:
                 error["remaining"] = remaining
+            if blocking_short:
+                error["blocking_short"] = blocking_short
             db.execute(text("""
                 UPDATE public.reduction_operations SET state = :state, updated_at = NOW(),
                     accounting_complete = COALESCE(:accounted, accounting_complete),

@@ -31,6 +31,7 @@ happens once and reports the row it already wrote.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import uuid
@@ -599,6 +600,7 @@ class OwnerActionsService:
         option_exit_runner: Any = None,
         reduction_plan_builder: Any = None,
         reduction_pipeline: Any = None,
+        reduction_executor: Any = None,
     ) -> None:
         self.session_factory = session_factory
         self.run_store = run_store
@@ -627,6 +629,7 @@ class OwnerActionsService:
         #: and ``async .execute(plan, actor=)``. Absent, a reduction is reported
         #: blocked by name rather than sent through an unknown boundary.
         self.reduction_pipeline = reduction_pipeline
+        self.reduction_executor = reduction_executor
         #: The existing fake-testable broker cancel boundary, called as
         #: ``broker_cancel(account_id=..., order_id=...)``. Absent (or failing)
         #: means the live cancel is UNKNOWN, never an assumed cancellation.
@@ -3008,17 +3011,16 @@ class OwnerActionsService:
         *,
         operation_id: str,
         actor: str,
+        previous=None,
+        checkpoint=None,
     ) -> List[Dict[str, Any]]:
-        """Close the strategy's non-option books with target-zero plans (§3.5).
+        """Select canonical non-option books for the environment's close path.
 
-        One frozen plan per ``(instrument, product)``: the frozen target is ZERO
-        and the executor derives the order from the strategy's own attributed
-        book, so the plan can only reduce. A plan that would increase exposure is
-        refused BEFORE admission. Live and paper books take the SAME governed
-        path: the pipeline dispatches to the environment's own executor, and a
-        reduction is never lane/market-hours/loss gated by the live executor.
+        Live books use the reduction ledger. Paper keeps its target-zero plan,
+        admissibility check and paper execution pipeline.
         """
-        books = self._attribute_books(scope)
+        live = scope["execution_environment"] == "live"
+        books = await asyncio.to_thread(self._attribute_books, scope) if live else self._attribute_books(scope)
         if books is None:
             return [
                 _flatten_item(
@@ -3030,9 +3032,14 @@ class OwnerActionsService:
                 )
             ]
         nonzero = [book for book in books if int(book["net_quantity"] or 0) != 0]
-        types = self._instrument_types(
-            [str(book.get("instrument_id") or "") for book in nonzero]
-        )
+        if live and previous:
+            current = {(book.get("instrument_id"), book["product"]) for book in nonzero}
+            for item in previous.values():
+                old = (item.get("detail") or {}).get("book")
+                if old and item["state"] != ITEM_STATE_DONE and (old["instrument_id"], old["product"]) not in current:
+                    nonzero.append({**old, "net_quantity": 0})
+        identities = [str(book.get("instrument_id") or "") for book in nonzero]
+        types = await asyncio.to_thread(self._instrument_types, identities) if live else self._instrument_types(identities)
         items: List[Dict[str, Any]] = []
         for book in nonzero:
             key = (
@@ -3072,6 +3079,23 @@ class OwnerActionsService:
                         detail=dict(book),
                     )
                 )
+                continue
+            if live:
+                from backend.api.services.flatten_reduction import close_book
+
+                old = ((previous or {}).get(key) or {}).get("detail", {})
+                if checkpoint is not None:
+                    await checkpoint(_flatten_item(
+                        FLATTEN_ITEM_REDUCTION, key, ITEM_STATE_IN_PROGRESS,
+                        detail={**old, "book": dict(book), "quantity_at_start": old.get(
+                            "quantity_at_start", abs(book["net_quantity"])
+                        ), "quantity_left": abs(book["net_quantity"]), "reason": "Checking this book and its orders."},
+                    ))
+                state, code, detail = await close_book(self, scope, dict(book), operation_id, actor, old)
+                item = _flatten_item(FLATTEN_ITEM_REDUCTION, key, state, reason_code=code, detail=detail)
+                items.append(item)
+                if checkpoint is not None:
+                    await checkpoint(item)
                 continue
             items.append(
                 await self._close_non_option_book(
@@ -3375,13 +3399,96 @@ class OwnerActionsService:
         }
         return out
 
-    async def flatten(
+    async def flatten(self, scope: Mapping[str, Any], *, reason: str, stop_evaluator: bool, actor: str):
+        if scope["execution_environment"] != "live":
+            return await self._run_flatten(scope, reason=reason, stop_evaluator=stop_evaluator, actor=actor)
+
+        from backend.api.services import flatten_reduction
+
+        key = (self.session_factory, scope["account_id"], scope["strategy_id"])
+        tasks = flatten_reduction.LIVE_FLATTEN_TASKS
+        tracked = tasks.get(key)
+        if tracked is None:
+            accepted = {}
+
+            async def run():
+                async with flatten_reduction.flatten_lock(self.session_factory, scope) as acquired:
+                    if not acquired:
+                        for _ in range(20):
+                            record = await asyncio.to_thread(self._flatten_store().latest, scope)
+                            if record:
+                                accepted.update(record)
+                                return await asyncio.to_thread(self.flatten_status, scope)
+                            await asyncio.sleep(0.1)
+                        raise HTTPException(409, "FLATTEN_START_IN_PROGRESS")
+                    store = self._flatten_store()
+                    operation = await asyncio.to_thread(store.open, scope)
+                    new_operation = operation is None
+                    if new_operation:
+                        operation = await asyncio.to_thread(
+                            store.create, scope, operation_id=str(uuid.uuid4()), actor=actor, reason=reason,
+                            stop={}, status=STATUS_IN_PROGRESS,
+                        )
+                    accepted.update(operation)
+                    try:
+                        return await self._run_flatten(scope, reason=reason, stop_evaluator=stop_evaluator,
+                                                       actor=actor, live_operation=operation)
+                    except OwnerActionRefusal as exc:
+                        await asyncio.to_thread(
+                            store.save, operation["operation_id"],
+                            status=STATUS_CANCELLED if new_operation else STATUS_BLOCKED, refusal=exc.reason_code,
+                        )
+                        raise
+
+            task = asyncio.create_task(run())
+            tasks[key] = task, accepted
+
+            def finished(done):
+                tasks.pop(key, None)
+                if not done.cancelled():
+                    done.exception()
+
+            task.add_done_callback(finished)
+        else:
+            task, accepted = tracked
+        done, _ = await asyncio.wait((task,), timeout=flatten_reduction.LIVE_FLATTEN_WAIT_SECONDS)
+        if done:
+            return task.result()
+        return _flatten_response({**accepted, "status": STATUS_IN_PROGRESS},
+                                 done={}, missing=[DONE_NO_INFLIGHT_WORK], audit_id=None)
+
+    def _flatten_release_fence(self, scope):
+        """Dispose only never-released steps under the same lock as the release CAS."""
+        from backend.strategies.settlement import ExecutionBarrier
+
+        with self.session_factory() as session:
+            ExecutionBarrier(session_factory=self.session_factory).lock_book(
+                session, account_id=scope["account_id"], strategy_id=scope["strategy_id"], execution_environment="live",
+            )
+            rows = session.execute(select(LivePlanSubmission).where(
+                LivePlanSubmission.account_id == scope["account_id"],
+                LivePlanSubmission.strategy_id == scope["strategy_id"],
+                LivePlanSubmission.execution_environment == "live",
+                LivePlanSubmission.state.in_(("withheld", "releasing")),
+            )).scalars().all()
+            releasing = []
+            for row in rows:
+                if row.state == "releasing" or row.broker_order_ids:
+                    releasing.append({"plan_id": str(row.plan_id), "step_no": row.step_no})
+                else:
+                    row.state = "rejected"
+                    row.detail = {**(row.detail or {}), "reason_code": "OWNER_FLATTEN_WITHHELD", "not_sent": True}
+            session.commit()
+            return releasing
+
+    async def _run_flatten(
         self,
         scope: Mapping[str, Any],
         *,
         reason: str,
         stop_evaluator: bool,
         actor: str,
+        live_operation=None,
     ) -> Dict[str, Any]:
         """The §3 orchestration: stop, preflight, cancel, exit runs, close books.
 
@@ -3390,13 +3497,13 @@ class OwnerActionsService:
         manifest, so completed reductions are preserved and only what is left is
         attempted again.
         """
-        stop = self.stop_evaluator(
-            scope,
-            stop_evaluator=bool(stop_evaluator),
-            actor=str(actor),
-            reason=str(reason or ""),
-        )
-        preflight = self._flatten_preflight(scope)
+        stop_args = dict(stop_evaluator=bool(stop_evaluator), actor=str(actor), reason=str(reason or ""))
+        if live_operation:
+            stop = await asyncio.to_thread(self.stop_evaluator, scope, **stop_args)
+            preflight = await asyncio.to_thread(self._flatten_preflight, scope)
+        else:
+            stop = self.stop_evaluator(scope, **stop_args)
+            preflight = self._flatten_preflight(scope)
         if preflight["dead"] or preflight["protective_stages"]:
             raise OwnerActionRefusal(
                 DEAD_SUBMISSION_UNRESOLVED,
@@ -3412,8 +3519,11 @@ class OwnerActionsService:
                 },
             )
         store = self._flatten_store()
-        operation = store.open(scope)
-        if operation is None:
+        operation = live_operation or store.open(scope)
+        if live_operation is not None:
+            operation = await asyncio.to_thread(store.save, str(operation["operation_id"]),
+                                                status=STATUS_IN_PROGRESS, stop=stop, reason=reason, actor=actor)
+        elif operation is None:
             operation = store.create(
                 scope,
                 operation_id=str(uuid.uuid4()),
@@ -3440,18 +3550,38 @@ class OwnerActionsService:
                 scope, reason=str(reason or ""), actor=str(actor)
             )
         )
-        items.extend(
-            await self._flatten_option_exit_items(scope, reason=str(reason or ""))
-        )
-        items.extend(
-            await self._flatten_reduction_items(
-                scope,
-                operation_id=str(operation["operation_id"]),
-                actor=str(actor),
-            )
-        )
+        releasing = await asyncio.to_thread(self._flatten_release_fence, scope) if live_operation else []
+        if releasing:
+            items.extend(_flatten_item(
+                FLATTEN_ITEM_CANCEL, f"release:{row['plan_id']}:{row['step_no']}", ITEM_STATE_IN_PROGRESS,
+                reason_code="FLATTEN_RELEASE_SETTLING", detail=row,
+            ) for row in releasing)
+        else:
+            options = await self._flatten_option_exit_items(scope, reason=str(reason or ""))
+            if live_operation:
+                from backend.api.services.flatten_reduction import merge_option_stage_items
+
+                for item in options:
+                    old = (previous.get(item["key"]) or {}).get("detail", {})
+                    detail = item["detail"]
+                    detail["stage_items"] = merge_option_stage_items(
+                        old.get("stage_items", []), detail.get("stage_items", []), detail.get("withheld_hedges", []),
+                    )
+            items.extend(options)
+            args = dict(operation_id=str(operation["operation_id"]), actor=str(actor))
+            if live_operation:
+                async def checkpoint(item):
+                    previous[item["key"]] = item
+                    await asyncio.to_thread(store.save, operation["operation_id"],
+                                            manifest={"items": list(previous.values())})
+
+                args.update(previous=previous, checkpoint=checkpoint)
+            items.extend(await self._flatten_reduction_items(scope, **args))
         merged = _merge_flatten_items(previous, items)
-        done = self._done_conditions(scope)
+        done = await asyncio.to_thread(self._done_conditions, scope) if live_operation else self._done_conditions(scope)
+        if live_operation and any(item["kind"] == FLATTEN_ITEM_REDUCTION and not
+                                  item["detail"].get("accounting_complete", True) for item in merged):
+            done[DONE_NO_INFLIGHT_WORK]["satisfied"] = False
         missing = [name for name, value in done.items() if not value["satisfied"]]
         blocked = [
             row for row in merged if str(row.get("state")) == ITEM_STATE_BLOCKED
@@ -3515,6 +3645,13 @@ class OwnerActionsService:
                 },
             )
         done = self._done_conditions(scope)
+        if scope["execution_environment"] == "live":
+            from backend.api.services.flatten_reduction import refresh_items
+
+            items = refresh_items(self, scope, operation)
+            operation = {**operation, "items": items}
+            if any(not item.get("detail", {}).get("accounting_complete", True) for item in items):
+                done[DONE_NO_INFLIGHT_WORK]["satisfied"] = False
         missing = [name for name, value in done.items() if not value["satisfied"]]
         blocked = [
             row
@@ -3849,6 +3986,21 @@ class FlattenOperationStore:
     ) -> Dict[str, Any]:
         at = _utcnow()
         with self.session_factory() as session:
+            if scope["execution_environment"] == "live":
+                from backend.strategies.settlement import ExecutionBarrier
+
+                ExecutionBarrier(session_factory=self.session_factory).lock_book(
+                    session, account_id=scope["account_id"], strategy_id=scope["strategy_id"],
+                    execution_environment="live",
+                )
+                existing = session.execute(select(StrategyFlattenOperation).where(
+                    StrategyFlattenOperation.account_id == str(scope["account_id"]),
+                    StrategyFlattenOperation.strategy_id == str(scope["strategy_id"]),
+                    StrategyFlattenOperation.execution_environment == "live",
+                    StrategyFlattenOperation.status.in_((STATUS_IN_PROGRESS, STATUS_BLOCKED)),
+                )).scalars().first()
+                if existing is not None:
+                    return _flatten_record(existing)
             row = StrategyFlattenOperation(
                 operation_id=str(operation_id),
                 strategy_id=str(scope["strategy_id"]),

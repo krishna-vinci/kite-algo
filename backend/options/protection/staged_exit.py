@@ -97,6 +97,14 @@ def _stage_records(run: Any) -> List[Dict[str, Any]]:
     ]
 
 
+def _physical_legs(leg):
+    if "physical_orders" not in leg:
+        yield leg
+        return
+    for order in leg["physical_orders"]:
+        yield {**leg, "order_id": order["order_id"], "quantity": order["quantity"]}
+
+
 def unresolved_stage_claim(orders: Any) -> Optional[Dict[str, Any]]:
     """The newest stage claim in ``orders`` that has NOT resolved, if any.
 
@@ -640,8 +648,7 @@ class StagedStructureExit:
         order_ids: List[str] = []
         for record in self.stage_records(run):
             account_id = str(record.get("account_id") or "")
-            for leg in record.get("legs") or []:
-                leg = dict(leg or {})
+            for leg in (physical for item in record.get("legs") or [] for physical in _physical_legs(dict(item or {}))):
                 order_id = str(leg.get("order_id") or "")
                 if not order_id:
                     continue
@@ -765,12 +772,60 @@ class StagedStructureExit:
             return False
         return True
 
+    @staticmethod
+    def _reduction_stage_verdict(claim, outcomes):
+        uncertain = any(answer["state"] == "unknown" for answer in outcomes)
+        accepted = sum(answer["state"] == "accepted" for answer in outcomes)
+        state = STAGE_UNKNOWN if uncertain else (
+            STAGE_SUBMITTED if accepted == len(outcomes) else STAGE_PARTIAL if accepted else STAGE_REJECTED
+        )
+        return {
+            "state": state, "reason": "STAGE_OUTCOME_UNKNOWN" if uncertain else "RECONCILED_FROM_REDUCTION_LEDGER",
+            "leg_outcomes": outcomes,
+            "legs": [
+                {**leg, "order_id": outcome.get("order_id"), "physical_orders": outcome.get("physical_orders", [])}
+                for leg, outcome in zip(claim["legs"], outcomes)
+            ],
+        }
+
+    def _resolve_reduction_stage(self, run, claim):
+        from backend.execution.reduction.option_stage import OWNER_OPTION_REDUCTION, authority_id, outcome
+        from backend.execution.reduction.store import ReductionStore
+
+        try:
+            store = ReductionStore(self.session_factory)
+            operations = {row["operation_id"]: row for row in store.owner_attempts(run.strategy_run_id, OWNER_OPTION_REDUCTION)}
+            outcomes = []
+            for index, leg in enumerate(claim["legs"]):
+                identity = authority_id(claim["idempotency_key"], index)
+                op = operations.get(identity)
+                if op is None or op["account_id"] != claim["account_id"]:
+                    outcomes.append({**leg, "index": index, "state": "unknown"})
+                else:
+                    outcomes.append(outcome(index, leg, op, store.result(op["op_id"])))
+            return self._reduction_stage_verdict(claim, outcomes)
+        except Exception:
+            return {"state": STAGE_UNKNOWN, "reason": "REDUCTION_EVIDENCE_UNAVAILABLE"}
+
+    def owner_reduction_evidence_run(self, run):
+        from dataclasses import replace
+
+        claim = self.unresolved_stage(run)
+        if not claim or claim.get("source") != "owner_reduction_executor":
+            return run
+        verdict = self._resolve_reduction_stage(run, claim)
+        if verdict["state"] == STAGE_UNKNOWN:
+            return run
+        return replace(run, orders=[*run.orders, {**claim, **verdict}])
+
     def _resolve_sending_stage(self, run: Any, claim: Mapping[str, Any]) -> Dict[str, Any]:
         """Resolve each leg using its order ID or durable pre-send refusal proof.
 
         A lease is evidence about age only. A paused sender may still resume,
         so missing intent rows and idless failures without typed proof stay unknown.
         """
+        if claim.get("source") == "owner_reduction_executor":
+            return self._resolve_reduction_stage(run, claim)
         lease_until = claim.get("lease_until")
         if not lease_until:
             return {
@@ -929,8 +984,7 @@ class StagedStructureExit:
                 # KNOWN to be working, and the unresolved-stage guard (not this
                 # netting) is what stops a second send.
                 continue
-            for leg in record.get("legs") or []:
-                leg = dict(leg or {})
+            for leg in (physical for item in record.get("legs") or [] for physical in _physical_legs(dict(item or {}))):
                 order_id = str(leg.get("order_id") or "")
                 if not order_id or order_id in seen_orders:
                     # A leg the broker never acknowledged is outstanding for
@@ -1185,6 +1239,9 @@ class StagedStructureExit:
                 "worker_run_id": worker_run_id,
                 "orders": [],
             }
+        expected_run_id = worker_run.get("owner_exit_option_run_id")
+        if expected_run_id and str(run.strategy_run_id) != expected_run_id:
+            return {"submitted": False, "complete": False, "reason": "option_run_binding_changed", "orders": []}
         # 1. Translate the fills ordinary ingestion already confirmed for OUR
         #    protection orders onto this run, so the proof below is real evidence.
         try:
@@ -1224,6 +1281,9 @@ class StagedStructureExit:
             }
             self._record_stage(str(run.strategy_run_id), resolution_record)
             run = self._runs().get_run(str(run.strategy_run_id))
+            if unresolved.get("source") == "owner_reduction_executor":
+                self.reconcile_own_fills(run)
+                run = self._runs().get_run(str(run.strategy_run_id))
         # 3. Derive the bounded actions for the current evidence.
         orders, detail = self.plan_exit(run)
         records = self.stage_records(run)
@@ -1368,7 +1428,8 @@ class StagedStructureExit:
             ).isoformat(),
             "claim_digest": _digest(legs),
             "recorded_at": self._clock().isoformat(),
-            "source": "hosted_option_protection",
+            "source": "owner_reduction_executor" if getattr(self._place_orders, "owner_reduction", False) is True
+                      else "hosted_option_protection",
         }
         try:
             # ATOMIC: one sender owns the stage. The run's row lock makes the
@@ -1438,7 +1499,12 @@ class StagedStructureExit:
             {**leg, "order_id": outcome.get("order_id"), "error": outcome.get("error")}
             for leg, outcome in zip(legs, outcomes)
         ]
-        if all(row.get("order_id") for row in outcomes):
+        if claim["source"] == "owner_reduction_executor":
+            answers = {row["index"]: row for row in payload.get("legs", [])}
+            outcomes = [{**row, **answers.get(index, {"state": "unknown"})} for index, row in enumerate(outcomes)]
+            verdict = self._reduction_stage_verdict(claim, outcomes)
+            state, reason, record_legs = verdict["state"], verdict["reason"], verdict["legs"]
+        elif all(row.get("order_id") for row in outcomes):
             state = STAGE_SUBMITTED
             reason = "submitted"
         else:
@@ -1499,7 +1565,8 @@ class StagedStructureExit:
             "stage_digest": digest,
             "option_run_id": str(run.strategy_run_id),
             "orders": orders,
-            "order_ids": [str(row["order_id"]) for row in outcomes if row.get("order_id")],
+            "order_ids": [str(physical["order_id"]) for row in outcomes
+                          for physical in _physical_legs(row) if physical.get("order_id")],
             "leg_outcomes": outcomes,
             "blockers": blockers,
             "detail": detail,

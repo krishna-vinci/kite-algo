@@ -466,14 +466,19 @@ async def preview_account_close(request: Request, owner: str = Depends(require_s
     return await _account_close_service(request).preview(str(owner))
 
 
-@router.post("/platform/account-close")
+@router.post("/platform/account-close", status_code=202)
 async def start_account_close(request: Request, payload: AccountCloseRequest,
                               owner: str = Depends(require_strategy_owner)):
     enforce_same_origin(request)
     reason = payload.reason.strip()
     if not reason or len(reason) > 1000:
         raise HTTPException(422, "ACCOUNT_CLOSE_REASON_REQUIRED")
-    return await _account_close_service(request).start(str(owner), payload.confirm_token, reason)
+    return await _account_close_service(request).submit(str(owner), payload.confirm_token, reason)
+
+
+@router.get("/platform/account-close/active")
+async def get_active_account_close(request: Request, owner: str = Depends(require_strategy_owner)):
+    return await _account_close_service(request).active()
 
 
 @router.get("/platform/account-close/{operation_id}")

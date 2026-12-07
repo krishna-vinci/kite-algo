@@ -145,6 +145,7 @@ def build_owner_actions_service(
             state, "owner_action_reduction_plan_builder", None
         ),
         reduction_pipeline=_reduction_pipeline(request, session_factory),
+        reduction_executor=getattr(state, "reduction_executor", None),
     )
 
 
@@ -411,7 +412,12 @@ async def inspect_flatten(
     """
     _ = request
     scope = owner_action_scope(repo, owner, strategy_id, environment)
-    result = service.flatten_status(scope)
+    if scope["execution_environment"] == "live":
+        from asyncio import to_thread
+
+        result = await to_thread(service.flatten_status, scope)
+    else:
+        result = service.flatten_status(scope)
     return _flatten_body(result)
 
 

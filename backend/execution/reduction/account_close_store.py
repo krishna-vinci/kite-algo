@@ -94,18 +94,7 @@ class AccountCloseStore:
             """), {"id": authority_id}).mappings().one_or_none()
             return dict(row) if row else None
 
-    def known_entry(self, account_id, order_id):
-        with self.session_factory() as db:
-            return db.execute(text("""
-                SELECT 1 FROM public.kite_write_claims c
-                WHERE c.account_id = :account AND c.purpose = 'entry'
-                  AND (c.broker_order_id = :id OR EXISTS (
-                      SELECT 1 FROM public.kite_write_claim_orders o
-                      WHERE o.claim_id = c.claim_id AND o.broker_order_id = :id
-                  ))
-            """), {"account": account_id, "id": order_id}).first() is not None
-
-    def unsettled(self, account_id, coordinate=None):
+    def unsettled(self, account_id, coordinate=None, *, ignored_orders=()):
         with self.session_factory() as db:
             return db.execute(text("""
                 SELECT 1 FROM public.kite_write_claims
@@ -114,7 +103,8 @@ class AccountCloseStore:
                        (exchange, tradingsymbol, product) = (:exchange, :symbol, :product))
                   AND (state IN ('pending', 'unknown') OR
                        (state = 'terminal' AND fills_accounted_quantity < filled_quantity) OR
-                       (CAST(:exchange AS text) IS NULL AND state IN ('placed', 'working')))
+                       (CAST(:exchange AS text) IS NULL AND state IN ('placed', 'working')
+                        AND NOT COALESCE(broker_order_id = ANY(:ignored), false)))
                 LIMIT 1
-            """), dict(account=account_id, **dict(zip(("exchange", "symbol", "product"),
+            """), dict(account=account_id, ignored=list(ignored_orders), **dict(zip(("exchange", "symbol", "product"),
                                                      coordinate or (None, None, None))))).first() is not None

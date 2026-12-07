@@ -986,7 +986,8 @@ async def test_account_close_owner_preview_confirm_and_status(app, client, monke
 
     service = SimpleNamespace(
         preview=AsyncMock(return_value={"confirm_token": "test"}),
-        start=AsyncMock(return_value={"operation_id": "ac_test", "state": "working"}),
+        submit=AsyncMock(return_value={"operation_id": "ac_test", "state": "working"}),
+        active=AsyncMock(return_value={"operation_id": "ac_test", "state": "working"}),
         status=AsyncMock(return_value={"operation_id": "ac_test", "state": "working"}),
     )
     app.state.account_close_service = service
@@ -995,13 +996,15 @@ async def test_account_close_owner_preview_confirm_and_status(app, client, monke
     service.preview.assert_awaited_once_with(OWNER)
     body = {"confirm_token": "test", "reason": "reviewed"}
     assert (await client.post(path, json=body, headers={"Origin": "https://invalid.test"})).status_code == 403
-    service.start.assert_not_awaited()
+    service.submit.assert_not_awaited()
     monkeypatch.setattr("backend.api.services.csrf.get_allowed_cors_origins", lambda: [str(client.base_url)])
     result = await client.post(path, json=body, headers={"Origin": str(client.base_url)})
-    assert result.status_code == 200
-    service.start.assert_awaited_once_with(OWNER, "test", "reviewed")
+    assert result.status_code == 202
+    service.submit.assert_awaited_once_with(OWNER, "test", "reviewed")
     assert (await client.get(f"{path}/ac_test")).json() == result.json()
     service.status.assert_awaited_once_with("ac_test")
+    assert (await client.get(f"{path}/active")).json() == result.json()
+    service.active.assert_awaited_once()
     monkeypatch.setattr("backend.app.auth.get_optional_app_user", lambda _: None)
     assert (await client.get(f"{path}/preview")).status_code in (401, 403)
     assert (await client.get(f"{path}/ac_test")).status_code in (401, 403)

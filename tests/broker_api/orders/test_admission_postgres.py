@@ -48,6 +48,7 @@ def factory():
 
 @pytest.fixture(autouse=True)
 def workspace(factory, monkeypatch):
+    monkeypatch.setenv("HOSTED_LIVE_LANES", "mis")
     with factory.begin() as db:
         db.execute(text("DELETE FROM kite_write_claim_orders"))
         db.execute(text("DELETE FROM kite_write_claims"))
@@ -746,3 +747,37 @@ async def test_worker_exit_can_restart_only_from_finished_claims(factory, monkey
     if len(tags) > 1:
         assert len(set(tags)) == len(tags)
         assert len({call.kwargs["idempotency_key"] for call in orders.await_args_list}) == len(tags)
+
+
+
+def test_entry_lane_default_and_persisted_all_closed_only_gate_entries(factory, monkeypatch):
+    from backend.platform.settings import update_live_settings
+
+    def place(purpose, ref):
+        with factory.begin() as db:
+            return admission.claim_write(db, **COORD, side="BUY", quantity=1, purpose=purpose,
+                                         client_order_ref=ref, source="test")
+
+    monkeypatch.delenv("HOSTED_LIVE_LANES", raising=False)
+    with pytest.raises(admission.OrderNotSent, match="LIVE_LANES_CLOSED"):
+        place("entry", "DEFAULT")
+    monkeypatch.setenv("HOSTED_LIVE_LANES", "mis")
+    with factory.begin() as db:
+        assert admission.claim_write(db, **COORD, side="BUY", quantity=1, purpose="entry",
+                                     client_order_ref="ENV", source="test")
+        db.execute(text("DELETE FROM kite_write_claims"))
+    update_live_settings({}, actor_id="owner", session_factory=factory)
+    try:
+        with pytest.raises(admission.OrderNotSent, match="LIVE_LANES_CLOSED"):
+            place("entry", "CLOSED")
+        assert place("other", "MANUAL")
+        with factory.begin() as db:
+            db.execute(text("DELETE FROM kite_write_claims"))
+        assert place("reduction", "EXIT")
+        with factory.begin() as db:
+            db.execute(text("UPDATE platform_live_settings SET lanes = '[]'::jsonb"))
+        with pytest.raises(admission.OrderNotSent, match="LIVE_LANES_CLOSED"):
+            place("entry", "UNREADABLE")
+    finally:
+        with factory.begin() as db:
+            db.execute(text("DELETE FROM platform_live_settings"))

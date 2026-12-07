@@ -209,6 +209,12 @@ class OptionRunExitItemResponse(BaseModel):
     order_id: Optional[str] = None
     client_order_ref: Optional[str] = None
     stage_digest: Optional[str] = None
+    physical_orders: Optional[List[Dict[str, Any]]] = Field(default=None, exclude_if=lambda value: value is None)
+    filled_quantity: Optional[int] = Field(default=None, exclude_if=lambda value: value is None)
+    quantity_at_start: Optional[int] = Field(default=None, exclude_if=lambda value: value is None)
+    quantity_left: Optional[int] = Field(default=None, exclude_if=lambda value: value is None)
+    reduction_status: Optional[str] = Field(default=None, exclude_if=lambda value: value is None)
+    reason: Optional[str] = Field(default=None, exclude_if=lambda value: value is None)
     #: ``submitted`` | ``unknown`` - a leg without a broker reference is never
     #: reported as submitted.
     state: str

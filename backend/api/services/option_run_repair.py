@@ -16,7 +16,6 @@ from uuid import uuid4
 from fastapi import HTTPException
 
 from backend.api.services.hosted_strategy_authz import authorize_account_scope
-from backend.broker_api.orders.autoslice import should_autoslice
 from backend.options.execution.repair import (
     ACTION_OWNER_EXIT,
     STATE_FLAT,
@@ -81,6 +80,8 @@ def option_run_repair_scope(
     authorize_account_scope(account_id)
     return {
         "option_run_id": str(option_run_id),
+        "strategy_id": str(strategy_id),
+        "owner_id": str(owner),
         "account_id": account_id,
         "execution_environment": next(iter(environments)),
         "bindings": scoped,
@@ -455,119 +456,47 @@ def owner_exit_attribution_run_id(session_factory: Any, run: Any) -> Optional[st
         return None
 
 
-def live_owner_exit_basket_boundary(request: Any, *, kite: Any):
-    """The live basket boundary for the owner exit, stamped as the owner's action.
+def live_owner_exit_reduction_boundary(executor, *, strategy_id: str, actor: str):
+    """Submit each server-derived stage leg through the durable reduction ledger."""
+    import asyncio
 
-    The mechanism is the one backend protection already uses
-    (``protection_runtime.submit_worker_protection_structure_exit``'s boundary:
-    the platform's own broker session, ``OrdersService.place_basket`` and a
-    SERVER-SIDE attribution), reproduced here only because the attribution must
-    name THIS action (``hosted_option_owner_exit`` / ``owner_discretionary_exit``)
-    and that function's stamps are hard-coded to protection. Nothing here reads
-    the child's token, and every leg is a close of a leg the run's own evidence
-    says it holds, so the boundary cannot increase exposure.
-    """
-    from uuid import uuid4
+    from backend.execution.reduction.models import ReductionAuthority, ReductionTarget
+    from backend.execution.reduction.option_stage import OWNER_OPTION_REDUCTION, authority_id, outcome
 
-    from fastapi import Response
-
-    async def place_orders(
-        *,
-        account_id: str,
-        worker_run_id: str,
-        option_run_id: str,
-        structure_digest: str,
-        legs: List[Dict[str, Any]],
-        idempotency_key: str,
-    ) -> Dict[str, Any]:
-        from backend.algo_runtime.execution_attribution import build_execution_attribution
-        from backend.broker_api.orders import BasketOrderRequest, OrdersService
-
-        stage = idempotency_key.rsplit(":", 1)[-1][:8].upper()
-        payload_orders: List[Dict[str, Any]] = []
+    async def place_orders(*, account_id, worker_run_id, option_run_id, structure_digest, legs, idempotency_key):
+        answers = []
+        short_blocked = False
         for index, leg in enumerate(legs):
-            leg = dict(leg or {})
-            client_order_ref = str(
-                leg.get("client_order_ref") or f"KA{stage}{index + 1:02d}"
-            )
-            attribution = build_execution_attribution(
-                execution_mode="live",
-                strategy_run_id=str(worker_run_id),
-                strategy_family="options_strategy",
-                strategy_name=OWNER_EXIT_STRATEGY_NAME,
-                account_ref=str(account_id),
-                entry_surface=OWNER_EXIT_ENTRY_SURFACE,
-                source=OWNER_EXIT_SOURCE,
-                idempotency_key=str(idempotency_key),
-                metadata={
-                    "option_run_id": str(option_run_id),
-                    "structure_digest": str(structure_digest),
-                    "stage_digest": idempotency_key.rsplit(":", 1)[-1],
-                    "stage_leg_index": index,
-                },
-            )
-            attribution["client_order_ref"] = client_order_ref
-            payload_orders.append(
-                {
-                    "exchange": str(leg.get("exchange") or "NFO"),
-                    "tradingsymbol": str(leg.get("tradingsymbol") or ""),
-                    "transaction_type": str(leg.get("transaction_type") or ""),
-                    "quantity": abs(int(leg.get("quantity") or 0)),
-                    "variety": str(leg.get("variety") or "regular"),
-                    "product": str(leg.get("product") or "NRML"),
-                    "order_type": str(leg.get("order_type") or "MARKET"),
-                    "autoslice": should_autoslice(str(leg.get("exchange") or "")),
-                    "attribution": attribution,
-                }
-            )
-        basket = BasketOrderRequest.model_validate(
-            {"orders": payload_orders, "all_or_none": False, "dry_run": False}
-        )
-        service = getattr(
-            _app_state(request), "algo_worker_orders_service", None
-        ) or OrdersService()
-        try:
-            result = await service.place_basket(
-                kite,
-                basket,
-                f"option-owner-exit-{uuid4()}",
-                session_id=f"backend:option-owner-exit:{option_run_id}",
-                idempotency_key=idempotency_key,
-                response=Response(), purpose="other", priority="reduction", claim_source="owner_option_exit",
-            )
-        except Exception as exc:  # noqa: BLE001 - the stage stays unresolved, never re-sent
-            return {
-                "legs": [
-                    {"index": index, "order_id": None, "error": str(exc)}
-                    for index in range(len(payload_orders))
-                ]
-            }
-        payload = result.model_dump(mode="json")
-        answers: Dict[int, Dict[str, Any]] = {}
-        for position, row in enumerate(list(payload.get("results") or [])):
-            if not isinstance(row, Mapping):
+            if short_blocked and leg["transaction_type"] == "SELL":
+                answers.append({"index": index, "state": "not_sent", "error": "HEDGE_PROTECTS_OPEN_SHORT",
+                                "reduction_status": "blocked", "quantity_left": leg["quantity"]})
                 continue
-            answers[int(row.get("index", position))] = dict(row)
-        return {
-            "legs": [
-                {
-                    "index": index,
-                    "order_id": (
-                        str(answers[index].get("order_id"))
-                        if answers.get(index, {}).get("order_id")
-                        else None
-                    ),
-                    "not_sent": answers.get(index, {}).get("not_sent") is True,
-                    "error": (
-                        None
-                        if answers.get(index, {}).get("order_id")
-                        else "no order reference returned for this leg"
-                    ),
-                }
-                for index in range(len(payload_orders))
-            ]
-        }
+            token = leg.get("instrument_token")
+            if type(token) is not int or token <= 0:
+                answers.append({
+                    "index": index, "state": "not_sent", "error": "INSTRUMENT_METADATA_MISSING",
+                    "reduction_status": "blocked", "quantity_left": leg["quantity"],
+                })
+                short_blocked |= leg["transaction_type"] == "BUY"
+                continue
+            identity = authority_id(idempotency_key, index)
+            target = ReductionTarget(account_id, leg["exchange"], leg["tradingsymbol"], token, leg["product"],
+                                     leg["quantity"], strategy_id, worker_run_id, leg["transaction_type"])
+            authority = ReductionAuthority(OWNER_OPTION_REDUCTION, identity, option_run_id, actor, "Owner option exit")
+            result = await executor.reduce(target, authority)
+            operations = await asyncio.to_thread(executor.store.owner_attempts, option_run_id, OWNER_OPTION_REDUCTION)
+            operation = next((row for row in operations if row["operation_id"] == identity), None)
+            if leg["transaction_type"] == "BUY" and (
+                operation is None or not operation["accounting_complete"] or result.status != "closed"
+            ):
+                short_blocked = True
+            if operation is None:
+                answers.append({"index": index, "state": "unknown", "error": "REDUCTION_EVIDENCE_UNAVAILABLE"})
+            else:
+                answers.append(outcome(index, leg, operation, result))
+        return {"legs": answers}
 
+    place_orders.owner_reduction = True
     return place_orders
 
 
@@ -584,8 +513,6 @@ async def require_owner_exit_boundary(
     refusal ``OPTION_OWNER_EXIT_LIVE_UNAVAILABLE`` rather than a claimed stage
     that could never be sent.
     """
-    import asyncio
-
     environment = str(scope.get("execution_environment") or "")
     state = _app_state(request)
     if environment != "live":
@@ -601,27 +528,16 @@ async def require_owner_exit_boundary(
     injected = getattr(state, "option_owner_exit_live_boundary", None)
     if injected is not None:
         return injected
-    from backend.api.routers.worker_shared import _load_live_kite_for_account
-
-    try:
-        kite = await asyncio.to_thread(
-            _load_live_kite_for_account, str(scope.get("account_id") or "")
-        )
-    except Exception as exc:  # noqa: BLE001 - no session, no send
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "rejection_reason": REASON_EXIT_LIVE_UNAVAILABLE,
-                "option_run_id": str(getattr(run, "strategy_run_id", "") or ""),
-                "execution_environment": "live",
-                "reason": type(exc).__name__,
-                "message": (
-                    "the platform's live broker boundary is not available for this "
-                    "account, so no exit stage may be claimed or sent"
-                ),
-            },
-        ) from exc
-    return live_owner_exit_basket_boundary(request, kite=kite)
+    executor = getattr(state, "reduction_executor", None)
+    if executor is None:
+        raise HTTPException(status_code=409, detail={
+            "rejection_reason": REASON_EXIT_LIVE_UNAVAILABLE,
+            "option_run_id": str(getattr(run, "strategy_run_id", "") or ""),
+            "execution_environment": "live",
+            "message": "The live reduction executor is unavailable.",
+        })
+    return live_owner_exit_reduction_boundary(executor, strategy_id=str(scope["strategy_id"]),
+                                              actor=str(scope.get("owner_id") or ""))
 
 
 async def submit_owner_exit_stage(
@@ -659,6 +575,8 @@ async def submit_owner_exit_stage(
                 attribution_run_id or metadata.get("worker_run_id") or ""
             ),
             "account_scope": str(scope.get("account_id") or ""),
+            **({"owner_exit_option_run_id": str(run.strategy_run_id)}
+               if getattr(boundary, "owner_reduction", False) is True else {}),
             "metadata": metadata,
             "runtime_state": {
                 "backend_protection": {
@@ -1101,15 +1019,26 @@ def owner_exit_stage_items(submission: Mapping[str, Any]) -> List[Dict[str, Any]
     for row in outcomes:
         row = dict(row or {})
         order_id = row.get("order_id")
+        has_reduction = "reduction_status" in row
+        progress = {}
+        if has_reduction:
+            from backend.api.services.flatten_reduction import _message
+
+            progress = {
+                "physical_orders": row.get("physical_orders", []), "filled_quantity": row.get("filled_quantity", 0),
+                "quantity_at_start": row.get("quantity"), "quantity_left": row.get("quantity_left"), "reduction_status": row["reduction_status"],
+                "reason": _message(row.get("error"), "", None),
+            }
         items.append(
             {
+                **progress,
                 "tradingsymbol": str(row.get("tradingsymbol") or ""),
                 "transaction_type": str(row.get("transaction_type") or ""),
                 "quantity": abs(int(row.get("quantity") or 0)),
                 "order_id": None if order_id in (None, "") else str(order_id),
                 "client_order_ref": row.get("client_order_ref"),
                 "stage_digest": stage_digest,
-                "state": "submitted" if order_id else "unknown",
+                "state": row.get("state", "unknown") if has_reduction else ("submitted" if order_id else "unknown"),
                 "reason_code": None
                 if order_id
                 else str(row.get("error") or "no_order_reference_returned"),

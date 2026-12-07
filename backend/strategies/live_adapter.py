@@ -2993,6 +2993,13 @@ class LivePlanAdapter:
                 strategy_id=strategy_id,
                 execution_environment="live",
             )
+            if session.execute(text("""
+                SELECT 1 FROM public.strategy_flatten_operations
+                WHERE account_id = :account AND strategy_id = :strategy
+                  AND execution_environment = 'live' AND status IN ('in_progress', 'blocked')
+                LIMIT 1
+            """), {"account": account_id, "strategy": strategy_id}).first():
+                raise LiveRefusal("OWNER_FLATTEN_IN_PROGRESS", {"plan_id": plan_id, "step_no": step_no})
             self._check_roll_peer_book(plan, release=True)
             # Phase 2: the governed authorization is re-derived INSIDE this
             # transaction, after the hosted-strategy row lock and therefore before

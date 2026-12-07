@@ -621,6 +621,9 @@ class OptionRunRepairService:
         would not send, and a digest pinned to it. The translation is read-only
         here, so a GET still moves nothing.
         """
+        reduction_evidence = getattr(self._staged_exit, "owner_reduction_evidence_run", None)
+        if reduction_evidence is not None:
+            run = reduction_evidence(run)
         translate = getattr(self._staged_exit, "translate_own_fills", None)
         if translate is None:
             return run
@@ -750,6 +753,8 @@ class OptionRunRepairService:
             pending = pending_leg_ids(run, list(assessment.get("close_plan") or []))
             return _repair_exiting(run, pending_legs=pending), assessment
         if action == ACTION_OWNER_EXIT:
+            if assessment_run.orders != run.orders:
+                run = assessment_run
             # The discretionary exit of ONE structure: a flat run is COMPLETE
             # (its own fills prove nothing is held), otherwise the run takes the
             # ``exiting`` state and the close plan becomes the stage's pending

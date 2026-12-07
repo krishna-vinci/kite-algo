@@ -39,6 +39,9 @@ def next_reduction_attempt(previous):
     if previous is None:
         return 1
     attempt = previous["attempt"]
-    if previous["state"] in {"blocked", "exhausted"} and previous["accounting_complete"]:
+    retryable = previous["state"] in {"blocked", "exhausted", "mismatch", "sign_changed"} or (
+        previous["state"] == "noop" and (previous.get("last_error") or {}).get("code") == "BROKER_POSITION_ABSENT"
+    )
+    if retryable and previous["accounting_complete"]:
         return attempt + 1
     return attempt

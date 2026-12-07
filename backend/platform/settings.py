@@ -152,6 +152,23 @@ def read_live_settings(
     )
 
 
+def live_entry_lanes_open(session: Any) -> bool:
+    """Read the effective lane map in the transaction admitting the entry."""
+    row = session.execute(
+        select(PlatformLiveSetting).where(
+            PlatformLiveSetting.settings_id == LIVE_SETTINGS_SINGLETON_ID
+        ).with_for_update(read=True)
+    ).scalar_one_or_none()
+    if row is not None:
+        if not isinstance(row.lanes, Mapping):
+            raise ValueError("Invalid live lane map")
+        return any(normalise_lanes(row.lanes).values())
+    import os
+    from backend.strategies.live_service import enabled_live_lanes
+
+    return bool(enabled_live_lanes(os.environ))
+
+
 def _write_once(
     session: Any,
     lanes: Dict[str, bool],
