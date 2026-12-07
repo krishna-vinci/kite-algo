@@ -584,6 +584,7 @@ def start_reduction_recovery(app: FastAPI):
     from backend.api.routers.worker_shared import _load_live_kite_for_account
     from backend.broker_api.orders.service import OrdersService
     from backend.execution.reduction.executor import ReductionExecutor
+    from backend.execution.reduction.account_close import AccountCloseService
     from backend.execution.reduction.recovery import recovery_loop
     from backend.strategies.attribution import SqlAttributionStore, StrategyAttributionService
 
@@ -592,7 +593,11 @@ def start_reduction_recovery(app: FastAPI):
         attribution_service=StrategyAttributionService(SqlAttributionStore(session_factory=SessionLocal)),
     )
     app.state.reduction_executor = executor
-    app.state.reduction_recovery_task = asyncio.create_task(recovery_loop(executor), name="reduction-recovery")
+    app.state.account_close_service = AccountCloseService(executor)
+    app.state.reduction_metadata_task = asyncio.create_task(executor.warm_metadata(), name="reduction-metadata")
+    app.state.reduction_recovery_task = asyncio.create_task(
+        recovery_loop(executor, app.state.account_close_service), name="reduction-recovery",
+    )
 
 
 async def stop_reduction_recovery(app: FastAPI):
@@ -601,4 +606,8 @@ async def stop_reduction_recovery(app: FastAPI):
         app.state.reduction_recovery_task = None
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+        warm_task = app.state.reduction_metadata_task
+        warm_task.cancel()
+        await asyncio.gather(warm_task, return_exceptions=True)
+        await app.state.account_close_service.stop()
         await app.state.reduction_executor.stop()

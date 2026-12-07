@@ -162,3 +162,43 @@ async def test_writer_lock_handoff_after_postgres_terminates_session(scratch, mi
     finally:
         await first.stop()
         await second.stop()
+
+
+def test_account_close_schema_unique_open_parent_and_schema_parity(scratch, migration_config):
+    revision = "20261207_000061"
+    prior = "20261207_000060"
+
+    def names(conn):
+        return conn.execute(text("""
+            SELECT conname FROM pg_constraint
+            WHERE conrelid = 'public.account_close_operations'::regclass
+              OR (conrelid = 'public.reduction_operations'::regclass
+                  AND conname = 'ck_reduction_operations_retained_own_qty')
+            UNION ALL
+            SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND tablename = 'account_close_operations'
+            ORDER BY 1
+        """)).scalars().all()
+
+    command.upgrade(migration_config, revision)
+    with scratch.begin() as conn:
+        insert = text("""
+            INSERT INTO account_close_operations
+                (operation_id, account_id, actor, reason, trading_day, state, manifest, created_at, updated_at)
+            VALUES (:id, 'kite:test', 'app:owner', 'test', CURRENT_DATE, :state, '{}'::jsonb, now(), now())
+        """)
+        conn.execute(insert, {"id": "ac_a", "state": "working"})
+        with pytest.raises(IntegrityError) as error, conn.begin_nested():
+            conn.execute(insert, {"id": "ac_b", "state": "open"})
+        assert error.value.orig.diag.constraint_name == "account_close_open_account"
+        conn.execute(insert, {"id": "ac_c", "state": "blocked"})
+        migrated = names(conn)
+
+    command.downgrade(migration_config, prior)
+    with scratch.begin() as conn:
+        assert conn.execute(text("SELECT to_regclass('account_close_operations')")).scalar_one() is None
+        ddl = Path("backend/schema.sql").read_text().split("-- Durable owner-confirmed account close.", 1)[1]
+        conn.exec_driver_sql(ddl)
+        conn.exec_driver_sql(ddl)
+        assert names(conn) == migrated
+        conn.rollback()
+    command.downgrade(migration_config, REVISION)

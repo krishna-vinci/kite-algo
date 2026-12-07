@@ -1,0 +1,630 @@
+"""Owner-confirmed, phased reduction of the system account."""
+
+import asyncio
+import hashlib
+import hmac
+import json
+import logging
+from collections import defaultdict
+
+from fastapi import HTTPException
+
+from backend.app.auth import _jwt_secret
+from backend.broker_api.orders.admission import CoordinateWorking, TERMINAL_ORDER_STATUSES
+from backend.platform.settings import LIVE_LANE_KEYS, update_live_settings
+from backend.strategies.market_session import IST
+
+from .account_close_store import AccountCloseStore
+from .executor import ReductionBlocked, _WORKING_STATUSES
+from .metadata import MetadataMissing, SUPPORTED_EXCHANGES
+from .models import ReductionAuthority, ReductionTarget
+from .ordering import attributable_quantities, next_reduction_attempt, phase_of
+from .positions import PositionsUnavailable, read_positions
+from .recovery import lock_operation
+from .sizing import size_reduction, unreserved_quantity
+
+logger = logging.getLogger(__name__)
+
+_ACTIVE = {"open", "working"}
+_CHILD_PENDING = _ACTIVE | {"partial", "uncertain"}
+_DONE = {"closed", "noop", "blocked", "unsupported", "exhausted"}
+_COORDINATE = ("exchange", "tradingsymbol", "product")
+_ORDER_FIELDS = (*_COORDINATE, "order_id", "instrument_token", "transaction_type", "order_type", "status",
+                 "quantity", "filled_quantity", "pending_quantity", "cancelled_quantity", "price",
+                 "trigger_price", "variety", "parent_order_id", "tag", "tags", "validity", "disclosed_quantity")
+_REASONS = {
+    "ACCOUNT_NOT_RECONCILED": "The original system trading account cannot be verified.",
+    "MARKET_CLOSED": "The exchange session is closed. No order was placed for a later session.",
+    "OPERATION_STALE": "This confirmation is from an earlier trading day. Review and confirm a fresh preview.",
+    "INSTRUMENT_METADATA_MISSING": "The instrument identity or lot size could not be verified.",
+    "CNC_NEGATIVE_IS_HOLDING_SALE": "This is a CNC holding sale. There is nothing to buy back.",
+    "HOLDINGS_NOT_TOUCHED": "Kite reports no open position. Check settled holdings separately in Kite.",
+    "EXCHANGE_NOT_SUPPORTED": "This exchange is outside the supported reduction exchanges. Handle it in Kite.",
+    "HEDGE_PROTECTS_OPEN_SHORT": "A short option on this underlying did not close and still needs its hedge.",
+    "UNKNOWN_HEDGE": "An open instrument could not be identified, so long option hedges were kept in place.",
+    "COORDINATE_WORKING": "Earlier broker work still needs a confirmed and accounted outcome.",
+    "POSITION_REMAINS": "Kite still shows exposure or working orders. Review the rows and confirm a fresh preview.",
+    "FLAT_PROTECTION": "A stop on this flat coordinate was left in Kite. Review it before reopening a position.",
+    "UNAPPROVED_ORDER": "A working order differs from the confirmed preview. Review it in Kite.",
+    "STRATEGY_BOOK_UNAVAILABLE": "The platform could not verify the strategy book or its live run.",
+    "STRATEGY_RUN_NOT_BOUND": "The approved strategy run is no longer bound to this live account.",
+    "POSITION_FLAT": "Kite confirms the broker position is flat.",
+    "ORPHAN_ORDERS_CANCELLED": "The confirmed working orders were settled on this flat coordinate.",
+    "NO_POSITION": "There was no broker position to close.",
+    "POSITIONS_UNAVAILABLE": "Kite did not return verifiable positions. Check the remainder in Kite.",
+    "POSITIONS_CHANGED": "The position changed direction or instrument. Confirm a fresh preview.",
+    "SUB_LOT": "The broker position cannot be closed in a valid lot.",
+    "BROKER_REJECTED": "Kite rejected the reduction. Review the order and remaining position in Kite.",
+    "REDUCTION_ROUND_LIMIT": "Three reduction rounds ended with a remainder. Review it in Kite.",
+}
+
+
+def _json(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def confirmation(preview, account, actor, timestamp, secret):
+    expiry = int(timestamp) + 120
+    message = _json([account, actor, expiry, preview]).encode()
+    return f"{expiry}." + hmac.digest(secret.encode(), message, hashlib.sha256).hex()
+
+
+def confirmed(token, preview, account, actor, timestamp, secret):
+    expiry, dot, signature = token.partition(".")
+    if not dot or not expiry.isascii() or not expiry.isdecimal() or len(expiry) > 12 or len(signature) != 64:
+        return False
+    end = int(expiry)
+    if not timestamp <= end <= int(timestamp) + 120:
+        return False
+    return hmac.compare_digest(token.encode(), confirmation(preview, account, actor, end - 120, secret).encode())
+
+
+def _coordinate(row):
+    return tuple(row[key] for key in _COORDINATE)
+
+
+def _key(row):
+    return _json(_coordinate(row))
+
+
+def _order(row):
+    return {field: row.get(field) for field in _ORDER_FIELDS}
+
+
+def _supported_position(row):
+    return row.quantity and row.exchange in SUPPORTED_EXCHANGES and not (row.product == "CNC" and row.quantity < 0)
+
+
+def _reason(code):
+    return _REASONS.get(code, "The platform could not safely finish this coordinate. Check orders and positions in Kite.")
+
+
+class AccountCloseService:
+    def __init__(self, executor, *, secret=_jwt_secret, lane_update=update_live_settings):
+        self.executor = executor
+        self.store = AccountCloseStore(executor.store.session_factory)
+        self.clock = executor.clock
+        self.secret = secret
+        self.lane_update = lane_update
+        self._tasks = set()
+        self._stopping = False
+
+    def day(self):
+        return self.clock().astimezone(IST).date()
+
+    async def _account(self):
+        account = await asyncio.to_thread(self.executor._system_account)
+        if not account:
+            raise HTTPException(503, "KITE_SESSION_UNAVAILABLE")
+        return account
+
+    async def _positions(self, kite):
+        try:
+            return await read_positions(kite)
+        except PositionsUnavailable as exc:
+            raise ReductionBlocked("POSITIONS_UNAVAILABLE") from exc
+
+    async def _manifest(self, kite, account):
+        positions, orders, books, gtts = await asyncio.gather(
+            self._positions(kite), self.executor._orders(kite),
+            asyncio.to_thread(self.store.books, account), asyncio.to_thread(kite.get_gtts),
+        )
+        if not isinstance(gtts, list) or any(not isinstance(row, dict) for row in gtts):
+            raise ReductionBlocked("GTT_LIST_UNAVAILABLE")
+        if any(row["status"] not in _WORKING_STATUSES | TERMINAL_ORDER_STATUSES for row in orders):
+            raise ReductionBlocked("ORDER_BOOK_UNAVAILABLE")
+        working = defaultdict(list)
+        attributed = defaultdict(list)
+        for row in sorted(orders, key=lambda item: item["order_id"]):
+            if row["status"] in _WORKING_STATUSES:
+                working[_coordinate(row)].append(_order(row))
+        for row in books:
+            attributed[_coordinate(row)].append(row)
+        rows = []
+        for coordinate in sorted(positions.keys() | working.keys() | attributed.keys()):
+            position = positions.get(coordinate)
+            quantity = position.quantity if position else 0
+            current_orders, current_books = working[coordinate], attributed[coordinate]
+            if not quantity and not current_orders and not current_books:
+                continue
+            token = position.instrument_token if position else (
+                current_orders[0].get("instrument_token") if current_orders else current_books[0]["instrument_token"]
+            )
+            row = dict(zip(_COORDINATE, coordinate), instrument_token=token, quantity_at_start=quantity,
+                       orders=current_orders, books=current_books, phase=0, underlying=None, lot_size=None,
+                       state="open", code="", offset=0, targets=[])
+            if row["exchange"] not in SUPPORTED_EXCHANGES:
+                row.update(state="unsupported", code="EXCHANGE_NOT_SUPPORTED")
+            elif row["product"] == "CNC" and quantity < 0:
+                row.update(state="noop", code="CNC_NEGATIVE_IS_HOLDING_SALE")
+            elif quantity:
+                try:
+                    instrument = await self.executor.metadata.resolve(kite, token, row["exchange"], row["tradingsymbol"])
+                    row.update(phase=phase_of(position, instrument), underlying=instrument.underlying_key,
+                               lot_size=instrument.lot_size)
+                except MetadataMissing:
+                    row.update(state="blocked", code="INSTRUMENT_METADATA_MISSING")
+            elif not current_orders:
+                code = "HOLDINGS_NOT_TOUCHED" if row["product"] == "CNC" and current_books else "NO_POSITION"
+                row.update(state="noop", code=code)
+            assigned, row["offset"], retained = attributable_quantities(current_books, quantity)
+            row["retained_books"] = retained
+            row["targets"] = [dict(strategy_id=book["strategy_id"], run_id=book["run_id"], quantity=qty)
+                              for book, qty in assigned]
+            if quantity and row["state"] == "open" and (
+                any(book["instrument_token"] != token or book["unresolved_reason"]
+                    for book in current_books)
+                or any(not book["run_id"] for book, _ in assigned)
+                or len({book["strategy_id"] for book in current_books}) != len(current_books)
+            ):
+                row.update(state="blocked", code="STRATEGY_BOOK_UNAVAILABLE")
+            rows.append(row)
+        return {
+            "rows": rows,
+            "gtts": sorted(({key: value for key, value in row.items() if key in {"id", "status", "type", "condition", "orders"}}
+                            for row in gtts), key=_json),
+            "gtt_warning": "GTTs stay active in Kite and may trigger after account close.",
+        }
+
+    def _preview(self, manifest, account, actor):
+        return {**manifest, "account_id": account,
+                "confirm_token": confirmation(manifest, account, actor, self.clock().timestamp(), self.secret())}
+
+    async def preview(self, actor):
+        account = await self._account()
+        try:
+            kite = await self.executor._kite({"account_id": account})
+            return self._preview(await self._manifest(kite, account), account, actor)
+        except ReductionBlocked as exc:
+            raise HTTPException(503, str(exc)) from exc
+        except Exception as exc:
+            logger.exception("Account-close preview unavailable")
+            raise HTTPException(503, "ACCOUNT_CLOSE_PREVIEW_UNAVAILABLE") from exc
+
+    def _response(self, op):
+        progress = op["progress"]
+        rows = []
+        for approved in op["manifest"]["rows"]:
+            current = progress.get(_key(approved), {})
+            code = current.get("code", approved["code"])
+            reason = _reason(code) if code else "Waiting for the coordinate's phase."
+            if approved["offset"]:
+                reason += f" {approved['offset']} units of opposing strategy books were reserved on each side."
+            rows.append(dict(symbol=approved["tradingsymbol"], exchange=approved["exchange"],
+                             product=approved["product"], quantity_at_start=approved["quantity_at_start"],
+                             quantity_left=current.get("left", approved["quantity_at_start"]),
+                             state=current.get("state", approved["state"]), reason=reason))
+        return dict(operation_id=op["operation_id"], account_id=op["account_id"], state=op["state"],
+                    complete=op["state"] == "complete", rows=rows, phase=progress.get("phase", 0),
+                    gtts=op["manifest"]["gtts"], gtt_warning=op["manifest"]["gtt_warning"],
+                    reason=_reason(progress["code"]) if progress.get("code") else None)
+
+    async def status(self, operation_id):
+        op = await asyncio.to_thread(self.store.get, operation_id)
+        if op is None:
+            raise HTTPException(404, "ACCOUNT_CLOSE_NOT_FOUND")
+        return self._response(op)
+
+    async def _save(self, op, changes, *, state=None):
+        await asyncio.to_thread(self.store.save, op["operation_id"], self.clock(), changes, state=state)
+        op["progress"].update(changes)
+
+    async def _tracked(self, callback, *args):
+        if self._stopping:
+            raise HTTPException(503, "ACCOUNT_CLOSE_STOPPING")
+        task = asyncio.create_task(callback(*args))
+        self._tasks.add(task)
+
+        def finished(task):
+            self._tasks.discard(task)
+            if not task.cancelled() and task.exception():
+                exc = task.exception()
+                logger.error("Account-close task failed", exc_info=(type(exc), exc, exc.__traceback__))
+
+        task.add_done_callback(finished)
+        return await asyncio.shield(task)
+
+    async def stop(self, timeout=10):
+        self._stopping = True
+        if self._tasks:
+            _, pending = await asyncio.wait(tuple(self._tasks), timeout=timeout)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    async def start(self, actor, token, reason):
+        return await self._tracked(self._start, actor, token, reason)
+
+    async def _start(self, actor, token, reason):
+        account = await self._account()
+        for _ in range(25):
+            response = await self._try_start(account, actor, token, reason)
+            if response is not None:
+                return response
+            await asyncio.sleep(0.2)
+        raise HTTPException(409, "ACCOUNT_CLOSE_CONFIRMATION_IN_PROGRESS")
+
+    async def _try_start(self, account, actor, token, reason):
+        async with lock_operation(self.store.session_factory, f"account-close:{account}") as lock:
+            active = await asyncio.to_thread(self.store.active, account)
+            if active:
+                return self._response(active)
+            if lock is None:
+                return None
+            try:
+                kite = await self.executor._kite({"account_id": account})
+                manifest = await self._manifest(kite, account)
+            except ReductionBlocked as exc:
+                raise HTTPException(503, str(exc)) from exc
+            except Exception as exc:
+                raise HTTPException(503, "ACCOUNT_CLOSE_PREVIEW_UNAVAILABLE") from exc
+            if not confirmed(token, manifest, account, actor, self.clock().timestamp(), self.secret()):
+                raise HTTPException(409, detail={"code": "ACCOUNT_CLOSE_PREVIEW_CHANGED",
+                                                 "preview": self._preview(manifest, account, actor)})
+            await lock.fetchval("SELECT 1")
+            op = await asyncio.to_thread(self.store.create, account, actor, reason, self.day(), manifest, self.clock())
+            return await self._drive(op, lock)
+
+    async def recover(self):
+        if self._stopping:
+            return
+        ids = await asyncio.to_thread(self.store.active_ids, self.clock(), self.day())
+        for operation_id in ids:
+            try:
+                await self._tracked(self._recover_one, operation_id)
+            except Exception:
+                logger.exception("Could not recover account close %s", operation_id)
+
+    async def _recover_one(self, operation_id):
+        op = await asyncio.to_thread(self.store.get, operation_id)
+        async with lock_operation(self.store.session_factory, f"account-close:{op['account_id']}") as lock:
+            if lock is not None:
+                op = await asyncio.to_thread(self.store.get, operation_id)
+                if op["state"] in _ACTIVE:
+                    await self._drive(op, lock)
+
+    async def _drive(self, op, lock):
+        account_id = op["account_id"]
+        await self._save(op, {}, state="working")
+        try:
+            kite = await self.executor._retry_reads(self.executor._kite, op)
+        except ReductionBlocked as exc:
+            await self._save(op, {"code": str(exc)})
+            return self._response({**op, "state": "working"})
+
+        stale = op["trading_day"] != self.day()
+        if not stale and not op["progress"].get("lanes_closed"):
+            await lock.fetchval("SELECT 1")
+            now = self.clock()
+            await asyncio.to_thread(
+                self.lane_update, {lane: False for lane in LIVE_LANE_KEYS}, actor_id=op["actor"],
+                reason=op["reason"], session_factory=self.store.session_factory, now=now,
+                on_write=lambda db: self.store.save_lanes_closed(db, op["operation_id"], now),
+            )
+            op["progress"]["lanes_closed"] = True
+        lock_gate = asyncio.Lock()
+
+        async def verify_lock():
+            async with lock_gate:
+                await lock.fetchval("SELECT 1")
+
+        rows = op["manifest"]["rows"]
+        for row in rows:
+            if row["offset"]:
+                await self._alert_once(op, row, "offset", row["quantity_at_start"],
+                            f"{row['offset']} units of opposing strategy books were reserved on each side.")
+            if row["state"] in {"unsupported", "blocked"}:
+                await self._alert_once(op, row, row["code"], row["quantity_at_start"], _reason(row["code"]))
+
+        missing = any(row["code"] == "INSTRUMENT_METADATA_MISSING" for row in rows)
+        failed_shorts = set()
+        previous = await asyncio.to_thread(self.store.get, op["previous_id"]) if op["previous_id"] else None
+        for phase in range(4):
+            current = [row for row in rows if row["phase"] == phase and row["state"] == "open"]
+            if not current:
+                continue
+            await self._save(op, {"phase": phase})
+            gate = asyncio.Semaphore(3)
+
+            async def run(row):
+                async with gate:
+                    held = "UNKNOWN_HEDGE" if phase == 3 and missing else ""
+                    if phase > 1 and row["underlying"] in failed_shorts:
+                        held = "HEDGE_PROTECTS_OPEN_SHORT"
+                    return await self._drive_row(op, row, kite, verify_lock, stale, held, previous)
+
+            results = await asyncio.gather(*(run(row) for row in current), return_exceptions=True)
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+            if any(status == "working" for status in results):
+                return self._response({**op, "state": "working"})
+            if phase == 1:
+                failed_shorts = {row["underlying"] for row in rows if row["phase"] == 1 and (
+                    op["progress"].get(_key(row), {}).get("state", row["state"]) not in {"closed", "noop"}
+                )}
+
+        # A broker read after all children have accounted is the completion evidence.
+        try:
+            positions, orders = await asyncio.gather(self._positions(kite), self.executor._orders(kite))
+            remaining = [row for row in positions.values() if _supported_position(row)]
+            working = any(row["status"] not in TERMINAL_ORDER_STATUSES
+                          and row["exchange"] in SUPPORTED_EXCHANGES for row in orders)
+            unsettled = await asyncio.to_thread(self.store.unsettled, account_id)
+        except ReductionBlocked as exc:
+            await self._save(op, {"code": str(exc)})
+            return self._response({**op, "state": "working"})
+
+        for row in rows:
+            current = op["progress"].get(_key(row), {})
+            position = positions.get(_coordinate(row))
+            left = position.quantity if position else 0
+            change = {}
+            if current.get("left", row["quantity_at_start"]) != left:
+                change["left"] = left
+            if position and _supported_position(position) and current.get("state") in {"closed", "noop"}:
+                change.update(state="blocked", code="POSITION_REMAINS")
+                if current.get("protection") == "cancelled":
+                    await self._alert_once(op, row, "position-remains:cancelled", left,
+                                           "The stop-loss was cancelled and the position is open without it.")
+            if change:
+                await self._save(op, {_key(row): {**current, **change}})
+        complete = not remaining and not working and not unsettled
+        state = "complete" if complete else "working" if unsettled else "blocked"
+        code = "" if complete else "COORDINATE_WORKING" if unsettled else "OPERATION_STALE" if stale else "POSITION_REMAINS"
+        await self._save(op, {"code": code}, state=state)
+        return self._response({**op, "state": state})
+
+    async def _alert_once(self, op, row, key, left, explanation):
+        marker = f"alert:{_key(row)}:{key}"
+        if op["progress"].get(marker):
+            return
+        await self._save(op, {marker: True})
+        self.executor.alert(key=f"account-close:{op['operation_id']}:{_key(row)}:{key}",
+                            title=f"Account close for {row['tradingsymbol']}",
+                            message=f"{row['tradingsymbol']}: {explanation} Quantity left is "
+                                    f"{left if left is not None else 'unverified'}. Check orders and positions in Kite.")
+
+    async def _size_before_cancel(self, local, kite, broker, side, cap):
+        instrument = await self.executor._instrument(local, kite)
+        for target in local["targets"]:
+            scope = {**local, **target}
+            await self.executor._assert_bound_strategy(scope)
+            own = await self.executor._retry_reads(self.executor._own_quantity, scope)
+            own = unreserved_quantity(own, local["retained_books"].get(target["strategy_id"], 0))
+            sized = size_reduction(remaining_target=min(cap, target["quantity"]), own=own, broker=broker,
+                                   original_side=side, lot_size=instrument.lot_size, attributed=True)
+            if sized.outcome != "noop":
+                return sized
+        return size_reduction(remaining_target=cap, own=broker, broker=broker, original_side=side,
+                              lot_size=instrument.lot_size, attributed=False)
+
+    async def _drive_row(self, op, row, kite, verify_lock, stale, held, previous):
+        key = _key(row)
+        progress = op["progress"].get(key, {"steps": {}, "cancelled": []}).copy()
+
+        async def save():
+            await self._save(op, {key: progress.copy()})
+
+        async def finish(state, code, left=None):
+            progress.update(state=state, code=code, left=left)
+            await save()
+            if state in {"blocked", "exhausted", "working"}:
+                text = _reason(code)
+                if progress.get("protection") == "cancelled":
+                    if left:
+                        text += " The stop-loss was cancelled and the position is open without it."
+                    elif left is None:
+                        text += " The stop-loss was cancelled. Verify whether the position is open without it."
+                elif progress.get("protection") == "requested":
+                    text += " A stop-loss cancellation was requested. Verify protection in Kite now."
+                await self._alert_once(op, row, f"{state}:{progress.get('protection', 'status')}", left, text)
+            return state
+
+        async def note_protection(state):
+            if progress.get("protection") != "cancelled":
+                progress["protection"] = state
+                await save()
+
+        def broker_quantity(positions):
+            position = positions.get(_coordinate(row))
+            if position and position.instrument_token != row["instrument_token"] and position.quantity:
+                raise ReductionBlocked("POSITIONS_CHANGED")
+            return position.quantity if position else 0
+
+        if progress.get("state") in _DONE:
+            return progress["state"]
+        initial = row["quantity_at_start"]
+        side = "SELL" if initial > 0 else "BUY"
+        left = None
+        local = {**row, "op_id": op["operation_id"], "account_id": op["account_id"],
+                 "authority_kind": "account_close", "strategy_id": None}
+        steps = progress["steps"]
+        prior_steps = ((previous or {}).get("progress", {}).get(key) or {}).get("steps", {})
+
+        async def check_session():
+            if self._stopping or stale or op["trading_day"] != self.day():
+                raise ReductionBlocked("OPERATION_STALE")
+            await verify_lock()
+            if await asyncio.to_thread(self.executor._system_account) != op["account_id"]:
+                raise ReductionBlocked("ACCOUNT_NOT_RECONCILED")
+            await self.executor._assert_send_session(local, False)
+
+        try:
+            used = 0
+            # Resolve every recorded child before checking flatness or attempting any new work.
+            for step in steps.values():
+                child = await asyncio.to_thread(self.store.child, step["authority_id"])
+                if child and (child["state"] in _CHILD_PENDING or not child["accounting_complete"]):
+                    await verify_lock()
+                    await self.executor.resume(child["op_id"])
+                    child = await asyncio.to_thread(self.store.child, step["authority_id"])
+                if child and (child["state"] in _CHILD_PENDING or not child["accounting_complete"]):
+                    return await finish("working", "COORDINATE_WORKING")
+                if child:
+                    used += child["filled_qty"]
+                    if child["state"] not in {"closed", "noop"}:
+                        current = await self._positions(kite)
+                        return await finish("exhausted" if child["state"] == "exhausted" else "blocked",
+                                            (await self.executor._db(self.executor.store.result, child["op_id"])).detail,
+                                            broker_quantity(current))
+
+            left = broker_quantity(await self._positions(kite))
+            if held:
+                return await finish("blocked", held, left)
+            if stale:
+                await self._settle_cancellations(kite, local, progress, note_protection)
+                return await finish("noop" if left == 0 else "blocked",
+                                    "POSITION_FLAT" if left == 0 else "OPERATION_STALE", left)
+            if initial and left * initial < 0:
+                return await finish("blocked", "POSITIONS_CHANGED", left)
+            if not initial and left:
+                return await finish("blocked", "POSITIONS_CHANGED", left)
+
+            approved = {order["order_id"]: order for order in row["orders"]}
+            orders = await self.executor._orders(kite)
+            coordinate = _coordinate(row)
+            observed = {order["order_id"]: order for order in orders if _coordinate(order) == coordinate}
+            await self.executor._observe(local, list(observed.values()))
+            if any(order["status"] not in TERMINAL_ORDER_STATUSES and order_id not in approved
+                   for order_id, order in observed.items()):
+                return await finish("blocked", "UNAPPROVED_ORDER", left)
+            if await asyncio.to_thread(self.store.unsettled, op["account_id"], coordinate):
+                await self.executor._sync(local, [oid for oid, order in observed.items()
+                                                 if order["status"] in TERMINAL_ORDER_STATUSES])
+                if await asyncio.to_thread(self.store.unsettled, op["account_id"], coordinate):
+                    return await finish("working", "COORDINATE_WORKING", left)
+            for order_id, approved_order in approved.items():
+                if order_id in progress["cancelled"]:
+                    continue
+                actual = observed.get(order_id) or await self.executor._history(local, kite, order_id)
+                if actual is None:
+                    return await finish("working", "COORDINATE_WORKING", left)
+                if actual["status"] in TERMINAL_ORDER_STATUSES:
+                    await self._account_cancelled(local, kite, actual, progress, note_protection)
+                else:
+                    if _order(actual) != approved_order:
+                        return await finish("blocked", "UNAPPROVED_ORDER", left)
+                    await check_session()
+                    left = broker_quantity(await self._positions(kite))
+                    if initial:
+                        if left == 0:
+                            return await finish("noop", "POSITION_FLAT", 0)
+                        sizing = await self._size_before_cancel(local, kite, left, side, max(0, abs(initial) - used))
+                        if sizing.outcome != "send":
+                            return await finish("blocked", sizing.outcome.upper(), left)
+                    elif left or actual.get("transaction_type") not in {"BUY", "SELL"}:
+                        return await finish("blocked", "POSITIONS_CHANGED", left)
+                    else:
+                        if actual.get("order_type") in {"SL", "SL-M"} and not await asyncio.to_thread(
+                            self.store.known_entry, op["account_id"], order_id,
+                        ):
+                            return await finish("blocked", "FLAT_PROTECTION", 0)
+                        await self.executor._instrument(local, kite)
+                    fresh = {order["order_id"]: order for order in await self.executor._orders(kite)}.get(order_id)
+                    if fresh is None or _order(fresh) != approved_order:
+                        return await finish("working", "COORDINATE_WORKING", left)
+                    await check_session()
+                    scope = await asyncio.to_thread(self.executor.store.order_cancel_scope, local, actual,
+                                                    preparing_cancel=True)
+                    if scope != "allowed":
+                        return await finish("working", "COORDINATE_WORKING", left)
+                    progress["cancelling"] = order_id
+                    await save()
+                    await self.executor.cancel_and_account(local, kite, actual, note_protection)
+                progress["cancelled"] = [*progress["cancelled"], order_id]
+                progress.pop("cancelling", None)
+                await save()
+
+            if not initial:
+                left = broker_quantity(await self._positions(kite))
+                return await finish("blocked" if left else "noop",
+                                    "POSITIONS_CHANGED" if left else "ORPHAN_ORDERS_CANCELLED", left)
+            targets = [*row["targets"], dict(strategy_id=None, run_id=None, quantity=abs(initial))]
+            for target in targets:
+                strategy = target["strategy_id"] or ""
+                step = steps.get(strategy)
+                if step and await asyncio.to_thread(self.store.child, step["authority_id"]):
+                    continue
+                left = broker_quantity(await self._positions(kite))
+                if not left:
+                    return await finish("closed" if used else "noop", "POSITION_FLAT", 0)
+                if left * initial < 0:
+                    return await finish("blocked", "POSITIONS_CHANGED", left)
+                cap = min(target["quantity"], abs(left), abs(initial) - used)
+                if cap <= 0:
+                    break
+                await check_session()
+                if step is None:
+                    old = prior_steps.get(strategy)
+                    evidence = await asyncio.to_thread(self.store.child, old["authority_id"]) if old else None
+                    prior = dict(evidence, attempt=old["attempt"]) if evidence else None
+                    if prior and (prior["state"] in _CHILD_PENDING or not prior["accounting_complete"]):
+                        return await finish("working", "COORDINATE_WORKING", left)
+                    attempt = next_reduction_attempt(prior)
+                    authority_id = f"{op['operation_id']}:{key}:{strategy}:{attempt}"
+                    step = dict(authority_id=authority_id, attempt=attempt, quantity=cap)
+                    steps[strategy] = step
+                    await save()
+                reduction_target = ReductionTarget(op["account_id"], *coordinate[:2], row["instrument_token"],
+                                                   coordinate[2], step["quantity"], target["strategy_id"],
+                                                   target["run_id"], side, row["retained_books"].get(strategy, 0))
+                authority = ReductionAuthority("account_close", step["authority_id"], op["operation_id"],
+                                               op["actor"], op["reason"])
+                result = await self.executor.reduce(reduction_target, authority)
+                evidence = await asyncio.to_thread(self.store.child, step["authority_id"])
+                if evidence is None or not evidence["accounting_complete"] or result.status in _CHILD_PENDING:
+                    return await finish("working", "COORDINATE_WORKING", left)
+                used += evidence["filled_qty"]
+                if result.status not in {"closed", "noop"}:
+                    left = broker_quantity(await self._positions(kite))
+                    return await finish("exhausted" if result.status == "exhausted" else "blocked", result.detail, left)
+            left = broker_quantity(await self._positions(kite))
+            return await finish("blocked" if left else "closed", "POSITIONS_CHANGED" if left else "POSITION_FLAT", left)
+        except CoordinateWorking:
+            return await finish("working", "COORDINATE_WORKING", left)
+        except ReductionBlocked as exc:
+            waiting = str(exc) in {"CANCEL_NOT_ACCOUNTED", "ORDER_FILLS_NOT_ACCOUNTED"}
+            if progress.get("protection"):
+                try:
+                    left = broker_quantity(await self._positions(kite))
+                except ReductionBlocked:
+                    left = None
+            return await finish("working" if waiting else "blocked", str(exc), left)
+
+    async def _account_cancelled(self, local, kite, order, progress, note_protection):
+        if (progress.get("cancelling") == order["order_id"] and order["status"] == "CANCELLED"
+                and order.get("order_type") in {"SL", "SL-M"}):
+            await note_protection("cancelled")
+        await self.executor._observe(local, [order])
+        await self.executor._sync(local, kite, [order["order_id"]])
+        if not await asyncio.to_thread(self.executor.store.order_accounted, local, order["order_id"]):
+            raise ReductionBlocked("ORDER_FILLS_NOT_ACCOUNTED")
+
+    async def _settle_cancellations(self, kite, local, progress, note_protection):
+        order_id = progress.get("cancelling")
+        if order_id:
+            history = await self.executor._history(local, kite, order_id)
+            if not history or history["status"] not in TERMINAL_ORDER_STATUSES:
+                raise ReductionBlocked("CANCEL_NOT_ACCOUNTED")
+            await self._account_cancelled(local, kite, history, progress, note_protection)

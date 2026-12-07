@@ -978,3 +978,31 @@ async def test_write_claim_resolution_requires_owner_and_same_origin(client, mon
     monkeypatch.setattr(auth_module, "get_optional_app_user", lambda _: None)
     response = await client.post(route, json=payload)
     assert response.status_code in (401, 403)
+
+
+@pytest.mark.asyncio
+async def test_account_close_owner_preview_confirm_and_status(app, client, monkeypatch):
+    from types import SimpleNamespace
+
+    service = SimpleNamespace(
+        preview=AsyncMock(return_value={"confirm_token": "test"}),
+        start=AsyncMock(return_value={"operation_id": "ac_test", "state": "working"}),
+        status=AsyncMock(return_value={"operation_id": "ac_test", "state": "working"}),
+    )
+    app.state.account_close_service = service
+    path = f"{BASE}/account-close"
+    assert (await client.get(f"{path}/preview")).json() == {"confirm_token": "test"}
+    service.preview.assert_awaited_once_with(OWNER)
+    body = {"confirm_token": "test", "reason": "reviewed"}
+    assert (await client.post(path, json=body, headers={"Origin": "https://invalid.test"})).status_code == 403
+    service.start.assert_not_awaited()
+    monkeypatch.setattr("backend.api.services.csrf.get_allowed_cors_origins", lambda: [str(client.base_url)])
+    result = await client.post(path, json=body, headers={"Origin": str(client.base_url)})
+    assert result.status_code == 200
+    service.start.assert_awaited_once_with(OWNER, "test", "reviewed")
+    assert (await client.get(f"{path}/ac_test")).json() == result.json()
+    service.status.assert_awaited_once_with("ac_test")
+    monkeypatch.setattr("backend.app.auth.get_optional_app_user", lambda _: None)
+    assert (await client.get(f"{path}/preview")).status_code in (401, 403)
+    assert (await client.get(f"{path}/ac_test")).status_code in (401, 403)
+    assert (await client.post(path, json=body)).status_code in (401, 403)

@@ -202,7 +202,6 @@ def _write_once(
             created_at=moment,
         )
     )
-    session.commit()
     return previous_cap, cap
 
 
@@ -214,8 +213,9 @@ def update_live_settings(
     account_daily_loss_cap_inr: Any = UNSET,
     session_factory: Optional[Callable[[], Any]] = None,
     now: Optional[datetime] = None,
+    on_write: Optional[Callable[[Any], None]] = None,
 ) -> PersistedLaneSettings:
-    """Persist the lane map and append its audit row, atomically.
+    """Persist the lane map and audit, with an optional same-transaction checkpoint.
 
     Two owners saving at once would otherwise both see "no row" and both insert;
     the loser's write is retried as an update once, so the singleton stays a
@@ -241,6 +241,9 @@ def update_live_settings(
                     reason=reason,
                     moment=moment,
                 )
+                if on_write is not None:
+                    on_write(session)
+                session.commit()
             break
         except IntegrityError:
             if attempt == 2:

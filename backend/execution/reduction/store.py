@@ -22,19 +22,23 @@ class ReductionStore:
     def open_or_resume(self, target, authority, now):
         coordinate = [target.account_id, target.exchange, target.tradingsymbol, target.product, target.strategy_id]
         chain_key = json.dumps([authority.operation_id, *coordinate], separators=(",", ":"))
+        target_fields = asdict(target)
+        for field in ("close_side", "retained_own_qty"):
+            if not target_fields[field]:
+                target_fields.pop(field)
         fingerprint = hashlib.sha256(json.dumps(
-            [asdict(target), authority.kind], sort_keys=True, separators=(",", ":")
+            [target_fields, authority.kind], sort_keys=True, separators=(",", ":")
         ).encode()).hexdigest()
         with self.session_factory.begin() as db:
             db.execute(text("""
                 INSERT INTO public.reduction_operations (
                     op_id, chain_key, parent_id, account_id, exchange, tradingsymbol, instrument_token,
                     product, strategy_id, run_id, authority_kind, operation_id, actor, reason, target_qty,
-                    fingerprint, state, created_at, updated_at
+                    fingerprint, close_side, retained_own_qty, state, created_at, updated_at
                 ) VALUES (
                     :op_id, :chain_key, :parent_id, :account_id, :exchange, :tradingsymbol, :instrument_token,
                     :product, :strategy_id, :run_id, :kind, :operation_id, :actor, :reason, :target_qty,
-                    :fingerprint, 'open', :now, :now
+                    :fingerprint, :close_side, :retained_own_qty, 'open', :now, :now
                 )
                 ON CONFLICT (chain_key) DO NOTHING
             """), dict(asdict(target), **asdict(authority), op_id="rd_" + uuid4().hex,
@@ -56,6 +60,7 @@ class ReductionStore:
             return list(db.execute(text("""
                 SELECT op_id FROM public.reduction_operations
                 WHERE (state IN ('open', 'working', 'partial') OR NOT accounting_complete)
+                  AND NOT (authority_kind = 'account_close' AND starts_with(COALESCE(parent_id, ''), 'ac_'))
                   AND (
                       (created_at AT TIME ZONE 'Asia/Kolkata')::date = (:now AT TIME ZONE 'Asia/Kolkata')::date
                       OR COALESCE((last_error ->> 'recovery_checked_at')::timestamptz, '-infinity') <=
@@ -193,18 +198,29 @@ class ReductionStore:
                 WHERE op_id = :op AND rounds_used = :round
             """), {"op": op_id, "round": round_no, "ledger_version": ledger_version})
 
+    def note_protection(self, op_id, state):
+        with self.session_factory.begin() as db:
+            db.execute(text("""
+                UPDATE public.reduction_operations
+                SET last_error = last_error || jsonb_build_object('protection', CAST(:state AS text))
+                WHERE op_id = :op AND COALESCE(last_error->>'protection', '') <> 'cancelled'
+            """), {"op": op_id, "state": state})
+
     def finish(self, op_id, state, detail, *, remaining=None, accounted=None, alert=False):
         with self.session_factory.begin() as db:
             old = db.execute(text(
                 "SELECT last_error FROM public.reduction_operations WHERE op_id = :op FOR UPDATE"
             ), {"op": op_id}).scalar_one()
             notified = set(old.get("alerts", []))
-            first_alert = alert and state not in notified
+            protection = old.get("protection") if state != "closed" and detail not in {
+                "POSITION_FLAT", "BROKER_POSITION_ABSENT"
+            } else None
+            alert_key = f"{state}:protection:{protection}" if protection else state
+            first_alert = (alert or bool(protection)) and alert_key not in notified
             if first_alert:
-                notified.add(state)
-            error = {"code": detail, "alerts": sorted(notified)}
-            if old.get("recovery_checked_at"):
-                error["recovery_checked_at"] = old["recovery_checked_at"]
+                notified.add(alert_key)
+            error = {key: old[key] for key in ("recovery_checked_at", "protection") if key in old}
+            error.update(code=detail, alerts=sorted(notified))
             if remaining is not None:
                 error["remaining"] = remaining
             db.execute(text("""
@@ -213,7 +229,7 @@ class ReductionStore:
                     last_error = CAST(:error AS jsonb)
                 WHERE op_id = :op
             """), {"op": op_id, "state": state, "accounted": accounted, "error": json.dumps(error)})
-        return first_alert
+        return first_alert, protection
 
     def result(self, op_id):
         with self.session_factory() as db:
@@ -247,6 +263,15 @@ class ReductionStore:
                                       WHERE c.account_id = f.account_id AND c.broker_order_id = f.order_id)
                 )
             """), {**op, "side": side, "since": since, "until": until}).scalar_one()
+
+    def unseen_derivative_sell_claims(self, account_id):
+        with self.session_factory() as db:
+            return db.execute(text("""
+                SELECT exchange, tradingsymbol, product, client_order_ref
+                FROM public.kite_write_claims
+                WHERE account_id = :account AND exchange IN ('NFO', 'BFO') AND side = 'SELL'
+                  AND state IN ('pending', 'unknown')
+            """), {"account": account_id}).mappings().all()
 
     def order_cancel_scope(self, op, payload, *, preparing_cancel):
         with self.session_factory.begin() as db:

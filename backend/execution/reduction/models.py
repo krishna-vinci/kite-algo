@@ -13,6 +13,8 @@ class ReductionTarget:
     target_qty: int | None
     strategy_id: str | None
     run_id: str | None
+    close_side: str | None = None
+    retained_own_qty: int = 0
 
 
 @dataclass(frozen=True)

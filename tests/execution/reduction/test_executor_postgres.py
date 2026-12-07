@@ -153,7 +153,10 @@ def make_executor(context, **overrides):
         session_factory=context.factory, kite_for_account=lambda _: context.kite, orders_service=context.orders_service,
         attribution_service=None, clock=context.clock, sleep=context.clock.sleep, alert=context.alert,
         catalog=SimpleNamespace(resolve_broker_token=lambda token: SimpleNamespace(
-            broker_token=token, exchange=context.kite.exchange, tradingsymbol="ITC", lot_size=1)),
+            broker_token=token, exchange=context.kite.exchange, tradingsymbol="ITC", lot_size=1,
+            name="ITC", instrument_type="EQ" if context.kite.exchange == "NSE" else "FUT", catalog_generation="test"),
+            health=lambda: dict(generation="test", published_at=context.clock(),
+                                accepted_exchanges=[context.kite.exchange])),
         market_session=lambda *_: {"open": True}, order_runtime=context.runtime,
         positions_service=SimpleNamespace(sync_account_cache_from_db=AsyncMock(), publish_snapshot=AsyncMock()),
     )
@@ -820,3 +823,532 @@ async def test_permanent_head_read_refunds_the_round(context, monkeypatch):
     with context.factory() as db:
         assert db.execute(text("SELECT rounds_used FROM reduction_operations")).scalar_one() == 0
         assert db.execute(text("SELECT state FROM kite_write_claims")).scalar_one() == "not_sent"
+
+
+@pytest.mark.asyncio
+async def test_executor_leaves_working_protection_when_initial_sizing_cannot_send(context):
+    kite = context.kite
+    kite.qty = 0
+    kite.orders_by_id["STOP"] = dict(order_id="STOP", exchange="NSE", tradingsymbol="ITC",
+                                     product="MIS", status="TRIGGER PENDING", order_type="SL",
+                                     quantity=10, filled_quantity=0, transaction_type="SELL")
+    result = await make_executor(context).reduce(context.target, context.authority)
+    assert result.status == "noop"
+    assert not kite.cancelled and not kite.sent
+
+
+@pytest.mark.asyncio
+async def test_executor_warns_if_protection_cancelled_then_order_refused(context, monkeypatch):
+    from kiteconnect.exceptions import InputException
+
+    kite = context.kite
+    kite.orders_by_id["STOP"] = dict(order_id="STOP", exchange="NSE", tradingsymbol="ITC", product="MIS",
+                                     status="TRIGGER PENDING", order_type="SL", quantity=10, filled_quantity=0,
+                                     transaction_type="SELL", instrument_token=408065, order_timestamp=context.clock())
+    monkeypatch.setattr(kite, "place_order", Mock(side_effect=InputException("margin blocked", code=400)))
+    result = await make_executor(context).reduce(context.target, context.authority)
+    assert result.status == "blocked" and kite.cancelled == ["STOP"]
+    assert any("stop-loss was cancelled" in call.kwargs["message"].lower()
+               and "open without" in call.kwargs["message"].lower() for call in context.alert.call_args_list)
+
+
+def account_close(context, **overrides):
+    from backend.execution.reduction.account_close import AccountCloseService
+    from backend.platform.settings import update_live_settings
+
+    context.kite.get_gtts = lambda: [{"id": 78, "status": "active"}]
+    context.lane_update = Mock(side_effect=update_live_settings)
+    with context.factory.begin() as db:
+        db.execute(text("DELETE FROM account_close_operations"))
+    return AccountCloseService(make_executor(context, **overrides), secret=lambda: "test-only",
+                               lane_update=context.lane_update)
+
+
+@pytest.mark.asyncio
+async def test_account_close_persists_approved_stop_and_closes_lanes_before_cancel(context, monkeypatch):
+    from backend.platform.settings import update_live_settings
+
+    closer = account_close(context)
+    update_live_settings({"mis": True}, actor_id="owner", account_daily_loss_cap_inr=500,
+                         session_factory=context.factory)
+    kite = context.kite
+    kite.orders_by_id["STOP"] = dict(order_id="STOP", variety="regular", exchange="NSE", tradingsymbol="ITC",
+                                     product="MIS", status="TRIGGER PENDING", order_type="SL", quantity=10,
+                                     filled_quantity=0, transaction_type="SELL", instrument_token=408065,
+                                     order_timestamp=context.clock())
+    cancel = kite.cancel_order
+
+    def verify_cancel(variety, order_id):
+        assert context.lane_update.call_count == 1
+        with context.factory() as db:
+            plans = db.execute(text("SELECT manifest FROM account_close_operations")).scalars().all()
+            assert plans[0]["rows"][0]["orders"][0]["order_id"] == "STOP"
+            lane_settings = db.execute(text("SELECT lanes, account_daily_loss_cap_inr FROM platform_live_settings")).one()
+            assert not any(lane_settings.lanes.values()) and lane_settings.account_daily_loss_cap_inr == 500
+        return cancel(variety, order_id)
+
+    monkeypatch.setattr(kite, "cancel_order", verify_cancel)
+    preview = await closer.preview("owner")
+    assert "stay active" in preview["gtt_warning"]
+    assert preview["gtts"] == [{"id": 78, "status": "active"}]
+    response = await closer.start("owner", preview["confirm_token"], "Close account")
+    assert response["complete"] and kite.cancelled == ["STOP"]
+    assert [order["quantity"] for order in kite.sent] == [10]
+    assert response["rows"][0]["quantity_at_start"] == 10
+    assert response["rows"][0]["quantity_left"] == 0
+    assert await closer.status(response["operation_id"]) == response
+
+
+@pytest.mark.asyncio
+async def test_account_close_leaves_stop_when_closed_and_alerts_if_send_fails_after_cancel(context, monkeypatch):
+    from kiteconnect.exceptions import InputException
+
+    closer = account_close(context, market_session=lambda *_: {"open": False})
+    kite = context.kite
+    kite.orders_by_id["STOP"] = dict(order_id="STOP", variety="regular", exchange="NSE", tradingsymbol="ITC",
+                                     product="MIS", status="TRIGGER PENDING", order_type="SL", quantity=10,
+                                     filled_quantity=0, transaction_type="SELL", instrument_token=408065,
+                                     order_timestamp=context.clock())
+    preview = await closer.preview("owner")
+    result = await closer.start("owner", preview["confirm_token"], "Close account")
+    assert not result["complete"] and result["rows"][0]["quantity_left"] == 10
+    assert not kite.cancelled and not kite.sent
+    closer.executor.market_session = lambda *_: {"open": True}
+    monkeypatch.setattr(kite, "place_order", Mock(side_effect=InputException("margin blocked", code=400)))
+    result = await closer.start("owner", preview["confirm_token"], "Retry close")
+    assert not result["complete"] and kite.cancelled == ["STOP"]
+    assert any("stop-loss was cancelled and the position is open without it" in call.kwargs["message"].lower()
+               for call in context.alert.call_args_list)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["positions", "orders", "books"])
+async def test_account_close_confirmation_changes_before_any_effect(context, monkeypatch, field):
+    from fastapi import HTTPException
+
+    closer = account_close(context)
+    preview = await closer.preview("owner")
+    if field == "positions":
+        context.kite.qty = 7
+    elif field == "orders":
+        context.kite.orders_by_id["NEW"] = dict(order_id="NEW", exchange="NSE", tradingsymbol="ITC",
+                                                 product="MIS", status="OPEN", transaction_type="BUY", quantity=1)
+    else:
+        monkeypatch.setattr(closer.store, "books", lambda _: [
+            dict(strategy_id="book", run_id="run", exchange="NSE", tradingsymbol="ITC", product="MIS",
+                 instrument_token=408065, quantity=7, unresolved_reason=None),
+        ])
+    with pytest.raises(HTTPException) as exc:
+        await closer.start("owner", preview["confirm_token"], "Close account")
+    assert exc.value.status_code == 409 and exc.value.detail["preview"]["confirm_token"] != preview["confirm_token"]
+    assert not context.kite.cancelled and not context.kite.sent
+    context.lane_update.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_account_close_recovers_same_parent_and_coalesces_confirmations(context, monkeypatch):
+    import asyncio
+
+    closer = account_close(context)
+    preview = await closer.preview("owner")
+    entered, release = asyncio.Event(), asyncio.Event()
+    drive = closer._drive
+
+    async def interrupted_after_manifest(*_):
+        entered.set()
+        await release.wait()
+        raise RuntimeError("restart before lanes")
+
+    monkeypatch.setattr(closer, "_drive", interrupted_after_manifest)
+    first = asyncio.create_task(closer.start("owner", preview["confirm_token"], "Close account"))
+    await entered.wait()
+    same = await closer.start("owner", preview["confirm_token"], "Close account again")
+    assert same["state"] == "open" and not context.kite.sent
+    release.set()
+    with pytest.raises(RuntimeError, match="restart before lanes"):
+        await first
+    monkeypatch.setattr(closer, "_drive", drive)
+    await closer.recover()
+    result = await closer.status(same["operation_id"])
+    assert result["complete"] and len(context.kite.sent) == 1
+
+
+def multi_position_kite(context, monkeypatch, specifications, *, reject=(), partial=()):
+    import threading
+
+    kite = context.kite
+    guard = threading.Lock()
+    net = {}
+    instruments = []
+    for token, (exchange, symbol, product, quantity, kind, name) in enumerate(specifications, 11):
+        net[exchange, symbol, product] = dict(exchange=exchange, tradingsymbol=symbol, product=product,
+                                             instrument_token=token, quantity=quantity,
+                                             day_buy_quantity=max(0, quantity), day_sell_quantity=max(0, -quantity))
+        if kind:
+            instruments.append(dict(exchange=exchange, tradingsymbol=symbol, instrument_token=token,
+                                    instrument_type=kind, name=name, lot_size=1))
+
+    def positions():
+        with guard:
+            return {"net": [dict(row) for row in net.values()]}
+
+    def send(**params):
+        from kiteconnect.exceptions import InputException
+
+        with guard:
+            exchange, symbol, product = (params[key] for key in ("exchange", "tradingsymbol", "product"))
+            order_quantity = params["quantity"]
+            side = params["transaction_type"]
+            kite.sent.append(params)
+            if symbol in reject:
+                raise InputException("fake broker rejection", code=400)
+            row = net[exchange, symbol, product]
+            signed = order_quantity if side == "BUY" else -order_quantity
+            assert abs(signed) <= abs(row["quantity"]) and signed * row["quantity"] < 0
+            filled = 1 if symbol in partial else order_quantity
+            row["quantity"] += filled if side == "BUY" else -filled
+            row[f"day_{side.lower()}_quantity"] += filled
+            order_id = f"ID-{len(kite.sent)}"
+            kite.orders_by_id[order_id] = dict(
+                params, order_id=order_id, status="COMPLETE" if filled == order_quantity else "OPEN",
+                instrument_token=row["instrument_token"], exchange_order_id=order_id,
+                filled_quantity=filled, average_price=100,
+                order_timestamp=context.clock(), exchange_update_timestamp=context.clock(),
+            )
+            return order_id
+
+    def post(route, *, url_args, params):
+        assert route == "order.place" and params["autoslice"] == "true"
+        order_id = send(**params)
+        parent_id = f"PARENT-{order_id}"
+        kite.orders_by_id[order_id]["parent_order_id"] = parent_id
+        return {"order_id": parent_id, "children": [{"order_id": order_id}]}
+
+    monkeypatch.setattr(kite, "positions", positions)
+    monkeypatch.setattr(kite, "orders", lambda: list(kite.orders_by_id.copy().values()))
+    monkeypatch.setattr(kite, "instruments", lambda exchange: [r for r in instruments if r["exchange"] == exchange],
+                        raising=False)
+    monkeypatch.setattr(kite, "place_order", send)
+    monkeypatch.setattr(kite, "_post", post, raising=False)
+    return net
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["blocked", "exhausted"])
+async def test_account_close_failed_short_holds_hedges_and_independent_rows_finish(context, monkeypatch, failure):
+    multi_position_kite(context, monkeypatch, [
+        ("NFO", "ITC-CE", "MIS", -4, "CE", "ITC"),
+        ("NFO", "ITC-PE", "MIS", 3, "PE", "ITC"),
+        ("NSE", "ITC", "MIS", 2, "EQ", "ITC LIMITED"),
+        ("NFO", "NIFTY-FUT", "MIS", 3, "FUT", "NIFTY"),
+        ("NFO", "NIFTY-PE", "MIS", 2, "PE", "NIFTY"),
+    ], reject={"ITC-CE"} if failure == "blocked" else (), partial={"ITC-CE"} if failure == "exhausted" else ())
+    closer = account_close(context)
+    preview = await closer.preview("owner")
+    result = await closer.start("owner", preview["confirm_token"], "Close account")
+    short_sends = 1 if failure == "blocked" else 3
+    assert [order["tradingsymbol"] for order in context.kite.sent] == ["ITC-CE"] * short_sends + ["NIFTY-FUT", "NIFTY-PE"]
+    by_symbol = {row["symbol"]: row for row in result["rows"]}
+    assert not result["complete"] and by_symbol["ITC-CE"]["state"] == failure
+    assert by_symbol["ITC"]["state"] == by_symbol["ITC-PE"]["state"] == "blocked"
+    assert "still needs its hedge" in by_symbol["ITC"]["reason"]
+
+
+@pytest.mark.asyncio
+async def test_account_close_missing_metadata_holds_all_longs_while_reporting_exclusions(context, monkeypatch):
+    multi_position_kite(context, monkeypatch, [
+        ("NFO", "UNLISTED", "MIS", -4, "", ""),
+        ("NFO", "NIFTY-PE", "MIS", 2, "PE", "NIFTY"),
+        ("NSE", "CASH", "MIS", 3, "EQ", ""),
+        ("NSE", "HOLDING", "CNC", -2, "EQ", ""),
+        ("MCX", "COPPER", "NRML", 2, "", ""),
+        ("CDS", "USDINR", "NRML", -3, "", ""),
+    ])
+    closer = account_close(context)
+    preview = await closer.preview("owner")
+    result = await closer.start("owner", preview["confirm_token"], "Close account")
+    by_symbol = {row["symbol"]: row for row in result["rows"]}
+    assert not result["complete"]
+    assert [order["tradingsymbol"] for order in context.kite.sent] == ["CASH"]
+    assert by_symbol["HOLDING"]["state"] == "noop"
+    assert by_symbol["COPPER"]["state"] == by_symbol["USDINR"]["state"] == "unsupported"
+    assert "could not be verified" in by_symbol["UNLISTED"]["reason"]
+    assert "long option hedges were kept" in by_symbol["NIFTY-PE"]["reason"]
+    assert any("outside the supported" in call.kwargs["message"] for call in context.alert.call_args_list)
+
+
+@pytest.mark.asyncio
+async def test_account_close_phase_gate_and_three_concurrent_coordinates(context, monkeypatch):
+    import asyncio
+
+    multi_position_kite(context, monkeypatch, [
+        *(("NSE", f"CASH{i}", "MIS", 5, "EQ", "") for i in range(4)),
+        ("NFO", "NIFTY-PE", "MIS", 2, "PE", "NIFTY"),
+    ])
+    closer = account_close(context)
+    entered, release = asyncio.Event(), asyncio.Event()
+    starts = []
+    reduce = closer.executor.reduce
+
+    async def slow_cash(target, authority):
+        starts.append(target.tradingsymbol)
+        if target.exchange == "NSE":
+            if len(starts) == 3:
+                entered.set()
+            await release.wait()
+        return await reduce(target, authority)
+
+    monkeypatch.setattr(closer.executor, "reduce", slow_cash)
+    preview = await closer.preview("owner")
+    task = asyncio.create_task(closer.start("owner", preview["confirm_token"], "Close account"))
+    try:
+        await asyncio.wait_for(entered.wait(), 10)
+        assert len(starts) == 3 and set(starts) <= {f"CASH{i}" for i in range(4)}
+        assert not context.kite.sent
+    finally:
+        release.set()
+    result = await task
+    assert result["complete"]
+    assert {row["tradingsymbol"] for row in context.kite.sent[:4]} == {f"CASH{i}" for i in range(4)}
+    assert context.kite.sent[-1]["tradingsymbol"] == "NIFTY-PE"
+
+
+@pytest.mark.asyncio
+async def test_account_close_cancels_flat_entry_and_refuses_new_worker_entry_during_close(context, monkeypatch):
+    from backend.broker_api.orders.admission import claim_write
+    from backend.broker_api.orders.writer import OrderNotSent
+
+    closer = account_close(context)
+    kite = context.kite
+    kite.qty = 0
+    kite.orders_by_id["ENTRY"] = dict(order_id="ENTRY", exchange="NSE", tradingsymbol="ITC",
+                                      product="MIS", status="OPEN", order_type="LIMIT", quantity=10,
+                                      filled_quantity=0, transaction_type="BUY", instrument_token=408065,
+                                      order_timestamp=context.clock())
+    root = kite.cancel_order
+
+    def cancel(variety, order_id):
+        with pytest.raises(OrderNotSent) as exc, context.factory.begin() as db:
+            claim_write(db, account_id=ACCOUNT, exchange="NSE", tradingsymbol="NEW", product="MIS",
+                        side="BUY", quantity=1, purpose="entry", client_order_ref="raw-worker", source="test")
+        assert exc.value.detail == "ACCOUNT_CLOSE_IN_PROGRESS"
+        return root(variety, order_id)
+
+    monkeypatch.setattr(kite, "cancel_order", cancel)
+    preview = await closer.preview("owner")
+    assert preview["rows"][0]["quantity_at_start"] == 0
+    result = await closer.start("owner", preview["confirm_token"], "Close account")
+    assert result["complete"] and kite.cancelled == ["ENTRY"] and not kite.sent
+
+
+@pytest.mark.asyncio
+async def test_owner_retry_increases_settled_attempt_and_checks_final_positions(context, monkeypatch):
+    from kiteconnect.exceptions import InputException
+
+    closer = account_close(context)
+    place = context.kite.place_order
+    monkeypatch.setattr(context.kite, "place_order", Mock(side_effect=InputException("margin blocked", code=400)))
+    preview = await closer.preview("owner")
+    first = await closer.start("owner", preview["confirm_token"], "Close account")
+    assert first["state"] == "blocked"
+    monkeypatch.setattr(context.kite, "place_order", place)
+    result = await closer.start("owner", preview["confirm_token"], "Retry close")
+    assert result["complete"] and result["operation_id"] != first["operation_id"]
+    with context.factory() as db:
+        assert {value[0][-2:] for value in db.execute(text("SELECT operation_id FROM reduction_operations"))} == {":1", ":2"}
+
+
+@pytest.mark.asyncio
+async def test_account_close_earlier_day_never_starts_new_work(context, monkeypatch):
+    closer = account_close(context)
+    preview = await closer.preview("owner")
+    drive = closer._drive
+
+    async def restart(*_):
+        raise RuntimeError("restart")
+
+    monkeypatch.setattr(closer, "_drive", restart)
+    with pytest.raises(RuntimeError, match="restart"):
+        await closer.start("owner", preview["confirm_token"], "Close account")
+    operation = closer.store.active(ACCOUNT)
+    context.clock.now += timedelta(days=1)
+    monkeypatch.setattr(closer, "_drive", drive)
+    await closer.recover()
+    result = await closer.status(operation["operation_id"])
+    assert result["state"] == "blocked" and result["rows"][0]["quantity_left"] == 10
+    assert not context.kite.sent and not context.kite.cancelled
+    context.lane_update.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_strategy_hedge_is_blocked_by_short_of_the_same_underlying(context, monkeypatch):
+    from dataclasses import replace
+
+    target, book, _ = attributed_context(context, monkeypatch)
+    net = multi_position_kite(context, monkeypatch, [
+        ("NSE", "ITC", "MIS", 2, "EQ", ""),
+        ("NFO", "ITC-PE", "MIS", -4, "PE", "ITC"),
+    ])
+    net["NSE", "ITC", "MIS"]["instrument_token"] = 408065
+    result = await make_executor(context, attribution_service=book).reduce(
+        target, replace(context.authority, kind="owner_flatten"),
+    )
+    assert result.detail == "HEDGE_PROTECTS_OPEN_SHORT" and not context.kite.sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("boundary", ["lanes", "cancel", "child"])
+async def test_account_close_resumes_checkpoints_after_restart(context, monkeypatch, boundary):
+    closer = account_close(context)
+    kite = context.kite
+    kite.orders_by_id["STOP"] = dict(order_id="STOP", exchange="NSE", tradingsymbol="ITC",
+                                     product="MIS", status="TRIGGER PENDING", order_type="SL", quantity=10,
+                                     filled_quantity=0, transaction_type="SELL", instrument_token=408065,
+                                     order_timestamp=context.clock())
+    if boundary == "lanes":
+        obj, name = context.lane_update, "side_effect"
+    elif boundary == "cancel":
+        obj, name = closer.executor, "cancel_and_account"
+    else:
+        obj, name = closer.executor, "reduce"
+    real = getattr(obj, name)
+
+    async def crash_after(*args, **kwargs):
+        await real(*args, **kwargs)
+        raise RuntimeError("restart after durable step")
+
+    def crash_after_lanes(*args, **kwargs):
+        real(*args, **kwargs)
+        raise RuntimeError("restart after durable step")
+
+    monkeypatch.setattr(obj, name, crash_after_lanes if boundary == "lanes" else crash_after)
+    preview = await closer.preview("owner")
+    with pytest.raises(RuntimeError, match="restart after durable step"):
+        await closer.start("owner", preview["confirm_token"], "Close account")
+    operation = closer.store.active(ACCOUNT)
+    monkeypatch.setattr(obj, name, real)
+    await closer.recover()
+    result = await closer.status(operation["operation_id"])
+    assert result["complete"] and kite.cancelled == ["STOP"] and len(kite.sent) == 1
+    assert context.lane_update.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_final_positions_read_is_required_for_complete(context, monkeypatch):
+    from backend.execution.reduction.executor import ReductionBlocked
+
+    closer = account_close(context)
+    preview = await closer.preview("owner")
+    positions = closer._positions
+
+    # The row finishes first. Fail the independent aggregate verification.
+    drive_row = closer._drive_row
+
+    async def fail_final(*args, **kwargs):
+        result = await drive_row(*args, **kwargs)
+        closer._positions = AsyncMock(side_effect=ReductionBlocked("POSITIONS_UNAVAILABLE"))
+        return result
+
+    monkeypatch.setattr(closer, "_drive_row", fail_final)
+    operation = await closer.start("owner", preview["confirm_token"], "Close account")
+    assert not operation["complete"] and context.kite.qty == 0
+    monkeypatch.setattr(closer, "_drive_row", drive_row)
+    closer._positions = positions
+    await closer.recover()
+    assert (await closer.status(operation["operation_id"]))["complete"]
+    assert len(context.kite.sent) == 1
+
+
+@pytest.mark.asyncio
+async def test_account_close_random_books_never_send_through_flat(context, monkeypatch):
+    import random
+    from collections import defaultdict
+
+    rng = random.Random(607)
+    targets = [attributed_context(context, monkeypatch)[0] for _ in range(4)]
+    cases = [(f"ASSET{i}", rng.randint(-20, 20), [rng.randint(-16, 16) for _ in range(rng.randrange(5))])
+             for i in range(12)]
+    cases += [("OFFSET", 0, [9, -9]), ("TOPUP", 17, [11, 2, -6]), ("SHORT", -11, [-10, 3])]
+    net = multi_position_kite(context, monkeypatch, [
+        ("NSE", symbol, "MIS", quantity, "EQ", "") for symbol, quantity, _ in cases
+    ])
+    books = defaultdict(list)
+    for symbol, _, quantities in cases:
+        token = net["NSE", symbol, "MIS"]["instrument_token"]
+        for target, quantity in zip(targets, quantities):
+            if quantity:
+                books[target.strategy_id].append(
+                    dict(strategy_id=target.strategy_id, run_id=target.run_id, instrument_token=token,
+                         exchange="NSE", tradingsymbol=symbol, product="MIS", quantity=quantity,
+                         unresolved_reason=None)
+                )
+
+    async def book_open_positions(*, account_id, strategy_id, **_):
+        run_id = next(target.run_id for target in targets if target.strategy_id == strategy_id)
+        with context.factory() as db:
+            fills = dict(db.execute(text("""
+                SELECT f.tradingsymbol, SUM(CASE f.transaction_type WHEN 'BUY' THEN f.quantity ELSE -f.quantity END)
+                FROM order_trade_fills f JOIN live_order_intents i
+                    ON i.account_id = f.account_id AND i.broker_order_id = f.order_id
+                WHERE f.account_id = :account AND i.strategy_run_id = :run AND f.applied_to_position
+                GROUP BY f.tradingsymbol
+            """), {"account": account_id, "run": run_id}).all())
+        return [dict(row, net_quantity=row["quantity"] + fills.get(row["tradingsymbol"], 0))
+                for row in books[strategy_id]]
+
+    closer = account_close(context, attribution_service=SimpleNamespace(
+        publish=AsyncMock(return_value={"projection_version": 1}), open_positions=book_open_positions,
+    ))
+    monkeypatch.setattr(closer.store, "books", lambda _: [row for records in books.values() for row in records])
+    preview = await closer.preview("owner")
+    result = await closer.start("owner", preview["confirm_token"], "Close account")
+    assert result["complete"], result["rows"]
+    submitted = defaultdict(list)
+    for row in context.kite.sent:
+        submitted[row["tradingsymbol"]].append(row["quantity"] if row["transaction_type"] == "BUY" else -row["quantity"])
+    for symbol, opening, _ in cases:
+        assert sum(submitted[symbol]) == -opening
+        assert sum(map(abs, submitted[symbol])) == abs(opening)
+    offset = next(row for row in result["rows"] if row["symbol"] == "OFFSET")
+    assert "9 units of opposing strategy books were reserved" in offset["reason"]
+
+
+@pytest.mark.asyncio
+async def test_strategy_long_option_does_not_fence_itself_at_queue_head(context, monkeypatch):
+    from dataclasses import replace
+
+    target, _, _ = attributed_context(context, monkeypatch)
+    net = multi_position_kite(context, monkeypatch, [("NFO", "ITC-PE", "MIS", 2, "PE", "ITC")])
+    token = net["NFO", "ITC-PE", "MIS"]["instrument_token"]
+    book = SimpleNamespace(
+        publish=AsyncMock(return_value={"projection_version": 1}),
+        open_positions=AsyncMock(return_value=[dict(exchange="NFO", tradingsymbol="ITC-PE", product="MIS",
+                                                    instrument_token=token, net_quantity=2)]),
+    )
+    result = await make_executor(context, attribution_service=book).reduce(
+        replace(target, exchange="NFO", tradingsymbol="ITC-PE", instrument_token=token),
+        replace(context.authority, kind="owner_flatten"),
+    )
+    assert result.status == "closed", result
+    assert [order["quantity"] for order in context.kite.sent] == [2]
+
+
+@pytest.mark.asyncio
+async def test_account_close_keeps_stop_when_first_strategy_book_is_unreadable(context, monkeypatch):
+    target, book, _ = attributed_context(context, monkeypatch, fail="publish")
+    closer = account_close(context, attribution_service=book)
+    kite = context.kite
+    kite.orders_by_id["STOP"] = dict(order_id="STOP", exchange="NSE", tradingsymbol="ITC",
+                                     product="MIS", status="TRIGGER PENDING", order_type="SL", quantity=1,
+                                     filled_quantity=0, transaction_type="SELL", instrument_token=408065,
+                                     order_timestamp=context.clock())
+    monkeypatch.setattr(closer.store, "books", lambda _: [
+        dict(strategy_id=target.strategy_id, run_id=target.run_id, quantity=1, unresolved_reason=None,
+             exchange=target.exchange, tradingsymbol=target.tradingsymbol, product=target.product,
+             instrument_token=target.instrument_token),
+    ])
+    preview = await closer.preview("owner")
+    result = await closer.start("owner", preview["confirm_token"], "Close account")
+    assert result["state"] == "blocked"
+    assert result["rows"][0]["reason"] == "The platform could not verify the strategy book or its live run."
+    assert not kite.cancelled and not kite.sent

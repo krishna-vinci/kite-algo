@@ -7,7 +7,7 @@ import pytest
 from backend.execution.reduction.models import ReductionAuthority, ReductionResult, ReductionTarget
 
 
-def test_reduction_target_fields_match_the_spec():
+def test_reduction_target_fields_include_optional_approved_closing_side():
     assert [field.name for field in fields(ReductionTarget)] == [
         "account_id",
         "exchange",
@@ -17,6 +17,8 @@ def test_reduction_target_fields_match_the_spec():
         "target_qty",
         "strategy_id",
         "run_id",
+        "close_side",
+        "retained_own_qty",
     ]
 
 

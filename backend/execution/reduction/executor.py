@@ -22,15 +22,16 @@ from backend.platform.owner_alerts import alert_owner_nowait
 from backend.strategies import market_session as sessions
 from backend.strategies.attribution import SqlAttributionStore
 
+from .metadata import InstrumentMetadataResolver, MetadataMissing, SUPPORTED_EXCHANGES
 from .models import ReductionResult
+from .ordering import phase_of
 from .positions import PositionsUnavailable, read_positions
 from .recovery import lock_operation
-from .sizing import size_reduction
+from .sizing import size_reduction, unreserved_quantity
 from .store import ReductionStore
 
 logger = logging.getLogger(__name__)
 
-_EXCHANGES = {"NSE", "BSE", "NFO", "BFO"}
 _WORKING_STATUSES = {
     "OPEN", "OPEN PENDING", "VALIDATION PENDING", "PUT ORDER REQ RECEIVED",
     "MODIFY PENDING", "MODIFY VALIDATION PENDING", "CANCEL PENDING", "TRIGGER PENDING", "AMO REQ RECEIVED",
@@ -60,7 +61,7 @@ class ReductionExecutor:
         self.clock = clock
         self.sleep = sleep
         self.alert = alert
-        self.catalog = catalog or InstrumentCatalog(session_factory)
+        self.metadata = InstrumentMetadataResolver(catalog or InstrumentCatalog(session_factory), clock=clock)
         self.market_session = market_session
         self.order_runtime = order_runtime
         self.positions_service = positions_service
@@ -103,12 +104,27 @@ class ReductionExecutor:
     async def reduce(self, target, authority) -> ReductionResult:
         if target.target_qty is not None and (type(target.target_qty) is not int or target.target_qty <= 0):
             raise HTTPException(400, "REDUCTION_TARGET_QUANTITY_INVALID")
-        if not authority.operation_id or bool(target.strategy_id) != bool(target.run_id):
+        if (type(target.retained_own_qty) is not int or target.retained_own_qty < 0
+                or (target.retained_own_qty and not target.strategy_id)):
+            raise HTTPException(400, "REDUCTION_RETAINED_QUANTITY_INVALID")
+        if (not authority.operation_id or bool(target.strategy_id) != bool(target.run_id)
+                or target.close_side not in {None, "BUY", "SELL"}):
             raise HTTPException(400, "REDUCTION_IDENTITY_INVALID")
         if self._stopping:
             raise HTTPException(503, "REDUCTION_EXECUTOR_STOPPING")
         op = await self._db(self.store.open_or_resume, target, authority, self.clock())
         return await self._tracked(op["op_id"], recovering=False)
+
+    async def resume(self, op_id):
+        return await self._tracked(op_id, recovering=True)
+
+    async def warm_metadata(self):
+        try:
+            account_id = await self._db(self._system_account)
+            if account_id:
+                await self.metadata.warm(await self._kite({"account_id": account_id}))
+        except Exception:
+            logger.info("Reduction instrument cache will warm when the system session is available", exc_info=True)
 
     async def recover(self) -> dict[str, int]:
         counts = {"scanned": 0, "recovered": 0, "errors": 0}
@@ -139,7 +155,7 @@ class ReductionExecutor:
 
     async def _finish(self, op, state, reason, *, remaining=None, accounted=None):
         op_id = op["op_id"]
-        notify = await self._db(self.store.finish, op_id, state, reason, remaining=remaining,
+        notify, protection = await self._db(self.store.finish, op_id, state, reason, remaining=remaining,
                                 accounted=accounted, alert=state in _ALERT_STATES)
         result = await self._db(self.store.result, op_id)
         if notify:
@@ -163,9 +179,15 @@ class ReductionExecutor:
                     "POSITIONS_UNSTABLE": "the position kept changing before the order could be placed",
                 }.get(reason, "the platform could not safely continue the reduction"),
             }
-            self.alert(key=f"reduction:{state}:{op_id}", title=f"Reduction {state} for {op['tradingsymbol']}",
-                       message=f"For {op['tradingsymbol']}, {explanations[state]}. Quantity left is {quantity}. "
-                               f"{instruction}")
+            protection_note = {
+                "cancelled": " The stop-loss was cancelled and the position is open without it.",
+                "requested": " A stop-loss cancellation was requested. Verify protection in Kite now.",
+            }.get(protection, "")
+            explanation = explanations.get(state, "the platform could not verify that the position was closed")
+            key = f"reduction:{state}:{op_id}" + (f":{protection}" if protection else "")
+            self.alert(key=key, title=f"Reduction {state} for {op['tradingsymbol']}",
+                       message=f"For {op['tradingsymbol']}, {explanation}. Quantity left is {quantity}."
+                               f"{protection_note} {instruction}")
         return result
 
     def _system_account(self):
@@ -198,7 +220,7 @@ class ReductionExecutor:
                         and not await self._db(self.store.claim_old_recovery_check, op_id, now)):
                     return await self._db(self.store.result, op_id)
             try:
-                if op["exchange"] not in _EXCHANGES:
+                if op["exchange"] not in SUPPORTED_EXCHANGES:
                     raise ReductionBlocked("EXCHANGE_NOT_SUPPORTED")
                 kite = await self._retry_reads(self._kite, op)
                 return await self._loop(op, kite, conn, recovering)
@@ -225,16 +247,11 @@ class ReductionExecutor:
         if not open_now:
             raise ReductionBlocked("MARKET_CLOSED")
 
-    async def _lot_size(self, op):
+    async def _instrument(self, op, kite):
         try:
-            value = await self._db(self.catalog.resolve_broker_token, op["instrument_token"])
-            if (value.broker_token, value.exchange, value.tradingsymbol) == (
-                op["instrument_token"], op["exchange"], op["tradingsymbol"]
-            ) and type(value.lot_size) is int and value.lot_size > 0:
-                return value.lot_size
-        except Exception:
-            pass
-        raise ReductionBlocked("INSTRUMENT_METADATA_MISSING")
+            return await self.metadata.resolve(kite, op["instrument_token"], op["exchange"], op["tradingsymbol"])
+        except MetadataMissing as exc:
+            raise ReductionBlocked("INSTRUMENT_METADATA_MISSING") from exc
 
     @staticmethod
     def _coordinate(row):
@@ -254,6 +271,11 @@ class ReductionExecutor:
         except Exception as exc:
             raise ReductionBlocked("STRATEGY_BOOK_UNAVAILABLE") from exc
 
+    async def _assert_bound_strategy(self, op):
+        binding = await self._db(self.binding_store.run_binding, strategy_run_id=op["run_id"])
+        if not binding or any(binding.get(k) != v for k, v in self._book_scope(op).items()):
+            raise ReductionBlocked("STRATEGY_RUN_NOT_BOUND")
+
     async def _own_quantity(self, op):
         if op["strategy_id"] is None:
             return 0
@@ -268,8 +290,8 @@ class ReductionExecutor:
         except Exception as exc:
             raise ReductionBlocked("STRATEGY_BOOK_UNAVAILABLE") from exc
 
-    async def _sizing(self, op, kite, lot):
-        own = await self._own_quantity(op)
+    async def _sizing(self, op, kite, instrument, *, placement_tag=None):
+        own = unreserved_quantity(await self._own_quantity(op), op["retained_own_qty"])
         remaining = None if op["target_qty"] is None else max(0, op["target_qty"] - op["filled_qty"])
         for read in range(4):
             try:
@@ -283,9 +305,11 @@ class ReductionExecutor:
             if op["product"] == "CNC" and (broker < 0 or own < 0):
                 raise ReductionBlocked("CNC_NEGATIVE_IS_HOLDING_SALE")
             sizing = size_reduction(remaining_target=remaining, own=own, broker=broker,
-                                    original_side=op["close_side"], lot_size=lot, attributed=bool(op["strategy_id"]))
+                                    original_side=op["close_side"], lot_size=instrument.lot_size, attributed=bool(op["strategy_id"]))
             if sizing.outcome != "send":
                 return sizing, own, broker
+            if op["strategy_id"] and op["authority_kind"] != "account_close" and phase_of(row, instrument) > 1:
+                await self.per_strategy_hedge_block(op, kite, instrument, positions, placement_tag)
             midnight = datetime.combine(self.clock().astimezone(sessions.IST).date(), time.min, sessions.IST)
             accounted = await self._db(self.store.accounted_today, op, sizing.side, midnight, midnight + timedelta(days=1))
             if (row.day_sell_quantity if sizing.side == "SELL" else row.day_buy_quantity) >= accounted:
@@ -293,6 +317,51 @@ class ReductionExecutor:
             if read < 3:
                 await self.sleep(1)
         raise ReductionBlocked("POSITIONS_LAGGING")
+
+    async def per_strategy_hedge_block(self, op, kite, instrument, positions, placement_tag):
+        async def is_related_option(token, exchange, symbol):
+            try:
+                other = await self.metadata.resolve(kite, token, exchange, symbol)
+            except MetadataMissing as exc:
+                raise ReductionBlocked("INSTRUMENT_METADATA_MISSING") from exc
+            return other.instrument_type in {"CE", "PE"} and other.underlying_key == instrument.underlying_key
+
+        for row in positions.values():
+            if row.quantity < 0 and row.exchange in {"NFO", "BFO"} and await is_related_option(
+                row.instrument_token, row.exchange, row.tradingsymbol,
+            ):
+                raise ReductionBlocked("HEDGE_PROTECTS_OPEN_SHORT")
+
+        book = await self._orders(kite)
+        visible_tags = {(self._coordinate(order), tag) for order in book for tag in admission._tags(order)}
+        unseen = await self._db(self.store.unseen_derivative_sell_claims, op["account_id"])
+        for claim in unseen:
+            coordinate = self._coordinate(claim)
+            tag = claim["client_order_ref"]
+            if tag == placement_tag or (coordinate, tag) in visible_tags:
+                continue
+            position = positions.get(coordinate)
+            if position is None or await is_related_option(
+                position.instrument_token, position.exchange, position.tradingsymbol,
+            ):
+                raise ReductionBlocked("HEDGE_PROTECTS_OPEN_SHORT")
+
+        for order in book:
+            if order["exchange"] not in {"NFO", "BFO"} or order.get("transaction_type") != "SELL":
+                continue
+            if order["status"] in TERMINAL_ORDER_STATUSES:
+                filled = admission._number(order.get("filled_quantity"))
+                if filled == 0 or (filled is not None and await self._db(
+                    self.store.order_accounted, op, order["order_id"], filled,
+                )):
+                    continue
+            else:
+                current = positions.get(self._coordinate(order))
+                pending = admission._number(order.get("pending_quantity"))
+                if pending is not None and current and current.quantity >= pending:
+                    continue
+            if await is_related_option(order.get("instrument_token"), order["exchange"], order["tradingsymbol"]):
+                raise ReductionBlocked("HEDGE_PROTECTS_OPEN_SHORT")
 
     async def _orders(self, kite):
         try:
@@ -337,7 +406,7 @@ class ReductionExecutor:
                 kite, self.positions_service, account_id=op["account_id"], order_ids=ids, batch_size=len(ids),
             )
 
-    async def _clear_working_orders(self, op, kite, *, cancel):
+    async def _clear_working_orders(self, op, kite, *, cancel, may_cancel=None):
         orders = [row for row in await self._orders(kite) if self._coordinate(row) == self._coordinate(op)]
         if cancel:
             tagged = [row for row in orders if row["status"] in _WORKING_STATUSES and admission._tags(row)]
@@ -360,28 +429,42 @@ class ReductionExecutor:
             scope = await self._db(self.store.order_cancel_scope, op, row, preparing_cancel=False)
             if scope in {"other_reduction", "working"}:
                 raise admission.CoordinateWorking()
-            if not working or not cancel or scope != "allowed":
+            parent_orders = op["authority_kind"] == "account_close" and (op.get("parent_id") or "").startswith("ac_")
+            if not working or not cancel or scope != "allowed" or parent_orders:
                 raise ReductionBlocked("BROKER_ORDER_WORKING")
             allowed_orders.append(row)
+        async def note(state):
+            await self._db(self.store.note_protection, op["op_id"], state)
+
         for row in allowed_orders:
+            if may_cancel is not None and not await may_cancel():
+                break
             scope = await self._db(self.store.order_cancel_scope, op, row, preparing_cancel=True)
             if scope in {"other_reduction", "working"}:
                 raise admission.CoordinateWorking()
             if scope != "allowed":
                 raise ReductionBlocked("BROKER_ORDER_WORKING")
-        for row in allowed_orders:
-            await self._cancel(op, kite, row)
-            deadline = self.clock() + timedelta(seconds=15)
-            while True:
-                history = await self._history(op, kite, row["order_id"])
-                if history and history.get("status") in TERMINAL_ORDER_STATUSES:
-                    await self._observe(op, [history])
-                    await self._sync(op, kite, [row["order_id"]])
-                    if await self._db(self.store.order_accounted, op, row["order_id"]):
-                        break
-                if self.clock() >= deadline:
-                    raise ReductionBlocked("CANCEL_NOT_ACCOUNTED")
-                await self.sleep(1)
+            await self.cancel_and_account(op, kite, row, note)
+        return bool(allowed_orders)
+
+    async def cancel_and_account(self, op, kite, row, note_protection):
+        protective = row.get("order_type") in {"SL", "SL-M"}
+        if protective:
+            await note_protection("requested")
+        await self._cancel(op, kite, row)
+        deadline = self.clock() + timedelta(seconds=15)
+        while True:
+            history = await self._history(op, kite, row["order_id"])
+            if history and history.get("status") in TERMINAL_ORDER_STATUSES:
+                if protective and history["status"] == "CANCELLED":
+                    await note_protection("cancelled")
+                await self._observe(op, [history])
+                await self._sync(op, kite, [row["order_id"]])
+                if await self._db(self.store.order_accounted, op, row["order_id"]):
+                    return
+            if self.clock() >= deadline:
+                raise ReductionBlocked("CANCEL_NOT_ACCOUNTED")
+            await self.sleep(1)
 
     async def _poll_round(self, op, kite, recorded):
         # Use the tag only for lost acknowledgements and the durable claim for
@@ -508,17 +591,25 @@ class ReductionExecutor:
             if self._stopping:
                 return await self._finish(op, "working", "REDUCTION_EXECUTOR_STOPPING")
             await self._assert_send_session(op, recovering)
-            lot = await self._lot_size(op)
+            instrument = await self._instrument(op, kite)
             if op["strategy_id"]:
-                binding = await self._db(self.binding_store.run_binding, strategy_run_id=op["run_id"])
-                if not binding or any(binding.get(k) != v for k, v in self._book_scope(op).items()):
-                    raise ReductionBlocked("STRATEGY_RUN_NOT_BOUND")
-            await self._retry_reads(self._clear_working_orders, op, kite, cancel=True)
-            sizing, own, broker = await self._retry_reads(self._sizing, op, kite, lot)
+                await self._assert_bound_strategy(op)
+            sizing, own, broker = await self._retry_reads(self._sizing, op, kite, instrument)
+            if sizing.outcome == "send" and op["rounds_used"] < 3:
+                async def may_cancel():
+                    await self._assert_send_session(op, recovering)
+                    fresh, _, _ = await self._sizing(op, kite, instrument)
+                    return fresh.outcome == "send"
+
+                rescan = await self._retry_reads(self._clear_working_orders, op, kite, cancel=True,
+                                                 may_cancel=may_cancel)
+                if rescan:
+                    sizing, own, broker = await self._retry_reads(self._sizing, op, kite, instrument)
             if sizing.outcome == "noop":
                 if op["strategy_id"] and own and not broker:
                     return await self._finish(op, "noop", "BROKER_POSITION_ABSENT", remaining=abs(own), accounted=True)
-                return await self._finish(op, "closed" if op["filled_qty"] else "noop", "POSITION_FLAT",
+                return await self._finish(op, "closed" if op["filled_qty"] else "noop",
+                                          "POSITION_FLAT" if not broker else "STRATEGY_POSITION_ABSENT",
                                           remaining=0, accounted=True)
             if sizing.outcome != "send":
                 return await self._finish(
@@ -541,8 +632,8 @@ class ReductionExecutor:
                         raise ReductionBlocked("ACCOUNT_NOT_RECONCILED")
                     await self._assert_send_session(op, recovering)
                     await self._clear_working_orders(op, kite, cancel=False)
-                    current_lot = await self._lot_size(op)
-                    current, _, _ = await self._sizing(op, kite, current_lot)
+                    current_instrument = await self._instrument(op, kite)
+                    current, _, _ = await self._sizing(op, kite, current_instrument, placement_tag=tag)
                     if current != sizing:
                         raise ReductionBlocked("POSITIONS_CHANGED")
                     await self._assert_send_session(op, recovering)

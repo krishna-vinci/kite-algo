@@ -59,6 +59,14 @@ def claim_write(db, *, account_id, exchange, tradingsymbol, product, side, quant
     lock_key = "coord:" + ":".join(coordinate.values())
     try:
         db.execute(text("SET LOCAL lock_timeout = '2s'"))
+        if purpose == "entry":
+            db.execute(text("SELECT pg_advisory_xact_lock_shared(hashtextextended(:key, 0))"),
+                       {"key": f"account-close-entry:{account_id}"})
+            if db.execute(text("""
+                SELECT 1 FROM public.account_close_operations
+                WHERE account_id = :account AND state IN ('open', 'working')
+            """), {"account": account_id}).first():
+                raise OrderNotSent(503, "ACCOUNT_CLOSE_IN_PROGRESS")
         db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": lock_key})
         existing_exit = purpose == "other" and priority == "reduction"
         blocking = [dict(row) for row in open_claims(db, **coordinate) if (

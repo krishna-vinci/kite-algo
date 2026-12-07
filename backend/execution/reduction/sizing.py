@@ -12,6 +12,10 @@ class Sizing:
     reason: str
 
 
+def unreserved_quantity(quantity: int, retained: int) -> int:
+    return (1 if quantity > 0 else -1) * max(0, abs(quantity) - retained)
+
+
 def size_reduction(
     *,
     remaining_target: int | None,

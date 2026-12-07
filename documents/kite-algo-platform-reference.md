@@ -239,10 +239,25 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   fills and republishes the strategy book. Further recovery sends require a current-day operation in an open
   exchange session. Earlier-day operations are checked at most once every ten minutes. Transient sizing
   and order-book reads back off before consuming a round. The executor can cancel and account working
-  orders owned by the reducing strategy, including protective stops and targets, and fences their brackets
-  against rearming. A quantity of `-1` in an unsized result means the remainder is unknown.
-  Flatten, account close, hedge ordering and kill-switch integration are later tasks
-  (`backend/execution/reduction/{executor,store,recovery}.py`).
+  orders owned by the reducing strategy after fresh session, identity and sizing checks show it can send.
+  It fences those brackets against rearming and alerts if cancellation leaves a position without its stop-loss.
+  A quantity of `-1` in an unsized result means the remainder is unknown.
+  The shared metadata resolver accepts a matching token, exchange and symbol from a current IST-day accepted
+  publication. Otherwise it caches a successful Kite instruments read per exchange and IST day, with a validated retained row
+  available when the fetch fails. Derivatives use Kite's instrument name as their underlying key, and cash equity
+  uses its trading symbol. The per-strategy hedge check protects related shorts during sizing and again at handoff
+  (`backend/execution/reduction/{executor,metadata,ordering,store,recovery}.py`).
+- **Account close.** Owner-only `GET /api/platform/account-close/preview`, `POST /api/platform/account-close`,
+  and `GET /api/platform/account-close/{operation_id}`. Confirmation expires after 120 seconds and covers
+  signed positions, working orders and strategy books. The persisted operation closes live lanes with an audit
+  entry before cancellation and fences new platform entries while it is open. Confirmed working orders on eligible
+  coordinates can be cancelled, including orphan entries. GTTs stay active in Kite and settled holdings are outside
+  the operation. Short options finish before cash and futures, then long options. Up to three coordinates run at
+  once within a phase. Failed shorts hold related hedges, and missing instrument identity holds all long options.
+  Opposing strategy books retain their matched quantities. The remaining same-sign books go first, then the
+  unattributed broker residual. Recovery keeps the approved phase order, and earlier-day work can only settle already
+  started broker activity. Status reports each coordinate and requires a final fresh broker read for completion
+  (`backend/api/routers/platform.py`, `backend/execution/reduction/{account_close,account_close_store}.py`).
 - **`PlaceOrderRequest`** (`backend/broker_api/orders/models.py:55-65`) has the fields `market_protection`,
   `autoslice`, and `iceberg_legs` (2–10).
   - Live F&O orders set `autoslice=true`; equity and paper sends do not. Kite child slices are linked back to the

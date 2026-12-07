@@ -447,3 +447,35 @@ def inspect_kill_switch(
             },
         )
     return _kill_switch_body(result)
+
+
+class AccountCloseRequest(BaseModel):
+    confirm_token: str
+    reason: str
+
+
+def _account_close_service(request):
+    service = getattr(request.app.state, "account_close_service", None)
+    if service is None:
+        raise HTTPException(503, "ACCOUNT_CLOSE_UNAVAILABLE")
+    return service
+
+
+@router.get("/platform/account-close/preview")
+async def preview_account_close(request: Request, owner: str = Depends(require_strategy_owner)):
+    return await _account_close_service(request).preview(str(owner))
+
+
+@router.post("/platform/account-close")
+async def start_account_close(request: Request, payload: AccountCloseRequest,
+                              owner: str = Depends(require_strategy_owner)):
+    enforce_same_origin(request)
+    reason = payload.reason.strip()
+    if not reason or len(reason) > 1000:
+        raise HTTPException(422, "ACCOUNT_CLOSE_REASON_REQUIRED")
+    return await _account_close_service(request).start(str(owner), payload.confirm_token, reason)
+
+
+@router.get("/platform/account-close/{operation_id}")
+async def get_account_close(operation_id: str, request: Request, owner: str = Depends(require_strategy_owner)):
+    return await _account_close_service(request).status(operation_id)
