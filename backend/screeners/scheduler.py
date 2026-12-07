@@ -117,14 +117,23 @@ class ScreenerScheduler:
     # ------------------------------------------------------------------
     async def run(self) -> None:
         self._running = True
-        while self._running:
-            try:
-                if time.monotonic() >= self._paused_until:
-                    await asyncio.to_thread(self._tracked_poll_once)
-            except Exception:
-                self.health["last_error"] = "poll_failed"
-                logger.exception("screener scheduler pass failed")
-            await asyncio.sleep(self.poll_interval_s)
+        try:
+            while self._running:
+                try:
+                    if time.monotonic() >= self._paused_until:
+                        poll = asyncio.create_task(asyncio.to_thread(self._tracked_poll_once))
+                        try:
+                            await asyncio.shield(poll)
+                        except asyncio.CancelledError:
+                            # The owner lock must outlive the synchronous poll.
+                            await asyncio.gather(poll, return_exceptions=True)
+                            raise
+                except Exception:
+                    self.health["last_error"] = "poll_failed"
+                    logger.exception("screener scheduler pass failed")
+                await asyncio.sleep(self.poll_interval_s)
+        finally:
+            self._running = False
 
     def stop(self) -> None:
         self._running = False
