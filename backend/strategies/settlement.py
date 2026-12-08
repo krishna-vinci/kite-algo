@@ -175,7 +175,12 @@ def _bound_run_ids(db: Any, *, account_id: str, strategy_id: str, execution_envi
 def _live_book_execution_inflight(
     db: Any, *, account_id: str, strategy_id: str, items: List[InflightItem]
 ) -> None:
-    """Fold linked trades across the live book, then apply each owner line once."""
+    """Linked trades that the published book does not account for.
+
+    Trades that agree with the book are a held position, which is exposure and
+    is judged on its own axis. Counting it as work in flight would stop a
+    strategy from ever running again while it holds something.
+    """
     with _guarded("live_book_execution_links"):
         rows = db.execute(
             text(
@@ -212,10 +217,25 @@ def _live_book_execution_inflight(
             ),
             {"account_id": account_id, "strategy_id": strategy_id},
         ).fetchall()
+        booked = {
+            tuple(row[:3]): int(row[3])
+            for row in db.execute(
+                text(
+                    """
+                    SELECT exchange, tradingsymbol, product, SUM(net_quantity)
+                    FROM strategy_position_projection
+                    WHERE account_id = :account_id AND strategy_id = :strategy_id
+                      AND execution_environment = 'live' AND unresolved_reason IS NULL
+                    GROUP BY exchange, tradingsymbol, product
+                    """
+                ),
+                {"account_id": account_id, "strategy_id": strategy_id},
+            )
+        }
     for exchange, symbol, product, net in rows:
         if not all((exchange, symbol, product)):
             net = None
-        if net != 0:
+        if net is None or (net != 0 and net != booked.get((exchange, symbol, product))):
             items.append(
                 InflightItem(
                     "execution_link_unresolved",

@@ -678,6 +678,27 @@ class InflightEnumerationTests(SettlementTestCase):
         self._order_link("OID-2", trade_id="T-2")
         self.assertIn(("execution_link_unresolved", "NSE:RELIANCE:CNC"), self._enumerate())
 
+    def test_a_position_the_book_agrees_with_is_held_not_in_flight(self):
+        from backend.strategies.attribution_models import StrategyPositionProjection
+
+        self._bind("run-1")
+        self._order_link("OID-1", trade_id="T-1")
+        self._order_state("OID-1", "COMPLETE")
+        self._fill("T-1", side="BUY", qty=1)
+        item = ("execution_link_unresolved", "NSE:RELIANCE:CNC")
+        for booked, in_flight in ((2, True), (1, False)):
+            with self.subTest(booked=booked):
+                with self.factory() as session:
+                    session.query(StrategyPositionProjection).delete()
+                    session.add(StrategyPositionProjection(
+                        account_id=ACCOUNT, strategy_id=STRATEGY, execution_environment=ENV,
+                        identity_kind="canonical", identity_key="i-1", product="CNC",
+                        canonical_instrument_id="i-1", instrument_token=738561, exchange="NSE",
+                        tradingsymbol="RELIANCE", net_quantity=booked, projection_version=1,
+                    ))
+                    session.commit()
+                self.assertEqual(item in self._enumerate(), in_flight)
+
     def test_balanced_trade_links_are_not_in_flight(self):
         self._bind("run-1")
         self._order_link("OID-1", trade_id="T-1")
