@@ -36,9 +36,7 @@ from sqlalchemy import create_engine, text  # noqa: E402
 from sqlalchemy.orm import sessionmaker  # noqa: E402
 
 from backend.strategies.account_truth import (  # noqa: E402
-    AccountTruthService,
     AccountTruthStore,
-    ReconciliationService,
 )
 from backend.strategies.attribution import SqlAttributionStore, StrategyAttributionService  # noqa: E402
 
@@ -165,16 +163,6 @@ def trade(trade_id, *, order_id="OID-1", side="SELL", qty=10, token=738561, symb
         "transaction_type": side, "quantity": qty, "average_price": 100.0,
         "fill_timestamp": "2026-09-17T10:00:00+00:00",
     }
-
-
-def _reconcile(sf, *, ingest=None, notifier=None, max_attempts=3):
-    service = ReconciliationService(
-        AccountTruthStore(session_factory=sf),
-        ingest_service=ingest,
-        notifier=notifier,
-        max_attempts=max_attempts,
-    )
-    return asyncio.run(service.reconcile_account("kite:A"))
 
 
 class _PgTestCase(unittest.TestCase):
@@ -352,66 +340,24 @@ class TestInvariant(_PgTestCase):
             account_id="kite:A", trades=[trade("T-MANUAL", order_id="OID-MANUAL", side="SELL", qty=10)]
         )
 
-        report = _reconcile(disposable_db, max_attempts=1)
-        row = report["coordinates"][0]
-        self.assertEqual(row["broker_quantity"], 90)
-        self.assertEqual(row["attributed_quantity"], 100)
-        self.assertEqual(row["manual_quantity"], -10)
-        self.assertEqual(row["residual_quantity"], 0)
-        self.assertEqual(row["divergence_class"], "aligned")
-        self.assertEqual(report["frozen"], [])
+        store = AccountTruthStore(session_factory=disposable_db)
+        broker_net = store.broker_quantities(account_id="kite:A")[COORD]
+        manual = store.manual_residual_by_coordinate(account_id="kite:A")[COORD]
+        self.assertEqual(broker_net, 90)
+        self.assertEqual(manual, -10)
+        self.assertEqual(
+            _scalar(disposable_db, "SELECT net_quantity FROM public.strategy_position_projection"),
+            broker_net - manual,
+        )
 
         # Case 2: the residual is negative, so a full exit would over-sell.
         from backend.strategies.account_truth import unresolved_exit_detail
 
         detail = unresolved_exit_detail(
-            divergence_class="aligned", manual_quantity=-10, broker_net=90
+            divergence_class="aligned", manual_quantity=manual, broker_net=broker_net
         )
         self.assertEqual(detail["rejection_reason"], "MANUAL_RESIDUAL_BLOCKS_FULL_EXIT")
         self.assertIn("10", detail["message"])
-
-    def test_pending_ingest_then_aligned_after_refresh(self):
-        disposable_db = self.make_db()
-        seed_strategy(disposable_db, sid="stg-A")
-        seed_broker(disposable_db, qty=90)
-        seed_book(disposable_db, sid="stg-A", qty=100)
-        # The fill is not ingested yet: broker 90 vs attributed 100.
-        first = _reconcile(disposable_db, max_attempts=3)
-        self.assertEqual(first["coordinates"][0]["divergence_class"], "pending_ingest")
-        self.assertEqual(first["frozen"], [COORD])
-
-        store = AccountTruthStore(session_factory=disposable_db)
-        ingest = AccountTruthService(
-            store,
-            trades_provider=lambda account_id: [
-                trade("T-MANUAL", order_id="OID-MANUAL", side="SELL", qty=10)
-            ],
-        )
-        second = _reconcile(disposable_db, ingest=ingest, max_attempts=3)
-        self.assertEqual(second["coordinates"][0]["divergence_class"], "aligned")
-        self.assertEqual(second["frozen"], [])
-        state = store.reconciliation_state(account_id="kite:A")[COORD]
-        self.assertIsNotNone(state["last_checked_at"])
-
-    def test_unexplained_after_bounded_attempts_escalates_once(self):
-        disposable_db = self.make_db()
-        seed_strategy(disposable_db, sid="stg-A")
-        seed_broker(disposable_db, qty=90)
-        seed_book(disposable_db, sid="stg-A", qty=100)
-        sent = []
-
-        def notifier(account_id, divergence, coordinate, detail):
-            sent.append((account_id, divergence, coordinate))
-            return True
-
-        for _ in range(5):
-            _reconcile(disposable_db, notifier=notifier, max_attempts=2)
-        state = AccountTruthStore(session_factory=disposable_db).reconciliation_state(
-            account_id="kite:A"
-        )[COORD]
-        self.assertEqual(state["divergence_class"], "unexplained")
-        self.assertEqual(len(sent), 1)  # idempotent escalation
-        self.assertIsNotNone(state["owner_notified_at"])
 
     def test_freeze_symmetry_and_coordinate_scope(self):
         disposable_db = self.make_db()
@@ -420,10 +366,16 @@ class TestInvariant(_PgTestCase):
         seed_strategy(disposable_db, sid="stg-A")
         seed_broker(disposable_db, qty=90)
         seed_book(disposable_db, sid="stg-A", qty=100)
-        _reconcile(disposable_db, max_attempts=1)
-        frozen = AccountTruthStore(session_factory=disposable_db).is_frozen_coordinate(
-            account_id="kite:A", coordinate=COORD
+        _exec(
+            disposable_db,
+            "INSERT INTO public.strategy_reconciliation_state "
+            "(account_id, instrument_token, exchange, tradingsymbol, product, divergence_class, "
+            " broker_quantity, attributed_quantity, manual_quantity, residual_quantity) "
+            "VALUES ('kite:A', 738561, 'NSE', 'RELIANCE', 'CNC', 'unexplained', 90, 100, 0, -10)",
         )
+        state = AccountTruthStore(session_factory=disposable_db).reconciliation_state(account_id="kite:A")
+        self.assertEqual(set(state), {COORD})
+        frozen = state[COORD]["divergence_class"]
         self.assertEqual(frozen, "unexplained")
 
         # Exposure-increasing refused, risk-reducing admitted.
@@ -435,13 +387,6 @@ class TestInvariant(_PgTestCase):
             reconciliation_refusal(account_id="kite:A", coordinate=COORD, divergence_class=frozen,
                                    side="SELL", net_quantity=90)
         )
-        # Another coordinate on the same account is unaffected.
-        self.assertIsNone(
-            AccountTruthStore(session_factory=disposable_db).is_frozen_coordinate(
-                account_id="kite:A", coordinate=(408065, "NSE", "INFY", "CNC")
-            )
-        )
-
     def _seed_linked_long(self, sf, *, qty=100, sid="stg-A", run_id="run-A"):
         """A's own 100 as a real linked fill, so a recompute reproduces it."""
         _exec(
@@ -481,7 +426,7 @@ class TestInvariant(_PgTestCase):
             )
         )
 
-    def test_reclassification_realigns_and_lifts_the_freeze(self):
+    def test_reclassification_moves_the_manual_fill_into_the_strategy_book(self):
         disposable_db = self.make_db()
         seed_strategy(disposable_db, sid="stg-A")
         seed_broker(disposable_db, qty=90)
@@ -503,10 +448,10 @@ class TestInvariant(_PgTestCase):
         )
         # The adjustment moved the 10 from manual into A's own book.
         self.assertEqual(store.manual_residual_by_coordinate(account_id="kite:A")[COORD], 0)
-        report = _reconcile(disposable_db, max_attempts=1)
-        self.assertEqual(report["coordinates"][0]["attributed_quantity"], 90)
-        self.assertEqual(report["coordinates"][0]["divergence_class"], "aligned")
-        self.assertEqual(report["frozen"], [])
+        self.assertEqual(
+            _scalar(disposable_db, "SELECT net_quantity FROM public.strategy_position_projection"),
+            store.broker_quantities(account_id="kite:A")[COORD],
+        )
 
 
 # ---------------------------------------------------------------------------

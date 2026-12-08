@@ -4,11 +4,6 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from backend.algo_runtime.admin import list_instances as list_algo_runtime_instances_impl
-from backend.algo_runtime.admin import refresh_runtime as refresh_algo_runtime_impl
-from backend.algo_runtime.admin import update_instance_status as update_algo_runtime_instance_status_impl
-from backend.algo_runtime.admin import upsert_instance as upsert_algo_runtime_instance_impl
-from backend.algo_runtime.models import AlgoInstance, AlgoLifecycleState, DependencySpec, ExecutionMode
 from backend.app.auth import (
     AppUser,
     clear_auth_cookies,
@@ -23,7 +18,7 @@ from backend.broker_api import broker_api
 from backend.broker_api.session.kite_session import KiteSession
 from backend.app.database import get_db
 from backend.options.execution.option_strategy_store import OptionStrategyStore
-from backend.app.monitor import get_components, get_logs, get_meta
+from backend.app.monitor import get_components, get_meta
 from backend.options.execution.runtime_updates import apply_protection_patch, build_option_run_capabilities, build_option_run_summary_fields
 
 
@@ -100,45 +95,12 @@ class AppUserResponse(BaseModel):
     role: str
 
 
-class AlgoRuntimeInstanceUpsertRequest(BaseModel):
-    instance_id: str = Field(min_length=1)
-    algo_type: str = Field(min_length=1)
-    status: AlgoLifecycleState = AlgoLifecycleState.ENABLED
-    execution_mode: ExecutionMode = ExecutionMode.LIVE
-    config: dict = Field(default_factory=dict)
-    dependency_spec: DependencySpec = Field(default_factory=DependencySpec)
-    metadata: dict = Field(default_factory=dict)
-
-
-class AlgoRuntimeInstanceStatusRequest(BaseModel):
-    status: AlgoLifecycleState
-
-
 class PaperAccountResetRequest(BaseModel):
     starting_balance: float | None = None
-    force: bool = False
 
 
 class PaperAccountUpsertRequest(BaseModel):
     starting_balance: float | None = None
-
-
-class PaperOrderPayload(BaseModel):
-    exchange: str = Field(min_length=1)
-    tradingsymbol: str = Field(min_length=1)
-    product: str = Field(min_length=1)
-    transaction_type: str = Field(min_length=1)
-    order_type: str = Field(min_length=1)
-    quantity: int = Field(gt=0)
-    price: float | None = None
-    trigger_price: float | None = None
-
-
-class PaperBasketRequest(BaseModel):
-    orders: list[PaperOrderPayload] = Field(min_length=1)
-    all_or_none: bool = True
-    strategy_tag: str | None = None
-    notes: str | None = None
 
 
 class PaperStrategyExitRequest(BaseModel):
@@ -152,27 +114,6 @@ class PaperStrategyRiskUpdateRequest(BaseModel):
     basket_mtm_stoploss: float | None = None
     index_lower_boundary: float | None = None
     index_upper_boundary: float | None = None
-
-
-async def _active_paper_instance_ids_for_scope(request: Request, account_scope: str) -> list[str] | None:
-    algo_runtime_service = getattr(request.app.state, "algo_runtime_service", None)
-    if not algo_runtime_service:
-        return None
-    repository = getattr(getattr(algo_runtime_service, "kernel", None), "repository", None)
-    if repository is None:
-        return None
-
-    active_instances = await repository.list_active_instances()
-    normalized_scope = str(account_scope or "").strip()
-    blocking_statuses = {AlgoLifecycleState.ENABLED, AlgoLifecycleState.RUNNING}
-    blocked_instance_ids = [
-        instance.instance_id
-        for instance in active_instances
-        if instance.execution_mode == ExecutionMode.PAPER
-        and instance.status in blocking_statuses
-        and str(getattr(instance.dependency_spec, "account_scope", "") or "").strip() == normalized_scope
-    ]
-    return sorted(set(blocked_instance_ids))
 
 
 @router.post("/auth/login", tags=["Authentication"])
@@ -221,11 +162,9 @@ async def session_status(request: Request, db: Session = Depends(get_db)):
         },
     }
     market_data_runtime = getattr(request.app.state, "market_data_runtime", None)
-    algo_runtime_service = getattr(request.app.state, "algo_runtime_service", None)
     paper_runtime_service = getattr(request.app.state, "paper_runtime_service", None)
     paper_market_engine = getattr(request.app.state, "paper_market_engine", None)
     daily_gate = getattr(request.app.state, "daily_token_ready", None)
-    algo_runtime = await algo_runtime_service.status() if algo_runtime_service else None
     return {
         "app": {
             "authenticated": user is not None,
@@ -245,7 +184,7 @@ async def session_status(request: Request, db: Session = Depends(get_db)):
             "daily_token_gate": {
                 "ready": bool(daily_gate.is_set()) if daily_gate else False,
             },
-            "algo_runtime": algo_runtime,
+            "algo_runtime": None,
             "paper_runtime": {
                 "available": paper_runtime_service is not None,
                 "market_engine": paper_market_engine.status() if paper_market_engine else None,
@@ -254,33 +193,10 @@ async def session_status(request: Request, db: Session = Depends(get_db)):
     }
 
 
-@router.post("/system/paper/accounts/{account_scope}/basket", tags=["System"])
-async def place_paper_basket(request: Request, account_scope: str, payload: PaperBasketRequest):
-    require_app_user(request)
-    paper_runtime_service = getattr(request.app.state, "paper_runtime_service", None)
-    if not paper_runtime_service:
-        raise HTTPException(status_code=503, detail="Paper runtime is not available")
-
-    result = await paper_runtime_service.place_basket(
-        account_scope=account_scope,
-        basket_payload={
-            "orders": [order.model_dump(mode="json") for order in payload.orders],
-            "all_or_none": payload.all_or_none,
-        },
-        attribution={
-            "source": "frontend-next-options",
-            "strategy_tag": payload.strategy_tag,
-            "notes": payload.notes,
-        },
-    )
-    return result
-
-
 @router.get("/system/runtime", tags=["System"])
 async def runtime_status(request: Request):
     require_app_user(request)
     market_data_runtime = getattr(request.app.state, "market_data_runtime", None)
-    algo_runtime_service = getattr(request.app.state, "algo_runtime_service", None)
     paper_runtime_service = getattr(request.app.state, "paper_runtime_service", None)
     paper_market_engine = getattr(request.app.state, "paper_market_engine", None)
     daily_gate = getattr(request.app.state, "daily_token_ready", None)
@@ -294,69 +210,12 @@ async def runtime_status(request: Request):
         "daily_token_gate": {
             "ready": bool(daily_gate.is_set()) if daily_gate else False,
         },
-        "algo_runtime": await algo_runtime_service.status() if algo_runtime_service else None,
+        "algo_runtime": None,
         "paper_runtime": {
             "available": paper_runtime_service is not None,
             "market_engine": paper_market_engine.status() if paper_market_engine else None,
         },
     }
-
-
-@router.get("/system/algo-runtime/instances", tags=["System"])
-async def list_algo_runtime_instances(request: Request):
-    require_app_user(request)
-    algo_runtime_service = getattr(request.app.state, "algo_runtime_service", None)
-    if not algo_runtime_service:
-        raise HTTPException(status_code=503, detail="Algo runtime is not available")
-    live_worker = getattr(request.app.state, "algo_runtime_live_worker", None)
-    return await list_algo_runtime_instances_impl(algo_runtime_service, live_worker=live_worker)
-
-
-@router.post("/system/algo-runtime/instances/upsert", tags=["System"])
-async def upsert_algo_runtime_instance(request: Request, payload: AlgoRuntimeInstanceUpsertRequest):
-    require_app_user(request)
-    algo_runtime_service = getattr(request.app.state, "algo_runtime_service", None)
-    if not algo_runtime_service:
-        raise HTTPException(status_code=503, detail="Algo runtime is not available")
-    live_worker = getattr(request.app.state, "algo_runtime_live_worker", None)
-    instance = AlgoInstance(
-        instance_id=payload.instance_id,
-        algo_type=payload.algo_type,
-        status=payload.status,
-        execution_mode=payload.execution_mode,
-        config=payload.config,
-        dependency_spec=payload.dependency_spec,
-        metadata=payload.metadata,
-    )
-    return await upsert_algo_runtime_instance_impl(algo_runtime_service, instance, live_worker=live_worker)
-
-
-@router.post("/system/algo-runtime/instances/{instance_id}/status", tags=["System"])
-async def update_algo_runtime_instance_status(request: Request, instance_id: str, payload: AlgoRuntimeInstanceStatusRequest):
-    require_app_user(request)
-    algo_runtime_service = getattr(request.app.state, "algo_runtime_service", None)
-    if not algo_runtime_service:
-        raise HTTPException(status_code=503, detail="Algo runtime is not available")
-    live_worker = getattr(request.app.state, "algo_runtime_live_worker", None)
-    updated = await update_algo_runtime_instance_status_impl(
-        algo_runtime_service,
-        instance_id=instance_id,
-        status=payload.status,
-        live_worker=live_worker,
-    )
-    if updated is None:
-        raise HTTPException(status_code=404, detail="Algo runtime instance not found")
-    return updated
-
-
-@router.post("/system/algo-runtime/refresh", tags=["System"])
-async def refresh_algo_runtime(request: Request):
-    require_app_user(request)
-    algo_runtime_service = getattr(request.app.state, "algo_runtime_service", None)
-    if not algo_runtime_service:
-        raise HTTPException(status_code=503, detail="Algo runtime is not available")
-    live_worker = getattr(request.app.state, "algo_runtime_live_worker", None)
-    return await refresh_algo_runtime_impl(algo_runtime_service, live_worker=live_worker)
 
 
 @router.get("/system/paper/accounts/{account_scope}", tags=["System"])
@@ -375,26 +234,6 @@ async def reset_paper_account(request: Request, account_scope: str, payload: Pap
     paper_market_engine = getattr(request.app.state, "paper_market_engine", None)
     if not paper_runtime_service:
         raise HTTPException(status_code=503, detail="Paper runtime is not available")
-
-    if not payload.force:
-        active_instance_ids = await _active_paper_instance_ids_for_scope(request, account_scope)
-        if active_instance_ids is None:
-            raise HTTPException(
-                status_code=503,
-                detail={
-                    "message": "Reset blocked: algo runtime visibility is unavailable; retry later or use force=true if you intentionally want to bypass the guard",
-                    "account_scope": account_scope,
-                },
-            )
-        if active_instance_ids:
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "message": "Reset blocked: active paper algo instances are using this account_scope",
-                    "account_scope": account_scope,
-                    "active_instance_ids": active_instance_ids,
-                },
-            )
 
     result = await paper_runtime_service.reset_account(account_scope, starting_balance=payload.starting_balance)
     if paper_market_engine:
@@ -568,20 +407,6 @@ async def update_paper_strategy_risk(
     updated = apply_protection_patch(run, patch)
     option_strategy_store.update_canonical_strategy(strategy_id, canonical_strategy=updated["canonical_strategy"])
 
-    algo_runtime_service = getattr(request.app.state, "algo_runtime_service", None)
-    live_worker = getattr(request.app.state, "algo_runtime_live_worker", None)
-    algo_instance_id = run.get("algo_instance_id")
-    if algo_runtime_service and algo_instance_id:
-        existing_instance = await algo_runtime_service.kernel.repository.get_instance(str(algo_instance_id))
-        if existing_instance is not None:
-            next_config = dict(existing_instance.config or {})
-            next_config.update(updated["runtime_config"])
-            await upsert_algo_runtime_instance_impl(
-                algo_runtime_service,
-                existing_instance.model_copy(update={"config": next_config}),
-                live_worker=live_worker,
-            )
-
     return {
         "strategy_id": strategy_id,
         **updated,
@@ -615,27 +440,7 @@ async def exit_paper_strategy(request: Request, account_scope: str, payload: Pap
     algo_instance_id = strategy_run.get("algo_instance_id")
     if result.get("status") != "noop":
         option_strategy_store.mark_exited(payload.strategy_id, execution_result=result, algo_instance_id=algo_instance_id)
-        service = getattr(request.app.state, "algo_runtime_service", None)
-        if service and algo_instance_id:
-            live_worker = getattr(request.app.state, "algo_runtime_live_worker", None)
-            await update_algo_runtime_instance_status_impl(
-                service,
-                instance_id=algo_instance_id,
-                status=AlgoLifecycleState.STOPPED,
-                live_worker=live_worker,
-            )
-
     return result
-
-
-@router.get("/system/logs", tags=["System"])
-def runtime_logs(
-    request: Request,
-    limit: int = Query(default=100, ge=1, le=500),
-    level: Optional[str] = Query(default=None),
-):
-    require_app_user(request)
-    return {"items": get_logs(limit=limit, level=level)}
 
 
 @router.get("/system/broker-login-health", tags=["System"])

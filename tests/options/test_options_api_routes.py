@@ -13,20 +13,14 @@ install_dependency_stubs()
 from backend.api.routers.worker_shared import require_worker_token
 from backend.api.routers.worker_auth import router as algo_workers_router
 from backend.api.routers.worker_protection import router as worker_protection_router
-from backend.options.api.execution_router import get_option_execution_runtime_instance
-from backend.options.api.execution_router import router as options_execution_router
+from backend.options.execution.runtime_instance import get_option_execution_runtime_instance
 from backend.options.api.market_router import router as options_market_router
-from backend.options.api.protection_router import router as options_protection_router
-from backend.options.api.strategy_router import router as options_strategy_router
 from backend.options.api.worker_options_router import router as worker_options_router
 from backend.options.execution.models import OptionRunCreateRequest
 from backend.options.execution.store import OptionRunStore, get_option_run_store
 
 app = FastAPI()
 app.include_router(options_market_router)
-app.include_router(options_strategy_router)
-app.include_router(options_execution_router)
-app.include_router(options_protection_router)
 app.include_router(worker_options_router)
 
 
@@ -40,38 +34,11 @@ def _has_route(path: str, method: str) -> bool:
 def test_options_market_expiries_route_is_registered() -> None:
     assert _has_route("/api/options/underlyings/{underlying}/expiries", "GET")
     assert _has_route("/api/options/sessions", "POST")
-    assert _has_route("/api/options/session/{underlying}", "GET")
-    assert _has_route("/api/options/underlyings/{underlying}/stream", "GET")
-
-
-def test_options_strategy_preview_route_is_registered() -> None:
-    assert _has_route("/api/options/strategies/preview", "POST")
-
-
-def test_options_execution_route_family_scaffolding_is_registered() -> None:
-    assert _has_route("/api/options/runs", "GET")
-    assert _has_route("/api/options/runs/{strategy_run_id}", "GET")
-    assert _has_route("/api/options/runs/{strategy_run_id}/preview-entry", "POST")
-    assert _has_route("/api/options/runs/{strategy_run_id}/enter", "POST")
-    assert _has_route("/api/options/runs/{strategy_run_id}/preview-exit", "POST")
-    assert _has_route("/api/options/runs/{strategy_run_id}/exit", "POST")
-    assert _has_route("/api/options/runs/{strategy_run_id}/orders", "GET")
-    assert _has_route("/api/options/runs/{strategy_run_id}/trades", "GET")
-    assert _has_route("/api/options/runs/{strategy_run_id}/state", "GET")
-
-
-def test_options_protection_route_family_scaffolding_is_registered() -> None:
-    assert _has_route("/api/options/runs/{strategy_run_id}/protection", "GET")
-    assert _has_route("/api/options/runs/{strategy_run_id}/protection/state", "GET")
-    assert _has_route("/api/options/runs/{strategy_run_id}/protection/replay", "POST")
 
 
 def test_main_registers_canonical_options_routers() -> None:
     main_source = (Path(__file__).resolve().parents[2] / "backend" / "main.py").read_text(encoding="utf-8")
     assert "app.include_router(options_market_router)" in main_source
-    assert "app.include_router(options_strategy_router)" in main_source
-    assert "app.include_router(options_execution_router)" in main_source
-    assert "app.include_router(options_protection_router)" in main_source
     # The worker options router moved to router auto-discovery (b8c2b18).
     from backend.api.routers import ALL_ROUTERS
     from backend.options.api.worker_options_router import router as worker_options_router
@@ -157,7 +124,6 @@ def _worker_test_app() -> tuple[FastAPI, OptionRunStore, _FakeAlgoWorkerRepo]:
     local_app = FastAPI()
     local_app.include_router(algo_workers_router, prefix="/api")
     local_app.include_router(worker_protection_router, prefix="/api")
-    local_app.include_router(options_execution_router)
     local_app.include_router(worker_options_router)
     store = OptionRunStore()
     worker_repo = _FakeAlgoWorkerRepo()

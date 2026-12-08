@@ -17,10 +17,8 @@ runtime's price plumbing.
 
 from __future__ import annotations
 
-import asyncio
 import unittest
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
 
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import sessionmaker
@@ -31,7 +29,6 @@ import backend.strategies.models  # noqa: F401
 import backend.strategies.attribution_models  # noqa: F401
 
 NOW = datetime(2026, 10, 15, 10, 0, tzinfo=timezone.utc)
-INSTRUMENT = 738561
 
 
 class _TranchePerTickService:
@@ -47,7 +44,7 @@ class _TranchePerTickService:
         self.store = store
         self.ticks = 0
 
-    async def process_tick(self, tick):
+    def process_tick(self):
         self.ticks += 1
         from backend.paper_runtime.partial_fills import next_tranche, partial_fill_ratio
 
@@ -62,6 +59,10 @@ class _TranchePerTickService:
                 account_scope="kite:paper", paper_order_id=order_id,
                 filled_quantity=tranche, quantity=quantity,
             )
+
+    def fill_tick(self):
+        self.process_tick()
+        return self.store.progress_for(account_scope="kite:paper", paper_order_id="PAPER-1").filled_quantity
 
     def _orders(self):
         return getattr(self, "orders", {})
@@ -148,77 +149,41 @@ class TickCertificationTestCase(unittest.TestCase):
 
 class ConvergenceTests(TickCertificationTestCase):
     def test_a_partially_filled_rebalance_completes_across_ticks(self):
-        from backend.paper_runtime.tick_driver import SyntheticTickDriver
 
         store = self._store()
         service = _TranchePerTickService(store)
         service.orders = {"PAPER-1": 100}
         store.start(account_scope="kite:paper", paper_order_id="PAPER-1", quantity=100)
 
-        driver = SyntheticTickDriver(service, fill_progress_store=store)
-        run = asyncio.run(
-            driver.run(
-                instrument_token=INSTRUMENT,
-                prices=driver.price_series(start=100.0, count=12),
-                paper_order_ids=["PAPER-1"],
-            )
-        )
+        filled_per_tick = [service.fill_tick() for _ in range(12)]
 
         # Tranches only ever grow: a rebalance that un-fills is a bug, not progress.
-        self.assertTrue(run.monotonic, run.filled_per_tick)
-        self.assertGreater(run.filled_per_tick[0], 0)
-        self.assertGreater(run.final_filled, run.filled_per_tick[0])
+        self.assertEqual(filled_per_tick, sorted(filled_per_tick))
+        self.assertGreater(filled_per_tick[0], 0)
+        self.assertGreater(filled_per_tick[-1], filled_per_tick[0])
         # And it converges rather than decaying forever.
         progress = store.progress_for(account_scope="kite:paper", paper_order_id="PAPER-1")
         self.assertTrue(progress.is_complete, progress)
         self.assertEqual(progress.filled_quantity, 100)
 
-    def test_the_tick_driver_needs_no_live_snapshot(self):
-        from backend.paper_runtime.tick_driver import SyntheticTickDriver
-
-        store = self._store()
-        service = _TranchePerTickService(store)
-        service.orders = {"PAPER-1": 20}
-        store.start(account_scope="kite:paper", paper_order_id="PAPER-1", quantity=20)
-        driver = SyntheticTickDriver(service, fill_progress_store=store)
-
-        # Every price is supplied by the series: the driver never reaches for a
-        # market feed, which is what makes the certification repeatable.
-        series = driver.price_series(start=250.0, step=0.5, count=6)
-        self.assertEqual([str(price) for price in series[:3]], ["250.0", "250.5", "251.0"])
-
     def test_quiescence_is_only_true_once_nothing_is_outstanding(self):
-        from backend.paper_runtime.tick_driver import SyntheticTickDriver
 
         store = self._store()
         service = _TranchePerTickService(store)
         service.orders = {"PAPER-1": 100}
         store.start(account_scope="kite:paper", paper_order_id="PAPER-1", quantity=100)
-        driver = SyntheticTickDriver(service, fill_progress_store=store)
 
-        asyncio.run(
-            driver.run(
-                instrument_token=INSTRUMENT,
-                prices=driver.price_series(start=100.0, count=1),
-                paper_order_ids=["PAPER-1"],
-            )
-        )
+        service.process_tick()
         # Mid-flight: work is outstanding, so nothing may be called settled.
-        self.assertTrue(driver.outstanding(account_scope="kite:paper", paper_order_ids=["PAPER-1"]))
+        self.assertFalse(store.progress_for(account_scope="kite:paper", paper_order_id="PAPER-1").is_complete)
 
-        asyncio.run(
-            driver.run(
-                instrument_token=INSTRUMENT,
-                prices=driver.price_series(start=100.0, count=12),
-                paper_order_ids=["PAPER-1"],
-            )
-        )
-        self.assertFalse(driver.outstanding(account_scope="kite:paper", paper_order_ids=["PAPER-1"]))
+        for _ in range(12):
+            service.process_tick()
+        self.assertTrue(store.progress_for(account_scope="kite:paper", paper_order_id="PAPER-1").is_complete)
 
 
 class ReservationAcrossTicksTests(TickCertificationTestCase):
     def test_the_reservation_renews_on_progress_and_consumes_only_at_completion(self):
-        from backend.paper_runtime.tick_driver import SyntheticTickDriver
 
         ledger, reservation = self._reservation()
         store = self._store()
@@ -226,14 +191,7 @@ class ReservationAcrossTicksTests(TickCertificationTestCase):
         service.orders = {"PAPER-1": 100}
         store.start(account_scope="kite:paper", paper_order_id="PAPER-1", quantity=100)
 
-        driver = SyntheticTickDriver(service, fill_progress_store=store)
-        asyncio.run(
-            driver.run(
-                instrument_token=INSTRUMENT,
-                prices=driver.price_series(start=100.0, count=1),
-                paper_order_ids=["PAPER-1"],
-            )
-        )
+        service.process_tick()
         progress = store.progress_for(account_scope="kite:paper", paper_order_id="PAPER-1")
         self.assertFalse(progress.is_complete)
 
@@ -249,13 +207,8 @@ class ReservationAcrossTicksTests(TickCertificationTestCase):
         self.assertEqual(ledger.held_notional(account_id="kite:paper"), 1000.0)
 
         # Drive it to completion, then the capacity becomes exposure.
-        asyncio.run(
-            driver.run(
-                instrument_token=INSTRUMENT,
-                prices=driver.price_series(start=100.0, count=12),
-                paper_order_ids=["PAPER-1"],
-            )
-        )
+        for _ in range(12):
+            service.process_tick()
         self.assertTrue(
             store.progress_for(account_scope="kite:paper", paper_order_id="PAPER-1").is_complete
         )
@@ -263,7 +216,6 @@ class ReservationAcrossTicksTests(TickCertificationTestCase):
         self.assertEqual(ledger.get(reservation["reservation_id"])["status"], "consumed")
 
     def test_an_unresolved_remainder_never_releases_capacity(self):
-        from backend.paper_runtime.tick_driver import SyntheticTickDriver
 
         ledger, reservation = self._reservation()
         store = self._store()
@@ -271,14 +223,8 @@ class ReservationAcrossTicksTests(TickCertificationTestCase):
         service.orders = {}
         store.start(account_scope="kite:paper", paper_order_id="PAPER-1", quantity=100)
 
-        driver = SyntheticTickDriver(service, fill_progress_store=store)
-        asyncio.run(
-            driver.run(
-                instrument_token=INSTRUMENT,
-                prices=driver.price_series(start=100.0, count=2),
-                paper_order_ids=["PAPER-1"],
-            )
-        )
+        for _ in range(2):
+            service.process_tick()
         # Nothing filled and a remainder outstanding: flagged, and the capacity is
         # still held rather than handed back on a guess.
         ledger.require_action(
@@ -287,7 +233,7 @@ class ReservationAcrossTicksTests(TickCertificationTestCase):
         )
         self.assertEqual(ledger.get(reservation["reservation_id"])["status"], "action_required")
         self.assertEqual(ledger.held_notional(account_id="kite:paper"), 1000.0)
-        self.assertTrue(driver.outstanding(account_scope="kite:paper", paper_order_ids=["PAPER-1"]))
+        self.assertFalse(store.progress_for(account_scope="kite:paper", paper_order_id="PAPER-1").is_complete)
 
 
 if __name__ == "__main__":

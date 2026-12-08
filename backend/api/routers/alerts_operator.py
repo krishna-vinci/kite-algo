@@ -53,7 +53,6 @@ from backend.api.schemas.workflows import (
     issue,
 )
 from backend.api.services.alerts_operator import (
-    authorize_scope,
     list_scope_options,
     require_operator_scope,
 )
@@ -556,29 +555,6 @@ async def get_workflow(
                 payload["yaml"] = None
                 payload["yaml_error"] = f"{type(exc).__name__}: {exc}"
     return {"ok": True, "scope": scope, **payload}
-
-
-@router.get("/workflows/{workflow_id}/export")
-async def export_workflow(
-    request: Request,
-    workflow_id: str,
-    scope: str = Depends(require_operator_scope),
-    session_factory: Any = Depends(_alerts_db),
-    revision: Optional[int] = Query(None, ge=1),
-):
-    """The canonical document (JSON) and its readable YAML."""
-    with session_factory() as session:
-        workflow, stored = _owned_revision(session, workflow_id, scope, revision)
-        _ = workflow
-        document = parse_workflow_dict(stored.document)
-        return {
-            "ok": True,
-            "workflow_id": workflow_id,
-            "revision": int(stored.revision),
-            "canonical_hash": stored.canonical_hash,
-            "document": stored.document,
-            "yaml": document_to_yaml(document),
-        }
 
 
 def _owned_revision(
@@ -1097,51 +1073,6 @@ async def workflow_deliveries(
     }
 
 
-@router.get("/deliveries/{delivery_id}/attempts")
-async def delivery_attempts(
-    request: Request,
-    delivery_id: str,
-    scope: str = Depends(require_operator_scope),
-    session_factory: Any = Depends(_alerts_db),
-):
-    """The full attempt log for one delivery, owner-scoped."""
-    from backend.notifications.repository import Delivery, DeliveryAttempt
-    from backend.workflows.repository import SignalEvent
-
-    with session_factory() as session:
-        row = session.execute(
-            select(Delivery, SignalEvent)
-            .join(SignalEvent, Delivery.event_id == SignalEvent.id)
-            .where(Delivery.id == delivery_id)
-        ).one_or_none()
-        if row is None:
-            raise HTTPException(status_code=404, detail="Delivery not found")
-        delivery, event = row
-        workflow = session.get(WorkflowModel, event.workflow_id)
-        if workflow is None or workflow.owner_id != scope:
-            raise HTTPException(status_code=404, detail="Delivery not found")
-        attempts = session.execute(
-            select(DeliveryAttempt)
-            .where(DeliveryAttempt.delivery_id == delivery_id)
-            .order_by(DeliveryAttempt.attempt_no.asc())
-        ).scalars().all()
-    return {
-        "ok": True,
-        "delivery_id": delivery_id,
-        "status": delivery.status,
-        "attempts": [
-            {
-                "attempt_no": attempt.attempt_no,
-                "outcome": attempt.outcome,
-                "detail": attempt.detail,
-                "provider_id": attempt.provider_id,
-                "created_at": _iso(attempt.created_at),
-            }
-            for attempt in attempts
-        ],
-    }
-
-
 @router.post("/workflows/{workflow_id}/activate")
 async def activate_workflow(
     request: Request,
@@ -1562,15 +1493,7 @@ async def search_instruments(
     segment: Optional[str] = Query(None),
     limit: int = Query(20, ge=1, le=100),
 ):
-    """Catalog-backed instrument search for the authoring UI.
-
-    Deliberately NOT the legacy app ``/api/instruments/fuzzy-search``: that reads
-    the old ``kite_instruments``/``kite_indices`` tables and returns
-    ``tradingsymbol`` and ``exchange`` separately, without ``public_key``,
-    ``expiry`` or ``lifecycle_status``. Workflows are keyed by the catalog's
-    ``EXCHANGE:SYMBOL`` identity, so a search that cannot return it would make
-    the UI guess at the one thing that must be exact.
-    """
+    """Search the instrument catalog by symbol or company name."""
     _ = scope
     from backend.broker_api.instruments.catalog import (
         CatalogUnavailableError,

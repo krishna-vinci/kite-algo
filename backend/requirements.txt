@@ -6,8 +6,6 @@ httpx
 numpy
 lxml
 pandas
-pandas_market_calendars
-plotly
 psycopg2
 pydantic
 jsonschema
@@ -15,17 +13,13 @@ PyYAML
 pyotp
 python-dotenv
 pytz
-scipy
 SQLAlchemy
 starlette
 uvicorn[standard]
 orjson
-yfinance
-python-multipart
 asyncpg
 alembic
 kiteconnect
-indexed-gzip
 redis
 numba
 PyJWT

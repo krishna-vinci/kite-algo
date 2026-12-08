@@ -19,7 +19,6 @@ import os
 import unittest
 import uuid
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal
 
 import psycopg2  # real psycopg2 must be imported BEFORE the stubs
 import pytest
@@ -472,14 +471,11 @@ class TestStaleExit(_PgTestCase):
 
 class TestTickCertification(_PgTestCase):
     def test_a_partial_rebalance_converges_across_ticks(self):
-        import asyncio
-
         from backend.paper_runtime.partial_fills import (
             PaperFillProgressStore,
             next_tranche,
             partial_fill_ratio,
         )
-        from backend.paper_runtime.tick_driver import SyntheticTickDriver
 
         sf = self.make_db()
         os.environ["PAPER_PARTIAL_FILL_RATIO"] = "0.5"
@@ -487,33 +483,22 @@ class TestTickCertification(_PgTestCase):
             store = PaperFillProgressStore(session_factory=sf)
             store.start(account_scope="kite:paper", paper_order_id="PAPER-1", quantity=100)
 
-            class _Service:
-                async def process_tick(self, tick):
-                    progress = store.progress_for(
-                        account_scope="kite:paper", paper_order_id="PAPER-1"
-                    )
-                    if progress is None or progress.is_complete:
-                        return
-                    store.record_fill(
-                        account_scope="kite:paper", paper_order_id="PAPER-1",
-                        filled_quantity=next_tranche(
-                            progress.remaining_quantity, partial_fill_ratio()
-                        ),
-                        quantity=100,
-                    )
+            def progress():
+                return store.progress_for(account_scope="kite:paper", paper_order_id="PAPER-1")
 
-            driver = SyntheticTickDriver(_Service(), fill_progress_store=store)
-            run = asyncio.run(
-                driver.run(
-                    instrument_token=100,
-                    prices=driver.price_series(start=100.0, count=12),
-                    paper_order_ids=["PAPER-1"],
-                )
-            )
-            assert run.monotonic, run.filled_per_tick
-            assert run.final_filled == 100
-            # Quiescent only once nothing is outstanding.
-            assert not driver.outstanding(account_scope="kite:paper", paper_order_ids=["PAPER-1"])
+            filled_per_tick = []
+            for _ in range(12):
+                current = progress()
+                if not current.is_complete:
+                    store.record_fill(
+                        account_scope="kite:paper", paper_order_id="PAPER-1", quantity=100,
+                        filled_quantity=next_tranche(current.remaining_quantity, partial_fill_ratio()),
+                    )
+                filled_per_tick.append(progress().filled_quantity)
+
+            assert filled_per_tick == sorted(filled_per_tick)
+            assert filled_per_tick[-1] == 100
+            assert progress().is_complete
             assert _scalar(
                 sf, "SELECT remaining_quantity FROM public.paper_order_fill_progress"
             ) == 0

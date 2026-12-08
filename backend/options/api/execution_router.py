@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import HTTPException, Request
 
 from backend.algo_runtime.account_scope import parse_account_scope
 from backend.algo_runtime.execution_attribution import build_execution_attribution
@@ -13,7 +13,6 @@ from backend.execution_accounting.kite_costs import build_live_basket_cost_contr
 from backend.options.execution import (
     OptionRunActionRequest,
     OptionRunCreateRequest,
-    get_option_run_store,
     mark_cleanup_required,
     mark_closed,
     mark_entering,
@@ -24,14 +23,9 @@ from backend.options.execution import (
     mark_partial_exit,
 )
 from backend.options.execution.previews import build_entry_preview_packet, build_exit_preview_packet
-from backend.options.execution.runtime_instance import (
-    OptionExecutionRuntimeInstance,
-    get_option_execution_runtime_instance,
-)
+from backend.options.execution.runtime_instance import OptionExecutionRuntimeInstance
 from backend.options.execution.store import OptionRunStore
 from backend.options.execution.updates import summarize_order_results
-
-router = APIRouter(prefix="/api/options", tags=["Options"])
 
 
 def _get_run_or_404(store: OptionRunStore, strategy_run_id: str):
@@ -253,35 +247,19 @@ def _normalize_paper_basket_result(*, order_plan: list[dict], paper_result: dict
     return order_results, trade_results
 
 
-@router.post("/runs")
 async def create_option_run(
     payload: OptionRunCreateRequest,
-    store: OptionRunStore = Depends(get_option_run_store),
+    store: OptionRunStore,
 ):
     run = store.create_run(payload)
     return run.__dict__
 
 
-@router.get("/runs")
-async def list_option_runs(store: OptionRunStore = Depends(get_option_run_store)):
-    return {"runs": [run.__dict__ for run in store.list_runs()]}
-
-
-@router.get("/runs/{strategy_run_id}")
-async def get_option_run(
-    strategy_run_id: str,
-    store: OptionRunStore = Depends(get_option_run_store),
-):
-    run = _get_run_or_404(store, strategy_run_id)
-    return run.__dict__
-
-
-@router.post("/runs/{strategy_run_id}/preview-entry")
 async def preview_option_run_entry(
     strategy_run_id: str,
     request: Request,
-    payload: dict | None = None,
-    store: OptionRunStore = Depends(get_option_run_store),
+    payload: dict | None,
+    store: OptionRunStore,
 ):
     _ = payload
     run = _get_run_or_404(store, strategy_run_id)
@@ -296,13 +274,12 @@ async def preview_option_run_entry(
     return _attach_broker_preview_contract(preview_packet, _build_broker_preview_contract(request, preview_packet.get("order_plan") or []))
 
 
-@router.post("/runs/{strategy_run_id}/enter")
 async def enter_option_run(
     strategy_run_id: str,
     request: Request,
-    payload: OptionRunActionRequest | dict | None = None,
-    store: OptionRunStore = Depends(get_option_run_store),
-    runtime: OptionExecutionRuntimeInstance = Depends(get_option_execution_runtime_instance),
+    payload: OptionRunActionRequest | dict | None,
+    store: OptionRunStore,
+    runtime: OptionExecutionRuntimeInstance,
 ):
     if isinstance(payload, OptionRunActionRequest):
         payload = payload.model_dump(exclude_none=True)
@@ -373,12 +350,11 @@ async def enter_option_run(
     }
 
 
-@router.post("/runs/{strategy_run_id}/preview-exit")
 async def preview_option_run_exit(
     strategy_run_id: str,
     request: Request,
-    payload: dict | None = None,
-    store: OptionRunStore = Depends(get_option_run_store),
+    payload: dict | None,
+    store: OptionRunStore,
 ):
     _ = payload
     run = _get_run_or_404(store, strategy_run_id)
@@ -393,12 +369,11 @@ async def preview_option_run_exit(
     return _attach_broker_preview_contract(preview_packet, _build_broker_preview_contract(request, preview_packet.get("order_plan") or []))
 
 
-@router.post("/runs/{strategy_run_id}/exit")
 async def exit_option_run(
     strategy_run_id: str,
-    payload: OptionRunActionRequest | dict | None = None,
-    store: OptionRunStore = Depends(get_option_run_store),
-    runtime: OptionExecutionRuntimeInstance = Depends(get_option_execution_runtime_instance),
+    payload: OptionRunActionRequest | dict | None,
+    store: OptionRunStore,
+    runtime: OptionExecutionRuntimeInstance,
 ):
     if isinstance(payload, OptionRunActionRequest):
         payload = payload.model_dump(exclude_none=True)
@@ -452,28 +427,9 @@ async def exit_option_run(
     }
 
 
-@router.get("/runs/{strategy_run_id}/orders")
-async def list_option_run_orders(
-    strategy_run_id: str,
-    store: OptionRunStore = Depends(get_option_run_store),
-):
-    run = _get_run_or_404(store, strategy_run_id)
-    return {"strategy_run_id": strategy_run_id, "orders": list(run.orders)}
-
-
-@router.get("/runs/{strategy_run_id}/trades")
-async def list_option_run_trades(
-    strategy_run_id: str,
-    store: OptionRunStore = Depends(get_option_run_store),
-):
-    run = _get_run_or_404(store, strategy_run_id)
-    return {"strategy_run_id": strategy_run_id, "trades": list(run.trades)}
-
-
-@router.get("/runs/{strategy_run_id}/state")
 async def get_option_run_state(
     strategy_run_id: str,
-    store: OptionRunStore = Depends(get_option_run_store),
+    store: OptionRunStore,
 ):
     run = _get_run_or_404(store, strategy_run_id)
     return {

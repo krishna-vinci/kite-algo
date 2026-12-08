@@ -100,36 +100,6 @@ class ProductStatusUpdateRequest(BaseModel):
     status: Literal["active", "disabled", "archived"]
 
 
-class ExternalAdapterRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    config: Dict[str, Any] = Field(default_factory=dict)
-
-
-class ExternalAdapterResponse(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    adapter_id: str
-    strategy_id: str
-    status: str
-    config: Dict[str, Any] = Field(default_factory=dict)
-
-
-class GrantRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    token_id: str = Field(min_length=1, max_length=128)
-
-
-class GrantResponse(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    strategy_id: str
-    token_id: str
-    granted_by: str
-    revoked: bool = False
-
-
 class PositionRow(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

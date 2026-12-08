@@ -24,16 +24,12 @@ except ImportError:  # pragma: no cover - test stubs replace kiteconnect with a 
 
     class KiteTokenException(KiteException):
         pass
-from sqlalchemy import text
-from sqlalchemy.orm import Session
 
-from backend.app.database import SessionLocal, get_db
-from backend.broker_api.core.redis_events import get_redis, publish_event, pubsub_iter
-from backend.broker_api.instruments.instruments_repository import InstrumentsRepository
+from backend.app.database import SessionLocal
+from backend.broker_api.core.redis_events import get_redis
 from backend.broker_api.orders import admission
 from backend.broker_api.orders.live_order_intents import make_client_order_ref
 from backend.broker_api.orders.models import *
-from backend.broker_api.orders.order_runtime import PositionPnL, order_event_runtime, realtime_positions_service
 from backend.broker_api.orders.worker_execution_links import worker_execution_links_store
 from backend.broker_api.orders.writer import (
     IDEMPOTENCY_MARGIN_SECONDS,
@@ -43,7 +39,7 @@ from backend.broker_api.orders.writer import (
     WritePriority,
     kite_writer,
 )
-from backend.broker_api.session.kite_session import KITE_HTTP_TIMEOUT_SECONDS, KiteSession, get_kite, get_kite_session_id, get_session_account_id, get_client_account_id
+from backend.broker_api.session.kite_session import KITE_HTTP_TIMEOUT_SECONDS, get_client_account_id
 
 logger = logging.getLogger(__name__)
 logger = logging.getLogger(__name__)
@@ -666,18 +662,6 @@ class OrdersService:
             logger.error("Failed to get order snapshot", extra={**log_ctx, "error": str(e)}, exc_info=True)
             raise HTTPException(status_code=502, detail=f"Failed to retrieve snapshot for order {order_id}.")
 
-    def order_trades(self, kite: KiteConnect, order_id: str, corr_id: str) -> List[Trade]:
-        log_ctx = self._log_context(corr_id, kite, order_id=order_id)
-        logger.info("Retrieving order trades", extra=log_ctx)
-        try:
-            trades = kite.order_trades(order_id)
-            return [Trade.model_validate(t) for t in trades]
-        except Exception as e:
-            logger.error("Failed to retrieve trades for order", extra={**log_ctx, "error": str(e)}, exc_info=True)
-            if "not found" in str(e).lower():
-                raise HTTPException(status_code=404, detail=f"No trades found for order '{order_id}'.")
-            raise HTTPException(status_code=502, detail=f"Failed to retrieve trades for order {order_id}.")
-
     def trades(self, kite: KiteConnect, corr_id: str) -> List[Trade]:
         log_ctx = self._log_context(corr_id, kite)
         logger.info("Retrieving all trades", extra=log_ctx)
@@ -696,40 +680,6 @@ class OrdersService:
         except Exception as e:
             logger.error("Failed to retrieve positions", extra={**log_ctx, "error": str(e)}, exc_info=True)
             raise HTTPException(status_code=502, detail="Failed to retrieve positions from provider.")
-
-    async def convert_position(
-        self,
-        kite: KiteConnect,
-        req: ConvertPositionRequest,
-        corr_id: str,
-    ) -> ConvertPositionResponse:
-        log_ctx = self._log_context(
-            corr_id,
-            kite,
-            exchange=req.exchange.value,
-            tradingsymbol=req.tradingsymbol,
-            transaction_type=req.transaction_type.value,
-            position_type=req.position_type.value,
-            quantity=req.quantity,
-            old_product=req.old_product.value,
-            new_product=req.new_product.value,
-        )
-        logger.info("Converting position", extra=log_ctx)
-        try:
-            payload = req.model_dump(mode="python")
-            result = await run_kite_write_action(
-                "convert_position",
-                corr_id,
-                lambda: kite.convert_position(**payload),
-                meta=log_ctx,
-            )
-            logger.info("Position converted successfully", extra=log_ctx)
-            return ConvertPositionResponse(data=result)
-        except Exception as e:
-            logger.error("Failed to convert position", extra={**log_ctx, "error": str(e)}, exc_info=True)
-            if isinstance(e, HTTPException):
-                raise e
-            raise HTTPException(status_code=400, detail=str(e))
 
     async def modify_order(self, kite: KiteConnect, variety: str, order_id: str, req: ModifyOrderRequest, corr_id: str, parent_order_id: Optional[str] = None) -> dict:
         log_ctx = self._log_context(corr_id, kite, variety=variety, order_id=order_id, parent_order_id=parent_order_id)
@@ -827,19 +777,6 @@ class OrdersService:
             return [ChargesOrderResponseItem.model_validate(r) for r in result.get("data", [])]
         except Exception as e:
             logger.error("Failed to calculate order charges", extra={**log_ctx, "error": str(e)}, exc_info=True)
-            if not isinstance(e, HTTPException):
-                raise HTTPException(status_code=400, detail=str(e))
-            raise e
-
-    def trigger_range(self, kite: KiteConnect, transaction_type: TransactionType, instruments: List[str], corr_id: str) -> Any:
-        log_ctx = self._log_context(corr_id, kite, transaction_type=transaction_type.value, instrument_count=len(instruments))
-        logger.info("Fetching trigger range", extra=log_ctx)
-        try:
-            params = [("i", inst) for inst in instruments]
-            result = self._raw_request("GET", f"https://api.kite.trade/market/trigger_range?transaction_type={transaction_type.value}", kite, corr_id, params=params)
-            return result.get("data", {})
-        except Exception as e:
-            logger.error("Failed to fetch trigger range", extra={**log_ctx, "error": str(e)}, exc_info=True)
             if not isinstance(e, HTTPException):
                 raise HTTPException(status_code=400, detail=str(e))
             raise e
@@ -1280,210 +1217,5 @@ class GTTService:
                 raise HTTPException(status_code=400, detail=str(e))
             raise e
 
-API_SECRET = os.getenv("KITE_API_SECRET")
 
-ALLOW_WEBHOOK_TEST_MODE = os.getenv("ALLOW_WEBHOOK_TEST_MODE", "false").lower() == "true"
-
-class WebhookService:
-    """Service for handling Kite Connect webhook/postback events"""
-    
-    def _compute_checksum(self, order_id: str, order_timestamp: str) -> str:
-        """
-        Compute SHA-256 checksum for webhook validation.
-        Formula: SHA-256(order_id + order_timestamp + api_secret)
-        """
-        if not API_SECRET:
-            raise HTTPException(
-                status_code=500,
-                detail="API_SECRET not configured"
-            )
-        
-        # Concatenate: order_id + order_timestamp + api_secret
-        data_to_hash = f"{order_id}{order_timestamp}{API_SECRET}"
-        
-        # Compute SHA-256 hash
-        checksum = hashlib.sha256(data_to_hash.encode()).hexdigest()
-        
-        return checksum
-    
-    def _validate_checksum(
-        self,
-        payload: PostbackPayload,
-        corr_id: str,
-        test_mode: bool = False
-    ) -> bool:
-        """
-        Validate webhook checksum to ensure authenticity.
-        Returns True if valid, raises HTTPException if invalid.
-        """
-        if test_mode:
-            logger.warning(
-                "Webhook checksum validation BYPASSED (test mode)",
-                extra={"correlation_id": corr_id, "order_id": payload.order_id}
-            )
-            return True
-        
-        # Compute expected checksum
-        expected_checksum = self._compute_checksum(
-            payload.order_id,
-            payload.order_timestamp
-        )
-        
-        # Validate
-        if expected_checksum != payload.checksum:
-            logger.error(
-                "Webhook checksum validation FAILED",
-                extra={
-                    "correlation_id": corr_id,
-                    "order_id": payload.order_id,
-                    "user_id": payload.user_id,
-                    "expected_checksum": expected_checksum,
-                    "received_checksum": payload.checksum
-                }
-            )
-            raise HTTPException(
-                status_code=401,
-                detail="Checksum validation failed - unauthorized postback"
-            )
-        
-        logger.info(
-            "Webhook checksum validation SUCCESS",
-            extra={"correlation_id": corr_id, "order_id": payload.order_id}
-        )
-        return True
-    
-    async def store_event(
-        self,
-        payload: PostbackPayload,
-        corr_id: str,
-        db: Session
-    ) -> Optional[str]:
-        """
-        Store validated webhook event to database with idempotency.
-        Returns event ID if stored, None if duplicate.
-        """
-        try:
-            ingest_result = await order_event_runtime.ingest_webhook_event(payload, corr_id, db)
-            if ingest_result.get("duplicate"):
-                logger.info(
-                    "Duplicate webhook event detected (idempotent)",
-                    extra={
-                        "correlation_id": corr_id,
-                        "order_id": payload.order_id,
-                        "status": payload.status,
-                    }
-                )
-                return None
-
-            event_id = str(ingest_result.get("canonical_event_id"))
-            if event_id:
-                logger.info(
-                    "Webhook event stored successfully",
-                    extra={
-                        "correlation_id": corr_id,
-                        "event_id": event_id,
-                        "order_id": payload.order_id,
-                        "status": payload.status
-                    }
-                )
-                return event_id
-            return None
-                 
-        except Exception as e:
-            logger.error(
-                "Failed to store webhook event",
-                extra={
-                    "correlation_id": corr_id,
-                    "order_id": payload.order_id,
-                    "error": str(e)
-                },
-                exc_info=True
-            )
-            raise HTTPException(
-                status_code=500,
-                detail=f"Failed to store webhook event: {str(e)}"
-            )
-    
-    async def query_events(
-        self,
-        db: Session,
-        order_id: Optional[str] = None,
-        user_id: Optional[str] = None,
-        status: Optional[str] = None,
-        start_date: Optional[datetime] = None,
-        end_date: Optional[datetime] = None,
-        limit: int = 50,
-        offset: int = 0
-    ) -> List[OrderEventResponse]:
-        """
-        Query stored webhook events with filters and pagination.
-        """
-        try:
-            # Build dynamic query
-            conditions = []
-            params = {"limit": limit, "offset": offset}
-            
-            if order_id:
-                conditions.append("order_id = :order_id")
-                params["order_id"] = order_id
-            
-            if user_id:
-                conditions.append("user_id = :user_id")
-                params["user_id"] = user_id
-            
-            if status:
-                conditions.append("status = :status")
-                params["status"] = status
-            
-            if start_date:
-                conditions.append("event_timestamp >= :start_date")
-                params["start_date"] = start_date
-            
-            if end_date:
-                conditions.append("event_timestamp <= :end_date")
-                params["end_date"] = end_date
-            
-            where_clause = " AND ".join(conditions) if conditions else "1=1"
-            
-            query_sql = text(f"""
-                SELECT 
-                    id, order_id, user_id, status, event_timestamp, received_at,
-                    exchange, tradingsymbol, instrument_token, transaction_type,
-                    quantity, filled_quantity, average_price, payload_json
-                FROM order_events
-                WHERE {where_clause}
-                ORDER BY event_timestamp DESC
-                LIMIT :limit OFFSET :offset
-            """)
-            
-            result = db.execute(query_sql, params)
-            rows = result.fetchall()
-            
-            # Convert to response models
-            events = []
-            for row in rows:
-                events.append(OrderEventResponse(
-                    id=str(row[0]),
-                    order_id=row[1],
-                    user_id=row[2],
-                    status=row[3],
-                    event_timestamp=row[4],
-                    received_at=row[5],
-                    exchange=row[6],
-                    tradingsymbol=row[7],
-                    instrument_token=row[8],
-                    transaction_type=row[9],
-                    quantity=row[10],
-                    filled_quantity=row[11],
-                    average_price=row[12],
-                    payload=row[13]
-                ))
-            
-            return events
-            
-        except Exception as e:
-            logger.error(f"Failed to query webhook events: {e}", exc_info=True)
-            raise HTTPException(
-                status_code=500,
-                detail=f"Failed to query events: {str(e)}"
-            )
+gtt_service = GTTService()

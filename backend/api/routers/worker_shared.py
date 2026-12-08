@@ -5,7 +5,6 @@ import logging
 import os
 import uuid
 from dataclasses import replace
-from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import HTTPException, Request, WebSocket
@@ -13,16 +12,14 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from backend.api.repositories.algo_worker_repo import SqlAlchemyAlgoWorkerRepository, WorkerToken, WORKER_RUN_STALE_ACTION_SECONDS, WORKER_SESSION_CLAIM_WITHOUT_HEARTBEAT_SECONDS
-from backend.api.schemas.worker import WorkerIntentRequest, WorkerRunCreateRequest, _parse_csv_int_values, _parse_csv_values
+from backend.api.repositories.algo_worker_repo import SqlAlchemyAlgoWorkerRepository, WorkerToken, WORKER_SESSION_CLAIM_WITHOUT_HEARTBEAT_SECONDS
+from backend.api.schemas.worker import WorkerRunCreateRequest, _parse_csv_int_values, _parse_csv_values
 from backend.api.services.hosted_attempt import is_hosted_template_id
-from backend.api.services.market_data import WorkerMarketDataService
-from backend.api.services.safety import build_safety_fingerprint, build_signed_safety_token, option_run_status_blocks_trading, verify_signed_safety_token
+from backend.api.services.market_data import RedisCandleDataReader, WorkerMarketDataService
 from backend.algo_runtime.account_scope import parse_account_scope
-from backend.app.auth import require_app_user
 from backend.app.database import SessionLocal
 from backend.journaling.service import JournalService
-from backend.shared.serialization import _json_default, _json_dumps, _json_loads, _row_mapping, _to_float, _to_int, _utcnow, _hash_token, _query_int_param
+from backend.shared.serialization import _json_default, _to_float, _to_int, _utcnow, _hash_token, _query_int_param
 from backend.strategies.attribution import RunBindingFailed, RunBindingInput
 
 logger = logging.getLogger(__name__)
@@ -148,7 +145,6 @@ def _market_data_service(request: Any) -> WorkerMarketDataService:
         candle_reader = getattr(request.app.state, "algo_worker_candle_reader", None)
     if candle_reader is None:
         try:
-            from backend.algo_runtime.snapshot_builder import RedisCandleDataReader
             from backend.broker_api.market.candle_aggregator import INTERVAL_SECONDS
             from backend.broker_api.market.candle_storage import CandleStorage
             from backend.broker_api.core.redis_events import get_redis

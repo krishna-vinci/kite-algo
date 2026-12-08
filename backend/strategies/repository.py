@@ -264,50 +264,6 @@ class SqlAlchemyStrategyRepository:
         finally:
             session.close()
 
-    def create_external_adapter(
-        self,
-        *,
-        owner_id: str,
-        strategy_id: str,
-        config: Dict[str, Any],
-        created_by: str,
-    ) -> Optional[ExternalStrategyAdapter]:
-        """Attach an external compute adapter to an owner's canonical strategy."""
-        session = self._session()
-        try:
-            strategy = session.execute(
-                select(Strategy).where(
-                    Strategy.id == strategy_id, Strategy.owner_id == owner_id
-                )
-            ).scalar_one_or_none()
-            if strategy is None:
-                session.rollback()
-                return None
-            existing = session.execute(
-                select(ExternalStrategyAdapter).where(
-                    ExternalStrategyAdapter.strategy_id == strategy_id
-                )
-            ).scalar_one_or_none()
-            if existing is not None:
-                existing.config_json = dict(config)
-                session.commit()
-                return existing
-            row = ExternalStrategyAdapter(
-                id=f"ext_{strategy_id}",
-                strategy_id=strategy_id,
-                status="active",
-                config_json=dict(config),
-                created_by=created_by,
-            )
-            session.add(row)
-            session.commit()
-            return row
-        except Exception:
-            session.rollback()
-            raise
-        finally:
-            session.close()
-
     def create_external_strategy(
         self,
         *,

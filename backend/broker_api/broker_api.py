@@ -1,20 +1,15 @@
 import asyncio
-import calendar
-import csv
-import json
 import logging
 import os
 import re
 import uuid
-from datetime import date, datetime, timedelta
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from datetime import datetime, timedelta
+from typing import Any, Callable, Dict, List, Optional
 
 import httpx
 import psycopg2
 import pytz
-import requests
-from dotenv import load_dotenv
-from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Query, Request, Response
+from fastapi import Depends, HTTPException, Request, Response
 from kiteconnect import KiteConnect
 from psycopg2.extras import execute_values
 from pydantic import BaseModel
@@ -26,16 +21,13 @@ from sqlalchemy import (
     Date,
     DateTime,
     Float,
-    ForeignKey,
     Integer,
-    MetaData,
-    Numeric,
     String,
     create_engine,
 )
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import Session, relationship, sessionmaker
+from sqlalchemy.orm import Session, sessionmaker
 
 from backend.app.auth import require_app_user
 from backend.app.database import database
@@ -82,66 +74,6 @@ async def send_ntfy_notification(message: str, title: str = "Kite App Notificati
     except Exception as e:
         logger.error(f"ntfy notification failed (unexpected error): {e}")
 
-# Global state for historical data update progress
-historical_data_update_progress = {
-    "status": "idle", # "idle", "in_progress", "completed", "failed"
-    "total_instruments": 0,
-    "processed_instruments": 0,
-    "current_instrument_symbol": "",
-    "start_time": None,
-    "end_time": None,
-    "error": None,
-}
-
-from backend.broker_api.session.kite_auth import API_KEY
-
-
-
-# Load environment variables
-load_dotenv()
-
-# API router
-router = APIRouter()
-
-# Pydantic request models
-class TickerRequest(BaseModel):
-    symbol: str
-
-class InstrumentsRequest(BaseModel):
-    instruments: List[str]
-
-
-class OHLCResponseData(BaseModel):
-    instrument_token: int
-    last_price: float
-    open: float
-    high: float
-    low: float
-    previous_close: float
-    volume: Optional[int] = None
-    net_change: Optional[float] = None
-    net_change_percent: Optional[float] = None
-    close: Optional[float] = None
-
-
-class OHLCResponse(BaseModel):
-    status: str = "success"
-    data: Dict[str, OHLCResponseData]
-
-
-class PortfolioSnapshotCreate(BaseModel):
-    strategy_name: str
-    symbol: str
-    quantity: int
-    purchase_price: float # Use float for Pydantic, will be converted to Numeric for SQLAlchemy
-    total_value: float # Use float for Pydantic, will be converted to Numeric for SQLAlchemy
-
-    class Config:
-        orm_mode = True # Enable ORM mode for Pydantic
-
-
-
-
 # ───────── DATABASE SETUP ─────────
 DATABASE_URL = resolve_database_url()
 
@@ -149,7 +81,6 @@ DATABASE_URL = resolve_database_url()
 engine       = create_engine(DATABASE_URL, pool_pre_ping=True)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base         = declarative_base()
-metadata     = MetaData()
 
 # module-level session storage
 sessions: Dict[str, str] = {}
@@ -171,52 +102,6 @@ def run_headless_login_and_persist_system_token(db: Session) -> str:
     return fp
 
 
-class Ticker(Base):
-    __tablename__ = "tickers"
-    id           = Column(Integer, primary_key=True)
-    symbol       = Column(String(10), unique=True, nullable=False)
-    company_name = Column(String(50))
-    sector       = Column(String(50))
-    kite_symbol = Column(String(50), unique=True, nullable=False)  # mimicking symbol constraints
-    stock_data   = relationship("StockData", back_populates="ticker")
-
-class StockData(Base):
-    __tablename__ = "historical_stock_data"
-    ticker_id = Column(Integer, ForeignKey("tickers.id"), primary_key=True)
-    date      = Column(Date, primary_key=True)
-    open      = Column(Float)
-    high      = Column(Float)
-    low       = Column(Float)
-    close     = Column(Float)
-    volume    = Column(BigInteger)
-    ticker    = relationship("Ticker", back_populates="stock_data")
-
-class PortfolioAllocation(Base):
-    __tablename__ = "portfolio_allocations"
-    symbol             = Column(String, primary_key=True)
-    target_weight_pct  = Column(Numeric, nullable=False)
-    allocated_funds    = Column(Numeric, nullable=False)
-    approximate_shares = Column(Integer, nullable=False)
-
-class PortfolioPosition(Base):
-    __tablename__ = "portfolio_positions"
-    symbol       = Column(String, primary_key=True)
-    shares       = Column(Integer, nullable=False)
-    avg_price    = Column(Numeric, nullable=False)
-    last_updated = Column(DateTime, nullable=False)
-
-class OrderHistory(Base):
-    __tablename__ = "order_history"
-    order_id       = Column(Integer, primary_key=True, autoincrement=True)
-    symbol         = Column(String, nullable=False)
-    side           = Column(String, nullable=False)
-    qty            = Column(Integer, nullable=False)
-    price          = Column(Numeric, nullable=False)
-    order_tag      = Column(String, nullable=False)
-    placed_at      = Column(DateTime, nullable=False)
-    pnl_pct        = Column(Numeric, nullable=True)
-    pnl_annual_pct = Column(Numeric, nullable=True)
-
 # ───────── ORM MODEL FOR INSTRUMENTS ─────────
 class KiteInstrument(Base):
     __tablename__ = "kite_instruments"
@@ -237,73 +122,7 @@ class KiteInstrument(Base):
     last_updated = Column(DateTime, default=datetime.utcnow)
 
 
-class KiteIndex(Base):
-    __tablename__ = "kite_indices"
-    instrument_token = Column(BigInteger, primary_key=True)
-    exchange_token = Column(BigInteger)
-    tradingsymbol = Column(String, index=True)
-    name = Column(String)
-    last_price = Column(Float)
-    expiry = Column(Date)
-    strike = Column(Float)
-    tick_size = Column(Float)
-    lot_size = Column(Integer)
-    instrument_type = Column(String, index=True)
-    segment = Column(String, index=True)
-    exchange = Column(String, index=True)
-    last_updated = Column(DateTime, default=datetime.utcnow)
 
-class KiteIndexHistoricalData(Base):
-    __tablename__ = "kite_indices_historical_data"
-    instrument_token = Column(BigInteger, ForeignKey("kite_indices.instrument_token", ondelete="CASCADE"), primary_key=True)
-    timestamp = Column(DateTime(timezone=True), primary_key=True)
-    interval = Column(String(10), primary_key=True)
-    open = Column(Float, nullable=False)
-    high = Column(Float, nullable=False)
-    low = Column(Float, nullable=False)
-    close = Column(Float, nullable=False)
-    volume = Column(BigInteger, nullable=False)
-    oi = Column(BigInteger)
-
-
-class PortfolioSnapshot(Base):
-    __tablename__ = "portfolio_snapshots"
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    timestamp = Column(DateTime, default=datetime.utcnow, nullable=False)
-    strategy_name = Column(String, nullable=False)
-    symbol = Column(String, nullable=False)
-    quantity = Column(Integer, nullable=False)
-    purchase_price = Column(Numeric, nullable=False)
-    total_value = Column(Numeric, nullable=False)
-
-class PortfolioHistory(Base):
-    __tablename__ = "portfolio_history"
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    timestamp = Column(DateTime, default=datetime.utcnow, nullable=False)
-    strategy_name = Column(String, nullable=False)
-    total_capital = Column(Numeric, nullable=False)
-    total_value = Column(Numeric, nullable=False)
-    profit_loss = Column(Numeric, nullable=False)
-    percentage_change = Column(Numeric, nullable=False)
-
-# ───────── FASTAPI SETUP ─────────
-
-
-
-@router.on_event("startup")
-async def _startup():
-    try:
-        KiteSession.__table__.create(bind=engine, checkfirst=True)
-    except Exception as e:
-        logger.error(f"Failed to ensure KiteSession table: {e}", exc_info=True)
-
-    await database.connect()
-    
-    # Daily instruments update scheduling is managed by main; no internal scheduler here
-
-@router.on_event("shutdown")
-async def _shutdown():
-    await database.disconnect()
 
 def get_db() -> Session:
     """
@@ -321,7 +140,6 @@ def get_psql_conn():
     """
     url = make_url(DATABASE_URL).set(drivername="postgresql")
     return psycopg2.connect(url.render_as_string(hide_password=False))
-MEILI_INSTRUMENT_MARKET_DATE_SQL = "(CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::date"
 
 KITE_INSTRUMENT_IMPORT_EXCHANGES = ["NSE", "NFO", "BSE", "BFO", "CDS", "BCD", "MCX"]
 
@@ -439,7 +257,6 @@ def _sync_instruments(refresh_from_broker: bool, backfill_only_nulls: bool) -> D
 ######kite
 
 # ─────────── Login endpoint ───────────
-@router.post("/login_kite")
 def headless_login(request: Request, response: Response, db: Session = Depends(get_db)):
     require_app_user(request)
     try:
@@ -485,7 +302,6 @@ def headless_login(request: Request, response: Response, db: Session = Depends(g
 
 
 # ─────────── Logout endpoint ───────────
-@router.post("/logout_kite")
 def logout(response: Response, request: Request, db: Session = Depends(get_db)):
     require_app_user(request)
     sid = request.cookies.get("kite_session_id")
@@ -503,7 +319,6 @@ def logout(response: Response, request: Request, db: Session = Depends(get_db)):
 
 
 
-@router.get("/profile_kite")
 def profile(request: Request, db: Session = Depends(get_db)):
     require_app_user(request)
     try:
@@ -518,11 +333,9 @@ def profile(request: Request, db: Session = Depends(get_db)):
     return kite.profile()
 
 
-@router.get("/holdings_kite")
 def holdings(kite: KiteConnect = Depends(get_kite)):
     return kite.holdings()
 
-@router.get("/margins")
 def get_margins(kite: KiteConnect = Depends(get_kite)):
     try:
         margins = kite.margins()
@@ -546,77 +359,6 @@ def get_margins(kite: KiteConnect = Depends(get_kite)):
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
-@router.post("/ltp")
-def get_ltp(request: InstrumentsRequest, kite: KiteConnect = Depends(get_kite)):
-    """
-    Retrieve last price for a list of instruments.
-    Instruments are in the format of `exchange:tradingsymbol`. For example NSE:INFY
-    """
-    try:
-        # The kite.ltp method expects a list of instrument strings
-        ltp_data = kite.ltp(request.instruments)
-        return ltp_data
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to retrieve LTP: {str(e)}")
-
-
-@router.get("/quote/ohlc", response_model=OHLCResponse, summary="Get OHLC and LTP for multiple instruments")
-def get_ohlc(
-    i: List[str] = Query(..., description="Instrument identifier in the format EXCHANGE:TRADINGSYMBOL"),
-    kite: KiteConnect = Depends(get_kite),
-):
-    """
-    Retrieves OHLC (previous day's close) and last traded price for up to 1000 instruments.
-    """
-    instruments = sorted(list(set(i)))
-    count = len(instruments)
-    if not (1 <= count <= 1000):
-        raise HTTPException(
-            status_code=400,
-            detail={"status": "error", "message": "Number of instruments must be between 1 and 1000."},
-        )
-
-    try:
-        ohlc_data = kite.quote(instruments)
-        
-        response_data = {}
-        for instrument, data in ohlc_data.items():
-            try:
-                # Ensure all required fields are present
-                if "instrument_token" in data and "last_price" in data and "ohlc" in data and "open" in data["ohlc"] and "high" in data["ohlc"] and "low" in data["ohlc"] and "close" in data["ohlc"]:
-                    last_price = data["last_price"]
-                    previous_close = data["ohlc"]["close"]
-                    net_change = last_price - previous_close
-                    net_change_percent = (net_change / previous_close * 100) if previous_close != 0 else 0
-                    
-                    response_data[instrument] = {
-                        "instrument_token": data["instrument_token"],
-                        "last_price": last_price,
-                        "open": data["ohlc"]["open"],
-                        "high": data["ohlc"]["high"],
-                        "low": data["ohlc"]["low"],
-                        "previous_close": previous_close,
-                        "volume": data.get("volume", 0),
-                        "net_change": round(net_change, 2),
-                        "net_change_percent": round(net_change_percent, 2),
-                        "close": last_price,
-                    }
-            except (KeyError, TypeError):
-                # Skip instruments with missing data
-                continue
-        
-        return {"status": "success", "data": response_data}
-
-    except Exception as e:
-        logger.error(f"Upstream Kite OHLC request failed: {e}", exc_info=True)
-        raise HTTPException(
-            status_code=502,
-            detail={"status": "error", "message": f"Upstream error: {str(e)}"},
-        )
-
-
-
- 
  # ─────────── Instruments import functionality ───────────
 def batch_upsert_instruments(records: list, batch_size: int = 1000):
     """Batch upsert instruments using psycopg2 for performance"""
@@ -821,228 +563,6 @@ def _parse_and_backfill_underlying(session: Session, only_nulls: bool = True) ->
         logger.error(f"Error during underlying and option_type backfill: {e}", exc_info=True)
         raise e # Re-raise to be handled by the calling endpoint
 
-async def sql_fallback_fuzzy_search(query: str, limit: int = 50, parsed: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
-    """
-    SQL-based fuzzy search using structured predicates if provided.
-    Also applies LIKE on name/tradingsymbol as a safety net.
-    """
-    if not (query or "").strip():
-        return []
-
-    params = {"limit": limit}
-    # Safety net LIKEs
-    base_like = ["(tradingsymbol ILIKE :contains OR name ILIKE :contains)"]
-    params["contains"] = f"%{query}%"
-
-    where_conditions = list(base_like)
-
-    if parsed:
-        if parsed.get("underlying"):
-            where_conditions.append("underlying = :underlying")
-            params["underlying"] = parsed["underlying"]
-        if parsed.get("option_type"):
-            where_conditions.append("option_type = :option_type")
-            params["option_type"] = parsed["option_type"]
-        if parsed.get("instrument_type"):
-            where_conditions.append("instrument_type = :instrument_type")
-            params["instrument_type"] = parsed["instrument_type"]
-        if parsed.get("exchange"):
-            where_conditions.append("exchange = :exchange")
-            params["exchange"] = parsed["exchange"]
-        if parsed.get("strike") is not None:
-            where_conditions.append("strike = :strike")
-            params["strike"] = parsed["strike"]
-        if parsed.get("expiry_date"):
-            where_conditions.append("expiry = :expiry_date")
-            params["expiry_date"] = parsed["expiry_date"]
-        elif parsed.get("expiry_year") and parsed.get("expiry_month"):
-            start, end = month_window(parsed["expiry_year"], parsed["expiry_month"])
-            where_conditions.append("expiry >= :start_date AND expiry < :end_date")
-            params["start_date"] = start
-            params["end_date"] = end
-
-    where_clause = " AND ".join(where_conditions)
-
-    sql = f"""
-        SELECT
-            instrument_token, exchange_token, tradingsymbol, name, last_price,
-            expiry, strike, tick_size, lot_size, instrument_type, segment,
-            exchange, underlying, option_type
-        FROM (
-          SELECT
-            broker_token AS instrument_token,
-            broker_exchange_token AS exchange_token,
-            tradingsymbol,
-            name,
-            NULL::DOUBLE PRECISION AS last_price,
-            expiry,
-            strike,
-            tick_size,
-            lot_size,
-            instrument_type,
-            segment,
-            exchange,
-            underlying,
-            option_type
-          FROM public.instrument_catalog_published_v
-          WHERE broker = 'kite'
-            AND lifecycle_status = 'active'
-            AND broker_token IS NOT NULL
-        ) AS instruments_search_v
-        WHERE {where_clause}
-        ORDER BY
-            CASE
-                WHEN tradingsymbol ILIKE :exact_q THEN 1
-                WHEN tradingsymbol ILIKE :prefix_q THEN 2
-                ELSE 3
-            END,
-            expiry,
-            strike
-        LIMIT :limit
-    """
-    params["exact_q"] = query
-    params["prefix_q"] = f"{query}%"
-
-    rows = await database.fetch_all(sql, params)
-    return [dict(row) for row in rows]
-
-async def sql_fallback_plain(query: str, limit: int = 50) -> List[Dict[str, Any]]:
-    """
-    Plain SQL fallback for zero-hit Meili responses on unstructured queries.
-    - Prefix match on tradingsymbol OR contains match on name.
-    - Order by LENGTH(tradingsymbol) ASC to prioritize tight symbol matches.
-    """
-    q_text = (query or "").strip()
-    if not q_text:
-        return []
-
-    params = {
-        "limit": limit,
-        "prefix": f"{q_text}%",
-        "contains": f"%{q_text}%"
-    }
-
-    sql = """
-        SELECT
-            instrument_token, exchange_token, tradingsymbol, name, last_price,
-            expiry, strike, tick_size, lot_size, instrument_type, segment,
-            exchange, underlying, option_type
-        FROM (
-          SELECT
-            broker_token AS instrument_token,
-            broker_exchange_token AS exchange_token,
-            tradingsymbol,
-            name,
-            NULL::DOUBLE PRECISION AS last_price,
-            expiry,
-            strike,
-            tick_size,
-            lot_size,
-            instrument_type,
-            segment,
-            exchange,
-            underlying,
-            option_type
-          FROM public.instrument_catalog_published_v
-          WHERE broker = 'kite'
-            AND lifecycle_status = 'active'
-            AND broker_token IS NOT NULL
-        ) AS instruments_search_v
-        WHERE tradingsymbol ILIKE :prefix OR name ILIKE :contains
-        ORDER BY LENGTH(tradingsymbol) ASC
-        LIMIT :limit
-    """
-    rows = await database.fetch_all(sql, params)
-    return [dict(r) for r in rows]
-
-
-async def get_anchor_price_for_underlying(underlying_symbol: str) -> Optional[float]:
-    """
-    For major indices, fetches the last traded price (LTP) to use as an anchor for strike sorting.
-    Uses the system KiteConnect session. Returns None on any failure.
-    """
-    if not underlying_symbol:
-        return None
-
-    index_map = {
-        "NIFTY": ("NSE", "NIFTY 50"),
-        "BANKNIFTY": ("NSE", "NIFTY BANK"),
-        "FINNIFTY": ("NSE", "NIFTY FIN SERVICE"),
-        "MIDCPNIFTY": ("NSE", "NIFTY MID SELECT"),
-        "SENSEX": ("BSE", "SENSEX"),
-        "BANKEX": ("BSE", "BANKEX"),
-    }
-    
-    index_mapping = index_map.get(underlying_symbol.upper())
-    if not index_mapping:
-        return None
-    index_exchange, index_tradingsymbol = index_mapping
-
-    db = None
-    try:
-        db = SessionLocal()
-        access_token = get_system_access_token(db)
-        if not access_token:
-            logger.warning(f"No system access token found for LTP fetch of {underlying_symbol}")
-            return None
-
-        kite = build_kite_client(access_token, session_id="system")
-        
-        # Set a short timeout to avoid blocking the search request for too long
-        kite.set_timeout(5)
-
-        instrument = f"{index_exchange}:{index_tradingsymbol}"
-        ltp_data = kite.ltp([instrument])
-        
-        if ltp_data and instrument in ltp_data and "last_price" in ltp_data[instrument]:
-            price = ltp_data[instrument]["last_price"]
-            logger.info(f"Fetched anchor price for {underlying_symbol}: {price}")
-            return float(price)
-        else:
-            logger.warning(f"LTP data not found for {instrument}")
-            return None
-    except Exception as e:
-        logger.error(f"Failed to fetch anchor price for {underlying_symbol}: {e}", exc_info=True)
-        return None
-    finally:
-        if db:
-            db.close()
-
-
-class SyncAndReindexRequest(BaseModel):
-    refresh_from_broker: bool = True
-    backfill_only_nulls: bool = True
-    reindex: bool = True  # DEPRECATED: Meilisearch removed
-
-
-@router.post("/instruments/sync-and-reindex")
-async def sync_and_reindex_instruments(
-    request: Optional[SyncAndReindexRequest] = Body(default=None),
-):
-    """Refresh the catalog and backfill underlying and option type."""
-    try:
-        request = request or SyncAndReindexRequest()
-        return await sync_and_reindex_orchestrator(
-            refresh_from_broker=request.refresh_from_broker,
-            backfill_only_nulls=request.backfill_only_nulls,
-            reindex=request.reindex,
-        )
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.exception("Error in unified instrument maintenance")
-        raise HTTPException(status_code=500, detail=f"Instrument maintenance failed: {exc}") from exc
-
-@router.get("/instruments/fuzzy-search")
-async def fuzzy_search_instruments(
-    q: Optional[str] = Query(None, alias="q"),
-    query: Optional[str] = Query(None, alias="query"),
-    limit: int = 50
-):
-    search_term = (q or query or "").strip()
-    rows = await sql_fallback_plain(search_term, limit)
-    return {"results": rows, "total": len(rows), "source": "sql"}
-
 # ─────────── Daily update functionality ───────────
 async def schedule_daily_instruments_update():
     """Schedules the daily instruments maintenance orchestrator."""
@@ -1112,597 +632,20 @@ async def update_all_instruments_daily():
                 tags=["success", "instruments"],
             )
 
-def month_window(year: int, month: int) -> tuple[date, date]:
-    """Computes the first day of a month and the first day of the next month."""
-    start_date = date(year, month, 1)
-    if month == 12:
-        end_date = date(year + 1, 1, 1)
-    else:
-        end_date = date(year, month + 1, 1)
-    return start_date, end_date
-
-def parse_fo_query(query: str) -> Dict[str, Any]:
-    """
-    Parses a user query for instruments, extracting structured intent.
-    Returns a dictionary.
-    """
-    q = re.sub(r'\s+', ' ', query).strip().upper()
-    
-    result = {
-        "underlying": None, "instrument_type": None, "option_type": None,
-        "exchange": None, "expiry_date": None, "expiry_month": None,
-        "expiry_year": None, "relative_week": None, "strike": None,
-        "approximate_strike": False, "residual": ""
-    }
-
-    if "BANK NIFTY" in q or "NIFTY BANK" in q:
-        result["underlying"] = "BANKNIFTY"
-        q = q.replace("BANK NIFTY", "").replace("NIFTY BANK", "")
-
-    tokens = q.split()
-    
-    # Month name to number mapping
-    month_map = {name.upper(): i for i, name in enumerate(calendar.month_abbr) if i}
-    
-    # Exchange hints
-    exchange_map = {exchange: exchange for exchange in KITE_INSTRUMENT_IMPORT_EXCHANGES}
-
-    # --- Extraction Logic ---
-    residual_tokens = []
-    
-    for token in tokens:
-        # Option Type
-        if token in ("CE", "PE"):
-            result["option_type"] = token
-            result["instrument_type"] = token # Infer instrument_type
-            continue
-        # Futures
-        if token in ("FUT", "FUTURE", "FUTURES"):
-            result["instrument_type"] = "FUT"
-            continue
-        # Explicit Equity token (only when user types 'EQ' or 'EQUITY')
-        if token in ("EQ", "EQUITY"):
-            result["instrument_type"] = "EQ"
-            continue
-        # Exchange
-        if token in exchange_map:
-            result["exchange"] = exchange_map[token]
-            continue
-        # Month
-        if token in month_map:
-            result["expiry_month"] = month_map[token]
-            continue
-        # Year (context-aware)
-        current_year = datetime.now().year
-        # 4-digit year
-        if re.fullmatch(r"\d{4}", token):
-            year_val = int(token)
-            # Accept if a month is already found OR it's a reasonable year
-            if result["expiry_month"] or (current_year - 5 <= year_val <= current_year + 5):
-                result["expiry_year"] = year_val
-                continue
-        # 2-digit year
-        if re.fullmatch(r"\d{2}", token):
-            year_val = 2000 + int(token)
-            # Accept only if a month is found OR it's a reasonable year
-            if result["expiry_month"] or (current_year - 5 <= year_val <= current_year + 5):
-                 if not result["expiry_year"]: # Don't overwrite a 4-digit year
-                    result["expiry_year"] = year_val
-                 continue
-        # Strike
-        if re.fullmatch(r"\d{3,}(\.\d+)?", token):
-            try:
-                result["strike"] = int(float(token))
-            except ValueError:
-                residual_tokens.append(token)
-            continue
-        
-        residual_tokens.append(token)
-
-    # Determine underlying and residual text
-    if residual_tokens:
-        # A simple heuristic: if the first token is a known underlying, use it.
-        # This can be improved with a proper entity recognition system.
-        potential_underlying = residual_tokens[0]
-        # A more robust check would involve querying a list of known underlyings.
-        # For now, we assume common ones.
-        if potential_underlying in ("NIFTY", "BANKNIFTY", "FINNIFTY", "SENSEX"):
-             if not result["underlying"]: # Don't overwrite pre-parsed underlying
-                result["underlying"] = potential_underlying
-             # If the next token is a number, it's likely part of the name, not a separate residual
-             if len(residual_tokens) > 1 and residual_tokens[1].isdigit():
-                 result["residual"] = " ".join(residual_tokens)
-             else:
-                 result["residual"] = " ".join(residual_tokens[1:])
-        else:
-             # If not a known index, assume the first token is the underlying
-             if not result["underlying"]:
-                result["underlying"] = potential_underlying
-             result["residual"] = " ".join(residual_tokens[1:])
-    
-    # If year is not specified for a month, assume current or next year
-    if result["expiry_month"] and not result["expiry_year"]:
-        today = date.today()
-        if result["expiry_month"] < today.month:
-            result["expiry_year"] = today.year + 1
-        else:
-            result["expiry_year"] = today.year
-# Do not default instrument_type to 'EQ' automatically.
-# Only set instrument_type when the user explicitly supplies an indicator (e.g., "EQ", "CE", "PE", "FUT").
-        
-    return result
-
-####KITE
-from backend.broker_api.market.historical_data import fetch_and_store_historical_data, fetch_and_store_indices_historical_data
-from backend.app.database import get_db_connection
-
-@router.post("/clear_historical_data")
-def clear_historical_data(conn = Depends(get_psql_conn)):
-    """
-    Deletes all records from the kite_historical_data table.
-    """
-    try:
-        with conn.cursor() as cur:
-            cur.execute("TRUNCATE TABLE kite_historical_data RESTART IDENTITY;")
-            conn.commit()
-        return {"message": "Successfully cleared all historical data."}
-    except Exception as e:
-        if conn:
-            conn.rollback()
-        logging.error(f"Error clearing historical data: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Error clearing historical data: {e}")
-    finally:
-        if conn:
-            conn.close()
-
-
-
-
-@router.post("/fetch_historical_data")
-async def fetch_historical_data_initial(background_tasks: BackgroundTasks, kite: KiteConnect = Depends(get_kite)):
-    """
-    Fetches historical data for all instruments in the kite_ticker_tickers table for the last 3 years.
-    """
-    conn = None
-    try:
-        conn = get_db_connection()
-        with conn.cursor() as cur:
-            cur.execute("SELECT instrument_token, tradingsymbol FROM kite_ticker_tickers")
-            instruments = [{"token": row[0], "symbol": row[1]} for row in cur.fetchall()]
-        
-        if not instruments:
-            return {"message": "No instruments found in kite_ticker_tickers table. Nothing to fetch."}
-
-        # Define the user's timezone to ensure all date operations are consistent.
-        IST = pytz.timezone('Asia/Calcutta')
-        to_date = datetime.now(IST)
-        from_date = to_date - timedelta(days=3*260)
-        
-        background_tasks.add_task(run_historical_data_fetch, kite, instruments, from_date, to_date, "day")
-        
-        logging.info(f"Started background task to fetch historical data for {len(instruments)} instruments.")
-        return {"message": f"Started fetching historical data for {len(instruments)} instruments in the background."}
-    except Exception as e:
-        logging.error(f"Error starting historical data fetch: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Error starting historical data fetch: {e}")
-    finally:
-        if conn:
-            conn.close()
-
-def run_historical_data_fetch(kite: KiteConnect, instruments: list, from_date: datetime, to_date: datetime, interval: str):
-    """
-    The actual data fetching and storing process that runs in the background.
-    """
-    conn = None
-    try:
-        conn = get_db_connection()
-        total_records = 0
-        instrument = None # Define here for use in exception logging
-        
-        # Convert datetime to date for the fetch function
-        start_date = from_date.date()
-        end_date = to_date.date()
-
-        for instrument in instruments:
-            records_fetched = fetch_and_store_historical_data(
-                kite, conn, instrument["token"], instrument["symbol"], start_date, end_date, interval
-            )
-            if records_fetched > 0:
-                # Commit after each instrument to ensure data is saved incrementally.
-                conn.commit()
-                total_records += records_fetched
-                logging.info(f"Committed {records_fetched} records for {instrument['symbol']}")
-        
-        logging.info(f"Finished initial historical data fetch. Total records committed: {total_records}.")
-    except Exception as e:
-        logging.error(f"Error during historical data fetch for instrument {instrument.get('token', 'N/A') if instrument else 'N/A'}: {e}", exc_info=True)
-        if conn:
-            conn.rollback()
-    finally:
-        if conn:
-            conn.close()
-
-
-@router.post("/update_historical_data")
-async def update_historical_data(
-    background_tasks: BackgroundTasks,
-    kite: KiteConnect = Depends(get_kite),
-    to_date: Optional[date] = Query(None, description="The end date for the data fetch in YYYY-MM-DD format. Defaults to today.")
-):
-    """
-    Updates historical data for all instruments. Fetches data from the last recorded point up to the specified `to_date`.
-    """
-    global historical_data_update_progress
-    historical_data_update_progress = {
-        "status": "in_progress",
-        "total_instruments": 0,
-        "processed_instruments": 0,
-        "current_instrument_symbol": "",
-        "start_time": datetime.now().isoformat(),
-        "end_time": None,
-        "error": None,
-    }
-
-    conn = None
-    try:
-        conn = get_db_connection()
-        with conn.cursor() as cur:
-            cur.execute("SELECT instrument_token, tradingsymbol FROM kite_ticker_tickers")
-            instruments = [{"token": row[0], "symbol": row[1]} for row in cur.fetchall()]
-        
-        if not instruments:
-            historical_data_update_progress.update({
-                "status": "completed",
-                "end_time": datetime.now().isoformat(),
-                "error": "No instruments found in kite_ticker_tickers table. Nothing to update."
-            })
-            return {"message": "No instruments found in kite_ticker_tickers table. Nothing to update."}
-
-        historical_data_update_progress["total_instruments"] = len(instruments)
-
-        # Define the user's timezone
-        IST = pytz.timezone('Asia/Calcutta')
-
-        # Use the provided to_date, or default to today's date in the correct timezone.
-        end_date_val = to_date if to_date else datetime.now(IST).date()
-        
-        background_tasks.add_task(run_historical_data_update, kite, instruments, "day", end_date_val)
-        
-        logging.info(f"Started background task to update historical data for {len(instruments)} instruments.")
-        return {"message": f"Started updating historical data for {len(instruments)} instruments in the background."}
-    except Exception as e:
-        logging.error(f"Error starting historical data update: {e}", exc_info=True)
-        historical_data_update_progress.update({
-            "status": "failed",
-            "end_time": datetime.now().isoformat(),
-            "error": str(e)
-        })
-        raise HTTPException(status_code=500, detail=f"Error starting historical data update: {e}")
-    finally:
-        if conn:
-            conn.close()
-
-def run_historical_data_update(kite: KiteConnect, instruments: list, interval: str, to_date: date):
-    """
-    The actual data updating process that runs in the background.
-    """
-    global historical_data_update_progress
-    conn = None
-    try:
-        conn = get_db_connection()
-        total_records = 0
-        
-        instrument = None # Define here for use in exception logging
-        for i, instrument in enumerate(instruments, 1):
-            historical_data_update_progress.update({
-                "processed_instruments": i,
-                "current_instrument_symbol": instrument['symbol']
-            })
-            logging.info(f"Processing instrument {i}/{len(instruments)}: {instrument['symbol']} ({instrument['token']})")
-            
-            with conn.cursor() as cur:
-                cur.execute(
-                    """SELECT MAX("timestamp") FROM kite_historical_data WHERE instrument_token = %s AND interval = %s""",
-                    (instrument["token"], interval)
-                )
-                last_timestamp = cur.fetchone()[0]
-            
-            if last_timestamp:
-                # Fetch from the day after the last recorded timestamp to get only new data
-                from_date = last_timestamp.date() + timedelta(days=1)
-                logging.info(f"Last record for {instrument['symbol']} ({instrument['token']}) is on {last_timestamp.date()}. Fetching new data from {from_date}.")
-            else:
-                # If no data exists, fetch for the last 3 years.
-                from_date = to_date - timedelta(days=3*260) # Approx 3 years of trading days
-                logging.info(f"No existing data for {instrument['symbol']} ({instrument['token']}). Fetching last 3 years from {from_date}.")
-
-            if from_date <= to_date:
-                logging.info(f"Date range valid for {instrument['symbol']}: {from_date} to {to_date}")
-                records_fetched = fetch_and_store_historical_data(
-                    kite, conn, instrument["token"], instrument["symbol"], from_date, to_date, interval
-                )
-                if records_fetched > 0:
-                    # Commit after each instrument to ensure data is saved incrementally.
-                    conn.commit()
-                    total_records += records_fetched
-                    logging.info(f"Successfully committed {records_fetched} new records for {instrument['symbol']}")
-                else:
-                    logging.info(f"No new records to commit for {instrument['symbol']}")
-            else:
-                logging.info(f"Data for {instrument['symbol']} ({instrument['token']}) is already up to date (from_date {from_date} > to_date {to_date}).")
-
-        historical_data_update_progress.update({
-            "status": "completed",
-            "end_time": datetime.now().isoformat(),
-            "processed_instruments": len(instruments)
-        })
-        logging.info(f"Finished historical data update. Total new records committed: {total_records}.")
-    except Exception as e:
-        logging.error(f"Error during historical data update for instrument {instrument.get('token', 'N/A') if instrument else 'N/A'}: {e}", exc_info=True)
-        historical_data_update_progress.update({
-            "status": "failed",
-            "end_time": datetime.now().isoformat(),
-            "error": str(e)
-        })
-        if conn:
-            conn.rollback()
-    finally:
-        if conn:
-            conn.close()
-
-@router.get("/historical_data_progress")
-async def get_historical_data_progress():
-    """
-    Returns the current progress of the historical data update.
-    """
-    global historical_data_update_progress
-    return historical_data_update_progress
-
-
-
-
-@router.post("/update_indices_from_instruments")
-async def update_indices_from_instruments():
-    """
-    Updates the legacy kite_indices cache from the active published catalog.
-    """
-    try:
-        # First, clear the existing indices to ensure the table is fresh
-        delete_query = "TRUNCATE TABLE kite_indices RESTART IDENTITY CASCADE;"
-        await database.execute(delete_query)
-
-        # Now, select and insert the indices from the instruments table
-        insert_query = """
-            INSERT INTO kite_indices (
-                instrument_token, exchange_token, tradingsymbol, name, last_price,
-                expiry, strike, tick_size, lot_size, instrument_type, segment, exchange, last_updated
-            )
-            SELECT
-                broker_token, broker_exchange_token, tradingsymbol, name,
-                NULL AS last_price, expiry, strike, tick_size, lot_size,
-                instrument_type, segment, exchange, NOW()
-            FROM
-                public.instrument_catalog_published_v
-            WHERE
-                broker = 'kite'
-                AND lifecycle_status = 'active'
-                AND broker_token IS NOT NULL
-                AND segment = 'INDICES'
-        """
-        await database.execute(insert_query)
-
-        return {"message": "Successfully updated the indices table."}
-    except Exception as e:
-        logging.error(f"Error updating indices table: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Error updating indices table: {e}")
-
-
-@router.post("/fetch_indices_historical_data")
-async def fetch_indices_historical_data(background_tasks: BackgroundTasks, kite: KiteConnect = Depends(get_kite)):
-    """
-    Fetches historical data for all indices in the kite_indices table for the last 5 years.
-    """
-    conn = None
-    try:
-        conn = get_db_connection()
-        with conn.cursor() as cur:
-            cur.execute("SELECT instrument_token, tradingsymbol FROM kite_indices")
-            instruments = [{"token": row[0], "symbol": row[1]} for row in cur.fetchall()]
-        
-        if not instruments:
-            return {"message": "No instruments found in kite_indices table. Nothing to fetch."}
-
-        IST = pytz.timezone('Asia/Calcutta')
-        to_date = datetime.now(IST)
-        from_date = to_date - timedelta(days=5*365)
-        
-        background_tasks.add_task(run_historical_data_fetch_indices, kite, instruments, from_date, to_date, "day")
-        
-        logging.info(f"Started background task to fetch historical data for {len(instruments)} indices.")
-        return {"message": f"Started fetching historical data for {len(instruments)} indices in the background."}
-    except Exception as e:
-        logging.error(f"Error starting historical data fetch for indices: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Error starting historical data fetch for indices: {e}")
-    finally:
-        if conn:
-            conn.close()
-
-def run_historical_data_fetch_indices(kite: KiteConnect, instruments: list, from_date: datetime, to_date: datetime, interval: str):
-    """
-    The actual data fetching and storing process for indices that runs in the background.
-    """
-    conn = None
-    try:
-        conn = get_db_connection()
-        total_records = 0
-        instrument = None
-        
-        start_date = from_date.date()
-        end_date = to_date.date()
-        logging.info(f"[IMPORTANT] Indices historical fetch: instruments={len(instruments)}, date_range={start_date}..{end_date}, interval={interval}")
-
-        for instrument in instruments:
-            records_fetched = fetch_and_store_indices_historical_data(
-                kite, conn, instrument["token"], instrument["symbol"], start_date, end_date, interval
-            )
-            if records_fetched > 0:
-                conn.commit()
-                total_records += records_fetched
-                logging.info(f"Committed {records_fetched} records for index {instrument['symbol']}")
-        
-        logging.info(f"Finished initial historical data fetch for indices. Total records committed: {total_records}.")
-    except Exception as e:
-        logging.error(f"Error during historical data fetch for index {instrument.get('token', 'N/A') if instrument else 'N/A'}: {e}", exc_info=True)
-        if conn:
-            conn.rollback()
-    finally:
-        if conn:
-            conn.close()
-
-@router.post("/update_indices_historical_data")
-async def update_indices_historical_data(
-    background_tasks: BackgroundTasks,
-    kite: KiteConnect = Depends(get_kite),
-    to_date: Optional[date] = Query(None, description="The end date for the data fetch in YYYY-MM-DD format. Defaults to today.")
-):
-    """
-    Updates historical data for all indices. Fetches data from the last recorded point up to the specified `to_date`.
-    """
-    conn = None
-    try:
-        conn = get_db_connection()
-        with conn.cursor() as cur:
-            cur.execute("SELECT instrument_token, tradingsymbol FROM kite_indices")
-            instruments = [{"token": row[0], "symbol": row[1]} for row in cur.fetchall()]
-        
-        if not instruments:
-            return {"message": "No instruments found in kite_indices table. Nothing to update."}
-
-        IST = pytz.timezone('Asia/Calcutta')
-        end_date_val = to_date if to_date else datetime.now(IST).date()
-        
-        background_tasks.add_task(run_historical_data_update_indices, kite, instruments, "day", end_date_val)
-        
-        logging.info(f"Started background task to update historical data for {len(instruments)} indices.")
-        return {"message": f"Started updating historical data for {len(instruments)} indices in the background."}
-    except Exception as e:
-        logging.error(f"Error starting historical data update for indices: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Error starting historical data update for indices: {e}")
-    finally:
-        if conn:
-            conn.close()
-
-def run_historical_data_update_indices(kite: KiteConnect, instruments: list, interval: str, to_date: date):
-    """
-    The actual data updating process for indices that runs in the background.
-    """
-    conn = None
-    try:
-        conn = get_db_connection()
-        total_records = 0
-
-        logging.info(f"[IMPORTANT] Indices historical update: instruments={len(instruments)}, interval={interval}, to_date={to_date}")
-
-        instrument = None
-        for i, instrument in enumerate(instruments, 1):
-            logging.info(f"Processing index {i}/{len(instruments)}: {instrument['symbol']} ({instrument['token']})")
-            
-            with conn.cursor() as cur:
-                cur.execute(
-                    """SELECT MAX("timestamp") FROM kite_indices_historical_data WHERE instrument_token = %s AND interval = %s""",
-                    (instrument["token"], interval)
-                )
-                last_timestamp = cur.fetchone()[0]
-            
-            if last_timestamp:
-                from_date = last_timestamp.date() + timedelta(days=1)
-                logging.info(f"Last record for index {instrument['symbol']} is on {last_timestamp.date()}. Fetching new data from {from_date}.")
-            else:
-                from_date = to_date - timedelta(days=5*365)
-                logging.info(f"No existing data for index {instrument['symbol']}. Fetching last 5 years from {from_date}.")
-
-            if from_date <= to_date:
-                records_fetched = fetch_and_store_indices_historical_data(
-                    kite, conn, instrument["token"], instrument["symbol"], from_date, to_date, interval
-                )
-                if records_fetched > 0:
-                    conn.commit()
-                    total_records += records_fetched
-                    logging.info(f"Successfully committed {records_fetched} new records for index {instrument['symbol']}")
-                else:
-                    logging.info(f"No new records to commit for index {instrument['symbol']}")
-            else:
-                logging.info(f"Data for index {instrument['symbol']} is already up to date.")
-
-        logging.info(f"Finished historical data update for indices. Total new records committed: {total_records}.")
-    except Exception as e:
-        logging.error(f"Error during historical data update for index {instrument.get('token', 'N/A') if instrument else 'N/A'}: {e}", exc_info=True)
-        if conn:
-            conn.rollback()
-    finally:
-        if conn:
-            conn.close()
-
-
-
-# ───────── Alerts (Kite Alerts) ─────────
-
-
-# ─────────── Instruments helpers for Alerts UI ───────────
-
-from pydantic import BaseModel as _BM
-from typing import Optional as _Opt, List as _List, Dict as _Dict, Any as _Any
-
-@router.get("/instruments/top-defaults")
-async def instruments_top_defaults():
-    """
-    Curated Top defaults for instrument picker.
-    Defaults cover the six supported NSE/BSE option-chain indices.
-    Returns minimal fields required by the picker.
-    """
-    names = [
-        "NIFTY 50",
-        "NIFTY BANK",
-        "NIFTY FIN SERVICE",
-        "NIFTY MID SELECT",
-        "SENSEX",
-        "BANKEX",
-    ]
-
-    ph = ", ".join([f":symbol{i}" for i in range(len(names))])
-    params = {}
-    for i, n in enumerate(names):
-        params[f"symbol{i}"] = n
-
-    sql = f"""
-    SELECT broker_token AS instrument_token, tradingsymbol, name, exchange,
-           instrument_type, segment
-    FROM public.instrument_catalog_published_v
-    WHERE broker = 'kite'
-      AND lifecycle_status = 'active'
-      AND broker_token IS NOT NULL
-      AND segment = 'INDICES'
-      AND tradingsymbol IN ({ph})
-    ORDER BY tradingsymbol
-    """
-    rows = await database.fetch_all(sql, params)
-    return {"data": [dict(r) for r in rows]}
-
-class ResolveItem(_BM):
-    exchange: _Opt[str] = None
+class ResolveItem(BaseModel):
+    exchange: Optional[str] = None
     tradingsymbol: str
 
-class ResolveRequest(_BM):
-    items: _List[ResolveItem]
+class ResolveRequest(BaseModel):
+    items: List[ResolveItem]
 
-@router.post("/instruments/resolve")
 async def instruments_resolve(req: ResolveRequest):
     """
     Resolve {exchange, tradingsymbol} pairs against the active published catalog.
     If exchange is 'INDICES' or missing, restrict resolution to index rows.
     Response: { data: [ {found: bool, instrument?} ] }
     """
-    out: _List[_Dict[str, _Any]] = []
+    out: List[Dict[str, Any]] = []
     for item in req.items:
         ex = (item.exchange or "").strip().upper()
         ts = item.tradingsymbol.strip()

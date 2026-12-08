@@ -19,7 +19,6 @@ if "broker_api.broker_api" not in sys.modules:
     broker_api_stub.get_margins = lambda *args, **kwargs: {"ok": True}
     sys.modules["broker_api.broker_api"] = broker_api_stub
 
-from backend.algo_runtime.models import AlgoInstance, AlgoLifecycleState, DependencySpec, ExecutionMode  # noqa: E402
 from backend.api.routers.auth import (  # noqa: E402
     PaperAccountResetRequest,
     PaperAccountUpsertRequest,
@@ -27,16 +26,9 @@ from backend.api.routers.auth import (  # noqa: E402
     exit_paper_strategy,
     list_paper_strategies,
     reset_paper_account,
+    runtime_status,
     upsert_paper_account,
 )
-
-
-class _FakeAlgoRepository:
-    def __init__(self, instances):
-        self.instances = list(instances)
-
-    async def list_active_instances(self):
-        return list(self.instances)
 
 
 class _FakePaperRuntimeService:
@@ -69,69 +61,44 @@ class _FakePaperMarketEngine:
     async def sync_subscriptions(self):
         self.sync_calls += 1
 
+    def status(self):
+        return {"status": "running"}
+
 
 class AuthPaperPolicyTests(unittest.IsolatedAsyncioTestCase):
-    async def test_reset_blocked_when_active_paper_instance_uses_scope(self):
-        paper_service = _FakePaperRuntimeService()
-        active_instances = [
-            AlgoInstance(
-                instance_id="paper-1",
-                algo_type="demo",
-                status=AlgoLifecycleState.ENABLED,
-                execution_mode=ExecutionMode.PAPER,
-                dependency_spec=DependencySpec(account_scope="kite:paper-a"),
-            ),
-            AlgoInstance(
-                instance_id="live-1",
-                algo_type="demo",
-                status=AlgoLifecycleState.ENABLED,
-                execution_mode=ExecutionMode.LIVE,
-                dependency_spec=DependencySpec(account_scope="kite:paper-a"),
-            ),
-        ]
+    async def test_runtime_status_keeps_paper_fields_without_an_evaluator(self):
         request = SimpleNamespace(
             app=SimpleNamespace(
                 state=SimpleNamespace(
-                    paper_runtime_service=paper_service,
-                    algo_runtime_service=SimpleNamespace(kernel=SimpleNamespace(repository=_FakeAlgoRepository(active_instances))),
-                    paper_market_engine=None,
+                    paper_runtime_service=_FakePaperRuntimeService(),
+                    paper_market_engine=_FakePaperMarketEngine(),
                 )
             )
         )
 
-        with patch("api.routers.auth.require_app_user", return_value=SimpleNamespace(username="admin", role="admin")):
-            with self.assertRaises(HTTPException) as ctx:
-                await reset_paper_account(request, "kite:paper-a", PaperAccountResetRequest(starting_balance=250000, force=False))
+        with patch("backend.api.routers.auth.require_app_user"):
+            status = await runtime_status(request)
 
-        self.assertEqual(ctx.exception.status_code, 409)
-        self.assertEqual(ctx.exception.detail["account_scope"], "kite:paper-a")
-        self.assertEqual(ctx.exception.detail["active_instance_ids"], ["paper-1"])
-        self.assertEqual(paper_service.reset_calls, [])
+        self.assertIsNone(status["algo_runtime"])
+        self.assertEqual(
+            status["paper_runtime"],
+            {"available": True, "market_engine": {"status": "running"}},
+        )
 
-    async def test_reset_allows_force_even_with_active_paper_instance(self):
+    async def test_reset_succeeds_without_an_evaluator_and_syncs_subscriptions(self):
         paper_service = _FakePaperRuntimeService()
         market_engine = _FakePaperMarketEngine()
-        active_instances = [
-            AlgoInstance(
-                instance_id="paper-1",
-                algo_type="demo",
-                status=AlgoLifecycleState.RUNNING,
-                execution_mode=ExecutionMode.PAPER,
-                dependency_spec=DependencySpec(account_scope="kite:paper-a"),
-            )
-        ]
         request = SimpleNamespace(
             app=SimpleNamespace(
                 state=SimpleNamespace(
                     paper_runtime_service=paper_service,
-                    algo_runtime_service=SimpleNamespace(kernel=SimpleNamespace(repository=_FakeAlgoRepository(active_instances))),
                     paper_market_engine=market_engine,
                 )
             )
         )
 
-        with patch("api.routers.auth.require_app_user", return_value=SimpleNamespace(username="admin", role="admin")):
-            result = await reset_paper_account(request, "kite:paper-a", PaperAccountResetRequest(starting_balance=500000, force=True))
+        with patch("backend.api.routers.auth.require_app_user", return_value=SimpleNamespace(username="admin", role="admin")):
+            result = await reset_paper_account(request, "kite:paper-a", PaperAccountResetRequest(starting_balance=500000))
 
         self.assertEqual(result["ok"], True)
         self.assertEqual(len(paper_service.reset_calls), 1)
@@ -148,17 +115,6 @@ class AuthPaperPolicyTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(ctx.exception.status_code, 401)
         self.assertEqual(paper_service.ensure_calls, [])
-
-    async def test_reset_blocked_when_runtime_visibility_is_unavailable(self):
-        paper_service = _FakePaperRuntimeService()
-        request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(paper_runtime_service=paper_service, algo_runtime_service=None, paper_market_engine=None)))
-
-        with patch("api.routers.auth.require_app_user", return_value=SimpleNamespace(username="admin", role="admin")):
-            with self.assertRaises(HTTPException) as ctx:
-                await reset_paper_account(request, "kite:paper-a", PaperAccountResetRequest(starting_balance=250000, force=False))
-
-        self.assertEqual(ctx.exception.status_code, 503)
-        self.assertEqual(paper_service.reset_calls, [])
 
     async def test_list_paper_strategies_exposes_exit_capabilities_for_manual_and_tracked_groups(self):
         paper_service = _FakePaperRuntimeService()

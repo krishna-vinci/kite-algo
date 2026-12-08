@@ -29,10 +29,6 @@ class Product(str, Enum):
     NRML = "NRML"
     MTF = "MTF"
 
-class PositionType(str, Enum):
-    DAY = "day"
-    OVERNIGHT = "overnight"
-
 class OrderType(str, Enum):
     MARKET = "MARKET"
     LIMIT = "LIMIT"
@@ -122,25 +118,6 @@ class ModifyOrderRequest(BaseModel):
 
 class CancelOrderResponse(BaseModel):
     order_id: str
-
-class ConvertPositionRequest(BaseModel):
-    exchange: Exchange
-    tradingsymbol: str
-    transaction_type: TransactionType
-    position_type: PositionType
-    quantity: int = Field(gt=0)
-    old_product: Product
-    new_product: Product
-
-    @model_validator(mode='after')
-    def validate_conversion(self) -> 'ConvertPositionRequest':
-        if self.old_product == self.new_product:
-            raise ValueError("old_product and new_product must be different.")
-        return self
-
-class ConvertPositionResponse(BaseModel):
-    status: str = "success"
-    data: Any
 
 class Order(BaseModel):
     model_config = ConfigDict(extra="allow")
@@ -422,85 +399,3 @@ class PlaceGTTResponse(BaseModel):
 class DeleteGTTResponse(BaseModel):
     """Response after deleting a GTT"""
     trigger_id: int
-
-class PostbackPayload(BaseModel):
-    """
-    Complete Pydantic model for Kite Connect Postback API payload.
-    Matches all fields from the official Kite Connect specification.
-    """
-    model_config = ConfigDict(extra="allow")
-    
-    # User and app identification
-    user_id: str
-    app_id: int
-    checksum: str
-    placed_by: str
-    
-    # Order identification
-    order_id: str
-    exchange_order_id: Optional[str] = None
-    parent_order_id: Optional[str] = None
-    
-    # Order status
-    status: str
-    status_message: Optional[str] = None
-    status_message_raw: Optional[str] = None
-    
-    # Timestamps (stored as strings in "YYYY-MM-DD HH:MM:SS" format)
-    order_timestamp: str
-    exchange_update_timestamp: Optional[str] = None
-    exchange_timestamp: Optional[str] = None
-    
-    # Order details
-    variety: str
-    exchange: str
-    tradingsymbol: str
-    instrument_token: int
-    order_type: str
-    transaction_type: str
-    validity: str
-    validity_ttl: Optional[int] = None
-    product: str
-    
-    # Quantities
-    quantity: int
-    disclosed_quantity: int
-    
-    # Prices
-    price: float
-    trigger_price: float
-    average_price: float
-    
-    # Execution details
-    filled_quantity: int
-    pending_quantity: int
-    cancelled_quantity: int
-    unfilled_quantity: int
-    
-    # Additional fields
-    market_protection: int
-    meta: Dict[str, Any] = Field(default_factory=dict)
-    tag: Optional[str] = None
-    tags: Optional[List[str]] = None
-    guid: Optional[str] = None
-    
-    def get_event_timestamp(self) -> datetime:
-        """Parse order_timestamp string to datetime object"""
-        return datetime.strptime(self.order_timestamp, "%Y-%m-%d %H:%M:%S")
-
-class OrderEventResponse(BaseModel):
-    """Response model for a stored order event"""
-    id: str
-    order_id: str
-    user_id: str
-    status: str
-    event_timestamp: datetime
-    received_at: datetime
-    exchange: Optional[str]
-    tradingsymbol: Optional[str]
-    instrument_token: Optional[int]
-    transaction_type: Optional[str]
-    quantity: Optional[int]
-    filled_quantity: Optional[int]
-    average_price: Optional[float]
-    payload: Dict[str, Any]

@@ -129,7 +129,7 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     Postgres every 30 s (`internal/config/config.go:34-42`).
   - **No auth** on its HTTP or websocket endpoints (`internal/service/http.go:16-113`, `marketwatch_ws.go:20`).
 - **Finance-app tick fan-out: EXISTS.** `MarketDataRuntime` decodes each Redis tick once, updates its normalized
-  cache, and exposes `subscribe_ticks()` for in-process consumers; candle aggregation, algo live triggers, paper
+  cache, and exposes `subscribe_ticks()` for in-process consumers; candle aggregation, paper
   execution, operator market streams and worker quote SSE use that subscription when wired at bootstrap
   (`backend/broker_api/orders/market_runtime_client.py`, `backend/app/bootstrap.py:461-463,659-754`).
 - **Alerts tick fan-out: EXISTS.** Embedded alerts use one bounded subscription to finance-app's
@@ -144,10 +144,9 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   original accepted timestamp and count, even when other exchanges advance the published generation.
   Acceptance marks missing contracts expired or retired and keeps the rows
   (`backend/broker_api/instruments/catalog.py:436-521,581-590,758-768,1000-1010`).
-  The scheduled and manual job downloads, publishes, upserts the legacy instrument table, and backfills on
-  a worker thread. Its PostgreSQL lock spans the job through Go's cache reload acknowledgement. The API
-  returns HTTP 409 while it is running, and a cancelled caller leaves the worker to finish with its own
-  connections (`backend/broker_api/broker_api.py:318-432`).
+  The scheduled job downloads, publishes, upserts the legacy instrument table, and backfills on
+  a worker thread. Its PostgreSQL lock spans the job through Go's cache reload acknowledgement
+  (`backend/broker_api/broker_api.py`).
   After two consecutive trading days on retained data, the publisher schedules one owner alert per exchange
   per trading day, including on failed refresh attempts. Alerts require verified calendar coverage. NSE, BSE,
   NFO and BFO use NSE/CM, and MCX uses MCX/COM
@@ -182,8 +181,8 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     about 5.5 hours).
   - **Freshness limits:** 10 s at plan freeze and **5 s** before a live send (`backend/options/market/freshness.py:17-18`).
     The 5 s limit remains the session cadence ceiling, so expect occasional stale refusals when contracts are quiet.
-  - **Endpoints:** expiries, chain, mini-chain, greeks, selection/resolve, PCR, max-pain, SSE stream
-    (`market_router.py:78-160`). Worker mirrors are in `backend/options/api/worker_options_router.py:159-252`.
+  - **Endpoints:** option sessions, expiries, chain, PCR and max pain (`backend/options/api/market_router.py`).
+    Worker routes also expose mini-chain, Greeks and strike selection (`backend/options/api/worker_options_router.py`).
     Owner runtime settings are `GET/PUT /api/platform/options-settings`; each PUT is audited and applied live, and
     each session row reports its running reasons (`always_on`, `position`, `strategy`, or `recent_use`).
 - **Calendar: PARTIAL.** Covers NSE CM holidays only (`backend/broker_api/market/nse_calendar_source.py`,
@@ -196,9 +195,8 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   (`backend/broker_api/session/kite_auth.py:17-172`). There is one `system` session.
   - The app **will not boot without Kite** (`bootstrap.py:307-372,718-729`).
   - The access token is stored in plain text (`kite_session.py:24`).
-- **Kite writer: EXISTS.** `run_kite_write_action` sends place, basket legs, modify, cancel, GTT, position
-  conversion, and mutual-fund writes through the finance-app writer
-  (`backend/broker_api/orders/service.py`, `backend/broker_api/mutual_funds/kite_mutual_funds.py:173-243`).
+- **Kite writer: EXISTS.** `run_kite_write_action` sends order placement, basket legs, order updates and cancellations, and GTT writes
+  through the finance-app writer (`backend/broker_api/orders/service.py`).
   - The app holds `pg_try_advisory_lock(hashtext('kite-writer'))` on a dedicated PostgreSQL session. It starts
     serving reads while waiting for ownership, retries every 3 s, checks the session before each handoff,
     and releases it on shutdown. Lock health appears in the alert-only readiness heartbeat check
@@ -478,7 +476,6 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 - **`intent_bundle`.** EQ legs only, with no cap on leg count. **Paper only**: live refuses it with
   `LIVE_PLAN_KIND_UNSUPPORTED`.
 - **`target_weights`.** Needs a universe revision, reference prices, a capital basis and a cash buffer.
-  - The `WeightsPortfolioCompiler.compile` limits have no production caller; admission enforces the equivalents.
 - **`target_futures`.**
   - Takes whole lots, FUT only, an expiry, and a catalog lot size - or, instead of a token, a SELECTOR:
     `{underlying, exchange, expiry: near|next|far}` resolved once against the pinned generation
@@ -550,7 +547,8 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 - **Inert inputs:**
   - Futures peak margin: no caller passes `peak_capacity_inr`.
   - Paper funds at admission: `paper_funds` is never passed; the paper runtime checks funds per order instead.
-  - The reconciliation freeze `is_frozen_coordinate` has no non-test caller.
+  - Worker admission and hosted continuation still read stored account reconciliation state
+    (`backend/api/routers/worker_execution.py`, `backend/strategies/continuation.py`).
 
 ### 5.4 Reservations, approvals, authorization, requests
 
@@ -646,7 +644,8 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 
 - **Attribution.** A quantity-only projection per (account, strategy, environment, identity, product)
   (`attribution_models.py:211-226`). It is **not per run** and carries **no P&L**.
-- **Account truth.** Broker = Σ attributed + manual (`account_truth.py:1-40`).
+- **Account truth.** Account ingestion records trade facts. Manual residuals derive from unlinked
+  fills and audited adjustments (`backend/strategies/account_truth.py`).
 - **Per-run P&L** exists only for paper display (`paper_runtime/run_state.py`).
 - **Strategy realized P&L** is derived on demand for the daily-loss controls
   (`backend/strategies/daily_loss.py`): today's attributed fills folded at average cost. It is not stored on the
@@ -680,11 +679,7 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   and remain visible for the owner. A closed exchange keeps its positions listed for a new confirmation after
   it opens. There is no AMO (`backend/api/services/kill_switch.py`, `backend/execution/reduction/account_close.py`).
 
-- **2026-12-07 cleanup.** `python -m backend.ops.cleanup_20261207 --dry-run` previews the database changes and
-  returns the hash required by `--apply --hash … --actor … --evidence …`. Each changed item records the prior
-  row version and evidence digest in the owner-action journal. The reservation uses PostgreSQL `xmin` under the
-  ledger's account lock. ITC adjustments require fresh flat broker positions and a successful publication
-  (`backend/ops/cleanup_20261207.py:119`, `:229`, `:255`). Historical order projections can carry locally derived
+- Historical order projections can carry locally derived
   terminal statuses. Owner repair and staged protection require broker terminal proof
   (`backend/api/services/owner_actions.py:540`,
   `backend/options/protection/staged_exit.py:599`).
@@ -722,7 +717,7 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     If none is available it refuses with `OPTION_SELECTION_LOT_SIZE_UNAVAILABLE`. Fixed in Phase 0 (`391adf0`); it
     used to default to 1.
 - **Legacy structure templates.** `backend/options/strategy/compiler.py` defines nine templates for preview only
-  (`POST /api/options/strategies/preview`): buy_call, sell_put, bull and bear spreads, short and long
+  (`POST /api/algo-workers/worker/options/strategies/preview`): buy_call, sell_put, bull and bear spreads, short and long
   straddle/strangle, iron condor. It also sets default index and premium rule boundaries.
 - **Option runs** (`backend/options/execution/`):
   - `OptionRunState` and the status lifecycle, including `adjusting` and `settled` (`models.py:12-142`,
@@ -792,7 +787,6 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     `OPTIONS_PROTECTION_TRIGGERED`) and submits the run's short-first staged exit. Confirmed fills and terminal order
     states are read in account-scoped batches; cancelled/rejected unfilled remainders receive a new fenced attempt,
     while hedges remain held until every short is proven closed (`staged_exit.py`).
-  - `bridge.py` has no importers, and its vocabulary doesn't match the runtime.
   - **The only underlying stop today is strategy code** that reads spot and proposes an exit, and that dies with the
     worker.
 - **Owner policy with generic position rules: fixed** in Phase 0 (`2502123`). It was confirmed by
@@ -840,9 +834,11 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   rules are not enforced by admission (they carry no machine-checkable condition).
 - **Paper runtime: EXISTS.** Fills, margin and charge heuristics, and account reset/upsert
   (`/api/system/paper/accounts/...`).
-- **Algo runtime: PARTIAL.** `backend/algo_runtime` is an in-process, tick- and candle-driven kernel with a
-  registry, snapshots (candles, indicators, option reads) and triggers. **No algo is registered in production code**;
-  `register(` is called only in tests.
+- **Shared runtime helpers.** `backend/algo_runtime` holds account-scope parsing, execution attribution,
+  and the hosted Kite order-intent handler. The worker's Redis candle reader lives in
+  `backend/api/services/market_data.py`. Strategy evaluation runs through
+  the hosted supervisor or the external worker. Both runtime status responses report `algo_runtime: null`
+  and continue reporting paper-runtime availability (`backend/api/routers/auth.py`, `backend/app/bootstrap.py`).
 - **MCP: EXISTS.** A Go adapter with 73 tools. The read, paper and live profiles are enforced
   (`mcp/go/internal/policy/policy.go:119-220`).
   - **PARTIAL:** the bearer token is optional and compared in non-constant time. The allowed hosts/origins are not

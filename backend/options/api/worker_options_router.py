@@ -32,7 +32,6 @@ from backend.options.api.protection_router import (
     replay_option_run_protection,
     update_option_run_protection,
 )
-from backend.options.api.strategy_router import preview_option_strategy
 from backend.options.execution import OptionRunCreateRequest
 from backend.options.execution.models import OptionRunActionRequest
 from backend.options.execution.runtime_instance import (
@@ -42,6 +41,7 @@ from backend.options.execution.runtime_instance import (
 from backend.options.execution.store import OptionRunStore, get_option_run_store
 from backend.options.market.service import OptionsMarketService
 from backend.options.protection.models import OptionProtectionConfigUpdateRequest, OptionProtectionReplayRequest
+from backend.options.strategy import StrategyProtectionPreferences, compile_option_strategy_preview
 
 router = APIRouter(prefix="/api/algo-workers/worker/options", tags=["Algo Workers"])
 
@@ -262,7 +262,19 @@ async def preview_worker_option_strategy(
     _token=Depends(require_worker_token),
 ):
     await _hosted_read_guard(request, _token)
-    return await preview_option_strategy(payload)
+    try:
+        preview = compile_option_strategy_preview(
+            underlying=str(payload.get("underlying") or "").upper(),
+            template_id=payload.get("template_id"),
+            strategy_type=str(payload.get("strategy_type") or payload.get("template_id") or "manual"),
+            current_spot=payload.get("current_spot"),
+            legs=payload.get("legs") or payload.get("selected_strikes") or [],
+            protection_preferences=StrategyProtectionPreferences.from_payload(payload.get("protection_config")),
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return {"strategy": preview.model_dump(mode="json")}
 
 
 @router.post("/runs")

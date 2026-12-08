@@ -60,7 +60,7 @@ Use `compose.dev.yml` for contributor workflows. The production-oriented stack i
 | `main.py`, `app/` | App bootstrap, middleware, startup validation, monitoring |
 | `api/` | Public backend routes plus grouped support modules under `config/`, `repositories/`, `schemas/`, and `services/` |
 | `broker_api/` | Broker-facing services organized by subpackages such as `core/`, `orders/`, `instruments/`, `market/`, `session/`, and `timeline/` |
-| `algo_runtime/` | Strategy lifecycle, attribution, run truth, and execution orchestration |
+| `algo_runtime/` | Shared account scope, order intent, attribution, and candle reads |
 | `options/` | Options sessions, strategy flows, protection, worker-safe options APIs |
 | `paper_runtime/` | Durable paper execution state |
 | `execution_accounting/` | Shared attribution, cost, and grouped-accounting contracts |
@@ -79,7 +79,7 @@ Prefer the newer grouped structure when adding code. Worker routes are split acr
 | Area | Good contribution examples | Start here |
 | --- | --- | --- |
 | Backend/API | Typed route cleanup, validation, contract improvements, auth-safe flows | `api/`, `broker_api/`, `main.py` |
-| Algo runtime | Run lifecycle, attribution, intent handling, dry-run/paper/live coherence | `algo_runtime/` |
+| Hosted and worker execution | Run lifecycle, attribution, intent handling | `strategies/`, `api/routers/worker_*.py`, `algo_runtime/` |
 | Options | Options sessions, strategy flows, protection, and execution helpers | `options/`, worker options endpoints, frontend options pages |
 | Paper execution | Simulation accuracy, funds/P&L correctness, isolation fixes | `paper_runtime/`, `execution_accounting/` |
 | Journaling | Run summaries, review flows, metrics, note handling | `journaling/` |

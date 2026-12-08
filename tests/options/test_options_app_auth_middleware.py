@@ -11,9 +11,7 @@ from fastapi.testclient import TestClient
 
 from backend.shared.serialization import _hash_token
 from backend.app.auth import ACCESS_COOKIE_NAME, AppUser, auth_exempt_path, create_access_token, get_optional_app_user
-from backend.options.api.execution_router import router as execution_router
 from backend.options.api.market_router import get_options_session_manager, router as market_router
-from backend.options.api.protection_router import router as protection_router
 from backend.options.api.worker_options_router import router as worker_options_router
 from backend.options.execution.store import OptionRunStore, get_option_run_store
 
@@ -84,8 +82,6 @@ def _build_app(*, worker_token: str | None = None) -> FastAPI:
 
     run_store = OptionRunStore()
     app.include_router(market_router)
-    app.include_router(execution_router)
-    app.include_router(protection_router)
     app.include_router(worker_options_router)
     app.dependency_overrides[get_options_session_manager] = lambda: _FakeManager()
     app.dependency_overrides[get_option_run_store] = lambda: run_store
@@ -112,35 +108,6 @@ def test_authenticated_canonical_market_route_returns_200() -> None:
     )
     assert response.status_code == 200
     assert response.json()["underlying"] == "NIFTY"
-
-
-def test_unauthenticated_canonical_runs_list_requires_app_cookie() -> None:
-    client = TestClient(_build_app(worker_token="kwa_valid"))
-    response = client.get("/api/options/runs")
-    assert response.status_code == 401
-    assert response.json()["detail"] == "App authentication required"
-
-
-def test_authenticated_canonical_runs_create_returns_200() -> None:
-    client = TestClient(_build_app(worker_token="kwa_valid"))
-    response = client.post(
-        "/api/options/runs",
-        cookies=_app_cookie_for(),
-        json={
-            "strategy_name": "bull_call_spread",
-            "product": "MIS",
-            "legs": [
-                {
-                    "leg_id": "buy_1",
-                    "transaction_type": "BUY",
-                    "tradingsymbol": "NIFTY26MAY25000CE",
-                    "quantity": 75,
-                }
-            ],
-        },
-    )
-    assert response.status_code == 200
-    assert response.json()["product"] == "MIS"
 
 
 def test_worker_options_route_is_app_auth_exempt_but_needs_worker_bearer() -> None:

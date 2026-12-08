@@ -10,8 +10,6 @@ from typing import (
     Any,
     AsyncGenerator,
     Dict,
-    Iterable,
-    List,
     Mapping,
     Optional,
     Sequence,
@@ -397,15 +395,6 @@ class CanonicalOrderEventRuntime:
         finally:
             if own_db:
                 session.close()
-
-    async def ingest_webhook_event(self, payload: BaseModel, corr_id: str, db: Session) -> Dict[str, Any]:
-        return await self.ingest_event(
-            source="webhook",
-            raw_table="order_events",
-            payload=payload.model_dump(),
-            corr_id=corr_id,
-            db=db,
-        )
 
     async def ingest_ws_event(self, payload: Dict[str, Any], corr_id: str) -> Dict[str, Any]:
         return await self.ingest_event(
@@ -1310,8 +1299,6 @@ class RealTimePositionsService:
             payload = json.loads(raw)
             last_price = _to_float(ltps.get(key), _to_float(payload.get("last_price")))
             quantity = _to_int(payload.get("quantity"))
-            buy_value = _to_float(payload.get("buy_value"))
-            sell_value = _to_float(payload.get("sell_value"))
             close_price = _to_float(payload.get("close_price"))
             average_price = _to_float(payload.get("average_price"))
             realized_pnl = _to_float(payload.get("realized_pnl"))

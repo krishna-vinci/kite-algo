@@ -33,9 +33,6 @@ class OptionRunStore:
         self._runs[strategy_run_id] = deepcopy(run)
         return deepcopy(run)
 
-    def list_runs(self) -> list[OptionRunState]:
-        return [deepcopy(run) for run in self._runs.values()]
-
     def get_run(self, strategy_run_id: str) -> OptionRunState:
         if not strategy_run_id:
             raise ValueError("strategy_run_id is required")

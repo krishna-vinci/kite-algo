@@ -39,7 +39,6 @@ install_dependency_stubs()
 
 from backend.api.routers import alerts_operator as operator_router  # noqa: E402
 from backend.api.services import alerts_operator as operator_service  # noqa: E402
-from backend.api.services.csrf import enforce_same_origin  # noqa: E402
 from backend.app.auth import AppUser  # noqa: E402
 from backend.notifications.repository import (  # noqa: E402
     ChannelReference,
@@ -180,7 +179,6 @@ def test_every_route_requires_app_authentication(session_factory, monkeypatch):
         ("POST", f"{BASE}/workflows/wf/archive", None),
         ("POST", f"{BASE}/workflows/wf/pause", None),
         ("POST", f"{BASE}/workflows/wf/resume", None),
-        ("GET", f"{BASE}/deliveries/x/attempts", None),
     ]
     for method, url, body in cases:
         response = client.request(method, url, json=body)
@@ -358,7 +356,6 @@ def test_cross_owner_reads_are_404_not_403(session_factory, monkeypatch):
         f"{BASE}/workflows/{foreign.id}",
         f"{BASE}/workflows/{foreign.id}/events",
         f"{BASE}/workflows/{foreign.id}/deliveries",
-        f"{BASE}/workflows/{foreign.id}/export",
     ):
         response = client.get(url)
         assert response.status_code == 404, f"{url} leaked {response.status_code}"
@@ -711,18 +708,6 @@ def test_delivery_history_exposes_attempts_and_provider_outcomes(session_factory
     # Provider acceptance is explicitly NOT human receipt.
     assert "PROVIDER ACCEPTED" in body["note"]
     assert "not confirmation that a human read it" in body["note"]
-
-
-def test_delivery_attempts_are_reachable_by_delivery_id(session_factory, monkeypatch):
-    workflow, revision = _seed_workflow(session_factory, OPERATOR_SCOPE, name="attempts")
-    repository = SqlAlchemyWorkflowRepository(session_factory)
-    repository.activate_revision(workflow.id, revision.id)
-    _seed_delivery_with_attempts(session_factory, workflow.id, revision.id)
-
-    client = _app(session_factory, monkeypatch=monkeypatch)
-    body = client.get(f"{BASE}/deliveries/del-1/attempts").json()
-    assert [a["attempt_no"] for a in body["attempts"]] == [1, 2, 3]
-    assert body["attempts"][2]["provider_id"] == "msg-xyz"
 
 
 def test_delivery_status_filter(session_factory, monkeypatch):
@@ -1266,7 +1251,7 @@ def test_frequency_can_be_changed_after_creation(session_factory, monkeypatch):
     document["alerts"][0]["channels"] = ["ops-ntfy"]
     created = client.post(f"{BASE}/workflows", json={"document": document}).json()
     workflow_id = created["workflow_id"]
-    activated = client.post(f"{BASE}/workflows/{workflow_id}/activate").json()
+    client.post(f"{BASE}/workflows/{workflow_id}/activate")
 
     # it starts as the document said
     detail = client.get(f"{BASE}/workflows/{workflow_id}").json()

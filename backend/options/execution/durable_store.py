@@ -224,38 +224,6 @@ class DurableOptionRunStore:
             if owns_session:
                 session.close()
 
-    def list_runs(self) -> list[OptionRunState]:
-        session = self._session_factory()
-        try:
-            rows = (
-                session.execute(
-                    text(
-                        """
-                        SELECT
-                            strategy_run_id,
-                            strategy_name,
-                            product,
-                            status,
-                            legs,
-                            protection,
-                            metadata,
-                            orders,
-                            trades,
-                            completed_legs,
-                            failed_legs,
-                            pending_legs
-                        FROM public.option_run_states
-                        ORDER BY updated_at DESC, strategy_run_id
-                        """
-                    )
-                )
-                .mappings()
-                .all()
-            )
-            return [self._row_to_state(dict(row)) for row in rows]
-        finally:
-            session.close()
-
     def get_run(self, strategy_run_id: str) -> OptionRunState:
         self._require_id(strategy_run_id)
         session = self._session_factory()

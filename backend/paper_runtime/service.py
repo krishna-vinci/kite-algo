@@ -10,7 +10,6 @@ from backend.broker_api.instruments.instruments_repository import InstrumentsRep
 from backend.broker_api.core.redis_events import publish_event
 from backend.execution_accounting.contracts import signed_cash_flow
 
-from backend.algo_runtime.execution_attribution import build_execution_attribution
 
 from .charges import PaperChargesCalculator
 from .events import paper_order_event_payload, paper_position_event_payload, paper_trade_event_payload
@@ -96,18 +95,6 @@ class PaperTradingService:
                 updated_at=now,
             ),
         )
-
-    async def execute_intent(self, *, intent: Any, instance_context: Dict[str, Any]) -> Dict[str, Any]:
-        dependency_spec = instance_context.get("dependency_spec") or {}
-        account_scope = str(dependency_spec.get("account_scope") or "").strip()
-        if not account_scope:
-            raise ValueError("paper execution requires dependency_spec.account_scope")
-        if intent.intent_type == "place_order":
-            return await self.place_order(account_scope=account_scope, order_payload=intent.payload.get("order") or {}, attribution=self._attribution(intent, instance_context))
-        if intent.intent_type == "place_basket":
-            basket_payload = intent.payload.get("basket") or intent.payload
-            return await self.place_basket(account_scope=account_scope, basket_payload=basket_payload, attribution=self._attribution(intent, instance_context))
-        raise ValueError(f"Unsupported paper intent type '{intent.intent_type}'")
 
     async def place_order(self, *, account_scope: str, order_payload: Dict[str, Any], attribution: Dict[str, Any]) -> Dict[str, Any]:
         async with self._account_lock(account_scope):
@@ -854,35 +841,6 @@ class PaperTradingService:
     async def active_market_tokens(self) -> List[int]:
         return await asyncio.to_thread(self.repository.list_active_market_tokens)
 
-    def _attribution(self, intent: Any, instance_context: Dict[str, Any]) -> Dict[str, Any]:
-        metadata = dict(instance_context.get("metadata") or {})
-        dependency_spec = dict(instance_context.get("dependency_spec") or {})
-        account_scope = str(dependency_spec.get("account_scope") or "").strip()
-        strategy_run_id = str(metadata.get("strategy_run_id") or dependency_spec.get("strategy_run_id") or instance_context.get("instance_id") or "").strip()
-        strategy_family = str(metadata.get("strategy_family") or dependency_spec.get("strategy_family") or "indicator_strategy").strip()
-        strategy_name = str(metadata.get("strategy_name") or dependency_spec.get("strategy_name") or instance_context.get("algo_type") or strategy_run_id).strip()
-        idempotency_key = str(getattr(intent, "dedupe_key", None) or dependency_spec.get("idempotency_key") or f"{strategy_run_id}:{intent.intent_type}").strip()
-        return build_execution_attribution(
-            execution_mode="paper",
-            strategy_run_id=strategy_run_id,
-            strategy_family=strategy_family,
-            strategy_name=strategy_name,
-            account_ref=account_scope,
-            entry_surface=str(metadata.get("entry_surface") or dependency_spec.get("entry_surface") or "algo_runtime").strip(),
-            source=str(metadata.get("source") or dependency_spec.get("source") or "algo_runtime").strip(),
-            idempotency_key=idempotency_key,
-            metadata=metadata,
-            extras={
-                "algo_instance_id": instance_context.get("instance_id"),
-                "algo_type": instance_context.get("algo_type"),
-                "strategy_tag": metadata.get("strategy_tag") or instance_context.get("algo_type"),
-                "intent_type": intent.intent_type,
-                "dedupe_key": getattr(intent, "dedupe_key", None),
-                "journal_run_id": metadata.get("journal_run_id") or dependency_spec.get("journal_run_id"),
-                "journal_ref": metadata.get("journal_ref") or dependency_spec.get("journal_ref"),
-            },
-        )
-    
     def _merged_attribution(self, attribution: Dict[str, Any], *metadata_sources: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         merged = dict(attribution or {})
         for metadata in metadata_sources:

@@ -6,6 +6,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from backend.options.api.market_router import get_options_session_manager, router as market_router
+from tests.options.test_options_execution_routes import OPTIONS, _client as _worker_client
 
 
 # Expiries are derived from today so the ``nearest`` selector keeps resolving
@@ -129,7 +130,8 @@ def _client(snapshot: dict | None):
     app = FastAPI()
     app.include_router(market_router)
     app.dependency_overrides[get_options_session_manager] = lambda: _FakeManager(snapshot)
-    return TestClient(app)
+    client, _ = _worker_client(app)
+    return client
 
 
 def test_market_session_route_returns_snapshot_packet():
@@ -139,15 +141,6 @@ def test_market_session_route_returns_snapshot_packet():
     assert body["underlying"] == "NIFTY"
     assert "expiries" in body
     assert body["snapshot"]["updated_at"] == "2026-04-29T10:00:00Z"
-
-
-def test_legacy_market_session_route_returns_raw_snapshot_packet():
-    response = _client(_build_snapshot()).get("/api/options/session/NIFTY")
-    assert response.status_code == 200
-    body = response.json()
-    assert body["underlying"] == "NIFTY"
-    assert body["spot_ltp"] == 22520.0
-    assert "per_expiry" in body
 
 
 def test_start_sessions_route_delegates_to_manager():
@@ -205,7 +198,7 @@ def test_market_chain_route_uses_selector_consistently():
 
 def test_market_mini_chain_route_with_window_2():
     response = _client(_build_snapshot()).get(
-        "/api/options/underlyings/NIFTY/mini-chain",
+        f"{OPTIONS}/underlyings/NIFTY/mini-chain",
         params={"expiry": "nearest", "window": 2},
     )
     assert response.status_code == 200
@@ -217,14 +210,14 @@ def test_market_mini_chain_route_with_window_2():
 
 def test_market_mini_chain_route_rejects_invalid_window():
     response = _client(_build_snapshot()).get(
-        "/api/options/underlyings/NIFTY/mini-chain",
+        f"{OPTIONS}/underlyings/NIFTY/mini-chain",
         params={"expiry": "nearest", "window": 0},
     )
     assert response.status_code == 422
 
 
 def test_market_greeks_route_returns_contracts():
-    response = _client(_build_snapshot()).get("/api/options/underlyings/NIFTY/greeks", params={"expiry": "nearest"})
+    response = _client(_build_snapshot()).get(f"{OPTIONS}/underlyings/NIFTY/greeks", params={"expiry": "nearest"})
     assert response.status_code == 200
     body = response.json()
     assert body["underlying"] == "NIFTY"
@@ -234,7 +227,7 @@ def test_market_greeks_route_returns_contracts():
 
 def test_market_selection_resolve_exact_strike():
     response = _client(_build_snapshot()).post(
-        "/api/options/underlyings/NIFTY/selection/resolve",
+        f"{OPTIONS}/underlyings/NIFTY/selection/resolve",
         json={
             "expiry": "nearest",
             "legs": [{"option_type": "CE", "strike": 22500}],
@@ -250,7 +243,7 @@ def test_market_selection_resolve_exact_strike():
 
 def test_market_selection_resolves_delta_target_from_snapshot_greeks():
     response = _client(_build_snapshot()).post(
-        "/api/options/underlyings/NIFTY/selection/resolve",
+        f"{OPTIONS}/underlyings/NIFTY/selection/resolve",
         json={
             "expiry": "nearest",
             "legs": [{"option_type": "CE", "delta_target": 0.3}],
@@ -266,7 +259,7 @@ def test_market_selection_resolves_delta_target_from_snapshot_greeks():
 
 def test_market_selection_resolves_target_delta_alias():
     response = _client(_build_snapshot()).post(
-        "/api/options/underlyings/NIFTY/selection/resolve",
+        f"{OPTIONS}/underlyings/NIFTY/selection/resolve",
         json={
             "expiry": "nearest",
             "legs": [{"option_type": "PE", "target_delta": 0.42}],
@@ -284,7 +277,7 @@ def test_market_selection_returns_delta_unresolvable_when_snapshot_lacks_deltas(
     for row in snapshot["per_expiry"][_NEAREST_EXPIRY_ISO]["rows"]:
         row["CE"].pop("delta", None)
     response = _client(snapshot).post(
-        "/api/options/underlyings/NIFTY/selection/resolve",
+        f"{OPTIONS}/underlyings/NIFTY/selection/resolve",
         json={
             "expiry": "nearest",
             "legs": [{"option_type": "CE", "delta_target": 0.3}],
@@ -298,7 +291,7 @@ def test_market_selection_rejects_malformed_offset_contract_token():
     snapshot = _build_snapshot()
     snapshot["per_expiry"][_NEAREST_EXPIRY_ISO]["rows"][2]["CE"]["token"] = "bad-token"
     response = _client(snapshot).post(
-        "/api/options/underlyings/NIFTY/selection/resolve",
+        f"{OPTIONS}/underlyings/NIFTY/selection/resolve",
         json={
             "expiry": "nearest",
             "legs": [{"option_type": "CE", "offset": "OTM1"}],

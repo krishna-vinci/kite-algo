@@ -6,7 +6,7 @@ from fastapi import FastAPI
 import pytest
 from starlette.routing import Route
 
-from tests.support.kite_writer import fake_kite_writer, started_kite_writer  # noqa: F401
+pytest_plugins = ("tests.support.kite_writer",)
 from tests.support.test_support import install_dependency_stubs, iter_mounted_routes
 
 os.environ.setdefault("DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/kite_algo_test")
@@ -19,15 +19,8 @@ from backend.app.auth import auth_exempt_path  # noqa: E402
 # Read-only routes restored after the c598871 split dropped their decorators.
 READ_ROUTES = {
     ("GET", "/api/orders"),
-    ("GET", "/api/orders/{order_id}"),
-    ("GET", "/api/orders/{order_id}/history"),
-    ("GET", "/api/orders/{order_id}/trades"),
     ("GET", "/api/trades"),
     ("GET", "/api/positions"),
-    ("POST", "/api/margins/orders"),
-    ("POST", "/api/margins/basket"),
-    ("POST", "/api/charges/orders"),
-    ("GET", "/api/trigger-range"),
     ("POST", "/api/positions/initialize"),
     ("GET", "/api/positions/realtime"),
     ("GET", "/api/positions/stream"),
@@ -35,13 +28,9 @@ READ_ROUTES = {
     ("GET", "/api/order-runtime/status"),
     ("GET", "/api/gtt/triggers"),
     ("GET", "/api/gtt/triggers/{trigger_id}"),
-    ("GET", "/api/webhooks/orders/events"),
-    ("GET", "/api/ws/orders/updates/status"),
-    ("GET", "/api/ws/orders/events"),
-    ("GET", "/api/order-events/stream"),
 }
 
-# Broker write / state-changing routes deliberately left unregistered.
+# Broker write routes handled outside the owner orders router.
 WRITE_ROUTES = {
     ("POST", "/api/orders"),
     ("POST", "/api/orders/basket"),
