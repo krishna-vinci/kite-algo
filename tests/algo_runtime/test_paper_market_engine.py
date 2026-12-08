@@ -1,7 +1,6 @@
 import unittest
 import asyncio
 from decimal import Decimal
-from time import monotonic
 from unittest.mock import patch
 
 from tests.support.test_support import install_dependency_stubs
@@ -27,7 +26,7 @@ class PaperMarketEngineTests(unittest.IsolatedAsyncioTestCase):
             market_data_runtime=self.market_runtime,
             default_starting_balance=Decimal("100000.00"),
         )
-        self.publish_patch = patch("paper_runtime.service.publish_event", autospec=True)
+        self.publish_patch = patch("backend.paper_runtime.service.publish_event", autospec=True)
         self.publish_patch.start()
 
     async def asyncTearDown(self):
@@ -48,7 +47,8 @@ class PaperMarketEngineTests(unittest.IsolatedAsyncioTestCase):
             },
             attribution={"algo_instance_id": "algo-1", "strategy_tag": "index_stoploss"},
         )
-        engine = PaperMarketEngine(service=self.service, market_data_runtime=self.market_runtime, redis_client=object())
+        engine = PaperMarketEngine(service=self.service, redis_client=object())
+        await engine.sync_subscriptions()
 
         await engine.process_tick({"instrument_token": 256265, "last_price": 147.5, "depth": {"buy": [{"price": 147.4}], "sell": [{"price": 147.5}]}})
 
@@ -70,7 +70,8 @@ class PaperMarketEngineTests(unittest.IsolatedAsyncioTestCase):
             },
             attribution={"algo_instance_id": "algo-1", "strategy_tag": "index_stoploss"},
         )
-        engine = PaperMarketEngine(service=self.service, market_data_runtime=self.market_runtime, redis_client=object())
+        engine = PaperMarketEngine(service=self.service, redis_client=object())
+        await engine.sync_subscriptions()
 
         await engine.process_tick({"instrument_token": 256265, "last_price": 155.0})
 
@@ -82,8 +83,11 @@ class PaperMarketEngineTests(unittest.IsolatedAsyncioTestCase):
             def __init__(self):
                 self.ticks = asyncio.Queue()
                 self.closed = False
+                self.drained = asyncio.Event()
 
             async def get(self):
+                if self.ticks.empty():
+                    self.drained.set()
                 return await self.ticks.get()
 
             def close(self):
@@ -93,25 +97,35 @@ class PaperMarketEngineTests(unittest.IsolatedAsyncioTestCase):
             def __init__(self, subscription):
                 self.subscription = subscription
 
-            def subscribe_ticks(self):
+            def subscribe_ticks(self, *, name):
                 return self.subscription
 
+        await self.service.place_order(
+            account_scope="kite:test-paper",
+            order_payload={
+                "exchange": "NSE",
+                "tradingsymbol": "INFY",
+                "transaction_type": "BUY",
+                "variety": "regular",
+                "product": "MIS",
+                "order_type": "MARKET",
+                "quantity": 1,
+            },
+            attribution={},
+        )
         subscription = FakeSubscription()
         await subscription.ticks.put({"instrument_token": 256265, "last_price": 151.0})
         await subscription.ticks.put({"instrument_token": 256265, "last_price": 152.0})
         engine = PaperMarketEngine(
             service=self.service,
-            market_data_runtime=self.market_runtime,
             tick_source=FakeTickSource(subscription),
             redis_client=type("NoPubSubRedis", (), {"pubsub": lambda self: (_ for _ in ()).throw(AssertionError("Redis pubsub used"))})(),
         )
-        engine._running = True
-        engine._last_sync_at = monotonic()
-        task = asyncio.create_task(engine._run())
-        await asyncio.sleep(0.05)
-        engine._running = False
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        await engine.start()
+        try:
+            await asyncio.wait_for(subscription.drained.wait(), timeout=2)
+        finally:
+            await engine.stop()
 
         self.assertEqual(engine._stats["processed_ticks"], 2)
         self.assertTrue(subscription.closed)

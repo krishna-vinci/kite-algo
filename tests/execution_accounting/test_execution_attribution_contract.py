@@ -17,12 +17,14 @@ class ExecutionAttributionContractTests(unittest.TestCase):
             entry_surface="algo_worker",
             source="algo_worker",
             idempotency_key="run-1:entry:1",
-            metadata={"strategy_run_id": "evil", "strategy_name": "wrong"},
+            metadata={"strategy_run_id": "evil", "strategy_family": "options", "strategy_name": "wrong"},
             extras={"algo_instance_id": "algo-1"},
         )
         self.assertEqual(result["strategy_run_id"], "run-1")
+        self.assertEqual(result["strategy_family"], "indicator_strategy")
         self.assertEqual(result["strategy_name"], "Mean Reversion")
         self.assertEqual(result["metadata"]["strategy_run_id"], "run-1")
+        self.assertEqual(result["metadata"]["strategy_family"], "indicator_strategy")
         self.assertEqual(result["metadata"]["strategy_name"], "Mean Reversion")
         self.assertEqual(result["algo_instance_id"], "algo-1")
 

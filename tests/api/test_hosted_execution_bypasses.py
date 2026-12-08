@@ -143,9 +143,12 @@ async def test_hosted_risk_patch_of_an_owner_mandated_key_is_refused(harness):
 
 
 @pytest.mark.asyncio
-async def test_external_risk_and_protection_patches_are_unchanged(harness):
+async def test_external_risk_and_protection_patches_are_unchanged(harness, monkeypatch):
     """The external worker contract is untouched by the hosted refusal."""
     _repo, worker, app, _job, _run_id, _t, _f = harness
+    from backend.options.protection.ownership import OptionProtectionOwnerStore
+
+    monkeypatch.setattr(OptionProtectionOwnerStore, "list_protection_owners", lambda self, **kwargs: [])
     _mount_protection(app)
     _stub_writes(worker)
     _grant_action(worker, EXTERNAL_ID, "risk:update")

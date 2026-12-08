@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import os
 from datetime import datetime, timezone
+from functools import partial
+from types import SimpleNamespace
 
 import pytest
 
@@ -783,7 +785,14 @@ async def test_greeks_are_the_signed_sum_of_the_open_legs_contracts(
 ):
     snapshot = _FakeSnapshot([_run_row()], {"coverage": "known", "reason": ""})
     runs = {"opt_run_1": _durable_run()}
-    now_iso = datetime(2026, 11, 20, 9, 0, tzinfo=timezone.utc).isoformat()
+    from backend.options.market import service
+
+    now = datetime(2026, 11, 20, 9, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(option_runs_router, "datetime", SimpleNamespace(now=lambda _tz: now))
+    monkeypatch.setattr(
+        service, "resolve_expiry_selector", partial(service.resolve_expiry_selector, today=now.date())
+    )
+    now_iso = now.isoformat()
     manager = _FakeOptionsSessionManager(
         {
             "expiries": ["2026-11-26"],

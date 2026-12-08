@@ -35,8 +35,8 @@ class PaperRunStateTests(unittest.IsolatedAsyncioTestCase):
             default_starting_balance=Decimal("100000.00"),
         )
         self.run_state_service = PaperRunStateService(self.repository)
-        self.to_thread_patch = patch("paper_runtime.service.asyncio.to_thread", new=_inline_to_thread)
-        self.publish_patch = patch("paper_runtime.service.publish_event", autospec=True)
+        self.to_thread_patch = patch("backend.paper_runtime.service.asyncio.to_thread", new=_inline_to_thread)
+        self.publish_patch = patch("backend.paper_runtime.service.publish_event", autospec=True)
         self.to_thread_patch.start()
         self.publish_patch.start()
 

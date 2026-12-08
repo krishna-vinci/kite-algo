@@ -26,7 +26,8 @@ import asyncio
 import inspect
 import os
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -434,8 +435,19 @@ async def test_hosted_server_indicator_read(harness):
         assert response.json()["name"] == "sma"
 
 
+@pytest.fixture
+def option_quote_date(monkeypatch):
+    from backend.options.market import service
+
+    monkeypatch.setattr(
+        service,
+        "resolve_expiry_selector",
+        partial(service.resolve_expiry_selector, today=date(2026, 9, 23)),
+    )
+
+
 @pytest.mark.asyncio
-async def test_hosted_options_chain_and_expiry_reads(harness):
+async def test_hosted_options_chain_and_expiry_reads(harness, option_quote_date):
     async with harness.client() as client:
         chain = await client.get(f"{OPTIONS}/underlyings/NIFTY/chain", headers=harness.headers())
         assert chain.status_code == 200, chain.text
@@ -484,7 +496,7 @@ def test_data_false_hosted_child_cannot_read_option_chain_or_greeks():
     _run(_check())
 
 
-def test_data_true_hosted_child_keeps_the_option_reads():
+def test_data_true_hosted_child_keeps_the_option_reads(option_quote_date):
     """The same reads are allowed once the child holds the data lens."""
     case = _build_harness(data=True, trade=True)
     assert "market:read" in set(case.persisted_token()["allowed_actions"])

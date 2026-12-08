@@ -105,7 +105,10 @@ def _table_index_defs(db, table_name: str) -> dict[str, str]:
     return {row[0]: row[1] for row in rows}
 
 
-@unittest.skipUnless(_db_ready(), "TEST_DATABASE_URL not configured")
+@unittest.skipUnless(
+    _db_ready(),
+    "Set TEST_DATABASE_URL to a disposable PostgreSQL database with test, ci or validation in its name",
+)
 class JournalV2DatabaseIntegrationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

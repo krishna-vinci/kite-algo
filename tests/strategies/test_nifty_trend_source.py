@@ -61,12 +61,14 @@ class _Ctx:
 
 
 @pytest.mark.parametrize(("held", "target"), [(0, 1), (1, 0)])
-def test_one_dated_delivery_order_moves_the_own_book(held, target):
+def test_one_dated_delivery_order_moves_the_own_book(held, target, monkeypatch):
+    fixed_now = datetime(2026, 12, 8, 9, 30, tzinfo=strategy.IST)
+    monkeypatch.setattr(strategy, "datetime", SimpleNamespace(now=lambda _tz: fixed_now))
     ctx = _Ctx(held)
     assert strategy.main(ctx) == 0
     (payload, key), = ctx.orders
     assert (payload["product"], payload["target_quantity"]) == ("CNC", target)
-    assert key.endswith(str(datetime.now(strategy.IST).date()))
+    assert key.endswith(TODAY.isoformat())
 
 
 def test_pending_work_sends_nothing_and_a_refusal_allows_tomorrow():
