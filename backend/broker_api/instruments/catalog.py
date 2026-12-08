@@ -501,7 +501,7 @@ class CatalogRefreshPublisher:
 
                     for exchange, rows in accepted.items():
                         self._stage_rows(cur, generation_id, exchange, rows)
-                        self._publish_exchange(cur, generation_id, exchange, rows)
+                        self._publish_exchange(cur, generation_id, exchange)
 
                     # Complete publication: every previously published exchange
                     # that was not accepted now also points at the new
@@ -546,6 +546,7 @@ class CatalogRefreshPublisher:
                             json.dumps(exchange_sources), generation_id,
                         ),
                     )
+                    self._drop_old_snapshots(cur, sorted(accepted))
                     cur.execute(
                         "SELECT COUNT(*) FROM public.instrument_catalog_records WHERE current_generation_id = %s",
                         (generation_id,),
@@ -670,101 +671,122 @@ class CatalogRefreshPublisher:
             values,
         )
 
-    def _publish_exchange(self, cur: Any, generation_id: str, exchange: str, rows: Sequence[Mapping[str, Any]]) -> None:
-        present_identities = []
-        for row in rows:
-            cur.execute(
-                """
-                SELECT instrument_id, identity_key
-                FROM public.instrument_catalog_records
-                WHERE public_key = %s
-                FOR UPDATE
-                """,
-                (row["public_key"],),
-            )
-            public_key_rows = cur.fetchall()
-            if any(str(existing_identity) != row["identity_key"] for _, existing_identity in public_key_rows):
-                raise RefreshValidationError(
-                    f"published catalog already contains conflicting public key {row['public_key']}"
-                )
-            cur.execute(
-                "SELECT instrument_id FROM public.instrument_catalog_records WHERE identity_key = %s FOR UPDATE",
-                (row["identity_key"],),
-            )
-            found = cur.fetchone()
-            if found:
-                instrument_id = str(found[0])
-                cur.execute(
-                    """
-                    UPDATE public.instrument_catalog_records
-                    SET public_key = %s, exchange = %s, segment = %s, tradingsymbol = %s,
-                        name = %s, instrument_type = %s, underlying = %s, option_type = %s,
-                        expiry = %s, strike = %s, tick_size = %s, lot_size = %s,
-                        lifecycle_status = CASE WHEN %s IS NOT NULL AND %s < CURRENT_DATE THEN 'expired' ELSE 'active' END,
-                        last_seen_at = NOW(), current_generation_id = %s, updated_at = NOW()
-                    WHERE instrument_id = %s
-                    """,
-                    (
-                        row["public_key"], row["exchange"], row["segment"], row["tradingsymbol"],
-                        row["name"], row["instrument_type"], row["underlying"], row["option_type"],
-                        row["expiry"], row["strike"], row["tick_size"], row["lot_size"],
-                        row["expiry"], row["expiry"], generation_id, instrument_id,
-                    ),
-                )
-            else:
-                cur.execute(
-                    """
-                    INSERT INTO public.instrument_catalog_records
-                        (identity_key, public_key, exchange, segment, tradingsymbol, name,
-                         instrument_type, underlying, option_type, expiry, strike, tick_size,
-                         lot_size, lifecycle_status, current_generation_id)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                            CASE WHEN %s IS NOT NULL AND %s < CURRENT_DATE THEN 'expired' ELSE 'active' END,
-                            %s)
-                    RETURNING instrument_id
-                    """,
-                    (
-                        row["identity_key"], row["public_key"], row["exchange"], row["segment"],
-                        row["tradingsymbol"], row["name"], row["instrument_type"], row["underlying"],
-                        row["option_type"], row["expiry"], row["strike"], row["tick_size"],
-                        row["lot_size"], row["expiry"], row["expiry"], generation_id,
-                    ),
-                )
-                instrument_id = str(cur.fetchone()[0])
-            present_identities.append(instrument_id)
-
-            cur.execute(
-                """
-                UPDATE public.instrument_broker_mappings
-                SET is_current = FALSE, valid_to_generation = %s, last_seen_at = NOW()
-                WHERE broker = %s AND is_current = TRUE
-                  AND (instrument_id = %s OR broker_token = %s)
-                """,
-                (generation_id, self.broker, instrument_id, row["broker_token"]),
-            )
-            cur.execute(
-                """
-                INSERT INTO public.instrument_broker_mappings
-                    (instrument_id, broker, broker_exchange, broker_symbol, broker_token,
-                     broker_exchange_token, valid_from_generation, is_current)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, TRUE)
-                """,
-                (
-                    instrument_id, self.broker, row["broker_exchange"], row["broker_symbol"],
-                    row["broker_token"], row["broker_exchange_token"], generation_id,
-                ),
-            )
-
+    def _publish_exchange(self, cur: Any, generation_id: str, exchange: str) -> None:
+        """Publish one staged exchange. A mapping row is written only when it changed."""
+        staged = {"generation": generation_id, "exchange": exchange, "broker": self.broker}
+        cur.execute("ANALYZE public.instrument_catalog_staging")
         cur.execute(
             """
-            UPDATE public.instrument_catalog_records
-            SET lifecycle_status = CASE WHEN expiry IS NOT NULL AND expiry < CURRENT_DATE THEN 'expired' ELSE 'retired' END,
-                current_generation_id = %s,
-                updated_at = NOW()
-            WHERE exchange = %s
-              AND instrument_id <> ALL(%s::uuid[])
+            SELECT s.public_key
+            FROM public.instrument_catalog_staging s
+            JOIN public.instrument_catalog_records r
+              ON r.public_key = s.public_key AND r.identity_key <> s.identity_key
+            WHERE s.generation_id = %(generation)s AND s.source_exchange = %(exchange)s
+            LIMIT 1
             """,
-            (generation_id, exchange, present_identities),
+            staged,
+        )
+        conflict = cur.fetchone()
+        if conflict:
+            raise RefreshValidationError(
+                f"published catalog already contains conflicting public key {conflict[0]}"
+            )
+        cur.execute(
+            """
+            INSERT INTO public.instrument_catalog_records AS r
+                (identity_key, public_key, exchange, segment, tradingsymbol, name,
+                 instrument_type, underlying, option_type, expiry, strike, tick_size,
+                 lot_size, lifecycle_status, current_generation_id)
+            SELECT identity_key, public_key, source_exchange, segment, broker_symbol, name,
+                   instrument_type, underlying, option_type, expiry, strike, tick_size, lot_size,
+                   CASE WHEN expiry < CURRENT_DATE THEN 'expired' ELSE 'active' END, generation_id
+            FROM public.instrument_catalog_staging
+            WHERE generation_id = %(generation)s AND source_exchange = %(exchange)s
+            ON CONFLICT (identity_key) DO UPDATE
+            SET public_key = EXCLUDED.public_key, exchange = EXCLUDED.exchange,
+                segment = EXCLUDED.segment, tradingsymbol = EXCLUDED.tradingsymbol,
+                name = EXCLUDED.name, instrument_type = EXCLUDED.instrument_type,
+                underlying = EXCLUDED.underlying, option_type = EXCLUDED.option_type,
+                expiry = EXCLUDED.expiry, strike = EXCLUDED.strike,
+                tick_size = EXCLUDED.tick_size, lot_size = EXCLUDED.lot_size,
+                lifecycle_status = EXCLUDED.lifecycle_status,
+                last_seen_at = NOW(), current_generation_id = EXCLUDED.current_generation_id,
+                updated_at = NOW()
+            """,
+            staged,
+        )
+        cur.execute(
+            """
+            CREATE TEMP TABLE changed_mappings ON COMMIT DROP AS
+            SELECT r.instrument_id, s.broker_exchange, s.broker_symbol, s.broker_token,
+                   s.broker_exchange_token
+            FROM public.instrument_catalog_staging s
+            JOIN public.instrument_catalog_records r ON r.identity_key = s.identity_key
+            LEFT JOIN public.instrument_broker_mappings m
+              ON m.instrument_id = r.instrument_id AND m.broker = %(broker)s AND m.is_current
+            WHERE s.generation_id = %(generation)s AND s.source_exchange = %(exchange)s
+              AND (m.broker_exchange, m.broker_symbol, m.broker_token, m.broker_exchange_token)
+                  IS DISTINCT FROM
+                  (s.broker_exchange, s.broker_symbol, s.broker_token, s.broker_exchange_token)
+            """,
+            staged,
+        )
+        cur.execute(
+            """
+            UPDATE public.instrument_broker_mappings m
+            SET is_current = FALSE, valid_to_generation = %(generation)s, last_seen_at = NOW()
+            WHERE m.broker = %(broker)s AND m.is_current
+              AND (m.instrument_id IN (SELECT instrument_id FROM changed_mappings)
+                   OR m.broker_token IN (SELECT broker_token FROM changed_mappings))
+            """,
+            staged,
+        )
+        cur.execute(
+            """
+            INSERT INTO public.instrument_broker_mappings
+                (instrument_id, broker, broker_exchange, broker_symbol, broker_token,
+                 broker_exchange_token, valid_from_generation, is_current)
+            SELECT instrument_id, %(broker)s, broker_exchange, broker_symbol, broker_token,
+                   broker_exchange_token, %(generation)s, TRUE
+            FROM changed_mappings
+            """,
+            staged,
+        )
+        cur.execute("DROP TABLE changed_mappings")
+        cur.execute(
+            """
+            UPDATE public.instrument_catalog_records r
+            SET lifecycle_status = CASE WHEN expiry < CURRENT_DATE THEN 'expired' ELSE 'retired' END,
+                current_generation_id = %(generation)s,
+                updated_at = NOW()
+            WHERE exchange = %(exchange)s
+              AND NOT EXISTS (
+                  SELECT 1 FROM public.instrument_catalog_staging s
+                  WHERE s.generation_id = %(generation)s AND s.identity_key = r.identity_key
+              )
+            """,
+            staged,
+        )
+
+    def _drop_old_snapshots(self, cur: Any, exchanges: Sequence[str]) -> None:
+        """Keep the last two accepted payloads per exchange: the next refresh compares with them."""
+        cur.execute(
+            """
+            WITH ranked AS (
+                SELECT g.id, accepted.exchange,
+                       row_number() OVER (
+                           PARTITION BY accepted.exchange ORDER BY g.published_at DESC, g.created_at DESC
+                       ) AS age
+                FROM public.instrument_catalog_generations g
+                CROSS JOIN LATERAL unnest(g.accepted_exchanges) AS accepted(exchange)
+                WHERE g.status IN ('published', 'degraded') AND accepted.exchange = ANY(%s)
+            )
+            DELETE FROM public.instrument_catalog_staging s
+            USING ranked
+            WHERE ranked.age > 2 AND s.generation_id = ranked.id
+              AND s.source_exchange = ranked.exchange
+            """,
+            (list(exchanges),),
         )
 
 

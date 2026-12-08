@@ -181,9 +181,6 @@ CREATE INDEX IF NOT EXISTS idx_instrument_catalog_derivative
   ON public.instrument_catalog_records (underlying, option_type, expiry, strike);
 CREATE INDEX IF NOT EXISTS idx_instrument_catalog_current_generation
   ON public.instrument_catalog_records (current_generation_id);
-CREATE INDEX IF NOT EXISTS idx_instrument_mapping_current_token
-  ON public.instrument_broker_mappings (broker, broker_token)
-  WHERE is_current;
 CREATE INDEX IF NOT EXISTS idx_instrument_staging_generation_exchange
   ON public.instrument_catalog_staging (generation_id, source_exchange);
 CREATE INDEX IF NOT EXISTS idx_instrument_staging_identity

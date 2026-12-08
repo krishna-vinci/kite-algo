@@ -384,3 +384,35 @@ def test_retained_exchange_alerts_once_per_trading_day(
     refresh_clock(date(2026, 12, 10))
     publisher_factory().publish({"NSE": _nse_rows(5)}, failures=failure)
     assert len(owner_alerts_sent) == 2
+
+
+def _mappings(engine, token):
+    with engine.connect() as conn:
+        return conn.execute(text(
+            "SELECT broker_symbol, valid_from_generation::text, valid_to_generation::text, is_current "
+            "FROM public.instrument_broker_mappings m JOIN public.instrument_catalog_generations g "
+            "ON g.id = m.valid_from_generation WHERE broker_token = :token ORDER BY g.published_at"
+        ), {"token": token}).fetchall()
+
+
+def test_a_mapping_is_written_only_when_it_changes(engine, publisher_factory):
+    publisher = publisher_factory()
+    runs = [publisher.publish({"NSE": _nse_rows(4)}).generation_id for _ in range(3)]
+    assert _mappings(engine, 100000) == [("SYM0", runs[0], None, True)]
+
+    swapped = _nse_rows(4)
+    swapped[0]["instrument_token"], swapped[1]["instrument_token"] = 100001, 100000
+    last = publisher.publish({"NSE": swapped}).generation_id
+    assert _mappings(engine, 100000) == [("SYM0", runs[0], last, False), ("SYM1", last, None, True)]
+    assert _mappings(engine, 100002) == [("SYM2", runs[0], None, True)]
+
+
+def test_only_the_last_two_payloads_per_exchange_are_kept(engine, publisher_factory):
+    publisher = publisher_factory()
+    first = publisher.publish({"NSE": _nse_rows(3), "MCX": _mcx_rows(2)}).generation_id
+    later = [publisher.publish({"NSE": _nse_rows(3)}).generation_id for _ in range(3)]
+    with engine.connect() as conn:
+        kept = set(conn.execute(text(
+            "SELECT DISTINCT source_exchange, generation_id::text FROM public.instrument_catalog_staging"
+        )).fetchall())
+    assert kept == {("MCX", first), ("NSE", later[1]), ("NSE", later[2])}

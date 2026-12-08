@@ -253,7 +253,6 @@ def get_db_connection():
             host=os.getenv("DB_HOST"),
             port=os.getenv("DB_PORT")
         )
-        logging.info("Successfully connected to the database.")
         global _SCHEMA_APPLIED
         if not _SCHEMA_APPLIED:
             create_tables_if_not_exists(conn)

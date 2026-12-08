@@ -26,6 +26,7 @@ from __future__ import annotations
 import logging
 import os
 from datetime import date, datetime, time, timedelta, timezone
+from time import monotonic
 from typing import Any, Callable, Dict, Mapping, Optional
 from zoneinfo import ZoneInfo
 
@@ -76,6 +77,9 @@ MCX_CALENDAR_SOURCE = ("MCX", "COM")
 
 #: One MCX day's imported row ({session_type, opens_at, closes_at}) or None.
 McxDayReader = Callable[[date], Optional[Mapping[str, Any]]]
+
+CALENDAR_CACHE_SECONDS = 300.0
+_CALENDAR_DAYS: Dict[tuple, tuple] = {}
 
 #: The note carried by any MCX answer whose weekday is unverified: no MCX row is
 #: imported for that day, so a weekday is "not a weekend", not a proven trading
@@ -351,20 +355,40 @@ def _as_aware(value: Optional[datetime]) -> datetime:
     return value
 
 
-def _default_mcx_day_reader(day: date) -> Optional[Dict[str, Any]]:
-    """The imported MCX row for ``day``, or None when none is imported."""
-    exchange, segment = MCX_CALENDAR_SOURCE
-    from backend.app.database import get_db_connection
-    from backend.broker_api.market.exchange_calendar import get_calendar_sessions
+def _calendar_days(source: tuple, day: date) -> list:
+    """Imported calendar rows for one day, remembered for a few minutes.
 
+    Loops ask about the same days many times a minute. A failed read is
+    remembered only for MCX, where it means "not imported"; NSE reads retry.
+    """
+    from backend.app.database import get_db_connection
+    from backend.broker_api.market.exchange_calendar import CalendarUnavailable, get_calendar_sessions
+
+    key = (*source, day)
+    cached = _CALENDAR_DAYS.get(key)
+    if cached and cached[0] > monotonic():
+        return cached[1]
     conn = get_db_connection()
     try:
         payload = get_calendar_sessions(
-            conn, exchange=exchange, segment=segment, from_date=day, to_date=day
+            conn, exchange=source[0], segment=source[1], from_date=day, to_date=day
         )
+        rows = [dict(row) for row in payload.get("sessions") or []]
+    except CalendarUnavailable:
+        if source != MCX_CALENDAR_SOURCE:
+            raise
+        rows = []
     finally:
         conn.close()
-    sessions = list(payload.get("sessions") or [])
+    if len(_CALENDAR_DAYS) > 256:
+        _CALENDAR_DAYS.clear()
+    _CALENDAR_DAYS[key] = (monotonic() + CALENDAR_CACHE_SECONDS, rows)
+    return rows
+
+
+def _default_mcx_day_reader(day: date) -> Optional[Dict[str, Any]]:
+    """The imported MCX row for ``day``, or None when none is imported."""
+    sessions = _calendar_days(MCX_CALENDAR_SOURCE, day)
     return dict(sessions[0]) if len(sessions) == 1 else None
 
 
@@ -382,26 +406,9 @@ def _mcx_row(day: date, reader: Optional[McxDayReader]) -> Optional[Mapping[str,
 def _default_trading_day_reader(exchange: str, day: date) -> bool:
     """The imported calendar's own answer for one day, or a raise (fail closed).
 
-    Reads through the audited calendar service - never a weekday guess - and
-    opens its own short-lived connection because the caller (admission, the
-    scheduler) holds no calendar transaction of its own.
+    Reads through the audited calendar service, never a weekday guess.
     """
-    source_exchange, segment = CALENDAR_SOURCE
-    from backend.app.database import get_db_connection
-    from backend.broker_api.market.exchange_calendar import get_calendar_sessions
-
-    conn = get_db_connection()
-    try:
-        payload = get_calendar_sessions(
-            conn,
-            exchange=source_exchange,
-            segment=segment,
-            from_date=day,
-            to_date=day,
-        )
-    finally:
-        conn.close()
-    sessions = list(payload.get("sessions") or [])
+    sessions = _calendar_days(CALENDAR_SOURCE, day)
     if len(sessions) != 1:
         raise RuntimeError("CALENDAR_DAY_NOT_COVERED")
     session_type = str(sessions[0].get("session_type") or "").upper()

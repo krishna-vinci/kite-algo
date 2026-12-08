@@ -428,10 +428,11 @@ class OptionsSession:
             # Keep computing from the last good value, but say so in health:
             # a reused spot is not a live spot.
             spot_ltp = self.last_spot_ltp
+            if self.last_spot_live is not False:
+                logger.warning(
+                    f"No live spot LTP for {self.underlying}; using last known value: {spot_ltp}"
+                )
             self.last_spot_live = False
-            logger.warning(
-                f"No live spot LTP for {self.underlying}; using last known value: {spot_ltp}"
-            )
 
         # 2. Iterate through expiries
         per_expiry_data = {}

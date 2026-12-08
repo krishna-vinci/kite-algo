@@ -20,6 +20,7 @@ from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from backend.strategies import market_session
 from backend.strategies.scheduling import DECISION_CLAIM_STALE_SECONDS
 from backend.workflows.repository import Base as _Base
 import backend.strategies.models  # noqa: F401  registers the hosted tables
@@ -602,8 +603,8 @@ class MarketSessionTests(SchedulingTestCase):
         (entry,) = self.scheduler.enabled_schedules()
 
         self.assertEqual(entry["exchange"], "MCX")
-        # 09:00 to 23:30 is 14.5 hours, plus the close fence margin.
-        self.assertEqual(entry["session_job_duration_s"], 14 * 3600 + 30 * 60 + 300)
+        # The MCX close moves with US daylight saving.
+        self.assertEqual(entry["session_job_duration_s"], market_session.session_job_duration_s("MCX"))
 
     def test_a_session_schedule_without_an_exchange_keeps_the_nse_clock(self):
         self.schedule(
