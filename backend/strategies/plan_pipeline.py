@@ -135,26 +135,35 @@ def _leg_margin_required_inr(
     return float(sum(float(getattr(quote, "total", 0.0) or 0.0) for quote in quotes))
 
 
-def _cnc_available_cash(kite: Any, account_scope: str) -> Optional[float]:
-    """``funds.equity.available.cash`` from the read-only portfolio snapshot.
+def _live_balance(equity: Any) -> Optional[float]:
+    """Kite's current equity balance, excluding collateral, or unknown.
 
-    The CNC cash segment trades against settled cash only, so no other funds
-    component is credited. An absent or non-numeric figure is UNKNOWN (``None``),
-    never zero: "we did not read it" and "there is none" must not look alike.
+    ``available.cash`` is the day's opening figure: it misses today's deposits
+    and does not fall as funds are used, so it is never a substitute.
+    """
+    available = dict(equity).get("available") if isinstance(equity, Mapping) else None
+    balance = dict(available).get("live_balance") if isinstance(available, Mapping) else None
+    if balance is None or isinstance(balance, bool):
+        return None
+    try:
+        return float(balance)
+    except (TypeError, ValueError):
+        return None
+
+
+def _cnc_available_cash(kite: Any, account_scope: str) -> Optional[float]:
+    """``funds.equity.available.live_balance`` from the read-only portfolio snapshot.
+
+    Collateral is not credited. An absent or non-numeric figure is UNKNOWN
+    (``None``), never zero: "we did not read it" and "there is none" must not
+    look alike.
     """
     from backend.broker_api.account.portfolio_snapshot import build_portfolio_snapshot
 
     snapshot = dict(build_portfolio_snapshot(kite, account_scope) or {})
     funds = snapshot.get("funds")
     equity = dict(funds).get("equity") if isinstance(funds, Mapping) else None
-    available = dict(equity).get("available") if isinstance(equity, Mapping) else None
-    cash = dict(available).get("cash") if isinstance(available, Mapping) else None
-    if cash is None or isinstance(cash, bool):
-        return None
-    try:
-        return float(cash)
-    except (TypeError, ValueError):
-        return None
+    return _live_balance(equity)
 
 
 def live_margin_evidence(
@@ -168,7 +177,7 @@ def live_margin_evidence(
     The ONE evidence reader carries two facts together:
 
     * ``required_inr`` - the broker's own order margin for the exact frozen legs;
-    * ``usable`` - authoritative account FUNDS (``equity.available.cash``) read
+    * ``usable`` - authoritative account FUNDS (``equity.available.live_balance``) read
       through the read-only portfolio snapshot boundary.
 
     ``None`` is a real answer: admission refuses MARGIN_UNAVAILABLE rather than
@@ -195,7 +204,7 @@ def live_margin_evidence(
             "required_inr": required_inr,
             "required_margin_inr": required_inr,
             "as_of": _utcnow(),
-            "source": "portfolio_snapshot:funds.equity.available.cash",
+            "source": "portfolio_snapshot:funds.equity.available.live_balance",
             "account_scope": str(account_scope or ""),
             "legs": [
                 str(leg.get("instrument_id") or leg.get("tradingsymbol") or "")
@@ -260,14 +269,7 @@ def _basket_required_inr(
 def _option_available_funds(kite: Any) -> Optional[float]:
     margins = kite.margins()
     equity = dict(margins).get("equity")
-    available = dict(equity).get("available") if isinstance(equity, Mapping) else None
-    cash = dict(available).get("cash") if isinstance(available, Mapping) else None
-    if cash is None or isinstance(cash, bool):
-        return None
-    try:
-        return float(cash)
-    except (TypeError, ValueError):
-        return None
+    return _live_balance(equity)
 
 
 def _option_is_reduction_only(plan: Mapping[str, Any], legs: list[Any]) -> bool:

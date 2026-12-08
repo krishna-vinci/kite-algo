@@ -2208,10 +2208,26 @@ class LiveMarginEvidenceReaderTests(unittest.TestCase):
             def profile(self):
                 return {"meta": {}}
 
-        self.assertEqual(_cnc_available_cash(_Kite({"equity": {"available": {"cash": 0.0}}}), "kite:A"), 0.0)
+        self.assertEqual(_cnc_available_cash(_Kite({"equity": {"available": {"live_balance": 0.0}}}), "kite:A"), 0.0)
         self.assertEqual(
-            _cnc_available_cash(_Kite({"equity": {"available": {"cash": 1234.5}}}), "kite:A"), 1234.5
+            _cnc_available_cash(_Kite({"equity": {"available": {"live_balance": 1234.5}}}), "kite:A"), 1234.5
         )
+
+    def test_funds_include_todays_deposit_and_exclude_collateral(self):
+        from types import SimpleNamespace
+
+        from backend.strategies.plan_pipeline import _cnc_available_cash, _option_available_funds
+
+        funds = {"equity": {"net": 393342.95, "available": {
+            "cash": -1102.3, "opening_balance": -1102.3, "intraday_payin": 250000,
+            "live_balance": 248897.65, "collateral": 144445.3,
+        }}}
+        kite = SimpleNamespace(
+            margins=lambda: funds, holdings=lambda: [],
+            positions=lambda: {"net": [], "day": []}, profile=lambda: {"meta": {}},
+        )
+        self.assertEqual(_cnc_available_cash(kite, "kite:A"), 248897.65)
+        self.assertEqual(_option_available_funds(kite), 248897.65)
 
 
 class LiveOptionMarginReaderTests(unittest.TestCase):
@@ -2359,9 +2375,9 @@ class LiveOptionMarginReaderTests(unittest.TestCase):
             {},
             {"equity": {}},
             {"equity": {"available": {}}},
-            {"equity": {"available": {"cash": None}}},
-            {"equity": {"available": {"cash": "n/a"}}},
-            {"equity": {"available": {"cash": {"amount": 10}}}},
+            {"equity": {"available": {"live_balance": None}}},
+            {"equity": {"available": {"live_balance": "n/a"}}},
+            {"equity": {"available": {"live_balance": {"amount": 10}}}},
         )
         for funds in cases:
             with self.subTest(funds=funds):
