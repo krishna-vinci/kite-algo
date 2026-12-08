@@ -32,6 +32,7 @@ def test_alternate_signal_and_final_date():
 
 class _Ctx:
     run_id = "run-1"
+    occurrence = None
 
     def __init__(self, held, *, pending=(), status="executed", **params):
         self.params = {"symbol": "NIFTYBEES", "quantity": 1, "signal": "alternate", **params}
@@ -53,6 +54,7 @@ class _Ctx:
 
     def _submit(self, payload, *, idempotency_key):
         self.orders.append((payload["payload"], idempotency_key))
+        self.evaluation = (payload["evaluation_id"], payload["evaluation_kind"])
         if self.status == "executed":
             self.held = payload["payload"]["target_quantity"]
         return {"execution_request": {"request_id": "R"}}
@@ -71,3 +73,11 @@ def test_pending_work_sends_nothing_and_a_refusal_allows_tomorrow():
     waiting = _Ctx(0, pending=[{}])
     assert strategy.main(waiting) == 1 and not waiting.orders
     assert strategy.main(_Ctx(0, status="refused")) == 0
+
+
+def test_a_scheduled_run_answers_its_own_occurrence():
+    manual, scheduled = _Ctx(1), _Ctx(1)
+    scheduled.occurrence = {"evaluation_id": "occ-1", "evaluation_kind": "scheduled_occurrence"}
+    assert strategy.main(manual) == 0 and strategy.main(scheduled) == 0
+    assert manual.evaluation[1] == "run_now"
+    assert scheduled.evaluation == ("occ-1", "scheduled_occurrence")

@@ -109,10 +109,12 @@ def main(ctx):
 
     say(f"holding {held}, target {target}, price {price}")
     key = f"nifty-trend-{identity['strategy_id']}-{today}{params.get('run_key') or ''}"
+    # A scheduled run must answer the occurrence it was started for.
+    occurrence = ctx.occurrence or {}
     submitted = ctx.run.submit_and_request_execution(
         {
-            "evaluation_id": key,
-            "evaluation_kind": "run_now",
+            "evaluation_id": occurrence.get("evaluation_id") or key,
+            "evaluation_kind": occurrence.get("evaluation_kind") or "run_now",
             "strategy_id": identity["strategy_id"],
             "strategy_run_id": ctx.run_id,
             "account_scope": identity["account_id"],
