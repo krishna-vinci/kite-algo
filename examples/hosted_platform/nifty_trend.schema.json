@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Nifty trend (delivery)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["symbol", "quantity"],
+  "properties": {
+    "symbol": {"type": "string", "minLength": 1, "description": "NSE share or fund to hold, for example NIFTYBEES."},
+    "quantity": {"type": "integer", "minimum": 1, "description": "Units to hold when the signal is on."},
+    "signal": {"type": "string", "enum": ["trend", "alternate"], "default": "trend", "description": "trend: hold above the moving average. alternate: buy one run, sell the next."},
+    "index": {"type": "string", "default": "NSE:NIFTY50", "description": "Index used by the trend signal."},
+    "period": {"type": "integer", "minimum": 5, "maximum": 100, "default": 50, "description": "Moving-average length in market days."},
+    "final_date": {"type": "string", "format": "date", "description": "From this date the strategy only sells."},
+    "run_key": {"type": "string", "maxLength": 20, "description": "Testing only: allows another run on the same day."}
+  }
+}
