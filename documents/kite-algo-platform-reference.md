@@ -975,3 +975,14 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 - Plan and progress: `documents/hosted-strategies-production-live-readiness-plan-2026-09-25.md`.
 - Competitive plan: `documents/openalgo-competitive-production-plan-2026-09-26.md`.
 - Orchestration (Claude plans, Codex implements): `.claude/skills/codex-orchestrate/SKILL.md`.
+
+## Delivery strategies: behaviour fixed on 2026-12-08
+
+- Live funds checks use Kite's `live_balance`, not the opening `cash`. Collateral is not counted.
+- A settled live order is no longer reported to the strategy as pending.
+- `GET /worker/runs/{id}/positions` rebuilds the strategy's own book when it is stale, and always for paper.
+- A held live position that matches the published book does not block the strategy's next run.
+- Live Flatten withdraws leftover approvals once the evaluator is proven stopped.
+- Still open: MIS reductions wait for square-off, Flatten cannot sell settled holdings, and a rebalance of an
+  invested portfolio can be refused because existing holdings count against the allocation twice.
+- `examples/hosted_platform/nifty_trend.py` is the reference one-instrument delivery strategy.

@@ -86,7 +86,8 @@ def main(ctx):
     candles = []
     if params.get("signal", "trend") == "trend":
         index = str(params.get("index") or "NSE:NIFTY 50")
-        candles = ctx.client.get_candles(index, interval="day", lookback=400).get("candles") or []
+        history = ctx.client.get_historical_candles(index, timeframe="day", lookback_days=600, passthrough=True)
+        candles = history.get("candles") or []
     target = target_quantity(params, held, quantity, today, candles)
     if target is None:
         say("no order: the index history is missing or old")
