@@ -11,6 +11,8 @@ export type PlatformLiveSettings = {
   live_enabled: boolean;
   lanes: PlatformLiveLanes;
   lanes_source: "db" | "env";
+  /** Buying stops for the day once the account is down by this much. */
+  account_daily_loss_cap_inr?: number | null;
   account: { scope: string; allowed: boolean };
   updated_at: string | null;
   updated_by: string | null;
@@ -18,6 +20,8 @@ export type PlatformLiveSettings = {
 
 export type PlatformLiveSettingsPayload = {
   lanes: PlatformLiveLanes;
+  /** Left out, the cap stays as it is; `null` removes it. */
+  account_daily_loss_cap_inr?: number | null;
   reason: string;
 };
 
@@ -62,9 +66,20 @@ export type PlatformStatus = {
   market_data: { state: PlatformComponentState; last_tick_age_s: number | null };
   strategy_runner: { state: PlatformComponentState; last_seen_age_s: number | null };
   live: { enabled: boolean; lanes_open: string[] };
+  risk?: { day_pnl_inr: number | null; cap_inr: number | null; cap_reached: boolean };
 };
+export type ReadinessCheck = {
+  status: string;
+  age_s: number | null;
+  detail: string;
+  gates_entries: boolean;
+};
+
 export type TradingReadiness = {
   entry_open: boolean;
+  checked_at?: string;
+  failing?: string[];
+  checks?: Record<string, ReadinessCheck>;
 };
 
 export type SafetyPosition = {

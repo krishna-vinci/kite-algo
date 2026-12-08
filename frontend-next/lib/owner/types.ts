@@ -1,0 +1,120 @@
+/** Read-only documents behind Home, Portfolio and Strategies (`/api/platform/*`). */
+
+export type StrategyShare = { strategy_id: string; name: string; quantity: number };
+
+export type PortfolioHolding = {
+  symbol: string;
+  exchange: string;
+  quantity: number;
+  unsettled_quantity: number;
+  average_price: number;
+  last_price: number;
+  value: number;
+  pnl: number;
+  day_change: number;
+  day_change_percent: number;
+  strategies: StrategyShare[];
+};
+
+export type PortfolioPosition = {
+  symbol: string;
+  exchange: string;
+  product: string;
+  quantity: number;
+  average_price: number;
+  last_price: number;
+  pnl: number;
+  bought_today: number;
+  sold_today: number;
+  strategies: StrategyShare[];
+};
+
+export type PortfolioOrder = {
+  order_id: string;
+  placed_at: string | null;
+  symbol: string;
+  exchange: string;
+  product: string;
+  side: "BUY" | "SELL" | string;
+  order_type: string;
+  quantity: number;
+  filled_quantity: number;
+  average_price: number;
+  price: number;
+  trigger_price: number;
+  status: string;
+  message: string | null;
+  strategy: { strategy_id: string; name: string } | null;
+};
+
+export type Portfolio = {
+  as_of: string;
+  /** True when Kite did not answer and this is the last good copy. */
+  stale: boolean;
+  funds: { available: number; opening: number; collateral: number; used: number };
+  holdings: PortfolioHolding[];
+  positions: PortfolioPosition[];
+  orders: PortfolioOrder[];
+};
+
+export type StrategyRun = {
+  job_id: string;
+  strategy_id: string;
+  status: string;
+  execution_mode: string;
+  scheduled: boolean;
+  replacement_blocked: boolean;
+  started_at: string | null;
+  finished_at: string | null;
+  last_line: string | null;
+};
+
+export type StrategyOverview = {
+  strategy_id: string;
+  name: string;
+  description: string | null;
+  enabled: boolean;
+  mode: string;
+  approval: string;
+  created_at: string | null;
+  last_run: StrategyRun | null;
+  last_request: { status: string; refusal_code: string | null; at: string | null; job_id: string | null } | null;
+  awaiting_approval: number;
+  unresolved: number;
+  option_runs_needing_owner: number;
+  schedule: {
+    enabled: boolean;
+    paused: boolean;
+    kind: string;
+    at_time: string;
+    next_run_at: string | null;
+    last_occurrence: { due_at: string | null; status: string; skip_reason: string | null } | null;
+  } | null;
+  holding: {
+    symbol: string;
+    exchange: string;
+    product: string;
+    quantity: number;
+    average_price: number | null;
+    /** Set when the app could not match this holding to a known instrument. */
+    problem?: string | null;
+  }[];
+  fills: number | null;
+  realized_pnl: number | null;
+};
+
+export type StrategiesOverview = {
+  strategies: StrategyOverview[];
+  recent_runs: (StrategyRun & { strategy_name: string })[];
+};
+
+export type StrategyTrade = {
+  order_id: string;
+  at: string | null;
+  symbol: string | null;
+  exchange: string | null;
+  product: string;
+  side: "BUY" | "SELL";
+  quantity: number;
+  price: number;
+};

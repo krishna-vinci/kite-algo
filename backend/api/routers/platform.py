@@ -16,6 +16,9 @@ Owner surfaces that span every hosted strategy:
 ``GET /api/platform/readiness``
     Live entry readiness and the evidence for each check.
 
+``GET /api/platform/portfolio``, ``GET /api/platform/strategies``
+    Read-only documents for the owner's Home, Portfolio and Strategies pages.
+
 ``GET /api/strategies/approvals/pending``
     Every execution request awaiting THIS owner's decision, across strategies.
     Approve/reject keep using the existing
@@ -32,6 +35,7 @@ route here.
 from __future__ import annotations
 
 import os
+from datetime import datetime, timezone
 from typing import Any, Literal
 
 from pydantic import BaseModel
@@ -79,7 +83,11 @@ from backend.platform.options_settings import (
     read_options_settings,
     update_options_settings,
 )
-from backend.platform.status import broker_account_view, platform_status_view
+from backend.platform.status import (
+    broker_account_view,
+    platform_account_scope,
+    platform_status_view,
+)
 from backend.strategies.execution_requests import ExecutionRequestService
 from backend.strategies.live_settings import hosted_live_enabled
 
@@ -271,6 +279,69 @@ async def get_trading_readiness(owner: str = Depends(require_strategy_owner)) ->
         "failing": snapshot.failing,
         "checks": trading_readiness.checks_view(snapshot.checks),
     }
+
+
+def _read_portfolio(session_factory: Any) -> dict:
+    from backend.broker_api.session.kite_session import build_kite_client, get_system_access_token
+    from backend.platform.owner_views import build_portfolio, portfolio_cache
+
+    account = platform_account_scope(session_factory)
+    with session_factory() as db:
+        token = get_system_access_token(db)
+    if not account or not token:
+        raise HTTPException(503, "Kite is not connected")
+    kite = build_kite_client(token, session_id="system")
+    value = portfolio_cache.read(
+        account,
+        lambda: build_portfolio(kite, account_id=account, session_factory=session_factory),
+    )
+    if value is None:
+        raise HTTPException(503, "Kite did not answer")
+    return value
+
+
+@router.get("/platform/portfolio")
+def get_portfolio(
+    owner: str = Depends(require_strategy_owner),
+    session_factory: Any = Depends(_platform_db),
+) -> dict:
+    """Funds, holdings, positions and today's orders, with the owning strategy."""
+    return _read_portfolio(session_factory)
+
+
+@router.get("/platform/strategies")
+def get_strategies_overview(
+    owner: str = Depends(require_strategy_owner),
+    session_factory: Any = Depends(_platform_db),
+) -> dict:
+    """Every strategy's state, next run, holding and result in one read."""
+    from backend.api.routers.strategies import _schedule_mapping
+    from backend.platform.owner_views import strategies_overview
+    from backend.strategies.scheduling import next_occurrence
+
+    now = datetime.now(timezone.utc)
+
+    def next_run(schedule: Any):
+        following = next_occurrence(_schedule_mapping(schedule), now=now)
+        return following.due_at if following is not None else None
+
+    return strategies_overview(owner, session_factory=session_factory, next_run=next_run)
+
+
+@router.get("/platform/strategies/{strategy_id}/trades")
+def get_strategy_trades(
+    strategy_id: str,
+    owner: str = Depends(require_strategy_owner),
+    session_factory: Any = Depends(_platform_db),
+) -> dict:
+    """The trades that make up one strategy's own book, newest first."""
+    from backend.platform.owner_views import strategy_trades
+    from backend.strategies.repository import SqlAlchemyStrategyRepository
+
+    strategy = SqlAlchemyStrategyRepository(session_factory).get_strategy(owner, strategy_id)
+    if strategy is None:
+        raise HTTPException(404, "Strategy not found")
+    return {"strategy_id": strategy_id, "trades": strategy_trades(session_factory, strategy)}
 
 
 class WriteClaimResolution(BaseModel):

@@ -1,80 +1,58 @@
-import { screen } from "@testing-library/react";
+import { screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
+
 import { AppShell } from "@/components/app-shell";
 import { navigation } from "@/lib/navigation";
 import { renderWithQueryClient } from "@/tests/render-with-query-client";
 
-vi.mock("@/features/trading/hooks/use-trading-console-data", () => ({
-  useTradingConsoleData: () => ({
-    runtime: {
-      brokerConnected: true,
-      brokerStatus: "connected",
-      brokerMode: "system",
-      brokerLastSuccessAt: null,
-      brokerLastFailureAt: null,
-      brokerLastError: null,
-      brokerNextRefreshAt: null,
-      websocketStatus: "connected",
-      paperAvailable: true,
-      appAuthenticated: true,
-    },
-    quotes: [],
-    paper: {
-      accountScope: "default",
-      account: {
-        accountScope: "default",
-        currency: "INR",
-        startingBalance: 100000,
-        availableFunds: 90000,
-        blockedFunds: 10000,
-        realizedPnl: 0,
-        unrealizedPnl: 0,
-        openPositionCount: 0,
-      },
-      activeStrategyCount: 0,
-      strategies: [],
-    },
-    broker: { positions: [], activeCount: 0 },
+vi.mock("@/lib/platform/api", () => ({
+  fetchPlatformStatus: vi.fn().mockResolvedValue({
+    mode: "live",
+    broker: { state: "connected", detail: null },
+    market_data: { state: "ok", last_tick_age_s: 1 },
+    strategy_runner: { state: "ok", last_seen_age_s: 1 },
+    live: { enabled: true, lanes_open: ["cnc"] },
   }),
+  fetchTradingReadiness: vi.fn().mockResolvedValue({ entry_open: false, checks: {} }),
+}));
+vi.mock("@/lib/hosted-strategies/api", () => ({
+  fetchPendingApprovals: vi.fn().mockResolvedValue({ count: 2, items: [] }),
+}));
+vi.mock("@/features/trading/hooks/use-marketwatch-quotes", () => ({
+  useMarketwatchQuotes: () => ({ connected: false, quotes: [] }),
 }));
 
+function renderShell(activeHref: string) {
+  renderWithQueryClient(
+    <AppShell navigation={navigation} activeHref={activeHref}>
+      <h1>Page</h1>
+    </AppShell>,
+  );
+  const [desktop, phone] = screen.getAllByRole("navigation", { name: "Primary" });
+  return { desktop, phone };
+}
+
 describe("AppShell", () => {
-  it("renders the terminal shell chrome", () => {
-    renderWithQueryClient(
-      <AppShell navigation={navigation} activeHref="/strategies">
-        <section aria-label="smoke content">
-          <h1>Strategies</h1>
-        </section>
-      </AppShell>,
-    );
-
-    expect(screen.getByText("K")).toBeInTheDocument();
-    expect(screen.getByTitle("Strategies")).toHaveAttribute("href", "/strategies");
-    expect(screen.getByText("STRATEGIES")).toBeInTheDocument();
-    expect(screen.getByText(/no active strategies/i)).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "Strategies" })).toBeInTheDocument();
+  it("names every page in the menu and marks the open one", async () => {
+    const { desktop } = renderShell("/strategies/s-1");
+    for (const item of navigation) {
+      expect(within(desktop).getByRole("link", { name: new RegExp(`^${item.label}`) })).toHaveAttribute("href", item.href);
+    }
+    expect(within(desktop).getByRole("link", { name: /^Strategies/ })).toHaveAttribute("aria-current", "page");
+    expect(within(desktop).getByRole("link", { name: "Home" })).not.toHaveAttribute("aria-current");
+    expect((await screen.findAllByLabelText("2 approvals waiting")).length).toBeGreaterThan(0);
   });
 
-  it("includes Journal and Safety in the navigation rail", () => {
-    renderWithQueryClient(
-      <AppShell navigation={navigation} activeHref="/dashboard">
-        <div>content</div>
-      </AppShell>,
-    );
-
-    const journalLink = screen.getByTitle("Journal");
-    expect(journalLink).toBeInTheDocument();
-    expect(journalLink).toHaveAttribute("href", "/journal");
-    expect(screen.getByRole("link", { name: "Safety" })).toHaveAttribute("href", "/safety");
+  it("keeps Safety two taps away on a phone", async () => {
+    const { phone } = renderShell("/dashboard");
+    await userEvent.setup().click(within(phone).getByRole("button", { name: "More" }));
+    expect(await screen.findByRole("link", { name: "Safety" })).toHaveAttribute("href", "/safety");
   });
 
-  it("does not render trading dock on journal workspace", () => {
-    renderWithQueryClient(
-      <AppShell navigation={navigation} activeHref="/journal">
-        <div>content</div>
-      </AppShell>,
-    );
-
-    expect(screen.queryByText(/active strategies/i)).not.toBeInTheDocument();
+  it("says when buying is blocked and what trades with real money", async () => {
+    renderShell("/dashboard");
+    expect(await screen.findByText("Buying is blocked")).toBeInTheDocument();
+    expect(await screen.findByText("Real money: delivery")).toBeInTheDocument();
   });
 });

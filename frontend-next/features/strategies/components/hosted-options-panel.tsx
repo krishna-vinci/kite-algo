@@ -1046,7 +1046,7 @@ function PendingWorkPreviewTable({ items }: Readonly<{ items: PendingWorkItem[] 
   );
 }
 
-function CancelPendingWorkControl({ strategyId }: Readonly<{ strategyId: string }>) {
+export function CancelPendingWorkControl({ strategyId }: Readonly<{ strategyId: string }>) {
   const [open, setOpen] = useState(false);
   const previewQuery = usePendingWork(strategyId, open);
   const mutation = useCancelPendingWork(strategyId);
@@ -1185,7 +1185,7 @@ function blockedItemGuidance(item: FlattenManifestItem): ReactNode {
 
 function FlattenManifestTable({ items }: Readonly<{ items: FlattenManifestItem[] }>) {
   if (items.length === 0) {
-    return <p className="text-xs text-muted-foreground">No manifest items recorded yet.</p>;
+    return <p className="text-xs text-muted-foreground">Nothing to close yet.</p>;
   }
   return (
     <Table>
@@ -1256,7 +1256,7 @@ function FlattenStopSummary({ stop }: Readonly<{ stop: FlattenStopView | null | 
   if (!stop) return null;
   return (
     <p className="text-xs text-muted-foreground" data-testid="flatten-stop-state">
-      Evaluator stop:{" "}
+      Strategy stop:{" "}
       <span className="font-medium text-foreground">{stop.requested ? "requested" : "not requested"}</span> ·
       state {stop.state}
       {stop.jobs.length > 0 ? ` · ${stop.jobs.length} job(s)` : ""}
@@ -1275,7 +1275,7 @@ function FlattenDoneConditionsList({
   if (entries.length === 0) return null;
   return (
     <div className="flex flex-col gap-1" data-testid="flatten-done-conditions">
-      <h5 className="text-xs font-medium">Done conditions</h5>
+      <h5 className="text-xs font-medium">Finished when</h5>
       <ul className="flex flex-col gap-0.5 text-xs">
         {entries.map(([key, met]) => (
           <li key={key} className="flex items-center gap-2">
@@ -1306,10 +1306,11 @@ function FlattenDoneConditionsList({
  * needs the owner to type the strategy's own name; resuming an already
  * confirmed, blocked operation does not re-prompt for it.
  */
-function FlattenControl({
+export function FlattenControl({
   strategyId,
   strategyName,
-}: Readonly<{ strategyId: string; strategyName: string }>) {
+  live = false,
+}: Readonly<{ strategyId: string; strategyName: string; live?: boolean }>) {
   const [open, setOpen] = useState(false);
   const [confirmText, setConfirmText] = useState("");
   const [actionError, setActionError] = useState<string | null>(null);
@@ -1345,8 +1346,8 @@ function FlattenControl({
       setResult(response);
       toast.success(
         response.status === "complete"
-          ? "Flatten complete. This strategy has no qualifying pending entry, open option risk or attributed exposure left."
-          : "Flatten started: evaluator stopped, then pending entries, option structures and other positions are worked through in order.",
+          ? "Done. This strategy holds nothing and has no open orders."
+          : "Closing has started. Watch the progress here.",
       );
       setConfirmText("");
     } catch (error) {
@@ -1364,12 +1365,12 @@ function FlattenControl({
   return (
     <>
       <Button
-        size="sm"
-        variant="destructive"
+        variant="outline"
+        className="text-loss hover:text-loss"
         onClick={() => setOpen(true)}
         data-testid="option-control-flatten"
       >
-        Flatten
+        Close everything it holds
       </Button>
       <Dialog
         open={open}
@@ -1380,24 +1381,26 @@ function FlattenControl({
       >
         <DialogContent className="sm:max-w-2xl">
           <DialogHeader>
-            <DialogTitle>Flatten this strategy?</DialogTitle>
+            <DialogTitle>Close everything this strategy holds?</DialogTitle>
             <DialogDescription>
-              This is a governed sequence, not one instant order, and it is{" "}
-              <span className="font-medium text-foreground">not</span> an account-wide liquidation — it acts
-              only on this strategy&apos;s own attributed exposure.
+              {live ? (
+                <span className="font-medium text-live">This sends real orders to Kite. </span>
+              ) : null}
+              It sells or buys back only what this strategy holds. Your own shares and your other
+              strategies are not touched.
             </DialogDescription>
           </DialogHeader>
           <ul className="list-disc pl-5 text-xs text-muted-foreground">
-            <li>Stops the evaluator first, so no new plan can race this operation.</li>
-            <li>Cancels only pending entry work this strategy can prove it owns — never protective or reduction orders.</li>
-            <li>Exits open option structures one at a time, shorts first; hedges release only once proven closed.</li>
-            <li>Closes other positions with governed, risk-reducing orders.</li>
+            <li>First, the strategy is stopped so it cannot place new orders.</li>
+            <li>Its open buy orders are cancelled. Orders that protect or close a position stay.</li>
+            <li>Options trades are closed one at a time, sold options first.</li>
+            <li>Then shares and futures are closed. It may take a minute, and you can watch each one here.</li>
           </ul>
 
           {result && items.length > 0 ? (
             <div className="flex flex-col gap-2">
               <div className="flex items-center justify-between">
-                <h5 className="text-xs font-medium">Manifest</h5>
+                <h5 className="text-xs font-medium">Progress</h5>
                 <span
                   className={`inline-flex rounded-full border px-2 py-0.5 text-xs font-medium ${flattenItemStateTone(
                     result.status === "complete" ? "done" : result.status === "blocked" ? "blocked" : "in_progress",
@@ -1416,20 +1419,20 @@ function FlattenControl({
 
           {result && (result.status === "in_progress" || result.status === "accepted") ? (
             <p className="text-xs text-muted-foreground" data-testid="flatten-running-note">
-              This operation is still running. The manifest above refreshes automatically until it settles.
+              Still working. This list updates by itself until everything is closed.
             </p>
           ) : null}
 
           {!result || result.status === "blocked" ? (
             result && result.status === "blocked" ? (
               <p className="text-xs text-muted-foreground">
-                This operation is blocked on the item(s) above. Resolve what each one names, then resume —
-                completed work stays completed.
+                It stopped at the items above. Fix what each one says, then continue. What is already
+                closed stays closed.
               </p>
             ) : (
               <div className="flex flex-col gap-2">
                 <p className="text-xs text-muted-foreground">
-                  Type this strategy&apos;s name to confirm —{" "}
+                  To confirm, type the strategy&apos;s name:{" "}
                   <span className="font-mono text-foreground">
                     {nameLoaded ? strategyName : "loading…"}
                   </span>
@@ -1490,16 +1493,16 @@ function FlattenControl({
 
           <DialogFooter>
             <Button variant="outline" onClick={() => setOpen(false)}>
-              Close
+              Go back
             </Button>
             {result && result.status === "blocked" ? (
               <Button onClick={runFlatten} disabled={mutation.isPending} data-testid="flatten-resume">
                 {mutation.isPending ? <Loader2Icon className="size-3 animate-spin" aria-hidden /> : null}
-                Resume flatten
+                Continue closing
               </Button>
             ) : result && result.status === "complete" ? (
               <Button variant="outline" onClick={() => setResult(null)} data-testid="flatten-restart">
-                Start a new flatten
+                Close again
               </Button>
             ) : !result ? (
               <Button
@@ -1509,7 +1512,7 @@ function FlattenControl({
                 data-testid="flatten-confirm"
               >
                 {mutation.isPending ? <Loader2Icon className="size-3 animate-spin" aria-hidden /> : null}
-                Confirm flatten
+                Close everything
               </Button>
             ) : null}
           </DialogFooter>
@@ -1601,8 +1604,8 @@ export function OptionsControls({
         </p>
       </ControlCard>
       <ControlCard
-        title="Flatten"
-        description="Stops the evaluator, then closes this strategy's own exposure — never a whole-account liquidation."
+        title="Close everything"
+        description="Stops the strategy, then closes only what it holds. The rest of your account is not touched."
       >
         <FlattenControl strategyId={strategyId} strategyName={strategyName} />
       </ControlCard>

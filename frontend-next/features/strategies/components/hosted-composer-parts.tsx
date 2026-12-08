@@ -45,7 +45,7 @@ export function ReadinessView({
   if (state.kind === "idle") {
     return (
       <p className="text-xs text-muted-foreground">
-        Readiness is checked as you type. Nothing is run and nothing is stored.
+        The code is checked as you type. Nothing runs and nothing is saved yet.
       </p>
     );
   }
@@ -56,7 +56,7 @@ export function ReadinessView({
         data-testid="readiness-checking"
       >
         <Loader2Icon className="size-3 animate-spin" aria-hidden />
-        Checking the current source…
+        Checking the code
       </p>
     );
   }
@@ -64,7 +64,7 @@ export function ReadinessView({
     return (
       <Alert variant="destructive" data-testid="readiness-error">
         <AlertTriangleIcon className="size-4" aria-hidden />
-        <AlertTitle>The readiness check did not answer</AlertTitle>
+        <AlertTitle>The code check did not answer</AlertTitle>
         <AlertDescription>{state.message}</AlertDescription>
       </Alert>
     );
@@ -78,8 +78,7 @@ export function ReadinessView({
           {/* One child: the description is a grid, so an inline <code> would
               otherwise be laid out as its own row. */}
           <span>
-            A compatible <code>main(ctx)</code> was found, every check passed, and the imports are
-            available in the runner.
+            The code starts correctly and everything it needs is installed.
           </span>
         </AlertDescription>
       </Alert>
@@ -89,7 +88,7 @@ export function ReadinessView({
     return (
       <Alert data-testid="readiness-unknown">
         <CircleAlertIcon className="size-4" aria-hidden />
-        <AlertTitle>Partly verified — not certified ready</AlertTitle>
+        <AlertTitle>Only partly checked</AlertTitle>
         <AlertDescription>
           <ul className="list-disc pl-4">
             {state.reasons.map((reason, index) => (
@@ -133,11 +132,11 @@ export function AddParameterField({
   function add() {
     const trimmed = name.trim();
     if (!trimmed) {
-      toast.error("Give the parameter a name.");
+      toast.error("Give the setting a name.");
       return;
     }
     if (existing.includes(trimmed)) {
-      toast.error("That parameter name is already used.");
+      toast.error("That name is already used.");
       return;
     }
     onAdd({
@@ -161,7 +160,7 @@ export function AddParameterField({
     return (
       <div>
         <Button type="button" variant="outline" size="sm" onClick={() => setOpen(true)}>
-          Add a parameter
+          Add a setting
         </Button>
       </div>
     );

@@ -22,14 +22,14 @@ describe("hosted strategy format helpers", () => {
 
   it("labels unknown statuses without inventing a state", () => {
     expect(jobStatusLabel("running")).toBe("Running");
-    expect(jobStatusLabel("recovery_required")).toBe("Recovery required");
+    expect(jobStatusLabel("recovery_required")).toBe("Held, needs clearing");
     expect(jobStatusLabel("made_up")).toBe("made_up");
     expect(jobStatusLabel(null)).toBe("Unknown");
   });
 
   it("keeps the cleanup-unresolved stop state distinct from confirmed", () => {
-    expect(stopStateLabel("cleanup_unresolved")).toBe("Cleanup unresolved");
-    expect(stopStateLabel("confirmed")).toBe("Stopped and process cleanup confirmed");
+    expect(stopStateLabel("cleanup_unresolved")).toBe("Stop requested, but the app could not confirm it ended");
+    expect(stopStateLabel("confirmed")).toBe("Stopped");
     // A never-launched attempt must not claim process cleanup.
     expect(stopStateLabel("confirmed", false)).toBe("Stopped before launch");
   });

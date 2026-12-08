@@ -13,6 +13,8 @@ export type OptionContractView = {
   lot_size: number | null;
   ltp: number | null;
   iv: number | null;
+  /** "expiry_fallback" when the strike had no value of its own. */
+  iv_source?: string | null;
   oi: number | null;
   delta: number | null;
   gamma: number | null;

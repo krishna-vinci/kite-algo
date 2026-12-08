@@ -33,7 +33,6 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { SectionLabel } from "@/components/operator/section-label";
 import { ScopeSelect } from "@/features/alerts/components/scope-select";
 import {
   ChangeFrequencyDialog,
@@ -84,10 +83,9 @@ function EmptyState() {
   return (
     <div className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-border/70 bg-background/40 px-6 py-12 text-center">
       <BellRingIcon className="size-4 text-muted-foreground/50" aria-hidden />
-      <p className="text-sm font-medium text-muted-foreground">No alerts in this scope</p>
+      <p className="text-sm font-medium text-muted-foreground">No alerts yet</p>
       <p className="max-w-md text-xs text-muted-foreground/70">
-        An empty list under an authorized scope means no alerts exist for it — not that the
-        scope is wrong. Create one to get started.
+        Create one to get a message when a price crosses a level you choose.
       </p>
       <Button asChild size="sm" className="mt-2">
         <Link href="/alerts/new">
@@ -190,8 +188,8 @@ function WorkflowRow({
 
   return (
     <>
-      <TableRow ref={ref}>
-        <TableCell className="max-w-[22rem]">
+      <TableRow ref={ref} className="flex flex-col py-2 md:table-row md:py-0">
+        <TableCell className="px-4 whitespace-normal md:max-w-[22rem]">
           <Link href={href} className="block truncate font-medium hover:underline">
             {rule
               ? describeRule(
@@ -209,14 +207,14 @@ function WorkflowRow({
             </p>
           )}
         </TableCell>
-        <TableCell>
+        <TableCell className="px-4 whitespace-normal md:px-2">
           <RowQuote workflow={workflow} inViewport={inViewport} />
         </TableCell>
-        <TableCell>
+        <TableCell className="px-4 whitespace-normal md:px-2">
           <div className="flex flex-col items-start gap-1">
             <StatusBadge tone={view.tone}>{view.label}</StatusBadge>
             <span className="text-xs text-muted-foreground">
-              {workflow.channels.length > 0 ? summarizeList(workflow.channels, 2) : "no destination"}
+              {workflow.channels.length > 0 ? summarizeList(workflow.channels, 2) : "Not sent anywhere"}
             </span>
             <span className="text-xs text-muted-foreground">
               {describeLastChecked(
@@ -226,7 +224,7 @@ function WorkflowRow({
             </span>
           </div>
         </TableCell>
-        <TableCell>
+        <TableCell className="px-4 whitespace-normal md:px-2">
           <div className="flex flex-wrap items-center gap-2">
             {lifecycle === "paused" ? (
               <Button size="xs" variant="outline" disabled={busy} onClick={() => resume.mutate()}>
@@ -427,23 +425,21 @@ function AlertsListPageInner() {
   return (
     <div className="flex flex-col gap-6 pb-8">
       <div className="flex flex-wrap items-end justify-between gap-3">
-        <SectionLabel
-          eyebrow="Alerts"
-          title="Alerts and screeners"
-          description="What is watching what, where the price is, and when it was last checked. Alerts never place orders."
-        />
-        <div className="flex items-center gap-3">
-          <ScopeSelect
-            scopes={scopes}
-            value={scope}
-            onChange={setScope}
-            disabled={scopesLoading}
-          />
+        <div className="max-w-2xl">
+          <h1 className="text-xl font-semibold tracking-tight">Alerts</h1>
+          <p className="mt-1 text-muted-foreground">
+            Messages when a price or a scan meets your rule. Alerts never place orders.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          {scopes.length > 1 ? (
+            <ScopeSelect scopes={scopes} value={scope} onChange={setScope} disabled={scopesLoading} />
+          ) : null}
           <Button asChild size="sm" variant="outline">
-            <Link href="/alerts/operations">Operations</Link>
+            <Link href="/alerts/operations">Delivery and health</Link>
           </Button>
           <Button asChild size="sm" variant="outline">
-            <Link href="/alerts/universes">Universes</Link>
+            <Link href="/alerts/universes">Share lists</Link>
           </Button>
           <Button asChild size="sm" variant="outline">
             <Link href="/alerts/screeners/new">
@@ -513,7 +509,7 @@ function AlertsListPageInner() {
           disabled={refresh.isPending}
           onClick={() => refresh.mutate()}
         >
-          {refresh.isPending ? "Refreshing…" : "Refresh"}
+          {refresh.isPending ? "Updating" : "Update"}
         </Button>
       </div>
 
@@ -525,7 +521,7 @@ function AlertsListPageInner() {
         // would read as "you have no alerts".
         <Alert variant="destructive">
           <AlertCircleIcon />
-          <AlertTitle>Could not load authorized scopes</AlertTitle>
+          <AlertTitle>Could not load alerts</AlertTitle>
           <AlertDescription>
             {alertsErrorMessage(scopesErrorValue, "The scopes request failed.")}
           </AlertDescription>
@@ -545,14 +541,14 @@ function AlertsListPageInner() {
           <AlertCircleIcon />
           <AlertTitle>No alerts match this filter</AlertTitle>
           <AlertDescription>
-            {workflows.length} alert{workflows.length === 1 ? "" : "s"} exist in this scope but none
+            You have {workflows.length} alert{workflows.length === 1 ? "" : "s"}, but none
             match “{filter}”{search.trim() ? ` with “${search.trim()}”` : ""}.
           </AlertDescription>
         </Alert>
       ) : (
         <div className="rounded-xl border border-border/70 bg-card/60">
           <Table>
-            <TableHeader>
+            <TableHeader className="hidden md:table-header-group">
               <TableRow>
                 <TableHead>Alert</TableHead>
                 <TableHead>Price and target</TableHead>

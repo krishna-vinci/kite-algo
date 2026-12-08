@@ -195,10 +195,10 @@ export function presentQuote(
   if (status.state === "reconnecting" || status.state === "connecting") {
     // We cannot know the price is still live while the socket is down, whatever
     // the last frame said.
-    return { label: "RECONNECTING", tone: "warning", price, fresh: false };
+    return { label: "Reconnecting", tone: "warning", price, fresh: false };
   }
   if (status.state === "closed" || status.state === "idle") {
-    return { label: quote ? "STALE" : "NO DATA", tone: "neutral", price, fresh: false };
+    return { label: quote ? "Old price" : "No price", tone: "neutral", price, fresh: false };
   }
   const label = (quote?.freshness ?? "NO DATA") as QuoteFreshness;
   const toneByLabel: Record<QuoteFreshness, Presentation["tone"]> = {
@@ -208,5 +208,12 @@ export function presentQuote(
     "MARKET CLOSED": "neutral",
     "NO DATA": "neutral",
   };
-  return { label, tone: toneByLabel[label], price, fresh: label === "LIVE" };
+  const words: Record<QuoteFreshness, string> = {
+    LIVE: "Live",
+    DELAYED: "Delayed",
+    STALE: "Old price",
+    "MARKET CLOSED": "Market closed",
+    "NO DATA": "No price",
+  };
+  return { label: words[label], tone: toneByLabel[label], price, fresh: label === "LIVE" };
 }

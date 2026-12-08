@@ -6,12 +6,14 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { HostedStrategyDetailPage } from "./hosted-strategy-detail-page";
 import { ApiClientError } from "@/lib/api/client";
-import type { HostedStrategy, HostedStrategyOptions, HostedJobSummary } from "@/lib/hosted-strategies/types";
+import type { HostedJobSummary, HostedSchedule, HostedStrategy, HostedStrategyOptions } from "@/lib/hosted-strategies/types";
+
+const searchMock = vi.hoisted(() => ({ value: "" }));
 
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ replace: vi.fn(), push: vi.fn() }),
   usePathname: () => "/strategies/s-1",
-  useSearchParams: () => new URLSearchParams(),
+  useSearchParams: () => new URLSearchParams(searchMock.value),
 }));
 
 vi.mock("@/lib/hosted-strategies/api", () => ({
@@ -48,6 +50,15 @@ vi.mock("@/lib/hosted-strategies/api", () => ({
   saveHostedSchedule: vi.fn(),
   setHostedScheduleEnabled: vi.fn(),
   checkSourceReadiness: vi.fn(),
+  fetchOptionRuns: vi.fn().mockResolvedValue({ strategy_id: "s-1", coverage: "complete", coverage_reason: "", runs: [] }),
+  fetchFlattenStatus: vi.fn().mockResolvedValue(null),
+  fetchPendingWork: vi.fn(),
+}));
+
+vi.mock("@/lib/owner/api", () => ({
+  fetchPortfolio: vi.fn().mockRejectedValue(new Error("not needed")),
+  fetchStrategiesOverview: vi.fn().mockResolvedValue({ strategies: [], recent_runs: [] }),
+  fetchStrategyTrades: vi.fn().mockResolvedValue({ strategy_id: "s-1", trades: [] }),
 }));
 
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
@@ -55,6 +66,7 @@ vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 import {
   fetchHostedJobs,
   fetchHostedOptions,
+  fetchHostedSchedule,
   fetchHostedStrategy,
   fetchHostedVersions,
   runHostedStrategy,
@@ -149,133 +161,78 @@ describe("HostedStrategyDetailPage run-now gating", () => {
     vi.mocked(toast.error).mockReset();
   });
 
-  it("keeps a live strategy in live mode and disables Run now when the deployment does not offer live", async () => {
+  it("keeps a live strategy on real money and holds Run now when the server does not offer live", async () => {
     prime({ strategy: { default_execution_mode: "live", default_account_scope: "kite:live" } });
     renderPage();
 
-    expect(await screen.findByTestId("run-now-mode")).toHaveTextContent("Live");
-    expect(await screen.findByText(/supported here: Paper, Dry run/)).toBeInTheDocument();
     await waitFor(() =>
-      expect(screen.getByTestId("run-now-blocked-reason")).toHaveTextContent(
-        /Live execution is not enabled on this deployment/,
-      ),
+      expect(screen.getByTestId("run-now-blocked-reason")).toHaveTextContent(/Live execution is not enabled/),
     );
     expect(screen.getByRole("button", { name: /run now/i })).toBeDisabled();
-    // The stored live strategy stays visible; it was not rewritten to paper.
-    expect(screen.getByText(/Live · finite/)).toBeInTheDocument();
-    // The retry identity is internal: the operator never sees or types a key.
-    expect(screen.queryByLabelText(/idempotency/i)).toBeNull();
+    // The stored mode stays visible; it was not rewritten to paper.
+    expect(screen.getByText("Real money")).toBeInTheDocument();
+    expect(screen.queryByText("Paper")).not.toBeInTheDocument();
   });
 
-  it("enables Run now for a live strategy and labels the lanes the server supports", async () => {
+  it("says real money before a live run, and sends nothing until that is confirmed", async () => {
     prime({
-      strategy: { default_execution_mode: "live", default_account_scope: "kite:live" },
-      options: {
-        execution_modes: ["paper", "dry_run", "live"],
-        live_lanes: ["cnc", "mis", "futures", "options"],
-        live_requires_owner_approval: true,
+      strategy: {
+        default_execution_mode: "live",
+        default_account_scope: "kite:live",
+        authorization_mode: "autonomous",
       },
+      options: { execution_modes: ["paper", "live"], live_lanes: ["cnc"] },
     });
-    renderPage();
-
-    expect(await screen.findByTestId("run-now-mode")).toHaveTextContent("Live");
-    expect(
-      await screen.findByText(/CNC \/ portfolio · MIS · Futures \/ rolls · Options/),
-    ).toBeInTheDocument();
-    expect(screen.getByText(/explicit approval of the strategy's plan/)).toBeInTheDocument();
-    // The owner decision can be a per-plan approval OR a standing authorization;
-    // the platform itself never approves (live + autonomous still needs a grant).
-    expect(screen.getByText(/standing authorization you issue/)).toBeInTheDocument();
-    expect(screen.getByText(/platform never approves a plan by itself/)).toBeInTheDocument();
-    await waitFor(() => expect(screen.getByRole("button", { name: /run now/i })).toBeEnabled());
-  });
-
-  it("reports an unreported lane list as unknown instead of inventing one", async () => {
-    prime({
-      strategy: { default_execution_mode: "live", default_account_scope: "kite:live" },
-      options: { execution_modes: ["paper", "dry_run", "live"] },
-    });
-    renderPage();
-
-    expect(await screen.findByTestId("run-now-mode")).toHaveTextContent("Live");
-    expect(await screen.findByText(/were not reported by this server/)).toBeInTheDocument();
-  });
-
-  it("leaves a paper strategy runnable while live is disabled", async () => {
-    prime({});
-    renderPage();
-
-    expect(await screen.findByTestId("run-now-mode")).toHaveTextContent("Paper");
-    await waitFor(() => expect(screen.getByRole("button", { name: /run now/i })).toBeEnabled());
-    expect(screen.queryByTestId("run-now-blocked-reason")).not.toBeInTheDocument();
-  });
-
-  it("disables Run now for a running attempt and names the job status, not the capability", async () => {
-    prime({ jobs: [job({ status: "running", replacement_blocked: true })] });
-    renderPage();
-
-    await waitFor(() =>
-      expect(screen.getByTestId("run-now-blocked-reason")).toHaveTextContent(
-        /Attempt #2 is running/,
-      ),
-    );
-    expect(screen.getByTestId("run-now-blocked-reason")).not.toHaveTextContent(
-      /not enabled on this deployment/,
-    );
-    expect(screen.getByTestId("run-now-blocked-reason")).not.toHaveTextContent(
-      /Waiting for this deployment's supported execution modes/,
-    );
-    expect(screen.getByRole("button", { name: /run now/i })).toBeDisabled();
-  });
-
-  it("does not change the pinned mode if the options refresh stops offering live", async () => {
-    prime({
-      strategy: { default_execution_mode: "live", default_account_scope: "kite:live" },
-      options: {
-        execution_modes: ["paper", "dry_run", "live"],
-        live_lanes: ["cnc"],
-        live_requires_owner_approval: true,
-      },
-    });
-    const { rerender } = renderPage();
-    expect(await screen.findByTestId("run-now-mode")).toHaveTextContent("Live");
-
-    // The deployment flips live off and the options query refetches without it.
-    vi.mocked(fetchHostedOptions).mockResolvedValue(options());
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    rerender(
-      <QueryClientProvider client={client}>
-        <HostedStrategyDetailPage strategyId="s-1" />
-      </QueryClientProvider>,
-    );
-
-    await waitFor(() =>
-      expect(screen.getByTestId("run-now-mode")).toHaveTextContent("Live"),
-    );
-    expect(screen.queryByTestId("run-now-mode")).not.toHaveTextContent("Paper");
-  });
-
-  it("still surfaces a server refusal on a launch that the client believed was offered", async () => {
-    prime({
-      strategy: { default_execution_mode: "live", default_account_scope: "kite:live" },
-      options: {
-        execution_modes: ["paper", "dry_run", "live"],
-        live_lanes: ["cnc"],
-        live_requires_owner_approval: true,
-      },
-    });
-    vi.mocked(runHostedStrategy).mockRejectedValue(
-      new ApiClientError(409, { detail: "STRATEGY_BLOCKED" }),
-    );
+    vi.mocked(fetchHostedSchedule).mockResolvedValue(null);
+    vi.mocked(runHostedStrategy).mockRejectedValue(new ApiClientError(409, { detail: "STRATEGY_BLOCKED" }));
     renderPage();
 
     const user = userEvent.setup();
     const button = await screen.findByRole("button", { name: /run now/i });
     await waitFor(() => expect(button).toBeEnabled());
     await user.click(button);
+    expect(await screen.findByText(/can place real orders at once/)).toBeInTheDocument();
+    expect(runHostedStrategy).not.toHaveBeenCalled();
 
+    await user.click(screen.getByRole("button", { name: "Run with real money" }));
     await waitFor(() => expect(toast.error).toHaveBeenCalled());
     expect(vi.mocked(toast.error).mock.calls[0][0]).toMatch(/STRATEGY_BLOCKED/);
+  });
+
+  it("starts from the settings the schedule already uses", async () => {
+    prime({});
+    vi.mocked(fetchHostedVersions).mockResolvedValue({
+      versions: [
+        {
+          ...VERSION,
+          parameters_schema: {
+            type: "object",
+            properties: { quantity: { type: "integer", default: 1 } },
+            required: ["quantity"],
+          },
+        },
+      ],
+    });
+    vi.mocked(fetchHostedSchedule).mockResolvedValue({
+      version_id: "v-1",
+      params_snapshot: { quantity: 25 },
+    } as unknown as HostedSchedule);
+    renderPage();
+
+    const user = userEvent.setup();
+    const button = await screen.findByRole("button", { name: /run now/i });
+    await waitFor(() => expect(button).toBeEnabled());
+    await user.click(button);
+    expect(await screen.findByLabelText(/quantity/i)).toHaveValue("25");
+    expect(screen.getByRole("button", { name: "Run on paper" })).toBeEnabled();
+  });
+
+  it("offers Stop instead of Run now while a run is going", async () => {
+    prime({ jobs: [job({ status: "running", replacement_blocked: true })] });
+    renderPage();
+
+    expect(await screen.findByRole("button", { name: /stop this run/i })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: /run now/i })).not.toBeInTheDocument();
   });
 
   it("holds the launch when the mode capability could not be loaded", async () => {
@@ -317,6 +274,7 @@ describe("HostedStrategyDetailPage job list freshness", () => {
     });
 
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    searchMock.value = "tab=activity";
     renderPage(<HostedStrategyDetailPage strategyId="s-1" />, client);
     await waitFor(() => expect(screen.getByText("Queued")).toBeInTheDocument());
 
@@ -327,7 +285,7 @@ describe("HostedStrategyDetailPage job list freshness", () => {
       await client.invalidateQueries({ queryKey: ["hosted", "jobs", "s-1"] });
     });
 
-    await waitFor(() => expect(screen.getByText("Recovery required")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText("Held, needs clearing")).toBeInTheDocument());
     expect(screen.queryByText("Queued")).not.toBeInTheDocument();
   });
 });

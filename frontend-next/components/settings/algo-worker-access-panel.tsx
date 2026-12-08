@@ -168,7 +168,7 @@ function IconButton({
   variant?: "default" | "primary" | "danger";
 }) {
   const variants = {
-    default: "border-border/70 bg-background/60 text-foreground/70 hover:border-primary/30 hover:text-foreground",
+    default: "border-border/70 bg-background/60 text-muted-foreground hover:border-primary/30 hover:text-foreground",
     primary: "border-primary/40 bg-primary/10 text-primary hover:bg-primary/20",
     danger: "border-rose-400/30 bg-rose-400/10 text-rose-300 hover:bg-rose-400/20",
   };
@@ -176,7 +176,7 @@ function IconButton({
   return (
     <button
       type="button"
-      className={`inline-flex items-center gap-2 rounded-xl border px-3 py-2 text-[11px] font-medium uppercase tracking-[0.16em] transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${variants[variant]}`}
+      className={`inline-flex items-center gap-2 rounded-xl border px-3 py-2 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${variants[variant]}`}
       onClick={onClick}
       disabled={disabled}
     >
@@ -189,7 +189,7 @@ function IconButton({
 function CodeBlock({ value }: { value: string }) {
   return (
     <div className="rounded-xl border border-border/70 bg-background/80">
-      <pre className="max-h-64 overflow-auto whitespace-pre-wrap p-3 font-mono text-[11px] leading-5 text-foreground/75">
+      <pre className="max-h-64 overflow-auto whitespace-pre-wrap p-3 font-mono text-xs leading-5 text-foreground/75">
         <code>{value}</code>
       </pre>
     </div>
@@ -214,7 +214,7 @@ function TokenRow({
           <p className="truncate text-sm font-semibold text-foreground">{token.name}</p>
           <StatusBadge tone={statusTone}>{token.status}</StatusBadge>
         </div>
-        <div className="mt-2 grid gap-2 text-xs text-foreground/55 sm:grid-cols-2 xl:grid-cols-4">
+        <div className="mt-2 grid gap-2 text-xs text-muted-foreground sm:grid-cols-2 xl:grid-cols-4">
           <span className="min-w-0 truncate font-mono">{token.tokenId}</span>
           <span>Scope: {describeTokenScope(token)}</span>
           <span>Last used: {formatDate(token.lastUsedAt)}</span>
@@ -222,18 +222,18 @@ function TokenRow({
         </div>
         <div className="mt-2 flex flex-wrap gap-1.5">
           {token.allowedModes.map((mode) => (
-            <span key={mode} className="rounded-lg border border-border/60 px-2 py-0.5 text-[10px] uppercase tracking-[0.16em] text-foreground/50">
+            <span key={mode} className="rounded-lg border border-border/60 px-2 py-0.5 text-xs text-muted-foreground">
               {mode}
             </span>
           ))}
           {token.allowedTemplates.length > 0 ? (
             token.allowedTemplates.map((template) => (
-              <span key={template} className="rounded-lg border border-primary/20 px-2 py-0.5 font-mono text-[10px] text-primary/80">
+              <span key={template} className="rounded-lg border border-primary/20 px-2 py-0.5 font-mono text-xs text-primary/80">
                 {template}
               </span>
             ))
           ) : (
-            <span className="rounded-lg border border-border/60 px-2 py-0.5 text-[10px] uppercase tracking-[0.16em] text-foreground/50">
+            <span className="rounded-lg border border-border/60 px-2 py-0.5 text-xs text-muted-foreground">
               all templates
             </span>
           )}
@@ -304,10 +304,10 @@ function WorkerQuickGuide({ token }: { token: CreatedAlgoWorkerToken | null }) {
       <div className="rounded-xl border border-border/70 bg-background/45 p-3">
         <div className="mb-3 flex items-center gap-2">
           <Terminal aria-hidden size={15} className="text-primary" />
-          <p className="text-xs font-semibold uppercase tracking-[0.18em] text-foreground/60">Create run</p>
+          <p className="text-xs font-semibold text-muted-foreground">Create run</p>
         </div>
         {token?.allowedModes.includes("live") && token.accountScope && !isPaperScope(token.accountScope) ? (
-          <p className="mb-3 text-[11px] leading-5 text-foreground/55">
+          <p className="mb-3 text-xs leading-5 text-muted-foreground">
             This token is live-bound to <span className="font-mono text-primary">{token.accountScope}</span>, but it can still create paper or dry-run runs with <span className="font-mono text-primary">account_scope: &quot;{DEFAULT_ACCOUNT_SCOPE}&quot;</span> when those modes are enabled.
           </p>
         ) : null}
@@ -316,14 +316,14 @@ function WorkerQuickGuide({ token }: { token: CreatedAlgoWorkerToken | null }) {
       <div className="rounded-xl border border-border/70 bg-background/45 p-3">
         <div className="mb-3 flex items-center gap-2">
           <ShieldCheck aria-hidden size={15} className="text-primary" />
-          <p className="text-xs font-semibold uppercase tracking-[0.18em] text-foreground/60">Submit intent</p>
+          <p className="text-xs font-semibold text-muted-foreground">Submit intent</p>
         </div>
         <CodeBlock value={orderSnippet} />
       </div>
       <div className="rounded-xl border border-border/70 bg-background/45 p-3">
         <div className="mb-3 flex items-center gap-2">
           <RefreshCw aria-hidden size={15} className="text-primary" />
-          <p className="text-xs font-semibold uppercase tracking-[0.18em] text-foreground/60">Patch risk</p>
+          <p className="text-xs font-semibold text-muted-foreground">Patch risk</p>
         </div>
         <CodeBlock value={riskSnippet} />
       </div>
@@ -420,7 +420,7 @@ export function AlgoWorkerAccessPanel() {
             <p className="text-sm font-semibold text-foreground">New worker token</p>
           </div>
           <div className="mt-4 grid gap-3">
-            <label className="grid gap-1.5 text-xs text-foreground/55">
+            <label className="grid gap-1.5 text-xs text-muted-foreground">
               Name
               <input
                 value={name}
@@ -428,7 +428,7 @@ export function AlgoWorkerAccessPanel() {
                 className="rounded-xl border border-border/70 bg-background/70 px-3 py-2 text-sm text-foreground outline-none transition-colors focus:border-primary/45"
               />
             </label>
-            <label className="grid gap-1.5 text-xs text-foreground/55">
+            <label className="grid gap-1.5 text-xs text-muted-foreground">
               Account scope
               <input
                 value={liveModeEnabled ? (brokerUserId ? resolvedLiveAccountScope : manualLiveAccountScope) : accountScope}
@@ -444,12 +444,12 @@ export function AlgoWorkerAccessPanel() {
                 className="rounded-xl border border-border/70 bg-background/70 px-3 py-2 font-mono text-sm text-foreground outline-none transition-colors focus:border-primary/45"
               />
               {liveModeEnabled ? (
-                <span className="text-[11px] leading-4 text-foreground/45">
+                <span className="text-xs leading-4 text-dim">
                   Live worker tokens are bound to a Kite broker user id for live runs. Current profile: {brokerUserId ? <span className="font-mono text-primary">{brokerUserId}</span> : "not available"}. When auto-resolve is unavailable, enter the broker user id manually. The same token can still create paper or dry-run runs on scopes like <span className="font-mono text-primary">{DEFAULT_ACCOUNT_SCOPE}</span> when those modes are enabled.
                 </span>
               ) : null}
             </label>
-            <label className="grid gap-1.5 text-xs text-foreground/55">
+            <label className="grid gap-1.5 text-xs text-muted-foreground">
               Template allow-list
               <input
                 value={templatesText}
@@ -459,7 +459,7 @@ export function AlgoWorkerAccessPanel() {
               />
             </label>
             <div className="rounded-xl border border-border/70 bg-background/50 p-3">
-              <p className="text-xs font-semibold uppercase tracking-[0.16em] text-foreground/55">Execution modes</p>
+              <p className="text-xs font-semibold text-muted-foreground">Execution modes</p>
               <div className="mt-2 grid gap-2 md:grid-cols-3">
                 {MODE_OPTIONS.map((mode) => (
                   <label key={mode.value} className="flex items-start gap-2 rounded-lg border border-border/70 bg-background/35 px-2.5 py-2 text-xs text-foreground/80">
@@ -475,21 +475,21 @@ export function AlgoWorkerAccessPanel() {
                       className="mt-0.5 h-4 w-4 rounded border-border/70"
                     />
                     <span>
-                      <span className="block font-semibold uppercase tracking-[0.14em] text-foreground/85">{mode.label}</span>
-                      <span className="mt-1 block text-[11px] leading-4 text-foreground/55">{mode.description}</span>
+                      <span className="block font-semibold text-foreground/85">{mode.label}</span>
+                      <span className="mt-1 block text-xs leading-4 text-muted-foreground">{mode.description}</span>
                     </span>
                   </label>
                 ))}
               </div>
-              {selectedModes.length === 0 ? <p className="mt-2 text-[11px] text-amber-200">Select at least one execution mode.</p> : null}
+              {selectedModes.length === 0 ? <p className="mt-2 text-xs text-amber-200">Select at least one execution mode.</p> : null}
             </div>
 
             <div className="rounded-xl border border-border/70 bg-background/50 p-3">
               <div className="flex items-center justify-between gap-2">
-                <p className="text-xs font-semibold uppercase tracking-[0.16em] text-foreground/55">Worker capabilities</p>
+                <p className="text-xs font-semibold text-muted-foreground">Worker capabilities</p>
                 <button
                   type="button"
-                  className="rounded-lg border border-border/70 px-2 py-1 text-[10px] font-semibold uppercase tracking-[0.14em] text-foreground/60 transition-colors hover:border-primary/30 hover:text-foreground"
+                  className="rounded-lg border border-border/70 px-2 py-1 text-xs font-semibold text-muted-foreground transition-colors hover:border-primary/30 hover:text-foreground"
                   onClick={() => setSelectedActions(ACTION_OPTIONS.map((item) => item.value))}
                 >
                   Select all
@@ -508,13 +508,13 @@ export function AlgoWorkerAccessPanel() {
                     />
                     <span>
                       <span className="block font-semibold text-foreground/90">{action.label}</span>
-                      <span className="block font-mono text-[10px] text-primary/85">{action.value}</span>
-                      <span className="mt-1 block text-[11px] leading-4 text-foreground/55">{action.description}</span>
+                      <span className="block font-mono text-xs text-primary/85">{action.value}</span>
+                      <span className="mt-1 block text-xs leading-4 text-muted-foreground">{action.description}</span>
                     </span>
                   </label>
                 ))}
               </div>
-              {selectedActions.length === 0 ? <p className="mt-2 text-[11px] text-amber-200">Select at least one worker capability.</p> : null}
+              {selectedActions.length === 0 ? <p className="mt-2 text-xs text-amber-200">Select at least one worker capability.</p> : null}
             </div>
 
             {liveModeEnabled ? (
@@ -550,7 +550,7 @@ export function AlgoWorkerAccessPanel() {
               </div>
             ) : null}
 
-            <div className="rounded-xl border border-border/70 bg-background/40 p-3 text-[11px] leading-5 text-foreground/60">
+            <div className="rounded-xl border border-border/70 bg-background/40 p-3 text-xs leading-5 text-muted-foreground">
               <p>
                 <span className="font-semibold text-foreground/80">Options SDK note:</span> <span className="font-mono text-primary">market:read</span> and <span className="font-mono text-primary">runs:read</span> are required for option market snapshots and run-state reads via <span className="font-mono text-primary">/api/algo-workers/worker/options/*</span>.
               </p>
@@ -578,7 +578,7 @@ export function AlgoWorkerAccessPanel() {
           {createdToken ? (
             <div className="mt-4 rounded-xl border border-primary/30 bg-primary/10 p-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="text-xs font-semibold uppercase tracking-[0.18em] text-primary">Token shown once</p>
+                <p className="text-xs font-semibold text-primary">Token shown once</p>
                 <IconButton
                   icon={<Copy aria-hidden size={14} />}
                   onClick={() => copyText(createdToken.token, "Worker token")}
@@ -597,7 +597,7 @@ export function AlgoWorkerAccessPanel() {
 
         <div className="space-y-3">
           <div className="flex items-center justify-between gap-2">
-            <p className="text-xs font-semibold uppercase tracking-[0.18em] text-foreground/50">Issued tokens</p>
+            <p className="text-xs font-semibold text-muted-foreground">Issued tokens</p>
             <IconButton
               icon={<RefreshCw aria-hidden size={14} />}
               onClick={() => tokensQuery.refetch()}
@@ -607,11 +607,11 @@ export function AlgoWorkerAccessPanel() {
             </IconButton>
           </div>
           {tokensQuery.isLoading ? (
-            <div className="rounded-xl border border-border/70 bg-background/45 p-4 text-sm text-foreground/55">Loading worker tokens...</div>
+            <div className="rounded-xl border border-border/70 bg-background/45 p-4 text-sm text-muted-foreground">Loading worker tokens...</div>
           ) : tokensQuery.isError ? (
             <div className="rounded-xl border border-rose-400/30 bg-rose-400/10 p-4 text-sm text-rose-300">Could not load worker tokens.</div>
           ) : sortedTokens.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-border/70 bg-background/40 p-4 text-sm text-foreground/55">
+            <div className="rounded-xl border border-dashed border-border/70 bg-background/40 p-4 text-sm text-muted-foreground">
               No worker tokens yet. Generate one for paper, dry-run, or a combined paper + dry-run + live worker.
             </div>
           ) : (
@@ -631,7 +631,7 @@ export function AlgoWorkerAccessPanel() {
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div>
             <p className="text-sm font-semibold text-foreground">Worker usage contract</p>
-            <p className="mt-1 text-xs leading-5 text-foreground/55">
+            <p className="mt-1 text-xs leading-5 text-muted-foreground">
               Set <span className="font-mono text-primary">API_BASE</span>, send the bearer token, create one strategy run, submit idempotent intents, patch risk only through the run, and close the run when the strategy exits. A live-bound token can still be reused for paper or dry-run runs when those modes are enabled.
             </p>
           </div>

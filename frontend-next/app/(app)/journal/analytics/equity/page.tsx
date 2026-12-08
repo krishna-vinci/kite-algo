@@ -66,7 +66,7 @@ export default function JournalAnalyticsEquityPage() {
   return (
     <div className="flex flex-col gap-4">
       <div>
-        <h3 className="mb-1 text-sm font-medium text-foreground/70">Equity Curve</h3>
+        <h3 className="mb-1 text-sm font-medium text-muted-foreground">Equity Curve</h3>
         <p className="text-xs text-muted-foreground">
           Cumulative net P&L with benchmark and excess return overlays.
         </p>
@@ -89,8 +89,8 @@ export default function JournalAnalyticsEquityPage() {
 function StatTile({ label, value, tone = "default" }: { label: string; value: string; tone?: "default" | "negative" }) {
   return (
     <div className="rounded-xl border border-border/60 bg-background/40 p-4">
-      <p className="text-[10px] uppercase tracking-[0.24em] text-muted-foreground">{label}</p>
-      <p className={tone === "negative" ? "mt-2 font-mono text-lg font-semibold text-[var(--red)]" : "mt-2 font-mono text-lg font-semibold text-foreground"}>{value}</p>
+      <p className="text-xs text-muted-foreground">{label}</p>
+      <p className={tone === "negative" ? "mt-2 tabular-nums text-lg font-semibold text-[var(--red)]" : "mt-2 tabular-nums text-lg font-semibold text-foreground"}>{value}</p>
     </div>
   );
 }

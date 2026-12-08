@@ -16,6 +16,9 @@ vi.mock("@/lib/hosted-strategies/api", () => ({
   previewPlanAdmission: vi.fn(),
 }));
 
+vi.mock("@/lib/owner/api", () => ({ fetchStrategyTrades: vi.fn() }));
+
+import { fetchStrategyTrades } from "@/lib/owner/api";
 import {
   approveExecutionRequest,
   fetchExecutionRequests,
@@ -80,6 +83,7 @@ function renderPanel() {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.mocked(fetchStrategyTrades).mockResolvedValue({ strategy_id: "s-1", trades: [] });
   vi.mocked(fetchExecutionRequests).mockResolvedValue({ strategy_id: "s-1", requests: [] });
   vi.mocked(approveExecutionRequest).mockResolvedValue({
     request: request({ status: "queued" }),
@@ -110,13 +114,45 @@ beforeEach(() => {
 });
 
 describe("hosted execution requests panel", () => {
-  it("explains that queued is not running and dispatched is not filled", async () => {
+  it("calls an order done only when the strategy's own trades show it", async () => {
+    const sent = (id: string, orderId: string) =>
+      request({
+        request_id: id,
+        status: "executed",
+        outcome_state: "submitted",
+        terminal: true,
+        execution_detail: {
+          result: {
+            broker_order_ids: [orderId],
+            steps: [{ detail: { step_spec: { side: "BUY", quantity: 1, tradingsymbol: "NIFTYBEES" } } }],
+          },
+        },
+      });
+    vi.mocked(fetchExecutionRequests).mockResolvedValue({
+      strategy_id: "s-1",
+      requests: [sent("filled", "order-1"), sent("quiet", "order-2")],
+    });
+    vi.mocked(fetchStrategyTrades).mockResolvedValue({
+      strategy_id: "s-1",
+      trades: [
+        {
+          order_id: "order-1",
+          at: "2026-12-08T12:52:06+05:30",
+          symbol: "NIFTYBEES",
+          exchange: "NSE",
+          product: "CNC",
+          side: "BUY",
+          quantity: 1,
+          price: 297.33,
+        },
+      ],
+    });
     renderPanel();
-    await waitFor(() => expect(screen.getByTestId("request-state-explainer")).toBeInTheDocument());
-    const copy = screen.getByTestId("request-state-explainer").textContent ?? "";
-    expect(copy).toMatch(/Queued means the platform has not started/i);
-    expect(copy).toMatch(/not that the broker accepted/i);
-    expect(copy).toMatch(/is not retried on its own/i);
+    await waitFor(() => expect(screen.getByTestId("request-status-filled")).toHaveTextContent("Done"));
+    expect(screen.getByText("At ₹297.33")).toBeInTheDocument();
+    expect(screen.getAllByText("Buy 1 NIFTYBEES")).toHaveLength(2);
+    expect(screen.getByTestId("request-status-quiet")).toHaveTextContent("Sent");
+    expect(screen.getByTestId("request-status-quiet")).not.toHaveTextContent("Done");
   });
 
   it("approves exactly one awaiting plan and shows the executor's own outcome", async () => {
@@ -126,12 +162,12 @@ describe("hosted execution requests panel", () => {
     });
     renderPanel();
     const user = userEvent.setup();
-    await user.click(await screen.findByRole("button", { name: /approve this plan/i }));
+    await user.click(await screen.findByRole("button", { name: /^approve$/i }));
 
     await waitFor(() =>
       expect(approveExecutionRequest).toHaveBeenCalledWith("s-1", "req-1", { reason: null }),
     );
-    expect(screen.getByTestId("request-status-req-1")).toHaveTextContent(/waiting for your decision/i);
+    expect(screen.getByTestId("request-status-req-1")).toHaveTextContent(/waiting for you/i);
   });
 
   it("rejects a plan without queuing anything", async () => {
@@ -171,21 +207,19 @@ describe("hosted execution requests panel", () => {
     const refusal = await screen.findByTestId("request-refusal");
     expect(refusal).toHaveTextContent(/revoked/i);
     expect(refusal).toHaveTextContent(/GRANT_REVOKED/);
-    expect(screen.getByText(/Sent to the broker — acceptance not yet confirmed/i)).toBeInTheDocument();
-    expect(screen.getByText(/decided by your standing authorization/i)).toBeInTheDocument();
+    expect(screen.getByTestId("request-status-req-3")).toHaveTextContent("Sent");
+    expect(screen.getByText("No trade seen for it.")).toBeInTheDocument();
   });
 
-  it("shows the frozen plan's legs when the operator expands it", async () => {
+  it("shows the frozen plan's legs before the owner decides", async () => {
     vi.mocked(fetchExecutionRequests).mockResolvedValue({
       strategy_id: "s-1",
       requests: [request()],
     });
     renderPanel();
-    const user = userEvent.setup();
-    await user.click(await screen.findByRole("button", { name: /^plan$/i }));
-
+    // A trade that waits for the owner opens by itself, so it is read before deciding.
     await waitFor(() => expect(fetchPlan).toHaveBeenCalledWith("s-1", "plan-1"));
     expect(await screen.findByText(/RELIANCE/)).toBeInTheDocument();
-    expect(screen.getByText(/5 × CNC/)).toBeInTheDocument();
+    expect(screen.getByText(/Buy 5 RELIANCE \(CNC\) near ₹2,900.50/)).toBeInTheDocument();
   });
 });

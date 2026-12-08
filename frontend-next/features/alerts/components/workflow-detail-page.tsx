@@ -105,7 +105,7 @@ function RevisionPicker({
                 <span className="text-xs text-muted-foreground">
                   {formatTimestamp(revision.created_at) ?? "—"}
                 </span>
-                <span className="font-mono text-[10px] text-muted-foreground">
+                <span className="font-mono text-xs text-muted-foreground">
                   {(revision.canonical_hash ?? "").slice(0, 12)}
                 </span>
                 <Button
@@ -282,7 +282,7 @@ export function WorkflowDetailPage({
                 specific definition, never the headline. */}
             <details className="text-xs text-muted-foreground">
               <summary className="cursor-pointer">Technical details</summary>
-              <p className="mt-1 font-mono text-[10px]">{workflow.workflow_id}</p>
+              <p className="mt-1 font-mono text-xs">{workflow.workflow_id}</p>
             </details>
           </div>
 

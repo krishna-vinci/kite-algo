@@ -1,114 +1,134 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useState } from "react";
-import { StatusBadge } from "@/components/operator/status-badge";
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 
-import { MarketQuoteStrip } from "@/features/trading/components/market-quote-strip";
 import { useMarketwatchQuotes } from "@/features/trading/hooks/use-marketwatch-quotes";
-import { useRuntimeStatusQuery } from "@/features/trading/hooks/use-runtime-status-query";
 import { usePlatformStatus } from "@/features/platform/hooks/use-platform-queries";
-import { componentTone, componentTooltip, liveModeSummary } from "@/lib/platform/status";
+import { useSafetyReadiness } from "@/features/platform/hooks/use-safety-queries";
+import { marketClosed, readinessChecks } from "@/features/platform/lib/readiness";
+import type { MarketQuote } from "@/features/trading/types";
+import { gainClass, signedPercent } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import type { PlatformStatus } from "@/lib/platform/types";
 
-const DOT_TONE_CLASSES = {
-  positive: "bg-emerald-400",
-  warning: "bg-amber-400",
-  danger: "bg-rose-400",
-  neutral: "bg-foreground/30",
-} as const;
+const LANES: Record<string, string> = {
+  cnc: "delivery",
+  mis: "intraday",
+  futures: "futures",
+  options: "options",
+};
 
-function StatusDot({
-  label,
-  state,
-  detail,
-}: Readonly<{ label: string; state: string | null | undefined; detail?: string | null }>) {
-  const tone = componentTone(state);
-  const tooltip = componentTooltip(label, state, detail);
+function Quote({ quote }: Readonly<{ quote: MarketQuote }>) {
   return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <span
-          role="status"
-          aria-label={tooltip}
-          className={cn("inline-block h-2 w-2 rounded-full", DOT_TONE_CLASSES[tone])}
-        />
-      </TooltipTrigger>
-      <TooltipContent>{tooltip}</TooltipContent>
-    </Tooltip>
+    <span className="whitespace-nowrap">
+      <span className="text-muted-foreground">{quote.symbol === "BANKNIFTY" ? "Bank Nifty" : "Nifty"}</span>{" "}
+      <span className="font-medium">
+        {quote.lastPrice?.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+      </span>{" "}
+      <span className={gainClass(quote.changePercent)}>{signedPercent(quote.changePercent)}</span>
+    </span>
   );
 }
 
-function PlatformStatusStrip({ status }: Readonly<{ status: PlatformStatus }>) {
-  return (
-    <TooltipProvider>
-      <div className="flex items-center gap-2">
-        <StatusBadge tone={status.mode === "live" ? "danger" : "neutral"}>
-          {liveModeSummary(status)}
-        </StatusBadge>
-        <div className="flex items-center gap-1.5 rounded-full border border-[var(--border)] bg-background/40 px-2 py-1">
-          <StatusDot label="Broker" state={status.broker.state} detail={status.broker.detail} />
-          <StatusDot
-            label="Market data"
-            state={status.market_data.state}
-            detail={status.market_data.last_tick_age_s != null ? `${status.market_data.last_tick_age_s}s old` : null}
-          />
-          <StatusDot
-            label="Strategy runner"
-            state={status.strategy_runner.state}
-            detail={status.strategy_runner.last_seen_age_s != null ? `${status.strategy_runner.last_seen_age_s}s ago` : null}
-          />
-        </div>
-      </div>
-    </TooltipProvider>
-  );
-}
-
-function formatIstNow() {
-  return new Intl.DateTimeFormat("en-IN", {
-    timeZone: "Asia/Kolkata",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false,
-  }).format(new Date());
-}
-
-export function TopBar({ title }: Readonly<{ title: string }>) {
-  const [time, setTime] = useState("--:--:--");
-  const { quotes, connected } = useMarketwatchQuotes();
-  const runtimeQuery = useRuntimeStatusQuery();
-  const runtime = runtimeQuery.data;
-  const platformStatusQuery = usePlatformStatus();
-  const platformStatus = platformStatusQuery.data;
-
+function IstClock() {
+  const [time, setTime] = useState("");
   useEffect(() => {
-    const frame = window.requestAnimationFrame(() => setTime(formatIstNow()));
-    const interval = window.setInterval(() => setTime(formatIstNow()), 1000);
-    return () => {
-      window.cancelAnimationFrame(frame);
-      window.clearInterval(interval);
-    };
+    const tick = () =>
+      setTime(
+        new Intl.DateTimeFormat("en-IN", {
+          timeZone: "Asia/Kolkata",
+          hour: "numeric",
+          minute: "2-digit",
+          hour12: true,
+        })
+          .format(new Date())
+          .toLowerCase(),
+      );
+    tick();
+    const timer = window.setInterval(tick, 5_000);
+    return () => window.clearInterval(timer);
   }, []);
+  return <span className="hidden min-w-16 text-right text-muted-foreground sm:inline">{time}</span>;
+}
+
+/** One answer to "can strategies trade right now?", linked to the reasons. */
+function TradingState() {
+  const readiness = useSafetyReadiness();
+  const status = usePlatformStatus();
+  const problems = readinessChecks(readiness.data).filter((check) => check.state === "problem");
+  const blocked = readiness.data?.entry_open === false;
+  const unknown = readiness.isError || (!readiness.data && !readiness.isLoading);
+  const lanes = status.data?.live.enabled ? status.data.live.lanes_open : [];
 
   return (
-    <header className="flex h-[52px] items-center gap-3 border-b border-[var(--border)] bg-[var(--panel)] px-4 lg:px-5">
-      <div className="min-w-0">
-        <span className="block truncate text-sm font-semibold tracking-[0.08em] text-[var(--text)]">{title.toUpperCase()}</span>
-        <span className="block text-[10px] uppercase tracking-[0.18em] text-[var(--dim)]">operator workspace</span>
+    <div className="flex items-center gap-3">
+      {status.data ? (
+        <span
+          className={cn(
+            "hidden rounded-sm border px-1.5 py-px text-xs font-medium whitespace-nowrap sm:inline",
+            lanes.length > 0 ? "border-live-border bg-live-soft text-live" : "text-muted-foreground",
+          )}
+        >
+          {lanes.length > 0
+            ? `Real money: ${lanes.map((lane) => LANES[lane] ?? lane).join(", ")}`
+            : "Real money is off"}
+        </span>
+      ) : null}
+      <Link
+        href="/dashboard#checks"
+        className="flex items-center gap-2 font-medium whitespace-nowrap hover:underline hover:underline-offset-4"
+      >
+        <span
+          aria-hidden
+          className={cn(
+            "size-2 rounded-full",
+            unknown ? "bg-dim" : blocked ? "bg-loss" : problems.length > 0 ? "bg-warn" : readiness.data ? "bg-gain" : "bg-dim",
+          )}
+        />
+        {unknown
+          ? "Status not known"
+          : !readiness.data
+            ? "Checking"
+            : blocked
+              ? "Buying is blocked"
+              : problems.length > 0
+                ? `${problems.length} ${problems.length === 1 ? "problem" : "problems"}`
+                : "Ready"}
+      </Link>
+    </div>
+  );
+}
+
+export function TopBar() {
+  const { quotes } = useMarketwatchQuotes();
+  const readiness = useSafetyReadiness();
+  const closed = marketClosed(readiness.data);
+
+  return (
+    <header className="sticky top-0 z-30 flex h-12 items-center justify-between gap-4 border-b bg-background px-4 lg:px-8">
+      <div className="flex min-w-0 items-center gap-5 overflow-hidden">
+        {quotes
+          .filter((quote) => quote.lastPrice != null)
+          .map((quote, index) => (
+            <span key={quote.symbol} className={index > 0 ? "hidden md:inline" : undefined}>
+              <Quote quote={quote} />
+            </span>
+          ))}
+        {closed == null ? null : (
+          <span
+            className={cn(
+              "whitespace-nowrap text-muted-foreground",
+              quotes.some((quote) => quote.lastPrice != null) && "hidden md:inline",
+            )}
+          >
+            {closed ? "Market closed" : "Market open"}
+          </span>
+        )}
       </div>
-      <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden" aria-live="polite">
-        <MarketQuoteStrip quotes={quotes} compact />
+      <div className="flex shrink-0 items-center gap-4">
+        <TradingState />
+        <IstClock />
       </div>
-      <div className="hidden items-center gap-2 lg:flex">
-        {platformStatus ? <PlatformStatusStrip status={platformStatus} /> : null}
-        <StatusBadge tone={connected ? "positive" : "warning"}>{connected ? "market live" : "market reconnecting"}</StatusBadge>
-        <StatusBadge tone={runtime?.brokerConnected ? "positive" : runtime ? "warning" : "neutral"}>
-          {runtime ? `broker ${runtime.brokerStatus}` : "broker loading"}
-        </StatusBadge>
-      </div>
-      <span className="font-mono text-xs text-[var(--dim)]">{time}</span>
     </header>
   );
 }

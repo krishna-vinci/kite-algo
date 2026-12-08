@@ -1,3 +1,4 @@
+import { NIFTY_TREND } from "./examples";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -77,7 +78,6 @@ describe("parameter schema fields", () => {
 
   it("describes a field's constraints in words", () => {
     expect(fieldConstraintSummary(QUANTITY)).toContain("1 to 10");
-    expect(fieldConstraintSummary(QUANTITY)).toContain("required");
     expect(fieldConstraintSummary(MODE)).toContain("intraday / positional");
   });
 
@@ -86,7 +86,7 @@ describe("parameter schema fields", () => {
 
     const missing = buildParamsFromFields([QUANTITY], { quantity: "" });
     expect(missing.ok).toBe(false);
-    if (!missing.ok) expect(missing.errors.quantity).toBe("This parameter is required.");
+    if (!missing.ok) expect(missing.errors.quantity).toBe("This is needed.");
 
     const tooBig = buildParamsFromFields([QUANTITY], { quantity: "11" });
     expect(tooBig.ok).toBe(false);
@@ -133,5 +133,16 @@ describe("parameter schema fields", () => {
     expect(buildParamsFromFields([MODE], { mode: "overnight" }).ok).toBe(false);
     // Nothing is invented: an untouched optional field is not added.
     expect(buildParamsFromFields([quantity], { quantity: "" })).toEqual({ ok: true, value: {} });
+  });
+
+  it("shows the ready-made strategy as a form, with its length and date rules", () => {
+    const fields = readSchemaFields(NIFTY_TREND.schema);
+    expect(fields?.map((field) => field.name)).toContain("final_date");
+    expect(buildParametersSchema(fields!).properties).toEqual(NIFTY_TREND.schema.properties);
+    const drafts = { symbol: "NIFTYBEES", quantity: "1", final_date: "soon", run_key: "x".repeat(21) };
+    expect(buildParamsFromFields(fields!, drafts)).toEqual({
+      ok: false,
+      errors: { final_date: "Choose a date.", run_key: "Use at most 20 characters." },
+    });
   });
 });

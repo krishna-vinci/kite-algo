@@ -1,269 +1,80 @@
 "use client";
 
 /**
- * Durable execution requests: what the strategy asked for, who authorised it,
- * and what the platform and the broker actually did.
- *
- * The wording is load-bearing. A request status describes the REQUEST ("queued"
- * is not "running"), and the executor's own outcome word describes the ORDER
- * ("dispatched" is not "filled"). An unresolved dispatch is shown as unresolved
- * and is never described as retried.
+ * What the strategy asked for, what came of it, and the yes/no buttons when a
+ * trade is waiting for the owner. Technical records stay under Details.
  */
 
+import { ChevronDownIcon, Loader2Icon } from "lucide-react";
 import { useState } from "react";
-import { ChevronDownIcon, ChevronRightIcon, Loader2Icon } from "lucide-react";
 import { toast } from "sonner";
 
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { Badge } from "@/components/ui/badge";
+import { LoadError, LoadingRows, Surface } from "@/components/shared/page";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
-import { Textarea } from "@/components/ui/textarea";
 import {
   useExecutionRequestDecision,
   useExecutionRequests,
   useHostedPlan,
 } from "@/features/strategies/hooks/use-hosted-strategies-queries";
-import {
-  executionRequestStatusLabel,
-  executionRequestStatusTone,
-  formatTimestamp,
-  hostedErrorMessage,
-  outcomeStateLabel,
-  withRefusalCopy,
-} from "@/features/strategies/lib/format";
-import { authorizationModeLabel } from "@/features/strategies/lib/modes";
+import { hostedErrorMessage, refusalSentence } from "@/features/strategies/lib/format";
+import { requestOutcome, requestTitle, type RequestOutcome } from "@/features/strategies/lib/request-text";
+import { dayAndTime, price, sentenceCase } from "@/lib/format";
 import { previewPlanAdmission } from "@/lib/hosted-strategies/api";
 import type { ExecutionRequestRow, PlanDetail } from "@/lib/hosted-strategies/types";
+import { useNow, useStrategyTrades } from "@/lib/owner/queries";
+import type { StrategyTrade } from "@/lib/owner/types";
+import { cn } from "@/lib/utils";
 
-/** Fields that explain the request; technical identities stay out of the copy. */
-const DETAIL_KEYS = [
-  "outcome_state",
-  "submitted_quantity",
-  "filled_quantity",
-  "remaining_quantity",
-  "coverage",
-  "reason",
-  "detail",
-] as const;
+const TONE: Record<RequestOutcome["tone"], string> = {
+  good: "text-gain",
+  bad: "text-loss",
+  wait: "text-warn",
+  quiet: "text-foreground",
+};
 
 function PlanLegs({ plan }: Readonly<{ plan: PlanDetail }>) {
-  const legs = Array.isArray((plan.resolved_plan as { legs?: unknown }).legs)
-    ? ((plan.resolved_plan as { legs: Array<Record<string, unknown>> }).legs ?? [])
-    : [];
+  const raw = (plan.resolved_plan as { legs?: unknown }).legs;
+  const legs = Array.isArray(raw) ? (raw as Record<string, unknown>[]) : [];
   const invalidation = plan.invalidation_state as { valid?: boolean; reason_code?: string };
   return (
-    <div className="flex flex-col gap-2 text-xs">
-      <p className="text-muted-foreground">
-        {plan.plan_kind}
-        {invalidation.valid === false
-          ? ` · this plan no longer holds${invalidation.reason_code ? ` (${invalidation.reason_code})` : ""}`
-          : " · plan still holds against the current catalogue"}
-      </p>
+    <>
       {legs.length === 0 ? (
-        <p className="text-muted-foreground">No legs are recorded on this plan.</p>
+        <p className="text-muted-foreground">No shares are listed on this plan.</p>
       ) : (
         <ul className="flex flex-col gap-1">
-          {legs.map((leg, index) => (
-            <li key={index} className="flex flex-wrap items-center gap-2">
-              <span className="font-mono">
-                {String(leg.tradingsymbol ?? leg.instrument_id ?? "leg")}
-              </span>
-              <span>
-                {String(leg.signed_quantity ?? "—")} × {String(leg.product ?? "—")}
-              </span>
-              {leg.reference_price !== undefined && leg.reference_price !== null ? (
-                <span className="text-muted-foreground">@ {String(leg.reference_price)}</span>
-              ) : null}
-            </li>
-          ))}
+          {legs.map((leg, index) => {
+            const quantity = Number(leg.signed_quantity);
+            return (
+              <li key={index}>
+                {quantity < 0 ? "Sell" : "Buy"} {Number.isFinite(quantity) ? Math.abs(quantity) : "?"}{" "}
+                {String(leg.tradingsymbol ?? leg.instrument_id ?? "unknown")} ({String(leg.product ?? "unknown")})
+                {leg.reference_price != null ? ` near ${price(Number(leg.reference_price))}` : ""}
+              </li>
+            );
+          })}
         </ul>
       )}
-    </div>
-  );
-}
-
-function RequestRow({
-  strategyId,
-  request,
-  onDecision,
-  deciding,
-}: Readonly<{
-  strategyId: string;
-  request: ExecutionRequestRow;
-  onDecision: (request: ExecutionRequestRow, decision: "approve" | "reject") => void;
-  deciding: string | null;
-}>) {
-  const [open, setOpen] = useState(false);
-  const [reason, setReason] = useState("");
-  const planQuery = useHostedPlan(strategyId, open ? request.plan_id : null);
-  const details = DETAIL_KEYS.filter((key) => key in (request.execution_detail ?? {})).map((key) => ({
-    key,
-    value: request.execution_detail[key],
-  }));
-  const awaiting = request.status === "awaiting_approval";
-  const busy = deciding === request.request_id;
-
-  return (
-    <>
-      <TableRow>
-        <TableCell className="align-top text-xs text-muted-foreground">
-          {formatTimestamp(request.created_at)}
-        </TableCell>
-        <TableCell className="align-top text-sm">
-          <span
-            className={`inline-flex rounded-full border px-2 py-0.5 text-xs font-medium ${executionRequestStatusTone(
-              request.status,
-            )}`}
-            data-testid={`request-status-${request.request_id}`}
-          >
-            {executionRequestStatusLabel(request.status)}
-          </span>
-          {request.outcome_state ? (
-            <span className="mt-1 block text-xs text-muted-foreground">
-              {outcomeStateLabel(request.outcome_state)}
-            </span>
-          ) : null}
-          {request.refusal_code ? (
-            <span className="mt-1 block text-xs text-destructive" data-testid="request-refusal">
-              {withRefusalCopy(request.refusal_code)}
-            </span>
-          ) : null}
-        </TableCell>
-        <TableCell className="align-top text-xs text-muted-foreground">
-          {authorizationModeLabel(request.authorization_mode)}
-          {request.decision_kind ? (
-            <span className="mt-1 block">
-              {request.decision_kind === "automatic"
-                ? "decided by your standing authorization"
-                : request.decision_kind === "manual"
-                  ? "decided by you"
-                  : request.decision_kind}
-            </span>
-          ) : null}
-        </TableCell>
-        <TableCell className="align-top text-sm">
-          {awaiting ? (
-            <div className="flex flex-col gap-2">
-              <Textarea
-                aria-label="Decision note"
-                rows={2}
-                className="min-w-40 text-xs"
-                placeholder="Note (optional)"
-                value={reason}
-                onChange={(event) => setReason(event.target.value)}
-              />
-              <div className="flex gap-2">
-                <Button
-                  size="sm"
-                  onClick={() => onDecision(request, "approve")}
-                  disabled={busy}
-                >
-                  {busy ? <Loader2Icon className="size-3 animate-spin" aria-hidden /> : null}
-                  Approve this plan
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => onDecision(request, "reject")}
-                  disabled={busy}
-                >
-                  Reject
-                </Button>
-              </div>
-            </div>
-          ) : (
-            <span className="text-xs text-muted-foreground">
-              {request.terminal ? "No further dispatch" : "Still in the platform's queue"}
-            </span>
-          )}
-        </TableCell>
-        <TableCell className="align-top text-right">
-          <Button
-            size="sm"
-            variant="ghost"
-            aria-expanded={open}
-            onClick={() => setOpen((value) => !value)}
-          >
-            {open ? (
-              <ChevronDownIcon className="size-4" aria-hidden />
-            ) : (
-              <ChevronRightIcon className="size-4" aria-hidden />
-            )}
-            Plan
-          </Button>
-        </TableCell>
-      </TableRow>
-      {open ? (
-        <TableRow>
-          <TableCell colSpan={5} className="bg-muted/20">
-            <div className="flex flex-col gap-3 py-2">
-              {planQuery.isLoading ? (
-                <Skeleton className="h-16 w-full rounded-md" />
-              ) : planQuery.isError ? (
-                <p className="text-xs text-destructive">{hostedErrorMessage(planQuery.error)}</p>
-              ) : planQuery.data ? (
-                <PlanLegs plan={planQuery.data} />
-              ) : null}
-              <PlanAdmission planId={request.plan_id} strategyId={strategyId} />
-              {request.reservation_id ? (
-                <p className="text-xs text-muted-foreground">
-                  Capacity reserved: {request.reservation_id}
-                </p>
-              ) : null}
-              {request.approval_id ? (
-                <p className="text-xs text-muted-foreground">
-                  Approval recorded: {request.approval_id}
-                  {request.decision_kind === "automatic"
-                    ? " (automatic, from your authorization)"
-                    : ""}
-                </p>
-              ) : null}
-              {details.length > 0 ? (
-                <dl className="grid gap-1 text-xs text-muted-foreground sm:grid-cols-2">
-                  {details.map((entry) => (
-                    <div key={entry.key}>
-                      <dt className="font-medium text-foreground">{entry.key.replace(/_/g, " ")}</dt>
-                      <dd>{typeof entry.value === "string" ? entry.value : JSON.stringify(entry.value)}</dd>
-                    </div>
-                  ))}
-                </dl>
-              ) : null}
-              <p className="text-xs text-muted-foreground">
-                This request was made against version {request.version_number ?? "—"} in{" "}
-                {request.execution_environment}.
-              </p>
-            </div>
-          </TableCell>
-        </TableRow>
+      {invalidation.valid === false ? (
+        <p className="text-warn">
+          This plan is out of date{invalidation.reason_code ? ` (${invalidation.reason_code})` : ""}.
+        </p>
       ) : null}
     </>
   );
 }
 
-function PlanAdmission({
-  strategyId,
-  planId,
-}: Readonly<{ strategyId: string; planId: string }>) {
+function CheckNow({ strategyId, planId }: Readonly<{ strategyId: string; planId: string }>) {
   const [verdict, setVerdict] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-
   async function check() {
     setBusy(true);
     try {
       const result = await previewPlanAdmission(strategyId, planId);
       setVerdict(
         result.admitted
-          ? "Admission would allow this plan (a preview does not reserve capacity)."
-          : `Admission would refuse this plan: ${withRefusalCopy(result.rejection_reason ?? "ADMISSION_REFUSED")}`,
+          ? "It fits your limits and cash right now."
+          : `It would be refused now: ${refusalSentence(result.rejection_reason ?? "ADMISSION_REFUSED")}`,
       );
     } catch (error) {
       setVerdict(hostedErrorMessage(error));
@@ -271,38 +82,119 @@ function PlanAdmission({
       setBusy(false);
     }
   }
-
   return (
-    <div className="flex flex-col gap-2">
-      <div className="flex items-center gap-2">
-        <Button size="sm" variant="outline" onClick={check} disabled={busy}>
-          {busy ? <Loader2Icon className="size-3 animate-spin" aria-hidden /> : null}
-          Check admission and margin
-        </Button>
-        {verdict ? <span className="text-xs">{verdict}</span> : null}
-      </div>
-      <p className="text-xs text-muted-foreground">
-        A preview writes nothing: capacity is only claimed when the plan actually dispatches.
-      </p>
+    <div className="flex flex-wrap items-center gap-3">
+      <Button size="sm" variant="outline" onClick={check} disabled={busy}>
+        {busy ? <Loader2Icon className="size-3 animate-spin" aria-hidden /> : null}
+        Check against limits and cash
+      </Button>
+      {verdict ? <span role="status">{verdict}</span> : null}
     </div>
   );
 }
 
+function RequestRow({
+  strategyId,
+  request,
+  trades,
+  now,
+  onDecision,
+  busy,
+}: Readonly<{
+  strategyId: string;
+  request: ExecutionRequestRow;
+  trades: readonly StrategyTrade[];
+  now: Date;
+  onDecision: (request: ExecutionRequestRow, decision: "approve" | "reject") => void;
+  busy: boolean;
+}>) {
+  const awaiting = request.status === "awaiting_approval";
+  const [open, setOpen] = useState(awaiting);
+  const planQuery = useHostedPlan(strategyId, open ? request.plan_id : null);
+  const outcome = requestOutcome(request, trades);
+  const live = request.execution_environment === "live";
+
+  return (
+    <li className="px-4 py-3">
+      <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-1">
+        <div className="min-w-0 flex-1 basis-60">
+          <p className="font-medium break-words">{requestTitle(request)}</p>
+          <p className="text-muted-foreground">{sentenceCase(dayAndTime(request.created_at, now))}</p>
+        </div>
+        <div className="min-w-0 flex-1 basis-60">
+          <p className={cn("font-medium", TONE[outcome.tone])} data-testid={`request-status-${request.request_id}`}>
+            {outcome.label}
+          </p>
+          {outcome.detail ? (
+            <p
+              className="text-muted-foreground"
+              data-testid={request.status === "refused" ? "request-refusal" : undefined}
+            >
+              {outcome.detail}
+            </p>
+          ) : null}
+        </div>
+        <Button size="sm" variant="ghost" aria-expanded={open} onClick={() => setOpen((value) => !value)}>
+          Details
+          <ChevronDownIcon className={cn("size-4 transition-transform", open && "rotate-180")} aria-hidden />
+        </Button>
+      </div>
+
+      {open ? (
+        <div className="mt-3 flex flex-col gap-3">
+          {planQuery.isLoading ? (
+            <Skeleton className="h-10 w-full" />
+          ) : planQuery.isError ? (
+            <p className="text-loss">{hostedErrorMessage(planQuery.error)}</p>
+          ) : planQuery.data ? (
+            <PlanLegs plan={planQuery.data} />
+          ) : null}
+          {awaiting ? <CheckNow planId={request.plan_id} strategyId={strategyId} /> : null}
+          <p className="text-sm text-muted-foreground">
+            {request.decision_kind === "automatic"
+              ? "Allowed by the limits you approved. "
+              : request.decision_kind === "manual"
+                ? "Decided by you. "
+                : ""}
+            Version {request.version_number ?? "not known"}, {live ? "real money" : request.execution_environment}.
+          </p>
+          <p className="font-mono text-xs break-all text-muted-foreground">Request {request.request_id}</p>
+        </div>
+      ) : null}
+
+      {awaiting ? (
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <Button
+            onClick={() => onDecision(request, "approve")}
+            disabled={busy}
+            className={live ? "bg-live text-primary-foreground hover:bg-live/90" : undefined}
+          >
+            {busy ? <Loader2Icon className="size-4 animate-spin" aria-hidden /> : null}
+            {live ? "Approve with real money" : "Approve"}
+          </Button>
+          <Button variant="outline" onClick={() => onDecision(request, "reject")} disabled={busy}>
+            Reject
+          </Button>
+        </div>
+      ) : null}
+    </li>
+  );
+}
+
 export function HostedExecutionRequestsPanel({ strategyId }: Readonly<{ strategyId: string }>) {
+  const now = useNow();
   const requestsQuery = useExecutionRequests(strategyId);
+  const trades = useStrategyTrades(strategyId);
   const decision = useExecutionRequestDecision(strategyId);
   const [deciding, setDeciding] = useState<string | null>(null);
   const requests = requestsQuery.data?.requests ?? [];
-  const awaiting = requests.filter((row) => row.status === "awaiting_approval").length;
 
-  async function onDecision(request: ExecutionRequestRow, decisionKind: "approve" | "reject") {
+  async function onDecision(request: ExecutionRequestRow, kind: "approve" | "reject") {
     setDeciding(request.request_id);
     try {
-      await decision.mutateAsync({ requestId: request.request_id, decision: decisionKind });
+      await decision.mutateAsync({ requestId: request.request_id, decision: kind });
       toast.success(
-        decisionKind === "approve"
-          ? "Approved. The platform queues exactly one dispatch for this plan."
-          : "Rejected. Nothing will be sent for this plan.",
+        kind === "approve" ? "Approved. It is sent once, and the result shows here." : "Rejected. Nothing will be sent.",
       );
     } catch (error) {
       toast.error(hostedErrorMessage(error));
@@ -311,73 +203,36 @@ export function HostedExecutionRequestsPanel({ strategyId }: Readonly<{ strategy
     }
   }
 
+  if (requestsQuery.isLoading) {
+    return (
+      <Surface>
+        <LoadingRows rows={2} />
+      </Surface>
+    );
+  }
+  if (requestsQuery.isError) {
+    return (
+      <Surface>
+        <LoadError what="its trade requests" onRetry={() => void requestsQuery.refetch()} />
+      </Surface>
+    );
+  }
+  if (requests.length === 0) return <p className="text-muted-foreground">It has not asked for any trade yet.</p>;
   return (
-    <div className="flex flex-col gap-4">
-      <Alert>
-        <AlertTitle>Reading these states</AlertTitle>
-        <AlertDescription>
-          <span className="block" data-testid="request-state-explainer">
-            Queued means the platform has not started this request; a running process is a different
-            thing entirely. Dispatched means the platform sent the work, not that the broker accepted it
-            or that anything filled. An unresolved dispatch stays unresolved and is not retried on its
-            own.
-          </span>
-          {awaiting > 0 ? (
-            <span className="mt-2 block font-medium text-foreground">
-              {awaiting === 1
-                ? "One plan is waiting for your decision."
-                : `${awaiting} plans are waiting for your decision.`}
-            </span>
-          ) : null}
-        </AlertDescription>
-      </Alert>
-      {requestsQuery.isLoading ? (
-        <Skeleton className="h-24 w-full rounded-md" />
-      ) : requestsQuery.isError ? (
-        <Alert variant="destructive">
-          <AlertTitle>Could not load execution requests</AlertTitle>
-          <AlertDescription>{hostedErrorMessage(requestsQuery.error)}</AlertDescription>
-        </Alert>
-      ) : requests.length === 0 ? (
-        <p className="text-sm text-muted-foreground">
-          No execution requests yet. A strategy asks for execution with{" "}
-          <code>request_execution</code> after it proposes a trade.
-        </p>
-      ) : (
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>Created</TableHead>
-              <TableHead>State</TableHead>
-              <TableHead>Authorization</TableHead>
-              <TableHead>Your decision</TableHead>
-              <TableHead />
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {requests.map((request) => (
-              <RequestRow
-                key={request.request_id}
-                strategyId={strategyId}
-                request={request}
-                onDecision={onDecision}
-                deciding={deciding}
-              />
-            ))}
-          </TableBody>
-        </Table>
-      )}
-      <div className="flex items-center gap-2">
-        <Badge variant="secondary">{requests.length}</Badge>
-        <Button
-          size="sm"
-          variant="outline"
-          onClick={() => void requestsQuery.refetch()}
-          disabled={requestsQuery.isFetching}
-        >
-          Refresh
-        </Button>
-      </div>
-    </div>
+    <Surface>
+      <ul className="divide-y">
+        {requests.map((request) => (
+          <RequestRow
+            key={request.request_id}
+            strategyId={strategyId}
+            request={request}
+            trades={trades.data?.trades ?? []}
+            now={now}
+            onDecision={onDecision}
+            busy={deciding === request.request_id}
+          />
+        ))}
+      </ul>
+    </Surface>
   );
 }

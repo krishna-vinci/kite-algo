@@ -105,7 +105,7 @@ export function UniverseDetailPage({
       </div>
 
       <Panel tone="subtle">
-        <p className="text-xs uppercase tracking-[0.2em] text-muted-foreground/60">
+        <p className="text-xs text-muted-foreground/60">
           Current membership
         </p>
         {members.length === 0 ? (
@@ -125,7 +125,7 @@ export function UniverseDetailPage({
       </Panel>
 
       <div className="flex flex-col gap-2">
-        <h3 className="text-xs uppercase tracking-[0.2em] text-muted-foreground/60">
+        <h3 className="text-xs text-muted-foreground/60">
           Revision history
         </h3>
         {revisionsQuery.isLoading ? (

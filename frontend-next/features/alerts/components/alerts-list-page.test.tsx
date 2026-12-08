@@ -144,7 +144,7 @@ describe("AlertsListPage", () => {
     // lifecycle: active with a real evaluation and a live feed
     expect(screen.getByText("Watching")).toBeInTheDocument();
     // freshness: independent of the lifecycle
-    expect(screen.getByText("LIVE")).toBeInTheDocument();
+    expect(screen.getByText("Live")).toBeInTheDocument();
     expect(screen.getByText(/checked 12s ago/)).toBeInTheDocument();
     expect(screen.getByText(/NSE:INFY/)).toBeInTheDocument();
   });
@@ -216,8 +216,8 @@ describe("AlertsListPage", () => {
 
     renderPage();
 
-    expect(await screen.findByText("No alerts in this scope")).toBeInTheDocument();
-    expect(screen.getByText(/not that the .*scope is wrong/i)).toBeInTheDocument();
+    expect(await screen.findByText("No alerts yet")).toBeInTheDocument();
+    expect(screen.getByText(/when a price crosses a level you choose/i)).toBeInTheDocument();
   });
 
   it("renders a destructive alert when the list request fails", async () => {

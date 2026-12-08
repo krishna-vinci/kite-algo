@@ -1046,7 +1046,7 @@ export function UnifiedAlertEditor({
       )}
 
       {/* ---------------------------------------------------------- save bar */}
-      <div className="fixed inset-x-0 bottom-0 z-20 border-t border-border/60 bg-background/95 px-4 py-3 backdrop-blur">
+      <div className="fixed inset-x-0 bottom-0 z-20 border-t border-border/60 bg-background/95 px-4 py-3 ">
         <div className="mx-auto flex max-w-5xl flex-wrap items-center gap-3">
           <Button
             type="button"

@@ -70,7 +70,7 @@ export function WorkflowHealthPanel({
       </Panel>
 
       <Panel tone="subtle">
-        <p className="text-xs uppercase tracking-[0.2em] text-muted-foreground/60">
+        <p className="text-xs text-muted-foreground/60">
           Worker runtime
         </p>
         {runtime.kind === "unknown" ? (
@@ -95,7 +95,7 @@ export function WorkflowHealthPanel({
       </Panel>
 
       <Panel tone="subtle">
-        <p className="text-xs uppercase tracking-[0.2em] text-muted-foreground/60">
+        <p className="text-xs text-muted-foreground/60">
           Suppressions (durable)
         </p>
         {Object.keys(health.suppressions ?? {}).length === 0 ? (

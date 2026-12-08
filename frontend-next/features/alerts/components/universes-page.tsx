@@ -123,8 +123,8 @@ export function UniversesPage({ scope }: Readonly<{ scope: string | null }>) {
     <div className="flex flex-col gap-6 pb-8">
       <SectionLabel
         eyebrow="Alerts"
-        title="Universes"
-        description="Saved membership sources. A universe is resolved on demand and each resolution persists a revision, so membership changes are inspectable rather than implicit."
+        title="Share lists"
+        description="Groups of shares that alerts and screeners can watch."
       />
 
       <section className="flex flex-col gap-3 rounded-xl border border-border/70 bg-card/60 p-5">

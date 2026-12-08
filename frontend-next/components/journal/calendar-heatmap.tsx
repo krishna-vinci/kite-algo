@@ -157,7 +157,7 @@ export function CalendarHeatmap({ days, loading, error, month, year, env, mode }
     >
       <div className="grid grid-cols-7 gap-1">
         {WEEKDAYS.map((wd) => (
-          <div key={wd} className="pb-1 text-center text-[9px] uppercase tracking-[0.2em] text-foreground/30">
+          <div key={wd} className="pb-1 text-center text-xs text-dim">
             {wd}
           </div>
         ))}
@@ -175,7 +175,7 @@ export function CalendarHeatmap({ days, loading, error, month, year, env, mode }
               key={i}
               href={href}
               className={cn(
-                "flex h-10 flex-col items-center justify-center rounded-lg text-[11px] transition-colors",
+                "flex h-10 flex-col items-center justify-center rounded-lg text-xs transition-colors",
                 "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                 dayData ? pnlIntensity(dayData.net_pnl) : "bg-foreground/[0.03] hover:bg-foreground/[0.06]",
               )}
@@ -190,9 +190,9 @@ export function CalendarHeatmap({ days, loading, error, month, year, env, mode }
                   : `${dateStr}, no trades`
               }
             >
-              <span className="text-foreground/70">{cell.day}</span>
+              <span className="text-muted-foreground">{cell.day}</span>
               {dayData && (
-                <span className={cn("text-[8px] font-mono", dayData.net_pnl >= 0 ? "text-[var(--green)]" : "text-[var(--red)]")}>
+                <span className={cn("text-[8px] tabular-nums", dayData.net_pnl >= 0 ? "text-[var(--green)]" : "text-[var(--red)]")}>
                   {dayData.run_count}
                 </span>
               )}
@@ -201,7 +201,7 @@ export function CalendarHeatmap({ days, loading, error, month, year, env, mode }
         })}
       </div>
 
-      <div className="mt-3 flex items-center gap-3 text-[10px] text-foreground/40">
+      <div className="mt-3 flex items-center gap-3 text-xs text-dim">
         <span className="flex items-center gap-1">
           <span className="inline-block h-2.5 w-2.5 rounded bg-[var(--green)]/25" /> profit
         </span>

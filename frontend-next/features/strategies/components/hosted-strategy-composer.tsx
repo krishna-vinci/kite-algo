@@ -43,7 +43,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Panel } from "@/components/operator/panel";
-import { SectionLabel } from "@/components/operator/section-label";
+import { PageHeader } from "@/components/shared/page";
 import {
   Select,
   SelectContent,
@@ -88,14 +88,17 @@ import {
   liveModeSupported,
   preferredCreateMode,
   supportedExecutionModes,
+  versionCapabilities,
 } from "@/features/strategies/lib/modes";
 import {
   type SchemaField,
   buildParametersSchema,
   fieldConstraintSummary,
 } from "@/features/strategies/lib/schema";
+import { NIFTY_TREND, type StrategyExample } from "@/features/strategies/lib/examples";
 import { HOSTED_STARTER_SOURCE } from "@/features/strategies/lib/starter";
 import { usePlatformStatus } from "@/features/platform/hooks/use-platform-queries";
+import { cn } from "@/lib/utils";
 import { ApiClientError } from "@/lib/api/client";
 import {
   checkSourceReadiness,
@@ -317,8 +320,13 @@ export function HostedStrategyComposer() {
   const [notice, setNotice] = useState<string | null>(null);
   const [startOver, setStartOver] = useState(false);
 
-  const accountScope = accountChoice ?? options?.account_scopes[0] ?? "";
   const environment = environmentChoice ?? preferredCreateMode(options?.execution_modes ?? []);
+  // Practice and real money live in different accounts. The right one follows the
+  // choice of mode, unless the owner names one under More options.
+  const scopes = options?.account_scopes ?? [];
+  const isPracticeScope = (scope: string) => scope.toLowerCase().includes("paper");
+  const matchingScope = scopes.find((scope) => isPracticeScope(scope) === (environment !== LIVE_MODE));
+  const accountScope = accountChoice ?? matchingScope ?? scopes[0] ?? "";
   const jobKind =
     jobKindChoice && (options?.job_kinds ?? []).includes(jobKindChoice)
       ? jobKindChoice
@@ -379,7 +387,24 @@ export function HostedStrategyComposer() {
     }
   }, [advancedSchema, schemaFromFields, schemaText]);
 
-  const paramValues = useHostedParamValues(versionSchema.ok ? versionSchema.value : undefined);
+  const [example, setExample] = useState<StrategyExample | null>(null);
+  const paramValues = useHostedParamValues(
+    versionSchema.ok ? versionSchema.value : undefined,
+    example?.params,
+  );
+
+  function chooseExample(next: StrategyExample) {
+    setExample(next);
+    onSourceChange(next.source);
+    if (!name.trim()) setName(next.name);
+    setAdvancedSchema(true);
+    setSchemaText(JSON.stringify(next.schema, null, 2));
+    setJobKindChoice(next.jobKind);
+    setMaxDuration(next.maxDuration);
+    setProgressDeadline(next.progressDeadline);
+    setRunStyle("schedule");
+    setScheduleDraft((current) => ({ ...current, scheduleKind: "daily", atTime: next.atTime }));
+  }
 
   const readinessStale =
     readiness.kind !== "idle" && "source" in readiness && readiness.source !== source;
@@ -396,18 +421,16 @@ export function HostedStrategyComposer() {
   const summary = useMemo(() => {
     const label = name.trim() || "this strategy";
     const parts = [
-      `Runs ${label} on ${environmentLabel(environment)} as ${accountScope || "an authorized account"}`,
-      permissions.data ? "reads market data" : null,
-      trades ? "can propose trades" : "cannot trade",
-      permissions.notify ? "sends notifications" : null,
+      `Runs ${label} ${environment === LIVE_MODE ? "with real money" : `on ${environmentLabel(environment).toLowerCase()}`}`,
       trades
         ? desiredMode === AUTONOMOUS
-          ? "and trades automatically inside the limits you set"
-          : "and waits for your approval on every trade"
-        : null,
+          ? "trades without asking inside your limits"
+          : "asks you before every trade"
+        : "cannot trade",
+      permissions.notify ? "sends you alerts" : null,
     ].filter(Boolean);
     return `${parts.join(", ")}.`;
-  }, [accountScope, desiredMode, environment, name, permissions, trades]);
+  }, [desiredMode, environment, name, permissions.notify, trades]);
 
   function validate(): string | null {
     if (!source.trim()) return "Paste or choose the Python source first.";
@@ -437,7 +460,7 @@ export function HostedStrategyComposer() {
     }
     if (!versionSchema.ok) return versionSchema.error;
     if (trades && desiredMode === AUTONOMOUS && Object.keys(limitsPayload(limits)).length === 0) {
-      return "Automatic trading needs your own limits: fill in at least the allocation.";
+      return "Set at least the money it may use.";
     }
     if (!trades && !permissions.data && !permissions.notify) {
       return "Choose at least one permission, or the strategy can do nothing.";
@@ -529,9 +552,9 @@ export function HostedStrategyComposer() {
           (row) =>
             row.source === payload.source &&
             canonicalJson(row.parameters_schema ?? {}) === wantedSchema &&
-            Boolean(row.capabilities_snapshot?.data) === Boolean(wanted.data) &&
-            Boolean(row.capabilities_snapshot?.trade) === Boolean(wanted.trade) &&
-            Boolean(row.capabilities_snapshot?.notify) === Boolean(wanted.notify),
+            versionCapabilities(row).data === Boolean(wanted.data) &&
+            versionCapabilities(row).trade === Boolean(wanted.trade) &&
+            versionCapabilities(row).notify === Boolean(wanted.notify),
         ) ?? null
       );
     } catch {
@@ -804,10 +827,10 @@ export function HostedStrategyComposer() {
         void client.invalidateQueries({ queryKey: hostedKeys.jobs(next.strategyId as string) });
         toast.success(
           environment === LIVE_MODE && trades && desiredMode === AUTONOMOUS
-            ? "Queued. Live trades run under the authorization you just issued."
+            ? "Started with real money, inside the limits you approved."
             : environment === LIVE_MODE
-              ? "Queued. The live attempt still needs your approval of a plan before anything is sent."
-              : "Queued. The process has not started yet.",
+              ? "Started with real money. Every trade waits for your approval."
+              : "Started on paper.",
         );
         router.push(`/strategies/${next.strategyId}`);
       }
@@ -820,49 +843,58 @@ export function HostedStrategyComposer() {
 
   return (
     <div className="flex flex-col gap-5">
-      <SectionLabel
-        eyebrow="New hosted strategy"
-        title="Paste your Python, choose what it may do, then run it"
-        description="Source, inputs, account, permissions and approval on one page. Nothing is sent until the end."
+      <PageHeader
+        title="New strategy"
+        description="Start on paper. You can move it to real money later, with your own limits."
       />
+      <div className="grid gap-3 md:grid-cols-2">
+        <button
+          type="button"
+          aria-pressed={example?.id === NIFTY_TREND.id}
+          onClick={() => chooseExample(NIFTY_TREND)}
+          className={cn(
+            "flex flex-col rounded-lg border p-4 text-left transition-colors",
+            example ? "border-primary/60 bg-secondary" : "bg-card hover:bg-secondary/60",
+          )}
+        >
+          <span className="font-semibold">Use a ready-made one: {NIFTY_TREND.title}</span>
+          <span className="mt-1 block text-muted-foreground">{NIFTY_TREND.summary}</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => document.getElementById("composer-source")?.focus()}
+          className="flex flex-col rounded-lg border bg-card p-4 text-left transition-colors hover:bg-secondary/60"
+        >
+          <span className="font-semibold">Bring your own Python</span>
+          <span className="mt-1 block text-muted-foreground">
+            Paste it, drop a file, or begin from the small starter below.
+          </span>
+        </button>
+      </div>
       {optionsQuery.isError ? (
         <Alert variant="destructive">
-          <AlertTitle>Could not load this deployment&apos;s options</AlertTitle>
+          <AlertTitle>Could not load the choices</AlertTitle>
           <AlertDescription>
-            {hostedErrorMessage(optionsQuery.error)} Account, environment and policy choices would be
-            guesses, so creating a strategy stays disabled until the server answers.
+            {hostedErrorMessage(optionsQuery.error)} You cannot create a strategy until the app answers.
           </AlertDescription>
         </Alert>
       ) : null}
-      <Panel title="Name">
+      <Panel>
         <div className="grid gap-4 md:grid-cols-2">
           <div className="grid gap-1.5">
-            <Label htmlFor="composer-name">Name</Label>
+            <Label htmlFor="composer-name" className="text-base font-semibold">
+              Name
+            </Label>
             <Input
               id="composer-name"
               value={name}
               onChange={(event) => setName(event.target.value)}
-              placeholder="NIFTY opening range"
+              placeholder="For example, Nifty trend"
             />
-          </div>
-          <div className="grid gap-1.5">
-            <Label htmlFor="composer-scope">Account</Label>
-            <Select value={accountScope} onValueChange={setAccountChoice}>
-              <SelectTrigger id="composer-scope" className="w-full">
-                <SelectValue placeholder="Select an authorized account" />
-              </SelectTrigger>
-              <SelectContent>
-                {(options?.account_scopes ?? []).map((scope) => (
-                  <SelectItem key={scope} value={scope}>
-                    {scope}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
           </div>
         </div>
       </Panel>
-      <Panel title="Python source">
+      <Panel title="Code">
         <div className="flex flex-col gap-3">
           <div className="flex flex-wrap items-center gap-2">
             <Button
@@ -939,14 +971,13 @@ export function HostedStrategyComposer() {
           ) : null}
         </div>
       </Panel>
-      <Panel title="Inputs">
+      <Panel title="Settings">
         <div className="flex flex-col gap-4">
           <p className="text-xs text-muted-foreground">
-            Values your code reads from <code>ctx.params</code>, and what the first run uses. A strategy
-            with no inputs needs nothing here.
+            Values the code reads from <code>ctx.params</code>. Leave this empty if it needs none.
           </p>
-          {fields.length === 0 ? (
-            <p className="text-sm text-muted-foreground">No parameters.</p>
+          {advancedSchema ? null : fields.length === 0 ? (
+            <p className="text-sm text-muted-foreground">No settings.</p>
           ) : (
             <ul className="flex flex-col gap-3">
               {fields.map((field) => (
@@ -962,7 +993,7 @@ export function HostedStrategyComposer() {
                     </p>
                   </div>
                   <div className="grid gap-1">
-                    <Label htmlFor={`composer-value-${field.name}`}>Value for the first run</Label>
+                    <Label htmlFor={`composer-value-${field.name}`}>Value</Label>
                     <ParamValueInput
                       field={field}
                       value={paramValues.drafts[field.name]}
@@ -991,44 +1022,55 @@ export function HostedStrategyComposer() {
               ))}
             </ul>
           )}
-          <AddParameterField
-            existing={fields.map((field) => field.name)}
-            onAdd={(field) => setFields((current) => [...current, field])}
-          />
+          {advancedSchema ? null : (
+            <AddParameterField
+              existing={fields.map((field) => field.name)}
+              onAdd={(field) => setFields((current) => [...current, field])}
+            />
+          )}
           <div className="flex flex-col gap-2">
-            <label className="flex items-center gap-2 text-sm">
-              <Checkbox
-                checked={advancedSchema}
-                onCheckedChange={(value) => {
-                  const enabled = value === true;
-                  setAdvancedSchema(enabled);
-                  if (enabled) setSchemaText(JSON.stringify(schemaFromFields, null, 2));
-                }}
-                aria-label="Use a JSON Schema instead"
-              />
-              Use a JSON Schema instead
-            </label>
-            {advancedSchema ? (
-              <div className="flex flex-col gap-2">
-                <Textarea
-                  aria-label="Parameters schema (JSON Schema)"
-                  rows={6}
-                  className="font-mono text-xs"
-                  value={schemaText}
-                  onChange={(event) => setSchemaText(event.target.value)}
+            {example ? null : (
+              <label className="flex items-center gap-2 text-sm">
+                <Checkbox
+                  checked={advancedSchema}
+                  onCheckedChange={(value) => {
+                    const enabled = value === true;
+                    setAdvancedSchema(enabled);
+                    if (enabled) setSchemaText(JSON.stringify(schemaFromFields, null, 2));
+                  }}
+                  aria-label="Use a JSON Schema instead"
                 />
-                {!versionSchema.ok ? (
-                  <p className="text-xs text-destructive">{versionSchema.error}</p>
-                ) : null}
-                <HostedParamInputs params={paramValues} idPrefix="composer-json" />
+                Use a JSON Schema instead
+              </label>
+            )}
+            {advancedSchema ? (
+              <div className="flex flex-col gap-4">
+                {versionSchema.ok ? (
+                  <HostedParamInputs params={paramValues} idPrefix="composer-json" />
+                ) : (
+                  <p className="text-destructive">{versionSchema.error}</p>
+                )}
+                <details open={!example}>
+                  <summary className="w-fit cursor-pointer text-muted-foreground hover:text-foreground">
+                    Settings description (JSON Schema)
+                  </summary>
+                  <Textarea
+                    aria-label="Parameters schema (JSON Schema)"
+                    rows={8}
+                    spellCheck={false}
+                    className="mt-2 font-mono text-xs"
+                    value={schemaText}
+                    onChange={(event) => setSchemaText(event.target.value)}
+                  />
+                </details>
               </div>
             ) : null}
           </div>
         </div>
       </Panel>
-      <Panel title="Mode">
+      <Panel title="Money">
         <div className="grid gap-1.5 md:max-w-sm">
-          <Label htmlFor="composer-environment">Environment</Label>
+          <Label htmlFor="composer-environment">Trades with</Label>
           <Select value={environment} onValueChange={setEnvironmentChoice}>
             <SelectTrigger id="composer-environment" className="w-full">
               <SelectValue />
@@ -1051,32 +1093,31 @@ export function HostedStrategyComposer() {
           </Select>
           {options && !liveModeSupported(options) ? (
             <p className="text-xs text-muted-foreground">
-              Live execution is not enabled on this deployment, so it is not offered here.
+              Real-money trading is off on this server, so only practice is offered.
             </p>
           ) : liveDisabledByPlatform ? (
             <p className="text-xs text-muted-foreground" data-testid="live-disabled-by-platform">
-              This deployment&apos;s platform status reports live trading is off right now, so Live is
-              disabled here until it is turned back on.
+              Real-money trading is off right now. You can turn it on in Settings.
             </p>
           ) : environment === LIVE_MODE ? (
             <p className="text-xs text-muted-foreground">
-              Live places real orders
-              {liveLaneSummary(options) ? ` · lanes: ${liveLaneSummary(options)}` : ""}.
+              This places real orders in your Kite account.
+              {liveLaneSummary(options) ? ` Switched on now: ${liveLaneSummary(options)}.` : ""}
               {liveRequiresOwnerApproval(options)
-                ? " A live attempt needs your own authority, not the platform's: either your decision on the plan it submits, or the standing authorization you issue for this version, account, limits and environment. The platform never approves one for you."
-                : " This deployment reports that it does not wait for your approval of live attempts."}
+                ? " Nothing is sent without your approval: of each trade, or of the limits below."
+                : ""}
             </p>
           ) : null}
         </div>
       </Panel>
-      <Panel title="Run style">
+      <Panel title="When it runs">
         <div className="flex flex-col gap-4">
           <div className="grid gap-3 md:grid-cols-3">
             <button
               type="button"
               onClick={() => setRunStyle("now")}
               aria-pressed={runStyle === "now"}
-              className={`rounded-lg border p-3 text-left text-sm transition ${
+              className={`flex flex-col justify-start rounded-lg border p-3 text-left text-sm transition ${
                 runStyle === "now" ? "border-primary/60 bg-primary/5" : "border-border/70 hover:bg-muted/40"
               }`}
             >
@@ -1085,14 +1126,14 @@ export function HostedStrategyComposer() {
                 Run now
               </span>
               <span className="mt-1 block text-xs text-muted-foreground">
-                Queues the first attempt as soon as Start finishes.
+                Once, as soon as you press Start.
               </span>
             </button>
             <button
               type="button"
               onClick={() => setRunStyle("schedule")}
               aria-pressed={runStyle === "schedule"}
-              className={`rounded-lg border p-3 text-left text-sm transition ${
+              className={`flex flex-col justify-start rounded-lg border p-3 text-left text-sm transition ${
                 runStyle === "schedule"
                   ? "border-primary/60 bg-primary/5"
                   : "border-border/70 hover:bg-muted/40"
@@ -1103,14 +1144,14 @@ export function HostedStrategyComposer() {
                 On a schedule
               </span>
               <span className="mt-1 block text-xs text-muted-foreground">
-                Starts a new attempt at a fixed local time instead of right away.
+                By itself, at the time you choose. Market holidays are skipped.
               </span>
             </button>
             <button
               type="button"
               onClick={() => setRunStyle("session")}
               aria-pressed={runStyle === "session"}
-              className={`rounded-lg border p-3 text-left text-sm transition ${
+              className={`flex flex-col justify-start rounded-lg border p-3 text-left text-sm transition ${
                 runStyle === "session"
                   ? "border-primary/60 bg-primary/5"
                   : "border-border/70 hover:bg-muted/40"
@@ -1118,18 +1159,17 @@ export function HostedStrategyComposer() {
             >
               <span className="flex items-center gap-2 font-semibold">
                 {runStyle === "session" ? <CheckCircle2Icon className="size-4" aria-hidden /> : null}
-                Live session
+                All day
               </span>
               <span className="mt-1 block text-xs text-muted-foreground">
-                Starts at market open on trading days, stops shortly before close. Your code can decide
-                many times during the day.
+                From market open until just before close, every trading day.
               </span>
             </button>
           </div>
           {runStyle === "schedule" ? (
             <div className="grid gap-4 md:grid-cols-2">
               <div className="grid gap-1.5">
-                <Label htmlFor="composer-schedule-kind">Cadence</Label>
+                <Label htmlFor="composer-schedule-kind">Repeats</Label>
                 <Select
                   value={scheduleDraft.scheduleKind}
                   onValueChange={(value) =>
@@ -1148,7 +1188,7 @@ export function HostedStrategyComposer() {
                 </Select>
               </div>
               <div className="grid gap-1.5">
-                <Label htmlFor="composer-schedule-time">Local time</Label>
+                <Label htmlFor="composer-schedule-time">Time</Label>
                 <Input
                   id="composer-schedule-time"
                   type="time"
@@ -1198,7 +1238,7 @@ export function HostedStrategyComposer() {
               ) : null}
               {scheduleDraft.scheduleKind === "calendar" ? (
                 <div className="grid gap-1.5 md:col-span-2">
-                  <Label htmlFor="composer-schedule-dates">Dates (comma-separated, YYYY-MM-DD)</Label>
+                  <Label htmlFor="composer-schedule-dates">Dates (like 2026-12-14, separated by commas)</Label>
                   <Input
                     id="composer-schedule-dates"
                     value={scheduleDraft.calendarDates}
@@ -1232,6 +1272,70 @@ export function HostedStrategyComposer() {
           ) : null}
         </div>
       </Panel>
+      <Panel title="Who approves trades">
+        {!trades ? (
+          <p className="text-sm text-muted-foreground" data-testid="authorization-inapplicable">
+            This strategy is not allowed to ask for trades, so there is nothing to approve. You can
+            change that under More options.
+          </p>
+        ) : (
+          <div className="flex flex-col gap-4">
+            <div className="grid gap-3 md:grid-cols-2">
+              <button
+                type="button"
+                onClick={() => setAuthorization(APPROVAL_BASED)}
+                aria-pressed={authorization === APPROVAL_BASED}
+                className={`flex flex-col justify-start rounded-lg border p-3 text-left text-sm transition ${
+                  authorization === APPROVAL_BASED
+                    ? "border-primary/60 bg-primary/5"
+                    : "border-border/70 hover:bg-muted/40"
+                }`}
+              >
+                <span className="flex items-center gap-2 font-semibold">
+                  {authorization === APPROVAL_BASED ? (
+                    <CheckCircle2Icon className="size-4" aria-hidden />
+                  ) : null}
+                  {authorizationModeLabel(APPROVAL_BASED)}
+                </span>
+                <span className="mt-1 block text-xs text-muted-foreground">
+                  {authorizationModeExplanation(APPROVAL_BASED)}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setAuthorization(AUTONOMOUS)}
+                aria-pressed={authorization === AUTONOMOUS}
+                className={`flex flex-col justify-start rounded-lg border p-3 text-left text-sm transition ${
+                  authorization === AUTONOMOUS
+                    ? "border-primary/60 bg-primary/5"
+                    : "border-border/70 hover:bg-muted/40"
+                }`}
+              >
+                <span className="flex items-center gap-2 font-semibold">
+                  {authorization === AUTONOMOUS ? (
+                    <CheckCircle2Icon className="size-4" aria-hidden />
+                  ) : null}
+                  {authorizationModeLabel(AUTONOMOUS)}
+                </span>
+                <span className="mt-1 block text-xs text-muted-foreground">
+                  {authorizationModeExplanation(AUTONOMOUS)}
+                </span>
+              </button>
+            </div>
+            <div className="flex flex-col gap-2">
+              <p className="text-sm font-medium">
+                {desiredMode === AUTONOMOUS
+                  ? "Limits it must stay within"
+                  : "Limits every trade is checked against"}
+              </p>
+              <p className="text-xs text-muted-foreground">
+                Without a limit on the money it may use, its trades are refused.
+              </p>
+              <LimitsFields limits={limits} onChange={setLimits} />
+            </div>
+          </div>
+        )}
+      </Panel>
       <div className="flex flex-col gap-3">
         <Button
           type="button"
@@ -1245,7 +1349,7 @@ export function HostedStrategyComposer() {
           ) : (
             <ChevronRightIcon className="size-4" aria-hidden />
           )}
-          Advanced
+          More options
         </Button>
         {advancedOpen ? (
           <div className="flex flex-col gap-5">
@@ -1267,17 +1371,17 @@ export function HostedStrategyComposer() {
                     [
                       "data",
                       "Read market data",
-                      "Quotes, candles, indices, indicators, option chains and owned universes.",
+                      "Prices, candles, indices and option chains.",
                     ],
                     [
                       "trade",
-                      "Propose trades",
-                      "Submit trade proposals for admission and approval. It never places an order by itself.",
+                      "Ask to place trades",
+                      "Every trade is still checked against your limits.",
                     ],
                     [
                       "notify",
-                      "Send notifications",
-                      "Publish run notifications through the configured channels.",
+                      "Send you alerts",
+                      "Through your alert channels.",
                     ],
                   ] as const
                 ).map(([key, label, help]) => (
@@ -1296,78 +1400,27 @@ export function HostedStrategyComposer() {
                   </label>
                 ))}
                 <p className="text-xs text-muted-foreground">
-                  What you choose here is the whole grant. Reading or scanning the code never grants
-                  anything.
+                  It can do only what you tick here.
                 </p>
               </div>
             </Panel>
-            <Panel title="Who approves trades">
-              {!trades ? (
-                <p className="text-sm text-muted-foreground" data-testid="authorization-inapplicable">
-                  This strategy has no &quot;Propose trades&quot; permission, so it never asks for a trade
-                  decision. Add that permission above to choose between review-first and automatic trading.
-                </p>
-              ) : (
-                <div className="flex flex-col gap-4">
-                  <div className="grid gap-3 md:grid-cols-2">
-                    <button
-                      type="button"
-                      onClick={() => setAuthorization(APPROVAL_BASED)}
-                      aria-pressed={authorization === APPROVAL_BASED}
-                      className={`rounded-lg border p-3 text-left text-sm transition ${
-                        authorization === APPROVAL_BASED
-                          ? "border-primary/60 bg-primary/5"
-                          : "border-border/70 hover:bg-muted/40"
-                      }`}
-                    >
-                      <span className="flex items-center gap-2 font-semibold">
-                        {authorization === APPROVAL_BASED ? (
-                          <CheckCircle2Icon className="size-4" aria-hidden />
-                        ) : null}
-                        {authorizationModeLabel(APPROVAL_BASED)}
-                      </span>
-                      <span className="mt-1 block text-xs text-muted-foreground">
-                        {authorizationModeExplanation(APPROVAL_BASED)}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setAuthorization(AUTONOMOUS)}
-                      aria-pressed={authorization === AUTONOMOUS}
-                      className={`rounded-lg border p-3 text-left text-sm transition ${
-                        authorization === AUTONOMOUS
-                          ? "border-primary/60 bg-primary/5"
-                          : "border-border/70 hover:bg-muted/40"
-                      }`}
-                    >
-                      <span className="flex items-center gap-2 font-semibold">
-                        {authorization === AUTONOMOUS ? (
-                          <CheckCircle2Icon className="size-4" aria-hidden />
-                        ) : null}
-                        {authorizationModeLabel(AUTONOMOUS)}
-                      </span>
-                      <span className="mt-1 block text-xs text-muted-foreground">
-                        {authorizationModeExplanation(AUTONOMOUS)}
-                      </span>
-                    </button>
-                  </div>
-                  <div className="flex flex-col gap-2">
-                    <p className="text-sm font-medium">
-                      {desiredMode === AUTONOMOUS
-                        ? "Limits the authorization is bound to"
-                        : "Limits a trade is admitted against"}
-                    </p>
-                    <p className="text-xs text-muted-foreground">
-                      These are your numbers, not defaults: admission checks them before any trade,
-                      whoever approves it.
-                    </p>
-                    <LimitsFields limits={limits} onChange={setLimits} />
-                  </div>
-                </div>
-              )}
-            </Panel>
-            <Panel title="Timing and run protection">
+            <Panel title="Account and timing">
               <div className="grid gap-4 md:grid-cols-2">
+                <div className="grid gap-1.5">
+                  <Label htmlFor="composer-scope">Account</Label>
+                  <Select value={accountScope} onValueChange={setAccountChoice}>
+                    <SelectTrigger id="composer-scope" className="w-full">
+                      <SelectValue placeholder="Select an authorized account" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {(options?.account_scopes ?? []).map((scope) => (
+                        <SelectItem key={scope} value={scope}>
+                          {scope}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
                 <div className="grid gap-1.5">
                   <Label htmlFor="composer-kind">Run kind</Label>
                   <Select value={jobKind} onValueChange={setJobKindChoice}>
@@ -1378,8 +1431,8 @@ export function HostedStrategyComposer() {
                       {(options?.job_kinds ?? []).map((kind) => (
                         <SelectItem key={kind} value={kind}>
                           {kind === "continuous"
-                            ? "Continuous (runs until stopped)"
-                            : "Finite (finishes on its own)"}
+                            ? "Keeps running until stopped"
+                            : "Finishes by itself"}
                         </SelectItem>
                       ))}
                     </SelectContent>
@@ -1394,14 +1447,14 @@ export function HostedStrategyComposer() {
                     <SelectContent>
                       {(options?.stale_exit_policies ?? []).map((policy) => (
                         <SelectItem key={policy} value={policy}>
-                          {policy === "none" ? "Keep positions" : "Exit positions (platform risk reduction)"}
+                          {policy === "none" ? "Keep positions" : "Close its positions"}
                         </SelectItem>
                       ))}
                     </SelectContent>
                   </Select>
                 </div>
                 <div className="grid gap-1.5">
-                  <Label htmlFor="composer-max">Max duration (seconds)</Label>
+                  <Label htmlFor="composer-max">Longest run (seconds)</Label>
                   <Input
                     id="composer-max"
                     inputMode="numeric"
@@ -1410,7 +1463,7 @@ export function HostedStrategyComposer() {
                   />
                 </div>
                 <div className="grid gap-1.5">
-                  <Label htmlFor="composer-deadline">Progress deadline (seconds)</Label>
+                  <Label htmlFor="composer-deadline">Treat as stuck after (seconds)</Label>
                   <Input
                     id="composer-deadline"
                     inputMode="numeric"
@@ -1420,8 +1473,7 @@ export function HostedStrategyComposer() {
                 </div>
               </div>
               <p className="mt-3 text-xs text-muted-foreground">
-                Stop always ends the process. It does not flatten positions and does not cancel orders a
-                broker already holds.
+                Stopping a run never sells what it holds and never cancels orders already at Kite.
               </p>
             </Panel>
           </div>
@@ -1434,15 +1486,14 @@ export function HostedStrategyComposer() {
           </p>
           <p className="text-xs text-muted-foreground">
             {!trades
-              ? "This strategy only reads and reports; there is no trade for anyone to approve."
+              ? "It only reads and reports. It cannot trade."
               : desiredMode === AUTONOMOUS
-                ? "Automatic trading starts once the authorization is issued, and stops when you revoke it or change the version, account or limits."
-                : "Each trade this strategy proposes waits for your decision before anything is sent."}
+                ? "It trades without asking, inside your limits, until you stop it or change its code or limits."
+                : "Every trade waits for you under Approvals before anything is sent."}
           </p>
           {steps.versionId ? (
             <p className="text-xs text-muted-foreground">
-              A version is already registered. Editing the code, its schema or its permissions registers a
-              new version.
+              This code is already saved. If you edit it, a new version is saved.
             </p>
           ) : null}
           {notice ? (
@@ -1464,8 +1515,7 @@ export function HostedStrategyComposer() {
                   </span>
                 ) : steps.strategyId ? (
                   <span className="mt-2 block">
-                    The strategy and any version already created were kept, so retrying continues from the
-                    step that failed instead of creating a duplicate.
+                    What was already saved is kept. Press Start again to continue from the step that failed.
                   </span>
                 ) : null}
               </AlertDescription>

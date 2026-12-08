@@ -110,13 +110,13 @@ function StageCard({ stage }: Readonly<{ stage: StageDocument }>) {
           than dropped, so this view can never disagree with the YAML tab. */}
       {stage.sequence ? (
         <div className="mt-3 rounded-md border border-border/60 p-2">
-          <p className="text-xs uppercase tracking-[0.2em] text-muted-foreground/60">sequence</p>
+          <p className="text-xs text-muted-foreground/60">sequence</p>
           <pre className="mt-1 overflow-auto text-xs">{JSON.stringify(stage.sequence, null, 2)}</pre>
         </div>
       ) : null}
       {stage.breadth ? (
         <div className="mt-3 rounded-md border border-border/60 p-2">
-          <p className="text-xs uppercase tracking-[0.2em] text-muted-foreground/60">breadth</p>
+          <p className="text-xs text-muted-foreground/60">breadth</p>
           <pre className="mt-1 overflow-auto text-xs">{JSON.stringify(stage.breadth, null, 2)}</pre>
         </div>
       ) : null}
@@ -210,14 +210,14 @@ export function ReadableDefinition({
       </Panel>
 
       <div className="flex flex-col gap-2">
-        <h3 className="text-xs uppercase tracking-[0.2em] text-muted-foreground/60">Stages</h3>
+        <h3 className="text-xs text-muted-foreground/60">Stages</h3>
         {stages.map((stage) => (
           <StageCard key={String(stage.id)} stage={stage} />
         ))}
       </div>
 
       <div className="flex flex-col gap-2">
-        <h3 className="text-xs uppercase tracking-[0.2em] text-muted-foreground/60">Alerts</h3>
+        <h3 className="text-xs text-muted-foreground/60">Alerts</h3>
         {alerts.length === 0 ? (
           <p className="text-sm text-muted-foreground">No alerts in this definition.</p>
         ) : (
@@ -227,7 +227,7 @@ export function ReadableDefinition({
 
       {document.screener ? (
         <div className="flex flex-col gap-2">
-          <h3 className="text-xs uppercase tracking-[0.2em] text-muted-foreground/60">Screener</h3>
+          <h3 className="text-xs text-muted-foreground/60">Screener</h3>
           <pre className="overflow-auto rounded-lg border border-border/60 p-3 text-xs">
             {JSON.stringify(document.screener, null, 2)}
           </pre>

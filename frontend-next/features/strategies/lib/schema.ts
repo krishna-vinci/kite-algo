@@ -18,6 +18,10 @@ export type SchemaField = {
   enumValues: string[] | null;
   minimum: number | null;
   maximum: number | null;
+  /** Text only: allowed length, and "date" for a calendar day. */
+  minLength?: number | null;
+  maxLength?: number | null;
+  format?: "date" | null;
 };
 
 export type SchemaFieldDraft = string | boolean;
@@ -43,6 +47,9 @@ const MODELED_FIELD_KEYS = new Set([
   "enum",
   "minimum",
   "maximum",
+  "minLength",
+  "maxLength",
+  "format",
 ]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -114,6 +121,11 @@ export function readSchemaFields(schema: unknown): SchemaField[] | null {
     for (const bound of ["minimum", "maximum"] as const) {
       if (raw[bound] !== undefined && typeof raw[bound] !== "number") return null;
     }
+    for (const length of ["minLength", "maxLength"] as const) {
+      if (raw[length] !== undefined && (fieldType !== "string" || typeof raw[length] !== "number")) return null;
+    }
+    // Only a plain calendar date has its own control; other formats stay JSON.
+    if (raw.format !== undefined && (fieldType !== "string" || raw.format !== "date")) return null;
     if (fieldType === "boolean" && (raw.minimum !== undefined || raw.maximum !== undefined)) return null;
     if (raw.description !== undefined && typeof raw.description !== "string") return null;
     if (raw.title !== undefined && typeof raw.title !== "string") return null;
@@ -134,6 +146,9 @@ export function readSchemaFields(schema: unknown): SchemaField[] | null {
       enumValues,
       minimum: typeof raw.minimum === "number" ? raw.minimum : null,
       maximum: typeof raw.maximum === "number" ? raw.maximum : null,
+      ...(typeof raw.minLength === "number" ? { minLength: raw.minLength } : {}),
+      ...(typeof raw.maxLength === "number" ? { maxLength: raw.maxLength } : {}),
+      ...(raw.format === "date" ? { format: "date" as const } : {}),
     });
   }
 
@@ -160,6 +175,9 @@ export function buildParametersSchema(fields: readonly SchemaField[]): Record<st
     if (field.enumValues && field.enumValues.length > 0) spec.enum = [...field.enumValues];
     if (field.minimum !== null) spec.minimum = field.minimum;
     if (field.maximum !== null) spec.maximum = field.maximum;
+    if (field.minLength != null) spec.minLength = field.minLength;
+    if (field.maxLength != null) spec.maxLength = field.maxLength;
+    if (field.format) spec.format = field.format;
     properties[field.name] = spec;
     if (field.required) required.push(field.name);
   }
@@ -177,9 +195,8 @@ export function fieldConstraintSummary(field: SchemaField): string {
   } else if (field.maximum !== null) {
     parts.push(`at most ${field.maximum}`);
   }
-  if (field.required) parts.push("required");
-  if (field.default !== undefined) parts.push(`defaults to ${JSON.stringify(field.default)}`);
-  return parts.join(" · ");
+  if (field.default !== undefined) parts.push(`normally ${String(field.default)}`);
+  return parts.join(", ");
 }
 
 /** Starting values for the launch form: defaults only, never invented numbers. */
@@ -231,7 +248,7 @@ export function buildParamsFromFields(
         errors[field.name] =
           field.enumValues && field.enumValues.length > 0
             ? `Choose one of: ${field.enumValues.join(", ")}.`
-            : "This parameter is required.";
+            : "This is needed.";
       }
       continue;
     }
@@ -240,6 +257,18 @@ export function buildParamsFromFields(
       continue;
     }
     if (field.type === "string") {
+      if (field.minLength != null && text.length < field.minLength) {
+        errors[field.name] = `Use at least ${field.minLength} characters.`;
+        continue;
+      }
+      if (field.maxLength != null && text.length > field.maxLength) {
+        errors[field.name] = `Use at most ${field.maxLength} characters.`;
+        continue;
+      }
+      if (field.format === "date" && !/^\d{4}-\d{2}-\d{2}$/.test(text)) {
+        errors[field.name] = "Choose a date.";
+        continue;
+      }
       value[field.name] = text;
       continue;
     }

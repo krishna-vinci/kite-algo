@@ -349,6 +349,7 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     execution-requests panel with approve and reject, a schedule panel and an options panel.
     - The options panel covers runs, repair, exit, cancel-pending, flatten and stop. Flatten displays the
       remaining quantities and reasons returned for books and option legs (`hosted-options-panel.tsx`).
+  - Editing a schedule and Run now start from the settings the schedule already uses.
   - The job detail page shows stop, logs (streamed live by the runner; the page polls every 5 s and can read
     incrementally by `after_seq`), notifications and reconciliation.
 - **Safety page.** The owner uses `/safety` to review an account close, start the kill switch, and resolve
@@ -752,8 +753,8 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   escalates.
 - **Position Greeks: MISSING.** `strategy_option_runs.py:719-727` returns `available=False` explicitly. Only the
   example sums delta, on the worker side.
-- **UI.** The options panel is part of the strategy detail page. There is **no chain viewer, strike picker or
-  payoff chart**; `/options` redirects to `/strategies`.
+- **UI.** The options panel is part of the strategy detail page. `/options` has a chain viewer and a payoff chart; it
+  places no orders.
 
 ## 7. Protection (risk exits)
 
@@ -854,23 +855,36 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 
 ## 9. Frontend map (`frontend-next/app/(app)`)
 
-**Left rail:** Dashboard, Alerts, Strategies, Journal, Settings.
+**Menu:** Home, Strategies, Portfolio, Alerts, Options, Journal, Safety, Settings. Phones show the first four in a
+bottom bar and the rest under More (`lib/navigation.ts`, `components/left-rail.tsx`). Orange means real money and
+nothing else. Product rules are in `documents/PRODUCT.md`.
 
 | Route | What it shows |
 | --- | --- |
-| `/dashboard` | Paper net, live control P&L, broker positions, health |
-| `/alerts` | List, create, detail, edit, canvas, operations |
-| `/alerts/screeners/*`, `/alerts/universes/*` | Screeners and universes |
-| `/strategies` | List |
-| `/strategies/new` | Composer |
-| `/strategies/[id]` | Detail |
-| `/strategies/[id]/jobs/[jobId]` | Job detail |
-| `/journal/*` | Daily, week, month, episodes, analytics |
-| `/settings` | Reference data, worker access, workspace, and an APIs placeholder |
+| `/dashboard` | Home: one headline, what needs the owner, cash and holdings, strategies at work, today's runs and orders, next runs, system checks |
+| `/strategies` | Grouped by what the owner must do; state, holding, result and next run per strategy |
+| `/strategies/new` | Ready-made Nifty trend or own code; paper by default |
+| `/strategies/[id]` | Tabs in `?tab=`: overview, activity, schedule, limits, options (only if used), code |
+| `/strategies/[id]/jobs/[jobId]` | One run: log, stop, clear a held run |
+| `/strategies/approvals` | Trades waiting for a yes or no |
+| `/portfolio` | Holdings, positions and today's orders from Kite, with the strategy that owns each part |
+| `/alerts`, `/alerts/*` | Alerts, screeners, share lists, delivery and health |
+| `/options` | Option chain and payoff at expiry; places no orders |
+| `/journal/*` | Daily, week, month, trades, analytics |
+| `/safety` | Account close, kill switch, orders with an unknown result |
+| `/settings` | Real-money lanes and account loss limit, Kite login, options data, index lists, worker tokens, accounts |
 
-- `/trading`, `/options` and `/custom-display` redirect to `/strategies`. `/paper` redirects to `/strategies?mode=paper`.
-- The paper/live `WorkspaceMode` comes from `?mode=` or session storage.
-- **No manual order entry. No settings for live trading behaviour.**
+- **Read-only owner documents** (`backend/platform/owner_views.py`, routes in `backend/api/routers/platform.py`):
+  - `GET /api/platform/portfolio`: funds, holdings, positions and orders through the app's own Kite session. One read is
+    shared for 10 s; if Kite fails, the last answer is returned with `stale: true`. The older `/api/positions`,
+    `/api/holdings_kite` and `/api/orders` need a separate browser Kite session, which the web app does not have.
+  - `GET /api/platform/strategies`: one row per strategy plus recent runs.
+  - `GET /api/platform/strategies/{id}/trades`: the fills behind one strategy's book.
+  - A strategy's result is reported only when its fills add up to its book. Otherwise it is `null` ("Not known").
+- Live rows in `order_trade_fills` hold Kite's IST clock labelled as UTC. The trades route corrects this; the journal
+  does not, and it also leaves finished trades open.
+- `/trading` and `/custom-display` redirect to `/strategies`. `/paper` redirects to `/strategies?mode=paper`.
+- **No manual order entry.**
 
 ## 10. Configuration
 
@@ -954,7 +968,6 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 11. **UX:**
     - Most trading behaviour lives in env; option-chain runtime behaviour is owner-configurable.
     - Risk policy is API-only.
-    - No chain or payoff UI.
     - No inbound Telegram commands.
     - The writer enforces shared rolling-minute and IST daily limits. There is no cap per plan.
 

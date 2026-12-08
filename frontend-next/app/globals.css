@@ -2,48 +2,60 @@
 
 :root {
   color-scheme: dark;
-  --bg: #0f1117;
-  --bg-soft: #161820;
-  --panel: #1a1d27;
-  --panel-hover: #1f2230;
-  --border-soft: #232636;
-  --text: #e2e4ea;
-  --muted: #8b8fa4;
-  --dim: #5a5e72;
-  --accent: #f97316;
-  --accent-soft: rgba(249, 115, 22, 0.1);
-  --accent-border: rgba(249, 115, 22, 0.3);
-  --green: #34d399;
-  --green-soft: rgba(52, 211, 153, 0.08);
-  --red: #f87171;
-  --red-soft: rgba(248, 113, 113, 0.08);
-  --blue: #60a5fa;
-  --blue-soft: rgba(96, 165, 250, 0.1);
-  --blue-border: rgba(96, 165, 250, 0.25);
-  --yellow: #fbbf24;
-  --focus-ring: rgba(34, 197, 94, 0.45);
-  --font-mono: 'JetBrains Mono', 'Fira Code', 'Cascadia Code', monospace;
-  --font-sans: var(--font-open-sans), system-ui, sans-serif;
-  --font-display: var(--font-poppins), system-ui, sans-serif;
+
+  /* Surfaces: ink with a slight green-grey cast, three steps. */
+  --bg: oklch(0.175 0.006 200);
+  --bg-soft: oklch(0.205 0.007 200);
+  --panel: oklch(0.218 0.007 200);
+  --panel-hover: oklch(0.262 0.008 200);
+  --border-soft: oklch(0.275 0.008 200);
+  --rail: oklch(0.155 0.006 200);
+
+  --text: oklch(0.945 0.004 200);
+  --muted: oklch(0.735 0.01 200);
+  --dim: oklch(0.645 0.011 200);
+
+  /* Selection and primary buttons are neutral. Orange is reserved for real money. */
+  --accent: oklch(0.945 0.004 200);
+  --accent-soft: oklch(0.945 0.004 200 / 0.08);
+  --accent-border: oklch(0.945 0.004 200 / 0.22);
+  --live: oklch(0.755 0.16 55);
+  --live-soft: oklch(0.755 0.16 55 / 0.13);
+  --live-border: oklch(0.755 0.16 55 / 0.4);
+
+  --green: oklch(0.78 0.15 160);
+  --green-soft: oklch(0.78 0.15 160 / 0.1);
+  --red: oklch(0.72 0.16 22);
+  --red-soft: oklch(0.72 0.16 22 / 0.11);
+  --blue: oklch(0.76 0.11 245);
+  --blue-soft: oklch(0.76 0.11 245 / 0.11);
+  --blue-border: oklch(0.76 0.11 245 / 0.3);
+  --yellow: oklch(0.86 0.14 95);
+  --yellow-soft: oklch(0.86 0.14 95 / 0.1);
+  --focus-ring: oklch(0.76 0.11 245);
+  --font-mono: 'JetBrains Mono', 'Fira Code', 'Cascadia Code', ui-monospace, monospace;
+  --font-sans: var(--font-inter), system-ui, sans-serif;
 
   --background: var(--bg);
   --foreground: var(--text);
   --card: var(--panel);
   --card-foreground: var(--text);
-  --popover: var(--panel);
+  --popover: oklch(0.24 0.008 200);
   --popover-foreground: var(--text);
   --primary: var(--accent);
-  --primary-foreground: #ffffff;
-  --secondary: var(--bg-soft);
+  --primary-foreground: oklch(0.2 0.01 200);
+  --secondary: var(--panel-hover);
   --secondary-foreground: var(--text);
   --destructive: var(--red);
   --radius: 0.5rem;
-  --border: #2a2d3a;
-  --input: #2a2d3a;
-  --ring: var(--accent);
+  --border: oklch(0.31 0.009 200);
+  --input: oklch(0.36 0.01 200);
+  --ring: var(--focus-ring);
   --muted-foreground: var(--muted);
-  --accent-foreground: var(--text);
 }
+
+/* The app is always dark, whatever the device prefers. */
+@custom-variant dark (&:where(:root, :root *));
 
 @theme inline {
   --radius-sm: calc(var(--radius) - 4px);
@@ -60,14 +72,25 @@
   --color-primary-foreground: var(--primary-foreground);
   --color-secondary: var(--secondary);
   --color-secondary-foreground: var(--secondary-foreground);
-  --color-muted: var(--muted);
+  /* In shadcn components "muted" and "accent" are backgrounds, not text. */
+  --color-muted: var(--panel-hover);
   --color-muted-foreground: var(--muted-foreground);
-  --color-accent: var(--accent);
-  --color-accent-foreground: var(--accent-foreground);
+  --color-accent: var(--panel-hover);
+  --color-accent-foreground: var(--text);
   --color-destructive: var(--destructive);
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
+  --color-live: var(--live);
+  --color-live-soft: var(--live-soft);
+  --color-live-border: var(--live-border);
+  --color-gain: var(--green);
+  --color-loss: var(--red);
+  --color-warn: var(--yellow);
+  --color-warn-soft: var(--yellow-soft);
+  --color-dim: var(--dim);
+  --color-rail: var(--rail);
+  --font-sans: var(--font-inter), system-ui, sans-serif;
 }
 
 @layer base {
@@ -85,21 +108,14 @@
   body {
     @apply antialiased;
     font-family: var(--font-sans);
-    font-size: 13px;
-    line-height: 1.55;
-    letter-spacing: 0.01em;
+    font-size: 14px;
+    line-height: 1.5;
   }
 
-  h1,
-  h2,
-  h3,
-  h4,
-  h5,
-  h6,
-  button,
-  label,
-  th {
-    font-family: var(--font-display);
+  /* Figures line up in columns; names keep their normal spacing. */
+  td,
+  time {
+    font-variant-numeric: tabular-nums;
   }
 
   button,

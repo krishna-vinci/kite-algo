@@ -24,7 +24,7 @@ export function JournalHeader({ period, onPeriodChange, action, showPeriodSelect
     <div className="flex flex-wrap items-center justify-between gap-3">
       <div className="flex items-center gap-2">
         <h2 className="text-base font-semibold tracking-tight">Journal</h2>
-        <span className="inline-flex items-center rounded-full border border-blue-400/30 bg-blue-400/10 px-2.5 py-0.5 text-[10px] font-medium uppercase tracking-[0.24em] text-blue-300">
+        <span className="inline-flex items-center rounded-full border border-blue-400/30 bg-blue-400/10 px-2.5 py-0.5 text-xs font-medium text-blue-300">
           NIFTY50
         </span>
       </div>
@@ -38,10 +38,10 @@ export function JournalHeader({ period, onPeriodChange, action, showPeriodSelect
                 type="button"
                 onClick={() => onPeriodChange(p.value)}
                 className={cn(
-                  "rounded-full px-2.5 py-1 text-[10px] font-medium uppercase tracking-[0.2em] transition-colors",
+                  "rounded-full px-2.5 py-1 text-xs font-medium transition-colors",
                   period === p.value
                     ? "bg-primary/15 text-primary"
-                    : "text-foreground/50 hover:text-foreground/80",
+                    : "text-muted-foreground hover:text-foreground/80",
                 )}
               >
                 {p.label}

@@ -40,6 +40,8 @@ import {
   readSchemaFields,
 } from "@/features/strategies/lib/schema";
 
+import { sentenceCase } from "@/lib/format";
+
 export type HostedParamValues = {
   /** `null` means the schema cannot be shown losslessly (JSON mode). */
   fields: SchemaField[] | null;
@@ -55,7 +57,28 @@ export type HostedParamValues = {
 
 const JSON_KEY = "__json__";
 
-export function useHostedParamValues(schema: unknown): HostedParamValues {
+/** Saved values shown for the fields that still exist; everything else keeps its default. */
+function savedDrafts(
+  fields: readonly SchemaField[],
+  saved: Record<string, unknown> | null | undefined,
+): Record<string, SchemaFieldDraft> {
+  const drafts: Record<string, SchemaFieldDraft> = {};
+  for (const field of fields) {
+    const value = saved?.[field.name];
+    if (value === undefined || value === null) continue;
+    drafts[field.name] = field.type === "boolean" ? value === true : String(value);
+  }
+  return drafts;
+}
+
+/**
+ * `saved` is what the strategy already runs with. Without it, editing a
+ * schedule would quietly put its quantity and signal back to the defaults.
+ */
+export function useHostedParamValues(
+  schema: unknown,
+  saved?: Record<string, unknown> | null,
+): HostedParamValues {
   const fields = useMemo(() => readSchemaFields(schema), [schema]);
   // Drafts belong to ONE schema. Keying them by the schema itself means a
   // version/schema switch drops the previous drafts instead of silently
@@ -64,19 +87,17 @@ export function useHostedParamValues(schema: unknown): HostedParamValues {
   const [draftState, setDraftState] = useState<{ key: string; edits: Record<string, SchemaFieldDraft> }>(
     { key: schemaKey, edits: {} },
   );
-  const [jsonState, setJsonState] = useState<{ key: string; text: string }>({
-    key: schemaKey,
-    text: "{}",
-  });
+  const [jsonState, setJsonState] = useState<{ key: string; text: string } | null>(null);
 
   const drafts = useMemo(
     () => ({
       ...defaultFieldDrafts(fields ?? []),
+      ...savedDrafts(fields ?? [], saved),
       ...(draftState.key === schemaKey ? draftState.edits : {}),
     }),
-    [draftState, fields, schemaKey],
+    [draftState, fields, saved, schemaKey],
   );
-  const jsonText = jsonState.key === schemaKey ? jsonState.text : "{}";
+  const jsonText = jsonState?.key === schemaKey ? jsonState.text : JSON.stringify(saved ?? {}, null, 2);
 
   const built = useMemo(() => {
     if (fields === null) {
@@ -114,6 +135,11 @@ export function useHostedParamValues(schema: unknown): HostedParamValues {
     errors: built.ok ? {} : built.errors,
     valid: built.ok,
   };
+}
+
+/** "final_date" becomes "Final date". */
+export function fieldLabel(name: string): string {
+  return sentenceCase(name.replaceAll("_", " "));
 }
 
 /** The value editor for one field, used inline by the composer's field rows. */
@@ -164,10 +190,11 @@ export function ParamValueInput({
   return (
     <Input
       id={id}
+      type={field.format === "date" ? "date" : "text"}
       inputMode={field.type === "string" ? "text" : "decimal"}
       value={String(value ?? "")}
       onChange={(event) => onChange(event.target.value)}
-      placeholder={field.default !== undefined ? `Default ${JSON.stringify(field.default)}` : ""}
+      placeholder={field.default !== undefined ? String(field.default) : field.required ? "" : "Optional"}
     />
   );
 }
@@ -185,7 +212,7 @@ export function HostedParamInputs({
   if (params.jsonMode) {
     return (
       <div className="flex flex-col gap-1.5">
-        <Label htmlFor={`${idPrefix}-json`}>Parameters (JSON)</Label>
+        <Label htmlFor={`${idPrefix}-json`}>Settings (JSON)</Label>
         <Textarea
           id={`${idPrefix}-json`}
           rows={4}
@@ -199,22 +226,21 @@ export function HostedParamInputs({
           </p>
         ) : (
           <p className="text-xs text-muted-foreground">
-            This schema uses shapes the form cannot show field by field, so the values are entered as
-            JSON and validated by the server.
+            These settings are too complex for a form. The app checks them when you save.
           </p>
         )}
       </div>
     );
   }
   if ((params.fields ?? []).length === 0) {
-    return <p className="text-xs text-muted-foreground">This version takes no parameters.</p>;
+    return <p className="text-xs text-muted-foreground">This strategy has no settings.</p>;
   }
   return (
     <div className={columns === 2 ? "grid gap-4 md:grid-cols-2" : "flex flex-col gap-4"}>
       {(params.fields ?? []).map((field) => (
         <div key={field.name} className="grid gap-1.5">
           <Label htmlFor={`${idPrefix}-${field.name}`}>
-            {field.name}
+            {fieldLabel(field.name)}
             {field.required ? " *" : ""}
           </Label>
           <ParamValueInput
@@ -224,7 +250,9 @@ export function HostedParamInputs({
             idPrefix={idPrefix}
           />
           <p className="text-xs text-muted-foreground">
-            {[field.description, fieldConstraintSummary(field)].filter(Boolean).join(" · ")}
+            {[field.description, sentenceCase(field.enumValues ? "" : fieldConstraintSummary(field))]
+              .filter(Boolean)
+              .join(" ")}
           </p>
           {params.errors[field.name] ? (
             <p className="text-xs text-destructive" role="alert">

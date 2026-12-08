@@ -15,11 +15,11 @@ export const JOB_STATUS_LABELS: Record<string, string> = {
   queued: "Queued",
   starting: "Starting",
   running: "Running",
-  fencing: "Stopping (fencing)",
-  recovery_required: "Recovery required",
-  stopped: "Stopped",
+  fencing: "Stopping",
+  recovery_required: "Held, needs clearing",
+  stopped: "Finished",
   failed: "Failed",
-  hung: "Hung",
+  hung: "Not responding",
 };
 
 export function jobStatusLabel(status: string | null | undefined): string {
@@ -33,9 +33,9 @@ export function jobStatusLabel(status: string | null | undefined): string {
  * held book: it is NOT a manual reconciliation and it is NOT a flatness claim.
  */
 export const BLOCK_OUTCOME_LABELS: Record<string, string> = {
-  reconciled: "Reconciled by an operator",
-  blocked: "Blocked",
-  continuation: "Continued automatically (book held, not flat)",
+  reconciled: "Cleared by you",
+  blocked: "Still held",
+  continuation: "Cleared by itself, kept what it bought",
 };
 
 export function blockOutcomeLabel(outcome: string | null | undefined): string {
@@ -45,10 +45,10 @@ export function blockOutcomeLabel(outcome: string | null | undefined): string {
 
 export const STOP_STATE_LABELS: Record<string, string> = {
   none: "No stop requested",
-  requested: "Stop requested (queued — not yet launched)",
+  requested: "Stop requested before it started",
   stopping: "Stopping",
-  confirmed: "Stopped and process cleanup confirmed",
-  cleanup_unresolved: "Cleanup unresolved",
+  confirmed: "Stopped",
+  cleanup_unresolved: "Stop requested, but the app could not confirm it ended",
 };
 
 export function stopStateLabel(state: string | null | undefined, launched = true): string {
@@ -212,6 +212,36 @@ function withCopy(code: string): string {
 export function withRefusalCopy(code: string | null | undefined): string {
   const key = String(code ?? "").trim();
   return key ? withCopy(key) : "";
+}
+
+const PLAIN_REFUSALS: Record<string, string> = {
+  MARGIN_UNAVAILABLE: "Kite showed no usable cash for it.",
+  MARGIN_INSUFFICIENT: "There was not enough cash in the account.",
+  ALLOCATION_EXCEEDED: "It needed more money than you allow this strategy to use.",
+  INSTRUMENT_NOTIONAL_EXCEEDED: "It was more than you allow in one share.",
+  GROSS_NOTIONAL_EXCEEDED: "It was more than you allow in all its positions together.",
+  MAX_OPEN_INSTRUMENTS_EXCEEDED: "It would hold more shares at once than you allow.",
+  ORDER_RATE_EXCEEDED: "It had already opened as many new trades as you allow in that time.",
+  DAILY_LOSS_BUDGET_EXCEEDED: "The strategy had reached its loss limit for the day.",
+  ACCOUNT_DAILY_LOSS_CAP_REACHED: "Your account had reached its loss limit for the day.",
+  ADMISSION_POLICY_MISSING: "No limits are set for this strategy.",
+  ADMISSION_REFUSED: "It was outside the limits you set.",
+  MARKET_CLOSED: "The market was closed.",
+  REFERENCE_PRICE_UNAVAILABLE: "There was no live price to size the order with.",
+  LIVE_APPROVAL_INVALID: "What you hold changed after the approval, so it no longer fits.",
+  APPROVAL_EXPIRED: "The approval came too late.",
+  LIVE_ENTRY_NOT_READY: "A safety check was failing, so buying was blocked.",
+  LIVE_LANE_NOT_ENABLED: "Real-money trading of this kind is switched off in Settings.",
+  LIVE_DISABLED: "Real-money trading is switched off.",
+  LIVE_ORDER_REJECTED: "Kite rejected the order.",
+  ORDER_REJECTED: "Kite rejected the order.",
+};
+
+/** One plain sentence for a refusal. The code stays visible for support. */
+export function refusalSentence(code: string | null | undefined): string {
+  const key = String(code ?? "").trim();
+  if (!key) return "No reason was recorded.";
+  return PLAIN_REFUSALS[key] ? `${PLAIN_REFUSALS[key]} (${key})` : withCopy(key);
 }
 
 /**
@@ -437,7 +467,7 @@ export const SCHEDULE_KIND_LABELS: Record<string, string> = {
   weekly: "Every week",
   monthly: "Every month",
   calendar: "On chosen dates",
-  market_session: "Live session (runs all market hours)",
+  market_session: "All day, while the market is open",
 };
 
 export function scheduleKindLabel(kind: string | null | undefined): string {
@@ -463,7 +493,8 @@ export function scheduleCadenceLabel(schedule: {
   start_offset_min?: number | null;
   stop_offset_min?: number | null;
 }): string {
-  const time = `${schedule.at_time} ${schedule.timezone}`;
+  const zone = schedule.timezone === "Asia/Kolkata" ? "" : ` ${schedule.timezone}`;
+  const time = `${schedule.at_time}${zone}`;
   switch (String(schedule.schedule_kind)) {
     case "weekly": {
       const day = weekdayLabel(schedule.weekday) ?? "a weekday";
@@ -473,7 +504,11 @@ export function scheduleCadenceLabel(schedule: {
       return `Day ${schedule.day_of_month ?? 1} of every month at ${time}`;
     case "calendar": {
       const dates = schedule.calendar_dates ?? [];
-      return dates.length > 0 ? `On ${dates.join(", ")} at ${time}` : `On chosen dates at ${time}`;
+      const shown = dates.slice(0, 5).map((date) =>
+        new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", timeZone: "UTC" }).format(new Date(date)),
+      );
+      const more = dates.length > shown.length ? ` and ${dates.length - shown.length} more days` : "";
+      return dates.length > 0 ? `On ${shown.join(", ")}${more} at ${time}` : `On chosen dates at ${time}`;
     }
     case "market_session": {
       const start = schedule.start_offset_min ?? 0;
@@ -708,7 +743,7 @@ export function schedulePolicyCopy(schedule: {
       : `${minutes} minute${minutes === 1 ? "" : "s"}`;
   const overlap =
     schedule.overlap_policy === "defer_until_resolved"
-      ? "a new run waits while the previous one is still unresolved"
+      ? "a new run waits until the earlier one has finished"
       : `overlap policy: ${schedule.overlap_policy}`;
   return `A missed run still starts if it is within ${grace}; ${overlap}.`;
 }

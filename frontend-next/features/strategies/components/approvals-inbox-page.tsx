@@ -1,144 +1,100 @@
 "use client";
 
-/**
- * Cross-strategy approvals inbox: every execution request in
- * `awaiting_approval` across the owner's hosted strategies, in one list.
- * Approve/reject reuse the same per-strategy decision routes the strategy
- * detail page uses.
- */
+/** Every trade waiting for the owner's yes or no, across all strategies. */
 
-import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
+import Link from "next/link";
+import { useState } from "react";
 import { toast } from "sonner";
 
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { Badge } from "@/components/ui/badge";
+import { ModeChip } from "@/components/shared/mode-chip";
+import { Empty, LoadError, LoadingRows, PageHeader, Surface } from "@/components/shared/page";
 import { Button } from "@/components/ui/button";
-import { Skeleton } from "@/components/ui/skeleton";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
-import { SectionLabel } from "@/components/operator/section-label";
 import { hostedKeys } from "@/features/strategies/hooks/keys";
 import { usePendingApprovals } from "@/features/strategies/hooks/use-hosted-strategies-queries";
-import { formatTimestamp, hostedErrorMessage } from "@/features/strategies/lib/format";
+import { hostedErrorMessage } from "@/features/strategies/lib/format";
+import { age, dayAndTime } from "@/lib/format";
 import { approveExecutionRequest, rejectExecutionRequest } from "@/lib/hosted-strategies/api";
 import type { PendingApprovalItem } from "@/lib/hosted-strategies/types";
+import { ownerKeys, useNow } from "@/lib/owner/queries";
 
-function expiresLabel(value: string | null): string {
-  if (!value) return "No expiry";
-  const target = new Date(value).getTime();
-  if (Number.isNaN(target)) return "Unknown";
-  const diffMs = target - Date.now();
-  if (diffMs <= 0) return "Expired";
-  const minutes = Math.floor(diffMs / 60_000);
-  if (minutes < 1) return "< 1 min";
-  if (minutes < 60) return `${minutes} min`;
-  const hours = Math.floor(minutes / 60);
-  return `${hours}h ${minutes % 60}m`;
-}
-
-function ApprovalRow({
-  item,
-  onDecision,
-  busy,
-}: Readonly<{
-  item: PendingApprovalItem;
-  onDecision: (item: PendingApprovalItem, decision: "approve" | "reject") => void;
-  busy: string | null;
-}>) {
-  const isBusy = busy === item.request_id;
-  return (
-    <TableRow>
-      <TableCell className="align-top text-sm font-medium">{item.strategy_name}</TableCell>
-      <TableCell className="align-top text-sm text-muted-foreground">{item.summary}</TableCell>
-      <TableCell className="align-top">
-        <Badge variant={item.environment === "live" ? "default" : "secondary"}>{item.environment}</Badge>
-      </TableCell>
-      <TableCell className="align-top text-xs text-muted-foreground">
-        {formatTimestamp(item.created_at)}
-      </TableCell>
-      <TableCell className="align-top text-xs text-muted-foreground" data-testid={`expires-${item.request_id}`}>
-        {expiresLabel(item.expires_at)}
-      </TableCell>
-      <TableCell className="align-top text-right">
-        <div className="flex justify-end gap-2">
-          <Button size="sm" disabled={isBusy} onClick={() => onDecision(item, "approve")}>
-            Approve
-          </Button>
-          <Button size="sm" variant="outline" disabled={isBusy} onClick={() => onDecision(item, "reject")}>
-            Reject
-          </Button>
-        </div>
-      </TableCell>
-    </TableRow>
-  );
+function expiresText(value: string | null, now: Date): string {
+  if (!value) return "No time limit";
+  const left = (Date.parse(value) - now.getTime()) / 1000;
+  if (Number.isNaN(left)) return "Time limit not known";
+  return left <= 0 ? "Too late to approve" : `${age(left)} left to decide`;
 }
 
 export function ApprovalsInboxPage() {
+  const now = useNow();
   const approvalsQuery = usePendingApprovals();
   const queryClient = useQueryClient();
   const [busy, setBusy] = useState<string | null>(null);
   const items = approvalsQuery.data?.items ?? [];
 
-  async function onDecision(item: PendingApprovalItem, decision: "approve" | "reject") {
+  async function decide(item: PendingApprovalItem, decision: "approve" | "reject") {
     setBusy(item.request_id);
     try {
-      if (decision === "approve") {
-        await approveExecutionRequest(item.strategy_id, item.request_id);
-      } else {
-        await rejectExecutionRequest(item.strategy_id, item.request_id);
-      }
-      toast.success(decision === "approve" ? "Approved." : "Rejected.");
-      await queryClient.invalidateQueries({ queryKey: hostedKeys.pendingApprovals() });
+      if (decision === "approve") await approveExecutionRequest(item.strategy_id, item.request_id);
+      else await rejectExecutionRequest(item.strategy_id, item.request_id);
+      toast.success(decision === "approve" ? "Approved. It is sent once." : "Rejected. Nothing will be sent.");
     } catch (error) {
       toast.error(hostedErrorMessage(error));
     } finally {
       setBusy(null);
+      void queryClient.invalidateQueries({ queryKey: hostedKeys.pendingApprovals() });
+      void queryClient.invalidateQueries({ queryKey: ownerKeys.strategies });
     }
   }
 
   return (
     <div className="flex flex-col gap-6">
-      <SectionLabel
-        eyebrow="Hosted strategies"
-        title="Approvals"
-        description="Execution requests awaiting your decision, across every strategy."
-      />
-
-      {approvalsQuery.isLoading ? (
-        <Skeleton className="h-24 w-full rounded-md" />
-      ) : approvalsQuery.isError ? (
-        <Alert variant="destructive">
-          <AlertTitle>Could not load approvals</AlertTitle>
-          <AlertDescription>{hostedErrorMessage(approvalsQuery.error)}</AlertDescription>
-        </Alert>
-      ) : items.length === 0 ? (
-        <p className="text-sm text-muted-foreground">Nothing is waiting for your approval.</p>
-      ) : (
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>Strategy</TableHead>
-              <TableHead>Summary</TableHead>
-              <TableHead>Environment</TableHead>
-              <TableHead>Created</TableHead>
-              <TableHead>Expires</TableHead>
-              <TableHead />
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {items.map((item) => (
-              <ApprovalRow key={item.request_id} item={item} onDecision={onDecision} busy={busy} />
-            ))}
-          </TableBody>
-        </Table>
-      )}
+      <PageHeader title="Approvals" description="Trades your strategies want to make. Nothing is sent until you approve it." />
+      <Surface>
+        {approvalsQuery.isLoading ? (
+          <LoadingRows rows={2} />
+        ) : approvalsQuery.isError ? (
+          <LoadError what="approvals" onRetry={() => void approvalsQuery.refetch()} />
+        ) : items.length === 0 ? (
+          <Empty title="Nothing is waiting for you" />
+        ) : (
+          <ul className="divide-y">
+            {items.map((item) => {
+              const live = item.environment === "live";
+              return (
+                <li key={item.request_id} className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3 px-4 py-3.5">
+                  <div className="min-w-0 flex-1 basis-72">
+                    <p className="font-medium break-words">{item.summary}</p>
+                    <p className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-muted-foreground">
+                      <Link
+                        href={`/strategies/${item.strategy_id}?tab=activity`}
+                        className="underline-offset-4 hover:text-foreground hover:underline"
+                      >
+                        {item.strategy_name}
+                      </Link>
+                      <ModeChip mode={item.environment} />
+                      <span>Asked {dayAndTime(item.created_at, now)}.</span>
+                      <span data-testid={`expires-${item.request_id}`}>{expiresText(item.expires_at, now)}</span>
+                    </p>
+                  </div>
+                  <div className="flex gap-2">
+                    <Button
+                      disabled={busy === item.request_id}
+                      onClick={() => void decide(item, "approve")}
+                      className={live ? "bg-live text-primary-foreground hover:bg-live/90" : undefined}
+                    >
+                      {live ? "Approve with real money" : "Approve"}
+                    </Button>
+                    <Button variant="outline" disabled={busy === item.request_id} onClick={() => void decide(item, "reject")}>
+                      Reject
+                    </Button>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </Surface>
     </div>
   );
 }

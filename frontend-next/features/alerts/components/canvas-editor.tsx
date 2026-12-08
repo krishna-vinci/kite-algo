@@ -547,9 +547,9 @@ export function CanvasEditor({
                       <Badge variant="outline">{node.readOnly ? "advanced" : node.kind}</Badge>
                     </div>
                     <p className="mt-1 truncate text-xs text-muted-foreground">{node.sublabel}</p>
-                    <p className="mt-1 font-mono text-[9px] text-muted-foreground/60">{node.nodeId}</p>
+                    <p className="mt-1 font-mono text-xs text-muted-foreground/60">{node.nodeId}</p>
                     {nodeIssues.length > 0 ? (
-                      <p className="mt-1 text-[10px] text-rose-300">{nodeIssues.length} issue(s)</p>
+                      <p className="mt-1 text-xs text-rose-300">{nodeIssues.length} issue(s)</p>
                     ) : null}
                   </div>
                 );
@@ -559,7 +559,7 @@ export function CanvasEditor({
         </div>
 
         <aside className="flex flex-col gap-3 rounded-xl border border-border/70 bg-card/60 p-4" aria-label="Node inspector">
-          <p className="text-xs uppercase tracking-[0.2em] text-muted-foreground/60">Inspector</p>
+          <p className="text-xs text-muted-foreground/60">Inspector</p>
           {!selectedNode ? (
             <p className="text-sm text-muted-foreground">
               Select a node. Tab/arrow keys move between nodes; Delete removes the selected node.
@@ -579,7 +579,7 @@ export function CanvasEditor({
 
           {issues ? (
             <div className="mt-2 flex flex-col gap-2">
-              <p className="text-xs uppercase tracking-[0.2em] text-muted-foreground/60">Compiler issues</p>
+              <p className="text-xs text-muted-foreground/60">Compiler issues</p>
               {issues.length === 0 ? (
                 <p className="text-sm text-emerald-300">Valid, no issues.</p>
               ) : (

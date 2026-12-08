@@ -11,7 +11,7 @@ export function JournalKpiCard({ label, children, className }: JournalKpiCardPro
   return (
     <Card className={cn("gap-3 py-4", className)}>
       <CardHeader className="px-4 pb-0 pt-0">
-        <CardTitle className="text-[11px] font-medium uppercase tracking-widest text-muted-foreground">
+        <CardTitle className="text-xs font-medium text-muted-foreground">
           {label}
         </CardTitle>
       </CardHeader>

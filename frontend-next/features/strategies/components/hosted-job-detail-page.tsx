@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useState } from "react";
-import { OctagonIcon, ScrollTextIcon, ShieldAlertIcon, WrenchIcon } from "lucide-react";
+import { ChevronLeftIcon, OctagonIcon, ScrollTextIcon, ShieldAlertIcon, WrenchIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -11,12 +11,14 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
 import { Skeleton } from "@/components/ui/skeleton";
-import { SectionLabel } from "@/components/operator/section-label";
+import { ModeChip } from "@/components/shared/mode-chip";
+import { LoadError, LoadingRows, PageHeader, Surface } from "@/components/shared/page";
 import {
   useHostedJob,
   useHostedJobLogPages,
   useHostedJobNotifications,
   useHostedReconciliation,
+  useHostedStrategy,
   useReconcileHostedJob,
   useStopHostedJob,
 } from "@/features/strategies/hooks/use-hosted-strategies-queries";
@@ -27,7 +29,8 @@ import {
   jobStatusTone,
   stopStateLabel,
 } from "@/features/strategies/lib/format";
-import { executionModeLabel } from "@/features/strategies/lib/modes";
+import { dayAndTime, sentenceCase } from "@/lib/format";
+import { useNow } from "@/lib/owner/queries";
 import type { JobLogEntry } from "@/lib/hosted-strategies/types";
 
 const EXECUTION_QUIESCENCE_UNVERIFIED = "EXECUTION_QUIESCENCE_UNVERIFIED";
@@ -42,7 +45,7 @@ function StopCard({ strategyId, jobId, attempt }: Readonly<{
   async function stop() {
     try {
       await stopMutation.mutateAsync({ attempt });
-      toast.success("Stop requested. Stop does not cancel orders or flatten positions.");
+      toast.success("Stop requested. What it holds and its open orders stay as they are.");
     } catch (error) {
       toast.error(hostedErrorMessage(error));
     }
@@ -52,10 +55,10 @@ function StopCard({ strategyId, jobId, attempt }: Readonly<{
     <div className="flex items-center gap-3">
       <Button variant="outline" onClick={stop} disabled={stopMutation.isPending}>
         <OctagonIcon className="size-4" aria-hidden />
-        Stop attempt #{attempt}
+        Stop this run
       </Button>
       <p className="text-xs text-muted-foreground">
-        Stop requests bounded local cleanup. It does not cancel orders or flatten positions.
+        This does not cancel orders and does not sell what it holds.
       </p>
     </div>
   );
@@ -86,11 +89,10 @@ function LogsCard({ strategyId, jobId }: Readonly<{ strategyId: string; jobId: s
       <CardHeader>
         <CardTitle className="flex items-center gap-2">
           <ScrollTextIcon className="size-4" aria-hidden />
-          Logs
+          Log
         </CardTitle>
         <CardDescription>
-          Bounded output. Unknown state is not “no output”: an unavailable notice means logs were not
-          collected.
+          What the strategy wrote while it ran.
         </CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-3">
@@ -98,31 +100,27 @@ function LogsCard({ strategyId, jobId }: Readonly<{ strategyId: string; jobId: s
           <Skeleton className="h-24 w-full rounded-lg" />
         ) : logsQuery.isError ? (
           <Alert variant="destructive">
-            <AlertTitle>Could not load logs</AlertTitle>
+            <AlertTitle>Could not load the log</AlertTitle>
             <AlertDescription>{hostedErrorMessage(logsQuery.error)}</AlertDescription>
           </Alert>
         ) : !logs || !logs.available ? (
           <Alert>
-            <AlertTitle>No logs collected</AlertTitle>
-            <AlertDescription>{logs?.notice ?? "Logs are not available for this attempt."}</AlertDescription>
+            <AlertTitle>No log was saved</AlertTitle>
+            <AlertDescription>{logs?.notice ?? "There is no log for this run."}</AlertDescription>
           </Alert>
         ) : (
           <>
             {logs.truncated ? (
               <Alert variant="destructive">
-                <AlertTitle>Output was truncated</AlertTitle>
+                <AlertTitle>The log is incomplete</AlertTitle>
                 <AlertDescription>
-                  Stored output hit the size cap; some output was discarded and is not recoverable here.
+                  The log was too long, so part of it was dropped.
                 </AlertDescription>
               </Alert>
             ) : null}
             <pre className="max-h-96 overflow-auto rounded-lg border bg-muted/30 p-3 font-mono text-xs">
-              {page.map((entry) => `[${entry.seq}] ${entry.content}`).join("")}
+              {page.map((entry) => entry.content).join("")}
             </pre>
-            <p className="text-xs text-muted-foreground">
-              {`${logs.notice} `}
-              Showing {page.length} chunk(s) up to seq {lastSeq}.
-            </p>
             {hasMore ? (
               <Button
                 size="sm"
@@ -143,12 +141,13 @@ function LogsCard({ strategyId, jobId }: Readonly<{ strategyId: string; jobId: s
 function NotificationsCard({ strategyId, jobId }: Readonly<{ strategyId: string; jobId: string }>) {
   const query = useHostedJobNotifications(strategyId, jobId);
   const events = query.data?.events ?? [];
+  if (query.data && events.length === 0) return null;
   return (
     <Card>
       <CardHeader>
-        <CardTitle>Notifications</CardTitle>
+        <CardTitle>Alerts</CardTitle>
         <CardDescription>
-          Delivery status per channel. Provider acceptance is not proof of receipt.
+          Alerts this run sent you.
         </CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
@@ -156,7 +155,7 @@ function NotificationsCard({ strategyId, jobId }: Readonly<{ strategyId: string;
           <Skeleton className="h-20 w-full rounded-lg" />
         ) : events.length === 0 ? (
           <p className="text-sm text-muted-foreground">
-            No notifications for this attempt{query.data?.run_id ? "" : " (no run yet)"}.
+            This run sent no alerts.
           </p>
         ) : (
           events.map((event) => (
@@ -203,6 +202,7 @@ function ReconciliationCard({ strategyId, jobId, attempt }: Readonly<{
 }>) {
   const query = useHostedReconciliation(strategyId, jobId);
   const reconcileMutation = useReconcileHostedJob(strategyId, jobId);
+  const now = useNow();
   const inspection = query.data;
   const assessment = inspection?.assessment;
   const quiescenceBlocked =
@@ -211,7 +211,7 @@ function ReconciliationCard({ strategyId, jobId, attempt }: Readonly<{
   async function reconcile() {
     try {
       await reconcileMutation.mutateAsync({ attempt });
-      toast.success("Reconciled: the replacement block is cleared.");
+      toast.success("Cleared. The strategy can run again.");
     } catch (error) {
       toast.error(hostedErrorMessage(error));
     }
@@ -222,11 +222,11 @@ function ReconciliationCard({ strategyId, jobId, attempt }: Readonly<{
       <CardHeader>
         <CardTitle className="flex items-center gap-2">
           <WrenchIcon className="size-4" aria-hidden />
-          Reconciliation
+          Clear this run
         </CardTitle>
         <CardDescription>
-          The server decides whether evidence supports unblocking; the browser cannot assert
-          “flat” or “reconciled”.
+          This run did not end cleanly, so the strategy is held. The app checks its orders and what it
+          holds before it lets it run again.
         </CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
@@ -234,23 +234,21 @@ function ReconciliationCard({ strategyId, jobId, attempt }: Readonly<{
           <Skeleton className="h-20 w-full rounded-lg" />
         ) : query.isError ? (
           <Alert variant="destructive">
-            <AlertTitle>Could not load reconciliation evidence</AlertTitle>
+            <AlertTitle>Could not check this run</AlertTitle>
             <AlertDescription>{hostedErrorMessage(query.error)}</AlertDescription>
           </Alert>
         ) : assessment ? (
           <>
             <div className="flex flex-wrap items-center gap-3">
               <Badge variant={assessment.allowed ? "default" : "secondary"}>
-                {assessment.allowed ? "Ready to reconcile" : "Blocked"}
+                {assessment.allowed ? "Safe to clear" : "Not safe yet"}
               </Badge>
-              <span className="text-sm text-muted-foreground">case: {assessment.case}</span>
-              <span className="text-sm text-muted-foreground">reason: {assessment.reason_code}</span>
             </div>
             {assessment.blocking_reasons.length > 0 ? (
               <Alert variant="destructive">
                 <AlertTitle className="flex items-center gap-2">
                   <ShieldAlertIcon className="size-4" aria-hidden />
-                  Blocking reasons
+                  Why it is still held
                 </AlertTitle>
                 <AlertDescription>
                   <ul className="list-disc pl-4">
@@ -260,17 +258,17 @@ function ReconciliationCard({ strategyId, jobId, attempt }: Readonly<{
                   </ul>
                   {quiescenceBlocked ? (
                     <p className="mt-2 text-xs">
-                      Execution quiescence is unverified. This block is not dismissible: trading-capable
-                      reconciliation stays blocked until the server can establish it.
+                      The app cannot yet prove that no order is still open for this run. It stays held until
+                      it can.
                     </p>
                   ) : null}
                 </AlertDescription>
               </Alert>
             ) : null}
             <details>
-              <summary className="cursor-pointer text-sm text-muted-foreground">Evidence</summary>
+              <summary className="cursor-pointer text-sm text-muted-foreground">Technical details</summary>
               <pre className="mt-2 max-h-72 overflow-auto rounded-lg border bg-muted/30 p-3 font-mono text-xs">
-                {JSON.stringify(inspection.evidence, null, 2)}
+                {JSON.stringify({ case: assessment.case, reason: assessment.reason_code, ...inspection.evidence }, null, 2)}
               </pre>
             </details>
             <Separator />
@@ -279,12 +277,12 @@ function ReconciliationCard({ strategyId, jobId, attempt }: Readonly<{
                 onClick={reconcile}
                 disabled={!assessment.allowed || reconcileMutation.isPending}
               >
-                Request reconciliation
+                Clear and allow it to run again
               </Button>
               <p className="text-xs text-muted-foreground">
                 {assessment.allowed
-                  ? "Clears the replacement block for this attempt only."
-                  : "Unavailable until the server’s evidence supports it."}
+                  ? "Nothing is bought or sold."
+                  : "Available once the check above passes."}
               </p>
             </div>
             {inspection.history.length > 0 ? (
@@ -293,16 +291,14 @@ function ReconciliationCard({ strategyId, jobId, attempt }: Readonly<{
                 <ul className="flex flex-col gap-1 text-xs text-muted-foreground">
                   {inspection.history.map((entry) => (
                     <li key={entry.id}>
-                      {entry.created_at ?? ""} — {blockOutcomeLabel(entry.outcome)} ({entry.reason_code}) by{" "}
-                      {entry.actor_id}
+                      {sentenceCase(dayAndTime(entry.created_at, now))}: {blockOutcomeLabel(entry.outcome)} (
+                      {entry.reason_code})
                     </li>
                   ))}
                 </ul>
                 {inspection.history.some((entry) => entry.outcome === "continuation") ? (
                   <p className="mt-2 text-xs text-muted-foreground">
-                    This attempt was continued automatically because it finished cleanly. Any book it left
-                    is <span className="font-medium">held</span>, not flat — the next evaluation reads the
-                    same positions.
+                    This run finished cleanly, so the next one is allowed. It keeps what it bought.
                   </p>
                 ) : null}
               </div>
@@ -315,117 +311,98 @@ function ReconciliationCard({ strategyId, jobId, attempt }: Readonly<{
 }
 
 export function HostedJobDetailPage({ strategyId, jobId }: Readonly<{ strategyId: string; jobId: string }>) {
+  const now = useNow();
   const jobQuery = useHostedJob(strategyId, jobId);
+  const strategy = useHostedStrategy(strategyId).data;
 
   if (jobQuery.isLoading) {
-    return <Skeleton className="h-40 w-full rounded-xl" />;
-  }
-  if (jobQuery.isError || !jobQuery.data) {
     return (
-      <Alert variant="destructive">
-        <AlertTitle>Could not load job</AlertTitle>
-        <AlertDescription>{hostedErrorMessage(jobQuery.error)}</AlertDescription>
-      </Alert>
+      <Surface>
+        <LoadingRows />
+      </Surface>
+    );
+  }
+  if (!jobQuery.data) {
+    return (
+      <Surface>
+        <LoadError what="this run" onRetry={() => void jobQuery.refetch()} />
+      </Surface>
     );
   }
 
   const job = jobQuery.data;
   const launched = job.handoff_at !== null;
-  const cleanupConfirmed = job.process_cleanup_state === "confirmed";
-  // Queued attempts are stoppable too: stopping one prevents its launch.
+  // A queued run can be stopped too: that prevents it from starting.
   const stoppable = ["queued", "starting", "running"].includes(job.status);
 
   return (
     <div className="flex flex-col gap-6">
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div className="space-y-1">
-          <Link href={`/strategies/${strategyId}`} className="text-xs underline">
-            Back to strategy
-          </Link>
-          <SectionLabel
-            eyebrow={`Hosted attempt · job ${job.job_id}`}
-            title={`Attempt #${job.attempt}`}
-          />
-        </div>
-        <span className={`inline-flex rounded-full border px-3 py-1 text-sm font-medium ${jobStatusTone(job.status)}`}>
-          {jobStatusLabel(job.status)}
-        </span>
-      </div>
-
-      <div className="grid gap-4 md:grid-cols-3">
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-sm">Run state</CardTitle>
-          </CardHeader>
-          <CardContent className="space-y-1 text-sm text-muted-foreground">
-            <p>desired: {job.desired_state}</p>
-            <p>mode: {executionModeLabel(job.execution_mode)}</p>
-            <p>scope: {job.account_scope}</p>
-            <p>run: {job.run_id ?? "—"}</p>
-          </CardContent>
-        </Card>
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-sm">Process cleanup</CardTitle>
-          </CardHeader>
-          <CardContent className="space-y-1 text-sm text-muted-foreground">
-            {!launched ? (
-              <p>Not launched — no child process.</p>
-            ) : (
-              <>
-                <p>state: {job.process_cleanup_state ?? "unconfirmed"}</p>
-                <p>at: {job.process_cleanup_at ?? "—"}</p>
-                <p className="text-xs">Unknown cleanup is not confirmed stopped.</p>
-              </>
-            )}
-          </CardContent>
-        </Card>
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-sm">Replacement</CardTitle>
-          </CardHeader>
-          <CardContent className="space-y-1 text-sm text-muted-foreground">
-            <p>{job.replacement_blocked ? "Blocked until reconciled" : "Clear"}</p>
-            {job.recovery_required_at ? <p>recovery required at {job.recovery_required_at}</p> : null}
-            {job.reconciled_at ? <p>reconciled at {job.reconciled_at}</p> : null}
-          </CardContent>
-        </Card>
-      </div>
-
-      <Card>
-        <CardHeader>
-          <CardTitle>Stop</CardTitle>
-        </CardHeader>
-        <CardContent className="flex flex-col gap-3">
-          <p className="text-sm text-muted-foreground" data-testid="stop-state">
-            {stopStateLabel(job.stop.state, launched)} — {job.stop.note}
-          </p>
-          {stoppable ? (
+      <div>
+        <Link
+          href={`/strategies/${strategyId}?tab=activity`}
+          className="mb-2 inline-flex items-center gap-1 text-muted-foreground hover:text-foreground"
+        >
+          <ChevronLeftIcon className="size-4" aria-hidden />
+          {strategy?.name ?? "Strategy"}
+        </Link>
+        <PageHeader
+          title={job.created_at ? `Run of ${dayAndTime(job.created_at, now)}` : `Run ${job.attempt}`}
+          badge={
+            <>
+              <ModeChip mode={job.execution_mode} />
+              <span className={`rounded-sm border px-1.5 py-px text-xs font-medium ${jobStatusTone(job.status)}`}>
+                {jobStatusLabel(job.status)}
+              </span>
+            </>
+          }
+        />
+        {stoppable ? (
+          <div className="mt-4">
             <StopCard strategyId={strategyId} jobId={jobId} attempt={job.attempt} />
-          ) : (
-            <p className="text-xs text-muted-foreground">
-              {job.replacement_blocked
-                ? "Already terminal; the replacement block stays until reconciliation."
-                : "Already terminal; nothing to stop."}
-            </p>
-          )}
-          {stoppable && !launched ? (
-            <p className="text-xs text-muted-foreground">
-              This attempt was never launched; stopping it prevents launch without needing any process
-              cleanup.
-            </p>
-          ) : null}
-          {launched && cleanupConfirmed ? (
-            <p className="text-xs text-muted-foreground">Process cleanup confirmed.</p>
-          ) : null}
-        </CardContent>
-      </Card>
+          </div>
+        ) : null}
+        {job.stop.requested ? (
+          <p className="mt-3 text-muted-foreground" data-testid="stop-state">
+            {stopStateLabel(job.stop.state, launched)}
+          </p>
+        ) : null}
+      </div>
 
-      <LogsCard strategyId={strategyId} jobId={jobId} />
-      <NotificationsCard strategyId={strategyId} jobId={jobId} />
-      {job.replacement_blocked ? (
+      {job.replacement_blocked && !stoppable ? (
         <ReconciliationCard strategyId={strategyId} jobId={jobId} attempt={job.attempt} />
       ) : null}
+      <LogsCard strategyId={strategyId} jobId={jobId} />
+      <NotificationsCard strategyId={strategyId} jobId={jobId} />
+
+      <details>
+        <summary className="w-fit cursor-pointer text-muted-foreground hover:text-foreground">Technical details</summary>
+        <dl className="mt-3 grid gap-x-6 gap-y-2 sm:grid-cols-2 [&_dd]:font-mono [&_dd]:text-xs [&_dd]:break-all [&_dt]:text-muted-foreground">
+          <div>
+            <dt>Job</dt>
+            <dd>{job.job_id}</dd>
+          </div>
+          <div>
+            <dt>Run</dt>
+            <dd>{job.run_id ?? "Not started"}</dd>
+          </div>
+          <div>
+            <dt>Account</dt>
+            <dd>{job.account_scope}</dd>
+          </div>
+          <div>
+            <dt>Process ended</dt>
+            <dd>{launched ? (job.process_cleanup_state ?? "not confirmed") : "never started"}</dd>
+          </div>
+          <div>
+            <dt>Needed clearing</dt>
+            <dd>{job.recovery_required_at ?? "no"}</dd>
+          </div>
+          <div>
+            <dt>Cleared</dt>
+            <dd>{job.reconciled_at ?? "no"}</dd>
+          </div>
+        </dl>
+      </details>
     </div>
   );
 }

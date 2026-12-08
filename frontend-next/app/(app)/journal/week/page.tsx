@@ -275,20 +275,20 @@ function WeekContent({
       {hasBuckets && (
         <section aria-label="Daily breakdown">
           <div className="mb-2 flex items-center gap-2">
-            <h3 className="text-xs font-semibold uppercase tracking-widest text-muted-foreground">
+            <h3 className="text-xs font-semibold text-muted-foreground">
               Daily Breakdown
             </h3>
-            <Badge variant="secondary" className="text-[10px]">
+            <Badge variant="secondary" className="text-xs">
               {buckets.length} days
             </Badge>
           </div>
           <Card className="gap-0 py-0">
             <CardContent className="px-4 py-2">
               {/* Column headers */}
-              <div className="flex items-center justify-between gap-3 pb-1 text-[10px] font-medium uppercase tracking-widest text-muted-foreground">
+              <div className="flex items-center justify-between gap-3 pb-1 text-xs font-medium text-muted-foreground">
                 <span>Date</span>
                 <div className="flex shrink-0 items-center gap-4">
-                  <span className="hidden w-14 text-right sm:block">Episodes</span>
+                  <span className="hidden w-14 text-right sm:block">Trades</span>
                   <span className="hidden w-14 text-right sm:block">Win %</span>
                   <span className="w-20 text-right">Net P&L</span>
                 </div>
@@ -313,7 +313,7 @@ function WeekContent({
       {hasStrategies && (
         <section aria-label="Strategy performance">
           <div className="mb-2">
-            <h3 className="text-xs font-semibold uppercase tracking-widest text-muted-foreground">
+            <h3 className="text-xs font-semibold text-muted-foreground">
               Strategy Performance
             </h3>
           </div>
@@ -328,7 +328,7 @@ function WeekContent({
       {/* Cost breakdown */}
       <section aria-label="Cost breakdown">
         <div className="mb-2">
-          <h3 className="text-xs font-semibold uppercase tracking-widest text-muted-foreground">
+          <h3 className="text-xs font-semibold text-muted-foreground">
             Cost Breakdown
           </h3>
         </div>

@@ -203,14 +203,15 @@ describe("hosted authorization panel", () => {
     renderPanel();
     expect(
       await screen.findByTestId("authorization-no-trade-capability"),
-    ).toHaveTextContent(/never asks anyone to approve a trade/i);
+    ).toHaveTextContent(/will never place an order/i);
   });
 
   it("does not add the notice for a version that can trade", async () => {
     renderPanel([
       {
         ...VERSIONS[0],
-        capabilities_snapshot: { data: true, trade: true, notify: false },
+        // The shape the server really stores: the flags are nested.
+        capabilities_snapshot: { schema_version: 2, capabilities: { data: true, trade: true, notify: false } },
       },
     ]);
     await waitFor(() => expect(screen.getByTestId("grant-summary")).toBeInTheDocument());
@@ -231,19 +232,18 @@ describe("hosted authorization panel", () => {
     await waitFor(() => expect(screen.getByTestId("grant-summary")).toBeInTheDocument());
 
     // Without limits the button refuses: the platform never invents capital.
-    await user.click(screen.getByRole("button", { name: /authorize automatic trading/i }));
-    expect(toast.error).toHaveBeenCalledWith(expect.stringMatching(/your own limits/i));
+    await user.click(screen.getByRole("button", { name: /^approve$/i }));
+    expect(toast.error).toHaveBeenCalledWith(expect.stringMatching(/set your limits/i));
     expect(issueExecutionGrant).not.toHaveBeenCalled();
 
-    await user.type(screen.getByLabelText(/allocation \(inr\)/i), "100000");
+    await user.type(screen.getByLabelText(/money it may use/i), "100000");
     await waitFor(() =>
-      expect(screen.getByTestId("grant-summary")).toHaveTextContent(/allocation \(INR\) 100000/),
+      expect(screen.getByTestId("grant-summary")).toHaveTextContent(/money it may use ₹1,00,000/),
     );
-    expect(screen.getByTestId("grant-summary")).toHaveTextContent(/v1 of opening range/);
-    expect(screen.getByTestId("grant-summary")).toHaveTextContent(/kite:paper/);
+    expect(screen.getByTestId("grant-summary")).toHaveTextContent(/version 1 of opening range/);
     expect(screen.getByTestId("grant-summary")).toHaveTextContent(/Paper account/);
 
-    await user.click(screen.getByRole("button", { name: /authorize automatic trading/i }));
+    await user.click(screen.getByRole("button", { name: /^approve$/i }));
     await waitFor(() => expect(setAuthorizationMode).toHaveBeenCalled());
     await waitFor(() => expect(saveAdmissionPolicy).toHaveBeenCalledWith("s-1", { allocation_inr: 100000 }));
     await waitFor(() =>
@@ -297,14 +297,20 @@ describe("hosted authorization panel", () => {
       }),
     );
     renderPanel();
-    expect(await screen.findByText(/authorization active/i)).toBeInTheDocument();
-    expect(screen.getByText(/allocation 100000 INR/)).toBeInTheDocument();
+    expect(await screen.findByText(/allowed to trade within these limits/i)).toBeInTheDocument();
+    expect(screen.getByText("₹1,00,000")).toBeInTheDocument();
     // Revocation is never described as cancelling an in-flight order.
-    expect(screen.getByText(/does not cancel an order the broker already holds/i)).toBeInTheDocument();
+    expect(screen.getByText(/does not cancel orders already at Kite/i)).toBeInTheDocument();
 
     const user = userEvent.setup();
-    await user.click(screen.getByRole("button", { name: /^revoke$/i }));
-    await user.click(screen.getByRole("button", { name: /confirm revoke/i }));
+    // Limits can be changed without stopping first; the saved numbers are the start.
+    expect(screen.queryByLabelText(/money it may use/i)).toBeNull();
+    await user.click(screen.getByRole("button", { name: /change limits/i }));
+    expect(screen.getByLabelText(/money it may use/i)).toBeInTheDocument();
+    expect(revokeExecutionGrant).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole("button", { name: /stop automatic trading/i }));
+    await user.click(screen.getByRole("button", { name: /stop automatic trading/i }));
     await waitFor(() =>
       expect(revokeExecutionGrant).toHaveBeenCalledWith("s-1", { grant_id: "g-1", reason: null }),
     );

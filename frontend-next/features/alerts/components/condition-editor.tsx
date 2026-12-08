@@ -110,7 +110,7 @@ function OperandEditor({ value, onChange, capabilities, label }: OperandEditorPr
                 }
               />
               {/* Bounds come from the registry, never invented here. */}
-              <p className="mt-1 text-[10px] text-muted-foreground">
+              <p className="mt-1 text-xs text-muted-foreground">
                 {indicatorBounds.min}–{indicatorBounds.max}
               </p>
             </div>
@@ -170,7 +170,7 @@ export function ConditionEditor({
   return (
     <div className="flex flex-col gap-3">
       {title ? (
-        <p className="text-[10px] uppercase tracking-[0.2em] text-muted-foreground/60">{title}</p>
+        <p className="text-xs text-muted-foreground/60">{title}</p>
       ) : null}
 
       {conditions.map((condition, index) => {
@@ -186,7 +186,7 @@ export function ConditionEditor({
           >
             <div className="flex flex-wrap items-end gap-3">
               <div className="flex flex-col gap-1">
-                <Label className="text-[10px] uppercase tracking-[0.2em] text-muted-foreground/60">
+                <Label className="text-xs text-muted-foreground/60">
                   Left
                 </Label>
                 <OperandEditor
@@ -200,7 +200,7 @@ export function ConditionEditor({
               <div className="flex flex-col gap-1">
                 <Label
                   htmlFor={`condition-op-${index}`}
-                  className="text-[10px] uppercase tracking-[0.2em] text-muted-foreground/60"
+                  className="text-xs text-muted-foreground/60"
                 >
                   Operator
                 </Label>
@@ -223,7 +223,7 @@ export function ConditionEditor({
               </div>
 
               <div className="flex flex-col gap-1">
-                <Label className="text-[10px] uppercase tracking-[0.2em] text-muted-foreground/60">
+                <Label className="text-xs text-muted-foreground/60">
                   Right
                 </Label>
                 <OperandEditor
@@ -283,7 +283,7 @@ export function ConditionEditor({
                     }
                   />
                 ) : null}
-                <span className="text-[10px] text-muted-foreground">
+                <span className="text-xs text-muted-foreground">
                   Constant release only — {capabilities.hysteresis.threshold}
                 </span>
               </div>

@@ -43,6 +43,8 @@ import {
 } from "@/features/strategies/lib/format";
 import { HostedParamInputs, useHostedParamValues } from "@/features/strategies/components/hosted-params-editor";
 import { environmentLabel, supportedExecutionModes } from "@/features/strategies/lib/modes";
+import { clockTime, dayAndTime, dayName, sentenceCase } from "@/lib/format";
+import { useNow } from "@/lib/owner/queries";
 import type {
   HostedSchedule,
   HostedStrategy,
@@ -113,6 +115,11 @@ export function knownTimezone(name: string): boolean {
   }
 }
 
+/** The calendar sends "09:15:00" or a full timestamp; both show as 09:15. */
+function wallClock(value: string): string {
+  return value.includes("T") ? clockTime(value) : value.slice(0, 5);
+}
+
 export function HostedSchedulePanel({
   strategy,
   versions,
@@ -129,6 +136,7 @@ export function HostedSchedulePanel({
   const setEnabled = useSetHostedScheduleEnabled(strategyId);
 
   const schedule = scheduleQuery.data ?? null;
+  const now = useNow();
   const [editing, setEditing] = useState(false);
   // The editable draft is `null` until the operator touches a control, so the
   // displayed form derives from the server's stored schedule without copying it
@@ -149,7 +157,10 @@ export function HostedSchedulePanel({
     (versions.length > 0 ? versions[versions.length - 1] : undefined);
   // The pinned version's schema drives the parameters, exactly like a manual
   // launch. Nothing is stamped into them.
-  const paramValues = useHostedParamValues(selectedVersion?.parameters_schema);
+  const paramValues = useHostedParamValues(
+    selectedVersion?.parameters_schema,
+    schedule?.params_snapshot,
+  );
 
   const calendarParams = useMemo(() => {
     const start = new Date();
@@ -165,7 +176,7 @@ export function HostedSchedulePanel({
 
   async function save() {
     if (!selectedVersion) {
-      toast.error("Register a version before scheduling.");
+      toast.error("Add the strategy code before scheduling.");
       return;
     }
     if (!knownTimezone(form.timezone)) {
@@ -211,8 +222,8 @@ export function HostedSchedulePanel({
       await setEnabled.mutateAsync(next);
       toast.success(
         next
-          ? "Schedule enabled. It starts the strategy at the next occurrence."
-          : "Schedule disabled. Nothing new will start from it.",
+          ? "Schedule is on. The strategy starts at the next planned time."
+          : "Schedule paused. Nothing new will start from it.",
       );
     } catch (error) {
       toast.error(hostedErrorMessage(error));
@@ -244,7 +255,7 @@ export function HostedSchedulePanel({
             </p>
             <div className="flex flex-wrap items-center gap-2">
               <Button size="sm" variant="outline" onClick={() => setEditing((value) => !value)}>
-                {editing ? "Cancel edit" : "Edit schedule"}
+                {editing ? "Cancel" : "Edit schedule"}
               </Button>
               <Button
                 size="sm"
@@ -257,7 +268,7 @@ export function HostedSchedulePanel({
                 ) : (
                   <PowerIcon className="size-4" aria-hidden />
                 )}
-                {schedule.enabled ? "Disable" : "Enable"}
+                {schedule.enabled ? "Pause schedule" : "Resume schedule"}
               </Button>
             </div>
           </div>
@@ -265,41 +276,44 @@ export function HostedSchedulePanel({
             <div>
               <dt className="font-medium text-foreground">State</dt>
               <dd data-testid="schedule-state">
-                {schedule.enabled ? (schedule.manually_paused ? "Paused" : "Enabled") : "Disabled"}
+                {schedule.enabled && !schedule.manually_paused ? "On" : "Paused"}
               </dd>
             </div>
             <div>
               <dt className="font-medium text-foreground">Next run</dt>
               <dd data-testid="schedule-next">
-                {schedule.next_occurrence_at ?? "No future occurrence"}
+                {schedule.next_occurrence_at
+                  ? sentenceCase(dayAndTime(schedule.next_occurrence_at, now))
+                  : "No more dates"}
               </dd>
             </div>
             <div>
-              <dt className="font-medium text-foreground">Last occurrence</dt>
+              <dt className="font-medium text-foreground">Last time</dt>
               <dd data-testid="schedule-last">
                 {schedule.last_occurrence
-                  ? `${occurrenceStatusLabel(schedule.last_occurrence.status)} · ${
-                      schedule.last_occurrence.due_at ?? ""
-                    }${schedule.last_occurrence.skip_reason ? ` · ${schedule.last_occurrence.skip_reason}` : ""}`
+                  ? `${occurrenceStatusLabel(schedule.last_occurrence.status)}, ${dayAndTime(
+                      schedule.last_occurrence.due_at,
+                      now,
+                    )}${schedule.last_occurrence.skip_reason ? ` (${schedule.last_occurrence.skip_reason})` : ""}`
                   : "Nothing has run yet"}
               </dd>
             </div>
             <div>
-              <dt className="font-medium text-foreground">Version, environment and kind</dt>
+              <dt className="font-medium text-foreground">Runs</dt>
               <dd>
-                v{schedule.version_number ?? "—"} · {environmentLabel(schedule.execution_mode)} ·{" "}
-                {schedule.job_kind}
+                {environmentLabel(schedule.execution_mode)}, version {schedule.version_number ?? "not known"},{" "}
+                {schedule.job_kind === "continuous" ? "keeps running" : "runs once and stops"}
               </dd>
             </div>
             <div className="sm:col-span-2">
-              <dt className="font-medium text-foreground">Missed runs and overlap</dt>
+              <dt className="font-medium text-foreground">If a run is missed</dt>
               <dd data-testid="schedule-policy">{schedulePolicyCopy(schedule)}</dd>
             </div>
           </dl>
           {!schedule.enabled ? (
             <p className="text-xs text-muted-foreground">
-              A disabled schedule never starts an attempt. Enabling it again starts the strategy at the
-              next occurrence — it does not resume a stopped attempt.
+              Nothing starts while the schedule is paused. When you resume it, the strategy starts at the
+              next planned time.
             </p>
           ) : null}
         </div>
@@ -307,23 +321,23 @@ export function HostedSchedulePanel({
         <div className="flex flex-col gap-2">
           <p className="text-sm font-semibold">No schedule yet</p>
           <p className="text-xs text-muted-foreground">
-            A schedule starts a new attempt of a pinned version at a fixed local time. It never resumes a
-            stopped attempt and it never restarts a disabled strategy.
+            A schedule starts the strategy by itself at the time you choose. It does nothing while the
+            strategy is switched off.
           </p>
         </div>
       )}
 
       {occurrencesQuery.data && occurrencesQuery.data.length > 0 ? (
         <div className="flex flex-col gap-2">
-          <p className="text-sm font-medium">Recent occurrences</p>
+          <p className="text-sm font-medium">Earlier runs</p>
           <ul className="flex flex-col gap-1 text-xs text-muted-foreground">
             {occurrencesQuery.data.slice(0, 5).map((row) => (
               <li key={row.occurrence_key} className="flex flex-wrap items-center justify-between gap-2">
                 <span>
-                  {row.due_at} · {occurrenceStatusLabel(row.status)}
-                  {row.skip_reason ? ` · ${row.skip_reason}` : ""}
+                  {sentenceCase(dayAndTime(row.due_at, now))}: {occurrenceStatusLabel(row.status)}
+                  {row.skip_reason ? ` (${row.skip_reason})` : ""}
                 </span>
-                <span>{row.fired_at ? `started ${row.fired_at}` : ""}</span>
+                <span>{row.fired_at ? `Started ${clockTime(row.fired_at)}` : ""}</span>
               </li>
             ))}
           </ul>
@@ -333,42 +347,6 @@ export function HostedSchedulePanel({
       {showForm ? (
         <div className="flex flex-col gap-4 rounded-lg border border-border/70 p-4">
           <div className="grid gap-4 md:grid-cols-2">
-            <div className="grid gap-1.5">
-              <Label htmlFor="schedule-version">Version</Label>
-              <Select
-                value={selectedVersion?.version_id ?? ""}
-                onValueChange={(value) => setForm((current) => ({ ...current, versionId: value }))}
-              >
-                <SelectTrigger id="schedule-version" className="w-full">
-                  <SelectValue placeholder="Select a version" />
-                </SelectTrigger>
-                <SelectContent>
-                  {versions.map((version) => (
-                    <SelectItem key={version.version_id} value={version.version_id}>
-                      v{version.version}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-            <div className="grid gap-1.5">
-              <Label htmlFor="schedule-environment">Environment</Label>
-              <Select
-                value={form.environment}
-                onValueChange={(value) => setForm((current) => ({ ...current, environment: value }))}
-              >
-                <SelectTrigger id="schedule-environment" className="w-full">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {supportedExecutionModes(options).map((mode) => (
-                    <SelectItem key={mode} value={mode}>
-                      {environmentLabel(mode)}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
             <div className="grid gap-1.5">
               <Label htmlFor="schedule-kind">Repeats</Label>
               <Select
@@ -394,7 +372,7 @@ export function HostedSchedulePanel({
             </div>
             {form.scheduleKind !== "market_session" ? (
               <div className="grid gap-1.5">
-                <Label htmlFor="schedule-time">At (local time, HH:MM)</Label>
+                <Label htmlFor="schedule-time">Time (24-hour, like 09:30)</Label>
                 <Input
                   id="schedule-time"
                   value={form.atTime}
@@ -406,7 +384,7 @@ export function HostedSchedulePanel({
             {form.scheduleKind === "market_session" ? (
               <div className="grid gap-4 sm:grid-cols-2 md:col-span-2">
                 <div className="grid gap-1.5">
-                  <Label htmlFor="schedule-start-offset">Start offset (minutes after open)</Label>
+                  <Label htmlFor="schedule-start-offset">Start, minutes after the market opens</Label>
                   <Input
                     id="schedule-start-offset"
                     inputMode="numeric"
@@ -420,7 +398,7 @@ export function HostedSchedulePanel({
                   />
                 </div>
                 <div className="grid gap-1.5">
-                  <Label htmlFor="schedule-stop-offset">Stop offset (minutes before close)</Label>
+                  <Label htmlFor="schedule-stop-offset">Stop, minutes before the market closes</Label>
                   <Input
                     id="schedule-stop-offset"
                     inputMode="numeric"
@@ -434,8 +412,7 @@ export function HostedSchedulePanel({
                   />
                 </div>
                 <p className="text-xs text-muted-foreground sm:col-span-2">
-                  Starts at market open on trading days, stops N min before close, skips holidays. Your
-                  code can decide many times during the day.
+                  Runs through every trading day and skips holidays.
                 </p>
               </div>
             ) : null}
@@ -479,7 +456,7 @@ export function HostedSchedulePanel({
             ) : null}
             {form.scheduleKind === "calendar" ? (
               <div className="grid gap-1.5 md:col-span-2">
-                <Label htmlFor="schedule-dates">Dates (YYYY-MM-DD, comma separated)</Label>
+                <Label htmlFor="schedule-dates">Dates (like 2026-12-14, separated by commas)</Label>
                 <Input
                   id="schedule-dates"
                   value={form.calendarDates}
@@ -489,6 +466,53 @@ export function HostedSchedulePanel({
                 />
               </div>
             ) : null}
+          </div>
+
+          <div className="flex flex-col gap-2">
+            <p className="text-sm font-medium">Settings for these runs</p>
+            <HostedParamInputs params={paramValues} idPrefix="schedule-param" />
+          </div>
+
+          <details>
+            <summary className="w-fit cursor-pointer text-muted-foreground hover:text-foreground">More options</summary>
+            <div className="mt-3 flex flex-col gap-4">
+              <div className="grid gap-4 md:grid-cols-2">
+            <div className="grid gap-1.5">
+              <Label htmlFor="schedule-version">Version</Label>
+              <Select
+                value={selectedVersion?.version_id ?? ""}
+                onValueChange={(value) => setForm((current) => ({ ...current, versionId: value }))}
+              >
+                <SelectTrigger id="schedule-version" className="w-full">
+                  <SelectValue placeholder="Select a version" />
+                </SelectTrigger>
+                <SelectContent>
+                  {versions.map((version) => (
+                    <SelectItem key={version.version_id} value={version.version_id}>
+                      Version {version.version}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="grid gap-1.5">
+              <Label htmlFor="schedule-environment">Trades with</Label>
+              <Select
+                value={form.environment}
+                onValueChange={(value) => setForm((current) => ({ ...current, environment: value }))}
+              >
+                <SelectTrigger id="schedule-environment" className="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {supportedExecutionModes(options).map((mode) => (
+                    <SelectItem key={mode} value={mode}>
+                      {environmentLabel(mode)}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
             <div className="grid gap-1.5">
               <Label htmlFor="schedule-timezone">Timezone</Label>
               <Select
@@ -524,7 +548,7 @@ export function HostedSchedulePanel({
               ) : null}
             </div>
             <div className="grid gap-1.5">
-              <Label htmlFor="schedule-jobkind">Run kind</Label>
+              <Label htmlFor="schedule-jobkind">Each run</Label>
               <Select
                 value={form.jobKind}
                 onValueChange={(value) => setForm((current) => ({ ...current, jobKind: value }))}
@@ -535,21 +559,15 @@ export function HostedSchedulePanel({
                 <SelectContent>
                   {(options?.job_kinds ?? ["finite", "continuous"]).map((kind) => (
                     <SelectItem key={kind} value={kind}>
-                      {kind}
+                      {kind === "continuous" ? "Keeps running until stopped" : "Runs once and stops"}
                     </SelectItem>
                   ))}
                 </SelectContent>
               </Select>
             </div>
-          </div>
-
+              </div>
           <div className="flex flex-col gap-2">
-            <p className="text-sm font-medium">Parameters for scheduled runs</p>
-            <HostedParamInputs params={paramValues} idPrefix="schedule-param" />
-          </div>
-
-          <div className="flex flex-col gap-2">
-            <p className="text-sm font-medium">Session check</p>
+            <p className="text-sm font-medium">Market days</p>
             <div className="flex flex-wrap items-end gap-3">
               <div className="grid gap-1.5">
                 <Label htmlFor="schedule-exchange">Exchange</Label>
@@ -580,19 +598,20 @@ export function HostedSchedulePanel({
               <ul className="flex flex-col gap-1 text-xs text-muted-foreground">
                 {calendarQuery.data.sessions.slice(0, 4).map((session) => (
                   <li key={session.session_date}>
-                    {session.session_date} · {session.session_type} ·{" "}
+                    {sentenceCase(dayName(session.session_date, now))}:{" "}
                     {session.opens_at && session.closes_at
-                      ? `${session.opens_at.slice(11, 16)}–${session.closes_at.slice(11, 16)}`
-                      : "no clock times"}
+                      ? `${wallClock(session.opens_at)} to ${wallClock(session.closes_at)}`
+                      : session.session_type.toLowerCase()}
                   </li>
                 ))}
               </ul>
             ) : null}
             <p className="text-xs text-muted-foreground">
-              Sessions come from this deployment&apos;s own exchange calendar for the exchange and segment
-              you name. An uncovered range is reported, never guessed.
+              From the app&apos;s own exchange calendar.
             </p>
           </div>
+            </div>
+          </details>
 
           <label className="flex items-center gap-2 text-sm">
             <Checkbox
@@ -602,7 +621,7 @@ export function HostedSchedulePanel({
               }
               aria-label="Schedule enabled"
             />
-            Schedule enabled
+            Turn the schedule on
           </label>
           <div className="flex items-center gap-3">
             <Button onClick={save} disabled={saveSchedule.isPending}>

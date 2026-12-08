@@ -172,21 +172,38 @@ describe("hosted schedule panel", () => {
     ]);
     renderPanel();
 
-    expect(await screen.findByText(/every day at 09:30 Asia\/Kolkata/i)).toBeInTheDocument();
-    expect(screen.getByTestId("schedule-next")).toHaveTextContent("2026-09-24T04:00:00+00:00");
+    expect(await screen.findByText(/every day at 09:30$/i)).toBeInTheDocument();
+    expect(screen.getByTestId("schedule-next")).toHaveTextContent(/24 Sept?, 9:30 am/);
     expect(screen.getByTestId("schedule-last")).toHaveTextContent(/skipped/i);
     expect(screen.getByTestId("schedule-last")).toHaveTextContent(/MISFIRE_GRACE_EXCEEDED/);
     const policy = screen.getByTestId("schedule-policy").textContent ?? "";
     expect(policy).toMatch(/within 1 hour/i);
-    expect(policy).toMatch(/waits while the previous one is still unresolved/i);
+    expect(policy).toMatch(/waits until the earlier one has finished/i);
   });
 
   it("disables a schedule without touching the strategy", async () => {
     vi.mocked(fetchHostedSchedule).mockResolvedValue(schedule());
     renderPanel();
     const user = userEvent.setup();
-    await user.click(await screen.findByRole("button", { name: /^disable$/i }));
+    await user.click(await screen.findByRole("button", { name: /pause schedule/i }));
     await waitFor(() => expect(setHostedScheduleEnabled).toHaveBeenCalledWith("s-1", false));
+  });
+
+  it("keeps the saved settings when only the time is edited", async () => {
+    vi.mocked(fetchHostedSchedule).mockResolvedValue(schedule({ params_snapshot: { quantity: 7 } }));
+    renderPanel();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: /edit schedule/i }));
+    expect(screen.getByLabelText(/^quantity \*$/i)).toHaveValue("7");
+    await user.clear(screen.getByLabelText(/^time \(24-hour/i));
+    await user.type(screen.getByLabelText(/^time \(24-hour/i), "10:00");
+    await user.click(screen.getByRole("button", { name: /save schedule/i }));
+    await waitFor(() =>
+      expect(saveHostedSchedule).toHaveBeenCalledWith(
+        "s-1",
+        expect.objectContaining({ at_time: "10:00", params: { quantity: 7 } }),
+      ),
+    );
   });
 
   it("creates a schedule with the operator's parameters and stamps the strategy identity", async () => {
@@ -194,8 +211,8 @@ describe("hosted schedule panel", () => {
     const user = userEvent.setup();
     await screen.findByRole("button", { name: /create schedule/i });
     await user.type(screen.getByLabelText(/^quantity \*$/i), "3");
-    await user.clear(screen.getByLabelText(/at \(local time/i));
-    await user.type(screen.getByLabelText(/at \(local time/i), "15:45");
+    await user.clear(screen.getByLabelText(/^time \(24-hour/i));
+    await user.type(screen.getByLabelText(/^time \(24-hour/i), "15:45");
     await user.click(screen.getByRole("button", { name: /create schedule/i }));
 
     await waitFor(() =>
@@ -236,9 +253,9 @@ describe("hosted schedule panel", () => {
     await screen.findByRole("button", { name: /create schedule/i });
     await user.type(screen.getByLabelText(/^quantity \*$/i), "3");
     await user.click(screen.getByLabelText(/repeats/i));
-    await user.click(await screen.findByRole("option", { name: /live session/i }));
-    await user.clear(screen.getByLabelText(/start offset/i));
-    await user.type(screen.getByLabelText(/start offset/i), "15");
+    await user.click(await screen.findByRole("option", { name: /all day/i }));
+    await user.clear(screen.getByLabelText(/minutes after the market opens/i));
+    await user.type(screen.getByLabelText(/minutes after the market opens/i), "15");
     await user.click(screen.getByRole("button", { name: /create schedule/i }));
 
     await waitFor(() =>

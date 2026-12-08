@@ -230,7 +230,7 @@ describe("UnifiedAlertEditor", () => {
     // The price card exists twice on purpose: the inline strip (small screens)
     // and the rail's Live market card both render it.
     expect((await screen.findAllByText("₹1,24,860.00")).length).toBe(2);
-    expect(screen.getAllByText("LIVE").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("Live").length).toBeGreaterThan(0);
     expect(screen.getAllByText(/updated 1s ago/).length).toBeGreaterThan(0);
     expect(screen.getAllByText(/exchange .*received/).length).toBe(2);
   });

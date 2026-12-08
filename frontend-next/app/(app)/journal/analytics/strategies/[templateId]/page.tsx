@@ -1,5 +1,6 @@
 "use client";
 
+import { StrategyName } from "@/components/journal/strategy-name";
 import Link from "next/link";
 import { useParams, useSearchParams } from "next/navigation";
 import { useQuery } from "@tanstack/react-query";
@@ -62,7 +63,7 @@ function MetricRow({ label, value }: { label: string; value: React.ReactNode }) 
 function MetricSection({ title, children }: { title: string; children: React.ReactNode }) {
   return (
     <div className="rounded-xl border border-border/60 bg-background/40 p-4">
-      <p className="mb-2 text-[10px] uppercase tracking-[0.28em] text-muted-foreground">{title}</p>
+      <p className="mb-2 text-xs text-muted-foreground">{title}</p>
       <div className="divide-y divide-border/40">{children}</div>
     </div>
   );
@@ -97,7 +98,7 @@ function PerformanceMetrics({ m }: { m: AnalyticsMetrics }) {
       </MetricSection>
 
       <MetricSection title="Trade Stats">
-        <MetricRow label="Closed Episodes" value={<MetricValue value={m.closed_episode_count} />} />
+        <MetricRow label="Closed trades" value={<MetricValue value={m.closed_episode_count} />} />
         <MetricRow label="Avg Hold Time" value={fmtDuration(m.hold_seconds_avg)} />
         <MetricRow label="Max Win Streak" value={m.max_win_streak} />
         <MetricRow label="Max Loss Streak" value={m.max_loss_streak} />
@@ -125,7 +126,7 @@ function WinLossDistribution({ winCount, lossCount }: { winCount: number; lossCo
   return (
     <div className="rounded-xl border border-border/60 bg-background/40 p-4">
       <div className="flex items-center justify-between gap-3">
-        <p className="text-[10px] uppercase tracking-[0.24em] text-muted-foreground">Win / Loss Distribution</p>
+        <p className="text-xs text-muted-foreground">Win / Loss Distribution</p>
         <p className="text-xs text-muted-foreground">{winCount}W · {lossCount}L</p>
       </div>
       <div className="mt-3 h-3 overflow-hidden rounded-full bg-muted/40">
@@ -134,7 +135,7 @@ function WinLossDistribution({ winCount, lossCount }: { winCount: number; lossCo
           <div className="bg-[var(--red)]/80" style={{ width: `${lossWidth}%` }} />
         </div>
       </div>
-      <div className="mt-2 flex items-center justify-between text-[11px] text-muted-foreground">
+      <div className="mt-2 flex items-center justify-between text-xs text-muted-foreground">
         <span>{total > 0 ? `${winWidth.toFixed(1)}% win` : "—"}</span>
         <span>{total > 0 ? `${lossWidth.toFixed(1)}% loss` : "—"}</span>
       </div>
@@ -206,10 +207,6 @@ export default function JournalStrategyDeepDivePage() {
 
   if (!data) return null;
 
-  const strategyName =
-    data.strategy.display_name ??
-    data.strategy.template_key ??
-    data.strategy.template_id;
 
   return (
     <div className="flex flex-col gap-5">
@@ -228,14 +225,9 @@ export default function JournalStrategyDeepDivePage() {
               </Link>
             </Button>
           </div>
-          <h3 className="text-base font-semibold tracking-tight">{strategyName}</h3>
+          <h3 className="text-base font-semibold tracking-tight"><StrategyName strategy={data.strategy} /></h3>
           <p className="text-xs text-muted-foreground">
             {data.strategy.strategy_family?.replace(/_/g, " ")}{" "}
-            {data.strategy.template_key && (
-              <span className="ml-1 font-mono text-[10px] text-muted-foreground/60">
-                {data.strategy.template_key}
-              </span>
-            )}
             <span className="mx-1 text-border">·</span>
             {data.period} period
             {data.anchor_date && (
@@ -246,7 +238,7 @@ export default function JournalStrategyDeepDivePage() {
 
         <div className="flex flex-wrap items-center gap-3">
           <div className="rounded-lg border border-border/60 bg-background/40 px-3 py-1.5 text-center">
-            <p className="text-[10px] uppercase tracking-[0.28em] text-muted-foreground">Net P&L</p>
+            <p className="text-xs text-muted-foreground">Net P&L</p>
             <PnlBadge
               value={data.metrics.net_pnl}
               formatter={(n) => fmtCcy(n).replace("₹", "")}
@@ -254,17 +246,17 @@ export default function JournalStrategyDeepDivePage() {
             />
           </div>
           <div className="rounded-lg border border-border/60 bg-background/40 px-3 py-1.5 text-center">
-            <p className="text-[10px] uppercase tracking-[0.28em] text-muted-foreground">Win Rate</p>
+            <p className="text-xs text-muted-foreground">Win Rate</p>
             <p className="mt-0.5 text-sm font-semibold tabular-nums">
               {data.metrics.win_rate !== null ? `${Number(data.metrics.win_rate).toFixed(1)}%` : "—"}
             </p>
           </div>
           <div className="rounded-lg border border-border/60 bg-background/40 px-3 py-1.5 text-center">
-            <p className="text-[10px] uppercase tracking-[0.28em] text-muted-foreground">Sharpe</p>
+            <p className="text-xs text-muted-foreground">Sharpe</p>
             <p className="mt-0.5 text-sm font-semibold tabular-nums">{fmtRatio(data.metrics.sharpe_ratio)}</p>
           </div>
           <div className="rounded-lg border border-border/60 bg-background/40 px-3 py-1.5 text-center">
-            <p className="text-[10px] uppercase tracking-[0.28em] text-muted-foreground">Max DD</p>
+            <p className="text-xs text-muted-foreground">Max DD</p>
             <p className="mt-0.5 text-sm font-semibold tabular-nums text-[var(--red)]">
               {data.metrics.max_drawdown !== null ? `${Number(data.metrics.max_drawdown).toFixed(1)}%` : "—"}
             </p>
@@ -278,7 +270,7 @@ export default function JournalStrategyDeepDivePage() {
 
       {data.equity_curve.length > 0 && (
         <div>
-          <p className="mb-2 text-xs font-medium text-foreground/60">Equity Curve</p>
+          <p className="mb-2 text-xs font-medium text-muted-foreground">Equity Curve</p>
           <div className="rounded-xl border border-border/60 bg-background/40 p-4">
             <EquityCurveChart points={data.equity_curve} height={240} />
           </div>
@@ -286,7 +278,7 @@ export default function JournalStrategyDeepDivePage() {
       )}
 
       <div>
-        <p className="mb-3 text-xs font-medium text-foreground/60">Performance Breakdown</p>
+        <p className="mb-3 text-xs font-medium text-muted-foreground">Performance Breakdown</p>
         <PerformanceMetrics m={data.metrics} />
       </div>
 

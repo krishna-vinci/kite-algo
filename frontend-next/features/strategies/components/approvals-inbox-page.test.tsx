@@ -56,7 +56,7 @@ describe("ApprovalsInboxPage", () => {
     expect(await screen.findByText("Mean Reversion")).toBeInTheDocument();
     expect(screen.getByText("Buy 2 lots NIFTY 25000 CE")).toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: "Approve" }));
+    await user.click(screen.getByRole("button", { name: "Approve with real money" }));
 
     await waitFor(() => {
       expect(apiMocks.approveExecutionRequest).toHaveBeenCalledWith("strat-1", "req-1");
@@ -68,6 +68,6 @@ describe("ApprovalsInboxPage", () => {
 
     renderWithQueryClient(<ApprovalsInboxPage />);
 
-    expect(await screen.findByText("Nothing is waiting for your approval.")).toBeInTheDocument();
+    expect(await screen.findByText("Nothing is waiting for you")).toBeInTheDocument();
   });
 });

@@ -85,9 +85,9 @@ function ActionButton({
   variant?: "default" | "primary" | "danger";
 }) {
   const base =
-    "rounded-xl border px-3 py-2 text-[11px] font-medium uppercase tracking-[0.16em] transition-colors disabled:opacity-40 disabled:cursor-not-allowed";
+    "rounded-xl border px-3 py-2 text-xs font-medium transition-colors disabled:opacity-40 disabled:cursor-not-allowed";
   const variants = {
-    default: "border-border/70 bg-background/60 text-foreground/70 hover:border-primary/30 hover:text-foreground",
+    default: "border-border/70 bg-background/60 text-muted-foreground hover:border-primary/30 hover:text-foreground",
     primary: "border-primary/40 bg-primary/10 text-primary hover:bg-primary/20",
     danger: "border-rose-400/30 bg-rose-400/10 text-rose-300 hover:bg-rose-400/20",
   };
@@ -104,7 +104,7 @@ function SymbolPills({ symbols, tone }: { symbols: string[]; tone: "positive" | 
   return (
     <div className="flex flex-wrap gap-1.5">
       {symbols.map((s) => (
-        <span key={s} className={`rounded-lg border px-2 py-0.5 font-mono text-[10px] ${color}`}>
+        <span key={s} className={`rounded-lg border px-2 py-0.5 font-mono text-xs ${color}`}>
           {s}
         </span>
       ))}
@@ -115,7 +115,7 @@ function SymbolPills({ symbols, tone }: { symbols: string[]; tone: "positive" | 
 function MetricSlot({ label, value }: { label: string; value: string }) {
   return (
     <div className="rounded-xl border border-border/60 bg-background/60 p-2.5">
-      <p className="text-[9px] uppercase tracking-[0.35em] text-foreground/40">{label}</p>
+      <p className="text-xs text-dim">{label}</p>
       <p className="mt-1 font-mono text-xs text-primary">{value}</p>
     </div>
   );
@@ -182,17 +182,17 @@ function IndexStatusCard({
   const anyLoading = refreshConst.isPending || refreshLive.isPending || reseedDefault.isPending;
 
   return (
-    <div className="rounded-2xl border border-border/60 bg-background/60 p-4">
+    <div className="rounded-lg border border-border/60 bg-background/60 p-4">
       <div className="flex items-start justify-between gap-3">
         <div>
-          <p className="text-[10px] uppercase tracking-[0.35em] text-foreground/40">{sourceList}</p>
+          <p className="text-xs text-dim">{sourceList}</p>
           <p className="mt-1 text-sm font-semibold tracking-tight">{label}</p>
         </div>
         <StatusBadge tone={tone}>{statusLabel}</StatusBadge>
       </div>
 
       {statusQuery.isLoading && (
-        <p className="mt-3 text-xs text-foreground/40">Loading status…</p>
+        <p className="mt-3 text-xs text-dim">Loading status…</p>
       )}
 
       {statusQuery.isError && (
@@ -215,13 +215,13 @@ function IndexStatusCard({
             <div className="mt-3 space-y-2">
               {state.added_symbols.length > 0 && (
                 <div>
-                  <p className="mb-1 text-[9px] uppercase tracking-[0.35em] text-emerald-300/70">Added</p>
+                  <p className="mb-1 text-xs text-emerald-300/70">Added</p>
                   <SymbolPills symbols={state.added_symbols} tone="positive" />
                 </div>
               )}
               {state.removed_symbols.length > 0 && (
                 <div>
-                  <p className="mb-1 text-[9px] uppercase tracking-[0.35em] text-rose-300/70">Removed</p>
+                  <p className="mb-1 text-xs text-rose-300/70">Removed</p>
                   <SymbolPills symbols={state.removed_symbols} tone="danger" />
                 </div>
               )}
@@ -229,7 +229,7 @@ function IndexStatusCard({
           )}
 
           {state.last_error && (
-            <p className="mt-3 rounded-xl border border-rose-400/20 bg-rose-400/5 px-3 py-2 font-mono text-[10px] text-rose-300">
+            <p className="mt-3 rounded-xl border border-rose-400/20 bg-rose-400/5 px-3 py-2 font-mono text-xs text-rose-300">
               {state.last_error}
             </p>
           )}
@@ -401,14 +401,14 @@ function BaselineEditor({
         <button
           type="button"
           onClick={onClose}
-          className="rounded-xl border border-border/70 px-3 py-1.5 text-[10px] uppercase tracking-[0.24em] text-foreground/60 transition-colors hover:text-foreground"
+          className="rounded-xl border border-border/70 px-3 py-1.5 text-xs text-muted-foreground transition-colors hover:text-foreground"
           aria-label="Close editor"
         >
           ✕ Close
         </button>
       }
     >
-      <p className="mb-4 max-w-3xl text-xs leading-5 text-foreground/50">
+      <p className="mb-4 max-w-3xl text-xs leading-5 text-muted-foreground">
         Baseline weights are normalized to total 100. They anchor live derived metrics (return attribution, points
         contribution) against the index. Edit weights below to reflect the intended index composition. Saving will
         POST entries and normalize free-float market cap proportionally.
@@ -421,10 +421,10 @@ function BaselineEditor({
           value={filterText}
           onChange={(e) => setFilterText(e.target.value)}
           placeholder="Filter symbol / company / sector…"
-          className="rounded-xl border border-border/60 bg-background/60 px-3 py-2 text-xs text-foreground placeholder:text-foreground/30 focus:border-primary/40 focus:outline-none"
+          className="rounded-xl border border-border/60 bg-background/60 px-3 py-2 text-xs text-foreground placeholder:text-dim focus:border-primary/40 focus:outline-none"
           aria-label="Filter constituents"
         />
-        <label className="flex items-center gap-2 text-[10px] uppercase tracking-[0.24em] text-foreground/50 select-none cursor-pointer">
+        <label className="flex items-center gap-2 text-xs text-muted-foreground select-none cursor-pointer">
           <input
             type="checkbox"
             checked={showReviewOnly}
@@ -435,12 +435,12 @@ function BaselineEditor({
         </label>
         <div className="ml-auto flex items-center gap-3">
           <span
-            className={`font-mono text-xs ${sumWarning ? "text-amber-300" : "text-foreground/50"}`}
+            className={`font-mono text-xs ${sumWarning ? "text-amber-300" : "text-muted-foreground"}`}
           >
             Σ {weightSum.toFixed(2)}
           </span>
           {sumWarning && (
-            <span className="text-[9px] uppercase tracking-[0.2em] text-amber-300/80">
+            <span className="text-xs text-amber-300/80">
               ≠ 100 — will be normalized on save
             </span>
           )}
@@ -449,19 +449,19 @@ function BaselineEditor({
 
       {/* Table */}
       {constitQuery.isLoading ? (
-        <div className="flex h-32 items-center justify-center text-xs text-foreground/40">Loading constituents…</div>
+        <div className="flex h-32 items-center justify-center text-xs text-dim">Loading constituents…</div>
       ) : constitQuery.isError ? (
         <div className="flex h-32 items-center justify-center text-xs text-rose-300">
           Failed to load constituents
         </div>
       ) : rows.length === 0 ? (
-        <div className="flex h-32 items-center justify-center text-xs text-foreground/40">
+        <div className="flex h-32 items-center justify-center text-xs text-dim">
           No constituent data available
         </div>
       ) : (
-        <div className="overflow-auto rounded-2xl border border-border/60">
-          <table className="w-full text-left text-[11px]">
-            <thead className="sticky top-0 z-10 bg-[var(--panel)] text-[9px] uppercase tracking-[0.2em] text-foreground/40">
+        <div className="overflow-auto rounded-lg border border-border/60">
+          <table className="w-full text-left text-xs">
+            <thead className="sticky top-0 z-10 bg-[var(--panel)] text-xs text-dim">
               <tr>
                 <th className="px-3 py-2 font-medium">#</th>
                 <th className="px-3 py-2 font-medium">Symbol</th>
@@ -479,16 +479,16 @@ function BaselineEditor({
                   key={row.symbol}
                   className={`border-t border-border/40 ${row.needsReview ? "bg-amber-400/[0.03]" : ""}`}
                 >
-                  <td className="px-3 py-2 text-foreground/30">{index + 1}</td>
+                  <td className="px-3 py-2 text-dim">{index + 1}</td>
                   <td className="px-3 py-2 font-medium text-foreground/90">{row.symbol}</td>
-                  <td className="px-3 py-2 text-foreground/50 max-w-[160px] truncate" title={row.company}>
+                  <td className="px-3 py-2 text-muted-foreground max-w-[160px] truncate" title={row.company}>
                     {row.company}
                   </td>
-                  <td className="px-3 py-2 text-foreground/50">{row.sector}</td>
+                  <td className="px-3 py-2 text-muted-foreground">{row.sector}</td>
                   <td className="px-3 py-2 text-right font-mono text-primary/80">
                     {row.baselineWeight != null ? row.baselineWeight.toFixed(2) : "—"}
                   </td>
-                  <td className="px-3 py-2 text-right font-mono text-foreground/60">
+                  <td className="px-3 py-2 text-right font-mono text-muted-foreground">
                     {row.liveWeight != null ? row.liveWeight.toFixed(2) : "—"}
                   </td>
                   <td className="px-3 py-2 text-center">
@@ -517,7 +517,7 @@ function BaselineEditor({
 
       {/* Save bar */}
       <div className="mt-4 flex items-center justify-between">
-        <p className="text-[10px] text-foreground/40">
+        <p className="text-xs text-dim">
           {filteredRows.length} of {rows.length} rows shown
         </p>
         <div className="flex items-center gap-3">
@@ -576,7 +576,7 @@ function Nifty500MembershipPanel() {
       </ActionButton>
 
       {expanded && constitQuery.isLoading && (
-        <p className="text-xs text-foreground/40 pl-1">Loading…</p>
+        <p className="text-xs text-dim pl-1">Loading…</p>
       )}
 
       {expanded && constitQuery.isError && (
@@ -585,14 +585,14 @@ function Nifty500MembershipPanel() {
 
       {expanded && constitQuery.data && (
         <div className="rounded-xl border border-border/60 bg-background/40 p-3">
-          <p className="mb-2 text-[9px] uppercase tracking-[0.35em] text-foreground/40">
+          <p className="mb-2 text-xs text-dim">
             {constitQuery.data.length} members across {Object.keys(sectors).length} sectors
           </p>
           <div className="flex flex-wrap gap-1.5">
             {Object.entries(sectors).map(([sector, count]) => (
               <span
                 key={sector}
-                className="rounded-lg border border-border/50 px-2 py-0.5 text-[10px] text-foreground/60"
+                className="rounded-lg border border-border/50 px-2 py-0.5 text-xs text-muted-foreground"
               >
                 {sector} <span className="text-primary/70">{count}</span>
               </span>
@@ -628,7 +628,7 @@ export function IndexBaselinesPanel() {
       title="Index baselines"
       action={<StatusBadge tone="neutral">operator</StatusBadge>}
     >
-      <p className="mb-4 max-w-3xl text-xs leading-5 text-foreground/50">
+      <p className="mb-4 max-w-3xl text-xs leading-5 text-muted-foreground">
         Nifty 50 and Nifty Bank use normalized baseline weights (total = 100) for computing live derived
         metrics like return attribution and points contribution. Monthly constituent refreshes update
         membership; baseline weights should be reviewed after any change. Nifty 500 is membership-only.

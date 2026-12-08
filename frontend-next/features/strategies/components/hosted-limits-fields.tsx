@@ -36,39 +36,46 @@ export const EMPTY_LIMITS: LimitDraft = {
 export const LIMIT_FIELDS: Array<{ key: keyof LimitDraft; label: string; help: string }> = [
   {
     key: "allocation_inr",
-    label: "Allocation (INR)",
-    help: "Total capital this strategy may work with.",
+    label: "Money it may use (₹)",
+    help: "The most this strategy can have invested.",
   },
   {
     key: "per_instrument_notional_inr",
-    label: "Per-instrument notional (INR)",
-    help: "Largest position value allowed in one instrument.",
+    label: "Most in one share (₹)",
+    help: "The largest position in any one share or contract.",
   },
   {
     key: "gross_notional_inr",
-    label: "Gross notional (INR)",
-    help: "Sum of all open position values.",
+    label: "Most in all positions (₹)",
+    help: "All its open positions added together.",
   },
   {
     key: "max_open_instruments",
-    label: "Max open instruments",
-    help: "How many instruments may be open at once.",
+    label: "Shares held at once",
+    help: "How many different shares or contracts it can hold.",
   },
   {
     key: "admissions_per_window",
-    label: "Admissions per window",
-    help: "How many new positions may be admitted inside the window.",
+    label: "New trades in a period",
+    help: "How many new positions it can open in the period below.",
   },
   {
     key: "admission_window_seconds",
-    label: "Admission window (seconds)",
-    help: "The window the admission count applies to.",
+    label: "That period (seconds)",
+    help: "For example, 3600 is one hour.",
   },
   {
     key: "daily_loss_budget_inr",
-    label: "Daily loss budget (INR)",
-    help: "Loss after which the platform stops admitting new exposure.",
+    label: "Loss limit for a day (₹)",
+    help: "After losing this much in a day it can only sell.",
   },
+];
+
+/** The three that matter for almost every strategy; the rest are one click away. */
+const MAIN_LIMITS: (keyof LimitDraft)[] = [
+  "allocation_inr",
+  "per_instrument_notional_inr",
+  "daily_loss_budget_inr",
 ];
 
 /** Only the fields the owner actually filled in are sent. */
@@ -103,21 +110,29 @@ export function LimitsFields({
   onChange: (limits: LimitDraft) => void;
   idPrefix?: string;
 }>) {
+  const field = ({ key, label, help }: (typeof LIMIT_FIELDS)[number]) => (
+    <div key={key} className="grid content-start gap-1.5">
+      <Label htmlFor={`${idPrefix}-${key}`}>{label}</Label>
+      <Input
+        id={`${idPrefix}-${key}`}
+        inputMode="decimal"
+        value={limits[key]}
+        onChange={(event) => onChange({ ...limits, [key]: event.target.value })}
+        placeholder="No limit"
+      />
+      <p className="text-xs text-muted-foreground">{help}</p>
+    </div>
+  );
+  const rest = LIMIT_FIELDS.filter((item) => !MAIN_LIMITS.includes(item.key));
   return (
-    <div className="grid gap-4 md:grid-cols-2">
-      {LIMIT_FIELDS.map((field) => (
-        <div key={field.key} className="grid gap-1.5">
-          <Label htmlFor={`${idPrefix}-${field.key}`}>{field.label}</Label>
-          <Input
-            id={`${idPrefix}-${field.key}`}
-            inputMode="decimal"
-            value={limits[field.key]}
-            onChange={(event) => onChange({ ...limits, [field.key]: event.target.value })}
-            placeholder="Not set"
-          />
-          <p className="text-xs text-muted-foreground">{field.help}</p>
-        </div>
-      ))}
+    <div className="flex flex-col gap-4">
+      <div className="grid gap-4 md:grid-cols-3">
+        {LIMIT_FIELDS.filter((item) => MAIN_LIMITS.includes(item.key)).map(field)}
+      </div>
+      <details open={rest.some((item) => limits[item.key] !== "")}>
+        <summary className="w-fit cursor-pointer text-muted-foreground hover:text-foreground">More limits</summary>
+        <div className="mt-3 grid gap-4 md:grid-cols-2">{rest.map(field)}</div>
+      </details>
     </div>
   );
 }

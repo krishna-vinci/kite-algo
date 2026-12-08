@@ -308,7 +308,7 @@ export function TokensPanel({ scope }: Readonly<{ scope: string | null }>) {
         ) : (
           <div className="mt-3 flex flex-col gap-3">
             <fieldset className="flex flex-col gap-1">
-              <legend className="text-xs uppercase tracking-[0.2em] text-muted-foreground/60">
+              <legend className="text-xs text-muted-foreground/60">
                 Actions
               </legend>
               {allActions.map((action) => (
@@ -330,7 +330,7 @@ export function TokensPanel({ scope }: Readonly<{ scope: string | null }>) {
               </p>
             </fieldset>
             <fieldset className="flex flex-col gap-1">
-              <legend className="text-xs uppercase tracking-[0.2em] text-muted-foreground/60">
+              <legend className="text-xs text-muted-foreground/60">
                 Modes
               </legend>
               <div className="flex flex-wrap gap-3">
@@ -561,7 +561,7 @@ export function ProducersPanel({ scope }: Readonly<{ scope: string | null }>) {
 
       {limits ? (
         <Panel tone="subtle">
-          <p className="text-xs uppercase tracking-[0.2em] text-muted-foreground/60">
+          <p className="text-xs text-muted-foreground/60">
             Sampling &amp; limits
           </p>
           <ul className="mt-2 flex flex-wrap gap-4 text-xs text-muted-foreground">
@@ -588,7 +588,7 @@ export function ProducersPanel({ scope }: Readonly<{ scope: string | null }>) {
           revoked/disabled — the operational half of the producer surface. */}
       {producerHealth.length > 0 ? (
         <Panel tone="subtle">
-          <p className="text-xs uppercase tracking-[0.2em] text-muted-foreground/60">
+          <p className="text-xs text-muted-foreground/60">
             Producer status
           </p>
           <ul className="mt-2 flex flex-col gap-1 text-xs text-muted-foreground">
@@ -743,7 +743,7 @@ function ProducerDetails({ producer, scope, onRevokeCredential, revoking }: Prod
   return (
     <div className="mt-3 grid gap-4 border-t border-border/50 pt-3 lg:grid-cols-2">
       <div className="flex flex-col gap-2">
-        <p className="text-xs uppercase tracking-[0.2em] text-muted-foreground/60">Credentials</p>
+        <p className="text-xs text-muted-foreground/60">Credentials</p>
         {credentialsQuery.isLoading ? (
           <Skeleton className="h-16 w-full rounded-lg" />
         ) : credentialsQuery.error ? (
@@ -785,7 +785,7 @@ function ProducerDetails({ producer, scope, onRevokeCredential, revoking }: Prod
       </div>
 
       <div className="flex flex-col gap-2">
-        <p className="text-xs uppercase tracking-[0.2em] text-muted-foreground/60">Recent values</p>
+        <p className="text-xs text-muted-foreground/60">Recent values</p>
         {valuesQuery.isLoading ? (
           <Skeleton className="h-16 w-full rounded-lg" />
         ) : valuesQuery.error ? (
@@ -847,7 +847,7 @@ export function PlatformHealthPanel({ scope }: Readonly<{ scope: string | null }
   return (
     <div className="flex flex-col gap-4">
       <Panel tone="subtle">
-        <p className="text-xs uppercase tracking-[0.2em] text-muted-foreground/60">
+        <p className="text-xs text-muted-foreground/60">
           Evaluation worker
         </p>
         {runtimeView.kind === "unknown" ? (
@@ -879,7 +879,7 @@ export function PlatformHealthPanel({ scope }: Readonly<{ scope: string | null }
       {runtimeView.kind === "available" ? (
         <>
           <Panel tone="subtle">
-            <p className="text-xs uppercase tracking-[0.2em] text-muted-foreground/60">
+            <p className="text-xs text-muted-foreground/60">
               Required tasks
             </p>
             {Object.keys(runtime.tasks ?? {}).length === 0 ? (
@@ -906,7 +906,7 @@ export function PlatformHealthPanel({ scope }: Readonly<{ scope: string | null }
           </Panel>
 
           <Panel tone="subtle">
-            <p className="text-xs uppercase tracking-[0.2em] text-muted-foreground/60">
+            <p className="text-xs text-muted-foreground/60">
               Freshness counters
             </p>
             <ul className="mt-2 flex flex-wrap gap-4 text-sm">
@@ -956,11 +956,9 @@ export function OperationsPage({ scope }: Readonly<{ scope: string | null }>) {
     <div className="flex flex-col gap-6 pb-8">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <p className="text-[11px] uppercase tracking-[0.28em] text-foreground/40">Alerts</p>
-          <h2 className="mt-1 text-lg font-semibold tracking-tight">Operations</h2>
-          <p className="max-w-2xl text-sm text-foreground/60">
-            Destinations, credentials and runtime health. No execution scope is introduced by
-            anything on this page.
+          <h1 className="text-xl font-semibold tracking-tight">Delivery and health</h1>
+          <p className="max-w-2xl text-sm text-muted-foreground">
+            Where alerts are sent, who may create them, and whether checking works. Nothing here can trade.
           </p>
         </div>
       </div>

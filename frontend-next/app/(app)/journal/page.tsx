@@ -1,5 +1,6 @@
 "use client";
 
+import { StrategyName } from "@/components/journal/strategy-name";
 import { useSearchParams } from "next/navigation";
 import { useQuery } from "@tanstack/react-query";
 import Link from "next/link";
@@ -108,14 +109,14 @@ function SummaryKpis({ metrics, openCount }: { metrics: AnalyticsMetrics; openCo
       <JournalKpiCard label="Total Charges">
         <PnlBadge value={-Math.abs(Number(metrics.total_charges) || 0)} showSign={false} className="text-base font-semibold" />
       </JournalKpiCard>
-      <JournalKpiCard label="Episodes">
+      <JournalKpiCard label="Trades">
         <div className="flex flex-wrap items-baseline gap-2">
           <span className="text-base font-semibold tabular-nums">
             {metrics.closed_episode_count}
           </span>
           <span className="text-xs text-muted-foreground">closed</span>
           {openCount > 0 && (
-            <Badge variant="secondary" className="text-[10px]">
+            <Badge variant="secondary" className="text-xs">
               {openCount} open
             </Badge>
           )}
@@ -134,7 +135,7 @@ function directionToneClass(direction?: string | null) {
   const normalized = String(direction ?? "").trim().toLowerCase();
   if (normalized === "long") return "bg-sky-500/10 text-sky-300";
   if (normalized === "short") return "bg-orange-500/10 text-orange-300";
-  return "bg-foreground/[0.06] text-foreground/65";
+  return "bg-foreground/[0.06] text-muted-foreground";
 }
 
 function SectionHeader({
@@ -146,10 +147,10 @@ function SectionHeader({
 }) {
   return (
     <div className="mb-2 flex items-center justify-between gap-3">
-      <h3 className="text-[11px] font-medium uppercase tracking-[0.22em] text-muted-foreground/70">
+      <h3 className="text-xs font-medium text-muted-foreground/70">
         {label}
       </h3>
-      {count ? <span className="font-mono text-[10px] text-muted-foreground/60">{count}</span> : null}
+      {count ? <span className="tabular-nums text-xs text-muted-foreground/60">{count}</span> : null}
     </div>
   );
 }
@@ -170,15 +171,12 @@ function OpenEpisodeRow({
     <div className="flex items-center justify-between gap-3 py-2 text-sm">
       <div className="min-w-0 flex-1">
         <Link href={href} className="truncate font-medium text-foreground hover:underline">
-          {episode.strategy?.display_name ?? episode.strategy?.template_key ?? "Episode"}
+          <StrategyName strategy={episode.strategy} />
         </Link>
-        <span className="ml-2 font-mono text-[10px] text-muted-foreground/40">
-          {episode.episode_id.slice(0, 8)}
-        </span>
       </div>
       <div className="flex shrink-0 items-center gap-3">
         {episode.direction && (
-          <span className={cn("rounded-sm px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-[0.12em]", directionToneClass(episode.direction))}>
+          <span className={cn("rounded-sm px-1.5 py-0.5 text-xs font-medium ", directionToneClass(episode.direction))}>
             {episode.direction}
           </span>
         )}
@@ -203,15 +201,12 @@ function EpisodeRow({
     <div className="flex items-center justify-between gap-3 py-2 text-sm">
       <div className="min-w-0 flex-1">
         <Link href={href} className="truncate font-medium text-foreground hover:underline">
-          {episode.strategy?.display_name ?? episode.strategy?.template_key ?? "Episode"}
+          <StrategyName strategy={episode.strategy} />
         </Link>
-        <span className="ml-2 font-mono text-[10px] text-muted-foreground/40">
-          {episode.episode_id.slice(0, 8)}
-        </span>
       </div>
       <div className="flex shrink-0 items-center gap-3">
         {episode.direction && (
-          <span className={cn("rounded-sm px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-[0.12em]", directionToneClass(episode.direction))}>
+          <span className={cn("rounded-sm px-1.5 py-0.5 text-xs font-medium ", directionToneClass(episode.direction))}>
             {episode.direction}
           </span>
         )}
@@ -230,19 +225,15 @@ function StrategyGroupSection({
   params: URLSearchParams;
   workspace: { env?: string; mode?: string };
 }) {
-  const strategyName =
-    group.strategy.display_name ??
-    group.strategy.template_key ??
-    group.strategy.template_id;
 
   return (
     <div className="flex flex-col gap-1">
       <div className="flex items-center justify-between gap-2 py-1.5">
         <div className="flex items-center gap-2">
-          <span className="text-[13px] font-medium text-foreground">
-            {strategyName}
+          <span className="font-medium text-foreground">
+            <StrategyName strategy={group.strategy} />
           </span>
-          <span className="font-mono text-[10px] text-muted-foreground/60">{group.episodes.length} ep</span>
+          <span className="tabular-nums text-xs text-muted-foreground/60">{group.episodes.length} {group.episodes.length === 1 ? "trade" : "trades"}</span>
         </div>
         <PnlBadge value={group.metrics.net_pnl} className="text-sm font-semibold" />
       </div>
@@ -370,10 +361,10 @@ export default function JournalDayPage() {
       {/* KPI cards */}
       <SummaryKpis metrics={metrics} openCount={summary.open_episode_count} />
 
-      {/* Open episodes */}
+      {/* Open trades */}
       {hasOpenEpisodes && (
-        <section aria-label="Open episodes">
-          <SectionHeader label="Open Episodes" count={`${open_episodes.length} active`} />
+        <section aria-label="Open trades">
+          <SectionHeader label="Open trades" count={`${open_episodes.length} active`} />
           <Card className="gap-0 py-0">
             <CardContent className="divide-y divide-border/50 px-3 py-1.5">
               {open_episodes.map((ep) => (
@@ -386,8 +377,8 @@ export default function JournalDayPage() {
 
       {/* Strategy groups with closed episodes */}
       {hasClosedEpisodes && (
-        <section aria-label="Closed episodes by strategy">
-          <SectionHeader label="Closed Episodes" count={`${metrics.closed_episode_count} closed`} />
+        <section aria-label="Closed trades by strategy">
+          <SectionHeader label="Closed trades" count={`${metrics.closed_episode_count} closed`} />
           <Card className="gap-0 py-0">
             <CardContent className="flex flex-col divide-y divide-border/50 px-3 py-1.5">
               {strategy_groups.map((group) => (

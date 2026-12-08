@@ -214,13 +214,13 @@ describe("journal v2 pages", () => {
     expect(screen.getByText(/Net P&L/i)).toBeInTheDocument();
     expect(screen.getByText(/Gross P&L/i)).toBeInTheDocument();
     expect(screen.getAllByText(/Total Charges/i).length).toBeGreaterThanOrEqual(1);
-    expect(screen.getAllByText(/Episodes/i).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText(/Trades/i).length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText(/Win Rate/i)).toBeInTheDocument();
 
     // Open episodes section
-    expect(screen.getByText(/Open Episodes/i)).toBeInTheDocument();
+    expect(screen.getByText(/Open trades/i)).toBeInTheDocument();
     // Closed episodes section
-    expect(screen.getByText(/Closed Episodes/i)).toBeInTheDocument();
+    expect(screen.getByText(/Closed trades/i)).toBeInTheDocument();
     // Cost breakdown
     expect(screen.getByText(/Cost Breakdown/i)).toBeInTheDocument();
   });
@@ -705,8 +705,8 @@ describe("journal v2 pages", () => {
     // Notes pre-populated
     expect(screen.getByDisplayValue("Initial trade note.")).toBeInTheDocument();
     // Back link — check href contains the right path segment
-    const backLink = screen.getByRole("link", { name: /← Episodes/i });
-    expect(backLink.getAttribute("href")).toContain("/journal/episodes");
+    const backLink = screen.getByRole("link", { name: /back to journal/i });
+    expect(backLink.getAttribute("href")).toContain("/journal?environment_id=");
   });
 
   it("episode detail: shows error alert when fetch fails", async () => {
@@ -724,7 +724,7 @@ describe("journal v2 pages", () => {
     );
 
     await waitFor(() =>
-      expect(screen.getByText(/Failed to load episode/i)).toBeInTheDocument(),
+      expect(screen.getByText(/could not load this trade/i)).toBeInTheDocument(),
     );
     expect(screen.getByText(/Network timeout/i)).toBeInTheDocument();
   });
@@ -744,7 +744,7 @@ describe("journal v2 pages", () => {
     );
 
     // Wait for notes textarea to appear
-    const textarea = await screen.findByRole("textbox", { name: /episode notes/i });
+    const textarea = await screen.findByRole("textbox", { name: /notes on this trade/i });
     expect(textarea).toHaveValue("Initial trade note.");
 
     const saveBtn = screen.getByRole("button", { name: /save notes/i });
@@ -766,7 +766,7 @@ describe("journal v2 pages", () => {
       </JournalWorkspaceProvider>,
     );
 
-    const textarea = await screen.findByRole("textbox", { name: /episode notes/i });
+    const textarea = await screen.findByRole("textbox", { name: /notes on this trade/i });
     fireEvent.change(textarea, { target: { value: "Updated note." } });
 
     const saveBtn = screen.getByRole("button", { name: /save notes/i });
@@ -801,7 +801,7 @@ describe("journal v2 pages", () => {
       </JournalWorkspaceProvider>,
     );
 
-    const textarea = await screen.findByRole("textbox", { name: /episode notes/i });
+    const textarea = await screen.findByRole("textbox", { name: /notes on this trade/i });
     fireEvent.change(textarea, { target: { value: "Some new content." } });
     fireEvent.click(screen.getByRole("button", { name: /save notes/i }));
 

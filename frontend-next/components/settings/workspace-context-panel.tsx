@@ -42,7 +42,7 @@ function InfoSlot({
 }) {
   return (
     <div className="rounded-xl border border-border/60 bg-background/60 p-2.5">
-      <p className="text-[9px] uppercase tracking-[0.35em] text-foreground/40">{label}</p>
+      <p className="text-xs text-dim">{label}</p>
       <p className={`mt-1 text-xs text-primary truncate ${mono ? "font-mono" : ""}`}>{value}</p>
     </div>
   );
@@ -55,7 +55,7 @@ function EnvironmentRow({ env, isActive }: { env: JournalEnvironment; isActive: 
         "flex items-start justify-between gap-3 rounded-xl border px-3 py-2.5 text-xs",
         isActive
           ? "border-primary/30 bg-primary/8 text-foreground"
-          : "border-border/60 bg-background/40 text-foreground/70",
+          : "border-border/60 bg-background/40 text-muted-foreground",
       ].join(" ")}
     >
       <div className="min-w-0 space-y-1">
@@ -63,17 +63,17 @@ function EnvironmentRow({ env, isActive }: { env: JournalEnvironment; isActive: 
           <span className="truncate font-medium text-foreground/90">{envDisplayName(env)}</span>
           <StatusBadge tone={modeTone(env.mode)}>{modeLabel(env.mode)}</StatusBadge>
           {isActive && (
-            <span className="rounded-lg border border-primary/30 px-1.5 py-0.5 text-[9px] uppercase tracking-[0.22em] text-primary/80">
+            <span className="rounded-lg border border-primary/30 px-1.5 py-0.5 text-xs text-primary/80">
               active
             </span>
           )}
         </div>
-        <div className="flex flex-wrap gap-x-4 gap-y-0.5 text-[10px] text-foreground/45">
+        <div className="flex flex-wrap gap-x-4 gap-y-0.5 text-xs text-dim">
           {env.account_scope && (
             <span className="font-mono">{env.account_scope}</span>
           )}
           {env.broker_user_id && (
-            <span>Broker: <span className="font-mono text-foreground/60">{env.broker_user_id}</span></span>
+            <span>Broker: <span className="font-mono text-muted-foreground">{env.broker_user_id}</span></span>
           )}
         </div>
       </div>
@@ -119,7 +119,7 @@ export function WorkspaceContextPanel() {
         </StatusBadge>
       }
     >
-      <p className="mb-4 max-w-3xl text-xs leading-5 text-foreground/50">
+      <p className="mb-4 max-w-3xl text-xs leading-5 text-muted-foreground">
         Read-only view of the active trading environment context. Workspace state is shared across the
         operator panel, journal, and strategy surfaces. Switch the mode toggle in the header to change
         context. Environment configuration is managed by the algo backend — no manual edits are needed here.
@@ -136,7 +136,7 @@ export function WorkspaceContextPanel() {
           ))}
         </div>
       ) : environments.length === 0 ? (
-        <div className="rounded-xl border border-dashed border-border/60 bg-background/35 p-4 text-sm text-foreground/50">
+        <div className="rounded-xl border border-dashed border-border/60 bg-background/35 p-4 text-sm text-muted-foreground">
           No trading environments detected. Start the algo backend to create environments automatically.
         </div>
       ) : (
@@ -158,13 +158,13 @@ export function WorkspaceContextPanel() {
 
           {/* Environment list */}
           <div className="space-y-2">
-            <div className="flex items-center gap-2 text-[9px] uppercase tracking-[0.3em] text-foreground/35">
+            <div className="flex items-center gap-2 text-xs text-dim">
               <Layers aria-hidden size={11} />
               <span>All environments ({environments.length})</span>
             </div>
             {liveEnvs.length > 0 && (
               <div className="space-y-1.5">
-                <div className="flex items-center gap-1.5 text-[9px] uppercase tracking-[0.25em] text-foreground/30">
+                <div className="flex items-center gap-1.5 text-xs text-dim">
                   <Globe aria-hidden size={10} />
                   <span>Live</span>
                 </div>
@@ -179,7 +179,7 @@ export function WorkspaceContextPanel() {
             )}
             {paperEnvs.length > 0 && (
               <div className="space-y-1.5">
-                <div className="flex items-center gap-1.5 text-[9px] uppercase tracking-[0.25em] text-foreground/30">
+                <div className="flex items-center gap-1.5 text-xs text-dim">
                   <Monitor aria-hidden size={10} />
                   <span>Paper / simulation</span>
                 </div>
@@ -196,10 +196,10 @@ export function WorkspaceContextPanel() {
 
           {/* Derived facts */}
           {selectedEnvironment?.broker_user_id && (
-            <div className="rounded-xl border border-border/60 bg-background/40 p-3 text-[11px] leading-5 text-foreground/55">
+            <div className="rounded-xl border border-border/60 bg-background/40 p-3 text-xs leading-5 text-muted-foreground">
               <div className="flex items-center gap-2 mb-1">
                 <Database aria-hidden size={12} className="text-primary/60" />
-                <span className="font-semibold text-foreground/70">Broker binding</span>
+                <span className="font-semibold text-muted-foreground">Broker binding</span>
               </div>
               <p>
                 Active environment is bound to broker user{" "}

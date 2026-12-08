@@ -1,5 +1,6 @@
 "use client";
 
+import { useStrategyName } from "@/components/journal/strategy-name";
 import { Badge } from "@/components/ui/badge";
 import { MetricValue } from "@/components/shared/metric-value";
 import { PnlBadge } from "@/components/shared/pnl-badge";
@@ -75,7 +76,7 @@ export function PeriodKpiGrid({ metrics }: { metrics: AnalyticsMetrics }) {
         </span>
       </JournalKpiCard>
 
-      <JournalKpiCard label="Episodes">
+      <JournalKpiCard label="Trades">
         <div className="flex flex-wrap items-baseline gap-2">
           <span className="text-base font-semibold tabular-nums">
             {metrics.closed_episode_count}
@@ -113,7 +114,7 @@ export function PeriodKpiGridExtended({ metrics }: { metrics: AnalyticsMetrics }
         </span>
       </JournalKpiCard>
 
-      <JournalKpiCard label="Episodes">
+      <JournalKpiCard label="Trades">
         <span className="text-base font-semibold tabular-nums">
           {metrics.closed_episode_count}
         </span>
@@ -146,6 +147,7 @@ export function StrategySummaryTable({
     episode_count: number;
   }>;
 }) {
+  const nameOf = useStrategyName();
   if (strategies.length === 0) {
     return (
       <p className="py-4 text-center text-xs text-muted-foreground">
@@ -160,7 +162,7 @@ export function StrategySummaryTable({
         <thead>
           <tr className="border-b border-border">
             <th className="pb-2 pr-4 text-left font-medium text-muted-foreground">Strategy</th>
-            <th className="pb-2 pr-4 text-right font-medium text-muted-foreground">Episodes</th>
+            <th className="pb-2 pr-4 text-right font-medium text-muted-foreground">Trades</th>
             <th className="pb-2 pr-4 text-right font-medium text-muted-foreground">Win Rate</th>
             <th className="pb-2 pr-4 text-right font-medium text-muted-foreground">Net P&L</th>
             <th className="pb-2 text-right font-medium text-muted-foreground">Charges</th>
@@ -168,10 +170,7 @@ export function StrategySummaryTable({
         </thead>
         <tbody>
           {strategies.map((item) => {
-            const name =
-              item.strategy.display_name ??
-              item.strategy.template_key ??
-              item.strategy.template_id;
+            const name = nameOf(item.strategy);
             return (
               <tr
                 key={item.strategy.template_id}

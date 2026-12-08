@@ -1,5 +1,6 @@
 "use client";
 
+import { StrategyName } from "@/components/journal/strategy-name";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { useQuery } from "@tanstack/react-query";
@@ -68,10 +69,10 @@ function StrategyTable({
   return (
     <div className="overflow-hidden rounded-xl border border-border/60">
       <table className="w-full text-left text-sm">
-        <thead className="bg-muted/30 text-[10px] uppercase tracking-[0.28em] text-muted-foreground">
+        <thead className="bg-muted/30 text-xs text-muted-foreground">
           <tr>
             <th className="px-3 py-2 font-medium">Strategy</th>
-            <th className="px-3 py-2 text-right font-medium">Episodes</th>
+            <th className="px-3 py-2 text-right font-medium">Trades</th>
             <th className="px-3 py-2 text-right font-medium">Net P&amp;L</th>
             <th className="px-3 py-2 text-right font-medium">Win Rate</th>
             <th className="px-3 py-2 text-right font-medium">PF</th>
@@ -91,9 +92,9 @@ function StrategyTable({
                   className="group flex items-center gap-1.5"
                 >
                   <span className="text-sm font-medium text-foreground/90 underline-offset-2 group-hover:underline">
-                    {s.strategy.display_name ?? s.strategy.template_key ?? s.strategy.template_id}
+                    <StrategyName strategy={s.strategy} />
                   </span>
-                  <span className="text-[10px] uppercase tracking-[0.2em] text-muted-foreground">
+                  <span className="text-xs text-muted-foreground">
                     {s.strategy.strategy_family?.replace(/_/g, " ")}
                   </span>
                 </Link>
@@ -124,7 +125,7 @@ function StrategyTable({
           ))}
         </tbody>
       </table>
-      <div className="border-t border-border/60 bg-background/40 px-3 py-2 text-[10px] text-muted-foreground">
+      <div className="border-t border-border/60 bg-background/40 px-3 py-2 text-xs text-muted-foreground">
         Strategy rows link to detailed analytics while preserving current period and workspace context.
       </div>
     </div>
@@ -140,17 +141,17 @@ function StrategyCallout({
   item: AnalyticsStrategySummaryItem | null;
   tone: "positive" | "negative";
 }) {
-  const title = item ? item.strategy.display_name ?? item.strategy.template_key ?? item.strategy.template_id : "—";
+  const title = item ? <StrategyName strategy={item.strategy} /> : "None";
   const pnl = item ? item.metrics.net_pnl : null;
   return (
     <div className={tone === "positive" ? "rounded-xl border border-emerald-400/20 bg-emerald-400/5 p-4" : "rounded-xl border border-rose-400/20 bg-rose-400/5 p-4"}>
-      <p className="text-[10px] uppercase tracking-[0.24em] text-muted-foreground">{label}</p>
+      <p className="text-xs text-muted-foreground">{label}</p>
       <div className="mt-2 flex items-end justify-between gap-3">
         <div>
           <p className="text-sm font-medium text-foreground/90">{title}</p>
           {item ? (
             <p className="mt-1 text-xs text-muted-foreground">
-              {item.metrics.closed_episode_count} episodes · {item.metrics.win_rate !== null ? `${Number(item.metrics.win_rate).toFixed(1)}%` : "—"} win rate
+              {item.metrics.closed_episode_count} trades · {item.metrics.win_rate !== null ? `${Number(item.metrics.win_rate).toFixed(1)}%` : "—"} win rate
             </p>
           ) : null}
         </div>
@@ -252,11 +253,11 @@ export default function JournalAnalyticsDashboardPage() {
 
       <div className="grid gap-3 md:grid-cols-3">
         <div className="rounded-xl border border-border/60 bg-background/40 p-4">
-          <p className="mb-1 text-[10px] uppercase tracking-[0.28em] text-muted-foreground">Gross P&L</p>
+          <p className="mb-1 text-xs text-muted-foreground">Gross P&L</p>
           <p className="text-lg font-semibold tabular-nums">{fmtCcy(m.gross_pnl)}</p>
         </div>
         <div className="rounded-xl border border-border/60 bg-background/40 p-4">
-          <p className="mb-1 text-[10px] uppercase tracking-[0.28em] text-muted-foreground">Total Charges</p>
+          <p className="mb-1 text-xs text-muted-foreground">Total Charges</p>
           <p className="text-lg font-semibold tabular-nums text-[var(--red)]">{fmtCcy(m.total_charges)}</p>
           {m.cost_ratio !== null && (
             <p className="mt-0.5 text-xs text-muted-foreground">
@@ -265,7 +266,7 @@ export default function JournalAnalyticsDashboardPage() {
           )}
         </div>
         <div className="rounded-xl border border-border/60 bg-background/40 p-4">
-          <p className="mb-1 text-[10px] uppercase tracking-[0.28em] text-muted-foreground">Avg Win / Loss</p>
+          <p className="mb-1 text-xs text-muted-foreground">Avg Win / Loss</p>
           <div className="flex items-baseline gap-2">
             <span className="text-sm font-semibold tabular-nums text-[var(--green)]">
               {fmtCcy(m.average_win)}
@@ -282,7 +283,7 @@ export default function JournalAnalyticsDashboardPage() {
       </div>
 
       <div>
-        <h3 className="mb-3 text-sm font-medium text-foreground/70">
+        <h3 className="mb-3 text-sm font-medium text-muted-foreground">
           Strategy Breakdown{" "}
           <span className="text-xs text-muted-foreground">
             ({data.strategies.length} {data.strategies.length === 1 ? "strategy" : "strategies"})
@@ -296,7 +297,7 @@ export default function JournalAnalyticsDashboardPage() {
         />
       </div>
 
-      <div className="rounded-xl border border-border/60 bg-background/40 px-3 py-2 text-[10px] text-muted-foreground">
+      <div className="rounded-xl border border-border/60 bg-background/40 px-3 py-2 text-xs text-muted-foreground">
         Analytics mode uses the period control in Journal header. Equity and Costs subviews share the same environment and period context.
       </div>
     </div>

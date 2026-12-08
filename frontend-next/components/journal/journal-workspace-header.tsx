@@ -27,7 +27,7 @@ export function JournalWorkspaceHeader({ period, setPeriod }: JournalWorkspaceHe
               type="button"
               role="tab"
               aria-selected={active}
-              className={`rounded-full border px-3 py-1.5 text-[11px] font-medium uppercase tracking-[0.24em] transition-colors ${active ? "border-primary/40 bg-primary/10 text-primary" : "border-border/70 bg-background/60 text-foreground/70 hover:border-primary/25 hover:text-foreground"}`}
+              className={`rounded-full border px-3 py-1.5 text-xs font-medium transition-colors ${active ? "border-primary/40 bg-primary/10 text-primary" : "border-border/70 bg-background/60 text-muted-foreground hover:border-primary/25 hover:text-foreground"}`}
               onClick={() => setSelectedMode(mode)}
             >
               {mode}

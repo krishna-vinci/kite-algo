@@ -59,9 +59,9 @@ export function authorizationModeLabel(mode: string | null | undefined): string 
 export function authorizationModeExplanation(mode: string | null | undefined): string {
   switch (String(mode ?? "").trim()) {
     case APPROVAL_BASED:
-      return "Every trade this strategy proposes waits for your decision.";
+      return "Every trade waits until you approve it.";
     case AUTONOMOUS:
-      return "Trades the strategy proposes are placed automatically, but only inside an authorization you issue for the exact version, account, environment and limits, and only until you revoke it.";
+      return "It trades without asking, but only inside the limits you approve below. New code or new limits need your approval again.";
     default:
       return "This deployment did not report an authorization mode for the strategy.";
   }
@@ -90,6 +90,16 @@ const PERMISSION_PURPOSES: Record<PermissionKey, string> = {
   trade: "Submit trade proposals for admission and your approval. It never places an order on its own.",
   notify: "Publish run notifications through the configured channels.",
 };
+
+/** The version's saved permissions, wherever this server version nests them. */
+export function versionCapabilities(
+  version: { capabilities_snapshot?: Record<string, unknown> } | undefined,
+): Record<PermissionKey, boolean> {
+  const snapshot = version?.capabilities_snapshot ?? {};
+  const nested = snapshot.capabilities;
+  const source = (nested && typeof nested === "object" ? nested : snapshot) as Record<string, unknown>;
+  return { data: source.data === true, trade: source.trade === true, notify: source.notify === true };
+}
 
 export function permissionLabel(key: string): string {
   return PERMISSION_LABELS[key as PermissionKey] ?? key;

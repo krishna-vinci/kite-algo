@@ -175,7 +175,7 @@ export function OptionsDataPanel() {
   if (settingsQuery.isLoading) {
     return (
       <Panel eyebrow="options data" title="Options data">
-        <p className="text-sm text-foreground/55">Loading options settings…</p>
+        <p className="text-sm text-muted-foreground">Loading options settings…</p>
       </Panel>
     );
   }
@@ -200,17 +200,17 @@ export function OptionsDataPanel() {
       <div className="grid gap-4 xl:grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)]">
         <div className="space-y-4 rounded-xl border border-border/70 bg-background/45 p-4">
           <div>
-            <p className="text-xs font-semibold uppercase tracking-[0.16em] text-foreground/55">Last updated</p>
-            <p className="mt-1 text-sm text-foreground/70">
+            <p className="text-xs font-semibold text-muted-foreground">Last updated</p>
+            <p className="mt-1 text-sm text-muted-foreground">
               {formatDate(data.updated_at)}
               {data.updated_by ? ` by ${data.updated_by}` : ""}
             </p>
           </div>
           <div>
-            <p className="text-xs font-semibold uppercase tracking-[0.16em] text-foreground/55">
+            <p className="text-xs font-semibold text-muted-foreground">
               What &ldquo;always-on&rdquo; means
             </p>
-            <p className="mt-1 text-sm leading-6 text-foreground/60">
+            <p className="mt-1 text-sm leading-6 text-muted-foreground">
               Always-on underlyings keep their option chain running continuously. Others start on demand
               when a strategy, the Options page, or protection needs them, and stop again after the idle
               timeout below.
@@ -220,10 +220,10 @@ export function OptionsDataPanel() {
 
         <div className="space-y-4 rounded-xl border border-border/70 bg-background/45 p-4">
           <div>
-            <p className="text-xs font-semibold uppercase tracking-[0.16em] text-foreground/55">
+            <p className="text-xs font-semibold text-muted-foreground">
               Always-on underlyings (max {MAX_ALWAYS_ON})
             </p>
-            <p className="mt-1 text-xs text-foreground/55">
+            <p className="mt-1 text-xs text-muted-foreground">
               {draft.alwaysOn.length === 0
                 ? "On-demand only: no chain runs until a strategy, the Options page or protection needs one."
                 : "Leave all unchecked to run every chain on demand only."}
@@ -245,12 +245,12 @@ export function OptionsDataPanel() {
                 </label>
               ))}
             </div>
-            <p className="mt-1 text-[11px] text-foreground/45">
+            <p className="mt-1 text-xs text-dim">
               Others start on demand when a strategy, the Options page, or protection needs them.
             </p>
           </div>
 
-          <label className="grid gap-1.5 text-xs text-foreground/55" htmlFor="options-cadence">
+          <label className="grid gap-1.5 text-xs text-muted-foreground" htmlFor="options-cadence">
             Chain refresh (seconds)
             <input
               id="options-cadence"
@@ -263,7 +263,7 @@ export function OptionsDataPanel() {
               className="rounded-xl border border-border/70 bg-background/70 px-3 py-2 text-sm text-foreground outline-none transition-colors focus:border-primary/45"
             />
           </label>
-          <p className="text-[11px] text-foreground/45">
+          <p className="text-xs text-dim">
             Default 5s. Index and premium stop levels do not depend on this.
           </p>
 
@@ -277,7 +277,7 @@ export function OptionsDataPanel() {
           </label>
 
           {draft.tickDriven && (
-            <label className="grid gap-1.5 text-xs text-foreground/55" htmlFor="options-min-interval">
+            <label className="grid gap-1.5 text-xs text-muted-foreground" htmlFor="options-min-interval">
               Min interval between tick-driven updates (seconds)
               <input
                 id="options-min-interval"
@@ -292,7 +292,7 @@ export function OptionsDataPanel() {
             </label>
           )}
 
-          <label className="grid gap-1.5 text-xs text-foreground/55" htmlFor="options-idle-stop">
+          <label className="grid gap-1.5 text-xs text-muted-foreground" htmlFor="options-idle-stop">
             Stop idle on-demand chains after (minutes)
             <input
               id="options-idle-stop"
@@ -305,9 +305,9 @@ export function OptionsDataPanel() {
               className="rounded-xl border border-border/70 bg-background/70 px-3 py-2 text-sm text-foreground outline-none transition-colors focus:border-primary/45"
             />
           </label>
-          <p className="text-[11px] text-foreground/45">0 keeps on-demand chains running until market close.</p>
+          <p className="text-xs text-dim">0 keeps on-demand chains running until market close.</p>
 
-          <label className="grid gap-1.5 text-xs text-foreground/55" htmlFor="options-data-reason">
+          <label className="grid gap-1.5 text-xs text-muted-foreground" htmlFor="options-data-reason">
             Reason for this change (optional)
             <textarea
               id="options-data-reason"
@@ -325,7 +325,7 @@ export function OptionsDataPanel() {
             type="button"
             onClick={() => void save()}
             disabled={!dirty || Boolean(validationError) || updateMutation.isPending}
-            className="inline-flex items-center justify-center rounded-xl border border-primary/40 bg-primary/10 px-3 py-2 text-xs font-semibold uppercase tracking-[0.16em] text-primary transition-colors hover:bg-primary/20 disabled:cursor-not-allowed disabled:opacity-40"
+            className="inline-flex items-center justify-center rounded-xl border border-primary/40 bg-primary/10 px-3 py-2 text-xs font-semibold text-primary transition-colors hover:bg-primary/20 disabled:cursor-not-allowed disabled:opacity-40"
           >
             {updateMutation.isPending ? "Saving…" : "Save options data settings"}
           </button>
@@ -333,10 +333,10 @@ export function OptionsDataPanel() {
       </div>
 
       <div className="mt-4">
-        <p className="text-xs font-semibold uppercase tracking-[0.16em] text-foreground/55">Sessions</p>
+        <p className="text-xs font-semibold text-muted-foreground">Sessions</p>
         <div className="mt-2 overflow-auto rounded-xl border border-border/60">
-          <table className="w-full text-left text-[11px]">
-            <thead className="bg-background/60 text-[9px] uppercase tracking-[0.2em] text-foreground/40">
+          <table className="w-full text-left text-xs">
+            <thead className="bg-background/60 text-xs text-dim">
               <tr>
                 <th className="px-3 py-2 font-medium">Underlying</th>
                 <th className="px-3 py-2 font-medium">Running</th>
@@ -356,16 +356,16 @@ export function OptionsDataPanel() {
                       {session.running ? "running" : "stopped"}
                     </StatusBadge>
                   </td>
-                  <td className="px-3 py-2 text-foreground/70">{session.always_on ? "Yes" : "No"}</td>
-                  <td className="px-3 py-2 text-foreground/70">{session.reasons?.join(", ") || "—"}</td>
-                  <td className="px-3 py-2 font-mono text-foreground/60">{formatAge(session.last_used_age_s)}</td>
-                  <td className="px-3 py-2 font-mono text-foreground/60">{formatAge(session.updated_age_s)}</td>
-                  <td className="px-3 py-2 text-right font-mono text-foreground/60">{session.desired_tokens}</td>
+                  <td className="px-3 py-2 text-muted-foreground">{session.always_on ? "Yes" : "No"}</td>
+                  <td className="px-3 py-2 text-muted-foreground">{session.reasons?.join(", ") || "—"}</td>
+                  <td className="px-3 py-2 font-mono text-muted-foreground">{formatAge(session.last_used_age_s)}</td>
+                  <td className="px-3 py-2 font-mono text-muted-foreground">{formatAge(session.updated_age_s)}</td>
+                  <td className="px-3 py-2 text-right font-mono text-muted-foreground">{session.desired_tokens}</td>
                 </tr>
               ))}
               {data.sessions.length === 0 && (
                 <tr>
-                  <td colSpan={7} className="px-3 py-4 text-center text-foreground/40">
+                  <td colSpan={7} className="px-3 py-4 text-center text-dim">
                     No sessions running.
                   </td>
                 </tr>
