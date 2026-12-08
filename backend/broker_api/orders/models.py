@@ -4,6 +4,10 @@ from enum import Enum
 from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator, field_validator
+
+from backend.broker_api.core.timestamps import parse_kite_timestamp
+
+
 class Exchange(str, Enum):
     NSE = "NSE"
     BSE = "BSE"
@@ -485,8 +489,10 @@ class PostbackPayload(BaseModel):
     guid: Optional[str] = None
     
     def get_event_timestamp(self) -> datetime:
-        """Parse order_timestamp string to datetime object"""
-        return datetime.strptime(self.order_timestamp, "%Y-%m-%d %H:%M:%S")
+        timestamp = parse_kite_timestamp(self.order_timestamp)
+        if timestamp is None:
+            raise ValueError("Invalid order_timestamp")
+        return timestamp
 
 class OrderEventResponse(BaseModel):
     """Response model for a stored order event"""

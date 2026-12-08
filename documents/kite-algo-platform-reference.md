@@ -243,6 +243,14 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     broker-reported fills are applied. A claim's accounted quantity counts only applied trades.
     Pending claims become unknown when the writer takes ownership. Missing orders leave unknown claims open
     (`backend/app/bootstrap.py`, `backend/broker_api/orders/order_runtime.py`).
+  - Python Kite REST orders supply naive IST datetimes for `order_timestamp` and `exchange_timestamp`, and
+    normally a naive IST string for `exchange_update_timestamp`. REST `order_trades()` and account-wide
+    `trades()` use the same SDK formatter, including for `fill_timestamp`. REST and postback ingestion
+    assign IST only when the broker omits the offset. The Go WebSocket client parses Kite's local time in
+    Asia/Kolkata before Redis sends RFC3339 with an offset. Python preserves that instant and ignores Go's zero
+    timestamp. The order ledger, canonical event store and account trade importer persist the resulting instant
+    (`backend/broker_api/core/timestamps.py`, `backend/broker_api/orders/{order_runtime,market_runtime_client,models}.py`,
+    `backend/strategies/account_truth.py`).
   - The owner can list open claims at `GET /api/platform/write-claims` and resolve an unknown write or a short
     autoslice at `POST /api/platform/write-claims/{claim_id}/resolve`. Resolution checks a fresh same-account
     snapshot and records the reason and evidence atomically with the change. Old claims appear in the alert-only
@@ -835,9 +843,15 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 - **Journal and analytics: EXISTS.** Daily, weekly and monthly journal; episodes with notes; analytics for
   summary, strategy, equity, costs and paper-vs-live; the live journal projector (`backend/journaling`,
   `api/routers/{journal,analytics}.py`). Hosted strategies: paper and live fills land on a journal run keyed by
-  the strategy run; execution-request decisions (raised, auto-queued/refused, owner approve/reject) and
-  protection exits are appended as decision events on that run (`backend/strategies/journal_bridge.py`). Journal
-  rules are not enforced by admission (they carry no machine-checkable condition).
+  the strategy run. Episodes for a bound strategy follow its fills by instrument and product across runs and
+  trading days. An episode closes at the fill that brings the net quantity to zero. The existing maintenance
+  cycle repairs projected episodes from the fill ledger, including timestamps and prior splits. Empty superseded
+  episodes retain their IDs and notes. Live ownership uses the same order links and run bindings as the owner
+  trade view, and the Journal retains its existing charge calculation
+  (`backend/journaling/{live_projector,runtime}.py`, `backend/journaling/repositories/episodes.py`).
+  Execution-request decisions and protection exits are attached to their originating runs
+  (`backend/strategies/journal_bridge.py`). Journal rules are not enforced by admission (they carry no
+  machine-checkable condition).
 - **Paper runtime: EXISTS.** Fills, margin and charge heuristics, and account reset/upsert
   (`/api/system/paper/accounts/...`).
 - **Algo runtime: PARTIAL.** `backend/algo_runtime` is an in-process, tick- and candle-driven kernel with a
@@ -881,8 +895,12 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
   - `GET /api/platform/strategies`: one row per strategy plus recent runs.
   - `GET /api/platform/strategies/{id}/trades`: the fills behind one strategy's book.
   - A strategy's result is reported only when its fills add up to its book. Otherwise it is `null` ("Not known").
-- Live rows in `order_trade_fills` hold Kite's IST clock labelled as UTC. The trades route corrects this; the journal
-  does not, and it also leaves finished trades open.
+- Migration `20261209_000063` corrects live fill times when the raw timestamp matches the old UTC-labelled
+  clock and the as-of catalog identity stays the same. It stashes the original timestamp in that row's payload
+  for downgrade. Owner trades, daily loss and the Journal consume the stored instant. Daily loss derives the IST
+  session date from that instant, including evening MCX trades. Settlement checks accounted quantities. The
+  performance endpoints and exports have no separate live-fill timezone adjustment
+  (`backend/strategies/{attribution,daily_loss,settlement}.py`, `backend/platform/owner_views.py`).
 - `/trading` and `/custom-display` redirect to `/strategies`. `/paper` redirects to `/strategies?mode=paper`.
 - **No manual order entry.**
 

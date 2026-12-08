@@ -64,6 +64,10 @@ class JournalRuntimeWorker:
 
         last_run_refresh = self._parse_dt(cursor.get("last_run_refresh_at"))
         if last_run_refresh is None or now - last_run_refresh >= self.run_refresh_interval:
+            from .live_projector import LiveJournalProjector
+
+            projector = LiveJournalProjector(repository=self.service.repository, journal_service=self.service)
+            projector.project()
             result["run_results"] = self.service.refresh_recent_run_metrics(limit=self.run_refresh_limit)
             cursor["last_run_refresh_at"] = now.isoformat()
             result["runs_refreshed"] = True

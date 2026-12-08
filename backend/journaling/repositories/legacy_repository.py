@@ -38,6 +38,7 @@ from backend.journaling.models import (
     JournalSourceLink,
     JournalTimelineEvent,
     ProjectionState,
+    StrategyFamily,
 )
 from backend.journaling.v2.environment import resolve_environment_key
 
@@ -584,6 +585,7 @@ class JournalRepository:
                         FROM public.journal_execution_facts jef
                         WHERE jef.source_type IN ('live_fill', 'broker_import')
                           AND jef.source_fact_key = otf.account_id || ':' || otf.trade_id
+                          AND jef.environment_id IS NOT NULL
                     )
                     ORDER BY otf.fill_timestamp ASC, otf.trade_id ASC
                     LIMIT :limit
@@ -591,7 +593,16 @@ class JournalRepository:
                 ),
                 {"limit": max(1, int(batch_size))},
             ).mappings().all()
-            return [_row_mapping(row) for row in rows]
+            from backend.strategies.attribution import SqlAttributionStore
+
+            store = SqlAttributionStore(self.session_factory)
+            owners = {}
+            for account in {row["account_id"] for row in rows}:
+                owners[account], _ = store.resolve_owned_orders(account_id=account, db=db)
+            return [
+                {**row, "owner_run_id": owners[row["account_id"]].get(row["order_id"])}
+                for row in rows
+            ]
         finally:
             db.close()
 
@@ -683,6 +694,9 @@ class JournalRepository:
             if existing_link:
                 run_id = str(existing_link[0])
             else:
+                family = intent.get("strategy_family")
+                if family not in {item.value for item in StrategyFamily}:
+                    family = StrategyFamily.DISCRETIONARY.value
                 created = db.execute(
                     text(
                         """
@@ -715,7 +729,7 @@ class JournalRepository:
                         """
                     ),
                     {
-                        "strategy_family": intent.get("strategy_family") or "discretionary_strategy",
+                        "strategy_family": family,
                         "strategy_name": intent.get("strategy_name") or strategy_run_id,
                         "entry_surface": intent.get("entry_surface") or "live_order",
                         "execution_mode": intent.get("execution_mode") or "live",
@@ -2698,6 +2712,7 @@ class JournalRepository:
                     WHERE (:environment_id IS NULL OR environment_id = CAST(:environment_id AS uuid))
                       AND (:execution_context_id IS NULL OR execution_context_id = CAST(:execution_context_id AS uuid))
                       AND (:status IS NULL OR status = :status)
+                      AND NOT (metadata_json ? 'superseded_by')
                     ORDER BY opened_at DESC, episode_seq DESC
                     LIMIT :limit
                     OFFSET :offset
