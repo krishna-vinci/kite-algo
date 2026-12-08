@@ -356,7 +356,7 @@ class RefusalTests(WeightsCompilerTestCase):
         )
         # 7 shares each at 100 is 1400 of buys against a 1000 allocation.
         self.assertTrue(compilation.refused)
-        self.assertEqual(compilation.refusal_reason, "GROSS_NOTIONAL_EXCEEDED")
+        self.assertEqual(compilation.refusal_reason, "ALLOCATION_EXCEEDED")
         self.assertEqual(compilation.gross_cash_reservation_inr, 1400.0)
 
     def test_a_small_allocation_scales_the_target_instead_of_refusing(self):
@@ -370,40 +370,6 @@ class RefusalTests(WeightsCompilerTestCase):
         # 0.5 x 1000 / 100 = 5 shares, funded entirely within the allocation.
         self.assertEqual(compilation.legs[0]["target_quantity"], 5)
         self.assertEqual(compilation.gross_cash_reservation_inr, 500.0)
-
-    def test_instrument_notional_axis_refuses(self):
-        self.instrument("RELIANCE")
-        with self.factory() as session:
-            session.execute(
-                text(
-                    "INSERT INTO strategy_admission_policies "
-                    "(strategy_id, account_id, allocation_inr, per_instrument_notional_inr, "
-                    " updated_by) VALUES ('stg-A', 'kite:A', 1000000, 1000, 'app:o')"
-                )
-            )
-            session.commit()
-        compilation = self.compiler.compile(
-            self.plan([self.leg("RELIANCE", 0.5, 100.0)]), execution_environment="paper"
-        )
-        self.assertEqual(compilation.refusal_reason, "INSTRUMENT_NOTIONAL_EXCEEDED")
-
-    def test_max_open_instruments_axis_refuses(self):
-        self.instrument("RELIANCE")
-        self.instrument("INFY")
-        with self.factory() as session:
-            session.execute(
-                text(
-                    "INSERT INTO strategy_admission_policies "
-                    "(strategy_id, account_id, allocation_inr, max_open_instruments, updated_by) "
-                    "VALUES ('stg-A', 'kite:A', 1000000, 1, 'app:o')"
-                )
-            )
-            session.commit()
-        compilation = self.compiler.compile(
-            self.plan([self.leg("RELIANCE", 0.3, 100.0), self.leg("INFY", 0.3, 100.0)]),
-            execution_environment="paper",
-        )
-        self.assertEqual(compilation.refusal_reason, "MAX_OPEN_INSTRUMENTS_EXCEEDED")
 
     def test_a_flat_no_op_plan_is_not_refused(self):
         self.instrument("RELIANCE")

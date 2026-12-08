@@ -483,11 +483,13 @@ class ScheduleScheduler:
         cannot prove the previous decision finished must not start the next one.
         """
         from backend.strategies.attribution_models import (
+            LivePlanSubmission,
             StrategyPlan,
             StrategyProposal,
             StrategyReservation,
         )
-        from backend.strategies.models import StrategyJob
+        from backend.strategies.live_states import LIVE_UNRESOLVED_STATES
+        from backend.strategies.models import HostedExecutionRequest, StrategyJob
 
         try:
             with self.session_factory() as session:
@@ -497,6 +499,13 @@ class ScheduleScheduler:
                         StrategyReservation.status,
                         StrategyJob.status,
                         StrategyJob.reconciled_at,
+                        HostedExecutionRequest.status,
+                        HostedExecutionRequest.reservation_id,
+                        select(LivePlanSubmission.submission_id)
+                        .where(
+                            LivePlanSubmission.plan_id == StrategyPlan.plan_id,
+                            LivePlanSubmission.state.in_(sorted(LIVE_UNRESOLVED_STATES)),
+                        ).exists(),
                     )
                     .select_from(StrategyScheduleOccurrence)
                     .outerjoin(
@@ -510,6 +519,7 @@ class ScheduleScheduler:
                     )
                     .outerjoin(StrategyPlan, StrategyPlan.proposal_id == StrategyProposal.proposal_id)
                     .outerjoin(StrategyReservation, StrategyReservation.plan_id == StrategyPlan.plan_id)
+                    .outerjoin(HostedExecutionRequest, HostedExecutionRequest.plan_id == StrategyPlan.plan_id)
                     .outerjoin(
                         StrategyJob,
                         StrategyJob.occurrence_key == StrategyScheduleOccurrence.occurrence_key,
@@ -523,29 +533,24 @@ class ScheduleScheduler:
                 ).all()
         except SQLAlchemyError:
             return True
-        for proposal_status, reservation_status, job_status, reconciled_at in rows:
-            proposal_status = str(proposal_status or "")
-            reservation_status = str(reservation_status or "")
-            if not proposal_status:
-                # Fired, and the child has not produced an envelope yet. The job
-                # is the authoritative evidence of whether that attempt is live.
-                if job_status is None:
-                    # No envelope and no job: the record is incomplete, and an
-                    # incomplete record is not proof that the work finished.
+        for proposal, reservation, job, reconciled_at, request, request_reservation, unresolved_send in rows:
+            ended = job in QUIET_JOB_STATUSES or (job == "recovery_required" and reconciled_at is not None)
+            if not proposal:
+                if not ended:
                     return True
-                if str(job_status) in QUIET_JOB_STATUSES:
-                    continue
-                if str(job_status) == "recovery_required" and reconciled_at is not None:
-                    # Explicitly reconciled: the operator declared this attempt
-                    # over, so it no longer blocks the next decision.
-                    continue
-                return True
-            if proposal_status == "refused":
                 continue
-            if reservation_status in UNRESOLVED_RESERVATION_STATUSES:
+            if proposal == "refused":
+                continue
+            if (
+                unresolved_send or request in ("dispatching", "dispatch_unresolved")
+                or reservation in UNRESOLVED_RESERVATION_STATUSES
+            ):
                 return True
-            if proposal_status == "validated" and not reservation_status:
-                return True
+            if proposal == "validated" and not reservation:
+                if request in ("refused", "rejected") and not request_reservation:
+                    continue
+                if request is not None or not ended:
+                    return True
         return False
 
     # -- the tick -----------------------------------------------------------

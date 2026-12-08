@@ -84,11 +84,12 @@ def main(ctx):
         say("no order: the strategy's own position is not known or an order is pending")
         return 1
     candles = []
-    if params.get("signal", "trend") == "trend":
+    target = target_quantity(params, held, quantity, today, candles)
+    if target is None:
         index = str(params.get("index") or "NSE:NIFTY 50")
         history = ctx.client.get_historical_candles(index, timeframe="day", lookback_days=600, passthrough=True)
         candles = history.get("candles") or []
-    target = target_quantity(params, held, quantity, today, candles)
+        target = target_quantity(params, held, quantity, today, candles)
     if target is None:
         say("no order: the index history is missing or old")
         return 0
@@ -99,11 +100,11 @@ def main(ctx):
     coordinate = f"NSE:{symbol}"
     resolved = ctx.client.resolve_ticker(coordinate)
     instrument = dict(resolved.get("instrument") or resolved)
-    quotes = ctx.client.get_quotes([coordinate], mode="quote")
+    quotes = ctx.client.get_quotes([coordinate], mode="quote") if target > held else {}
     rows = quotes.get("quotes") or quotes.get("data") or []
     price = next((row.get("last_price") or row.get("ltp") for row in rows
                   if str(row.get("tradingsymbol") or row.get("symbol") or "").split(":")[-1].upper() == symbol), None)
-    if str(instrument.get("tradingsymbol") or "").upper() != symbol or not price:
+    if str(instrument.get("tradingsymbol") or "").upper() != symbol or (target > held and not price):
         say("no order: the instrument or its price is unavailable")
         return 0
 
@@ -125,7 +126,7 @@ def main(ctx):
                 "tradingsymbol": symbol,
                 "product": "CNC",
                 "target_quantity": target,
-                "reference_price": float(price),
+                "reference_price": float(price) if price else None,
             },
         },
         idempotency_key=key,

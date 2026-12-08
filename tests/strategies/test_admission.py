@@ -565,7 +565,7 @@ class AllocationTests(AdmissionTestCase):
         # A removal (held 10 -> target 0) releases no cash in admission: the sell
         # contributes zero incremental funding, and the buys that depend on it
         # must fund themselves.
-        self.policy(allocation_inr=1000.0)
+        self.policy(allocation_inr=1100.0)
         self.book(10)
         removal = self.plan(leg={**self._leg(), "signed_quantity": 0})
         verdict = self.service.evaluate(removal, now=NOW, margin_evidence=self.margin())
@@ -574,7 +574,7 @@ class AllocationTests(AdmissionTestCase):
         # And an unfilled sale never becomes headroom for a replacement buy.
         self.reserve(1000.0, status="active", plan_id="plan-a")
         replacement = self.service.evaluate(
-            self.plan(leg={**self._leg(), "instrument_id": "inst-REL", "signed_quantity": 10}),
+            self.plan(leg={**self._leg(), "instrument_id": "inst-REL", "signed_quantity": 11}),
             now=NOW,
             margin_evidence=self.margin(),
         )
@@ -670,60 +670,7 @@ class AllocationTests(AdmissionTestCase):
         self.assertGreater(verdict.detail["pre_plan_projected_inr"], 1000.0)
 
 
-class OptionalAxisTests(AdmissionTestCase):
-    def test_null_axes_are_skipped(self):
-        """NULL means not enforced, and it is distinguishable from a limit of 0."""
-        # First prove these axes WOULD refuse if configured...
-        strict = self.policy(
-            allocation_inr=100000.0,
-            per_instrument_notional_inr=500.0,
-            gross_notional_inr=500.0,
-            max_open_instruments=0,
-            admissions_per_window=1,
-            admission_window_seconds=60,
-        )
-        refused = self.service.evaluate(self.plan(), now=NOW, margin_evidence=self.margin())
-        self.assertFalse(refused.admitted)
-        self.assertEqual(refused.refusal_reason, "INSTRUMENT_NOTIONAL_EXCEEDED")
-        self.assertEqual(strict["per_instrument_notional_inr"], 500.0)
-
-        # ...then the same plan with every optional axis NULL is admitted, with no
-        # evidence gathered for them at all.
-        self.policy(allocation_inr=100000.0)
-        self.book(10)
-        verdict = self.service.evaluate(self.plan(), now=NOW, margin_evidence=self.margin())
-        self.assertTrue(verdict.admitted, verdict.detail)
-
-        # And a configured limit of zero still refuses, so NULL and 0 differ.
-        self.policy(allocation_inr=100000.0, max_open_instruments=0)
-        zero_limit = self.service.evaluate(self.plan(), now=NOW, margin_evidence=self.margin())
-        self.assertEqual(zero_limit.refusal_reason, "MAX_OPEN_INSTRUMENTS_EXCEEDED")
-
-    def test_per_instrument_notional_axis(self):
-        self.policy(allocation_inr=100000.0, per_instrument_notional_inr=500.0)
-        verdict = self.service.evaluate(self.plan(), now=NOW, margin_evidence=self.margin())
-        self.assertEqual(verdict.refusal_reason, "INSTRUMENT_NOTIONAL_EXCEEDED")
-        self.assertEqual(verdict.detail["worst_leg_notional_inr"], 1000.0)
-
-    def test_gross_notional_axis(self):
-        self.policy(allocation_inr=100000.0, gross_notional_inr=1500.0)
-        # The post-plan gross includes the unchanged held coordinate AND the leg
-        # this plan grows, valued per instrument.
-        self.book(15)  # 1500 already held at this coordinate
-        grow = self.plan(leg={**self._leg(), "signed_quantity": 20})
-        verdict = self.service.evaluate(grow, now=NOW, margin_evidence=self.margin())
-        self.assertEqual(verdict.refusal_reason, "GROSS_NOTIONAL_EXCEEDED")
-        self.assertEqual(verdict.detail["projected_gross_inr"], 2000.0)
-
-    def test_max_open_instruments_axis(self):
-        self.policy(allocation_inr=100000.0, max_open_instruments=1)
-        # Both post-plan coordinates are priced by the plan, so the refusal is the
-        # instrument COUNT and not a valuation gap.
-        second = {**self._leg(), "instrument_id": "inst-REL2", "broker_token": 101}
-        two_legs = self.plan(**{"resolved_plan": {"legs": [self._leg(), second]}})
-        verdict = self.service.evaluate(two_legs, now=NOW, margin_evidence=self.margin())
-        self.assertEqual(verdict.refusal_reason, "MAX_OPEN_INSTRUMENTS_EXCEEDED")
-
+class ExposureTests(AdmissionTestCase):
     def test_a_futures_roll_peer_is_valued_while_an_unrelated_gap_still_refuses(self):
         self.policy(allocation_inr=100000.0)
         self.book(10, canonical_id="inst-OLD", token=700)
@@ -1104,37 +1051,6 @@ class OptionalAxisTests(AdmissionTestCase):
         self.assertEqual(admitted["target_quantity"], 6)
         self.assertEqual(exposure["plan_requirement_inr"], 600.0)
 
-    def test_order_rate_axis_counts_prior_admissions_in_window(self):
-        self.policy(
-            allocation_inr=100000.0, admissions_per_window=2, admission_window_seconds=60
-        )
-        for index in range(2):
-            self.reserve(10.0, status="released", plan_id=f"plan-r{index}")
-        verdict = self.service.evaluate(self.plan(), now=NOW, margin_evidence=self.margin())
-        self.assertEqual(verdict.refusal_reason, "ORDER_RATE_EXCEEDED")
-        self.assertEqual(verdict.detail["recent_admissions"], 2)
-
-    def test_order_rate_ignores_admissions_outside_the_window(self):
-        self.policy(
-            allocation_inr=100000.0, admissions_per_window=2, admission_window_seconds=60
-        )
-        self.seed_plan_row("plan-old")
-        with self.factory() as session:
-            session.execute(
-                text(
-                    "INSERT INTO strategy_reservations "
-                    "(reservation_id, plan_id, strategy_id, account_id, evaluation_id, "
-                    " execution_environment, status, reserved_notional_inr, valid_until, created_at) "
-                    "VALUES ('res-old', 'plan-old', 'stg-A', 'kite:A', 'e', 'live', 'released', 10, "
-                    " :valid, :created)"
-                ),
-                {"valid": NOW, "created": NOW - timedelta(hours=5)},
-            )
-            session.commit()
-        self.assertTrue(
-            self.service.evaluate(self.plan(), now=NOW, margin_evidence=self.margin()).admitted
-        )
-
     # -- option adjustments own their whole post-plan book ------------------
 
     def _option_adjust_plan(self, *, new_price=100.0):
@@ -1215,7 +1131,7 @@ class SendTimeExclusionTests(AdmissionTestCase):
     """
 
     def _reserved_plan(self):
-        """One ITC-like leg: 1 x 265.65 = 265.65, under a 500 gross limit."""
+        """One ITC-like leg: 1 x 265.65 = 265.65, under a 500 allocation."""
         leg = {
             **self._leg(),
             "instrument_id": "inst-REL",
@@ -1227,7 +1143,7 @@ class SendTimeExclusionTests(AdmissionTestCase):
     def test_the_plans_own_reservation_is_not_counted_when_excluded(self):
         # The incident shape: gross limit 500, the plan needs 265.65, and its
         # own active 265.65 reservation is the ONLY claim on the book.
-        self.policy(allocation_inr=100000.0, gross_notional_inr=500.0)
+        self.policy(allocation_inr=500.0)
         self.reserve(265.65, status="active", plan_id="plan-1")
 
         verdict = self.service.evaluate(
@@ -1239,28 +1155,28 @@ class SendTimeExclusionTests(AdmissionTestCase):
 
         self.assertTrue(verdict.admitted, verdict.detail)
         self.assertEqual(verdict.detail["pending_commitments_inr"], 0.0)
-        self.assertEqual(verdict.detail["projected_gross_inr"], 265.65)
+        self.assertEqual(verdict.detail["projected_inr"], 265.65)
 
     def test_without_exclusion_the_same_plan_is_refused(self):
         # Documents today's behaviour the fix removes: the plan's own claim is
         # summed into ``pending`` and then the requirement is added again, so
-        # 265.65 + 265.65 = 531.3 breaches the 500 gross limit.
-        self.policy(allocation_inr=100000.0, gross_notional_inr=500.0)
+        # 265.65 + 265.65 = 531.3 breaches the 500 allocation.
+        self.policy(allocation_inr=500.0)
         self.reserve(265.65, status="active", plan_id="plan-1")
 
         verdict = self.service.evaluate(
             self._reserved_plan(), now=NOW, margin_evidence=self.margin()
         )
 
-        self.assertEqual(verdict.refusal_reason, "GROSS_NOTIONAL_EXCEEDED")
+        self.assertEqual(verdict.refusal_reason, "ALLOCATION_EXCEEDED")
         self.assertEqual(verdict.detail["active_reserved_inr"], 265.65)
-        self.assertEqual(verdict.detail["projected_gross_inr"], 531.3)
+        self.assertEqual(verdict.detail["projected_inr"], 531.3)
 
     def test_another_plans_reservation_is_still_counted_with_exclusion_set(self):
         # Exclusion is scoped to ONE plan id: a sibling plan's unfilled claim
         # still holds capacity (the live lane must not admit two plans for the
         # same money).
-        self.policy(allocation_inr=100000.0, gross_notional_inr=500.0)
+        self.policy(allocation_inr=500.0)
         self.reserve(265.65, status="active", plan_id="plan-other")
 
         verdict = self.service.evaluate(
@@ -1270,12 +1186,31 @@ class SendTimeExclusionTests(AdmissionTestCase):
             exclude_plan_id="plan-1",
         )
 
-        self.assertEqual(verdict.refusal_reason, "GROSS_NOTIONAL_EXCEEDED")
+        self.assertEqual(verdict.refusal_reason, "ALLOCATION_EXCEEDED")
         self.assertEqual(verdict.detail["pending_commitments_inr"], 265.65)
-        self.assertEqual(verdict.detail["projected_gross_inr"], 531.3)
+        self.assertEqual(verdict.detail["projected_inr"], 531.3)
 
 
 class FailClosedTests(AdmissionTestCase):
+    def test_cnc_reductions_need_neither_money_nor_loss_evidence(self):
+        self.policy(allocation_inr=0.0, daily_loss_budget_inr=1.0)
+        self.book(2)
+        for current, target in ((2, 1), (1, 0), (1, 2)):
+            with self.subTest(current=current, target=target):
+                with self.factory.begin() as session:
+                    session.execute(text("UPDATE strategy_position_projection SET net_quantity = :qty"), {"qty": current})
+                leg = dict(self._leg(), product="CNC", signed_quantity=target, reference_price=None)
+                verdict = self.service.evaluate(
+                    self.plan(leg=leg), now=NOW,
+                    margin_evidence={"usable": -5.0, "as_of": NOW - timedelta(hours=1)},
+                    account_daily_loss_cap_inr=1.0,
+                )
+                if target < current:
+                    self.assertTrue(verdict.admitted, verdict.detail)
+                    self.assertEqual(verdict.detail["plan_requirement_inr"], 0.0)
+                else:
+                    self.assertEqual(verdict.refusal_reason, "REFERENCE_PRICE_UNAVAILABLE")
+
     def test_live_daily_loss_budget_refuses_as_unavailable(self):
         # A caller that could not read today's realized P&L passes None, and a
         # configured budget then refuses rather than silently not applying.
@@ -1442,12 +1377,7 @@ class OrderingTests(AdmissionTestCase):
 
 
 class MarketSessionTests(AdmissionTestCase):
-    """A shut market refuses an INCREASE, and never refuses a REDUCTION.
-
-    The session is evidence like any other: the plan that grows the book needs
-    an open exchange, the plan that shrinks it does not, and an unreadable
-    calendar is a named refusal rather than an assumed-open session.
-    """
+    """Live orders need an open market session."""
 
     def test_a_live_increase_outside_the_session_refuses_market_closed(self):
         self.policy(allocation_inr=100000.0)
@@ -1463,14 +1393,13 @@ class MarketSessionTests(AdmissionTestCase):
         self.assertEqual(verdict.detail["reason"], "after_close")
         self.assertEqual(verdict.detail["next_open"], "2026-09-18T09:15:00+05:30")
 
-    def test_a_live_reduction_outside_the_session_is_still_admitted(self):
-        # Held 10, target flat: a pure exit needs no open market.
+    def test_a_live_reduction_outside_the_session_refuses_market_closed(self):
         self.policy(allocation_inr=100000.0)
         self.book(10)
         service = self._service(market_session=_closed_session("weekend"))
         leg = dict(self._leg(), signed_quantity=0)
         verdict = service.evaluate(self.plan(leg=leg), now=NOW, margin_evidence=self.margin())
-        self.assertTrue(verdict.admitted, verdict.detail)
+        self.assertEqual(verdict.refusal_reason, "MARKET_CLOSED")
 
     def test_an_unreadable_calendar_refuses_a_live_increase_by_name(self):
         self.policy(allocation_inr=100000.0)
@@ -2061,7 +1990,7 @@ class StrategyRiskPolicyTests(AdmissionTestCase):
             plan, now=NOW, margin_evidence=self.margin(usable=1000000.0)
         )
         self.assertTrue(verdict.admitted, verdict.detail)
-        self.assertFalse(verdict.detail.get("risk_policy_applies", True))
+        self.assertNotIn("risk_policy_applies", verdict.detail)
 
     def test_live_option_margin_limit_uses_required_margin_and_bites(self):
         self.policy(allocation_inr=1000000.0)

@@ -360,6 +360,19 @@ async def submit_proposal(request: Request, payload: ProposalSubmitRequest) -> P
     job_id = _bound_job_id(payload, hosted_job)
     bound_evaluation_id = _bound_evaluation_id(hosted_job)
     if bound_evaluation_id is not None:
+        identity = dict(hosted_job.identity_json or {})
+        if (
+            payload.evaluation_kind == "run_now"
+            and identity.get("evaluation_kind") == "scheduled_occurrence"
+            and (
+                payload.evaluation_id == bound_evaluation_id
+                or not payload.evaluation_id.startswith(("sched:", "session:"))
+            )
+        ):
+            payload = payload.model_copy(update={
+                "evaluation_id": bound_evaluation_id,
+                "evaluation_kind": "scheduled_occurrence",
+            })
         _require_bound_evaluation(payload, hosted_job)
 
     try:

@@ -388,7 +388,7 @@ class TestWalkthrough(_PgTestCase):
             execution_environment="paper",
         )
         assert compilation.refused
-        assert compilation.refusal_reason == "GROSS_NOTIONAL_EXCEEDED"
+        assert compilation.refusal_reason == "ALLOCATION_EXCEEDED"
 
     def test_out_of_scope_instruments_are_untouched(self):
         sf = self.make_db()

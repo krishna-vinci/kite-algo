@@ -441,6 +441,9 @@ class _BindingApprovals:
     def version_binding_for_plan(self, _plan):
         return dict(self._version)
 
+    def legacy_grant_policy_matches(self, _plan_id, _pinned_hash, _current_hash):
+        return False
+
     def option_binding_state(self, _plan):
         return dict(self._option)
 
@@ -928,7 +931,7 @@ class LiveOptionChainFreshnessTests(unittest.TestCase):
         stale_plan, _frozen = self._plan(age_seconds=600)
         current = _FakeOptionMarket(now=self.NOW)
         result = self._adapter(market=current)._check_admission(
-            stale_plan, margin_evidence=None, catalog_state=None
+            stale_plan, margin_evidence=None, catalog_state=None, priced_reduction=True
         )
         self.assertTrue(result["admitted"])
 
@@ -939,7 +942,7 @@ class LiveOptionChainFreshnessTests(unittest.TestCase):
         stale_current = _FakeOptionMarket(now=self.NOW - timedelta(seconds=6))
         adapter = self._adapter(market=stale_current)
         with self.assertRaises(LiveRefusal) as stale:
-            adapter._check_admission(stale_plan, margin_evidence=None, catalog_state=None)
+            adapter._check_admission(stale_plan, margin_evidence=None, catalog_state=None, priced_reduction=True)
         self.assertEqual(stale.exception.reason_code, "OPTION_CHAIN_SNAPSHOT_STALE")
 
         missing_plan, _frozen = self._plan(age_seconds=600)
@@ -947,7 +950,7 @@ class LiveOptionChainFreshnessTests(unittest.TestCase):
         missing_current.packets.pop("opt-b")
         with self.assertRaises(LiveRefusal) as missing:
             self._adapter(market=missing_current)._check_admission(
-                missing_plan, margin_evidence=None, catalog_state=None
+                missing_plan, margin_evidence=None, catalog_state=None, priced_reduction=True
             )
         self.assertEqual(missing.exception.reason_code, "OPTION_CHAIN_SNAPSHOT_UNAVAILABLE")
 
@@ -962,7 +965,7 @@ class LiveOptionChainFreshnessTests(unittest.TestCase):
         )
         with self.assertRaises(LiveRefusal) as unavailable:
             no_reader_adapter._check_admission(
-                stale_plan, margin_evidence=None, catalog_state=None
+                stale_plan, margin_evidence=None, catalog_state=None, priced_reduction=True
             )
         self.assertEqual(
             unavailable.exception.reason_code,
@@ -977,7 +980,7 @@ class LiveOptionChainFreshnessTests(unittest.TestCase):
         small.packets["opt-a"]["ltp"] = 101.0
         small.packets["opt-b"]["ltp"] = 41.1
         result = self._adapter(market=small)._check_admission(
-            delayed_plan, margin_evidence=None, catalog_state=None
+            delayed_plan, margin_evidence=None, catalog_state=None, priced_reduction=True
         )
         self.assertTrue(result["admitted"])
 
@@ -985,7 +988,7 @@ class LiveOptionChainFreshnessTests(unittest.TestCase):
         large.packets["opt-b"]["ltp"] = 50.0
         with self.assertRaises(LiveRefusal) as drift:
             self._adapter(market=large)._check_admission(
-                delayed_plan, margin_evidence=None, catalog_state=None
+                delayed_plan, margin_evidence=None, catalog_state=None, priced_reduction=True
             )
         self.assertEqual(drift.exception.reason_code, "OPTION_PRICE_DRIFT_EXCEEDED")
 

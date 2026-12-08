@@ -62,6 +62,7 @@ from backend.strategies.attribution_models import (
     StrategyProposalJournal,
     StrategyRunBinding,
 )
+from backend.strategies.financing import opens_or_grows_exposure
 from backend.strategies.models import HostedExecutionRequest
 from backend.strategies.live_states import LIVE_UNRESOLVED_STATES
 
@@ -416,21 +417,9 @@ class _CancelBasis:
             return INELIGIBLE, CANCEL_ORDER_NOT_OWNED
         if attributed_open is None:
             return INELIGIBLE, CANCEL_ORDER_NOT_OWNED
-        if not _opens_or_grows_exposure(target, attributed_open):
+        if not opens_or_grows_exposure(target, attributed_open):
             return INELIGIBLE, CANCEL_REDUCTION_FORBIDDEN
         return ELIGIBLE, None
-
-
-def _opens_or_grows_exposure(target: int, current: int) -> bool:
-    """The executor's own admission classifier, reused so the two cannot disagree.
-
-    ``PaperPlanExecutor._opens_or_grows_exposure`` (D-6): the book grows, or the
-    trade crosses flat. Everything else is a reduction or a close, which this
-    action never touches.
-    """
-    from backend.strategies.execution import PaperPlanExecutor
-
-    return bool(PaperPlanExecutor._opens_or_grows_exposure(int(target), int(current)))
 
 
 # ---------------------------------------------------------------------------
@@ -4401,7 +4390,7 @@ def _plan_legs(plan: Mapping[str, Any]) -> List[Dict[str, Any]]:
 def plan_increases_exposure(plan: Mapping[str, Any], *, attributed_open: int) -> bool:
     """Whether this plan's OWN frozen target would increase the book's exposure.
 
-    The tested rule is the executor's (``_opens_or_grows_exposure``: the book
+    The tested rule is the executor's (``opens_or_grows_exposure``: the book
     grows, or the trade crosses flat), so flatten and the paper executor cannot
     disagree about what "this reduces" means. An unreadable target is refused as
     an increase: the platform never admits a reduction it cannot prove reduces.
@@ -4413,7 +4402,7 @@ def plan_increases_exposure(plan: Mapping[str, Any], *, attributed_open: int) ->
         target = _as_int(leg.get("signed_quantity"))
         if target is None:
             return True
-        if _opens_or_grows_exposure(int(target), int(attributed_open)):
+        if opens_or_grows_exposure(target, attributed_open):
             return True
     return False
 

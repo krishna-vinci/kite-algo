@@ -64,6 +64,7 @@ from backend.broker_api.orders.writer import OrderNotSent
 
 from .admission import AdmissionService, margin_max_age_seconds
 from .approvals import ApprovalService
+from .financing import increases_exposure
 from backend.options.market.freshness import (
     LIVE_OPTION_CHAIN_MAX_AGE_SECONDS,
     validate_option_chain_at_send,
@@ -651,7 +652,7 @@ class LivePlanAdapter:
                 {"plan_id": plan_id, "message": "no authoritative attributed-current reader"},
             )
         try:
-            return int(self.position_reader(plan=dict(plan), leg=dict(leg)) or 0)
+            return int(self.position_reader(plan=dict(plan), leg=dict(leg)))
         except LiveRefusal:
             raise
         except Exception as exc:  # noqa: BLE001 - unknown evidence is a refusal
@@ -1080,6 +1081,10 @@ class LivePlanAdapter:
                 for key, value in approved_version.items()
                 if value not in (None, "")
                 and str(current_version.get(key)) != str(value)
+                and not (
+                    key == "policy_hash" and current_version.get(key)
+                    and self.approvals.legacy_grant_policy_matches(plan_id, str(value), current_version[key])
+                )
             }
             if changed:
                 raise LiveRefusal(
@@ -1341,10 +1346,20 @@ class LivePlanAdapter:
         margin_evidence: Optional[Mapping[str, Any]],
         catalog_state: Optional[Mapping[str, Any]],
         db: Optional[Any] = None,
+        priced_reduction: bool = False,
     ) -> Dict[str, Any]:
         plan_id = str(plan.get("plan_id") or "")
         resolved_target_kind = str((plan.get("resolved_plan") or {}).get("target_kind") or "")
-        if resolved_target_kind == "option_structure":
+        option_prices_required = priced_reduction
+        if resolved_target_kind == "option_structure" and not priced_reduction:
+            from contextlib import nullcontext
+            from .financing import plan_exposure
+
+            with (nullcontext(db) if db is not None else self.session_factory()) as session:
+                option_prices_required = increases_exposure(
+                    plan_exposure(session, plan, execution_environment="live")
+                )
+        if resolved_target_kind == "option_structure" and option_prices_required:
             current_chain = None
             if self.option_chain_reader is not None:
                 try:
@@ -1704,6 +1719,9 @@ class LivePlanAdapter:
             raise LiveRefusal(
                 "LIVE_TARGET_MISSING", {"plan_id": plan_id, "cash_buffer_pct": str(buffer_raw)}
             ) from exc
+        weight = float(leg.get("target_weight") or 0.0)
+        if weight == 0:
+            return 0
         price_raw = leg.get("reference_price")
         try:
             price = float(price_raw) if price_raw is not None else None
@@ -1721,7 +1739,7 @@ class LivePlanAdapter:
             )
         return int(
             weight_target_quantity(
-                weight=float(leg.get("target_weight") or 0.0),
+                weight=weight,
                 capital=basis * max(0.0, 1.0 - buffer_pct),
                 price=price,
                 lot=int(lot or 1),
@@ -1736,11 +1754,9 @@ class LivePlanAdapter:
         unknown, and an unknown size refuses rather than becoming a default BUY of
         the target's magnitude.
 
-        ``increases_exposure`` reuses the paper executor's own rule (the book grows
-        OR the trade crosses flat), so the live lane cannot invent a laxer notion
-        of "risk-increasing" than admission and the reservation already enforce.
+        The exposure test is shared with admission and reservations.
         """
-        from .execution import PaperPlanExecutor
+        from .financing import opens_or_grows_exposure
 
         plan_id = str(plan.get("plan_id") or "")
         target_raw = leg.get("signed_quantity")
@@ -1762,23 +1778,7 @@ class LivePlanAdapter:
                     "message": "the leg names neither a signed quantity nor a target weight",
                 },
             )
-        if self.position_reader is None:
-            raise LiveRefusal(
-                "LIVE_POSITION_EVIDENCE_UNAVAILABLE",
-                {
-                    "plan_id": plan_id,
-                    "message": "no authoritative attributed-current reader is wired",
-                },
-            )
-        try:
-            current = int(self.position_reader(plan=dict(plan), leg=dict(leg)) or 0)
-        except LiveRefusal:
-            raise
-        except Exception as exc:  # noqa: BLE001 - unknown evidence is a refusal
-            raise LiveRefusal(
-                "LIVE_POSITION_EVIDENCE_UNAVAILABLE",
-                {"plan_id": plan_id, "error": str(exc)},
-            ) from exc
+        current = self._attributed_quantity(plan, leg)
         delta = target - current
         if long_only and delta < 0:
             delta = max(delta, -current)
@@ -1799,9 +1799,7 @@ class LivePlanAdapter:
             "quantity": int(quantity),
             "lot_size": lot,
             "notional_inr": float(int(quantity) * price),
-            "increases_exposure": bool(
-                PaperPlanExecutor._opens_or_grows_exposure(target, current)
-            ),
+            "increases_exposure": opens_or_grows_exposure(target, current),
             "long_only": bool(long_only),
         }
 
@@ -1879,9 +1877,8 @@ class LivePlanAdapter:
         # ``staged_increase_inr``). The frozen step protocol must carry it so the
         # dependent buys of a staged plan go behind the staged funding gate rather
         # than the generic prerequisite rule.
-        staged_financing = (
-            (admission.get("detail") or {}).get("staged_increase_inr") is not None
-        )
+        admission_detail = admission.get("detail") or {}
+        staged_financing = admission_detail.get("staged_increase_inr") is not None
         # The LANE's own domain invariants (the roll contract, the durable option
         # run inside its frozen expiry policy) are checked once more here, before
         # anything is materialized. A lane that cannot name its domain object
@@ -1922,6 +1919,15 @@ class LivePlanAdapter:
                 raise LiveRefusal("LIVE_MIS_REDUCTION_CHANGED", {"plan_id": plan_id})
         if not specs:
             raise LiveRefusal("LIVE_PLAN_COMPOSITION_EMPTY", {"plan_id": plan_id})
+        if (
+            "per_instrument" in admission_detail
+            and not increases_exposure(admission_detail)
+            and any(spec.quantity and spec.increases_exposure for spec in specs)
+        ):
+            raise LiveRefusal(
+                "LIVE_ADMISSION_REFUSED",
+                {"plan_id": plan_id, "message": "The position changed and this plan now increases exposure"},
+            )
         # Per-leg capacity accounting: the reservation must cover EVERY
         # pending/unsubmitted increasing leg, not merely the one dispatched first.
         covered, coverage = capacity_covers(reservation, specs)
@@ -1938,10 +1944,8 @@ class LivePlanAdapter:
                     ),
                 },
             )
-        if quote is not None and len(specs) == 1:
-            # The single-leg path validates the caller's quote up front (the
-            # multi-leg paths read a fresh quote per leg at dispatch).
-            self._check_quote(plan, legs[0], quote)
+        if len(legs) == len(specs) == 1 and specs[0].quantity and self._needs_quote(specs[0]):
+            quote = await self._step_quote(plan, legs[0], quote, quote_reader)
 
         account_id = str(plan.get("account_id") or "")
         strategy_id = str(plan.get("strategy_id") or "")
@@ -2208,6 +2212,66 @@ class LivePlanAdapter:
             "submitted_at": self._clock().isoformat(),
         }
 
+    @staticmethod
+    def _needs_quote(spec: Any) -> bool:
+        return spec.increases_exposure or is_gated_limit_step(lane=spec.lane, spec=spec)
+
+    async def _step_quote(self, plan, leg, quote, quote_reader):
+        if quote is None and callable(quote_reader):
+            quote = quote_reader(leg)
+            if hasattr(quote, "__await__"):
+                quote = await quote
+        return self._check_quote(plan, leg, quote or {})
+
+    async def _send_preflight(self, kite, plan, leg, spec, quantity, side):
+        from .market_session import is_gated_exchange
+
+        exchange = leg["broker_exchange"] or leg["exchange"]
+        if spec.product == "CNC" and side == "SELL":
+            await self._check_cnc_sell(kite, plan, leg, exchange, spec.target_quantity, quantity)
+        if is_gated_exchange(exchange):
+            try:
+                state = await asyncio.to_thread(self.admission.market_session_state, exchange, self._clock())
+            except Exception as exc:
+                raise OrderNotSent(409, "The market session could not be verified") from exc
+            if not state.get("open"):
+                raise OrderNotSent(409, "The market is closed or its session could not be verified")
+
+    async def _check_cnc_sell(self, kite, plan, leg, exchange, target, quantity):
+        from backend.execution.reduction.positions import (
+            HoldingsUnavailable, PositionsUnavailable, cnc_sellable, read_positions,
+        )
+
+        symbol = leg["broker_symbol"] or leg["tradingsymbol"]
+        matching = [
+            frozen for frozen in self._legs(plan)
+            if str(frozen.get("instrument_id")) == leg["instrument_id"]
+            and frozen.get("product") == "CNC"
+            and (frozen.get("broker_exchange") or frozen.get("exchange")) == exchange
+            and (frozen.get("broker_symbol") or frozen.get("tradingsymbol")) == symbol
+        ]
+        if len(matching) != 1 or not matching[0].get("broker_token"):
+            raise OrderNotSent(409, "The CNC sell's instrument identity could not be verified")
+        try:
+            token = int(matching[0]["broker_token"])
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise OrderNotSent(409, "The CNC sell's instrument identity could not be verified") from exc
+        try:
+            positions = await read_positions(kite)
+            available = await cnc_sellable(kite, exchange, symbol, token, positions.get((exchange, symbol, "CNC")))
+        except HoldingsUnavailable as exc:
+            raise OrderNotSent(409, "Kite holdings could not be read") from exc
+        except PositionsUnavailable as exc:
+            raise OrderNotSent(409, "Kite CNC positions could not be verified") from exc
+        if available < quantity:
+            raise OrderNotSent(409, "The strategy's units are no longer in the Kite account")
+        try:
+            own = await asyncio.to_thread(self._attributed_quantity, plan, leg)
+        except LiveRefusal as exc:
+            raise OrderNotSent(409, "The strategy's own units could not be verified") from exc
+        if own - max(0, target) < quantity:
+            raise OrderNotSent(409, "The strategy no longer owns enough units for this sell")
+
     async def dispatch_step(
         self,
         plan: Mapping[str, Any],
@@ -2239,15 +2303,8 @@ class LivePlanAdapter:
         step_no = int(spec.step_no)
         step_ref = str(spec.step_ref)
         leg = self._leg_view(spec)
-        if quote is None and callable(quote_reader):
-            candidate = quote_reader(leg)
-            if hasattr(candidate, "__await__"):
-                candidate = await candidate
-            quote = candidate
-        if quote is not None:
-            self._check_quote(plan, leg, quote)
-        elif spec.quantity:
-            raise LiveRefusal("LIVE_QUOTE_MISSING", {"plan_id": plan_id, "step": step_no})
+        if spec.quantity and self._needs_quote(spec):
+            quote = await self._step_quote(plan, leg, quote, quote_reader)
 
         delta = dict(getattr(spec, "detail", {}).get("sizing") or {})
         delta.setdefault("target", int(spec.target_quantity))
@@ -2392,10 +2449,14 @@ class LivePlanAdapter:
                 raise OrderNotSent(409, "SUBMISSION_FENCED")
             self.submissions.fence_placement(db, plan_id=plan_id, step_no=step_no, step_ref=step_ref, claim_id=claim_id)
 
+        async def before_send(kite):
+            await self._send_preflight(kite, plan, leg, spec, quantity, side)
+
         try:
             result = await self.intent_handler.handle(intent, context={
                 "plan_id": plan_id, "increases_exposure": bool(spec.increases_exposure), "on_claim": on_claim,
                 **({"send_guard": send_guard} if send_guard is not None else {}),
+                **({"before_send": before_send} if not spec.increases_exposure or (spec.product == "CNC" and side == "SELL") else {}),
                 **({"recovery_key": recovery_key} if recovery_key else {}),
             })
         except Exception as exc:  # noqa: BLE001 - transport uncertainty is not a retry
@@ -2409,6 +2470,7 @@ class LivePlanAdapter:
                 refusal = {}
                 if not_sent:
                     refusal["not_sent"] = True
+                    refusal["message"] = exc.detail
                     if immediate_mis:
                         refusal["refusal_code"] = exc.detail.get("code") if isinstance(exc.detail, dict) else exc.detail
                 self.barrier.record_work_event(
@@ -3308,12 +3370,14 @@ class LivePlanAdapter:
                 # A pure owner close holds no reservation (its first submit
                 # skipped it too); admission still re-checks it is a reduction.
                 self._check_admission(
-                    plan, margin_evidence=margin_evidence, catalog_state=catalog_state
+                    plan, margin_evidence=margin_evidence, catalog_state=catalog_state,
+                    priced_reduction=is_gated_limit_step(lane=spec.lane, spec=spec),
                 )
             else:
                 reservation = self._check_reservation(plan)
                 self._check_admission(
-                    plan, margin_evidence=margin_evidence, catalog_state=catalog_state
+                    plan, margin_evidence=margin_evidence, catalog_state=catalog_state,
+                    priced_reduction=is_gated_limit_step(lane=spec.lane, spec=spec),
                 )
                 covered, coverage = capacity_covers(reservation, specs)
                 if not covered:

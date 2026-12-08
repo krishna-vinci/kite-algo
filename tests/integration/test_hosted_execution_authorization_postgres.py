@@ -558,6 +558,47 @@ class GrantInvariantTests(_PgTestCase):
 
 
 class ClaimOrderingTests(_PgTestCase):
+    def test_allocation_migration_preserves_the_legacy_grant_and_queued_request(self):
+        from unittest.mock import patch
+        from backend.strategies import execution_authorization
+
+        sf = self.make_db("20261207_000061")
+        admission_evidence = ExecutionAuthorizationService._admission_evidence
+
+        def legacy_evidence(row):
+            return {
+                **admission_evidence(row),
+                "gross_notional_inr": 2500.0,
+                "per_instrument_notional_inr": 1000.0,
+                "max_open_instruments": 1,
+                "admissions_per_window": 1,
+                "admission_window_seconds": 60,
+            }
+
+        with patch.object(ExecutionAuthorizationService, "_admission_evidence", staticmethod(legacy_evidence)), patch.object(
+            ExecutionAuthorizationService, "policy_hash_for", staticmethod(execution_authorization.sha256_json),
+        ):
+            grant = _seed_world(sf)
+        request_id, _ = seed_request(sf, grant=grant)
+        _exec(sf, """UPDATE public.strategy_admission_policies SET gross_notional_inr = 2500,
+                  per_instrument_notional_inr = 1000, max_open_instruments = 1,
+                  admissions_per_window = 1, admission_window_seconds = 60""")
+        _upgrade(_url_for(self._created[-1]), "head")
+
+        row = _exec(sf, """SELECT allocation_inr, gross_notional_inr, per_instrument_notional_inr,
+                     max_open_instruments, admissions_per_window, admission_window_seconds
+                     FROM public.strategy_admission_policies""").one()
+        self.assertEqual(tuple(row), (2500.0, None, None, None, None, None))
+        requests = ExecutionRequestService(sf)
+        self.assertEqual([row["request_id"] for row in requests.claim_next(now=NOW)], [request_id])
+        self.assertEqual(ExecutionAuthorizationService(sf).get_grant(grant["grant_id"])["policy_hash"], grant["policy_hash"])
+
+        raised, _ = seed_request(sf, grant=grant)
+        AdmissionService(sf).upsert_policy(strategy_id=STRATEGY_ID, account_id=ACCOUNT,
+                                          updated_by=OWNER, allocation_inr=2501)
+        self.assertEqual(requests.claim_next(now=NOW), [])
+        self.assertEqual(requests.get(raised)["refusal_code"], "GRANT_POLICY_CHANGED")
+
     def test_revocation_that_commits_first_denies_the_claim(self):
         sf = self.make_db()
         grant = _seed_world(sf)

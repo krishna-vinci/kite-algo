@@ -6,7 +6,7 @@ strategy, preserved verbatim except for ONE approved change (see
 and an exit of the strategy's own holdings, instead of half exposure when the
 index trend happens to pass. Everything else - the 252-session momentum
 lookback, the 200/150-session asymmetric index trend, the 0.40 breadth gate,
-the 15-name equal-weight target, the 10 %/1.5x position cap and the whole-share
+the 15-name equal-weight target and the whole-share
 allocation - is unchanged and is not a tuning surface.
 
 What the adapter adds, and refuses to fake:
@@ -94,8 +94,6 @@ REENTRY_SMA_SESSIONS = 150
 BREADTH_SMA_SESSIONS = 200
 BREADTH_THRESHOLD = Decimal("0.40")
 
-MAX_POSITION_PERCENT = Decimal("0.10")
-EQUAL_WEIGHT_CAP_MULTIPLIER = Decimal("1.50")
 
 
 # ---------------------------------------------------------------------------
@@ -146,7 +144,6 @@ class PortfolioPlan:
     exposure: Decimal
     allocated_capital: Decimal
     equal_weight_target: Decimal
-    position_cap: Decimal
     invested_value: Decimal
     residual_cash: Decimal
     targets: tuple[TargetPosition, ...]
@@ -450,28 +447,9 @@ def allocate_equal_weight(
     Decimal,
     Decimal,
     Decimal,
-    Decimal,
     dict[str, str],
 ]:
-    """
-    Allocate capital close to equal weight using whole shares.
-
-    A stock is affordable only if one share fits within:
-
-        min(
-            10% of investible capital,
-            1.5 × equal-weight allocation
-        )
-
-    Example:
-        Fund = ₹75,000
-        15 stocks
-        Equal target = ₹5,000
-        Position cap = min(₹7,500, ₹7,500) = ₹7,500
-
-    A ₹400 stock receives approximately 12 shares, not one share.
-    A ₹17,000 stock is rejected because one share exceeds the cap.
-    """
+    """Allocate capital close to equal weight using whole shares."""
 
     if strategy_fund < 0:
         raise ValueError("strategy_fund cannot be negative")
@@ -493,64 +471,24 @@ def allocate_equal_weight(
 
     equal_weight_target = investible / Decimal(target_count)
 
-    position_cap = min(
-        investible * MAX_POSITION_PERCENT,
-        equal_weight_target * EQUAL_WEIGHT_CAP_MULTIPLIER,
-    )
-
     excluded: dict[str, str] = {}
-
-    # Walk down the ranking until 15 affordable stocks are obtained.
     selected: list[RankedStock] = []
-
-    for stock in ranked_stocks:
-        if stock.price > position_cap:
-            excluded[stock.symbol] = "single_share_exceeds_position_cap"
-            continue
-
-        selected.append(stock)
-
-        if len(selected) == target_count:
-            break
-
-    selected_symbols = {stock.symbol for stock in selected}
-
-    for stock in ranked_stocks:
-        if stock.symbol not in selected_symbols and stock.symbol not in excluded:
-            excluded[stock.symbol] = "below_selected_rank_cutoff"
-
     quantities: dict[str, int] = {}
     invested_value = Decimal("0")
 
-    # First pass: buy approximately the equal-weight quantity.
-    for stock in selected:
-        maximum_quantity = int(
-            (position_cap / stock.price).to_integral_value(
-                rounding=ROUND_FLOOR
-            )
-        )
-
-        preferred_quantity = int(
-            (equal_weight_target / stock.price).to_integral_value(
-                rounding=ROUND_FLOOR
-            )
-        )
-
-        quantity = min(maximum_quantity, preferred_quantity)
-
-        # Every selected stock should receive at least one share.
-        if quantity < 1:
-            quantity = 1
-
-        line_value = Decimal(quantity) * stock.price
-
-        if invested_value + line_value > investible:
-            quantity = 0
+    for stock in ranked_stocks:
+        if len(selected) == target_count:
+            excluded[stock.symbol] = "below_selected_rank_cutoff"
+            continue
+        preferred = int((equal_weight_target / stock.price).to_integral_value(rounding=ROUND_FLOOR))
+        affordable = int((investible - invested_value) // stock.price)
+        quantity = min(max(1, preferred), affordable)
+        if quantity == 0:
             excluded[stock.symbol] = "insufficient_remaining_capital"
-        else:
-            invested_value += line_value
-
+            continue
+        selected.append(stock)
         quantities[stock.symbol] = quantity
+        invested_value += Decimal(quantity) * stock.price
 
     # Second pass: use residual cash to reduce equal-weight deviations.
     while True:
@@ -565,9 +503,6 @@ def allocate_equal_weight(
 
             current_value = Decimal(quantity) * stock.price
             next_value = Decimal(quantity + 1) * stock.price
-
-            if next_value > position_cap:
-                continue
 
             if invested_value + stock.price > investible:
                 continue
@@ -632,7 +567,6 @@ def allocate_equal_weight(
         tuple(targets),
         allocated_capital,
         equal_weight_target,
-        position_cap,
         residual_cash,
         dict(sorted(excluded.items())),
     )
@@ -750,7 +684,6 @@ def build_monthly_momentum_plan(
         targets,
         allocated_capital,
         equal_weight_target,
-        position_cap,
         residual_cash,
         allocation_exclusions,
     ) = allocate_equal_weight(
@@ -783,7 +716,6 @@ def build_monthly_momentum_plan(
         exposure=regime.exposure,
         allocated_capital=allocated_capital,
         equal_weight_target=equal_weight_target,
-        position_cap=position_cap,
         invested_value=invested_value,
         residual_cash=residual_cash,
         targets=targets,

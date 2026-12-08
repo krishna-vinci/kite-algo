@@ -39,9 +39,7 @@ from backend.strategies.attribution_models import (
 PORTFOLIO_REFUSALS = (
     "ADMISSION_POLICY_MISSING",
     "REFERENCE_PRICE_UNAVAILABLE",
-    "INSTRUMENT_NOTIONAL_EXCEEDED",
-    "GROSS_NOTIONAL_EXCEEDED",
-    "MAX_OPEN_INSTRUMENTS_EXCEEDED",
+    "ALLOCATION_EXCEEDED",
     "INSUFFICIENT_PORTFOLIO_CASH",
 )
 
@@ -103,15 +101,6 @@ class WeightsPortfolioCompiler:
                 return None
             return {
                 "allocation_inr": None if row.allocation_inr is None else float(row.allocation_inr),
-                "per_instrument_notional_inr": (
-                    None
-                    if row.per_instrument_notional_inr is None
-                    else float(row.per_instrument_notional_inr)
-                ),
-                "gross_notional_inr": (
-                    None if row.gross_notional_inr is None else float(row.gross_notional_inr)
-                ),
-                "max_open_instruments": row.max_open_instruments,
             }
 
     def current_book(
@@ -250,59 +239,6 @@ class WeightsPortfolioCompiler:
 
         actionable = [row for row in compiled if row["delta"] != 0]
 
-        # -- the policy axes, checked on the compiled bundle -----------------
-        per_instrument_limit = policy.get("per_instrument_notional_inr")
-        if per_instrument_limit is not None:
-            worst = max((row["notional_inr"] for row in compiled), default=0.0)
-            if worst > float(per_instrument_limit):
-                return PortfolioCompilation(
-                    legs=compiled,
-                    target_notional_inr=target_notional,
-                    allocation_capital_inr=capital,
-                    available_cash_inr=available_cash_inr,
-                    refusal_reason="INSTRUMENT_NOTIONAL_EXCEEDED",
-                    refusal_detail={
-                        "per_instrument_notional_inr": float(per_instrument_limit),
-                        "worst_leg_notional_inr": worst,
-                    },
-                )
-
-        gross_limit = policy.get("gross_notional_inr")
-        if gross_limit is not None and target_notional > float(gross_limit):
-            return PortfolioCompilation(
-                legs=compiled,
-                target_notional_inr=target_notional,
-                allocation_capital_inr=capital,
-                available_cash_inr=available_cash_inr,
-                refusal_reason="GROSS_NOTIONAL_EXCEEDED",
-                refusal_detail={
-                    "gross_notional_inr": float(gross_limit),
-                    "target_notional_inr": target_notional,
-                },
-            )
-
-        open_limit = policy.get("max_open_instruments")
-        if open_limit is not None:
-            open_instruments = len(
-                {
-                    row["instrument_id"]
-                    for row in compiled
-                    if row["target_quantity"] != 0 or row["current_quantity"] != 0
-                }
-            )
-            if open_instruments > int(open_limit):
-                return PortfolioCompilation(
-                    legs=compiled,
-                    target_notional_inr=target_notional,
-                    allocation_capital_inr=capital,
-                    available_cash_inr=available_cash_inr,
-                    refusal_reason="MAX_OPEN_INSTRUMENTS_EXCEEDED",
-                    refusal_detail={
-                        "max_open_instruments": int(open_limit),
-                        "projected_open_instruments": open_instruments,
-                    },
-                )
-
         # -- ordering and the gross cash reservation -------------------------
         sells = [row for row in actionable if row["delta"] < 0]
         buys = [row for row in actionable if row["delta"] > 0]
@@ -317,7 +253,7 @@ class WeightsPortfolioCompiler:
         spending_limit = (
             float(available_cash_inr) if available_cash_inr is not None else capital
         )
-        if gross_reservation > spending_limit:
+        if gross_reservation and gross_reservation > spending_limit:
             return PortfolioCompilation(
                 legs=ordered,
                 target_notional_inr=target_notional,
@@ -329,7 +265,7 @@ class WeightsPortfolioCompiler:
                 refusal_reason=(
                     "INSUFFICIENT_PORTFOLIO_CASH"
                     if available_cash_inr is not None
-                    else "GROSS_NOTIONAL_EXCEEDED"
+                    else "ALLOCATION_EXCEEDED"
                 ),
                 refusal_detail={
                     "required_inr": gross_reservation,

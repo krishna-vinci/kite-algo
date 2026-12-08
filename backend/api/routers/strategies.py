@@ -1150,10 +1150,7 @@ async def put_admission_policy(
 ):
     """Record the admission policy for this strategy.
 
-    The policy is the *recorded basis* for every verdict: without a stored
-    allocation there is nothing to enforce against, which is why a live strategy
-    with no policy row is refused ADMISSION_POLICY_MISSING rather than treated as
-    unlimited.
+    A live plan that increases exposure requires a recorded allocation.
     """
     enforce_same_origin(request)
     _owned_strategy(repo, owner, strategy_id)
@@ -1166,7 +1163,8 @@ async def put_admission_policy(
         strategy_id=strategy_id,
         account_id=account_scope,
         updated_by=owner,
-        **payload.model_dump(),
+        allocation_inr=payload.allocation_inr,
+        daily_loss_budget_inr=payload.daily_loss_budget_inr,
     )
     return AdmissionPolicyResponse(**policy)
 

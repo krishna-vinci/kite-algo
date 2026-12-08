@@ -226,8 +226,9 @@ class _FakeSubmissions:
 
 
 class _CountingSession:
-    def __init__(self, submissions):
+    def __init__(self, submissions, book=()):
         self.submissions = int(submissions)
+        self.book = book
 
     def __enter__(self):
         return self
@@ -236,12 +237,12 @@ class _CountingSession:
         return False
 
     def execute(self, query, params=None):
-        return SimpleNamespace(scalar=lambda: self.submissions)
+        return SimpleNamespace(scalar=lambda: self.submissions, all=lambda: self.book)
 
 
 class _CountingSessionFactory:
-    def __init__(self, submissions):
-        self.session = _CountingSession(submissions)
+    def __init__(self, submissions, book=()):
+        self.session = _CountingSession(submissions, book)
 
     def __call__(self):
         return self.session
@@ -298,7 +299,7 @@ def _executor(
     if lanes is not None:
         environ["HOSTED_LIVE_LANES"] = lanes
     executor = LivePlanExecutor(
-        session_factory=session_factory or (lambda: None),
+        session_factory=session_factory or _CountingSessionFactory(0),
         adapter=adapter or _FakeAdapter(),
         ledger=ledger or _FakeLedger(),
         clock=lambda: NOW,
@@ -397,11 +398,7 @@ async def test_dispatch_step_awaits_async_quote_reader():
         intent_handler=handler,
         clock=lambda: NOW,
     )
-    spec = replace(
-        _spec(lane="single_instrument", side="SELL", increases=False, quantity=1),
-        target_quantity=0,
-        delta=-1,
-    )
+    spec = _spec(lane="single_instrument", side="BUY", quantity=1)
 
     outcome = await adapter.dispatch_step(
         _plan(plan_kind="single_instrument", legs=[]),
@@ -415,7 +412,7 @@ async def test_dispatch_step_awaits_async_quote_reader():
 
     reader.assert_awaited_once()
     handler.handle.assert_awaited_once()
-    assert handler.handle.await_args.args[0].payload["order"]["transaction_type"] == "SELL"
+    assert handler.handle.await_args.args[0].payload["order"]["transaction_type"] == "BUY"
     assert outcome["state"] == "pending"
 
 
@@ -539,11 +536,14 @@ def test_a_reduce_only_plan_is_admitted_when_readiness_is_closed(monkeypatch, la
     gate = AsyncMock(return_value=(False, NOT_READY))
     monkeypatch.setattr(trading_readiness, "entry_gate", gate)
     adapter = _FakeAdapter()
-    executor = _executor(lanes=lanes, adapter=adapter)
+    executor = _executor(
+        lanes=lanes, adapter=adapter,
+        session_factory=_CountingSessionFactory(0, book=[("inst-REL", "CNC", 100, "canonical")]),
+    )
     _stub_authority(monkeypatch, executor)
     plan = _plan(
         plan_kind="target_weights",
-        legs=[{"signed_quantity": 0, "_current_quantity": 100, "product": "CNC"}],
+        legs=[{"instrument_id": "inst-REL", "signed_quantity": 1, "product": "CNC"}],
     )
 
     result = asyncio.run(executor.execute(plan, actor="owner"))

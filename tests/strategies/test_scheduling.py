@@ -51,12 +51,15 @@ class SchedulingTestCase(unittest.TestCase):
             dbapi_connection.commit()
 
         from backend.strategies.models import (
+            HostedExecutionGrant,
+            HostedExecutionRequest,
             HostedStrategy,
             HostedStrategySchedule,
             HostedStrategyVersion,
             StrategyJob,
         )
         from backend.strategies.attribution_models import (
+            LivePlanSubmission,
             Strategy,
             StrategyPlan,
             StrategyProposal,
@@ -67,6 +70,9 @@ class SchedulingTestCase(unittest.TestCase):
         _Base.metadata.create_all(
             self.engine,
             tables=[
+                HostedExecutionGrant.__table__,
+                HostedExecutionRequest.__table__,
+                LivePlanSubmission.__table__,
                 Strategy.__table__,
                 StrategyProposal.__table__,
                 StrategyPlan.__table__,
@@ -784,6 +790,30 @@ class OverlapTests(SchedulingTestCase):
         )
         result = self.scheduler.tick(now=NOW)
         self.assertEqual(len(result["fired"]), 1)
+
+    def test_a_refused_request_without_a_reservation_unblocks_the_next_occurrence(self):
+        from backend.strategies.models import HostedExecutionRequest
+
+        schedule = self.schedule(kind="calendar", calendar_dates=["2026-10-10"])
+        evaluation = "sched:sch-1:2026-10-09"
+        self.seed_fired_occurrence(
+            due_at=datetime(2026, 10, 9, 4, 0, tzinfo=timezone.utc),
+            evaluation_id=evaluation, reservation_status="released",
+        )
+        with self.factory.begin() as session:
+            session.execute(text("DELETE FROM strategy_reservations"))
+            session.add(HostedExecutionRequest(
+                request_id="request-1", owner_id="app:o", strategy_id=schedule["strategy_id"],
+                canonical_strategy_id=schedule["strategy_id"], account_id=schedule["account_scope"],
+                execution_environment="paper", strategy_run_id="run-1", version_id=schedule["version_id"],
+                source_sha256="sha", policy_hash="policy", plan_id=f"plan-{evaluation}", plan_hash="h",
+                authorization_mode="approval_based", status="dispatch_unresolved",
+                idempotency_key="request-1", request_hash="hash",
+            ))
+        self.assertEqual(self.scheduler.tick(now=NOW)["deferred"], ["sch-1:2026-10-10"])
+        with self.factory.begin() as session:
+            session.get(HostedExecutionRequest, "request-1").status = "refused"
+        self.assertEqual(self.scheduler.tick(now=NOW + timedelta(minutes=1))["fired"], ["sch-1:2026-10-10"])
 
     def test_a_released_reservation_does_not_block(self):
         self.schedule(kind="calendar", calendar_dates=["2026-10-10"])

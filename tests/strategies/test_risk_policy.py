@@ -133,7 +133,7 @@ class EffectivePolicyTests(unittest.TestCase):
                 "daily_loss_budget_inr": 250.0,
             }
         )
-        self.assertEqual(operator["notional_limit_inr"], 800.0)
+        self.assertNotIn("notional_limit_inr", operator)
         self.assertEqual(operator["max_loss_inr"], 250.0)
         self.assertNotIn("allocation_inr", operator)
 

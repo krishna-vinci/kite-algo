@@ -387,6 +387,14 @@ class OrdersService:
             if kite_writer.ownership_token() is not owner_token:
                 raise KiteWriteNotSent("KITE_WRITER_NOT_OWNED")
 
+            if (
+                claim_source == "hosted_adapter" and attribution and attribution.entry_surface == "hosted_plan"
+                and req.product.value == "CNC" and req.transaction_type.value == "SELL"
+            ):
+                # The writer runs this check right before the order leaves.
+                if before_send is None:
+                    raise OrderNotSent(409, "Kite holdings could not be verified for this sell")
+
             variety = params.pop('variety')
             variety_value = variety.value if isinstance(variety, Variety) else str(variety)
             # Kite rejects a MARKET / SL-M order that carries no market protection,

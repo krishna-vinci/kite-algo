@@ -30,6 +30,7 @@ from sqlalchemy import text
 from backend.app.database import SessionLocal
 from backend.platform import trading_readiness
 from backend.strategies.execution import ExecutionRefusal, PaperPlanExecutor
+from backend.strategies.financing import increases_exposure, plan_exposure
 from backend.strategies.live_adapter import LivePlanAdapter, LiveRefusal
 from backend.strategies.live_authority import LiveAuthorityRefusal, derive_live_authority, live_authority_reader
 from backend.strategies.live_readers import (
@@ -258,7 +259,9 @@ class LivePlanExecutor:
                     "LIVE_PLAN_COMPOSITION_EMPTY", {"plan_id": plan_id}
                 )
             lane = lane_for_plan(plan)
-            increasing = mis_reduction is None and any(self._increases_exposure(dict(leg)) for leg in legs)
+            with self.session_factory() as db:
+                exposure = plan_exposure(db, plan, execution_environment="live")
+            increasing = mis_reduction is None and increases_exposure(exposure)
             # The C2 per-lane allowlist, checked at ADMISSION: a lane that this
             # deployment has not opened cannot take NEW exposure. A plan whose
             # frozen legs only reduce is still admitted, so closing a lane never
@@ -309,19 +312,12 @@ class LivePlanExecutor:
                 margin_reader = lambda account, plan: live_margin_evidence(
                     account, plan, session_factory=self.session_factory
                 )
-            margin = margin_reader(account_id, plan)
+            margin = margin_reader(account_id, plan) if increasing else None
             session_id_reader = self._session_id_reader or (
                 lambda account: live_session_id_for_account(account, session_factory=self.session_factory)
             )
             session_id = session_id_reader(account_id)
             quote_reader = self._quote_reader or live_quote_for_leg
-            quote = None
-            if len(legs) == 1:
-                # A one-leg plan's quote is read up front and validated as before;
-                # a multi-leg parent reads a FRESH quote per leg at dispatch.
-                quote = quote_reader(legs[0])
-                if hasattr(quote, "__await__"):
-                    quote = await quote
             adapter = self.adapter or build_live_plan_adapter(
                 self.session_factory,
                 intent_handler=self._intent_handler,
@@ -334,7 +330,6 @@ class LivePlanExecutor:
                 actor=actor,
                 run_binding=binding,
                 evaluation_authority=authority,
-                quote=quote,
                 margin_evidence=margin,
                 session_id=session_id,
                 lane=lane,
@@ -417,20 +412,6 @@ class LivePlanExecutor:
             ),
             "owner_actor_id": str((authority or {}).get("owner_actor_id") or ""),
         }
-
-    @staticmethod
-    def _increases_exposure(leg: Mapping[str, Any]) -> bool:
-        current = int(leg.get("_current_quantity") or 0)
-        target_raw = leg.get("signed_quantity")
-        if target_raw is None:
-            return True
-        target = int(target_raw)
-        if target == 0:
-            return False
-        if current == 0 or current * target > 0:
-            return abs(target) > abs(current)
-        # Crossing or leaving flat always increases the book on one side.
-        return True
 
     def _reservation_preconditions(self, reservation: Optional[Dict[str, Any]]) -> None:
         plan_id = str(reservation.get("plan_id") or "") if reservation else ""
@@ -936,13 +917,15 @@ class LivePlanExecutor:
                     option_price_max_drift_pct=self._option_price_max_drift_pct,
                 )
                 staged_gate = str(spec.release_rule) == RULE_STAGED_FUNDING_GATE
+                with self.session_factory() as db:
+                    exposure = plan_exposure(db, plan, execution_environment="live")
                 result = await adapter.release_step(
                     plan,
                     spec,
                     binding=binding,
                     authority=authority,
                     actor=actor,
-                    margin_evidence=None if staged_gate else margin_reader(account_id, plan),
+                    margin_evidence=margin_reader(account_id, plan) if increases_exposure(exposure) and not staged_gate else None,
                     funds_reader=(lambda: margin_reader(account_id, plan))
                     if staged_gate
                     else None,
