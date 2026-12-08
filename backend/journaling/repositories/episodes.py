@@ -156,7 +156,7 @@ class JournalEpisodeRepository(JournalBaseRepository):
         for fill, effect, net_qty in fills:
             delta = fill["quantity"] if fill["side"] == "BUY" else -fill["quantity"]
             cash_flow = -delta * fill["price"]
-            if (
+            fact_matches = (
                 fill["episode_id"] == episode_id
                 and fill["projected_at"] == fill["fill_timestamp"]
                 and fill["position_effect"] == effect
@@ -164,8 +164,7 @@ class JournalEpisodeRepository(JournalBaseRepository):
                 and fill["projected_quantity"] == fill["quantity"]
                 and fill["projected_price"] == fill["price"]
                 and fill["projected_cash_flow"] == cash_flow
-            ):
-                continue
+            )
             if fill["episode_id"] and fill["episode_id"] != episode_id:
                 moved_episodes[fill["episode_id"]] = episode_id
             params = {
@@ -175,25 +174,28 @@ class JournalEpisodeRepository(JournalBaseRepository):
                 "source_key": fill["source_key"], "environment": fill["environment_id"],
                 "side": fill["side"], "quantity": fill["quantity"], "price": fill["price"], "cash_flow": cash_flow,
             }
-            db.execute(text("""
-                UPDATE public.journal_execution_facts
-                SET episode_id = :episode, fill_timestamp = :at, position_effect = :effect,
-                    side = :side, quantity = :quantity, price = :price, gross_cash_flow = :cash_flow,
-                    payload_json = payload_json || jsonb_build_object('episode_id', CAST(:episode AS uuid))
-                WHERE id = :id
-            """), params)
-            db.execute(text("""
-                UPDATE public.journal_execution_intents
-                SET episode_id = :episode, requested_at = :at, resolved_at = :at,
-                    result_json = result_json || jsonb_build_object(
-                        'position_effect', CAST(:effect AS text), 'previous_qty', CAST(:previous_qty AS integer),
-                        'next_qty', CAST(:next_qty AS integer))
-                WHERE id = :intent AND channel = 'fills'
-            """), params)
+            if not fact_matches:
+                db.execute(text("""
+                    UPDATE public.journal_execution_facts
+                    SET episode_id = :episode, fill_timestamp = :at, position_effect = :effect,
+                        side = :side, quantity = :quantity, price = :price, gross_cash_flow = :cash_flow,
+                        payload_json = payload_json || jsonb_build_object('episode_id', CAST(:episode AS uuid))
+                    WHERE id = :id
+                """), params)
+                db.execute(text("""
+                    UPDATE public.journal_execution_intents
+                    SET episode_id = :episode, requested_at = :at, resolved_at = :at,
+                        result_json = result_json || jsonb_build_object(
+                            'position_effect', CAST(:effect AS text), 'previous_qty', CAST(:previous_qty AS integer),
+                            'next_qty', CAST(:next_qty AS integer))
+                    WHERE id = :intent AND channel = 'fills'
+                """), params)
             db.execute(text("""
                 UPDATE public.journal_timeline_events
                 SET episode_id = :episode, occurred_at = :at,
                     payload_json = payload_json || jsonb_build_object('position_effect', CAST(:effect AS text))
                 WHERE environment_id = :environment AND channel = 'fills' AND event_type = 'fill_recorded'
                   AND payload_json ->> 'source_fact_key' = :source_key
+                  AND (episode_id IS DISTINCT FROM :episode OR occurred_at IS DISTINCT FROM :at
+                       OR payload_json ->> 'position_effect' IS DISTINCT FROM :effect)
             """), params)

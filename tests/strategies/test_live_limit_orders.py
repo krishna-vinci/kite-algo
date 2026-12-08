@@ -114,6 +114,7 @@ class _FakeSubmissions:
         detail=None,
         merge_detail=True,
         consumer_token=None,
+        awaiting_reply=False,
         db=None,
     ):
         key = (str(plan_id), int(step_no))
@@ -128,6 +129,8 @@ class _FakeSubmissions:
                 "detail": {},
             },
         )
+        if awaiting_reply and (row["state"] not in ("pending", "releasing") or row["broker_order_ids"]):
+            return dict(row)
         if str(row.get("state") or "") not in TERMINAL:
             row["state"] = str(state)
         if consumer_token is not None:
@@ -687,7 +690,7 @@ class _RecordingBarrier:
     def __init__(self):
         self.events = []
 
-    def record_work_event(self, **kwargs):
+    def record_work_event_once(self, **kwargs):
         self.events.append(kwargs)
 
 

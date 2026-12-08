@@ -24,6 +24,7 @@ import hashlib
 import json
 import logging
 import uuid
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Mapping, Optional
@@ -984,8 +985,8 @@ class ReservationLedger:
             ).scalar_one_or_none()
             return self._view(row) if row is not None else None
 
-    def for_plan(self, plan_id: str) -> Optional[Dict[str, Any]]:
-        with self.session_factory() as session:
+    def for_plan(self, plan_id: str, *, db: Optional[Any] = None) -> Optional[Dict[str, Any]]:
+        with (nullcontext(db) if db is not None else self.session_factory()) as session:
             row = session.execute(
                 select(StrategyReservation).where(
                     StrategyReservation.plan_id == str(plan_id)

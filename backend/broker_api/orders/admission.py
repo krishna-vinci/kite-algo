@@ -53,6 +53,44 @@ def open_claims(db, *, account_id, exchange, tradingsymbol, product):
     """), dict(account_id=account_id, exchange=exchange, tradingsymbol=tradingsymbol, product=product)).mappings().all()
 
 
+def _strategy_cnc_order_open(db, coordinate, side, client_order_ref):
+    return db.execute(text("""
+        SELECT 1
+        FROM public.live_order_intents ours
+        JOIN public.strategy_run_bindings binding ON binding.strategy_run_id = ours.strategy_run_id
+            AND binding.account_id = ours.account_id AND binding.execution_environment = 'live'
+        JOIN public.kite_write_claims c ON c.account_id = ours.account_id
+            AND c.exchange IN ('NSE', 'BSE') AND c.tradingsymbol = :tradingsymbol
+            AND c.product = 'CNC' AND c.side = :side
+        JOIN public.live_order_intents prior ON prior.account_id = c.account_id
+            AND prior.client_order_ref = c.client_order_ref
+        JOIN public.strategy_run_bindings owner ON owner.strategy_run_id = prior.strategy_run_id
+            AND owner.account_id = prior.account_id AND owner.execution_environment = 'live'
+            AND owner.strategy_id = binding.strategy_id
+        WHERE ours.account_id = :account_id AND ours.client_order_ref = :tag
+          AND (c.state IN ('pending', 'unknown', 'placed', 'working') OR (
+            c.state = 'terminal' AND c.filled_quantity > 0
+            AND (c.fills_accounted_quantity < c.filled_quantity OR (NOT EXISTS (
+                SELECT 1 FROM public.live_plan_submissions s
+                WHERE s.account_id = c.account_id AND s.strategy_id = owner.strategy_id
+                  AND s.step_ref = prior.idempotency_key
+                  AND (s.detail ->> 'kite_write_claim_id' = c.claim_id OR s.broker_order_ids ? c.broker_order_id)
+                  AND (s.state = 'filled' OR s.detail ->> 'published_generation' IS NOT NULL)
+            )
+            AND NOT EXISTS (
+                SELECT 1 FROM public.reduction_operation_orders r
+                JOIN public.reduction_operations op ON op.op_id = r.op_id
+                WHERE r.claim_id = c.claim_id AND r.slice_no = 0
+                  AND op.strategy_id = owner.strategy_id
+                  AND r.filled_qty = c.filled_quantity AND r.fills_ingested_qty >= c.filled_quantity
+                  AND (r.round_no < op.rounds_used OR op.accounting_complete)
+                  AND op.ledger_version IS NOT NULL
+            )))
+          ))
+        LIMIT 1
+    """), {**coordinate, "side": side, "tag": client_order_ref}).first() is not None
+
+
 def claim_write(db, *, account_id, exchange, tradingsymbol, product, side, quantity,
                 purpose, client_order_ref, source, autoslice=False, priority="normal"):
     coordinate = dict(account_id=account_id, exchange=exchange, tradingsymbol=tradingsymbol, product=product)
@@ -75,6 +113,12 @@ def claim_write(db, *, account_id, exchange, tradingsymbol, product, side, quant
                 raise OrderNotSent(503, "LIVE_LANES_CLOSED") from exc
             if not lanes_open:
                 raise OrderNotSent(503, "LIVE_LANES_CLOSED")
+        if product == "CNC" and exchange in ("NSE", "BSE"):
+            # Either cash exchange can trade the same delivery holding.
+            db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                       {"key": f"cnc:{account_id}:{tradingsymbol}"})
+            if _strategy_cnc_order_open(db, coordinate, side, client_order_ref):
+                raise OrderNotSent(409, "An earlier order for this share is still open")
         db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": lock_key})
         existing_exit = purpose == "other" and priority == "reduction"
         mis_exit = existing_exit and is_strategy_mis_exit(product, source)

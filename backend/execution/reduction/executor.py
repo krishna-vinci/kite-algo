@@ -317,7 +317,10 @@ class ReductionExecutor:
                 raise ReductionBlocked("CNC_NEGATIVE_IS_HOLDING_SALE")
             if uses_holdings and own > 0:
                 try:
-                    broker = await cnc_sellable(kite, op["exchange"], op["tradingsymbol"], op["instrument_token"], row)
+                    broker = await cnc_sellable(
+                        kite, op["exchange"], op["tradingsymbol"], op["instrument_token"], positions,
+                        required_quantity=own if remaining is None else min(own, remaining),
+                    )
                 except HoldingsUnavailable as exc:
                     raise ReductionBlocked("HOLDINGS_UNAVAILABLE") from exc
             sizing = size_reduction(remaining_target=remaining, own=own, broker=broker,

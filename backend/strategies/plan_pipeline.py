@@ -94,11 +94,14 @@ def _leg_margin_required_inr(
     items = []
     for leg in legs:
         if leg.get("signed_quantity") is None and leg.get("target_weight") is not None:
+            weight = abs(float(leg["target_weight"]))
+            if weight == 0:
+                continue
             price = float(leg.get("reference_price") or 0)
             if capital_basis is None or price <= 0:
                 return None
             quantity = (
-                abs(float(leg.get("target_weight") or 0.0))
+                weight
                 * capital_basis
                 * max(0.0, 1.0 - buffer_pct)
                 / price

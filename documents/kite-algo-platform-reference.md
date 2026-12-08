@@ -69,8 +69,8 @@ plans.
 | mcp-go | `compose.mcp-go.yml:8-34` (profile `mcp`) | Go MCP adapter, 73 tools | 18789:8788 |
 
 - **Migrations.** `alembic upgrade head` runs before uvicorn (`compose.yml:123`, `Dockerfile:42`). The repository head
-  is `20261209_000062`. The data migration caps existing allocations at any tighter gross limit and clears
-  the retired policy fields. Their columns and the original grant records remain in the database.
+  is `20261209_000063` (Kite fill timestamps), following `20261209_000062` (instrument catalog compaction).
+  Reading an admission policy leaves the stored limits and grant records intact.
   - **PARTIAL:** lifespan startup also executes `backend/schema.sql` (`backend/app/bootstrap.py:48-61,296`,
     `backend/app/database.py:26-33`). There are two schema paths.
 - **Deploy.** Build all images first, then recreate `finance-app` first so it migrates, then the rest. See
@@ -204,7 +204,7 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     full 200/minute and 3,000/day. Reductions are dequeued first and can use the fourth in-flight slot when
     three normal writes are already in flight. Placement and cancellation accept a priority argument that
     defaults to normal.
-  - Reduction preflight reads occupy at most three in-flight slots without holding the dispatcher. Stop-loss
+  - Writer preflight reads occupy at most three in-flight slots without holding the dispatcher. Stop-loss
     placements and cancels without a preflight can use the fourth slot. A ready preflight waits for pacing
     and refreshes once if its evidence is older than two seconds. Reduction cost quotes have a two-second
     deadline and use the unavailable cost contract on timeout.
@@ -328,7 +328,7 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 - **`hosted_execution_grants`** (`:403-516`): standing authorisation. A grant is bound to the version, source hash,
   account, environment and policy snapshot. There is one active grant per (strategy, account, environment).
   Grant, queued request and dependent release checks compare the normalized allocation, daily loss and run
-  protection. Legacy snapshots apply the same gross ceiling as the migration before comparison
+  protection. Legacy snapshots and current policies apply the same effective allocation rule before comparison
   (`backend/strategies/execution_authorization.py`).
 - **`hosted_execution_requests`** (`:519-622`): requested → awaiting_approval or queued → dispatching → executed,
   refused, rejected or dispatch_unresolved.
@@ -527,8 +527,11 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 - Admission, the live entry gate and execution classify from the attributed position and the frozen target.
   A smaller same-side position or a close reduces exposure. A larger position, a reversal or unknown quantity
   needs the entry controls (`backend/strategies/financing.py`).
-- `PUT /api/strategies/{id}/admission-policy` accepts the old limit fields and ignores them. Responses expose
-  allocation and daily loss. `GET /api/strategies/{id}/proposals` serializes journal proposal UUIDs as strings
+- Allocation reads use the tighter of the stored allocation and any legacy gross cap. Admission, reservation
+  sizing, weights, grant comparison and the owner's policy view all use that amount. A missing allocation
+  stays missing. Saving a policy writes allocation and daily loss and clears the five retired fields, which
+  the API still accepts for older clients (`backend/strategies/{admission,attribution_models}.py`).
+- `GET /api/strategies/{id}/proposals` serializes journal proposal UUIDs as strings
   (`backend/strategies/proposals.py`).
 
 - **Option risk gate** (`:488-730`):
@@ -850,9 +853,9 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   `api/routers/{journal,analytics}.py`). Hosted strategies: paper and live fills land on a journal run keyed by
   the strategy run. Episodes for a bound strategy follow its fills by instrument and product across runs and
   trading days. An episode closes at the fill that brings the net quantity to zero. The existing maintenance
-  cycle repairs projected episodes from the fill ledger, including timestamps and prior splits. Empty superseded
-  episodes retain their IDs and notes. Live ownership uses the same order links and run bindings as the owner
-  trade view, and the Journal retains its existing charge calculation
+  cycle repairs projected episodes and their timeline events from the fill ledger, including timestamps and
+  prior splits. Empty superseded episodes retain their IDs and notes. Live ownership uses the same order links
+  and run bindings as the owner trade view, and the Journal retains its existing charge calculation
   (`backend/journaling/{live_projector,runtime}.py`, `backend/journaling/repositories/episodes.py`).
   Execution-request decisions and protection exits are attached to their originating runs
   (`backend/strategies/journal_bridge.py`). Journal rules are not enforced by admission (they carry no
@@ -1026,15 +1029,22 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
   purchase as a BSE holding, so the other exchange's row for the symbol is accepted when there is no exact row.
   Availability includes T+1 shares, deducts pledged collateral, and applies the larger of `used_quantity` and
   the negative CNC net as a debit. If Kite already reduced the holding quantity for a sale, this can undercount.
-  Working orders retain the existing clearance checks, and an unreadable or malformed holdings snapshot blocks
-  with `HOLDINGS_UNAVAILABLE`. The writer repeats sizing at the queue head. Recovery accounts and republishes
+  A verified positive CNC day net can cover the full sell if holdings are unreadable. Other unreadable or
+  malformed holdings evidence blocks with `HOLDINGS_UNAVAILABLE`. The writer repeats sizing at the queue head.
+  Working orders retain the existing clearance checks. Recovery accounts and republishes
   holding-sale fills, and a negative CNC net never triggers a buy. Account close and the kill switch size from
   positions only (`backend/execution/reduction/{executor,positions}.py`).
-- Hosted single-instrument and portfolio CNC sells use the same sellable-quantity reader as Flatten. Positive
-  CNC day positions can cover same-day buys. A hosted sell must fit both the remaining attributed quantity
-  above the frozen target and the available Kite quantity. The coordinate claim is recorded before checking
-  and the writer checks again at handoff. Missing or insufficient availability records a proven unsent claim
+- The writer checks hosted CNC sells once at handoff with the same broker availability reader as Flatten.
+  All hosted reductions also re-read the attributed quantity at handoff. The order must reduce exposure
+  within the frozen target. An insufficient position records a proven unsent claim
   (`backend/strategies/live_adapter.py`, `backend/broker_api/orders/service.py`).
+- The CNC claim transaction keeps a same-side order from the same strategy and share from going out
+  across NSE and BSE while an earlier order can still fill or its fills are unpublished. This includes
+  Flatten rounds (`backend/broker_api/orders/admission.py`).
+- The writer prices a hosted CNC buy using the fresh quote or, for a staged buy, the same bounded
+  limit price used for authorization. The resulting book plus pending buys must fit the effective allocation,
+  and the order must fit available cash. MARKET orders retain market protection
+  (`backend/strategies/live_adapter.py`).
 - A running hosted strategy's live single-instrument MIS reduction queues without owner approval and releases
   on dispatch (`backend/strategies/execution_requests.py`, `backend/strategies/live_sequence.py`). The writer
   checks the newly published strategy book under the existing coordinate claim. Configured protection
@@ -1048,7 +1058,9 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
   leases. For hosted single-instrument CNC and MIS, the stored write claim and its tag recover a broker
   order ID even if the placement reply was lost. The existing outcome consumer uses the ingested trades
   to settle the step, reservation and strategy book.
-- A request already reported as `dispatch_unresolved` is settled but never sent later.
+- A request already reported as `dispatch_unresolved` is settled without replay. For portfolios,
+  durable proof of no send releases the scheduled predecessor once the steps and reservation are
+  settled. Unknown broker outcomes continue to block it (`backend/strategies/live_recovery.py`).
 - An interrupted single-instrument dispatch can requeue when the durable write claim was never committed
   and the attempt and plan still qualify. If those checks fail, the request ends with a named refusal
   and a `not_sent` outcome. A committed claim with no matching order stays fenced and can be resolved

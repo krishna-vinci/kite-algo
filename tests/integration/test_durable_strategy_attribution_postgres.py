@@ -1374,6 +1374,38 @@ def test_kite_fill_time_migration_preserves_identity_and_reverses_exactly(dispos
     assert book() == book_before
 
 
+def test_journal_repairs_a_stale_timeline_after_the_fact_already_matches(disposable_db):
+    from backend.journaling.live_projector import LiveJournalProjector
+    from backend.journaling.repository import JournalRepository
+
+    sf = disposable_db
+    seed_strategy(sf)
+    seed_token(sf)
+    seed_run(sf, run_id="run-buy")
+    seed_binding(sf, run_id="run-buy", sid="stg-1")
+    seed_intent(sf, order_id="buy", run_id="run-buy")
+    buy_at = datetime(2026, 12, 8, 4, 0, tzinfo=timezone.utc)
+    seed_fill(sf, order_id="buy", trade_id="buy", qty=2, at=buy_at.isoformat())
+    repository = JournalRepository(sf)
+    LiveJournalProjector(repository=repository).project()
+    buy = repository.find_v2_execution_fact_by_source(source_type="live_fill", source_fact_key="kite:A:buy")
+    assert buy and (buy.fill_timestamp, buy.position_effect) == (buy_at, "open")
+
+    _exec(sf, """
+        UPDATE journal_timeline_events SET episode_id = NULL, occurred_at = occurred_at + interval '1 hour',
+            payload_json = payload_json || '{"position_effect": "close"}'::jsonb
+        WHERE payload_json ->> 'source_fact_key' = 'kite:A:buy' AND event_type = 'fill_recorded'
+    """)
+    repository.repair_fill_episodes()
+    with sf() as db:
+        timeline = db.execute(text("""
+            SELECT episode_id::text, occurred_at, payload_json ->> 'position_effect'
+            FROM journal_timeline_events
+            WHERE payload_json ->> 'source_fact_key' = 'kite:A:buy' AND event_type = 'fill_recorded'
+        """)).one()
+    assert tuple(timeline) == (str(buy.episode_id), buy_at, "open")
+
+
 @pytest.mark.parametrize("legacy_episodes", [False, True])
 def test_journal_closes_a_strategy_trade_across_runs(disposable_db, legacy_episodes):
     from types import SimpleNamespace

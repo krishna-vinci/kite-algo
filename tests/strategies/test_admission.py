@@ -2101,6 +2101,20 @@ class LiveMarginEvidenceReaderTests(unittest.TestCase):
         self.assertIn("source", evidence)
         self.assertIsInstance(evidence["as_of"], datetime)
 
+    def test_weighted_rebalance_skips_the_zero_target_without_a_price(self):
+        from types import SimpleNamespace
+        from backend.strategies.plan_pipeline import _leg_margin_required_inr
+
+        plan = {"resolved_plan": {"capital_basis_inr": 1000}}
+        legs = [
+            {"tradingsymbol": "EXIT", "target_weight": 0},
+            {"tradingsymbol": "ENTRY", "target_weight": 1, "reference_price": 100},
+        ]
+        with mock.patch("backend.broker_api.orders.service.OrdersService.order_margins",
+                        return_value=[SimpleNamespace(total=1000)]) as margins:
+            self.assertEqual(_leg_margin_required_inr(object(), "kite:A", plan, legs), 1000)
+        self.assertEqual([(leg.tradingsymbol, leg.quantity) for leg in margins.call_args.args[1]], [("ENTRY", 10)])
+
     def test_a_programming_error_inside_the_reader_propagates(self):
         from backend.strategies import plan_pipeline
 

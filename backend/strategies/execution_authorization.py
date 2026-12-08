@@ -33,7 +33,7 @@ from typing import Any, Callable, Dict, Mapping, Optional
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
-from backend.strategies.attribution_models import Strategy, StrategyAdmissionPolicy
+from backend.strategies.attribution_models import Strategy, StrategyAdmissionPolicy, effective_allocation
 from backend.strategies.models import (
     HostedExecutionAudit,
     HostedExecutionGrant,
@@ -152,7 +152,7 @@ class ExecutionAuthorizationService:
             return None
         return {
             "account_id": str(row.account_id),
-            "allocation_inr": None if row.allocation_inr is None else float(row.allocation_inr),
+            "allocation_inr": effective_allocation(row.allocation_inr, row.gross_notional_inr),
             "daily_loss_budget_inr": (
                 None if row.daily_loss_budget_inr is None else float(row.daily_loss_budget_inr)
             ),
@@ -181,13 +181,9 @@ class ExecutionAuthorizationService:
         normalized = dict(snapshot)
         admission = normalized.get("admission")
         if isinstance(admission, Mapping):
-            allocation = admission.get("allocation_inr")
-            gross = admission.get("gross_notional_inr")
-            if allocation is not None and gross is not None:
-                allocation = min(allocation, gross)
             normalized["admission"] = {
                 "account_id": admission.get("account_id"),
-                "allocation_inr": allocation,
+                "allocation_inr": effective_allocation(admission.get("allocation_inr"), admission.get("gross_notional_inr")),
                 "daily_loss_budget_inr": admission.get("daily_loss_budget_inr"),
             }
         return sha256_json(normalized)

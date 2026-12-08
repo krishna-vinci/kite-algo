@@ -471,21 +471,10 @@ class ProposalStore:
         return numeric
 
     def _capital_basis(self, submission: ProposalSubmission) -> float:
-        from backend.strategies.attribution_models import StrategyAdmissionPolicy
+        from backend.strategies.admission import AdmissionService
 
-        with self.session_factory() as session:
-            row = session.execute(
-                select(StrategyAdmissionPolicy).where(
-                    StrategyAdmissionPolicy.strategy_id == str(submission.strategy_id)
-                )
-            ).scalar_one_or_none()
-        allocation = None
-        if row is not None and str(row.account_id or "") == str(submission.account_id):
-            allocation = row.allocation_inr
-        try:
-            allocation = None if allocation is None else float(allocation)
-        except (TypeError, ValueError):
-            allocation = None
+        policy = AdmissionService(self.session_factory).policy_for(str(submission.strategy_id))
+        allocation = policy["allocation_inr"] if policy and policy["account_id"] == str(submission.account_id) else None
         if allocation is None or allocation <= 0:
             raise ValidationRefusal(
                 "CAPITAL_BASIS_UNAVAILABLE",
@@ -498,7 +487,7 @@ class ProposalStore:
                     ),
                 },
             )
-        return float(allocation)
+        return allocation
 
     def _resolve_existing(self, existing: Mapping[str, Any], digest: str) -> Dict[str, Any]:
         if str(existing.get("payload_sha256") or "") != digest:

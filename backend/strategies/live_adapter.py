@@ -64,7 +64,7 @@ from backend.broker_api.orders.writer import OrderNotSent
 
 from .admission import AdmissionService, margin_max_age_seconds
 from .approvals import ApprovalService
-from .financing import increases_exposure
+from .financing import increases_exposure, opens_or_grows_exposure
 from backend.options.market.freshness import (
     LIVE_OPTION_CHAIN_MAX_AGE_SECONDS,
     validate_option_chain_at_send,
@@ -1295,9 +1295,9 @@ class LivePlanAdapter:
             "legs_considered": len(baseline),
         }
 
-    def _check_reservation(self, plan: Mapping[str, Any]) -> Dict[str, Any]:
+    def _check_reservation(self, plan: Mapping[str, Any], *, db: Any = None) -> Dict[str, Any]:
         plan_id = str(plan.get("plan_id") or "")
-        reservation = self.ledger.for_plan(plan_id)
+        reservation = self.ledger.for_plan(plan_id, db=db) if db is not None else self.ledger.for_plan(plan_id)
         if reservation is None or str(reservation.get("status") or "") not in ("active", "renewed"):
             raise LiveRefusal(
                 "LIVE_RESERVATION_REQUIRED",
@@ -1756,8 +1756,6 @@ class LivePlanAdapter:
 
         The exposure test is shared with admission and reservations.
         """
-        from .financing import opens_or_grows_exposure
-
         plan_id = str(plan.get("plan_id") or "")
         target_raw = leg.get("signed_quantity")
         long_only = False
@@ -1987,6 +1985,7 @@ class LivePlanAdapter:
                 execution_environment="live",
             )
             self._check_roll_peer_book(plan)
+            self._check_portfolio_send_fence(claim_session, plan)
             parent, created = sequence.materialize(
                 plan=plan,
                 lane=resolved_lane,
@@ -2223,12 +2222,27 @@ class LivePlanAdapter:
                 quote = await quote
         return self._check_quote(plan, leg, quote or {})
 
-    async def _send_preflight(self, kite, plan, leg, spec, quantity, side):
+    def _check_portfolio_send_fence(self, db, plan):
+        if plan.get("plan_kind") == "target_weights" and self.submissions._dialect(db) == "postgresql":
+            from .live_recovery import portfolio_send_fenced
+
+            if portfolio_send_fenced(db, str(plan["plan_id"])):
+                raise OrderNotSent(409, "SUBMISSION_FENCED")
+
+    async def _send_preflight(self, kite, plan, leg, spec, quantity, side, quote, execution_order):
         from .market_session import is_gated_exchange
 
         exchange = leg["broker_exchange"] or leg["exchange"]
+        if spec.product == "CNC" and side == "BUY" and spec.increases_exposure:
+            self._check_quote_at_handoff(plan, leg, quote)
+            try:
+                price = float(execution_order["price"] if execution_order else quote["ltp"])
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise OrderNotSent(409, "A fresh quote for this buy could not be verified") from exc
+            await asyncio.to_thread(self._check_cnc_buy, kite, plan, leg, spec, quantity, price)
+            self._check_quote_at_handoff(plan, leg, quote)
         if spec.product == "CNC" and side == "SELL":
-            await self._check_cnc_sell(kite, plan, leg, exchange, spec.target_quantity, quantity)
+            await self._check_cnc_sell(kite, plan, leg, exchange, quantity)
         if is_gated_exchange(exchange):
             try:
                 state = await asyncio.to_thread(self.admission.market_session_state, exchange, self._clock())
@@ -2237,7 +2251,111 @@ class LivePlanAdapter:
             if not state.get("open"):
                 raise OrderNotSent(409, "The market is closed or its session could not be verified")
 
-    async def _check_cnc_sell(self, kite, plan, leg, exchange, target, quantity):
+        if not spec.increases_exposure:
+            await asyncio.to_thread(self._check_reduction_size, plan, leg, spec.target_quantity, quantity, side)
+
+    def _check_quote_at_handoff(self, plan, leg, quote):
+        try:
+            self._check_quote(plan, leg, quote or {})
+        except LiveRefusal as exc:
+            raise OrderNotSent(409, "A fresh quote for this buy could not be verified") from exc
+
+    def _check_cnc_buy(self, kite, plan, leg, spec, quantity, price):
+        import math
+        from .financing import account_capacity_held_inr, capacity_held, current_book
+        from .plan_pipeline import _live_balance
+
+        account = str(plan["account_id"])
+        strategy = str(plan["strategy_id"])
+        plan_id = str(plan["plan_id"])
+        over_budget = "The price moved above the strategy's money"
+        unavailable = "The strategy's money could not be verified for this buy"
+        try:
+            with self.session_factory() as db, db.begin():
+                self.ledger._lock_account(db, account)
+                policy = self.admission.policy_for(strategy) or {}
+                allocation = policy.get("allocation_inr")
+                book, unresolved = current_book(
+                    db, account_id=account, strategy_id=strategy, execution_environment="live",
+                )
+                if allocation is None or unresolved or not math.isfinite(price) or price <= 0:
+                    raise OrderNotSent(409, unavailable)
+                coordinate = (leg["instrument_id"], "CNC")
+                prices = {
+                    (str(frozen["instrument_id"]), str(frozen["product"])): float(frozen.get("reference_price") or 0)
+                    for frozen in self._legs(plan)
+                }
+                prices[coordinate] = price
+                book[coordinate] = book.get(coordinate, 0) + quantity
+                if book[coordinate] > spec.target_quantity:
+                    raise OrderNotSent(409, "The strategy's position changed before this buy")
+                if any(not math.isfinite(prices.get(key, 0)) or prices.get(key, 0) <= 0 for key in book):
+                    raise OrderNotSent(409, unavailable)
+                holding_value = sum(abs(size) * prices[key] for key, size in book.items())
+
+                pending = db.execute(text("""
+                    SELECT s.plan_id, s.strategy_id, s.delta_snapshot, s.detail
+                    FROM public.live_plan_submissions s
+                    JOIN public.kite_write_claims c ON c.claim_id = s.detail ->> 'kite_write_claim_id'
+                    WHERE s.account_id = :account AND c.product = 'CNC' AND c.side = 'BUY'
+                      AND s.step_ref <> :ref
+                      AND (c.state IN ('pending', 'unknown', 'placed', 'working')
+                           OR (c.state = 'terminal' AND c.filled_quantity > 0 AND s.state <> 'filled'
+                               AND s.detail ->> 'published_generation' IS NULL))
+                """), {"account": account, "ref": spec.step_ref}).mappings().all()
+                own_plan_pending = other_plan_uplift = account_uplift = 0.0
+                for row in pending:
+                    frozen_cost = float(row["delta_snapshot"].get("notional_inr") or 0)
+                    cost = float(row["detail"].get("buy_cost_inr", frozen_cost))
+                    if str(row["plan_id"]) == plan_id:
+                        own_plan_pending += cost
+                    else:
+                        uplift = max(0.0, cost - frozen_cost)
+                        account_uplift += uplift
+                        if row["strategy_id"] == strategy:
+                            other_plan_uplift += uplift
+                held = capacity_held(
+                    db, account_id=account, strategy_id=strategy, execution_environment="live",
+                    exclude_plan_id=plan_id,
+                )["held_inr"]
+                if holding_value + held + other_plan_uplift + own_plan_pending > float(allocation):
+                    raise OrderNotSent(409, over_budget)
+
+                cost = quantity * price
+                cash = _live_balance((kite.margins() or {}).get("equity"))
+                if cash is None or not math.isfinite(cash):
+                    raise OrderNotSent(409, unavailable)
+                reservation = self._check_reservation(plan, db=db)
+                account_held = account_capacity_held_inr(
+                    db, account_id=account, execution_environment="live",
+                ) - float(reservation.get("reserved_notional_inr") or 0)
+                if cost + own_plan_pending + max(0.0, account_held) + account_uplift > cash:
+                    raise OrderNotSent(409, over_budget)
+                db.execute(text("""
+                    UPDATE public.live_plan_submissions
+                    SET detail = detail || jsonb_build_object('buy_cost_inr', CAST(:cost AS double precision))
+                    WHERE plan_id = :plan AND step_no = :step
+                """), {"plan": plan_id, "step": spec.step_no, "cost": cost})
+        except OrderNotSent:
+            raise
+        except Exception as exc:
+            raise OrderNotSent(409, unavailable) from exc
+
+    def _check_reduction_size(self, plan, leg, target, quantity, side):
+        try:
+            current = self._attributed_quantity(plan, leg)
+        except LiveRefusal as exc:
+            raise OrderNotSent(409, "The strategy's own units could not be verified") from exc
+        remaining = current + (quantity if side == "BUY" else -quantity)
+        if (
+            opens_or_grows_exposure(remaining, current)
+            or (side == "BUY" and remaining > target)
+            or (side == "SELL" and remaining < target)
+        ):
+            action = "sell" if side == "SELL" else "buy"
+            raise OrderNotSent(409, f"The strategy no longer owns enough units for this {action}")
+
+    async def _check_cnc_sell(self, kite, plan, leg, exchange, quantity):
         from backend.execution.reduction.positions import (
             HoldingsUnavailable, PositionsUnavailable, cnc_sellable, read_positions,
         )
@@ -2258,19 +2376,15 @@ class LivePlanAdapter:
             raise OrderNotSent(409, "The CNC sell's instrument identity could not be verified") from exc
         try:
             positions = await read_positions(kite)
-            available = await cnc_sellable(kite, exchange, symbol, token, positions.get((exchange, symbol, "CNC")))
+            available = await cnc_sellable(
+                kite, exchange, symbol, token, positions, required_quantity=quantity,
+            )
         except HoldingsUnavailable as exc:
             raise OrderNotSent(409, "Kite holdings could not be read") from exc
         except PositionsUnavailable as exc:
             raise OrderNotSent(409, "Kite CNC positions could not be verified") from exc
         if available < quantity:
             raise OrderNotSent(409, "The strategy's units are no longer in the Kite account")
-        try:
-            own = await asyncio.to_thread(self._attributed_quantity, plan, leg)
-        except LiveRefusal as exc:
-            raise OrderNotSent(409, "The strategy's own units could not be verified") from exc
-        if own - max(0, target) < quantity:
-            raise OrderNotSent(409, "The strategy no longer owns enough units for this sell")
 
     async def dispatch_step(
         self,
@@ -2289,6 +2403,7 @@ class LivePlanAdapter:
         extra_evidence: Optional[Mapping[str, Any]] = None,
         send_guard: Optional[Callable[[], None]] = None,
         recovery_key: Optional[str] = None,
+        execution_order: Optional[Mapping[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Send ONE already-claimed step through the existing intent handler.
 
@@ -2374,7 +2489,7 @@ class LivePlanAdapter:
         # frozen with the plan, and a price outside that band is a named refusal
         # rather than a widened bound. Non-gated legs keep their current
         # behaviour.
-        execution_order = self._gated_execution_order(
+        execution_order = execution_order or self._gated_execution_order(
             plan,
             spec,
             leg=leg,
@@ -2438,9 +2553,11 @@ class LivePlanAdapter:
                 step_no=step_no,
                 state="releasing",
                 detail={"execution_order": execution_order, "delta": delta, **release_evidence},
+                awaiting_reply=True,
             )
 
         def on_claim(db, claim_id):
+            self._check_portfolio_send_fence(db, plan)
             if recovery_key and not db.execute(text("""
                 SELECT 1 FROM public.hosted_execution_requests
                 WHERE plan_id = :plan AND dispatch_claim_id = :key AND status = 'dispatching'
@@ -2450,13 +2567,14 @@ class LivePlanAdapter:
             self.submissions.fence_placement(db, plan_id=plan_id, step_no=step_no, step_ref=step_ref, claim_id=claim_id)
 
         async def before_send(kite):
-            await self._send_preflight(kite, plan, leg, spec, quantity, side)
+            await self._send_preflight(kite, plan, leg, spec, quantity, side, quote, execution_order)
 
         try:
             result = await self.intent_handler.handle(intent, context={
                 "plan_id": plan_id, "increases_exposure": bool(spec.increases_exposure), "on_claim": on_claim,
                 **({"send_guard": send_guard} if send_guard is not None else {}),
-                **({"before_send": before_send} if not spec.increases_exposure or (spec.product == "CNC" and side == "SELL") else {}),
+                **({"before_send": before_send} if spec.product == "CNC"
+                   or (not spec.increases_exposure and spec.product != "MIS") else {}),
                 **({"recovery_key": recovery_key} if recovery_key else {}),
             })
         except Exception as exc:  # noqa: BLE001 - transport uncertainty is not a retry
@@ -2473,13 +2591,14 @@ class LivePlanAdapter:
                     refusal["message"] = exc.detail
                     if immediate_mis:
                         refusal["refusal_code"] = exc.detail.get("code") if isinstance(exc.detail, dict) else exc.detail
-                self.barrier.record_work_event(
+                self.barrier.record_work_event_once(
                     account_id=account_id,
                     strategy_id=strategy_id,
                     execution_environment="live",
                     event="work_resolved",
                     ref=step_ref,
                     detail={"plan_id": plan_id, "outcome": "not_sent" if not_sent else "rejected"},
+                    dedupe_key=plan_id,
                 )
                 stored = self.submissions.record_outcome(
                     plan_id=plan_id,
@@ -3295,6 +3414,7 @@ class LivePlanAdapter:
                 if self._is_option_plan(plan):
                     self._check_reservation(plan)
             staged_detail = None
+            staged_order = None
             if str(getattr(spec, "release_rule", "")) == RULE_STAGED_FUNDING_GATE:
                 # STAGE 1 - sequencing and price evidence only: it reads no money,
                 # so it may run before the account lock.
@@ -3305,6 +3425,11 @@ class LivePlanAdapter:
                     quote=quote,
                     quote_reader=quote_reader,
                 )
+                staged_order = self._gated_execution_order(
+                    plan, spec, leg=self._leg_view(spec), side=spec.side,
+                    quantity=spec.quantity, quote=validated_quote, session_id=session_id,
+                )
+                quote = validated_quote
                 staged_detail = {
                     "confirmed_reduction_steps": sorted(
                         int(value)
@@ -3348,7 +3473,7 @@ class LivePlanAdapter:
                     authorization = self.ledger.authorize_staged_increase(
                         plan_id=plan_id,
                         step_no=step_no,
-                        requirement_inr=float(validated_quote["ltp"]) * abs(int(spec.quantity)),
+                        requirement_inr=float(staged_order["price"]) * abs(int(spec.quantity)),
                         account_capacity_inr=float(funds["usable"]),
                         quote=dict(validated_quote),
                         funds_evidence=dict(funds),
@@ -3362,6 +3487,7 @@ class LivePlanAdapter:
                             "plan_id": plan_id,
                             "step_no": step_no,
                             "authorization_key": f"{plan_id}:{step_no}",
+                            "message": "The price moved above the strategy's money",
                             "reservation_error": str(getattr(exc, "reason_code", type(exc).__name__)),
                             "reservation_error_detail": dict(getattr(exc, "detail", {}) or {}),
                         },
@@ -3441,6 +3567,7 @@ class LivePlanAdapter:
                 quote_reader=quote_reader,
                 authority=authority,
                 released_by="live-sequence",
+                **({"execution_order": staged_order} if staged_order is not None else {}),
                 extra_evidence=(
                     {**exposure_proof, "staged_funding_gate": staged_detail}
                     if staged_detail
