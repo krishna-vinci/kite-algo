@@ -983,6 +983,15 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 - `GET /worker/runs/{id}/positions` rebuilds the strategy's own book when it is stale, and always for paper.
 - A held live position that matches the published book does not block the strategy's next run.
 - Live Flatten withdraws leftover approvals once the evaluator is proven stopped.
-- Still open: MIS reductions wait for square-off, Flatten cannot sell settled holdings, and a rebalance of an
-  invested portfolio can be refused because existing holdings count against the allocation twice.
+- A running hosted strategy's live single-instrument MIS reduction queues without owner approval and releases
+  on dispatch (`backend/strategies/execution_requests.py`, `backend/strategies/live_sequence.py`). The writer
+  checks the newly published strategy book under the existing coordinate claim. Configured protection
+  square-off and stale-worker exits share that claim and book check. Operator stop with Flatten still
+  uses the reduction executor and the same coordinate claims. A stale size is refused with
+  `LIVE_MIS_EXIT_SIZE_CHANGED`.
+- Live single-instrument MIS entries are refused at the configured square-off time. Overnight MIS is refused
+  at plan validation. Existing steps with the persisted `mis_squareoff` rule retain their original release
+  conditions. Paper MIS executes through the paper executor.
+- Still open: Flatten cannot sell settled holdings, and a rebalance of an invested portfolio can be refused
+  because existing holdings count against the allocation twice.
 - `examples/hosted_platform/nifty_trend.py` is the reference one-instrument delivery strategy.

@@ -38,6 +38,7 @@ import pytest
 # The suite drives its own clock in a disposable database with no imported NSE
 # calendar, so the market session is supplied as EVIDENCE through the production
 # seam rather than guessed (see tests/support/market_session_stub.py).
+from tests.support.kite_writer import fake_kite_writer  # noqa: F401
 from tests.support.market_session_stub import open_market_session  # noqa: F401
 
 PG_ADMIN = os.environ.get("RECONCILIATION_PG_ADMIN") or os.environ.get(
@@ -304,7 +305,7 @@ def _build_app(factory, broker, clock, *, mis_clock=None, fail_margin=False):
 
     from backend.api.repositories.algo_worker_repo import SqlAlchemyAlgoWorkerRepository
     from backend.api.routers import auth as auth_module
-    from backend.api.routers import hosted_lifecycle, strategies, worker_auth, worker_execution
+    from backend.api.routers import hosted_lifecycle, strategies, worker_auth, worker_execution, worker_executions
     from backend.api.routers import worker_proposals
     from backend.strategies.attribution import SqlAttributionStore
     from backend.strategies.execution import PaperPlanExecutor
@@ -316,6 +317,7 @@ def _build_app(factory, broker, clock, *, mis_clock=None, fail_margin=False):
         auth_module.router,
         worker_auth.router,
         worker_execution.router,
+        worker_executions.router,
         worker_proposals.router,
         strategies.router,
         hosted_lifecycle.router,
@@ -659,14 +661,6 @@ def _attributed(factory, strategy_id, account_id):
         )
 
 
-def _clock_base() -> datetime:
-    """A fixed instant AFTER the NSE MIS square-off, so leases stay valid."""
-    real_now = datetime.now(timezone.utc)
-    today_ist = real_now.astimezone(IST).date()
-    squareoff = datetime(today_ist.year, today_ist.month, today_ist.day, 15, 25, tzinfo=IST)
-    return max(real_now, squareoff)
-
-
 class _Env:
     """The shared per-test environment: disposable DB, app, clock, consumer."""
 
@@ -678,10 +672,8 @@ class _Env:
         # the real instant: the reservation the routes create is valid for 900s of
         # wall time, and this suite must not depend on the time of day it runs.
         self.clock = _Clock(datetime.now(timezone.utc))
-        # The PLATFORM SESSION clock decides the MIS square-off. It is pinned to an
-        # instant AFTER the schedule so the square-off is provably due; a test that
-        # wants the "not due" branch moves ``env.session.now`` earlier.
-        self.session = _Clock(_clock_base())
+        # Session timing is independent of the wall-clock lease and quote timestamps.
+        self.session = _Clock(self.clock().astimezone(IST).replace(hour=11, minute=0))
         self.lease_until = max(datetime.now(timezone.utc), self.clock()) + timedelta(hours=12)
         self.app, self.executor = _build_app(
             self.factory,
@@ -1245,7 +1237,280 @@ def test_non_staged_uncertain_release_is_never_retransmitted(pg, live_env):
 # ---------------------------------------------------------------------- MIS
 
 
-def test_mis_squareoff_is_released_by_the_platform_clock_only(pg, live_env):
+class _MisKite:
+    def __init__(self, user_id):
+        self.user_id = user_id
+        self.access_token = f"phase2a-access-token-{user_id}"
+        self.placed = {}
+        self.trades = {}
+
+    def profile(self):
+        return {"user_id": self.user_id}
+
+    def place_order(self, **order):
+        order_id = f"MIS-{len(self.placed) + 1}"
+        self.placed[order_id] = {
+            **order, "order_id": order_id, "instrument_token": INFY_TOKEN,
+            "order_timestamp": datetime.now(timezone.utc), "status": "OPEN",
+            "filled_quantity": 0, "average_price": 1500,
+        }
+        return order_id
+
+    def _post(self, route, *, url_args, params):
+        assert route == "order.place"
+        return self.place_order(**url_args, **params)
+
+    def fill(self, order_id, quantity):
+        order = self.placed[order_id]
+        order["filled_quantity"] += quantity
+        if order["filled_quantity"] == order["quantity"]:
+            order["status"] = "COMPLETE"
+        order["exchange_update_timestamp"] = datetime.now(timezone.utc)
+        self.trades.setdefault(order_id, []).append({
+            **order, "trade_id": f"{order_id}-{order['filled_quantity']}", "quantity": quantity,
+        })
+
+    def order_trades(self, order_id):
+        return self.trades.get(order_id, [])
+
+
+@pytest.fixture
+def mis_kite(pg, live_env, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from backend.algo_runtime.intent_bridge import KiteOrdersIntentHandler
+    from backend.api.routers import worker_execution
+    from backend.broker_api.orders import order_runtime, service
+
+    kite = _MisKite(live_env["broker_user_id"])
+    factory = pg["factory"]
+    monkeypatch.setattr("backend.app.database.SessionLocal", factory)
+    monkeypatch.setattr("backend.strategies.journal_bridge.record_request_decision", lambda *_: None)
+    monkeypatch.setattr("backend.strategies.journal_bridge.record_decision", lambda **_: None)
+    monkeypatch.setattr(service, "SessionLocal", factory)
+    monkeypatch.setattr("backend.broker_api.orders.live_order_intents.SessionLocal", factory)
+    monkeypatch.setattr(order_runtime, "SessionLocal", factory)
+    monkeypatch.setattr(order_runtime, "engine", pg["engine"])
+    monkeypatch.setattr(order_runtime, "_ORDER_RUNTIME_SCHEMA_COMPAT_READY", True)
+    monkeypatch.setattr(order_runtime, "publish_event", AsyncMock())
+    monkeypatch.setattr(order_runtime, "LiveJournalProjector", lambda: SimpleNamespace(project=lambda **_: None))
+    monkeypatch.setattr("backend.execution_accounting.kite_costs.build_live_order_cost_contract",
+                        lambda **_: SimpleNamespace(journal_payload=lambda: {}))
+    monkeypatch.setattr(worker_execution, "_load_live_kite_for_account", lambda _: kite)
+    monkeypatch.setattr(worker_execution, "_refresh_live_account_state", AsyncMock(return_value={}))
+    monkeypatch.setattr(worker_execution, "_live_broker_positions_for_attribution", AsyncMock(return_value=[]))
+    monkeypatch.setattr(KiteOrdersIntentHandler, "_load_kite_client", lambda self, session_id: kite)
+
+    cache = {}
+
+    async def set_key(key, value, *, ex, nx=False):
+        if nx and key in cache:
+            return False
+        cache[key] = value
+        return True
+
+    async def clear_key(_script, _keys, key, value):
+        if cache.get(key) == value:
+            del cache[key]
+
+    monkeypatch.setattr(service, "get_redis", lambda: SimpleNamespace(
+        get=AsyncMock(side_effect=cache.get), set=set_key, eval=clear_key,
+    ))
+    kite.ingestion = order_runtime.CanonicalOrderEventRuntime()
+    kite.cache = SimpleNamespace(sync_account_cache_from_db=AsyncMock(), publish_snapshot=AsyncMock())
+    return kite
+
+
+async def _mis_plan(client, env, attempt, quantity):
+    response = await _submit_proposal(
+        client, attempt,
+        {"target_kind": "single_instrument", "payload": {
+            "instrument_token": INFY_TOKEN, "exchange": "NSE", "tradingsymbol": INFY,
+            "product": "MIS", "target_quantity": quantity, "reference_price": 1500.0,
+        }},
+        account_scope=env.account_scope,
+    )
+    assert response.status_code < 400, response.text
+    return response.json()["plan"]["plan_id"]
+
+
+async def _mis_fill(kite, env, order_id, quantity, *, publish=True):
+    kite.fill(order_id, quantity)
+    await kite.ingestion.ingest_order_book(env.account_scope, [kite.placed[order_id]])
+    assert await kite.ingestion.process_pending_events() == 1
+    assert await kite.ingestion.sync_dirty_orders(
+        kite, kite.cache, account_id=env.account_scope, order_ids=[order_id],
+    ) == 1
+    if publish:
+        return await env.consumer().poll_once()
+
+
+async def _request_mis_exit(client, attempt, plan_id):
+    response = await client.post(
+        "/api/algo-workers/worker/executions", headers=attempt["child_headers"],
+        json={"strategy_run_id": attempt["run_id"], "plan_id": plan_id, "idempotency_key": "mis-exit"},
+    )
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+@pytest.mark.parametrize("exit_path", ["strategy", "partial_entry", "squareoff", "concurrent", "stale_book"])
+def test_mis_exit_through_worker_route_and_writer(pg, live_env, mis_kite, fake_kite_writer, monkeypatch, exit_path):
+    from contextlib import aclosing
+    from types import SimpleNamespace
+
+    from backend.algo_runtime.intent_bridge import KiteOrdersIntentHandler
+    from backend.api.services.protection import BackendProtectionConfig, evaluate_backend_protection
+    from backend.api.services.protection_runtime import submit_worker_protection_exit
+    from backend.broker_api.orders import service
+    from backend.strategies.attribution import publish_book_now
+    from backend.strategies.execution_requests import ExecutionRequestService
+    from backend.strategies.mis_squareoff import squareoff_schedule
+    from backend.strategies.plan_pipeline import PlanExecutionPipeline
+
+    env = _Env(pg, live_env, broker=KiteOrdersIntentHandler(session_factory=pg["factory"]))
+    _seed_catalog(env.factory)
+    requests = ExecutionRequestService(
+        env.factory, pipeline=PlanExecutionPipeline(env.factory, live_executor_factory=lambda: env.executor),
+    )
+
+    async def run():
+        async with fake_kite_writer() as writer, aclosing(await _operator_client(env.app)) as client:
+            writer._interval = 0
+            attempt = await _prepare_live_attempt(
+                client, account_scope=env.account_scope, lease_until=env.lease_until,
+            )
+            strategy_id = attempt["strategy_id"]
+            entry = await _mis_plan(client, env, attempt, 5)
+            executed, _ = await _execute(client, strategy_id, entry)
+            assert executed.status_code == 200, executed.text
+            assert executed.json()["broker_order_ids"] == ["MIS-1"], executed.text
+            held = 2 if exit_path == "partial_entry" else 5
+            entry_counts = await _mis_fill(mis_kite, env, "MIS-1", held)
+            assert entry_counts["partial" if exit_path == "partial_entry" else "filled"] == 1, entry_counts
+            assert _attributed(env.factory, strategy_id, env.account_scope) == held
+
+            async def squareoff():
+                repo = env.app.state.algo_worker_repository
+                book = await repo.get_strategy_book_for_run(strategy_run_id=attempt["run_id"])
+                state = evaluate_backend_protection(
+                    BackendProtectionConfig(enabled=True, operations={"mis_squareoff_buffer_sec": 0}),
+                    state={}, positions=book["legs"], heartbeat_age_sec=0,
+                    now=env.session().replace(hour=15, minute=20), squareoff_schedule=squareoff_schedule(),
+                )
+                if not state.get("triggered_rule"):
+                    return None
+                assert state["triggered_rule"] == "mis_squareoff_buffer", state
+                return await submit_worker_protection_exit(
+                    SimpleNamespace(app=env.app, headers={}), await repo.get_run(attempt["run_id"]), state,
+                )
+
+            async def dispatch():
+                claimed, = requests.claim_next()
+                assert claimed["request_id"] == request["request_id"]
+                return await requests.dispatch(claimed["request_id"], claim_id=claimed["dispatch_claim_id"])
+
+            if exit_path == "squareoff":
+                squared = await squareoff()
+                assert squared["result"]["status"] == "success", squared
+            else:
+                plan_id = await _mis_plan(client, env, attempt, 0)
+                request = await _request_mis_exit(client, attempt, plan_id)
+                assert request["status"] == "queued", request
+                assert request["approval_id"] is None
+                if exit_path == "concurrent":
+                    # The hosted order has been accepted but still works when
+                    # square-off claims the same coordinate.
+                    original = service.OrdersService._record_accepted_claim
+                    entered = asyncio.Event()
+                    release = asyncio.Event()
+
+                    async def pause_ack(*args, **kwargs):
+                        result = await original(*args, **kwargs)
+                        entered.set()
+                        await release.wait()
+                        return result
+
+                    with monkeypatch.context() as patch:
+                        patch.setattr(service.OrdersService, "_record_accepted_claim", staticmethod(pause_ack))
+                        task = asyncio.create_task(dispatch())
+                        try:
+                            await asyncio.wait_for(entered.wait(), timeout=10)
+                            squared = await squareoff()
+                            blocked = squared["result"]["results"][0]
+                            assert blocked["not_sent"] and "COORDINATE_WORKING" in blocked["error"], squared
+                        finally:
+                            release.set()
+                            result = await task
+                elif exit_path == "stale_book":
+                    # Let the other exit book a terminal claim and its fills
+                    # after the hosted step is sized, but before its write claim.
+                    original_handle = env.broker.handle
+
+                    async def squareoff_before_claim(intent, *, context):
+                        squared = await squareoff()
+                        assert squared["result"]["status"] == "success", squared
+                        await _mis_fill(mis_kite, env, "MIS-2", held, publish=False)
+                        assert _attributed(env.factory, strategy_id, env.account_scope) == held
+                        return await original_handle(intent, context=context)
+
+                    with monkeypatch.context() as patch:
+                        patch.setattr(env.broker, "handle", squareoff_before_claim)
+                        result = await dispatch()
+                    assert result["status"] == "refused", result
+                    assert result["refusal_code"] == "LIVE_MIS_EXIT_SIZE_CHANGED", result
+                else:
+                    result = await dispatch()
+                if exit_path != "stale_book":
+                    assert result["status"] == "executed", (result["refusal_code"], result["refusal_detail"], result["execution_detail"])
+                    assert result["execution_detail"]["result"]["broker_order_ids"] == ["MIS-2"], result
+                    assert result["approval_id"] is None
+                replay = await _request_mis_exit(client, attempt, plan_id)
+                assert replay["idempotent"] and replay["request_id"] == request["request_id"]
+                assert requests.claim_next() == []
+
+            assert [(o["transaction_type"], o["quantity"]) for o in mis_kite.placed.values()] == [
+                ("BUY", 5), ("SELL", held),
+            ]
+            if exit_path != "stale_book":
+                exit_counts = await _mis_fill(mis_kite, env, "MIS-2", held)
+                if exit_path == "squareoff":
+                    publish_book_now(env.factory, account_id=env.account_scope, strategy_id=strategy_id,
+                                     execution_environment="live")
+                else:
+                    assert exit_counts["filled"] == 1, exit_counts
+            assert _attributed(env.factory, strategy_id, env.account_scope) == 0
+            assert await squareoff() is None
+            assert len(mis_kite.placed) == 2
+            if exit_path == "strategy":
+                env.session.now = env.session().replace(hour=15, minute=20)
+                late_plan = await _mis_plan(client, env, attempt, 5)
+                refused, _ = await _execute(client, strategy_id, late_plan)
+                assert refused.status_code == 409, refused.text
+                assert refused.json()["detail"]["rejection_reason"] == "MIS_ENTRY_CUTOFF_PASSED"
+                assert len(mis_kite.placed) == 2
+
+    asyncio.run(run())
+
+
+@pytest.fixture
+def legacy_mis_builder(monkeypatch):
+    """Materialize the exact legacy rule through the normal plan route."""
+    from dataclasses import replace
+    from backend.strategies import live_sequence
+
+    def build(ctx):
+        return [
+            replace(step, release_rule=live_sequence.RULE_MIS_SQUAREOFF)
+            if step.quantity and not step.increases_exposure else step
+            for step in live_sequence.build_mis_steps(ctx)
+        ]
+
+    monkeypatch.setitem(live_sequence._LANE_BUILDERS, live_sequence.LANE_MIS, build)
+
+
+def test_legacy_mis_squareoff_retains_its_clock(pg, live_env, legacy_mis_builder):
     """MIS: the platform's own square-off clock releases the exit, never a guess.
 
     A risk-REDUCING MIS step is materialized ``withheld``. Before the exchange's
@@ -1861,7 +2126,7 @@ def test_cnc_release_blocks_when_the_book_moved_beyond_this_plans_own_fills(pg, 
     assert parent["state"] in ("executing", "planned", "blocked"), dict(parent)
 
 
-def test_mis_squareoff_is_refused_when_the_child_authority_is_gone(pg, live_env):
+def test_legacy_mis_squareoff_refuses_after_child_authority_ends(pg, live_env, legacy_mis_builder):
     """A dead child's square-off is NOT this path's to place.
 
     The hosted release pass needs the child's PERSISTED live authority (run open +

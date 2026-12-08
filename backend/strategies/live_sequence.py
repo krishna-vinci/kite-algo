@@ -113,8 +113,7 @@ RULE_ALL_PREREQUISITES_FILLED = "all_prerequisites_filled"
 #: NOT ``all_prerequisites_filled``: a filled reduction alone never proves the
 #: buy is funded.
 RULE_STAGED_FUNDING_GATE = "staged_funding_gate"
-#: A risk-reducing MIS step: released by the platform's own square-off clock (or
-#: an authorising risk-reduction condition), never by a guessed exchange close.
+#: Legacy MIS steps retain their persisted square-off release rule.
 RULE_MIS_SQUAREOFF = "mis_squareoff"
 #: A roll's old-contract CLOSE half: released by the roll's OWN state, which is
 #: reachable only once the FULL required replacement quantity is proven filled
@@ -145,7 +144,6 @@ RELEASE_RULES = (
 #: Named blockers a refused release records. They are EVIDENCE: the step stays
 #: withheld and nothing is submitted.
 BLOCKER_PREREQUISITE_UNFILLED = "prerequisite_not_filled"
-BLOCKER_DEADLINE_NOT_DUE = "MIS_SQUAREOFF_NOT_DUE"
 BLOCKER_ROLL_CLOSE_NOT_RELEASED = "roll_close_not_released"
 BLOCKER_HEDGE_NOT_FILLED = "hedge_not_confirmed"
 BLOCKER_HEDGE_SHORT_NOT_CLOSED = "hedge_short_not_proven_closed"
@@ -430,15 +428,7 @@ def build_single_steps(ctx: LaneContext) -> List[StepSpec]:
 
 
 def build_mis_steps(ctx: LaneContext) -> List[StepSpec]:
-    """The MIS lane: same pipeline, the platform's own square-off decides the exit.
-
-    A risk-INCREASING MIS step is ordinary and ready immediately. A RISK-REDUCING
-    MIS step is ``withheld`` under :data:`RULE_MIS_SQUAREOFF`: it is released by
-    the platform's square-off clock (reused from the protection runtime's own
-    schedule), the MIS stale-worker exit policy, or an operator-requested stop -
-    never by a guessed exchange close. Sizing stays the plan's frozen delta and is
-    clamped to the strategy's attributed quantity at release.
-    """
+    """MIS strategy orders are ready immediately, including reductions."""
     legs = list((ctx.plan.get("resolved_plan") or {}).get("legs") or [])
     if len(legs) != 1:
         raise LiveRefusal(
@@ -453,7 +443,6 @@ def build_mis_steps(ctx: LaneContext) -> List[StepSpec]:
             {"plan_id": ctx.plan_id, "product": product},
         )
     delta = ctx.size_leg(leg)
-    reducing = bool(delta.get("quantity")) and not bool(delta.get("increases_exposure"))
     return [
         StepSpec(
             step_no=1,
@@ -469,15 +458,8 @@ def build_mis_steps(ctx: LaneContext) -> List[StepSpec]:
             notional_inr=float(delta.get("notional_inr") or 0.0),
             increases_exposure=bool(delta.get("increases_exposure")),
             depends_on=(),
-            release_rule=RULE_MIS_SQUAREOFF if reducing else RULE_IMMEDIATE,
-            detail={
-                "sizing": dict(delta),
-                "mis": {
-                    "reducing": reducing,
-                    "product": "MIS",
-                    "exchange": str(leg.get("exchange") or leg.get("broker_exchange") or ""),
-                },
-            },
+            release_rule=RULE_IMMEDIATE,
+            detail={"sizing": dict(delta)},
             **_instrument_fields(leg),
         )
     ]

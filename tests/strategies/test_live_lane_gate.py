@@ -684,7 +684,7 @@ def test_mis_squareoff_still_releases_while_mis_is_closed(monkeypatch):
     assert adapter.releases[0]["spec"] is spec
 
 
-def test_owner_flatten_mis_reduction_releases_immediately_before_squareoff():
+def test_legacy_mis_step_releases_for_owner_flatten_before_squareoff():
     """An owner_flatten MIS reduction is the owner's explicit close: it must not
     wait for the 15:20 clock, the stale-worker exit or an operator stop of a
     running job - a run that has already stopped has none of those left."""
@@ -702,9 +702,8 @@ def test_owner_flatten_mis_reduction_releases_immediately_before_squareoff():
     assert detail["authority_source"] == "owner_flatten"
 
 
-def test_ordinary_mis_reduction_stays_withheld_before_squareoff(monkeypatch):
-    """The control case: an ordinary (non owner_flatten) MIS reduction is still
-    governed by the platform's own conditions, not released on request."""
+def test_legacy_mis_step_stays_withheld_before_squareoff(monkeypatch):
+    """The legacy release rule still waits for the platform's clock."""
     executor = _executor(lanes="mis", mis_clock=lambda: BEFORE_SQUAREOFF)
     monkeypatch.setattr(executor, "_mis_context", lambda **kwargs: {})
     spec = _spec(step_no=1, lane="mis", side="SELL", increases=False, rule=RULE_MIS_SQUAREOFF)

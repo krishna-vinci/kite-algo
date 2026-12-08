@@ -102,6 +102,56 @@ def attributed_exit_size(*, attributed_quantity: int, requested_quantity: int) -
     return min(abs(requested), abs(attributed)) if requested > 0 else 0
 
 
+def check_live_exit_size(
+    session_factory: Callable[[], Any],
+    *,
+    account_id: str,
+    run_id: str,
+    exchange: str,
+    symbol: str,
+    signed_quantity: int,
+    require_binding: bool,
+    target_quantity: Optional[int] = None,
+) -> None:
+    """Recheck a strategy MIS exit under its working coordinate claim.
+
+    A competing order can finish accounting before the claim is acquired.
+    Publish those fills before sizing against the book at the writer.
+    """
+    from backend.broker_api.orders.writer import OrderNotSent
+    from backend.strategies.attribution import SqlAttributionStore, StrategyAttributionService
+
+    store = SqlAttributionStore(session_factory)
+    try:
+        binding = store.run_binding(strategy_run_id=run_id, strict=True)
+        if binding is None and not require_binding:
+            # Unbound worker runs have their own run-scoped exit path.
+            return
+        if binding is None or binding["account_id"] != account_id or binding["execution_environment"] != "live":
+            raise OrderNotSent(409, "LIVE_MIS_EXIT_BOOK_UNAVAILABLE")
+        StrategyAttributionService(store).publish_now(
+            account_id=account_id, strategy_id=binding["strategy_id"], execution_environment="live",
+        )
+        book = store.open_positions_for_run(strategy_run_id=run_id)
+        if book is None:
+            raise OrderNotSent(409, "LIVE_MIS_EXIT_BOOK_UNAVAILABLE")
+        current = sum(
+            leg["net_quantity"] for leg in book["legs"]
+            if (leg["exchange"], leg["tradingsymbol"], leg["product"]) == (exchange, symbol, "MIS")
+        )
+    except OrderNotSent:
+        raise
+    except Exception as exc:
+        raise OrderNotSent(503, "LIVE_MIS_EXIT_BOOK_UNAVAILABLE") from exc
+    allowed = attributed_exit_size(attributed_quantity=current, requested_quantity=signed_quantity)
+    if target_quantity is not None:
+        to_target = target_quantity - current
+        if to_target * allowed <= 0 or abs(to_target) < abs(allowed):
+            allowed = 0
+    if allowed != signed_quantity:
+        raise OrderNotSent(409, "LIVE_MIS_EXIT_SIZE_CHANGED")
+
+
 @dataclass(frozen=True)
 class SquareoffRecord:
     account_id: str

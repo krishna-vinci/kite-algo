@@ -678,15 +678,22 @@ class PlanExecutionPipeline:
             raise PipelineRefusal("PAPER_EXECUTOR_UNAVAILABLE", {"environment": environment})
         return self._paper_executor_factory()
 
-    async def execute(self, plan: Mapping[str, Any], *, actor: str) -> Dict[str, Any]:
+    async def execute(
+        self, plan: Mapping[str, Any], *, actor: str, mis_reduction: Optional[int] = None
+    ) -> Dict[str, Any]:
         """Execute one admitted plan through the environment's own executor."""
         from backend.strategies.execution import ExecutionRefusal
         from backend.strategies.live_authority import LiveAuthorityRefusal
 
         environment = self.environment(plan)
+        if mis_reduction is not None and environment != "live":
+            raise PipelineRefusal("LIVE_MIS_REDUCTION_REQUIRED")
         executor = self._executor(environment)
         try:
-            result = await executor.execute(plan, actor=str(actor))
+            result = await executor.execute(
+                plan, actor=str(actor),
+                **({"mis_reduction": mis_reduction} if mis_reduction is not None else {}),
+            )
         except ExecutionRefusal as exc:
             raise PipelineRefusal(exc.reason_code, exc.detail) from exc
         except LiveAuthorityRefusal as exc:

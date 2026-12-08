@@ -45,7 +45,7 @@ def verify_account(db, account_id, attributed_account=None):
 
 def open_claims(db, *, account_id, exchange, tradingsymbol, product):
     return db.execute(text(f"""
-        SELECT claim_id, state, side, client_order_ref, broker_order_id, filled_quantity, fills_accounted_quantity
+        SELECT claim_id, state, side, client_order_ref, broker_order_id, filled_quantity, fills_accounted_quantity, purpose
         FROM public.kite_write_claims
         WHERE account_id = :account_id AND exchange = :exchange AND tradingsymbol = :tradingsymbol
           AND product = :product AND {OPEN_CLAIMS}
@@ -77,8 +77,10 @@ def claim_write(db, *, account_id, exchange, tradingsymbol, product, side, quant
                 raise OrderNotSent(503, "LIVE_LANES_CLOSED")
         db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": lock_key})
         existing_exit = purpose == "other" and priority == "reduction"
+        mis_exit = existing_exit and is_strategy_mis_exit(product, source)
         blocking = [dict(row) for row in open_claims(db, **coordinate) if (
             purpose == "reduction" or row["state"] in ("pending", "unknown")
+            or (mis_exit and (row["side"] == side or row["purpose"] != "entry"))
             or (row["fills_accounted_quantity"] < row["filled_quantity"]
                 and not (existing_exit and row["state"] == "terminal" and row["side"] != side))
         )]
@@ -100,6 +102,10 @@ def claim_write(db, *, account_id, exchange, tradingsymbol, product, side, quant
         if getattr(exc.orig, "pgcode", None) == "55P03":
             raise CoordinateWorking() from exc
         raise
+
+
+def is_strategy_mis_exit(product, source):
+    return product == "MIS" and source in {"hosted_adapter", "worker_exit"}
 
 
 def mark_claim(db, claim_id, *, state, broker_order_id=None, broker_status=None,
