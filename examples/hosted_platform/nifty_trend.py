@@ -85,7 +85,7 @@ def main(ctx):
         return 1
     candles = []
     if params.get("signal", "trend") == "trend":
-        index = str(params.get("index") or "NSE:NIFTY50")
+        index = str(params.get("index") or "NSE:NIFTY 50")
         candles = ctx.client.get_candles(index, interval="day", lookback=400).get("candles") or []
     target = target_quantity(params, held, quantity, today, candles)
     if target is None:
