@@ -122,11 +122,28 @@ async def read_holding(kite: Any, exchange: str, symbol: str, token: int) -> tup
         raise HoldingsUnavailable("broker holdings are unavailable or invalid") from exc
 
 
-async def cnc_sellable(kite: Any, exchange: str, symbol: str, token: int, position: BrokerPosition | None) -> int:
+async def cnc_sellable(
+    kite: Any, exchange: str, symbol: str, token: int,
+    positions: Mapping[tuple[str, str, str], BrokerPosition],
+    *, required_quantity: int | None = None,
+) -> int:
+    position = positions.get((exchange, symbol, "CNC"))
     if position is not None and position.instrument_token != token:
         raise PositionsUnavailable("position instrument token does not match")
     net = position.quantity if position is not None else 0
-    held, used = await read_holding(kite, exchange, symbol, token)
+    try:
+        held, used = await read_holding(kite, exchange, symbol, token)
+    except HoldingsUnavailable:
+        other_exchange = {"NSE": "BSE", "BSE": "NSE"}.get(exchange)
+        other = positions.get((other_exchange, symbol, "CNC")) if other_exchange else None
+        day_net = net + min(0, other.quantity if other else 0)
+        if (
+            required_quantity is not None and position is not None
+            and day_net >= required_quantity > 0 and position.day_sell_quantity >= 0
+            and net == position.day_buy_quantity - position.day_sell_quantity
+        ):
+            return day_net
+        raise
     # Kite reports delivery sales in used quantity and/or negative day net.
     # They can describe the same sales, so subtract only the larger debit.
     return max(0, max(0, net) + held - max(used, -net))

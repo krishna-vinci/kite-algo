@@ -48,6 +48,7 @@ from sqlalchemy import select, text
 from backend.strategies.attribution_models import (
     EXECUTABLE_PLAN_KINDS,
     StrategyAdmissionPolicy,
+    effective_allocation,
     StrategyPositionProjection,
     StrategyProposal,
     StrategyRunBinding,
@@ -3040,7 +3041,7 @@ class PaperPlanExecutor:
         if row is None:
             return None
         try:
-            allocation = None if row.allocation_inr is None else float(row.allocation_inr)
+            allocation = effective_allocation(row.allocation_inr, row.gross_notional_inr)
         except (TypeError, ValueError):
             return None
         if allocation is None or allocation <= 0:

@@ -815,6 +815,12 @@ class StrategyProposalJournal(Base):
     )
 
 
+def effective_allocation(allocation: float | None, legacy_gross: float | None) -> float | None:
+    if allocation is None:
+        return None
+    return float(allocation if legacy_gross is None else min(allocation, legacy_gross))
+
+
 class StrategyAdmissionPolicy(Base):
     """The recorded basis for every admission decision (G9).
 

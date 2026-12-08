@@ -235,7 +235,8 @@ def seed_job(sf, *, strategy_id=STRATEGY_ID, run_id="run-exec"):
         session.commit()
 
 
-def seed_request(sf, *, grant, strategy_id=STRATEGY_ID, run_id="run-exec", status="queued"):
+def seed_request(sf, *, grant, strategy_id=STRATEGY_ID, run_id="run-exec", status="queued",
+                 environment="paper", plan_kind="single_instrument"):
     """A durable execution request in the state a decision left it."""
     plan_id = str(uuid.uuid4())
     _exec(
@@ -244,19 +245,21 @@ def seed_request(sf, *, grant, strategy_id=STRATEGY_ID, run_id="run-exec", statu
         "(proposal_id, strategy_id, account_id, evaluation_id, evaluation_kind, "
         " strategy_run_id, target_kind, payload, payload_sha256, status) "
         "VALUES (gen_random_uuid(), :sid, :account, :eid, 'run_now', :run, "
-        " 'single_instrument', '{}'::jsonb, 'sha', 'validated')",
-        {"sid": strategy_id, "account": ACCOUNT, "eid": f"eval-{plan_id}", "run": run_id},
+        " :kind, '{}'::jsonb, 'sha', 'validated')",
+        {"sid": strategy_id, "account": ACCOUNT, "eid": f"eval-{plan_id}", "run": run_id, "kind": plan_kind},
     )
     _exec(
         sf,
         "INSERT INTO public.strategy_plans "
         "(plan_id, proposal_id, strategy_id, account_id, plan_kind, plan_hash, logical_plan, "
-        " resolved_plan, pinned_catalog_generation) "
+        " resolved_plan, pinned_catalog_generation, pinned_universe_revision_id, pinned_member_hash) "
         "VALUES (:pid, (SELECT proposal_id FROM public.strategy_proposals WHERE evaluation_id=:eid), "
-        " :sid, :account, 'single_instrument', :hash, '{}'::jsonb, '{}'::jsonb, "
-        " (SELECT id FROM public.instrument_catalog_generations LIMIT 1))",
+        " :sid, :account, :kind, :hash, '{}'::jsonb, '{}'::jsonb, "
+        " (SELECT id FROM public.instrument_catalog_generations LIMIT 1), :universe, :members)",
         {"pid": plan_id, "eid": f"eval-{plan_id}", "sid": strategy_id, "account": ACCOUNT,
-         "hash": "h" * 64},
+         "hash": "h" * 64, "kind": plan_kind,
+         "universe": "revision" if plan_kind == "target_weights" else None,
+         "members": "members" if plan_kind == "target_weights" else None},
     )
     request_id = str(uuid.uuid4())
     with sf() as session:
@@ -267,7 +270,7 @@ def seed_request(sf, *, grant, strategy_id=STRATEGY_ID, run_id="run-exec", statu
                 strategy_id=strategy_id,
                 canonical_strategy_id=strategy_id,
                 account_id=ACCOUNT,
-                execution_environment="paper",
+                execution_environment=environment,
                 strategy_run_id=run_id,
                 job_id=f"job-{strategy_id}",
                 attempt=1,
@@ -558,11 +561,11 @@ class GrantInvariantTests(_PgTestCase):
 
 
 class ClaimOrderingTests(_PgTestCase):
-    def test_allocation_migration_preserves_the_legacy_grant_and_queued_request(self):
+    def test_legacy_allocation_preserves_the_grant_until_the_effective_limit_changes(self):
         from unittest.mock import patch
         from backend.strategies import execution_authorization
 
-        sf = self.make_db("20261207_000061")
+        sf = self.make_db()
         admission_evidence = ExecutionAuthorizationService._admission_evidence
 
         def legacy_evidence(row):
@@ -583,12 +586,12 @@ class ClaimOrderingTests(_PgTestCase):
         _exec(sf, """UPDATE public.strategy_admission_policies SET gross_notional_inr = 2500,
                   per_instrument_notional_inr = 1000, max_open_instruments = 1,
                   admissions_per_window = 1, admission_window_seconds = 60""")
-        _upgrade(_url_for(self._created[-1]), "head")
 
+        self.assertEqual(AdmissionService(sf).policy_for(STRATEGY_ID)["allocation_inr"], 2500)
         row = _exec(sf, """SELECT allocation_inr, gross_notional_inr, per_instrument_notional_inr,
                      max_open_instruments, admissions_per_window, admission_window_seconds
                      FROM public.strategy_admission_policies""").one()
-        self.assertEqual(tuple(row), (2500.0, None, None, None, None, None))
+        self.assertEqual(tuple(row), (100000.0, 2500.0, 1000.0, 1, 1, 60))
         requests = ExecutionRequestService(sf)
         self.assertEqual([row["request_id"] for row in requests.claim_next(now=NOW)], [request_id])
         self.assertEqual(ExecutionAuthorizationService(sf).get_grant(grant["grant_id"])["policy_hash"], grant["policy_hash"])
@@ -598,6 +601,10 @@ class ClaimOrderingTests(_PgTestCase):
                                           updated_by=OWNER, allocation_inr=2501)
         self.assertEqual(requests.claim_next(now=NOW), [])
         self.assertEqual(requests.get(raised)["refusal_code"], "GRANT_POLICY_CHANGED")
+        row = _exec(sf, """SELECT allocation_inr, gross_notional_inr, per_instrument_notional_inr,
+                     max_open_instruments, admissions_per_window, admission_window_seconds
+                     FROM public.strategy_admission_policies""").one()
+        self.assertEqual(tuple(row), (2501.0, None, None, None, None, None))
 
     def test_revocation_that_commits_first_denies_the_claim(self):
         sf = self.make_db()
@@ -831,6 +838,68 @@ class ConcurrentCreateTests(_PgTestCase):
 
 
 class StaleFinishTests(_PgTestCase):
+    def test_recovery_unblocks_a_proven_unsent_portfolio_occurrence(self):
+        import asyncio
+
+        from backend.broker_api.orders import admission
+        from backend.strategies.live_adapter import LiveSubmissionStore
+        from backend.strategies.live_ingestion import LiveOutcomeConsumer
+        from backend.strategies.live_recovery import portfolio_send_fenced, restore_hosted_steps
+        from backend.strategies.scheduling import ScheduleScheduler
+
+        sf = self.make_db()
+        grant = _seed_world(sf)
+        request_id, plan_id = seed_request(
+            sf, grant=grant, environment="live", plan_kind="target_weights", status="dispatch_unresolved",
+        )
+        _exec(sf, """
+            INSERT INTO public.hosted_strategy_schedules
+                (id, strategy_id, version_id, owner_id, account_scope, execution_mode,
+                job_kind, max_duration_s, progress_deadline_s, schedule_kind, at_time, timezone)
+            VALUES ('schedule', :strategy, :version, :owner, :account, 'live',
+                'finite', 3600, 600, 'daily', '09:30', 'Asia/Kolkata')
+        """, {"strategy": STRATEGY_ID, "version": grant["version_id"], "owner": OWNER, "account": ACCOUNT})
+        _exec(sf, """
+            INSERT INTO public.strategy_schedule_occurrences
+                (id, occurrence_key, schedule_id, strategy_id, evaluation_id, due_at, status)
+            VALUES (gen_random_uuid(), 'prior', 'schedule', :strategy, :evaluation, :due, 'fired')
+        """, {"strategy": STRATEGY_ID, "evaluation": f"eval-{plan_id}", "due": NOW})
+        submissions = LiveSubmissionStore(session_factory=sf)
+        submissions.claim(
+            plan_id=plan_id, step_no=0, step_ref="portfolio-step", strategy_id=STRATEGY_ID,
+            account_id=ACCOUNT, execution_environment="live", delta_snapshot={"quantity": 1}, state="releasing",
+        )
+        with sf.begin() as db:
+            claim_id = admission.claim_write(
+                db, account_id=ACCOUNT, exchange="NSE", tradingsymbol="RELIANCE", product="CNC",
+                side="SELL", quantity=1, purpose="other", client_order_ref="portfolio-claim",
+                source="hosted_adapter",
+            )
+            submissions.fence_placement(db, plan_id=plan_id, step_no=0, step_ref="portfolio-step", claim_id=claim_id)
+            admission.mark_claim(db, claim_id, state="unknown")
+
+        service = ExecutionRequestService(sf)
+        scheduler = ScheduleScheduler(sf)
+        next_day = NOW + timedelta(days=1)
+        scope = dict(schedule_id="schedule", strategy_id=STRATEGY_ID, account_scope=ACCOUNT, before_due_at=next_day)
+        service.recover_single_orders(now=next_day)
+        self.assertEqual(service.get(request_id)["status"], "dispatch_unresolved")
+        self.assertTrue(scheduler.previous_work_unresolved(**scope))
+
+        with sf.begin() as db:
+            self.assertTrue(portfolio_send_fenced(db, plan_id))
+            admission.mark_claim(db, claim_id, state="not_sent")
+        service.recover_single_orders(now=next_day)
+        self.assertEqual(service.get(request_id)["refusal_code"], "KITE_WRITE_NOT_SENT")
+        with sf.begin() as db:
+            self.assertTrue(portfolio_send_fenced(db, plan_id))
+            restore_hosted_steps(db)
+        self.assertEqual(submissions.get(plan_id=plan_id, step_no=0)["state"], "rejecting")
+        consumer = LiveOutcomeConsumer(sf, submissions=submissions)
+        counts = asyncio.run(consumer.poll_once())
+        self.assertEqual(counts["rejected"], 1, consumer.health())
+        self.assertFalse(scheduler.previous_work_unresolved(**scope))
+
     def test_a_stale_worker_cannot_overwrite_a_recovered_claim(self):
         """finish() is CAS-fenced on the claim it belongs to."""
         from backend.strategies.execution_requests import ExecutionRequestStateError

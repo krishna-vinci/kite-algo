@@ -35,6 +35,7 @@ from backend.strategies import market_session
 from backend.strategies.attribution_models import (
     AccountReconciliationVersion,
     StrategyAdmissionPolicy,
+    effective_allocation,
     StrategyPositionProjection,
     StrategyProjectionState,
     StrategyReservation,
@@ -197,7 +198,7 @@ class AdmissionService:
         return {
             "strategy_id": str(row.strategy_id),
             "account_id": str(row.account_id),
-            "allocation_inr": _as_float(row.allocation_inr),
+            "allocation_inr": effective_allocation(row.allocation_inr, row.gross_notional_inr),
             "daily_loss_budget_inr": _as_float(row.daily_loss_budget_inr),
             "updated_by": str(row.updated_by),
         }
@@ -225,6 +226,11 @@ class AdmissionService:
                 session.add(row)
             row.account_id = str(account_id)
             row.allocation_inr = allocation_inr
+            row.per_instrument_notional_inr = None
+            row.gross_notional_inr = None
+            row.max_open_instruments = None
+            row.admissions_per_window = None
+            row.admission_window_seconds = None
             row.daily_loss_budget_inr = daily_loss_budget_inr
             row.updated_by = str(updated_by)
             row.updated_at = _utcnow()

@@ -447,6 +447,13 @@ def test_hosted_live_acceptance_through_public_routes(pg, live_env):
             assert policy.json()["allocation_inr"] == 1_000_000.0
             assert "gross_notional_inr" not in policy.json()
             assert "max_open_instruments" not in policy.json()
+            with factory.begin() as db:
+                db.execute(text("""
+                    UPDATE strategy_admission_policies SET gross_notional_inr = 500000 WHERE strategy_id = :strategy
+                """), {"strategy": strategy_id})
+            policy = await client.get(f"/api/strategies/{strategy_id}/admission-policy")
+            assert policy.status_code == 200, policy.text
+            assert policy.json()["allocation_inr"] == 500_000
 
             job = await _post(
                 client,

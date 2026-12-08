@@ -1990,6 +1990,40 @@ def test_a_flatten_plan_that_would_increase_exposure_gets_no_owner_authority(pg)
     assert broker.calls == []
 
 
+def _native_writer_executor(pg, fixture, monkeypatch, kite):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from sqlalchemy import text
+
+    from backend.algo_runtime.intent_bridge import KiteOrdersIntentHandler
+    from backend.broker_api.orders import live_order_intents, service
+    from backend.broker_api.orders.worker_execution_links import WorkerExecutionLinksStore
+    from backend.execution_accounting.contracts import ExecutionCostContract
+
+    factory = pg["factory"]
+    with factory.begin() as db:
+        db.execute(text("""
+            INSERT INTO kite_sessions (session_id, access_token, broker_user_id)
+            VALUES ('system', 'fake', :broker)
+            ON CONFLICT (session_id) DO UPDATE SET broker_user_id = EXCLUDED.broker_user_id
+        """), {"broker": fixture.broker_user_id})
+    monkeypatch.setattr(
+        "backend.execution_accounting.kite_costs.build_live_order_cost_contract",
+        lambda **_: ExecutionCostContract(),
+    )
+    monkeypatch.setattr(service, "SessionLocal", factory)
+    monkeypatch.setattr(live_order_intents, "SessionLocal", factory)
+    monkeypatch.setattr(service, "worker_execution_links_store", WorkerExecutionLinksStore(factory))
+    monkeypatch.setattr(service, "get_client_account_id", lambda *args, **kwargs: fixture.account_id)
+    monkeypatch.setattr(service, "get_redis", lambda: SimpleNamespace(
+        set=AsyncMock(return_value=True), eval=AsyncMock(return_value=1),
+    ))
+    broker = KiteOrdersIntentHandler(session_factory=factory)
+    monkeypatch.setattr(broker, "_load_kite_client", lambda _: kite)
+    return _executor(pg, fixture, live_enabled=True, broker=broker)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("current", "target", "holdings", "day_quantity", "owned_at_handoff", "sent"),
@@ -1999,6 +2033,7 @@ def test_a_flatten_plan_that_would_increase_exposure_gets_no_owner_authority(pg)
         (1, 0, 11, 0, None, True),
         (1, 0, 0, 0, None, False),
         (1, 0, 0, 1, None, True),
+        (1, 0, None, 1, None, True),
         (1, 0, None, 0, None, False),
     ],
 )
@@ -2006,26 +2041,16 @@ async def test_cnc_sell_checks_kite_at_handoff(
     pg, monkeypatch, started_kite_writer, current, target, holdings, day_quantity, owned_at_handoff, sent,
 ):
     from types import SimpleNamespace
-    from unittest.mock import AsyncMock, Mock
+    from unittest.mock import Mock
 
     from sqlalchemy import text
 
-    from backend.algo_runtime.intent_bridge import KiteOrdersIntentHandler
-    from backend.broker_api.orders import live_order_intents, service
-    from backend.broker_api.orders.worker_execution_links import WorkerExecutionLinksStore
-    from backend.execution_accounting.contracts import ExecutionCostContract
     from backend.strategies.admission import AdmissionService
     from backend.strategies.plan_pipeline import PlanExecutionPipeline
 
     factory = pg["factory"]
     fixture = _LiveFixture(factory, target=target, with_reservation=False)
     fixture.publish_projection(net_quantity=current)
-    with factory.begin() as db:
-        db.execute(text("""
-            INSERT INTO kite_sessions (session_id, access_token, broker_user_id)
-            VALUES ('system', 'fake', :broker)
-            ON CONFLICT (session_id) DO UPDATE SET broker_user_id = EXCLUDED.broker_user_id
-        """), {"broker": fixture.broker_user_id})
     AdmissionService(factory).upsert_policy(
         strategy_id=fixture.strategy_id, account_id=fixture.account_id,
         updated_by=OWNER, allocation_inr=0, daily_loss_budget_inr=1,
@@ -2063,20 +2088,7 @@ async def test_cnc_sell_checks_kite_at_handoff(
                                         day_buy_quantity=day_quantity, day_sell_quantity=0)]} if day_quantity else {"net": []},
         _post=lambda _route, *, url_args, params: place(**params),
     )
-    monkeypatch.setattr(
-        "backend.execution_accounting.kite_costs.build_live_order_cost_contract",
-        lambda **_: ExecutionCostContract(),
-    )
-    monkeypatch.setattr(service, "SessionLocal", factory)
-    monkeypatch.setattr(live_order_intents, "SessionLocal", factory)
-    monkeypatch.setattr(service, "worker_execution_links_store", WorkerExecutionLinksStore(factory))
-    monkeypatch.setattr(service, "get_client_account_id", lambda *args, **kwargs: fixture.account_id)
-    monkeypatch.setattr(service, "get_redis", lambda: SimpleNamespace(
-        set=AsyncMock(return_value=True), eval=AsyncMock(return_value=1),
-    ))
-    broker = KiteOrdersIntentHandler(session_factory=factory)
-    monkeypatch.setattr(broker, "_load_kite_client", lambda _: kite)
-    executor = _executor(pg, fixture, live_enabled=True, broker=broker)
+    executor = _native_writer_executor(pg, fixture, monkeypatch, kite)
     executor._margin_reader = margin
     executor._quote_reader = Mock(return_value={"ltp": 1500, "as_of": fixture.now - timedelta(hours=1)})
     executor._environ["HOSTED_LIVE_LANES"] = "mis"
@@ -2103,3 +2115,159 @@ async def test_cnc_sell_checks_kite_at_handoff(
         else:
             reason = "The strategy's units are no longer in the Kite account"
         assert result["steps"][0]["detail"]["message"] == reason
+
+
+@pytest.mark.parametrize("side", ["BUY", "SELL"])
+def test_same_side_cnc_claim_waits_across_exchanges_until_publication(pg, side):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from sqlalchemy import text
+
+    from backend.broker_api.orders import admission
+    from backend.strategies.live_adapter import LiveSubmissionStore
+
+    factory = pg["factory"]
+    fixture = _LiveFixture(factory, with_reservation=False)
+    tags = {exchange: f"{exchange}{uuid.uuid4().hex[:12]}" for exchange in ("NSE", "BSE", "OPPOSITE")}
+    with factory.begin() as db:
+        for tag in tags.values():
+            db.execute(text("""
+                INSERT INTO live_order_intents (intent_id, client_order_ref, account_id, strategy_run_id,
+                    strategy_family, strategy_name, execution_mode, entry_surface, idempotency_key)
+                VALUES (:id, :tag, :account, :run, 'single_instrument', 'test', 'live', 'hosted_plan', :tag)
+            """), {"id": uuid.uuid4().hex, "tag": tag, "account": fixture.account_id, "run": fixture.run_id})
+        if side == "SELL":
+            db.execute(text("""
+                INSERT INTO reduction_operations (op_id, chain_key, account_id, exchange, tradingsymbol,
+                    instrument_token, product, strategy_id, run_id, authority_kind, operation_id,
+                    actor, reason, fingerprint, rounds_used, state)
+                VALUES (:op, :op, :account, 'NSE', 'RELIANCE', 738561, 'CNC', :strategy, :run,
+                    'owner_flatten', :op, :owner, 'flatten', :op, 1, 'working')
+            """), {"op": tags["NSE"], "account": fixture.account_id, "strategy": fixture.strategy_id,
+                   "run": fixture.run_id, "owner": OWNER})
+
+    def claim(tag, exchange, side):
+        flatten = exchange == tag == "NSE" and side == "SELL"
+        with factory.begin() as db:
+            claim_id = admission.claim_write(
+                db, account_id=fixture.account_id, exchange=exchange, tradingsymbol="RELIANCE",
+                product="CNC", side=side, quantity=1, purpose="reduction" if flatten else "other",
+                priority="reduction", client_order_ref=tags[tag], source="reduction" if flatten else "hosted_adapter",
+            )
+            if flatten:
+                db.execute(text("""
+                    INSERT INTO reduction_operation_orders (op_id, round_no, slice_no, claim_id, tag, qty)
+                    VALUES (:op, 1, 0, :claim, :op, 1)
+                """), {"op": tags[tag], "claim": claim_id})
+            return claim_id
+
+    start = Barrier(2)
+
+    def race(exchange):
+        start.wait(timeout=5)
+        try:
+            return exchange, claim(exchange, exchange, side)
+        except admission.OrderNotSent as exc:
+            assert exc.detail == "An earlier order for this share is still open"
+            return exchange, None
+
+    if side == "BUY":
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = dict(pool.map(race, ("NSE", "BSE")))
+        [(winner, claim_id)] = [(tag, value) for tag, value in results.items() if value]
+        loser = next(tag for tag, value in results.items() if not value)
+    else:
+        winner, loser = "NSE", "BSE"
+        claim_id = claim(winner, winner, side)
+    with factory.begin() as db:
+        admission.mark_claim(db, claim_id, state="working", broker_order_id="CNC-FIRST")
+    with pytest.raises(admission.OrderNotSent, match="An earlier order for this share is still open"):
+        claim(loser, loser, side)
+    assert claim("OPPOSITE", winner, "SELL" if side == "BUY" else "BUY")
+    with factory.begin() as db:
+        admission.mark_claim(db, claim_id, state="terminal", filled_quantity=1, fills_accounted_quantity=1)
+    with pytest.raises(admission.OrderNotSent, match="An earlier order for this share is still open"):
+        claim(loser, loser, side)
+    if side == "SELL":
+        with factory.begin() as db:
+            db.execute(text("""
+                UPDATE reduction_operation_orders SET filled_qty = 1, fills_ingested_qty = 1 WHERE claim_id = :claim
+            """), {"claim": claim_id})
+        from backend.execution.reduction.store import ReductionStore
+
+        ReductionStore(factory).account_round(tags[winner], 1, 1)
+    else:
+        LiveSubmissionStore(session_factory=factory).claim(
+            plan_id=fixture.plan_id, step_no=0, step_ref=tags[winner], strategy_id=fixture.strategy_id,
+            account_id=fixture.account_id, execution_environment="live", state="filled",
+            delta_snapshot={}, detail={"kite_write_claim_id": claim_id},
+        )
+    assert claim(loser, loser, side)
+
+
+@pytest.mark.asyncio
+async def test_nrml_reduction_at_handoff_cannot_cross_its_target(pg):
+    from types import SimpleNamespace
+
+    from backend.broker_api.orders.writer import OrderNotSent
+
+    fixture = _LiveFixture(pg["factory"], with_reservation=False)
+    executor = _executor(pg, fixture, live_enabled=True, broker=_FakeBroker())
+    executor.adapter.position_reader = lambda **_: -1
+    leg = dict(fixture.leg, product="NRML")
+    spec = SimpleNamespace(product="NRML", target_quantity=-1, increases_exposure=False)
+    with pytest.raises(OrderNotSent, match="The strategy no longer owns enough units"):
+        await executor.adapter._send_preflight(None, fixture.plan(), leg, spec, 1, "BUY", None, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("allocation", "cash", "sent"), [(3100, 1600, False), (3300, 1500, False), (3300, 1600, True)])
+async def test_cnc_market_buy_uses_fresh_money_at_handoff(
+    pg, monkeypatch, started_kite_writer, allocation, cash, sent,
+):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from sqlalchemy import text
+
+    from backend.strategies.admission import AdmissionService
+    from backend.strategies.plan_pipeline import PlanExecutionPipeline
+
+    factory = pg["factory"]
+    fixture = _LiveFixture(factory, target=2, with_reservation=False)
+    fixture.publish_projection(net_quantity=1)
+    monkeypatch.setenv("HOSTED_LIVE_ENABLED", "true")
+    monkeypatch.setenv("HOSTED_LIVE_LANES", "cnc")
+    monkeypatch.setattr("backend.platform.trading_readiness.entry_gate", AsyncMock(return_value=(True, {})))
+    AdmissionService(factory).upsert_policy(
+        strategy_id=fixture.strategy_id, account_id=fixture.account_id, updated_by=OWNER,
+        allocation_inr=allocation,
+    )
+    margin = lambda *args: {"usable": 500000, "as_of": fixture.now}
+    pipeline = PlanExecutionPipeline(factory, margin_reader=margin, clock=lambda: fixture.now)
+    plan = fixture.plan()
+    reservation = pipeline.reserve(plan, environment="live", actor=OWNER)
+    pipeline.approve(plan, actor=OWNER, environment="live", reservation_id=reservation["reservation_id"])
+    place = Mock(return_value="DELIVERY-BUY")
+    kite = SimpleNamespace(
+        access_token="fake", margins=lambda: {"equity": {"available": {"live_balance": cash}}},
+        _post=lambda _route, *, url_args, params: place(**params),
+        place_order=place,
+    )
+    executor = _native_writer_executor(pg, fixture, monkeypatch, kite)
+    executor._margin_reader = margin
+    executor._quote_reader = lambda leg: {"ltp": 1600, "as_of": fixture.now}
+    result = await executor.execute(plan, actor=OWNER)
+    with factory() as db:
+        claim = db.execute(text("SELECT state FROM kite_write_claims WHERE account_id = :account"),
+                           {"account": fixture.account_id}).scalar_one()
+    if sent:
+        assert result["status"] == "submitted", result
+        assert claim == "placed"
+        assert place.call_args.kwargs["order_type"] == "MARKET"
+        assert place.call_args.kwargs["quantity"] == 1
+    else:
+        place.assert_not_called()
+        assert claim == "not_sent"
+        assert result["steps"][0]["detail"]["message"] == "The price moved above the strategy's money"

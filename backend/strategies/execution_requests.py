@@ -1404,13 +1404,23 @@ class ExecutionRequestService:
 
     def recover_single_orders(self, *, now: datetime, limit: int = 25) -> None:
         """Only the writer's serial dispatcher may recover this live lane."""
-        from backend.strategies.live_recovery import interrupted_requests
+        from backend.strategies.live_recovery import interrupted_requests, unsent_portfolio_requests
         from backend.strategies.proposals import plan_invalidation_state
 
         with self.session_factory() as session:
             if session.get_bind().dialect.name != "postgresql":
                 return
             candidates = interrupted_requests(session, limit)
+
+        with self.session_factory.begin() as session:
+            for request_id in unsent_portfolio_requests(session, limit):
+                row = self._load_or_raise(session, str(request_id))
+                row.status = "refused"
+                row.refusal_code = "KITE_WRITE_NOT_SENT"
+                row.refusal_detail = {}
+                row.execution_detail = {"outcome_state": "not_sent", "recovered_not_sent": True}
+                row.dispatch_finished_at = row.updated_at = now
+                session.add(self._audit(row, "refused", row.refusal_code, "system", now))
 
         for evidence in candidates:
             order_id = evidence["broker_order_id"] or next(iter(evidence["broker_order_ids"] or []), None)
