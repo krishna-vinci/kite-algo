@@ -1406,6 +1406,40 @@ def test_journal_repairs_a_stale_timeline_after_the_fact_already_matches(disposa
     assert tuple(timeline) == (str(buy.episode_id), buy_at, "open")
 
 
+def test_journal_keeps_an_open_owner_holding_out_of_the_completed_trade(disposable_db):
+    from unittest.mock import patch
+
+    from backend.journaling.live_projector import LiveJournalProjector
+    from backend.journaling.repository import JournalRepository
+
+    sf = disposable_db
+    seed_token(sf)
+    seed_run(sf)
+    for name, token, side, at in (
+        ("buy-a", 738561, "BUY", "2026-12-08T04:00:00+00:00"),
+        ("buy-b", 408065, "BUY", "2026-12-08T04:01:00+00:00"),
+        ("sell-a", 738561, "SELL", "2026-12-08T04:02:00+00:00"),
+    ):
+        seed_intent(sf, order_id=name)
+        seed_fill(sf, order_id=name, trade_id=name, token=token, side=side, qty=1, at=at)
+    repository = JournalRepository(sf)
+    with patch.object(repository, "repair_fill_episodes"):
+        LiveJournalProjector(repository=repository).project()
+    shared = repository.find_v2_execution_fact_by_source(source_type="live_fill", source_fact_key="kite:A:buy-b")
+    assert shared and shared.episode_id
+    _exec(sf, "UPDATE journal_execution_facts SET episode_id = :episode", {"episode": shared.episode_id})
+    _exec(sf, "UPDATE journal_episodes SET status = 'open', closed_at = NULL WHERE id = :episode",
+          {"episode": shared.episode_id})
+    repository.repair_fill_episodes()
+    trades = {row.source_fact_key: (str(row.episode_id), row.status) for row in _rows(sf, """
+        SELECT f.source_fact_key, f.episode_id, e.status FROM journal_execution_facts f
+        JOIN journal_episodes e ON e.id = f.episode_id
+    """)}
+    assert trades["kite:A:buy-b"] == (str(shared.episode_id), "open")
+    assert trades["kite:A:buy-a"] == trades["kite:A:sell-a"]
+    assert trades["kite:A:sell-a"][1] == "closed"
+
+
 @pytest.mark.parametrize("legacy_episodes", [False, True])
 def test_journal_closes_a_strategy_trade_across_runs(disposable_db, legacy_episodes):
     from types import SimpleNamespace

@@ -2125,7 +2125,7 @@ def test_same_side_cnc_claim_waits_across_exchanges_until_publication(pg, side):
     from sqlalchemy import text
 
     from backend.broker_api.orders import admission
-    from backend.strategies.live_adapter import LiveSubmissionStore
+    from backend.strategies.attribution import publish_book_now
 
     factory = pg["factory"]
     fixture = _LiveFixture(factory, with_reservation=False)
@@ -2186,23 +2186,26 @@ def test_same_side_cnc_claim_waits_across_exchanges_until_publication(pg, side):
         claim(loser, loser, side)
     assert claim("OPPOSITE", winner, "SELL" if side == "BUY" else "BUY")
     with factory.begin() as db:
-        admission.mark_claim(db, claim_id, state="terminal", filled_quantity=1, fills_accounted_quantity=1)
+        if side == "SELL":
+            admission.mark_claim(db, claim_id, state="terminal", filled_quantity=1, fills_accounted_quantity=1)
+        db.execute(text("""
+            UPDATE live_order_intents SET broker_order_id = 'CNC-FIRST' WHERE client_order_ref = :tag
+        """), {"tag": tags[winner]})
     with pytest.raises(admission.OrderNotSent, match="An earlier order for this share is still open"):
         claim(loser, loser, side)
-    if side == "SELL":
-        with factory.begin() as db:
-            db.execute(text("""
-                UPDATE reduction_operation_orders SET filled_qty = 1, fills_ingested_qty = 1 WHERE claim_id = :claim
-            """), {"claim": claim_id})
-        from backend.execution.reduction.store import ReductionStore
-
-        ReductionStore(factory).account_round(tags[winner], 1, 1)
-    else:
-        LiveSubmissionStore(session_factory=factory).claim(
-            plan_id=fixture.plan_id, step_no=0, step_ref=tags[winner], strategy_id=fixture.strategy_id,
-            account_id=fixture.account_id, execution_environment="live", state="filled",
-            delta_snapshot={}, detail={"kite_write_claim_id": claim_id},
-        )
+    with factory.begin() as db:
+        db.execute(text("""
+            INSERT INTO order_trade_fills (account_id, trade_id, order_id, instrument_token, exchange,
+                tradingsymbol, product, transaction_type, quantity, price, fill_timestamp,
+                applied_to_position, applied_at)
+            VALUES (:account, 'TRADE', 'CNC-FIRST', 738561, :exchange, 'RELIANCE',
+                'CNC', :side, 1, 100, NOW() - interval '1 hour', TRUE, clock_timestamp())
+        """), {"account": fixture.account_id, "exchange": winner, "side": side})
+    with pytest.raises(admission.OrderNotSent, match="An earlier order for this share is still open"):
+        claim(loser, loser, side)
+    publish_book_now(
+        factory, account_id=fixture.account_id, strategy_id=fixture.strategy_id, execution_environment="live",
+    )
     assert claim(loser, loser, side)
 
 

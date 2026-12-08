@@ -838,6 +838,51 @@ class ConcurrentCreateTests(_PgTestCase):
 
 
 class StaleFinishTests(_PgTestCase):
+    def test_portfolio_recovery_adopts_an_order_and_settles_a_zero_fill_rejection(self):
+        import asyncio
+
+        from backend.broker_api.orders import admission
+        from backend.strategies.live_adapter import LiveSubmissionStore
+        from backend.strategies.live_ingestion import LiveOutcomeConsumer
+        from backend.strategies.live_recovery import restore_hosted_steps
+
+        sf = self.make_db()
+        grant = _seed_world(sf)
+        service = ExecutionRequestService(sf)
+        submissions = LiveSubmissionStore(session_factory=sf)
+        for broker_status in ("OPEN", "REJECTED"):
+            request_id, plan_id = seed_request(
+                sf, grant=grant, environment="live", plan_kind="target_weights", status="dispatch_unresolved",
+            )
+            submissions.claim(
+                plan_id=plan_id, step_no=1, step_ref=broker_status, strategy_id=STRATEGY_ID,
+                account_id=ACCOUNT, execution_environment="live", delta_snapshot={"quantity": 1}, state="uncertain",
+                detail={"kite_write_claim_id": f"claim-{broker_status}"},
+            )
+            _exec(sf, """
+                INSERT INTO kite_write_claims (claim_id, account_id, exchange, tradingsymbol, product, side,
+                    quantity, purpose, client_order_ref, state, source)
+                VALUES (:claim, :account, 'NSE', 'RELIANCE', 'CNC', 'SELL', 1, 'other', :tag, 'unknown', 'hosted_adapter')
+            """, {"claim": f"claim-{broker_status}", "account": ACCOUNT, "tag": broker_status})
+            service.recover_single_orders(now=NOW)
+            self.assertEqual(service.get(request_id)["status"], "dispatch_unresolved")
+            with sf.begin() as db:
+                claim_id = f"claim-{broker_status}"
+                admission.record_accepted(db, claim_id, f"order-{broker_status}")
+                if broker_status == "REJECTED":
+                    admission.mark_claim(db, claim_id, state="terminal", broker_status="REJECTED", filled_quantity=0)
+                restore_hosted_steps(db)
+            service.recover_single_orders(now=NOW)
+            request = service.get(request_id)
+            if broker_status == "OPEN":
+                self.assertEqual(request["status"], "executed")
+                self.assertEqual(submissions.get(plan_id=plan_id, step_no=1)["broker_order_ids"], ["order-OPEN"])
+            else:
+                self.assertEqual((request["status"], request["refusal_code"]), ("refused", "ORDER_REJECTED"))
+                consumer = LiveOutcomeConsumer(sf, submissions=submissions)
+                asyncio.run(consumer.poll_once())
+                self.assertEqual(submissions.get(plan_id=plan_id, step_no=1)["state"], "rejected")
+
     def test_recovery_unblocks_a_proven_unsent_portfolio_occurrence(self):
         import asyncio
 

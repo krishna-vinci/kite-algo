@@ -1043,6 +1043,13 @@ class SqlAttributionStore:
         session = self.session_factory()
         try:
             self._lock_projection(session, account_id, strategy_id, execution_environment)
+            rebuilt_at = _utcnow()
+            if execution_environment == "live" and session.bind.dialect.name == "postgresql":
+                from backend.broker_api.orders.admission import lock_fill_evidence
+
+                # A fill writer must commit before this snapshot, or stamp its fills after it.
+                lock_fill_evidence(session, account_id)
+                rebuilt_at = session.scalar(text("SELECT clock_timestamp()"))
             bound = self.bound_run_ids(
                 account_id=account_id,
                 strategy_id=strategy_id,
@@ -1060,6 +1067,8 @@ class SqlAttributionStore:
             ).scalar_one_or_none()
 
             if state is not None and state.content_sha256 == content_sha256:
+                if execution_environment == "live":
+                    state.last_rebuild_at = rebuilt_at
                 if on_before_commit is not None:
                     on_before_commit()
                 session.commit()
@@ -1105,13 +1114,13 @@ class SqlAttributionStore:
                         execution_environment=execution_environment,
                         projection_version=projection_version,
                         content_sha256=content_sha256,
-                        last_rebuild_at=_utcnow(),
+                        last_rebuild_at=rebuilt_at,
                     )
                 )
             else:
                 state.projection_version = projection_version
                 state.content_sha256 = content_sha256
-                state.last_rebuild_at = _utcnow()
+                state.last_rebuild_at = rebuilt_at
 
             session.flush()
             if on_before_commit is not None:

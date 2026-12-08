@@ -8,6 +8,11 @@ SINGLE_KITE_PLAN = """
     AND jsonb_array_length(p.resolved_plan -> 'legs') = 1
     AND p.resolved_plan -> 'legs' -> 0 ->> 'product' IN ('CNC', 'MIS')
 """
+KITE_PLAN = f"({SINGLE_KITE_PLAN} OR p.plan_kind = 'target_weights')"
+REJECTED_WITHOUT_FILLS = """(c.filled_quantity = 0 AND
+    (c.state = 'rejected' OR (c.state = 'terminal' AND c.broker_status IS NOT DISTINCT FROM 'REJECTED'))
+    AND NOT EXISTS (SELECT 1 FROM public.order_trade_fills f
+                    WHERE f.account_id = c.account_id AND f.order_id = c.broker_order_id AND f.quantity > 0))"""
 
 # Current steps bind the claim in the claim transaction. The attributed intent
 # also identifies the claim by tag for steps written before that link existed.
@@ -28,7 +33,7 @@ async def reclaim_hosted_leases(conn):
         SET consumer_token = NULL, consumer_until = NULL
         FROM public.strategy_plans p
         WHERE s.plan_id = p.plan_id AND s.execution_environment = 'live'
-          AND s.consumer_token IS NOT NULL AND {SINGLE_KITE_PLAN}
+          AND s.consumer_token IS NOT NULL AND {KITE_PLAN}
     """)
 
 
@@ -49,15 +54,20 @@ def interrupted_requests(db, limit):
     """), {"limit": limit}).mappings().all()
 
 
-def unsent_portfolio_requests(db, limit):
-    no_possible_send = f"""
+def settled_portfolio_requests(db, limit):
+    no_unknown_send = f"""
         NOT EXISTS (
             SELECT 1 FROM public.live_plan_submissions s
             WHERE s.plan_id = r.plan_id AND (
-                s.broker_order_ids <> '[]'::jsonb
-                OR EXISTS (SELECT 1 FROM public.kite_write_claims c WHERE {STEP_WRITE_CLAIMS}
-                           AND (c.state <> 'not_sent' OR c.broker_order_id IS NOT NULL))
+                EXISTS (SELECT 1 FROM public.kite_write_claims c WHERE {STEP_WRITE_CLAIMS}
+                        AND NOT (({REJECTED_WITHOUT_FILLS} AND
+                                  (s.broker_order_ids = '[]'::jsonb OR s.broker_order_ids ? COALESCE(c.broker_order_id, '')))
+                                 OR (c.state = 'not_sent' AND c.broker_order_id IS NULL AND s.broker_order_ids = '[]'::jsonb)
+                                 OR (c.state IN ('placed', 'working', 'terminal') AND c.broker_order_id IS NOT NULL
+                                     AND s.broker_order_ids ? c.broker_order_id)))
+                OR (SELECT count(*) FROM public.kite_write_claims c WHERE {STEP_WRITE_CLAIMS}) > 1
                 OR (NOT EXISTS (SELECT 1 FROM public.kite_write_claims c WHERE {STEP_WRITE_CLAIMS})
+                    AND s.broker_order_ids = '[]'::jsonb
                     AND (s.detail ->> 'kite_write_claim_id' IS NOT NULL OR (
                          s.state NOT IN ('pending', 'releasing', 'withheld', 'no_op')
                          AND s.detail ->> 'not_sent' IS DISTINCT FROM 'true')))
@@ -68,15 +78,22 @@ def unsent_portfolio_requests(db, limit):
         SELECT r.request_id FROM public.hosted_execution_requests r
         JOIN public.strategy_plans p ON p.plan_id = r.plan_id
         WHERE r.execution_environment = 'live' AND r.status = 'dispatch_unresolved'
-          AND p.plan_kind = 'target_weights' AND {no_possible_send}
+          AND p.plan_kind = 'target_weights' AND {no_unknown_send}
         ORDER BY r.updated_at LIMIT :limit FOR UPDATE OF r SKIP LOCKED
     """), {"limit": limit}).scalars().all()
     # Placement and materialization also lock the request. Read again after
     # acquiring it so a claim that committed during the first read is visible.
     return db.execute(text(f"""
-        SELECT r.request_id FROM public.hosted_execution_requests r
-        WHERE r.request_id = ANY(:requests) AND {no_possible_send}
-    """), {"requests": rows}).scalars().all() if rows else []
+        SELECT r.request_id,
+            ARRAY(SELECT DISTINCT jsonb_array_elements_text(s.broker_order_ids)
+                  FROM public.live_plan_submissions s WHERE s.plan_id = r.plan_id
+                    AND NOT EXISTS (SELECT 1 FROM public.kite_write_claims c
+                                    WHERE {STEP_WRITE_CLAIMS} AND {REJECTED_WITHOUT_FILLS})) AS orders,
+            EXISTS (SELECT 1 FROM public.live_plan_submissions s JOIN public.kite_write_claims c
+                    ON {STEP_WRITE_CLAIMS} WHERE s.plan_id = r.plan_id AND {REJECTED_WITHOUT_FILLS}) AS rejected
+        FROM public.hosted_execution_requests r
+        WHERE r.request_id = ANY(:requests) AND {no_unknown_send}
+    """), {"requests": rows}).mappings().all() if rows else []
 
 
 def portfolio_send_fenced(db, plan_id):
@@ -87,7 +104,9 @@ def portfolio_send_fenced(db, plan_id):
     """), {"plan": plan_id}).mappings()
     return any(
         row["status"] == "dispatch_unresolved"
-        or (row["status"] == "refused" and row["execution_detail"].get("recovered_not_sent"))
+        or (row["status"] == "refused" and (
+            row["execution_detail"].get("recovered_not_sent") or row["execution_detail"].get("recovered")
+        ))
         for row in rows
     )
 
@@ -99,11 +118,12 @@ def restore_hosted_steps(db):
         SET state = 'pending', broker_order_ids = jsonb_build_array(c.broker_order_id),
             updated_at = NOW()
         FROM public.strategy_plans p, public.kite_write_claims c
-        WHERE p.plan_id = s.plan_id AND {SINGLE_KITE_PLAN} AND {STEP_WRITE_CLAIMS}
+        WHERE p.plan_id = s.plan_id AND {KITE_PLAN} AND {STEP_WRITE_CLAIMS}
           AND s.execution_environment = 'live'
           AND s.state IN ('pending', 'releasing', 'uncertain')
           AND s.broker_order_ids = '[]'::jsonb
           AND c.broker_order_id IS NOT NULL AND c.state IN ('placed', 'working', 'terminal')
+          AND NOT (p.plan_kind = 'target_weights' AND {REJECTED_WITHOUT_FILLS})
           AND (s.consumer_until IS NULL OR s.consumer_until <= NOW())
           AND (SELECT count(*) FROM public.kite_write_claims c WHERE {STEP_WRITE_CLAIMS}) = 1
     """))
@@ -117,8 +137,12 @@ def restore_hosted_steps(db):
             JOIN public.strategy_plans p ON p.plan_id = s.plan_id
             LEFT JOIN public.kite_write_claims c ON {STEP_WRITE_CLAIMS}
             LEFT JOIN public.hosted_execution_requests r ON r.plan_id = p.plan_id
-                AND r.status = 'refused' AND r.execution_detail ->> 'recovered_not_sent' = 'true'
-            WHERE (p.plan_kind = 'target_weights' AND r.request_id IS NOT NULL)
+                AND r.status = 'refused' AND (r.execution_detail ->> 'recovered_not_sent' = 'true'
+                    OR (p.plan_kind = 'target_weights' AND r.execution_detail ->> 'recovered' = 'true'))
+            WHERE (p.plan_kind = 'target_weights' AND (r.request_id IS NOT NULL OR (
+                {REJECTED_WITHOUT_FILLS} AND
+                (SELECT count(*) FROM public.kite_write_claims c WHERE {STEP_WRITE_CLAIMS}) = 1
+            )))
               OR ({SINGLE_KITE_PLAN} AND (
                   (c.state IN ('not_sent', 'rejected') AND c.broker_order_id IS NULL
                    AND (SELECT count(*) FROM public.kite_write_claims c WHERE {STEP_WRITE_CLAIMS}) = 1)
@@ -142,15 +166,19 @@ def restore_hosted_steps(db):
 
 
 def unsent_reservation_plans(db, limit):
-    return db.execute(text("""
+    return db.execute(text(f"""
         SELECT DISTINCT r.plan_id
         FROM public.hosted_execution_requests r
         JOIN public.strategy_reservations capacity ON capacity.plan_id = r.plan_id
-        WHERE r.status = 'refused' AND r.execution_detail ->> 'recovered_not_sent' = 'true'
+        WHERE r.status = 'refused' AND (r.execution_detail ->> 'recovered_not_sent' = 'true'
+            OR (r.refusal_code = 'ORDER_REJECTED' AND r.execution_detail ->> 'recovered' = 'true'))
           AND capacity.status IN ('active', 'renewed')
           AND NOT EXISTS (
               SELECT 1 FROM public.live_plan_submissions s
-              WHERE s.plan_id = r.plan_id AND (s.state NOT IN ('rejected', 'no_op') OR s.broker_order_ids <> '[]'::jsonb)
+              WHERE s.plan_id = r.plan_id AND (s.state NOT IN ('rejected', 'no_op')
+                  OR (s.broker_order_ids <> '[]'::jsonb AND NOT EXISTS (
+                      SELECT 1 FROM public.kite_write_claims c WHERE {STEP_WRITE_CLAIMS} AND {REJECTED_WITHOUT_FILLS}
+                  )))
           )
         LIMIT :limit
     """), {"limit": limit}).scalars().all()

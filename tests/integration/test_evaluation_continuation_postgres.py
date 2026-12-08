@@ -1257,6 +1257,42 @@ def test_protection_ownership_is_run_scoped_so_two_runs_are_two_owners(factory):
     assert "run-3" not in owned
 
 
+def test_scheduler_continues_a_recovery_required_predecessor_before_deferring(factory):
+    from backend.strategies.scheduling import HostedJobSubmitter, ScheduleScheduler
+
+    repo = SqlAlchemyStrategyRepository(factory)
+    strategy = _strategy(repo)
+    version = _version(repo, strategy.id)
+    schedule = repo.create_schedule(
+        strategy_id=strategy.id, version_id=version.id, owner_id=OWNER, job_kind="finite",
+        execution_mode="paper", schedule_kind="calendar", at_time="09:30",
+        calendar_dates=["2026-10-12", "2026-10-13"],
+    )
+    job = _launched_job(repo, factory, strategy, version)
+    start = datetime(2026, 10, 12, 4, 0, tzinfo=timezone.utc)
+    key = f"{schedule.id}:2026-10-12"
+    with factory.begin() as db:
+        db.execute(text("UPDATE strategy_jobs SET occurrence_key = :key WHERE id = :job"), {"key": key, "job": job.id})
+        db.execute(text("""
+            INSERT INTO strategy_schedule_occurrences (id, schedule_id, strategy_id, occurrence_key, due_at, status)
+            VALUES (gen_random_uuid(), :schedule, :strategy, :key, :due, 'fired')
+        """), {"schedule": schedule.id, "strategy": strategy.id, "key": key, "due": start})
+    submitter = HostedJobSubmitter(factory, repository=repo)
+    scheduler = ScheduleScheduler(factory, job_submitter=submitter)
+    next_due = start + timedelta(days=1)
+    assert scheduler.tick(now=next_due)["deferred"] == [f"{schedule.id}:2026-10-13"]
+    assert repo.get_job_by_id(job.id).status == "running"
+    repo.report_process_cleanup(job.id, state="confirmed", actor=LEASE_OWNER, expected_attempt=1)
+    _publish_held_book(factory, strategy.id)
+    assert repo.report_completion(
+        job.id, completion_state="exited", exit_code=0, lease_owner=LEASE_OWNER,
+        expected_lease_epoch=1, expected_attempt=1,
+    )
+    assert repo.mark_recovery_required(job.id, lease_owner=LEASE_OWNER, expected_lease_epoch=1, expected_attempt=1)
+    assert scheduler.tick(now=next_due + timedelta(minutes=1))["fired"] == [f"{schedule.id}:2026-10-13"]
+    assert repo.get_job_by_id(job.id).status == "stopped"
+
+
 def test_the_shared_run_now_path_finishes_the_proof_after_a_restart(factory):
     """A host restart between the fence and the proof must not strand the block.
 

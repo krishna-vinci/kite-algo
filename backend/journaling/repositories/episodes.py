@@ -124,8 +124,15 @@ class JournalEpisodeRepository(JournalBaseRepository):
             status = "cancelled"  # squared off outside the app; its exit is unknown
         instrument = f"{opening['instrument_token']}:{opening['product']}"
         position_map = {instrument: quantity}
+        candidates = {fill["episode_id"] for fill, _, _ in fills} - used_episodes - {None}
+        eligible = set(db.execute(text("""
+            SELECT episode_id FROM public.journal_execution_facts
+            WHERE episode_id = ANY(CAST(:episodes AS uuid[])) GROUP BY episode_id
+            HAVING bool_and(id = ANY(:fills))
+        """), {"episodes": [str(item) for item in candidates],
+               "fills": [fill["id"] for fill, _, _ in fills]}).scalars()) if candidates else set()
         existing = next(
-            (fill for fill, _, _ in fills if fill["episode_id"] and fill["episode_id"] not in used_episodes),
+            (fill for fill, _, _ in fills if fill["episode_id"] in eligible),
             None,
         )
         params = {

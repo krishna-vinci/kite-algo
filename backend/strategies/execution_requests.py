@@ -1401,7 +1401,7 @@ class ExecutionRequestService:
 
     def recover_single_orders(self, *, now: datetime, limit: int = 25) -> None:
         """Only the writer's serial dispatcher may recover this live lane."""
-        from backend.strategies.live_recovery import interrupted_requests, unsent_portfolio_requests
+        from backend.strategies.live_recovery import interrupted_requests, settled_portfolio_requests
         from backend.strategies.proposals import plan_invalidation_state
 
         with self.session_factory() as session:
@@ -1410,14 +1410,20 @@ class ExecutionRequestService:
             candidates = interrupted_requests(session, limit)
 
         with self.session_factory.begin() as session:
-            for request_id in unsent_portfolio_requests(session, limit):
-                row = self._load_or_raise(session, str(request_id))
-                row.status = "refused"
-                row.refusal_code = "KITE_WRITE_NOT_SENT"
+            for evidence in settled_portfolio_requests(session, limit):
+                row = self._load_or_raise(session, str(evidence["request_id"]))
+                orders, rejected = evidence["orders"], evidence["rejected"]
+                row.status = "executed" if orders else "refused"
+                row.refusal_code = None if orders else "ORDER_REJECTED" if rejected else "KITE_WRITE_NOT_SENT"
                 row.refusal_detail = {}
-                row.execution_detail = {"outcome_state": "not_sent", "recovered_not_sent": True}
+                row.execution_detail = {
+                    "outcome_state": "submitted" if orders else "rejected" if rejected else "not_sent",
+                    "recovered": True,
+                    **({"broker_order_ids": sorted(orders)} if orders else {}),
+                    **({"recovered_not_sent": True} if not orders and not rejected else {}),
+                }
                 row.dispatch_finished_at = row.updated_at = now
-                session.add(self._audit(row, "refused", row.refusal_code, "system", now))
+                session.add(self._audit(row, row.status, "system", "system", now))
 
         for evidence in candidates:
             order_id = evidence["broker_order_id"] or next(iter(evidence["broker_order_ids"] or []), None)
