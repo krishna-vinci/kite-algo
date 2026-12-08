@@ -47,6 +47,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional
 from sqlalchemy import and_, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
+from backend.platform.owner_alerts import alert_owner_nowait
 from backend.strategies import market_session
 from backend.strategies.attribution_models import StrategyScheduleOccurrence
 
@@ -576,6 +577,7 @@ class ScheduleScheduler:
             skipped.extend(result["skipped"])
             expired.extend(result["expired"])
             deferred.extend(result["deferred"])
+            self._alert_missed(schedule, result["skipped"] + result["expired"], moment)
 
         try:
             stopped_session_jobs = self._stop_due_session_jobs(moment)
@@ -590,6 +592,27 @@ class ScheduleScheduler:
             "stopped_session_jobs": stopped_session_jobs,
             "errors": errors,
         }
+
+    def _alert_missed(self, schedule: Mapping[str, Any], keys: List[str], moment: datetime) -> None:
+        """Tell the owner about a real-money run that did not start today."""
+        if not keys or schedule.get("execution_mode") != "live":
+            return
+        with self.session_factory() as session:
+            rows = session.execute(
+                select(StrategyScheduleOccurrence.occurrence_key, StrategyScheduleOccurrence.skip_reason).where(
+                    StrategyScheduleOccurrence.occurrence_key.in_(keys),
+                    StrategyScheduleOccurrence.due_at > moment - timedelta(days=1),
+                )
+            ).all()
+        for key, reason in rows:
+            if str(reason or "").startswith("market_"):
+                continue
+            alert_owner_nowait(
+                key=f"run-missed:{key}",
+                title="A scheduled run did not start",
+                message="A real-money strategy missed its run today. Open Strategies in the app to see why.",
+                tags=["warning"],
+            )
 
     def _stop_due_session_jobs(self, moment: datetime) -> List[str]:
         """Ask every expired session job to stop through the operator path.

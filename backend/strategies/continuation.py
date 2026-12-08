@@ -12,9 +12,8 @@ different question:
 
 The invariants that make that safe:
 
-* the attempt is a **finite** evaluation that reported a **normal exit**
-  (crashed / stopped / timed-out / uncertain attempts are never silently
-  cleared);
+* the attempt is a **finite** evaluation. A script error does not block the next
+  run when every check below passes;
 * the child process group is provably gone and the child credential is revoked;
 * a **current, versioned** settlement-barrier proof shows no unresolved
   execution can still land (a late fill bumps the barrier version and invalidates
@@ -79,7 +78,6 @@ CONTINUATION_ELIGIBLE = "CONTINUATION_ELIGIBLE"
 #: Refusal vocabulary. Every refusal is named; there is no generic "not allowed".
 CONTINUATION_NOT_BLOCKED = "CONTINUATION_NOT_BLOCKED"
 CONTINUATION_NOT_FINITE = "CONTINUATION_NOT_FINITE"
-CONTINUATION_NOT_NORMAL_COMPLETION = "CONTINUATION_NOT_NORMAL_COMPLETION"
 CONTINUATION_NOT_TRADE_CAPABLE = "CONTINUATION_NOT_TRADE_CAPABLE"
 CONTINUATION_EVIDENCE_UNAVAILABLE = "CONTINUATION_EVIDENCE_UNAVAILABLE"
 CONTINUATION_PROCESS_CLEANUP_UNKNOWN = "CONTINUATION_PROCESS_CLEANUP_UNKNOWN"
@@ -108,7 +106,6 @@ CONTINUATION_OPTION_WORK_UNKNOWN = "CONTINUATION_OPTION_WORK_UNKNOWN"
 CONTINUATION_BLOCKERS = (
     CONTINUATION_NOT_BLOCKED,
     CONTINUATION_NOT_FINITE,
-    CONTINUATION_NOT_NORMAL_COMPLETION,
     CONTINUATION_NOT_TRADE_CAPABLE,
     CONTINUATION_EVIDENCE_UNAVAILABLE,
     CONTINUATION_PROCESS_CLEANUP_UNKNOWN,
@@ -456,16 +453,9 @@ def assess_continuation(evidence: ContinuationEvidence) -> ContinuationAssessmen
     if str(evidence.job_kind or "") != "finite":
         return blocked(CONTINUATION_NOT_FINITE)
 
-    # 3. Only a NORMAL exit clears: the runner must have reported ``exited`` AND
-    #    the trusted process exit code must be exactly 0. A crash, a signal, an
-    #    unobserved exit, a stop, a timeout or any non-zero code keeps the block.
-    if evidence.completion_state != COMPLETION_EXITED or evidence.exit_code != 0:
-        return blocked(CONTINUATION_NOT_NORMAL_COMPLETION)
-
-    # 3b. A stop race is the same shape as a stop: the operator asked this
-    #     attempt to stop, so its clean exit is not an unattended completion.
-    if str(evidence.desired_state or "started") != "started":
-        return blocked(CONTINUATION_NOT_NORMAL_COMPLETION)
+    # 3. How the script ended (normal, error, stop, timeout) does not decide this.
+    #    The checks below prove that nothing of it is still running or in flight,
+    #    and the owner is alerted about a run that failed.
 
     # 4. A data-only attempt holds no book; the ordinary reconciliation path
     #    (or the unlaunched release path) decides those.
@@ -616,7 +606,7 @@ def assess_continuation(evidence: ContinuationEvidence) -> ContinuationAssessmen
         return blocked(CONTINUATION_EXPOSURE_UNKNOWN)
 
     notes.append(
-        "finite evaluation finished cleanly; book is "
+        "finite evaluation finished; book is "
         + ("held" if evidence.held else "flat")
     )
     if evidence.option_work_state == "held":
@@ -1509,7 +1499,6 @@ class ContinuationService:
             expected_projection_version=(
                 None if recheck.projection_version is None else int(recheck.projection_version)
             ),
-            require_clean_completion=True,
             outcome="continuation",
             close_worker_run=close_run,
             worker_run_id=recheck.run_id,

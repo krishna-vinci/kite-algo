@@ -795,7 +795,6 @@ class SqlAlchemyStrategyRepository:
         expected_barrier_version: Optional[int] = None,
         require_barrier_proof: bool = False,
         expected_projection_version: Optional[int] = None,
-        require_clean_completion: bool = False,
         outcome: str = "reconciled",
         close_worker_run: bool = False,
         worker_run_id: Optional[str] = None,
@@ -927,20 +926,6 @@ class SqlAlchemyStrategyRepository:
                         expected_process_cleanup_state
                     ),
                     StrategyJob.run_id.is_not_distinct_from(expected_run_id),
-                    # Evaluation continuation revalidates the WHOLE clean-exit
-                    # identity here, in the unblock transaction: an operator stop
-                    # that landed after the runner's report, a non-zero exit, or a
-                    # completion row that moved under the assessment all fail the
-                    # CAS rather than clearing the block.
-                    *(
-                        [
-                            StrategyJob.completion_state == "exited",
-                            StrategyJob.exit_code == 0,
-                            StrategyJob.desired_state == "started",
-                        ]
-                        if require_clean_completion
-                        else []
-                    ),
                 )
                 .values(status="stopped", reconciled_at=_utcnow(), updated_at=_utcnow())
             )

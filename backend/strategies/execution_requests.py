@@ -647,10 +647,7 @@ class ExecutionRequestService:
                 alert_owner_nowait(
                     key=f"approval:{view['request_id']}",
                     title="Approval needed",
-                    message=(
-                        f"Strategy {view['strategy_id']} requests execution of plan "
-                        f"{view['plan_id']} ({view['execution_environment']}). Approve or reject in the app."
-                    ),
+                    message="A strategy wants to trade. Approve or reject it in the app.",
                     tags=["bell"],
                 )
             return {"idempotent": False, "request": view}

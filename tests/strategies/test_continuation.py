@@ -13,7 +13,6 @@ from types import SimpleNamespace
 import pytest
 
 from backend.strategies.continuation import (
-    CASE_CONTINUATION_BLOCKED,
     CASE_CONTINUATION_ELIGIBLE,
     COMPLETION_EXITED,
     COMPLETION_STOP_REQUESTED,
@@ -29,7 +28,6 @@ from backend.strategies.continuation import (
     CONTINUATION_EXPOSURE_UNKNOWN,
     CONTINUATION_NOT_BLOCKED,
     CONTINUATION_NOT_FINITE,
-    CONTINUATION_NOT_NORMAL_COMPLETION,
     CONTINUATION_NOT_TRADE_CAPABLE,
     CONTINUATION_OPTION_WORK_OUTSTANDING,
     CONTINUATION_OPTION_WORK_UNKNOWN,
@@ -114,37 +112,15 @@ def test_the_case_vocabulary_is_not_settlement():
     assert verdict.proof["projection_version"] == 4
 
 
-def test_a_stop_requested_attempt_is_never_cleared():
-    result = assess_continuation(_ev(completion_state=COMPLETION_STOP_REQUESTED))
-    assert result.allowed is False
-    assert result.reason_code == CONTINUATION_NOT_NORMAL_COMPLETION
-
-
-def test_a_timed_out_attempt_is_never_cleared():
-    result = assess_continuation(_ev(completion_state=COMPLETION_TIMEOUT))
-    assert result.allowed is False
-    assert result.reason_code == CONTINUATION_NOT_NORMAL_COMPLETION
-
-
-def test_an_unreported_completion_is_never_cleared():
-    result = assess_continuation(_ev(completion_state=COMPLETION_UNKNOWN))
-    assert result.allowed is False
-    assert result.reason_code == CONTINUATION_NOT_NORMAL_COMPLETION
-
-
-def test_a_non_zero_exit_is_never_cleared():
-    """A crashed or signalled child is not a finished finite evaluation."""
-    for code in (1, 2, -15, None):
-        with_subtest = assess_continuation(_ev(exit_code=code))
-        assert with_subtest.allowed is False, code
-        assert with_subtest.reason_code == CONTINUATION_NOT_NORMAL_COMPLETION, code
-
-
-def test_a_stop_race_is_never_cleared_even_with_a_clean_exit_code():
-    """The operator asked this attempt to stop, so its exit 0 is not unattended."""
-    result = assess_continuation(_ev(desired_state="stopped"))
-    assert result.allowed is False
-    assert result.reason_code == CONTINUATION_NOT_NORMAL_COMPLETION
+@pytest.mark.parametrize("ending", [
+    {"completion_state": COMPLETION_STOP_REQUESTED}, {"completion_state": COMPLETION_TIMEOUT},
+    {"completion_state": COMPLETION_UNKNOWN}, {"exit_code": 1}, {"exit_code": -15}, {"desired_state": "stopped"},
+])
+def test_a_script_error_does_not_block_the_next_run_unless_something_is_open(ending):
+    assert assess_continuation(_ev(**ending)).allowed is True
+    for open_work in ({"work_state": "outstanding"}, {"process_cleanup_state": "unresolved"},
+                      {"authority_state": "active"}, {"book_state": "unreadable"}):
+        assert assess_continuation(_ev(**ending, **open_work)).allowed is False, open_work
 
 
 def test_a_continuous_job_is_not_a_finite_evaluation():

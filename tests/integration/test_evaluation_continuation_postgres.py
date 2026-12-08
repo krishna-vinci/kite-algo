@@ -964,8 +964,10 @@ def test_unreadable_option_runs_are_never_read_as_no_structure(factory, monkeypa
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("completion", ["stop_requested", "timeout", None])
-def test_a_stop_a_timeout_or_an_unreported_exit_never_clears_the_block(factory, completion):
+@pytest.mark.parametrize(("completion", "exit_code"), [
+    ("exited", 1), ("exited", None), ("timeout", None), ("stop_requested", None), (None, None),
+])
+def test_a_failed_run_frees_the_next_one_when_nothing_is_open(factory, completion, exit_code):
     repo = SqlAlchemyStrategyRepository(factory)
     strategy = _strategy(repo)
     version = _version(repo, strategy.id)
@@ -973,67 +975,11 @@ def test_a_stop_a_timeout_or_an_unreported_exit_never_clears_the_block(factory, 
     repo.report_process_cleanup(job.id, state="confirmed", actor=LEASE_OWNER, expected_attempt=1)
     _publish_held_book(factory, strategy.id, net_quantity=10)
 
-    response = _release(repo, factory, job, completion=completion)
+    response = _release(repo, factory, job, completion=completion, exit_code=exit_code)
 
-    assert response["replacement_blocked"] is True, response
-    assert response["continuation"]["continued"] is False, response
-    refreshed = repo.get_job_by_id(job.id)
-    assert str(refreshed.status) == "recovery_required"
-    assert refreshed.reconciled_at is None
-    with pytest.raises(StrategyFenceError):
-        repo.create_job(
-            strategy_id=strategy.id,
-            version_id=version.id,
-            owner_id=OWNER,
-            job_kind="finite",
-            execution_mode="paper",
-            params={},
-        )
-
-
-@pytest.mark.parametrize("exit_code", [1, 2, -15, None])
-def test_a_non_zero_or_unobserved_exit_never_clears_the_block(factory, exit_code):
-    """A crashed or signalled child is not a finished finite evaluation.
-
-    The trusted exit code travels with the report; only ``0`` clears.
-    """
-    repo = SqlAlchemyStrategyRepository(factory)
-    strategy = _strategy(repo)
-    version = _version(repo, strategy.id)
-    job = _launched_job(repo, factory, strategy, version)
-    repo.report_process_cleanup(job.id, state="confirmed", actor=LEASE_OWNER, expected_attempt=1)
-    _publish_held_book(factory, strategy.id, net_quantity=10)
-
-    response = _release(repo, factory, job, completion="exited", exit_code=exit_code)
-
-    assert response["replacement_blocked"] is True, response
-    assert (
-        response["continuation"]["reason_code"] == "CONTINUATION_NOT_NORMAL_COMPLETION"
-    ), response
-    assert repo.get_job_by_id(job.id).exit_code == exit_code
-
-
-def test_a_stop_race_never_clears_the_block_even_with_a_clean_exit_code(factory):
-    """The operator asked this attempt to stop; its exit 0 is not unattended.
-
-    The unblock CAS revalidates ``desired_state`` inside the transaction, so the
-    race is closed even though the runner reported ``exited``/``0``.
-    """
-    repo = SqlAlchemyStrategyRepository(factory)
-    strategy = _strategy(repo)
-    version = _version(repo, strategy.id)
-    job = _launched_job(repo, factory, strategy, version)
-    repo.report_process_cleanup(job.id, state="confirmed", actor=LEASE_OWNER, expected_attempt=1)
-    _publish_held_book(factory, strategy.id, net_quantity=10)
-    assert repo.request_stop_active(job.id, owner_id=OWNER, expected_attempt=1, actor=OWNER) is True
-
-    response = _release(repo, factory, job, completion="exited", exit_code=0)
-
-    assert response["replacement_blocked"] is True, response
-    assert (
-        response["continuation"]["reason_code"] == "CONTINUATION_NOT_NORMAL_COMPLETION"
-    ), response
-    assert str(repo.get_job_by_id(job.id).status) == "recovery_required"
+    assert response["replacement_blocked"] is False, response
+    stored = repo.get_job_by_id(job.id)
+    assert (stored.status, stored.exit_code) == ("stopped", exit_code)
 
 
 def test_a_stale_completion_report_cannot_launder_an_unsafe_outcome(factory):

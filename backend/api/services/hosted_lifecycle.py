@@ -48,6 +48,7 @@ from backend.api.routers.worker_shared import (
     create_worker_run_for_token,
 )
 from backend.api.schemas.worker import WorkerRunCreateRequest, WorkerTokenCreateRequest
+from backend.platform.owner_alerts import alert_owner_nowait
 from backend.strategies import service as strategy_service
 from backend.strategies.attribution import RunBindingInput
 from backend.strategies.models import StrategyJob
@@ -853,13 +854,10 @@ async def release(
       have accepted work, so it is safely marked ``stopped`` and replacement is
       allowed;
     - a **launched** attempt may have accepted work, so it is fenced to
-      ``recovery_required``. When the runner reports a **clean exit** of a finite
-      evaluation, the host then attempts the automatic evaluation-continuation
-      proof: an eligible attempt clears its own block (recording a distinct
-      continuation audit) so the next evaluation reads the same durable book
-      without an operator clicking "reconcile". A crash, operator stop, timeout
-      or any missing evidence leaves the block in place for explicit
-      reconciliation.
+      ``recovery_required``. The host then tries to prove that nothing of it is
+      still running or in flight. A proven finite attempt clears its own block
+      (with an audit row), however the script ended, so the next run reads the
+      same book. Missing evidence leaves the block in place.
 
     Either way the session is released and the child token revoked. Open exposure
     is never asserted to be flat.
@@ -910,6 +908,15 @@ async def release(
         )
         if not fenced:
             raise HostedLifecycleError(409, "HOSTED_RELEASE_REFUSED")
+        if job.execution_mode == "live" and (completion == "timeout" or (completion == "exited" and exit_code != 0)):
+            strategy = await asyncio.to_thread(strategy_repo.get_strategy, job.owner_id, job.strategy_id)
+            alert_owner_nowait(
+                key=f"run-failed:{job_id}",
+                title=f"{strategy.name if strategy else 'A strategy'} did not finish its run",
+                message="It took too long and was stopped." if completion == "timeout"
+                else "The run ended with an error. Open the strategy in the app to see why.",
+                tags=["warning"],
+            )
         # The automatic continuation runs AFTER the fence: the child's authority
         # is already revoked above, and the fence is what makes the job's status
         # (``recovery_required``) match the CAS the unblock requires.

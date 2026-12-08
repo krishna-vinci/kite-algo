@@ -435,6 +435,21 @@ class FiringTests(SchedulingTestCase):
         self.assertEqual(third["fired"], [])
         self.assertEqual(third["expired"], [])
 
+    def test_the_owner_is_told_once_about_a_missed_real_money_run(self):
+        from unittest.mock import patch
+
+        self.schedule(kind="calendar", calendar_dates=["2026-10-10"])
+        with self.factory() as session:
+            session.execute(text("UPDATE hosted_strategy_schedules SET execution_mode = 'live'"))
+            session.commit()
+        os.environ["SCHEDULE_MISFIRE_GRACE_SECONDS"] = "60"
+        with patch("backend.strategies.scheduling.alert_owner_nowait") as alert:
+            scheduler = self._scheduler()
+            due = datetime(2026, 10, 10, 4, 0, tzinfo=timezone.utc)
+            scheduler.tick(now=due + timedelta(hours=1))
+            scheduler.tick(now=due + timedelta(hours=2))
+        self.assertEqual([call.kwargs["key"] for call in alert.call_args_list], ["run-missed:sch-1:2026-10-10"])
+
     def test_a_missing_submitter_defers_rather_than_firing(self):
         from backend.strategies.scheduling import ScheduleScheduler
 
