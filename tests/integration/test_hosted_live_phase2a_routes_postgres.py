@@ -1402,6 +1402,9 @@ class _MisKite:
     def profile(self):
         return {"user_id": self.user_id}
 
+    def margins(self):
+        return {"equity": {"available": {"live_balance": 1_000_000.0}}}
+
     def place_order(self, **order):
         order_id = f"MIS-{len(self.placed) + 1}"
         self.placed[order_id] = {
