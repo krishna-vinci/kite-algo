@@ -23,7 +23,7 @@ import asyncio
 import os
 import threading
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 import psycopg2  # real psycopg2 must be imported BEFORE the stubs
 import pytest
@@ -37,7 +37,6 @@ install_dependency_stubs()
 from alembic import command  # noqa: E402
 from alembic.config import Config  # noqa: E402
 from sqlalchemy import create_engine, text  # noqa: E402
-from sqlalchemy.exc import IntegrityError  # noqa: E402
 from sqlalchemy.orm import sessionmaker  # noqa: E402
 
 from backend.api.repositories.algo_worker_repo import WorkerToken  # noqa: E402
@@ -1225,9 +1224,12 @@ class TestBindingProvenanceAndOwnerApi:
         seed_token(disposable_db, token_id="tok-1", account_scope="kite:A")
         store = SqlAttributionStore(session_factory=disposable_db)
 
-        store.grant_strategy(token_id="tok-1", strategy_id="stg-1", granted_by="app:o")
-        # Account match is a join condition, not a caller convention.
-        store.grant_strategy(token_id="tok-1", strategy_id="stg-2", granted_by="app:o")
+        # Seed existing grants, including a grant for another account.
+        _exec(
+            disposable_db,
+            "INSERT INTO public.worker_token_strategy_grants (token_id, strategy_id, granted_by) "
+            "VALUES ('tok-1', 'stg-1', 'app:o'), ('tok-1', 'stg-2', 'app:o')",
+        )
         active = store.active_grants(token_id="tok-1", account_id="kite:A")
         assert [g["strategy_id"] for g in active] == ["stg-1"]
         assert active[0]["owner_id"] == "app:o"
@@ -1236,7 +1238,11 @@ class TestBindingProvenanceAndOwnerApi:
         assert store.canonical_strategy(strategy_id="stg-1", owner_id="app:other") is None
 
         # Revocation removes authority but keeps history.
-        assert store.revoke_grant(token_id="tok-1", strategy_id="stg-1") is True
+        _exec(
+            disposable_db,
+            "UPDATE public.worker_token_strategy_grants SET revoked_at=NOW() "
+            "WHERE token_id='tok-1' AND strategy_id='stg-1'",
+        )
         assert store.active_grants(token_id="tok-1", account_id="kite:A") == []
         assert _scalar(
             disposable_db,
@@ -1252,7 +1258,11 @@ class TestBindingProvenanceAndOwnerApi:
         seed_token(disposable_db, token_id="tok-2", account_scope="kite:A")
         seed_run(disposable_db, run_id="run-1", token_id="tok-2", account="kite:A", mode="live")
         seed_binding(disposable_db, run_id="run-1", sid="stg-1", account="kite:A", env="live")
-        store.grant_strategy(token_id="tok-2", strategy_id="stg-1", granted_by="app:o")
+        _exec(
+            disposable_db,
+            "INSERT INTO public.worker_token_strategy_grants (token_id, strategy_id, granted_by) "
+            "VALUES ('tok-2', 'stg-1', 'app:o')",
+        )
         assert [g["strategy_id"] for g in store.active_grants(token_id="tok-2", account_id="kite:A")] == ["stg-1"]
         assert _scalar(
             disposable_db, "SELECT strategy_id FROM public.strategy_run_bindings WHERE strategy_run_id='run-1'"

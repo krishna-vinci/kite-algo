@@ -3,7 +3,7 @@ FROM python:3.14-slim AS builder
 
 WORKDIR /app
 
-# Build dependencies needed to compile numpy/scipy/numba/psycopg2 wheels
+# Build dependencies needed to compile numpy/numba/psycopg2 wheels
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     libpq-dev \

@@ -1,25 +1,14 @@
 from __future__ import annotations
 
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from backend.options.api.execution_router import router as execution_router
-from backend.options.api.protection_router import router as protection_router
-from backend.options.execution.store import OptionRunStore, get_option_run_store
+from tests.options.test_options_execution_routes import OPTIONS, _client
 
-
-def _client() -> tuple[TestClient, OptionRunStore]:
-    app = FastAPI()
-    app.include_router(execution_router)
-    app.include_router(protection_router)
-    store = OptionRunStore()
-    app.dependency_overrides[get_option_run_store] = lambda: store
-    return TestClient(app), store
 
 
 def _create_run(client: TestClient, *, protection: dict | None = None) -> str:
     response = client.post(
-        "/api/options/runs",
+        f"{OPTIONS}/runs",
         json={
             "strategy_name": "iron_condor",
             "product": "NRML",
@@ -44,35 +33,16 @@ def _create_run(client: TestClient, *, protection: dict | None = None) -> str:
     return response.json()["strategy_run_id"]
 
 
-def test_get_protection_returns_initial_run_protection():
-    client, _store = _client()
-    initial = {
-        "rules": [
-            {
-                "metric": "combined_premium",
-                "operator": "gte",
-                "threshold": 120.0,
-                "action": "exit",
-            }
-        ]
-    }
-    strategy_run_id = _create_run(client, protection=initial)
-
-    response = client.get(f"/api/options/runs/{strategy_run_id}/protection")
-    assert response.status_code == 200
-    assert response.json()["protection"] == initial
-
-
 def test_put_protection_updates_only_config_and_preserves_orders_trades():
-    client, _store = _client()
+    client, store = _client()
     strategy_run_id = _create_run(client)
 
     # Persist execution facts first.
-    client.post(f"/api/options/runs/{strategy_run_id}/preview-entry", json={})
-    entered = client.post(f"/api/options/runs/{strategy_run_id}/enter", json={})
+    client.post(f"{OPTIONS}/runs/{strategy_run_id}/preview-entry", json={})
+    entered = client.post(f"{OPTIONS}/runs/{strategy_run_id}/enter", json={})
     assert entered.status_code == 200
-    before_orders = client.get(f"/api/options/runs/{strategy_run_id}/orders").json()["orders"]
-    before_trades = client.get(f"/api/options/runs/{strategy_run_id}/trades").json()["trades"]
+    before_orders = store.get_run(strategy_run_id).orders
+    before_trades = store.get_run(strategy_run_id).trades
 
     payload = {
         "rules": [
@@ -85,7 +55,7 @@ def test_put_protection_updates_only_config_and_preserves_orders_trades():
         ],
         "precedence": ["exit"],
     }
-    update = client.put(f"/api/options/runs/{strategy_run_id}/protection", json=payload)
+    update = client.put(f"{OPTIONS}/runs/{strategy_run_id}/protection", json=payload)
     assert update.status_code == 200
     assert update.json()["protection"] == {
         "rules": [
@@ -101,8 +71,8 @@ def test_put_protection_updates_only_config_and_preserves_orders_trades():
         "precedence": ["exit"],
     }
 
-    after_orders = client.get(f"/api/options/runs/{strategy_run_id}/orders").json()["orders"]
-    after_trades = client.get(f"/api/options/runs/{strategy_run_id}/trades").json()["trades"]
+    after_orders = store.get_run(strategy_run_id).orders
+    after_trades = store.get_run(strategy_run_id).trades
     assert after_orders == before_orders
     assert after_trades == before_trades
 
@@ -126,7 +96,7 @@ def test_get_protection_state_non_triggering_returns_false():
     run.metadata["protection_metrics"] = {"combined_premium": 120.0}
     store.save_run(run)
 
-    response = client.get(f"/api/options/runs/{strategy_run_id}/protection/state")
+    response = client.get(f"{OPTIONS}/runs/{strategy_run_id}/protection/state")
     assert response.status_code == 200
     body = response.json()
     assert body["triggered"] is False
@@ -153,7 +123,7 @@ def test_state_and_replay_triggered_return_rule_and_exit_orders_with_run_product
     run.completed_legs = ["sell_ce", "sell_pe"]
     store.save_run(run)
 
-    state = client.get(f"/api/options/runs/{strategy_run_id}/protection/state")
+    state = client.get(f"{OPTIONS}/runs/{strategy_run_id}/protection/state")
     assert state.status_code == 200
     state_body = state.json()
     assert state_body["triggered"] is True
@@ -163,7 +133,7 @@ def test_state_and_replay_triggered_return_rule_and_exit_orders_with_run_product
     assert {order["market_protection"] for order in state_body["recommended_exit_orders"]} == {-1}
 
     replay = client.post(
-        f"/api/options/runs/{strategy_run_id}/protection/replay",
+        f"{OPTIONS}/runs/{strategy_run_id}/protection/replay",
         json={
             "metric_snapshots": [
                 {"open_quantity": 0},
@@ -199,7 +169,7 @@ def test_protection_exit_recommendations_only_use_open_completed_legs():
     run.completed_legs = ["sell_ce"]
     store.save_run(run)
 
-    state = client.get(f"/api/options/runs/{strategy_run_id}/protection/state")
+    state = client.get(f"{OPTIONS}/runs/{strategy_run_id}/protection/state")
     assert state.status_code == 200
     orders = state.json()["recommended_exit_orders"]
     assert len(orders) == 1
@@ -211,10 +181,9 @@ def test_missing_run_returns_structured_404_for_all_protection_routes():
     client, _ = _client()
     missing = "opt_run_missing"
     for method, path in [
-        ("GET", f"/api/options/runs/{missing}/protection"),
-        ("PUT", f"/api/options/runs/{missing}/protection"),
-        ("GET", f"/api/options/runs/{missing}/protection/state"),
-        ("POST", f"/api/options/runs/{missing}/protection/replay"),
+        ("PUT", f"{OPTIONS}/runs/{missing}/protection"),
+        ("GET", f"{OPTIONS}/runs/{missing}/protection/state"),
+        ("POST", f"{OPTIONS}/runs/{missing}/protection/replay"),
     ]:
         if method == "PUT":
             response = client.put(path, json={"rules": []})
@@ -231,20 +200,20 @@ def test_invalid_protection_config_or_snapshot_returns_4xx_not_500():
     strategy_run_id = _create_run(client)
 
     invalid_config = client.put(
-        f"/api/options/runs/{strategy_run_id}/protection",
+        f"{OPTIONS}/runs/{strategy_run_id}/protection",
         json={"rules": [{"metric": "unknown_metric", "operator": "gte", "threshold": 1}]},
     )
     assert invalid_config.status_code == 422
     assert invalid_config.json()["detail"]["code"] == "OPTION_PROTECTION_INVALID_CONFIG"
 
     invalid_snapshot = client.post(
-        f"/api/options/runs/{strategy_run_id}/protection/replay",
+        f"{OPTIONS}/runs/{strategy_run_id}/protection/replay",
         json={"metric_snapshots": [{"open_quantity": "abc"}]},
     )
     assert invalid_snapshot.status_code == 422
 
     missing_snapshots = client.post(
-        f"/api/options/runs/{strategy_run_id}/protection/replay",
+        f"{OPTIONS}/runs/{strategy_run_id}/protection/replay",
         json={"metric_snapshots": []},
     )
     assert missing_snapshots.status_code == 400

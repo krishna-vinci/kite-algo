@@ -130,7 +130,6 @@ async def build_strategy_positions_snapshot(
 def _protection_service(request: Any) -> ControlPlaneProtectionService:
     return ControlPlaneProtectionService(
         option_strategy_store=getattr(request.app.state, "option_strategy_store", None),
-        algo_runtime_service=getattr(request.app.state, "algo_runtime_service", None),
         investing_repository=getattr(request.app.state, "investing_protection_repository", None) or InvestingProtectionRepository(),
     )
 

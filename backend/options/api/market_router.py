@@ -1,11 +1,8 @@
 from __future__ import annotations
 
-import asyncio
-import json
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from backend.broker_api.instruments.instruments_repository import InstrumentsRepository
@@ -64,14 +61,6 @@ async def ensure_option_session(manager, underlying: str) -> bool:
         return False
 
 
-def _raw_session_snapshot(manager: OptionsSessionManager, underlying: str) -> dict:
-    normalized, _ = manager.instrument_repo.normalize_underlying_symbol(underlying)
-    snapshot = manager.get_snapshot(normalized)
-    if not snapshot:
-        raise HTTPException(status_code=404, detail={"code": "OPTION_SESSION_NOT_FOUND", "message": "No active option session for the requested underlying"})
-    return OptionsMarketService(manager)._json_safe(snapshot)
-
-
 @router.post("/sessions")
 async def start_option_sessions(
     payload: OptionsSessionsStartPayload,
@@ -84,48 +73,12 @@ async def start_option_sessions(
     return {"status": "ok", "watchlist": manager.get_watchlist()}
 
 
-@router.get("/session/{underlying}")
-async def get_option_session_legacy(
-    underlying: str,
-    manager=Depends(get_options_session_manager),
-):
-    return _raw_session_snapshot(manager, underlying)
-
-
 @router.get("/underlyings/{underlying}/session")
 async def get_option_session(
     underlying: str,
     manager=Depends(get_options_session_manager),
 ):
     return OptionsMarketService(manager).get_session(underlying)
-
-
-@router.get("/underlyings/{underlying}/stream")
-async def stream_option_session(
-    underlying: str,
-    manager=Depends(get_options_session_manager),
-):
-    initial_payload = OptionsMarketService(manager).get_session(underlying)
-    normalized = str(initial_payload.get("underlying") or underlying).upper()
-    queue = await manager.register_client(normalized)
-
-    async def event_stream():
-        try:
-            yield f"data: {json.dumps(initial_payload)}\n\n"
-            while True:
-                await queue.get()
-                payload = OptionsMarketService(manager).get_session(normalized)
-                yield f"data: {json.dumps(payload)}\n\n"
-        except asyncio.CancelledError:
-            pass
-        finally:
-            manager.deregister_client(normalized, queue)
-
-    return StreamingResponse(
-        event_stream(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
-    )
 
 
 @router.get("/underlyings/{underlying}/expiries")
@@ -143,34 +96,6 @@ async def get_option_chain(
     manager=Depends(get_options_session_manager),
 ):
     return OptionsMarketService(manager).get_chain(underlying, expiry)
-
-
-@router.get("/underlyings/{underlying}/mini-chain")
-async def get_option_mini_chain(
-    underlying: str,
-    expiry: str | None = None,
-    window: int = Query(default=2, ge=1, le=20),
-    manager=Depends(get_options_session_manager),
-):
-    return OptionsMarketService(manager).get_mini_chain(underlying, expiry, window)
-
-
-@router.get("/underlyings/{underlying}/greeks")
-async def get_option_greeks(
-    underlying: str,
-    expiry: str | None = None,
-    manager=Depends(get_options_session_manager),
-):
-    return OptionsMarketService(manager).get_greeks(underlying, expiry)
-
-
-@router.post("/underlyings/{underlying}/selection/resolve")
-async def resolve_option_selection(
-    underlying: str,
-    payload: dict,
-    manager=Depends(get_options_session_manager),
-):
-    return OptionsMarketService(manager).resolve_selection(underlying, payload)
 
 
 @router.get("/underlyings/{underlying}/analytics/pcr")

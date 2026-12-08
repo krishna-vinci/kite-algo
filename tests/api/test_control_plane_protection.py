@@ -13,6 +13,7 @@ class _FakeOptionStrategyStore:
             return None
         return {
             "id": "option-run-1",
+            "updated_at": "2026-04-25T12:00:00+00:00",
             "algo_instance_id": "option-strategy:option-run-1",
             "canonical_strategy": {
                 "protection_preferences": {
@@ -24,23 +25,6 @@ class _FakeOptionStrategyStore:
                     {"id": "premium-stop", "metric": "combined_premium", "operator": "gte", "value": 18},
                 ],
             },
-        }
-
-
-class _FakeAlgoRuntimeService:
-    async def status(self):
-        return {
-            "started": True,
-            "instances": [
-                {
-                    "instance_id": "option-strategy:option-run-1",
-                    "algo_type": "runtime_option_strategy",
-                    "lifecycle_state": "running",
-                    "last_evaluated_at": "2026-04-25T12:00:00+00:00",
-                    "last_action": {"action_type": "noop", "reason": "threshold_not_hit"},
-                    "last_error": None,
-                }
-            ],
         }
 
 
@@ -59,10 +43,9 @@ class _FakeInvestingProtectionRepository:
 
 
 class ControlPlaneProtectionTests(unittest.IsolatedAsyncioTestCase):
-    async def test_option_strategy_protection_uses_option_store_and_algo_runtime(self):
+    async def test_option_strategy_protection_reports_configuration_without_an_evaluator(self):
         service = ControlPlaneProtectionService(
             option_strategy_store=_FakeOptionStrategyStore(),
-            algo_runtime_service=_FakeAlgoRuntimeService(),
             investing_repository=_FakeInvestingProtectionRepository(),
         )
 
@@ -76,7 +59,7 @@ class ControlPlaneProtectionTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(protection["source"], "option_runtime")
-        self.assertEqual(protection["status"], "active")
+        self.assertEqual(protection["status"], "unknown")
         self.assertIn("2 rule", protection["summary"])
         self.assertEqual(protection["last_checked_at"], "2026-04-25T12:00:00+00:00")
         self.assertEqual(protection["details"]["algo_instance_id"], "option-strategy:option-run-1")
@@ -84,7 +67,6 @@ class ControlPlaneProtectionTests(unittest.IsolatedAsyncioTestCase):
     async def test_investing_strategy_protection_uses_investing_holdings_summary(self):
         service = ControlPlaneProtectionService(
             option_strategy_store=_FakeOptionStrategyStore(),
-            algo_runtime_service=_FakeAlgoRuntimeService(),
             investing_repository=_FakeInvestingProtectionRepository(),
         )
 
@@ -104,7 +86,6 @@ class ControlPlaneProtectionTests(unittest.IsolatedAsyncioTestCase):
     async def test_metadata_fallback_is_used_when_no_adapter_matches(self):
         service = ControlPlaneProtectionService(
             option_strategy_store=_FakeOptionStrategyStore(),
-            algo_runtime_service=_FakeAlgoRuntimeService(),
             investing_repository=_FakeInvestingProtectionRepository(),
         )
 
@@ -144,7 +125,6 @@ class ControlPlaneProtectionTests(unittest.IsolatedAsyncioTestCase):
     async def test_unknown_none_state_is_returned_when_no_adapter_matches(self):
         service = ControlPlaneProtectionService(
             option_strategy_store=_FakeOptionStrategyStore(),
-            algo_runtime_service=_FakeAlgoRuntimeService(),
             investing_repository=_FakeInvestingProtectionRepository(),
         )
 

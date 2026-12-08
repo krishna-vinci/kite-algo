@@ -81,7 +81,6 @@ class InvestingProtectionRepository:
 @dataclass
 class ControlPlaneProtectionService:
     option_strategy_store: Any = None
-    algo_runtime_service: Any = None
     investing_repository: Any = None
 
     async def for_strategy(self, strategy: Dict[str, Any]) -> Dict[str, Any]:
@@ -137,38 +136,24 @@ class ControlPlaneProtectionService:
         rules = list(canonical.get("rules") or [])
         prefs = dict(canonical.get("protection_preferences") or {})
         algo_instance_id = run.get("algo_instance_id") or strategy.get("algo_instance_id")
-        runtime = await self._algo_runtime_instance(algo_instance_id)
-        lifecycle = str(runtime.get("lifecycle_state") or "unknown") if runtime else "unknown"
-        status = "active" if lifecycle in {"enabled", "running"} else lifecycle
-        if runtime and runtime.get("last_error"):
-            status = "error"
-        summary = f"Option protection {status}; {len(rules)} rule(s) configured"
+        summary = f"Option protection status unknown; {len(rules)} rule(s) configured"
         if prefs:
             summary += f"; preferences: {', '.join(sorted(prefs.keys()))}"
         return {
             "source": "option_runtime",
-            "status": status,
+            "status": "unknown",
             "summary": summary,
-            "last_checked_at": runtime.get("last_evaluated_at") if runtime else _iso(run.get("updated_at")),
+            "last_checked_at": _iso(run.get("updated_at")),
             "details": {
                 "strategy_run_id": strategy_run_id,
                 "algo_instance_id": algo_instance_id,
-                "lifecycle_state": lifecycle,
+                "lifecycle_state": "unknown",
                 "rule_count": len(rules),
                 "protection_preferences": prefs,
-                "last_action": runtime.get("last_action") if runtime else None,
-                "last_error": runtime.get("last_error") if runtime else None,
+                "last_action": None,
+                "last_error": None,
             },
         }
-
-    async def _algo_runtime_instance(self, algo_instance_id: Optional[str]) -> Optional[Dict[str, Any]]:
-        if not algo_instance_id or self.algo_runtime_service is None:
-            return None
-        status = await self.algo_runtime_service.status()
-        for instance in list(status.get("instances") or []):
-            if str(instance.get("instance_id")) == str(algo_instance_id):
-                return dict(instance)
-        return None
 
     async def _investing_protection(self, strategy: Dict[str, Any]) -> Dict[str, Any]:
         repository = self.investing_repository or InvestingProtectionRepository()

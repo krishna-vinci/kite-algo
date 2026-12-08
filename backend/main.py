@@ -1,15 +1,10 @@
 import asyncio
-import json
 import logging
 import os
-from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional
-from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, Request
+from fastapi import FastAPI
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
 from sqlalchemy import text
 
 from backend.api.config.openapi import OPENAPI_TAGS
@@ -18,16 +13,7 @@ from backend.app.database import SessionLocal
 from backend.app.middleware import setup_middleware
 
 from backend.api.routers import ALL_ROUTERS
-from backend.broker_api.market.candles_api import router as candles_api_router
-from backend.broker_api.core.historical_routes import router as broker_historical_routes_router
-from backend.broker_api.instruments.routes import router as broker_instruments_router
-from backend.broker_api.mutual_funds.kite_mutual_funds import router as kite_mutual_funds_router
-from backend.broker_api.performance.performance_router import router as performance_router
-from backend.options.api.execution_router import router as options_execution_router
 from backend.options.api.market_router import router as options_market_router
-from backend.options.api.protection_router import router as options_protection_router
-from backend.options.api.strategy_router import router as options_strategy_router
-from backend.app.monitor import install_log_buffer
 
 load_dotenv()  # Load environment variables from .env file
 
@@ -36,7 +22,6 @@ load_dotenv()  # Load environment variables from .env file
 # backend.app.database) otherwise win the race and leave root at WARNING,
 # silently dropping every app-level INFO line (bootstrap, runtime sampler).
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s', force=True)
-install_log_buffer()
 
 
 def _validate_auth_config_at_startup() -> None:
@@ -78,23 +63,6 @@ _validate_auth_config_at_startup()
 # Suppress INFO level logs from httpx for specific API calls
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
-class UserSubscriptions(BaseModel):
-    groups: List[dict]
-    activeGroupId: Optional[str] = None
-
-class OverlaySnapshotTick(BaseModel):
-    instrument_token: int
-    last_price: float
-    change_percent: Optional[float] = None
-    tick_timestamp: int
-    server_timestamp: int
-    age_ms: Optional[int] = None
-    source: str
-
-class OverlaySnapshotResponse(BaseModel):
-    status: str
-    data: Dict[str, OverlaySnapshotTick]
-
 app = FastAPI(title="Kite App API", lifespan=combined_lifespan, openapi_tags=OPENAPI_TAGS)
 setup_middleware(app)
 
@@ -102,15 +70,7 @@ setup_middleware(app)
 for router, prefix in ALL_ROUTERS:
     app.include_router(router, prefix=prefix)
 
-app.include_router(kite_mutual_funds_router, prefix="/api")
-app.include_router(candles_api_router, prefix="/api")  # Unified candles API with all historical endpoints
-app.include_router(broker_historical_routes_router, prefix="/api")
-app.include_router(broker_instruments_router, prefix="/api")
-app.include_router(performance_router, prefix="/api")
 app.include_router(options_market_router)
-app.include_router(options_strategy_router)
-app.include_router(options_execution_router)
-app.include_router(options_protection_router)
 
 logger = logging.getLogger(__name__)
 

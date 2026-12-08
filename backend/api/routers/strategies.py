@@ -86,11 +86,7 @@ from backend.api.schemas.strategies import (
     SquareoffEvidenceRow,
     SourceReadinessRequest,
     SourceReadinessResponse,
-    ExternalAdapterRequest,
-    ExternalAdapterResponse,
     ExternalStrategyCreateRequest,
-    GrantRequest,
-    GrantResponse,
     HostedScheduleOccurrenceResponse,
     HostedScheduleRequest,
     HostedScheduleResponse,
@@ -284,16 +280,6 @@ def _attribution_service(request: Request) -> "StrategyAttributionService":
         service_ = StrategyAttributionService(_attribution_store(request))
         request.app.state.attribution_service = service_
     return service_
-
-
-def _worker_repository(request: Request):
-    from backend.api.repositories.algo_worker_repo import SqlAlchemyAlgoWorkerRepository
-
-    repo = getattr(request.app.state, "algo_worker_repository", None)
-    if repo is None:
-        repo = SqlAlchemyAlgoWorkerRepository()
-        request.app.state.algo_worker_repository = repo
-    return repo
 
 
 def _environment_param(environment: Optional[str]) -> str:
@@ -929,102 +915,6 @@ async def update_product_status(
         hosted,
         product_status=row.status,
         adapter_kinds=repo.adapter_kinds(owner).get(strategy_id),
-    )
-
-
-@router.post("/{strategy_id}/adapters/external", response_model=ExternalAdapterResponse)
-async def create_external_adapter(
-    strategy_id: str,
-    request: Request,
-    payload: ExternalAdapterRequest,
-    owner: str = Depends(require_strategy_owner),
-    repo: SqlAlchemyStrategyRepository = Depends(_repository),
-):
-    """Attach an external compute adapter to an owner's canonical strategy."""
-    enforce_same_origin(request)
-    _owned_strategy(repo, owner, strategy_id)
-    row = repo.create_external_adapter(
-        owner_id=owner,
-        strategy_id=strategy_id,
-        config=dict(payload.config or {}),
-        created_by=owner,
-    )
-    if row is None:
-        raise HTTPException(status_code=404, detail="Strategy not found")
-    return ExternalAdapterResponse(
-        adapter_id=row.id,
-        strategy_id=row.strategy_id,
-        status=row.status,
-        config=dict(row.config_json or {}),
-    )
-
-
-@router.post("/{strategy_id}/grants", response_model=GrantResponse)
-async def create_grant(
-    strategy_id: str,
-    request: Request,
-    payload: GrantRequest,
-    owner: str = Depends(require_strategy_owner),
-    repo: SqlAlchemyStrategyRepository = Depends(_repository),
-):
-    """Issue a token→strategy grant (owner only).
-
-    Verifies the actor owns the strategy, the token exists, is active, and its
-    account scope EXACTLY matches the canonical strategy account. A worker token
-    is a credential, never an owner: no worker-auth route reaches this surface.
-    """
-    enforce_same_origin(request)
-    _owned_strategy(repo, owner, strategy_id)
-    canonical = repo.get_canonical_strategy(owner, strategy_id)
-    if canonical is None:
-        raise HTTPException(status_code=404, detail="Strategy not found")
-
-    tokens = {str(item.get("token_id")): item for item in await _worker_repository(request).list_tokens()}
-    token = tokens.get(payload.token_id)
-    if token is None:
-        raise HTTPException(
-            status_code=404,
-            detail={"rejection_reason": "TOKEN_NOT_FOUND", "token_id": payload.token_id},
-        )
-    if str(token.get("status") or "") != "active":
-        raise HTTPException(
-            status_code=409,
-            detail={"rejection_reason": "TOKEN_NOT_ACTIVE", "token_id": payload.token_id},
-        )
-    if str(token.get("account_scope") or "") != str(canonical.account_scope):
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "rejection_reason": "TOKEN_ACCOUNT_MISMATCH",
-                "token_id": payload.token_id,
-                "strategy_account_scope": str(canonical.account_scope),
-            },
-        )
-
-    _attribution_store(request).grant_strategy(
-        token_id=payload.token_id, strategy_id=strategy_id, granted_by=owner
-    )
-    return GrantResponse(strategy_id=strategy_id, token_id=payload.token_id, granted_by=owner)
-
-
-@router.delete("/{strategy_id}/grants/{token_id}", response_model=GrantResponse)
-async def revoke_grant(
-    strategy_id: str,
-    token_id: str,
-    request: Request,
-    owner: str = Depends(require_strategy_owner),
-    repo: SqlAlchemyStrategyRepository = Depends(_repository),
-):
-    """Revoke a grant by stamping ``revoked_at``. History is never deleted."""
-    enforce_same_origin(request)
-    _owned_strategy(repo, owner, strategy_id)
-    revoked = _attribution_store(request).revoke_grant(
-        token_id=token_id, strategy_id=strategy_id
-    )
-    if not revoked:
-        raise HTTPException(status_code=404, detail="Grant not found")
-    return GrantResponse(
-        strategy_id=strategy_id, token_id=token_id, granted_by=owner, revoked=True
     )
 
 

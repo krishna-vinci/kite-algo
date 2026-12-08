@@ -12,10 +12,6 @@ from typing import Any, Dict, Optional
 from fastapi import FastAPI
 from sqlalchemy import text
 
-from backend.api.repositories.algo_worker_repo import (
-    WORKER_RUN_STALE_ACTION_SECONDS,
-    WORKER_SESSION_CLAIM_WITHOUT_HEARTBEAT_SECONDS,
-)
 from backend.app.background import (
     _account_ingest_loop,
     _strategy_schedule_loop,
@@ -31,7 +27,6 @@ from backend.app.background import (
 )
 from backend.app.schedulers import daily_token_ready, _schedule_daily_token_refresh, _schedule_exchange_calendar_refresh, _schedule_fundamentals_nightly_refresh, _schedule_monthly_index_refresh
 from backend.broker_api.broker_api import (
-    run_headless_login_and_persist_system_token,
     schedule_daily_instruments_update,
 )
 from backend.broker_api.instruments.index_ingestion import refresh_live_metrics_for_indices
@@ -873,74 +868,16 @@ async def _app_lifespan(app: FastAPI):
             logging.error("Failed to start Candle Aggregator: %s", e, exc_info=True)
             set_component_status("candle_aggregator", "degraded", detail=str(e))
 
-        # Initialize modular algo runtime service scaffold after market/candle/options services are ready
         try:
-            from backend.algo_runtime.live import AlgoRuntimeLiveWorker
-            from backend.algo_runtime.kernel import AlgoKernel
-            from backend.algo_runtime.intent_bridge import IntentBridge, KiteOrdersIntentHandler
-            from backend.algo_runtime.indicators import BuiltInIndicatorReader
-            from backend.algo_runtime.registry import AlgoRegistry
-            from backend.algo_runtime.repository import SqlAlchemyAlgoRepository
-            from backend.algo_runtime.service import AlgoRuntimeService
-            from backend.algo_runtime.snapshot_builder import (
-                DependencyFilteredSnapshotBuilder,
-                OptionsSnapshotReader,
-                OrderProjectionReader,
-                PositionsSnapshotReader,
-                RedisCandleDataReader,
-                RuntimeMarketDataReader,
-            )
-            from backend.algo_runtime.state_store import InMemoryAlgoStateStore
-            from backend.broker_api.market.candle_aggregator import INTERVAL_SECONDS
-            from backend.broker_api.market.candle_storage import CandleStorage
             from backend.broker_api.core.redis_events import get_redis
-            from backend.paper_runtime import DryRunIntentHandler, PaperIntentHandler, PaperMarketEngine, PaperTradingService
+            from backend.paper_runtime import PaperMarketEngine, PaperTradingService
 
-            options_session_manager = getattr(app.state, "options_session_manager", None)
-            algo_registry = AlgoRegistry()
-
-            snapshot_builder = DependencyFilteredSnapshotBuilder(
-                market_reader=RuntimeMarketDataReader(market_data_runtime),
-                candle_reader=RedisCandleDataReader(
-                    redis_client=get_redis(),
-                    candle_storage=CandleStorage,
-                    interval_seconds=INTERVAL_SECONDS,
-                ),
-                indicator_reader=BuiltInIndicatorReader(),
-                options_reader=OptionsSnapshotReader(options_session_manager) if options_session_manager else None,
-                positions_reader=PositionsSnapshotReader(realtime_positions_service),
-                orders_reader=OrderProjectionReader(),
-            )
             paper_runtime_service = PaperTradingService(
                 market_data_runtime=market_data_runtime,
                 ltp_fallback=_paper_broker_ltp_fallback,
                 journal_service=getattr(app.state, "journal_service", None),
             )
             app.state.paper_runtime_service = paper_runtime_service
-            algo_runtime_service = AlgoRuntimeService(
-                AlgoKernel(
-                    registry=algo_registry,
-                    repository=SqlAlchemyAlgoRepository(),
-                    state_store=InMemoryAlgoStateStore(),
-                    snapshot_builder=snapshot_builder,
-                    journal_service=getattr(app.state, "journal_service", None),
-                    intent_bridge=IntentBridge(
-                        live_order_intent_handler=KiteOrdersIntentHandler(),
-                        paper_order_intent_handler=PaperIntentHandler(paper_runtime_service),
-                        dry_run_order_intent_handler=DryRunIntentHandler(),
-                    ),
-                )
-            )
-            await algo_runtime_service.start()
-            app.state.algo_runtime_service = algo_runtime_service
-            algo_runtime_live_worker = AlgoRuntimeLiveWorker(
-                service=algo_runtime_service,
-                market_data_runtime=market_data_runtime,
-                tick_source=market_data_runtime,
-                candle_aggregator=getattr(app.state, "candle_aggregator", None),
-            )
-            await algo_runtime_live_worker.start()
-            app.state.algo_runtime_live_worker = algo_runtime_live_worker
             paper_market_engine = PaperMarketEngine(
                 service=paper_runtime_service,
                 market_data_runtime=market_data_runtime,
@@ -950,36 +887,9 @@ async def _app_lifespan(app: FastAPI):
             await paper_market_engine.start()
             app.state.paper_market_engine = paper_market_engine
             set_component_status("paper_runtime", "healthy", detail="Paper runtime started", meta={"market_engine": paper_market_engine.status()})
-            algo_status = await algo_runtime_service.status()
-            load_summary = algo_status.get("load_summary", {})
-            active_count = int(load_summary.get("active_count") or 0)
-            loaded_count = int(load_summary.get("loaded_count") or 0)
-            skipped = load_summary.get("skipped", []) or []
-            algo_component_status = "healthy"
-            algo_detail = "Modular algo runtime scaffold started"
-            if active_count > 0 and loaded_count == 0:
-                algo_component_status = "degraded"
-                algo_detail = "Algo runtime started but no active instances could be loaded"
-            elif skipped:
-                algo_component_status = "degraded"
-                algo_detail = "Algo runtime started with skipped instances"
-            set_component_status(
-                "algo_runtime",
-                algo_component_status,
-                detail=algo_detail,
-                meta={
-                    "instance_count": algo_status.get("instance_count", 0),
-                    "registered_types": algo_status.get("registered_types", []),
-                    "active_count": active_count,
-                    "loaded_count": loaded_count,
-                    "skipped": skipped,
-                    "instances": algo_status.get("instances", []),
-                    "live_worker": algo_runtime_live_worker.status(),
-                },
-            )
         except Exception as e:
-            logging.error("Failed to initialize modular algo runtime: %s", e, exc_info=True)
-            set_component_status("algo_runtime", "degraded", detail=str(e))
+            logging.error("Failed to initialize paper runtime: %s", e, exc_info=True)
+            set_component_status("paper_runtime", "degraded", detail=str(e))
 
         # Durable strategy attribution: construct the shared store/service up
         # front. Publication stays on-demand (no loop is started here).
@@ -1250,25 +1160,10 @@ async def _app_lifespan(app: FastAPI):
         pass
 
     try:
-        algo_runtime_live_worker = getattr(app.state, "algo_runtime_live_worker", None)
-        if algo_runtime_live_worker:
-            await algo_runtime_live_worker.stop()
-    except Exception:
-        pass
-
-    try:
         paper_market_engine = getattr(app.state, "paper_market_engine", None)
         if paper_market_engine:
             await paper_market_engine.stop()
             set_component_status("paper_runtime", "stopped", detail="Paper runtime stopped")
-    except Exception:
-        pass
-
-    try:
-        algo_runtime_service = getattr(app.state, "algo_runtime_service", None)
-        if algo_runtime_service:
-            await algo_runtime_service.stop()
-            set_component_status("algo_runtime", "stopped", detail="Modular algo runtime stopped")
     except Exception:
         pass
 

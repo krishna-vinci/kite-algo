@@ -92,7 +92,9 @@ def test_slow_refresh_keeps_loop_responsive_and_excludes_requests_after_cancella
 
     async def scenario():
         async def invoke():
-            return await broker_api.sync_and_reindex_instruments(broker_api.SyncAndReindexRequest())
+            return await broker_api.sync_and_reindex_orchestrator(
+                refresh_from_broker=True, backfill_only_nulls=True, reindex=False,
+            )
 
         refresh = asyncio.create_task(invoke())
         try:

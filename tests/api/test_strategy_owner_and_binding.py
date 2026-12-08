@@ -552,7 +552,6 @@ class _OwnerApiHarness(unittest.IsolatedAsyncioTestCase):
         app.state.algo_worker_repository = self.tokens
         self._patch = _patch.object(auth_module, "get_optional_app_user", lambda _request: user)
         self._patch.start()
-        from backend.api.routers import strategies as router_module
 
         self._env = _patch.dict(
             "os.environ", {"HOSTED_STRATEGY_ACCOUNT_SCOPES": "kite:paper"}
@@ -1030,68 +1029,6 @@ class OwnerStrategyApiTests(_OwnerApiHarness):
 
     # -- grants ---------------------------------------------------------------
 
-    async def test_grant_issuance_owner_verification(self):
-        client = self._client()
-        try:
-            created = await self._create(client)
-            sid = created["strategy_id"]
-
-            # The token must exist, be active, and match the canonical account.
-            mismatch = await client.post(f"{BASE}/{sid}/grants", json={"token_id": "worker-other"})
-            self.assertEqual(mismatch.status_code, 409)
-            self.assertEqual(mismatch.json()["detail"]["rejection_reason"], "TOKEN_ACCOUNT_MISMATCH")
-
-            revoked = await client.post(f"{BASE}/{sid}/grants", json={"token_id": "worker-revoked"})
-            self.assertEqual(revoked.status_code, 409)
-
-            unknown = await client.post(f"{BASE}/{sid}/grants", json={"token_id": "worker-nope"})
-            self.assertEqual(unknown.status_code, 404)
-
-            issued = await client.post(f"{BASE}/{sid}/grants", json={"token_id": "worker-ok"})
-            self.assertEqual(issued.status_code, 200, issued.text)
-            self.assertEqual(issued.json()["token_id"], "worker-ok")
-        finally:
-            self._stop_patches()
-
-        # The grant actually authorizes on the read path...
-        grants = self.store.active_grants(token_id="worker-ok", account_id="kite:paper")
-        self.assertEqual([g["strategy_id"] for g in grants], [sid])
-
-        # ...and a cross-owner actor cannot issue one.
-        client = self._client(username="other")
-        try:
-            self.assertEqual(
-                (await client.post(f"{BASE}/{sid}/grants", json={"token_id": "worker-ok"})).status_code, 404
-            )
-        finally:
-            self._stop_patches()
-
-    async def test_revoked_grant_and_revoked_token_authorize_nothing(self):
-        client = self._client()
-        try:
-            created = await self._create(client)
-            sid = created["strategy_id"]
-            issued = await client.post(f"{BASE}/{sid}/grants", json={"token_id": "worker-ok"})
-            self.assertEqual(issued.status_code, 200, issued.text)
-
-            revoked = await client.delete(f"{BASE}/{sid}/grants/worker-ok")
-            self.assertEqual(revoked.status_code, 200, revoked.text)
-            self.assertTrue(revoked.json()["revoked"])
-
-            missing = await client.delete(f"{BASE}/{sid}/grants/worker-absent")
-            self.assertEqual(missing.status_code, 404)
-        finally:
-            self._stop_patches()
-
-        self.assertEqual(self.store.active_grants(token_id="worker-ok", account_id="kite:paper"), [])
-        # Revocation is a stamp, never a delete: history survives.
-        with self.factory() as session:
-            rows = session.execute(
-                text("SELECT revoked_at FROM worker_token_strategy_grants WHERE token_id='worker-ok'")
-            ).fetchall()
-        self.assertEqual(len(rows), 1)
-        self.assertIsNotNone(rows[0][0])
-
     async def test_worker_bearer_token_cannot_reach_the_owner_surface(self):
         client = self._client(username=None)
         try:
@@ -1099,8 +1036,6 @@ class OwnerStrategyApiTests(_OwnerApiHarness):
             self.assertEqual((await client.post(BASE, json=_hosted_payload(), headers=headers)).status_code, 401)
             for path, method in (
                 (f"{BASE}/stg-1/status", "patch"),
-                (f"{BASE}/stg-1/grants", "post"),
-                (f"{BASE}/stg-1/adapters/external", "post"),
                 (f"{BASE}/stg-1/positions", "get"),
                 (f"{BASE}/stg-1/positions/rebuild", "post"),
             ):

@@ -10,7 +10,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, AsyncGenerator, Dict, Iterable, List, Mapping, Optional
 
-from fastapi import HTTPException, Request, WebSocket
+from fastapi import HTTPException, WebSocket
 from pydantic import BaseModel, Field, field_validator
 
 from backend.algo_runtime.models import CandleSeriesSpec
@@ -299,6 +299,43 @@ class WorkerMarketSnapshotRequest(BaseModel):
     @classmethod
     def clean_mode(cls, value: str) -> str:
         return normalize_mode(value)
+
+
+class RedisCandleDataReader:
+    def __init__(self, *, redis_client: Any, candle_storage: Any, interval_seconds: Dict[str, int]) -> None:
+        self.redis = redis_client
+        self.candle_storage = candle_storage
+        self.interval_seconds = interval_seconds
+
+    async def get_forming(self, token: int, timeframe: str) -> Optional[Dict[str, Any]]:
+        raw = await self.redis.get(f"candle:{token}:{timeframe}:current")
+        return self._decode_candle(raw)
+
+    async def get_history(self, spec: CandleSeriesSpec) -> list[Dict[str, Any]]:
+        seconds = self.interval_seconds.get(spec.timeframe)
+        if seconds is None:
+            return []
+        to_ts = datetime.now(timezone.utc)
+        from_ts = to_ts - timedelta(seconds=seconds * max(spec.lookback, 1))
+        return self.candle_storage.query_candles(spec.token, spec.timeframe, from_ts, to_ts, include_oi=True)
+
+    def _decode_candle(self, raw: Any) -> Optional[Dict[str, Any]]:
+        if not raw:
+            return None
+        data = json.loads(raw) if isinstance(raw, str) else raw
+        if isinstance(data, list) and len(data) >= 6:
+            candle = {
+                "ts": data[0],
+                "open": data[1],
+                "high": data[2],
+                "low": data[3],
+                "close": data[4],
+                "volume": data[5],
+            }
+            if len(data) > 6:
+                candle["oi"] = data[6]
+            return candle
+        return data if isinstance(data, dict) else None
 
 
 class WorkerMarketDataService:

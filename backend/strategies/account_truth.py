@@ -28,36 +28,25 @@ The accounting identity this module serves is, per coordinate,
 
     broker_quantity == Σ attributed (strategy books) + manual_quantity
 
-and it is **quantity/exposure only** — no cash, tax-lot or cost-basis semantics
-(R3 §10; G15 stays post-V1).
-
-Divergence classification is R3 §17's: ``aligned`` when the identity holds,
-``pending_ingest`` while bounded refresh may still find missing truth, and
-``unexplained`` once that bound is exhausted. Both non-aligned classes freeze new
-exposure on the affected coordinate; risk-reducing exits stay permitted, and only
-persistent ``unexplained`` escalates to the account owner. Account flatness never
-substitutes for strategy flatness, and no heuristic ever assigns a fill to a
-strategy.
+Worker order checks and hosted continuation can still use stored reconciliation
+classifications. Risk-reducing exits are permitted within the broker net.
 """
 
 from __future__ import annotations
 
 import asyncio
-import os
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Sequence, Set, Tuple
 
 from sqlalchemy import func, select, text
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.exc import SQLAlchemyError
 
 from backend.broker_api.core.timestamps import parse_kite_timestamp
 from backend.strategies.attribution_models import (
     AccountIngestState,
-    AccountReconciliationVersion,
     BrokerTradeFact,
     StrategyAttributionAdjustmentLine,
-    StrategyPositionProjection,
     StrategyReconciliationState,
 )
 
@@ -406,50 +395,6 @@ class AccountTruthStore:
             return set()
         return {str(row[0]) for row in rows}
 
-    # ------------------------------------------------- reconciliation version
-
-    def reconciliation_version(self, *, account_id: str, db: Optional[Any] = None) -> int:
-        """The account's monotonic reconciliation version (0 when never bumped)."""
-        owns_db = db is None
-        session = db or self.session_factory()
-        try:
-            row = session.execute(
-                select(AccountReconciliationVersion).where(
-                    AccountReconciliationVersion.account_id == str(account_id)
-                )
-            ).scalar_one_or_none()
-        finally:
-            if owns_db:
-                session.close()
-        return int(row.version) if row is not None else 0
-
-    def bump_reconciliation_version(self, *, account_id: str, db: Optional[Any] = None) -> int:
-        """Increment the counter, or create it at 1. Caller owns the transaction."""
-        session = db or self.session_factory()
-        owns_db = db is None
-        try:
-            row = session.execute(
-                select(AccountReconciliationVersion).where(
-                    AccountReconciliationVersion.account_id == str(account_id)
-                )
-            ).scalar_one_or_none()
-            if row is None:
-                row = AccountReconciliationVersion(account_id=str(account_id), version=1)
-                session.add(row)
-            else:
-                row.version = int(row.version or 0) + 1
-                row.updated_at = _utcnow()
-            session.flush()
-            if owns_db:
-                session.commit()
-            return int(row.version)
-        except SQLAlchemyError:
-            if owns_db:
-                session.rollback()
-            return 0
-        finally:
-            if owns_db:
-                session.close()
 
     # --------------------------------------------------------- adjustments
 
@@ -489,40 +434,6 @@ class AccountTruthStore:
                 session.close()
         return {_coord(row): int(row[4] or 0) for row in rows}
 
-    def attributed_quantities(self, *, account_id: str, db: Optional[Any] = None) -> Dict[Coordinate, int]:
-        """Σ strategy-book quantities on the account, live environment only.
-
-        Canonical and unresolved raw rows both count: their coordinates are
-        explicit, and excluding unresolved exposure would understate what the
-        platform believes it owns.
-        """
-        owns_db = db is None
-        session = db or self.session_factory()
-        try:
-            rows = session.execute(
-                select(
-                    StrategyPositionProjection.instrument_token,
-                    StrategyPositionProjection.exchange,
-                    StrategyPositionProjection.tradingsymbol,
-                    StrategyPositionProjection.product,
-                    func.sum(StrategyPositionProjection.net_quantity),
-                )
-                .where(
-                    StrategyPositionProjection.account_id == account_id,
-                    StrategyPositionProjection.execution_environment == "live",
-                )
-                .group_by(
-                    StrategyPositionProjection.instrument_token,
-                    StrategyPositionProjection.exchange,
-                    StrategyPositionProjection.tradingsymbol,
-                    StrategyPositionProjection.product,
-                )
-            ).all()
-        finally:
-            if owns_db:
-                session.close()
-        return {_coord(row): int(row[4] or 0) for row in rows}
-
     def reconciliation_state(
         self, *, account_id: str, db: Optional[Any] = None
     ) -> Dict[Coordinate, Dict[str, Any]]:
@@ -555,109 +466,6 @@ class AccountTruthStore:
             }
             for row in rows
         }
-
-    def upsert_reconciliation(
-        self,
-        *,
-        account_id: str,
-        coordinate: Coordinate,
-        divergence_class: str,
-        broker_quantity: int,
-        attributed_quantity: int,
-        manual_quantity: int,
-        refresh_attempts: int,
-        resolved: bool,
-        owner_notified_at: Optional[datetime] = None,
-        db: Optional[Any] = None,
-    ) -> None:
-        """Persist one coordinate's classification. Recomputed, never hand-set.
-
-        Two concurrent reconciles can both observe "no row yet" for the same
-        coordinate. The insert therefore runs inside a SAVEPOINT: the loser of the
-        race re-reads the winner's row and updates it, instead of surfacing a
-        unique violation that would poison the caller's transaction. SQLite never
-        shows this race; PostgreSQL does.
-        """
-        owns_db = db is None
-        session = db or self.session_factory()
-        residual = broker_quantity - attributed_quantity - manual_quantity
-        now = _utcnow()
-        values = {
-            "divergence_class": divergence_class,
-            "broker_quantity": broker_quantity,
-            "attributed_quantity": attributed_quantity,
-            "manual_quantity": manual_quantity,
-            "residual_quantity": residual,
-            "refresh_attempts": refresh_attempts,
-            "last_checked_at": now,
-            "resolved_at": now if resolved else None,
-        }
-
-        def _load() -> Optional[Any]:
-            return session.execute(
-                select(StrategyReconciliationState).where(
-                    StrategyReconciliationState.account_id == account_id,
-                    StrategyReconciliationState.instrument_token == coordinate[0],
-                    StrategyReconciliationState.exchange == coordinate[1],
-                    StrategyReconciliationState.tradingsymbol == coordinate[2],
-                    StrategyReconciliationState.product == coordinate[3],
-                )
-            ).scalar_one_or_none()
-
-        try:
-            row = _load()
-            if row is None:
-                try:
-                    with session.begin_nested():
-                        row = StrategyReconciliationState(
-                            account_id=account_id,
-                            instrument_token=coordinate[0],
-                            exchange=coordinate[1],
-                            tradingsymbol=coordinate[2],
-                            product=coordinate[3],
-                            **values,
-                        )
-                        session.add(row)
-                        session.flush()
-                except IntegrityError:
-                    # Lost the insert race: adopt the winner's row.
-                    row = _load()
-                    if row is None:
-                        raise
-
-            for field, value in values.items():
-                setattr(row, field, value)
-            if owner_notified_at is not None and row.owner_notified_at is None:
-                # Escalation is stamped once and never cleared by later checks.
-                row.owner_notified_at = owner_notified_at
-            session.flush()
-            if owns_db:
-                session.commit()
-        except SQLAlchemyError:
-            # A database without the reconciliation table simply has no persisted
-            # state; classification still returns its verdict to the caller. A
-            # SHARED session must not swallow it — the caller owns that
-            # transaction and needs to see the failure.
-            if owns_db:
-                session.rollback()
-            else:
-                raise
-        finally:
-            if owns_db:
-                session.close()
-
-    def is_frozen_coordinate(self, *, account_id: str, coordinate: Coordinate) -> Optional[str]:
-        """The divergence class freezing this coordinate, or ``None``.
-
-        Both ``pending_ingest`` and ``unexplained`` freeze new exposure: an
-        uncertain residual is never treated as harmless.
-        """
-        state = self.reconciliation_state(account_id=account_id).get(coordinate)
-        if not state:
-            return None
-        divergence = str(state["divergence_class"])
-        return divergence if divergence in (PENDING_INGEST, UNEXPLAINED) else None
-
 
 class AccountTruthService:
     """Bounded, per-account-isolated ingestion.
@@ -739,234 +547,6 @@ class AccountTruthService:
         return list(provided or [])
 
 
-class ReconciliationService:
-    """Classify each account coordinate and freeze new exposure while uncertain.
-
-    Classification is per coordinate and per D-2:
-
-    * ``aligned`` — the identity ``broker == Σ attributed + manual`` holds.
-    * ``pending_ingest`` — it does not hold, and bounded refresh may still find
-      missing truth (attempts below the bound, or ingest not idle/complete yet).
-    * ``unexplained`` — it still does not hold once the bound is exhausted and
-      ingest is idle and complete.
-
-    ``pending_ingest`` and ``unexplained`` both freeze **new exposure** on that
-    coordinate; risk-reducing orders stay permitted, and only persistent
-    ``unexplained`` escalates once to the account owner. Classification and the
-    freeze never depend on notification success.
-    """
-
-    DEFAULT_MAX_ATTEMPTS = 3
-    DEFAULT_INTERVAL_SECONDS = 30
-
-    def __init__(
-        self,
-        store: Optional[AccountTruthStore] = None,
-        *,
-        ingest_service: Optional["AccountTruthService"] = None,
-        run_async: Optional[Callable[..., Any]] = None,
-        notifier: Optional[Callable[[str, str, Coordinate, Dict[str, Any]], bool]] = None,
-        corporate_actions: Optional[Any] = None,
-        max_attempts: Optional[int] = None,
-    ) -> None:
-        self.store = store or AccountTruthStore()
-        self._ingest = ingest_service
-        if run_async is None:
-            run_async = asyncio.to_thread
-        self._run_async = run_async
-        self._notifier = notifier
-        self._corporate_actions = corporate_actions
-        self.max_attempts = int(
-            max_attempts
-            if max_attempts is not None
-            else (os.environ.get("RECONCILIATION_REFRESH_MAX_ATTEMPTS") or self.DEFAULT_MAX_ATTEMPTS)
-        )
-
-    async def reconcile_account(self, account_id: str) -> Dict[str, Any]:
-        """Recompute one account's classification, freezing what is uncertain."""
-        broker = await self._run_async(self.store.broker_quantities, account_id=account_id)
-        attributed = await self._run_async(self.store.attributed_quantities, account_id=account_id)
-        manual = await self._run_async(self.store.manual_residual_by_coordinate, account_id=account_id)
-        previous = await self._run_async(self.store.reconciliation_state, account_id=account_id)
-        ingest_state = await self._run_async(self.store.ingest_state, account_id=account_id)
-
-        coordinates: Set[Coordinate] = set(broker) | set(attributed) | set(manual)
-        results: List[Dict[str, Any]] = []
-        # One session for every state write plus the version bump: the D-8 counter
-        # must commit with the classification it describes, never beside it.
-        session = self.store.session_factory()
-        changed = False
-        # Any failure rolls the shared session back and closes it: a concurrent
-        # insert race leaves no poisoned session behind for the next caller.
-        try:
-            for coordinate in sorted(coordinates):
-                broker_quantity = int(broker.get(coordinate, 0))
-                attributed_quantity = int(attributed.get(coordinate, 0))
-                manual_quantity = int(manual.get(coordinate, 0))
-                residual = broker_quantity - attributed_quantity - manual_quantity
-                prior = previous.get(coordinate, {})
-                attempts = int(prior.get("refresh_attempts") or 0)
-
-                if residual != 0:
-                    attempts += 1
-                    # Bounded refresh: each uncertain check is one ingest attempt.
-                    # A successful refresh can *resolve* the mismatch, so the numbers
-                    # are re-read before classifying — otherwise a lifted freeze would
-                    # lag a whole cycle behind the truth that lifted it.
-                    if attempts <= self.max_attempts and self._ingest is not None:
-                        await self._ingest.ingest_account(account_id)
-                        ingest_state = await self._run_async(
-                            self.store.ingest_state, account_id=account_id
-                        )
-                        broker_quantity = int(
-                            (
-                                await self._run_async(
-                                    self.store.broker_quantities, account_id=account_id
-                                )
-                            ).get(coordinate, 0)
-                        )
-                        attributed_quantity = int(
-                            (
-                                await self._run_async(
-                                    self.store.attributed_quantities, account_id=account_id
-                                )
-                            ).get(coordinate, 0)
-                        )
-                        manual_quantity = int(
-                            (
-                                await self._run_async(
-                                    self.store.manual_residual_by_coordinate, account_id=account_id
-                                )
-                            ).get(coordinate, 0)
-                        )
-                        residual = broker_quantity - attributed_quantity - manual_quantity
-
-                divergence = self._classify(
-                    residual=residual, attempts=attempts, ingest_state=ingest_state
-                )
-                if divergence == UNEXPLAINED and residual != 0:
-                    # A persistent divergence whose shape looks like a split is not
-                    # merely unexplained: it is a suspected corporate action, and it
-                    # must be recorded and frozen rather than quietly tolerated.
-                    self._detect_corporate_action(
-                        account_id=account_id,
-                        coordinate=coordinate,
-                        broker_quantity=broker_quantity,
-                        attributed_quantity=attributed_quantity,
-                        manual_quantity=manual_quantity,
-                    )
-                if divergence == ALIGNED:
-                    attempts = 0
-
-                notified_at = prior.get("owner_notified_at")
-                if divergence == UNEXPLAINED and notified_at is None and self._notifier is not None:
-                    # Escalate at most once; a failed dispatch leaves the stamp unset
-                    # so a later check retries — classification never waits on it.
-                    if self._notifier(account_id, divergence, coordinate, {"residual_quantity": residual}):
-                        notified_at = _utcnow()
-
-                await self._run_async(
-                    self.store.upsert_reconciliation,
-                    account_id=account_id,
-                    coordinate=coordinate,
-                    divergence_class=divergence,
-                    broker_quantity=broker_quantity,
-                    attributed_quantity=attributed_quantity,
-                    manual_quantity=manual_quantity,
-                    refresh_attempts=attempts,
-                    resolved=divergence == ALIGNED,
-                    owner_notified_at=notified_at if divergence == UNEXPLAINED else None,
-                    db=session,
-                )
-                if (
-                    str(prior.get("divergence_class") or "") != divergence
-                    or int(prior.get("residual_quantity") or 0) != residual
-                ):
-                    # Any coordinate whose classification or residual moved makes the
-                    # account's reconciliation version stale — which is what
-                    # invalidates an approval that pinned it (D-8).
-                    changed = True
-                results.append(
-                    {
-                        "coordinate": coordinate,
-                        "divergence_class": divergence,
-                        "broker_quantity": broker_quantity,
-                        "attributed_quantity": attributed_quantity,
-                        "manual_quantity": manual_quantity,
-                        "residual_quantity": residual,
-                        "refresh_attempts": attempts,
-                        "owner_notified_at": notified_at,
-                    }
-                )
-
-            # ONE transaction: the version is bumped in the same commit as the state
-            # it describes, so a reader can never see a version that disagrees with
-            # the classification it claims to summarise.
-            version = None
-            if changed:
-                version = self.store.bump_reconciliation_version(account_id=account_id, db=session)
-            await self._run_async(session.commit)
-            await self._run_async(session.close)
-            return {
-                "account_id": account_id,
-                "coordinates": results,
-                "frozen": [row["coordinate"] for row in results if row["divergence_class"] != ALIGNED],
-                "reconciliation_version": version,
-            }
-        except Exception:
-            try:
-                session.rollback()
-            except SQLAlchemyError:
-                pass
-            session.close()
-            raise
-
-    def _detect_corporate_action(
-        self,
-        *,
-        account_id: str,
-        coordinate: Coordinate,
-        broker_quantity: int,
-        attributed_quantity: int,
-        manual_quantity: int,
-    ) -> None:
-        """Ask the detector about a persistent divergence. Never fatal.
-
-        Detection runs inside reconciliation because that is where the evidence
-        lands; a failure here must not stop the classification that already
-        happened, so it is swallowed and the divergence stands on its own.
-        """
-        detector = self._corporate_actions
-        if detector is None:
-            return
-        try:
-            detector.detect(
-                account_id=account_id,
-                coordinate={
-                    "instrument_token": coordinate[0],
-                    "exchange": coordinate[1],
-                    "tradingsymbol": coordinate[2],
-                    "product": coordinate[3],
-                },
-                broker_quantity=broker_quantity,
-                attributed_quantity=attributed_quantity,
-                manual_quantity=manual_quantity,
-            )
-        except Exception:  # noqa: BLE001 - detection never masks the classification
-            pass
-
-    def _classify(self, *, residual: int, attempts: int, ingest_state: Dict[str, Any]) -> str:
-        if residual == 0:
-            return ALIGNED
-        if attempts < self.max_attempts:
-            return PENDING_INGEST
-        # The bound is exhausted, but a cycle that has not completed cleanly means
-        # missing truth is still plausible — pending, not unexplained.
-        if str(ingest_state.get("status") or INGEST_IDLE) != INGEST_IDLE:
-            return PENDING_INGEST
-        return UNEXPLAINED
-
-
 def reconciliation_refusal(
     *,
     account_id: str,
@@ -1039,64 +619,6 @@ def unresolved_exit_detail(*, divergence_class: str, manual_quantity: int, broke
             "or reclassify the manual fill with an audited adjustment."
         ),
     }
-
-
-def _default_owner_notifier(
-    account_id: str, divergence: str, coordinate: Coordinate, detail: Dict[str, Any]
-) -> bool:
-    """Escalate once through the durable notification outbox.
-
-    The recipient is the **account owner** — the app user who owns the canonical
-    strategies on that account (``strategies.owner_id``). The hosted-strategy
-    authorization resolver yields authorized account *scopes*, not identities, so
-    the owning strategies are what actually name the person to notify. With no
-    owning strategy there is no recipient: return ``False`` so the caller leaves
-    ``owner_notified_at`` unset and retries later. Classification and the freeze
-    never depend on this call succeeding.
-    """
-    try:
-        from sqlalchemy import text as _text
-
-        from backend.notifications.repository import SqlAlchemyNotificationRepository
-        from backend.strategies.attribution import SqlAttributionStore
-
-        store = SqlAttributionStore()
-        session = store.session_factory()
-        try:
-            owners = [
-                str(row[0])
-                for row in session.execute(
-                    _text(
-                        "SELECT DISTINCT owner_id FROM strategies WHERE account_scope = :account_id"
-                    ),
-                    {"account_id": account_id},
-                ).fetchall()
-                if str(row[0] or "")
-            ]
-        finally:
-            session.close()
-        if not owners:
-            return False
-
-        repository = SqlAlchemyNotificationRepository()
-        for owner in owners:
-            repository.enqueue_run_notification(
-                owner_id=owner,
-                run_id=f"reconciliation:{account_id}",
-                channel_names=_owner_channels(repository, owner),
-                text=(
-                    f"Account {account_id} has an unexplained divergence on "
-                    f"{coordinate[1]}:{coordinate[2]} {coordinate[3]}: "
-                    f"residual {detail.get('residual_quantity')}. New exposure is frozen "
-                    "until this is reconciled."
-                ),
-                subject="Strategy reconciliation needs attention",
-                idempotency_key=f"unexplained:{account_id}:{coordinate[1]}:{coordinate[2]}:{coordinate[3]}",
-            )
-        return True
-    except Exception:
-        # Notification failure must never block classification or the freeze.
-        return False
 
 
 def _owner_channels(repository: Any, owner_id: str) -> list:

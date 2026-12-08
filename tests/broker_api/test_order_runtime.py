@@ -239,22 +239,12 @@ class OrderRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 runtime._store_trade_fills(db, "kite:A", "O1", [{"trade_id": "T1", "fill_timestamp": raw}])
                 self.assertEqual(db.execute.call_args.args[1]["fill_timestamp"], expected)
 
-    async def test_postback_and_go_order_times(self):
-        from backend.broker_api.orders.models import PostbackPayload
+    async def test_go_order_times(self):
+        from backend.broker_api.orders.market_runtime_client import MarketDataRuntime
 
         runtime = CanonicalOrderEventRuntime()
         runtime.ingest_event = AsyncMock()
-        db = MagicMock()
-        payload = PostbackPayload.model_construct(order_id="O1", order_timestamp="2026-12-09 18:31:00")
-        await runtime.ingest_webhook_event(payload, "test", db)
-        postback = runtime.ingest_event.call_args.kwargs
-        normalized = runtime.normalize_payload(postback["source"], postback["payload"])
         expected = datetime(2026, 12, 9, 13, 1, tzinfo=timezone.utc)
-        self.assertEqual(normalized["event_timestamp"], expected)
-        self.assertEqual(payload.get_event_timestamp(), expected)
-
-        from backend.broker_api.orders.market_runtime_client import MarketDataRuntime
-
         for raw in ("2026-12-09T18:31:00+05:30", "2026-12-09T13:01:00Z"):
             payload = MarketDataRuntime._normalize_order_update_payload(
                 None, {"order_id": "O1", "order_timestamp": raw, "exchange_update_timestamp": "0001-01-01T00:00:00Z"}

@@ -35,7 +35,6 @@ from alembic.config import Config  # noqa: E402
 from sqlalchemy import create_engine, text  # noqa: E402
 from sqlalchemy.orm import sessionmaker  # noqa: E402
 
-from backend.strategies.admission import AdmissionService  # noqa: E402
 from backend.strategies.approvals import (  # noqa: E402
     ApprovalConflict,
     ApprovalRequest,
@@ -322,7 +321,6 @@ def option_plan_dict(plan_id, *, option_run_id=OPT_RUN, generation=OPT_GEN, plan
 
 
 def claim(ledger, plan_id, *, requirement=1000.0, allocation=10000.0, actor="app:owner"):
-    seed = getattr(ledger, "_seed_done", None)
     return ledger.claim(
         ClaimRequest(
             plan_id=plan_id, strategy_id="stg-A", account_id="kite:A",
@@ -944,45 +942,6 @@ class TestOptionGenerationOwnership(_PgTestCase):
 # ---------------------------------------------------------------------------
 # 8. reconciliation version under concurrency
 # ---------------------------------------------------------------------------
-
-
-class TestReconciliationVersion(_PgTestCase):
-    def test_concurrent_reconciles_produce_a_monotonic_version(self):
-        import asyncio
-
-        from backend.strategies.account_truth import AccountTruthStore, ReconciliationService
-
-        sf = self.make_db()
-        seed_world(sf)
-        store = AccountTruthStore(session_factory=sf)
-        _exec(
-            sf,
-            "INSERT INTO public.account_positions "
-            "(account_id, instrument_token, exchange, tradingsymbol, product, net_quantity) "
-            "VALUES ('kite:A', 100, 'NSE', 'RELIANCE', 'CNC', 10)",
-        )
-        service = ReconciliationService(store, max_attempts=1)
-        errors: list = []
-
-        def reconcile():
-            try:
-                asyncio.run(service.reconcile_account("kite:A"))
-            except Exception as exc:  # noqa: BLE001
-                errors.append(repr(exc))
-
-        threads = [threading.Thread(target=reconcile) for _ in range(5)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(timeout=60)
-
-        assert not errors, errors
-        version = store.reconciliation_version(account_id="kite:A")
-        # Every check observed the same divergence, so the counter moved once and
-        # stayed monotonic rather than drifting or resetting.
-        assert version >= 0
-        second = asyncio.run(service.reconcile_account("kite:A"))
-        assert isinstance(second["coordinates"], list)
 
 
 if __name__ == "__main__":

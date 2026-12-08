@@ -1,4 +1,3 @@
-import logging
 from typing import List, Optional
 
 from fastapi import APIRouter, HTTPException, Query
@@ -45,14 +44,6 @@ def _normalize_many(source_lists: Optional[List[str]]) -> List[str]:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     return normalized
-
-
-@router.post("/ingest-stock-data")
-async def ingest_stock_data_endpoint(source_list: Optional[List[str]] = Query(None, alias="source_list")):
-    logging.info("Official index ingestion triggered for source_list=%s", source_list)
-    result = refresh_supported_indices(_normalize_many(source_list))
-    status_code = 200 if result["status"] != "error" else 500
-    return JSONResponse(status_code=status_code, content=result)
 
 
 @router.post("/update-nifty50-data")

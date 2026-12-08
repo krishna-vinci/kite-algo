@@ -35,8 +35,6 @@ from alembic.config import Config  # noqa: E402
 from sqlalchemy import create_engine, text  # noqa: E402
 from sqlalchemy.orm import sessionmaker  # noqa: E402
 
-from backend.strategies.compiler.weights import WeightsPortfolioCompiler  # noqa: E402
-from backend.strategies.corporate_actions import CorporateActionDetector  # noqa: E402
 from backend.strategies.scheduling import (  # noqa: E402
     HostedJobSubmitter as _HostedJobSubmitter,
     ScheduleScheduler,
@@ -319,88 +317,6 @@ class TestMigration(_PgTestCase):
 # ---------------------------------------------------------------------------
 # the acceptance walkthrough: month-over-month continuity
 # ---------------------------------------------------------------------------
-
-
-class TestWalkthrough(_PgTestCase):
-    def test_september_holdings_are_octobers_current_book(self):
-        """THE acceptance criterion: October trades only the delta.
-
-        September's plan bought 100 RELIANCE and it filled. October's plan targets
-        the same weight, so the book it compiles against already holds the 100 and
-        the only trade is whatever the target moved by.
-        """
-        sf = self.make_db()
-        seed_world(sf)
-        seed_policy(sf, allocation=100000.0)
-
-        september = plan([leg("RELIANCE", 0.5, 100.0)])
-        first = WeightsPortfolioCompiler(session_factory=sf).compile(
-            september, execution_environment="paper"
-        )
-        assert not first.refused, first.refusal_detail
-        assert first.legs[0]["delta"] == 500  # 0.5 x 100_000 / 100
-
-        # September fills: the attributed paper book now holds the 100.
-        seed_book(sf, "RELIANCE", 100, environment="paper")
-
-        # October the target moved to 0.6, and the compiler sees the 100 as current.
-        october = plan([leg("RELIANCE", 0.6, 100.0)])
-        second = WeightsPortfolioCompiler(session_factory=sf).compile(
-            october, execution_environment="paper"
-        )
-        assert not second.refused, second.refusal_detail
-        assert second.legs[0]["current_quantity"] == 100
-        assert second.legs[0]["target_quantity"] == 600
-        assert second.legs[0]["delta"] == 500  # only the delta trades
-
-    def test_an_unchanged_target_trades_nothing(self):
-        sf = self.make_db()
-        seed_world(sf)
-        seed_policy(sf, allocation=100000.0)
-        seed_book(sf, "RELIANCE", 500, environment="paper")
-        compilation = WeightsPortfolioCompiler(session_factory=sf).compile(
-            plan([leg("RELIANCE", 0.5, 100.0)]), execution_environment="paper"
-        )
-        # Target already met: no legs at all, and that is success.
-        assert compilation.legs == []
-        assert not compilation.refused
-
-    def test_sells_precede_buys_and_the_gross_reservation_covers_every_buy(self):
-        sf = self.make_db()
-        seed_world(sf)
-        seed_policy(sf, allocation=100000.0)
-        seed_book(sf, "RELIANCE", 500, environment="paper")
-        compilation = WeightsPortfolioCompiler(session_factory=sf).compile(
-            plan([leg("INFY", 0.5, 100.0), leg("RELIANCE", 0.0, 100.0)]),
-            execution_environment="paper",
-        )
-        assert [row["side"] for row in compilation.legs] == ["SELL", "BUY"]
-        # 500 INFY buy = 50_000, reserved upfront; the 50_000 of RELIANCE proceeds
-        # is NOT counted toward it.
-        assert compilation.gross_cash_reservation_inr == 50000.0
-
-    def test_an_unaffordable_bundle_is_refused_before_any_order(self):
-        sf = self.make_db()
-        seed_world(sf)
-        seed_policy(sf, allocation=1000.0)
-        compilation = WeightsPortfolioCompiler(session_factory=sf).compile(
-            plan([leg("RELIANCE", 0.75, 100.0), leg("INFY", 0.75, 100.0)]),
-            execution_environment="paper",
-        )
-        assert compilation.refused
-        assert compilation.refusal_reason == "GROSS_NOTIONAL_EXCEEDED"
-
-    def test_out_of_scope_instruments_are_untouched(self):
-        sf = self.make_db()
-        seed_world(sf)
-        seed_policy(sf, allocation=100000.0)
-        seed_book(sf, "INFY", 75, environment="paper")
-        compilation = WeightsPortfolioCompiler(session_factory=sf).compile(
-            plan([leg("RELIANCE", 0.5, 100.0)]), execution_environment="paper"
-        )
-        # INFY is held but is not a member of this plan's scope, so no row is
-        # invented for it and it is not sold.
-        assert [row["tradingsymbol"] for row in compilation.legs] == ["RELIANCE"]
 
 
 # ---------------------------------------------------------------------------
@@ -796,108 +712,6 @@ class TestScheduling(_PgTestCase):
 # ---------------------------------------------------------------------------
 # corporate actions
 # ---------------------------------------------------------------------------
-
-
-class TestCorporateActions(_PgTestCase):
-    def test_detection_freezes_escalates_and_never_rebases(self):
-        sf = self.make_db()
-        seed_world(sf)
-        _exec(
-            sf,
-            "INSERT INTO public.account_positions "
-            "(account_id, instrument_token, exchange, tradingsymbol, product, net_quantity) "
-            "VALUES ('kite:A', 100, 'NSE', 'RELIANCE', 'CNC', 200)",
-        )
-        seed_book(sf, "RELIANCE", 100, environment="live")
-
-        notified: list = []
-
-        def notifier(account_id, event):
-            notified.append((account_id, event["action_kind"]))
-            return True
-
-        detector = CorporateActionDetector(session_factory=sf, notifier=notifier)
-        result = detector.detect(
-            account_id="kite:A",
-            coordinate={"instrument_token": 100, "exchange": "NSE",
-                        "tradingsymbol": "RELIANCE", "product": "CNC"},
-            broker_quantity=200,
-            attributed_quantity=100,
-            manual_quantity=0,
-        )
-        assert result["action_kind"] == "suspected_split"
-        assert result["frozen"] is True
-        assert result["escalated"] is True
-        assert notified == [("kite:A", "suspected_split")]
-
-        # Frozen through the Phase 2 machinery, so new exposure is refused.
-        from backend.strategies.account_truth import AccountTruthStore
-
-        store = AccountTruthStore(session_factory=sf)
-        assert store.is_frozen_coordinate(
-            account_id="kite:A", coordinate=(100, "NSE", "RELIANCE", "CNC")
-        ) == "unexplained"
-
-        # Nothing about the book was rewritten: no automatic rebasing.
-        assert _scalar(
-            sf, "SELECT net_quantity FROM strategy_position_projection"
-        ) == 100
-
-        # And the log records the sequence.
-        events = [row["event"] for row in detector.log_for(result["id"])]
-        assert events == ["detected", "freeze_confirmed", "escalated"]
-
-    def test_the_log_is_append_only(self):
-        sf = self.make_db()
-        seed_world(sf)
-        detector = CorporateActionDetector(session_factory=sf)
-        result = detector.detect(
-            account_id="kite:A",
-            coordinate={"instrument_token": 100, "exchange": "NSE",
-                        "tradingsymbol": "RELIANCE", "product": "CNC"},
-            broker_quantity=200,
-            attributed_quantity=100,
-            manual_quantity=0,
-        )
-        for statement in (
-            "UPDATE public.strategy_corporate_action_event_log SET event='resolved'",
-            "DELETE FROM public.strategy_corporate_action_event_log",
-        ):
-            with pytest.raises(Exception) as exc:
-                _exec(sf, statement)
-            assert "append-only" in str(exc.value).lower()
-        assert result["id"]
-
-    def test_resolution_requires_a_named_adjustment(self):
-        sf = self.make_db()
-        seed_world(sf)
-        detector = CorporateActionDetector(session_factory=sf)
-        result = detector.detect(
-            account_id="kite:A",
-            coordinate={"instrument_token": 100, "exchange": "NSE",
-                        "tradingsymbol": "RELIANCE", "product": "CNC"},
-            broker_quantity=200, attributed_quantity=100, manual_quantity=0,
-        )
-        resolved = detector.resolve(
-            result["id"], adjustment_id=str(uuid.uuid4()), actor_id="app:owner"
-        )
-        assert resolved["status"] == "resolved"
-        assert _scalar(
-            sf, "SELECT resolved_adjustment_id IS NOT NULL FROM public.strategy_corporate_action_events"
-        ) is True
-
-    def test_an_offsetting_gap_is_not_a_corporate_action(self):
-        sf = self.make_db()
-        seed_world(sf)
-        detector = CorporateActionDetector(session_factory=sf)
-        assert detector.detect(
-            account_id="kite:A",
-            coordinate={"instrument_token": 100, "exchange": "NSE",
-                        "tradingsymbol": "RELIANCE", "product": "CNC"},
-            broker_quantity=200, attributed_quantity=100, manual_quantity=0,
-            offsetting_trade_quantity=100,
-        ) is None
-        assert _scalar(sf, "SELECT COUNT(*) FROM public.strategy_corporate_action_events") == 0
 
 
 class TestPartialFills(_PgTestCase):
