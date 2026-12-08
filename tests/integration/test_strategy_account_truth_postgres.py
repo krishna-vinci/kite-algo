@@ -35,6 +35,7 @@ from alembic.config import Config  # noqa: E402
 from sqlalchemy import create_engine, text  # noqa: E402
 from sqlalchemy.orm import sessionmaker  # noqa: E402
 
+from backend.app.database import POSTGRES_ENGINE_OPTIONS  # noqa: E402
 from backend.strategies.account_truth import (  # noqa: E402
     AccountTruthStore,
 )
@@ -190,7 +191,7 @@ class _PgTestCase(unittest.TestCase):
             admin.dispose()
         self._created.append(dbname)
         db_url = _url_for(dbname)
-        engine = create_engine(db_url, pool_pre_ping=True)
+        engine = create_engine(db_url, **POSTGRES_ENGINE_OPTIONS)
         _upgrade(db_url, revision)
         self.addCleanup(engine.dispose)
         return sessionmaker(bind=engine)
@@ -506,6 +507,12 @@ class TestConcurrency(_PgTestCase):
             )
         ]
         self.assertEqual(quantities, [-10])
+
+    def test_several_new_trades_in_one_check_are_all_stored(self):
+        store = AccountTruthStore(session_factory=self.make_db())
+        trades = [trade(f"T-{i}", order_id="OID-PARTIALS") for i in range(3)]
+        self.assertEqual(store.ingest_trades(account_id="kite:A", trades=trades)["inserted"], 3)
+        self.assertEqual(store.ingest_trades(account_id="kite:A", trades=trades)["skipped"], 3)
 
     def test_concurrent_ingest_dedupes_by_broker_identity(self):
         disposable_db = self.make_db()

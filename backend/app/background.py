@@ -120,6 +120,9 @@ async def _account_ingest_loop(app: FastAPI):
             if account_ids:
                 results = await service.ingest_accounts(account_ids)
                 errors = sorted(a for a, r in results.items() if r.get("error"))
+                for account in errors:
+                    logging.error("Account trade check failed for %s: %s %s", account,
+                                  results[account]["error"], results[account].get("detail"))
                 heartbeat(
                     "account_ingest",
                     detail="Ingested account-wide fill truth",

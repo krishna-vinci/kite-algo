@@ -134,9 +134,12 @@ DATABASE_URL = resolve_database_url()
 # synchronous SQLAlchemy. PostgreSQL accepts connection-pool tuning; SQLite
 # (tests/dev fallback) uses SingletonThreadPool and rejects pool_size/
 # max_overflow, so those kwargs must stay dialect-gated or import fails.
+# UUID keys are mapped as text. SQLAlchemy's batched INSERT cannot match those rows
+# again and fails as soon as one flush adds two of them, so it stays off.
+POSTGRES_ENGINE_OPTIONS = {"pool_pre_ping": True, "use_insertmanyvalues": False}
 _ENGINE_KWARGS = {"pool_pre_ping": True, "pool_recycle": 3600}
 if not DATABASE_URL.strip().lower().startswith("sqlite"):
-    _ENGINE_KWARGS.update({"pool_size": 5, "max_overflow": 5})
+    _ENGINE_KWARGS.update({**POSTGRES_ENGINE_OPTIONS, "pool_size": 5, "max_overflow": 5})
 engine = create_engine(DATABASE_URL, **_ENGINE_KWARGS)
 SessionLocal = sessionmaker(
     autocommit=False,

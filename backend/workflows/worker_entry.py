@@ -905,7 +905,9 @@ async def build_alerts_components(
     )
 
     if engine is None:
-        engine = create_engine(database_url, pool_pre_ping=True)
+        from backend.app.database import POSTGRES_ENGINE_OPTIONS
+
+        engine = create_engine(database_url, **POSTGRES_ENGINE_OPTIONS)
     if session_factory is None:
         session_factory = sessionmaker(bind=engine, expire_on_commit=False)
     workflow_repo = SqlAlchemyWorkflowRepository(session_factory)

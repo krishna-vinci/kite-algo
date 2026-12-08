@@ -23,14 +23,13 @@ from sqlalchemy import (
     Float,
     Integer,
     String,
-    create_engine,
 )
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import Session
 
 from backend.app.auth import require_app_user
-from backend.app.database import database
+from backend.app.database import SessionLocal, database, engine
 
 from backend.broker_api.session.kite_auth import login_headless
 from backend.broker_api.session.kite_session import (
@@ -77,9 +76,6 @@ async def send_ntfy_notification(message: str, title: str = "Kite App Notificati
 # ───────── DATABASE SETUP ─────────
 DATABASE_URL = resolve_database_url()
 
-# synchronous engine + session
-engine       = create_engine(DATABASE_URL, pool_pre_ping=True)
-SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base         = declarative_base()
 
 # module-level session storage
