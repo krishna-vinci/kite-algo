@@ -848,39 +848,6 @@ class JournalService:
             strategies=strategies,
         )
 
-    def patch_v2_episode_notes(
-        self,
-        episode_id: str,
-        *,
-        environment_id: str,
-        notes: str,
-    ) -> JournalV2EpisodeDetailResponse:
-        normalized_environment_id, _environment = self._require_v2_environment(environment_id)
-        normalized_episode_id = _require_uuid("episode_id", episode_id)
-        updated = self.repository.update_episode_notes(
-            episode_id=normalized_episode_id,
-            environment_id=normalized_environment_id,
-            notes=str(notes or ""),
-        )
-        if not updated:
-            raise LookupError(f"Unknown episode_id: {normalized_episode_id}")
-        episode = self.repository.get_episode_detail(normalized_episode_id)
-        if episode is not None:
-            self._append_timeline_event_best_effort(
-                environment_id=normalized_environment_id,
-                execution_context_id=str(getattr(episode, "execution_context_id", "") or "") or None,
-                episode_id=normalized_episode_id,
-                subject_type="episode",
-                subject_id=normalized_episode_id,
-                channel="notes",
-                event_type="notes_updated",
-                payload={"notes_length": len(str(notes or ""))},
-            )
-        detail = self.get_v2_episode_detail(normalized_episode_id, environment_id=normalized_environment_id)
-        if detail is None:
-            raise LookupError(f"Unknown episode_id: {normalized_episode_id}")
-        return detail
-
     def list_v2_timeline(
         self,
         *,

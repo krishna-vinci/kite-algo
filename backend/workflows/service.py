@@ -875,7 +875,7 @@ class EvaluationService:
             # workers cannot both take the last slot.
             session_capped = False
             if engine.emit and allow_emit and alert.max_per_session:
-                session_capped = not advanced_repo.reserve_session_slot(
+                session_capped = not advanced_repository.reserve_session_slot(
                     session,
                     owner_id=sub.owner_id,
                     workflow_id=sub.workflow_id,
@@ -886,7 +886,7 @@ class EvaluationService:
                     now=now,
                 )
                 if session_capped:
-                    advanced_repo.record_suppression(
+                    advanced_repository.record_suppression(
                         session,
                         owner_id=sub.owner_id,
                         workflow_id=sub.workflow_id,

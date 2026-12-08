@@ -20,6 +20,7 @@ from backend.app.database import SessionLocal
 from backend.shared.serialization import _hash_token, _json_dumps, _json_loads, _row_mapping, _to_float, _to_int, _utcnow
 
 if TYPE_CHECKING:  # pragma: no cover
+    from backend.strategies.attribution import RunBindingInput
     from backend.api.schemas.worker import WorkerHeartbeatRequest, WorkerIntentRequest, WorkerRunCreateRequest, WorkerTokenCreateRequest
 
 WORKER_SESSION_FRESHNESS_SECONDS = int(os.getenv("WORKER_SESSION_FRESHNESS_SECONDS", "60"))

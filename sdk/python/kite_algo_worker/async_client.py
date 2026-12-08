@@ -1065,13 +1065,13 @@ class AsyncKiteAlgoWorkerClient:
                                 document: Optional[JsonDict] = None) -> JsonDict:
         return await self._platform_request(
             "POST", "/worker/workflows/validate",
-            json=_document_payload(yaml_text=yaml_text, document=document),
+            json=document_payload(yaml_text=yaml_text, document=document),
         )
 
     async def preview_workflow(self, *, yaml_text: Optional[str] = None,
                                document: Optional[JsonDict] = None,
                                observations: Optional[list] = None) -> JsonDict:
-        payload = _document_payload(yaml_text=yaml_text, document=document)
+        payload = document_payload(yaml_text=yaml_text, document=document)
         if observations is not None:
             payload["observations"] = observations
         return await self._platform_request("POST", "/worker/workflows/preview", json=payload)
@@ -1081,7 +1081,7 @@ class AsyncKiteAlgoWorkerClient:
     async def create_workflow(self, *, document: Optional[JsonDict] = None,
                               yaml_text: Optional[str] = None,
                               idempotency_key: Optional[str] = None) -> JsonDict:
-        payload = _document_payload(yaml_text=yaml_text, document=document)
+        payload = document_payload(yaml_text=yaml_text, document=document)
         if idempotency_key is not None:
             payload["idempotency_key"] = require_idempotency_key(idempotency_key)
         return await self._platform_request("POST", "/worker/workflows", json=payload)
@@ -1095,7 +1095,7 @@ class AsyncKiteAlgoWorkerClient:
 
     async def list_workflows(self, *, limit: int = 50, offset: int = 0) -> JsonDict:
         return await self._platform_request(
-            "GET", "/worker/workflows", params=_page_params(limit, offset)
+            "GET", "/worker/workflows", params=page_params(limit, offset)
         )
 
     async def get_workflow(self, workflow_id: str) -> JsonDict:
@@ -1105,7 +1105,7 @@ class AsyncKiteAlgoWorkerClient:
                               document: Optional[JsonDict] = None,
                               yaml_text: Optional[str] = None,
                               expected_revision: Optional[int] = None) -> JsonDict:
-        payload = _document_payload(yaml_text=yaml_text, document=document)
+        payload = document_payload(yaml_text=yaml_text, document=document)
         if expected_revision is not None:
             payload["expected_revision"] = int(expected_revision)
         return await self._platform_request(
@@ -1134,7 +1134,7 @@ class AsyncKiteAlgoWorkerClient:
                              offset: int = 0) -> JsonDict:
         return await self._platform_request(
             "GET", f"/worker/workflows/{workflow_id}/events",
-            params=_page_params(limit, offset),
+            params=page_params(limit, offset),
         )
 
     async def workflow_health(self, workflow_id: str) -> JsonDict:
@@ -1182,14 +1182,14 @@ class AsyncKiteAlgoWorkerClient:
                             offset: int = 0) -> JsonDict:
         return await self._platform_request(
             "GET", f"/worker/screeners/{workflow_id}/runs",
-            params=_page_params(limit, offset),
+            params=page_params(limit, offset),
         )
 
     async def screener_run(self, run_id: str, *, limit: int = 50,
                            offset: int = 0) -> JsonDict:
         return await self._platform_request(
             "GET", f"/worker/screeners/runs/{run_id}",
-            params=_page_params(limit, offset),
+            params=page_params(limit, offset),
         )
 
     async def run_screener(self, workflow_id: str, *,
@@ -1205,14 +1205,14 @@ class AsyncKiteAlgoWorkerClient:
                               offset: int = 0) -> JsonDict:
         return await self._platform_request(
             "GET", f"/worker/screeners/{workflow_id}/events",
-            params=_page_params(limit, offset),
+            params=page_params(limit, offset),
         )
 
     async def preview_screener(self, *, document: Optional[JsonDict] = None,
                                yaml_text: Optional[str] = None) -> JsonDict:
         return await self._platform_request(
             "POST", "/worker/screeners/preview",
-            json=_document_payload(yaml_text=yaml_text, document=document),
+            json=document_payload(yaml_text=yaml_text, document=document),
         )
 
     # -- alerts platform: notification channels -----------------------------
@@ -1290,7 +1290,7 @@ class AsyncKiteAlgoWorkerClient:
                                  offset: int = 0) -> JsonDict:
         return await self._platform_request(
             "GET", "/worker/signals/values",
-            params={"producer": producer, **_page_params(limit, offset)},
+            params={"producer": producer, **page_params(limit, offset)},
         )
 
     async def signals_health(self) -> JsonDict:
