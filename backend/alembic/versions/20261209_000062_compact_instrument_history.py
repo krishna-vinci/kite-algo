@@ -7,13 +7,16 @@ finds the same instrument.
 
 from alembic import op
 
-revision = "20261209_000064"
-down_revision = "20261209_000063"
+revision = "20261209_000062"
+down_revision = "20261207_000061"
 branch_labels = None
 depends_on = None
 
 
 def upgrade() -> None:
+    op.execute("SET LOCAL work_mem = '512MB'")
+    # The catalog publisher's own lock: a refresh cannot commit between the copy and the swap.
+    op.execute("SELECT pg_advisory_xact_lock(700100200)")
     op.execute("""
         CREATE TEMP TABLE kept_mappings ON COMMIT DROP AS
         WITH ordered AS (
