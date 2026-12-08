@@ -1,23 +1,12 @@
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
-import sys
-import types
 
 from fastapi import HTTPException
 
 from tests.support.test_support import install_dependency_stubs
 
 install_dependency_stubs()
-
-if "broker_api.broker_api" not in sys.modules:
-    broker_api_stub = types.ModuleType("broker_api.broker_api")
-    broker_api_stub.headless_login = lambda *args, **kwargs: {"ok": True}
-    broker_api_stub.logout = lambda *args, **kwargs: {"ok": True}
-    broker_api_stub.profile = lambda *args, **kwargs: {"ok": True}
-    broker_api_stub.holdings = lambda *args, **kwargs: {"ok": True}
-    broker_api_stub.get_margins = lambda *args, **kwargs: {"ok": True}
-    sys.modules["broker_api.broker_api"] = broker_api_stub
 
 from backend.api.routers.auth import (  # noqa: E402
     PaperAccountResetRequest,
@@ -109,7 +98,7 @@ class AuthPaperPolicyTests(unittest.IsolatedAsyncioTestCase):
         paper_service = _FakePaperRuntimeService()
         request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(paper_runtime_service=paper_service)))
 
-        with patch("api.routers.auth.require_app_user", side_effect=HTTPException(status_code=401, detail="Unauthorized")):
+        with patch("backend.api.routers.auth.require_app_user", side_effect=HTTPException(status_code=401, detail="Unauthorized")):
             with self.assertRaises(HTTPException) as ctx:
                 await upsert_paper_account(request, "kite:paper-a", PaperAccountUpsertRequest(starting_balance=150000))
 
@@ -140,7 +129,7 @@ class AuthPaperPolicyTests(unittest.IsolatedAsyncioTestCase):
         store = SimpleNamespace(get_run=lambda run_id: {"execution_mode": "paper", "canonical_strategy": {}, "algo_instance_id": "algo-1"} if run_id == "run-1" else None)
         request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(paper_runtime_service=paper_service, option_strategy_store=store, journal_service=None)))
 
-        with patch("api.routers.auth.require_app_user", return_value=SimpleNamespace(username="admin", role="admin")):
+        with patch("backend.api.routers.auth.require_app_user", return_value=SimpleNamespace(username="admin", role="admin")):
             result = await list_paper_strategies(request, account_scope="default")
 
         tracked = next(item for item in result["strategies"] if item["strategy_id"] == "run-1")
@@ -158,7 +147,7 @@ class AuthPaperPolicyTests(unittest.IsolatedAsyncioTestCase):
         paper_service = _FakePaperRuntimeService()
         request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(paper_runtime_service=paper_service, option_strategy_store=SimpleNamespace(get_run=lambda _run_id: None), journal_service=None)))
 
-        with patch("api.routers.auth.require_app_user", return_value=SimpleNamespace(username="admin", role="admin")):
+        with patch("backend.api.routers.auth.require_app_user", return_value=SimpleNamespace(username="admin", role="admin")):
             with self.assertRaises(HTTPException) as ctx:
                 await exit_paper_strategy(request, "default", PaperStrategyExitRequest(strategy_id="manual:256265:MIS"))
 

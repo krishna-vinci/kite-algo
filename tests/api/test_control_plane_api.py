@@ -309,7 +309,7 @@ class ControlPlaneAggregationTests(unittest.IsolatedAsyncioTestCase):
             ),
         )
 
-        with patch("api.control_plane._worker_pnl_or_empty", new=AsyncMock(side_effect=_fake_worker_pnl_snapshot)):
+        with patch("backend.api.services.control_plane._worker_pnl_or_empty", new=AsyncMock(side_effect=_fake_worker_pnl_snapshot)):
             snapshot = await build_strategy_positions_snapshot(
                 request,
                 account_scope="default",
@@ -332,7 +332,7 @@ class ControlPlaneAggregationTests(unittest.IsolatedAsyncioTestCase):
             ),
         )
 
-        with patch("api.control_plane._worker_pnl_or_empty", new=AsyncMock(side_effect=_fake_worker_pnl_snapshot)):
+        with patch("backend.api.services.control_plane._worker_pnl_or_empty", new=AsyncMock(side_effect=_fake_worker_pnl_snapshot)):
             snapshot = await build_strategy_positions_snapshot(
                 request,
                 account_scope="default",
@@ -359,7 +359,7 @@ class ControlPlaneAggregationTests(unittest.IsolatedAsyncioTestCase):
             ),
         )
 
-        with patch("api.control_plane.ControlPlaneProtectionService.for_strategy", new=AsyncMock(side_effect=RuntimeError("runtime down"))):
+        with patch("backend.api.services.control_plane.ControlPlaneProtectionService.for_strategy", new=AsyncMock(side_effect=RuntimeError("runtime down"))):
             snapshot = await build_strategy_positions_snapshot(
                 request,
                 account_scope="default",
@@ -429,7 +429,7 @@ class ControlPlaneActionTests(unittest.IsolatedAsyncioTestCase):
             app=SimpleNamespace(state=SimpleNamespace(algo_worker_repository=_FakeExitWorkerRepository(), paper_runtime_service=_FakeExitPaperRuntime()))
         )
 
-        with patch("api.routers.algo_workers._exit_live_worker_run", new=AsyncMock(return_value={"mode": "live", "status": "exiting"})) as exit_mock:
+        with patch("backend.api.routers.worker_execution._exit_live_worker_run", new=AsyncMock(return_value={"mode": "live", "status": "exiting"})) as exit_mock:
             result = await exit_control_strategy(request, "run-live-1", account_scope="default", reason="operator_exit", dry_run=False)
 
         self.assertEqual(result["mode"], "live")
@@ -463,8 +463,8 @@ class ControlPlaneRouterTests(unittest.TestCase):
             control_module.get_correlation_id: lambda: "corr-123",
         }
 
-        with patch("api.routers.control.require_app_user", new=_require_user), patch(
-            "broker_api.orders.reconcile_realtime_positions", new=AsyncMock(side_effect=_fake_reconcile), create=True
+        with patch("backend.api.routers.control.require_app_user", new=_require_user), patch(
+            "backend.broker_api.orders.routes.reconcile_realtime_positions", new=AsyncMock(side_effect=_fake_reconcile)
         ) as reconcile_mock:
             client = TestClient(app)
             response = client.post("/control/reconcile")
@@ -492,10 +492,10 @@ class ControlPlaneRouterTests(unittest.TestCase):
 
         app.dependency_overrides = {control_module.get_db: lambda: fake_db}
 
-        with patch("api.routers.control.require_app_user", new=_require_user), patch(
-            "api.routers.control.get_kite_session_id", return_value="session-1"
-        ), patch("api.routers.control.get_session_account_id", return_value="kite:AB1234") as account_mock, patch(
-            "api.routers.control.build_strategy_positions_snapshot", new=AsyncMock(side_effect=_fake_snapshot)
+        with patch("backend.api.routers.control.require_app_user", new=_require_user), patch(
+            "backend.api.routers.control.get_kite_session_id", return_value="session-1"
+        ), patch("backend.api.routers.control.get_session_account_id", return_value="kite:AB1234") as account_mock, patch(
+            "backend.api.routers.control.build_strategy_positions_snapshot", new=AsyncMock(side_effect=_fake_snapshot)
         ) as snapshot_mock:
             client = TestClient(app)
             response = client.get("/control/strategy-positions")

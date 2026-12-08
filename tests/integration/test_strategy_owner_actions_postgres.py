@@ -482,7 +482,7 @@ def _seed_trail(factory, *, plan_id: str, step_no: int, rows) -> None:
                     "(id, plan_id, step_no, event, paper_order_id, filled_quantity, actor_id, "
                     " detail, created_at) VALUES "
                     "(:id, :plan, :step, :event, :order_id, :filled, :actor, '{}'::jsonb, "
-                    " NOW() + (:offset * INTERVAL '1 second'))"
+                    " NOW() - INTERVAL '1 minute' + (:offset * INTERVAL '1 second'))"
                 ),
                 {
                     "id": str(uuid.uuid4()),

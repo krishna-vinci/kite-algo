@@ -404,7 +404,7 @@ async def test_version_refuses_an_invalid_risk_policy_by_name(session_factory, m
 
         unknown = await client.post(
             f"{BASE}/{sid}/versions",
-            json={"source": "x", "risk_policy": {"allowed_structure_families": ["diagonal"]}},
+            json={"source": "x", "risk_policy": {"allowed_structure_families": ["unknown-family"]}},
         )
         assert unknown.status_code == 422
         assert "allowed_structure_families" in str(unknown.json()["detail"])

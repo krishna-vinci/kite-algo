@@ -1053,25 +1053,27 @@ class JournalRepository:
                         margin_required,
                         charges_status,
             """ if has_itemized_costs else ""
+            # PostgreSQL validates insert values before resolving a conflict.
+            # Use the schema defaults on insert and preserve omitted costs on update.
             itemized_insert_values = """
-                        :brokerage,
-                        :exchange_txn_charge,
-                        :stt,
-                        :stamp_duty,
-                        :sebi_charge,
-                        :gst,
-                        :margin_required,
-                        :charges_status,
+                        COALESCE(:brokerage, 0),
+                        COALESCE(:exchange_txn_charge, 0),
+                        COALESCE(:stt, 0),
+                        COALESCE(:stamp_duty, 0),
+                        COALESCE(:sebi_charge, 0),
+                        COALESCE(:gst, 0),
+                        COALESCE(:margin_required, 0),
+                        COALESCE(:charges_status, 'unavailable'),
             """ if has_itemized_costs else ""
             itemized_update_set = """
-                        brokerage = COALESCE(EXCLUDED.brokerage, public.journal_execution_facts.brokerage),
-                        exchange_txn_charge = COALESCE(EXCLUDED.exchange_txn_charge, public.journal_execution_facts.exchange_txn_charge),
-                        stt = COALESCE(EXCLUDED.stt, public.journal_execution_facts.stt),
-                        stamp_duty = COALESCE(EXCLUDED.stamp_duty, public.journal_execution_facts.stamp_duty),
-                        sebi_charge = COALESCE(EXCLUDED.sebi_charge, public.journal_execution_facts.sebi_charge),
-                        gst = COALESCE(EXCLUDED.gst, public.journal_execution_facts.gst),
-                        margin_required = COALESCE(EXCLUDED.margin_required, public.journal_execution_facts.margin_required),
-                        charges_status = COALESCE(EXCLUDED.charges_status, public.journal_execution_facts.charges_status),
+                        brokerage = COALESCE(:brokerage, public.journal_execution_facts.brokerage),
+                        exchange_txn_charge = COALESCE(:exchange_txn_charge, public.journal_execution_facts.exchange_txn_charge),
+                        stt = COALESCE(:stt, public.journal_execution_facts.stt),
+                        stamp_duty = COALESCE(:stamp_duty, public.journal_execution_facts.stamp_duty),
+                        sebi_charge = COALESCE(:sebi_charge, public.journal_execution_facts.sebi_charge),
+                        gst = COALESCE(:gst, public.journal_execution_facts.gst),
+                        margin_required = COALESCE(:margin_required, public.journal_execution_facts.margin_required),
+                        charges_status = COALESCE(:charges_status, public.journal_execution_facts.charges_status),
             """ if has_itemized_costs else ""
             itemized_params = {
                 "brokerage": fact.brokerage,

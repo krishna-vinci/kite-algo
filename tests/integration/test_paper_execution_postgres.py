@@ -353,7 +353,9 @@ def submit_plan(sf, *, target_quantity=10, sid=STRATEGY, account=ACCOUNT, run_id
 def admit_and_reserve(sf, plan, *, environment="paper", valid_seconds=3600, allocation=None,
                       evaluation_id="eval-1"):
     """Paper admission (P4) and the durable capacity claim it produces."""
-    service = AdmissionService(session_factory=sf)
+    service = AdmissionService(
+        session_factory=sf, market_session_provider=lambda _exchange, _now: {"open": True},
+    )
     if allocation is not None:
         service.upsert_policy(
             strategy_id=str(plan["strategy_id"]),
@@ -489,10 +491,10 @@ def test_execution_event_trail_is_insert_only(disposable_db):
 # ---------------------------------------------------------------------------
 
 
-def _prepared(sf, *, target_quantity=10):
+def _prepared(sf, *, target_quantity=10, environment="paper"):
     seed_strategy(sf)
     seed_catalog(sf)
-    seed_run_binding(sf)
+    seed_run_binding(sf, env=environment)
     _, result = submit_plan(sf, target_quantity=target_quantity)
     return result["plan"]
 
@@ -517,18 +519,18 @@ def test_refusal_of_an_expired_reservation_is_named(disposable_db, paper_env):
     assert ctx.value.reason_code == "RESERVATION_EXPIRED"
 
 
-def test_refusal_of_a_live_target_is_named_paper_only(disposable_db, paper_env):
-    plan = _prepared(disposable_db)
-    ledger, reservation = admit_and_reserve(
+def test_paper_executor_refuses_a_live_run_binding(disposable_db, paper_env):
+    plan = _prepared(disposable_db, environment="live")
+    _, reservation = admit_and_reserve(
         disposable_db, plan, environment="live", allocation=100000.0
     )
-    # The claim succeeded (live reservations exist in Phase 4); this executor
-    # refuses to act on it — live enablement is a separate authorization.
     assert reservation["status"] == "active"
     executor = build_executor(disposable_db, _paper_service(disposable_db))
     with pytest.raises(ExecutionRefusal) as ctx:
         run(executor.execute(plan, actor=OWNER))
-    assert ctx.value.reason_code == "PAPER_ONLY_EXECUTION"
+    assert ctx.value.reason_code == "ACCOUNT_SCOPE_MISMATCH"
+    assert ctx.value.detail["binding_environment"] == "live"
+    assert _scalar(disposable_db, "SELECT count(*) FROM public.paper_orders") == 0
 
 
 def test_refusal_of_a_futures_leg_is_named_at_validation(disposable_db):

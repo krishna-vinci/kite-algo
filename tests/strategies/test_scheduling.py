@@ -15,12 +15,12 @@ import json
 import os
 import unittest
 from datetime import date, datetime, timedelta, timezone
+from unittest.mock import patch
 
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from backend.strategies import market_session
 from backend.strategies.scheduling import DECISION_CLAIM_STALE_SECONDS
 from backend.workflows.repository import Base as _Base
 import backend.strategies.models  # noqa: F401  registers the hosted tables
@@ -597,6 +597,7 @@ class MarketSessionTests(SchedulingTestCase):
 
         self.assertEqual(result["fired"], ["sch-1:2026-10-01"])
 
+    @patch.dict(os.environ, {"MCX_SESSION_CLOSE": "23:30"})
     def test_the_stored_mcx_session_keeps_its_exchange_and_session_length(self):
         self.schedule(
             kind="market_session",
@@ -609,8 +610,7 @@ class MarketSessionTests(SchedulingTestCase):
         (entry,) = self.scheduler.enabled_schedules()
 
         self.assertEqual(entry["exchange"], "MCX")
-        # The MCX close moves with US daylight saving.
-        self.assertEqual(entry["session_job_duration_s"], market_session.session_job_duration_s("MCX"))
+        self.assertEqual(entry["session_job_duration_s"], 14 * 3600 + 30 * 60 + 300)
 
     def test_a_session_schedule_without_an_exchange_keeps_the_nse_clock(self):
         self.schedule(

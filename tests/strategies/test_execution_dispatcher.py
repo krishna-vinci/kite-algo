@@ -89,7 +89,7 @@ class StubService:
 
 
 def _run(dispatcher):
-    return asyncio.get_event_loop().run_until_complete(dispatcher.poll_once())
+    return asyncio.run(dispatcher.poll_once())
 
 
 def test_only_an_explicit_falsy_setting_disables_dispatch():
@@ -177,7 +177,7 @@ def test_run_forever_stops_on_cancellation():
             pass
         return dispatcher.health()
 
-    health = asyncio.get_event_loop().run_until_complete(_main())
+    health = asyncio.run(_main())
     assert health["state"] == "stopped"
 
 
@@ -204,7 +204,7 @@ def test_notify_work_ready_wakes_the_idle_loop():
             except asyncio.CancelledError:
                 pass
 
-    asyncio.get_event_loop().run_until_complete(_main())
+    asyncio.run(_main())
     assert sum(call[0] == "claim" for call in service.calls) == 2
     assert service.calls[-1] == ("claim", dispatcher.limit)
 
@@ -255,7 +255,7 @@ def test_the_dispatcher_is_started_and_stopped_by_the_app_lifecycle(monkeypatch)
             await stop_hosted_execution_dispatcher(app)
             return health, task
 
-        health, task = asyncio.get_event_loop().run_until_complete(_run())
+        health, task = asyncio.run(_run())
         assert app.state.hosted_execution_dispatcher_task is None
         assert task.done()
         assert health["enabled"] is True
@@ -278,7 +278,7 @@ def test_the_dispatch_switch_is_honoured_at_startup(monkeypatch):
     monkeypatch.setenv(DISPATCH_ENABLED_ENV, "false")
     try:
         ensure_governed_execution_state(app)
-        task = asyncio.get_event_loop().run_until_complete(
+        task = asyncio.run(
             start_hosted_execution_dispatcher(app)
         )
         assert task is None

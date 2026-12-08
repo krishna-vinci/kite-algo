@@ -73,6 +73,6 @@ async def reconcile_control_plane(
     corr_id: str = Depends(get_correlation_id),
 ):
     require_app_user(request)
-    from backend.broker_api.orders import reconcile_realtime_positions
+    from backend.broker_api.orders.routes import reconcile_realtime_positions
 
     return await reconcile_realtime_positions(request, kite=kite, db=db, corr_id=corr_id)

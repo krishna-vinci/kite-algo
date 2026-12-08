@@ -193,9 +193,9 @@ class PaperExecutorTests(unittest.IsolatedAsyncioTestCase):
             market_data_runtime=self.market_runtime,
             default_starting_balance=Decimal("100000.00"),
         )
-        self.to_thread_patch = patch("paper_runtime.service.asyncio.to_thread", new=_inline_to_thread)
+        self.to_thread_patch = patch("backend.paper_runtime.service.asyncio.to_thread", new=_inline_to_thread)
         self.to_thread_patch.start()
-        self.publish_patch = patch("paper_runtime.service.publish_event", autospec=True)
+        self.publish_patch = patch("backend.paper_runtime.service.publish_event", autospec=True)
         self.publish_patch.start()
 
     async def asyncTearDown(self):
@@ -417,7 +417,7 @@ class PaperExecutorTests(unittest.IsolatedAsyncioTestCase):
             default_starting_balance=Decimal("100000.00"),
         )
 
-        with patch("paper_runtime.service.LTP_FALLBACK_TIMEOUT_SECONDS", 0.01):
+        with patch("backend.paper_runtime.service.LTP_FALLBACK_TIMEOUT_SECONDS", 0.01):
             result = await service.place_order(
                 account_scope="kite:test-paper",
                 order_payload={

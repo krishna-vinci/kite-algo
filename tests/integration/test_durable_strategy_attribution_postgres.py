@@ -23,7 +23,7 @@ import asyncio
 import os
 import threading
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import psycopg2  # real psycopg2 must be imported BEFORE the stubs
 import pytest

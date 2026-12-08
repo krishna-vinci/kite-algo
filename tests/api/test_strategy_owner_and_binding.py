@@ -433,7 +433,7 @@ class _OwnerApiHarness(unittest.IsolatedAsyncioTestCase):
                 """
                 CREATE TABLE public.paper_trades (
                     account_scope TEXT NOT NULL, trade_id TEXT NOT NULL, order_id TEXT NOT NULL,
-                    transaction_type TEXT, quantity INTEGER, trade_timestamp TEXT,
+                    transaction_type TEXT, quantity INTEGER, price REAL, trade_timestamp TEXT,
                     PRIMARY KEY (account_scope, trade_id)
                 )
                 """
@@ -1599,7 +1599,7 @@ class AdmissionOwnerApiTests(_ProposalApiHarness):
     """Task 5 (G9+G10+G6): owner surfaces, read-only previews, workers refused."""
 
     async def _submitted(self):
-        """A validated live plan plus its ids, reached through the worker route."""
+        """A validated paper plan plus its ids, reached through the worker route."""
         client = self._client()
         try:
             sid = (await self._create(client))["strategy_id"]
@@ -1627,12 +1627,12 @@ class AdmissionOwnerApiTests(_ProposalApiHarness):
         repo, _ = self._worker_repo()
         client = self._proposal_client(repo=repo)
         try:
-            # No policy yet: the preview reports the named refusal.
+            # A paper plan can be admitted without a live allocation policy.
             preview = await client.post(f"{BASE}/{sid}/plans/{plan_id}/admission")
             self.assertEqual(preview.status_code, 200, preview.text)
             body = preview.json()
-            self.assertFalse(body["admitted"])
-            self.assertEqual(body["rejection_reason"], "ADMISSION_POLICY_MISSING")
+            self.assertTrue(body["admitted"], preview.text)
+            self.assertIsNone(body["rejection_reason"])
 
             # A preview is NOT a reservation: nothing was written.
             with self.factory() as session:
@@ -1659,7 +1659,7 @@ class AdmissionOwnerApiTests(_ProposalApiHarness):
         finally:
             self._stop_patches()
 
-    async def test_reserve_then_approve_then_revoke(self):
+    async def test_reserve_is_idempotent_and_paper_approval_is_exempt(self):
         sid, plan_id = await self._submitted()
         repo, _ = self._worker_repo()
         client = self._proposal_client(repo=repo)
@@ -1677,34 +1677,19 @@ class AdmissionOwnerApiTests(_ProposalApiHarness):
             listed = await client.get(f"{BASE}/{sid}/reservations")
             self.assertEqual(len(listed.json()["reservations"]), 1)
 
-            approved = await client.post(
+            approval = await client.post(
                 f"{BASE}/{sid}/plans/{plan_id}/approval",
                 json={"reservation_id": reservation["reservation_id"], "validity_seconds": 600},
             )
-            self.assertEqual(approved.status_code, 200, approved.text)
-            approval = approved.json()
-            self.assertTrue(approval["structural_validity"]["valid"], approval["structural_validity"])
-
-            # A duplicate approval with identical pins adds nothing.
-            duplicate = await client.post(
-                f"{BASE}/{sid}/plans/{plan_id}/approval",
-                json={"reservation_id": reservation["reservation_id"]},
-            )
-            self.assertEqual(duplicate.status_code, 409)
-            self.assertEqual(
-                duplicate.json()["detail"]["rejection_reason"], "APPROVAL_ALREADY_ACTIVE"
-            )
+            self.assertEqual(approval.status_code, 409, approval.text)
+            self.assertEqual(approval.json()["detail"]["rejection_reason"], "APPROVAL_NOT_REQUIRED")
 
             history = await client.get(f"{BASE}/{sid}/approvals")
-            self.assertEqual(len(history.json()["approvals"]), 1)
-
-            revoked = await client.post(f"{BASE}/{sid}/plans/{plan_id}/approval/revoke")
-            self.assertEqual(revoked.status_code, 200, revoked.text)
-            self.assertEqual(revoked.json()["status"], "revoked")
+            self.assertEqual(history.json()["approvals"], [])
         finally:
             self._stop_patches()
 
-    async def test_reserve_refuses_when_capacity_is_committed(self):
+    async def test_reserve_refuses_a_plan_that_exceeds_its_allocation(self):
         sid, plan_id = await self._submitted()
         repo, _ = self._worker_repo()
         client = self._proposal_client(repo=repo)
@@ -1713,7 +1698,9 @@ class AdmissionOwnerApiTests(_ProposalApiHarness):
             await client.put(f"{BASE}/{sid}/admission-policy", json={"allocation_inr": 1.0})
             refused = await client.post(f"{BASE}/{sid}/plans/{plan_id}/reserve")
             self.assertEqual(refused.status_code, 409)
-            self.assertEqual(refused.json()["detail"]["rejection_reason"], "ALLOCATION_EXCEEDED")
+            detail = refused.json()["detail"]
+            self.assertEqual(detail["rejection_reason"], "ADMISSION_REFUSED")
+            self.assertEqual(detail["admission"]["rejection_reason"], "ALLOCATION_EXCEEDED")
         finally:
             self._stop_patches()
 
@@ -2761,15 +2748,16 @@ class ExecutionOwnerApiTests(_ProposalApiHarness):
         finally:
             self._stop_patches()
 
-    async def test_execute_of_a_live_reservation_refuses_paper_only(self):
-        repo, sid, plan_id = await self._admitted_plan(environment="live")
+    async def test_a_paper_plan_cannot_reserve_capacity_in_live(self):
+        repo, sid, plan_id = await self._admitted_plan()
         client = self._proposal_client(repo=repo)
         try:
-            refused = await client.post(f"{BASE}/{sid}/plans/{plan_id}/execute")
+            refused = await client.post(f"{BASE}/{sid}/plans/{plan_id}/reserve?execution_environment=live")
             self.assertEqual(refused.status_code, 409, refused.text)
-            self.assertEqual(
-                refused.json()["detail"]["rejection_reason"], "PAPER_ONLY_EXECUTION"
-            )
+            detail = refused.json()["detail"]
+            self.assertEqual(detail["rejection_reason"], "PLAN_ENVIRONMENT_MISMATCH")
+            self.assertEqual(detail["bound_environment"], "paper")
+            self.assertEqual(detail["requested_environment"], "live")
         finally:
             self._stop_patches()
 

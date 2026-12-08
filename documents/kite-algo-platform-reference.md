@@ -291,6 +291,8 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   - Phase 0 (`15ab018`) **restored the read-only ones** under `/api`: orders, trades, positions, margins, charges,
     trigger range, realtime positions (initialize, realtime, stream, reconcile), order-runtime status, GTT reads and
     order-event reads. `tests/broker_api/test_orders_routes.py` checks which routes are on.
+  - The control-plane reconcile route delegates to the realtime position handler
+    (`backend/api/routers/control.py`, `backend/broker_api/orders/routes.py`).
   - The **write** routes stay **unregistered by owner decision**: place, modify, cancel, basket, convert, GTT writes,
     process-now, ws enable/disable and postback. Hosted trading goes through the governed pipeline.
 - **Order updates** arrive over the websocket through `market:order_updates`. Live orders flow internally through
@@ -665,6 +667,8 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   (`attribution_models.py:211-226`). It is **not per run** and carries **no P&L**.
 - **Account truth.** Account ingestion records trade facts. Manual residuals derive from unlinked
   fills and audited adjustments (`backend/strategies/account_truth.py`).
+- **Execution attribution** preserves the run-provided strategy name and family when merging
+  order metadata (`backend/algo_runtime/execution_attribution.py`).
 - **Per-run P&L** exists only for paper display (`paper_runtime/run_state.py`).
 - **Strategy realized P&L** is derived on demand for the daily-loss controls
   (`backend/strategies/daily_loss.py`): today's attributed fills folded at average cost. It is not stored on the
@@ -852,8 +856,8 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   trading days. An episode closes at the fill that brings the net quantity to zero. The existing maintenance
   cycle repairs projected episodes from the fill ledger, including timestamps and prior splits. Empty superseded
   episodes retain their IDs and notes. Live ownership uses the same order links and run bindings as the owner
-  trade view, and the Journal retains its existing charge calculation
-  (`backend/journaling/{live_projector,runtime}.py`, `backend/journaling/repositories/episodes.py`).
+  trade view. A partial itemized fee update preserves previously recorded charges for omitted fields
+  (`backend/journaling/{live_projector,runtime}.py`, `backend/journaling/repositories/{episodes,legacy_repository}.py`).
   Execution-request decisions and protection exits are attached to their originating runs
   (`backend/strategies/journal_bridge.py`). Journal rules are not enforced by admission (they carry no
   machine-checkable condition).

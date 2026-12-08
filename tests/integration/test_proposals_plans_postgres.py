@@ -735,6 +735,11 @@ class TestTargetWeightsPlan(_PgTestCase):
             },
         )
         seed_strategy(sf, sid="stg-W")
+        from backend.strategies.admission import AdmissionService
+
+        AdmissionService(session_factory=sf).upsert_policy(
+            strategy_id="stg-W", account_id="kite:A", allocation_inr=100_000, updated_by="app:o",
+        )
 
     def _submit(self, sf, *, generation=G1):
         return ProposalStore(session_factory=sf).submit(
