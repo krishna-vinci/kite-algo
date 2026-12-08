@@ -1814,6 +1814,8 @@ class LivePlanAdapter:
         step_specs: Optional[Sequence[Any]] = None,
         sequence: Any = None,
         quote_reader: Any = None,
+        mis_reduction: Optional[int] = None,
+        mis_clock: Optional[Callable[[], datetime]] = None,
     ) -> LiveSubmission:
         """Validate every control, materialize the durable parent, dispatch the ready steps.
 
@@ -1856,6 +1858,8 @@ class LivePlanAdapter:
             # needs its run approval and an active reservation.
             self._check_owner_flatten_reduction(plan, evaluation_authority)
             reservation = None
+        elif mis_reduction is not None:
+            reservation = None
         else:
             self._check_approval(plan)
             reservation = self._check_reservation(plan)
@@ -1895,6 +1899,18 @@ class LivePlanAdapter:
                 item if isinstance(item, StepSpec) else StepSpec.from_dict(dict(item))
                 for item in step_specs
             ]
+        if mis_reduction is not None:
+            from .mis_policy import single_mis_leg
+
+            if (
+                single_mis_leg(plan) is None
+                or len(specs) != 1
+                or specs[0].increases_exposure
+                or (specs[0].quantity and (
+                    specs[0].delta * mis_reduction <= 0 or specs[0].quantity > abs(mis_reduction)
+                ))
+            ):
+                raise LiveRefusal("LIVE_MIS_REDUCTION_CHANGED", {"plan_id": plan_id})
         if not specs:
             raise LiveRefusal("LIVE_PLAN_COMPOSITION_EMPTY", {"plan_id": plan_id})
         # Per-leg capacity accounting: the reservation must cover EVERY
@@ -1921,6 +1937,22 @@ class LivePlanAdapter:
         account_id = str(plan.get("account_id") or "")
         strategy_id = str(plan.get("strategy_id") or "")
         from .live_sequence import LANE_OPTION_STRUCTURE, RULE_IMMEDIATE
+
+        mis_entry = next((spec for spec in specs if mis_clock and spec.quantity and spec.increases_exposure), None)
+
+        def check_mis_cutoff() -> None:
+            from .mis_policy import entry_cutoff
+
+            exchange = mis_entry.broker_exchange or mis_entry.exchange
+            cutoff = entry_cutoff(exchange, mis_clock())
+            if cutoff:
+                raise OrderNotSent(409, {"code": "MIS_ENTRY_CUTOFF_PASSED", "exchange": exchange, "cutoff": cutoff})
+
+        if mis_entry is not None:
+            try:
+                check_mis_cutoff()
+            except OrderNotSent as exc:
+                raise LiveRefusal("MIS_ENTRY_CUTOFF_PASSED", exc.detail) from exc
 
         if resolved_lane == LANE_OPTION_STRUCTURE and any(int(spec.quantity) for spec in specs):
             # The durable RUN must never read as "created" while orders are in
@@ -1958,7 +1990,7 @@ class LivePlanAdapter:
             # Re-read the exposure-increasing authority and the evaluation
             # authority INSIDE the claim transaction: a revocation or expiry
             # between validation and dispatch must roll the whole parent back.
-            self._recheck_at_dispatch(plan, evaluation_authority, binding)
+            self._recheck_at_dispatch(plan, evaluation_authority, binding, reduce_only=mis_reduction is not None)
             claim_session.commit()
         except LiveRefusal:
             claim_session.rollback()
@@ -1991,6 +2023,7 @@ class LivePlanAdapter:
                 session_id=session_id,
                 quote=quote if len(specs) == 1 else None,
                 quote_reader=quote_reader,
+                send_guard=check_mis_cutoff if mis_entry is spec else None,
             )
         return self._submission_view(plan_id, specs)
 
@@ -2174,6 +2207,7 @@ class LivePlanAdapter:
         authority: Optional[Mapping[str, Any]] = None,
         released_by: Optional[str] = None,
         extra_evidence: Optional[Mapping[str, Any]] = None,
+        send_guard: Optional[Callable[[], None]] = None,
     ) -> Dict[str, Any]:
         """Send ONE already-claimed step through the existing intent handler.
 
@@ -2182,8 +2216,7 @@ class LivePlanAdapter:
         capacity retained, NEVER auto-repeated), and only an explicit authoritative
         refusal resolves the known-unfilled residual.
         """
-        from .live_sequence import RULE_MIS_SQUAREOFF
-        from .live_sequence import RULE_ROLL_CLOSE_RELEASED
+        from .live_sequence import LANE_MIS, RULE_IMMEDIATE, RULE_MIS_SQUAREOFF, RULE_ROLL_CLOSE_RELEASED
 
         plan_id = str(plan.get("plan_id") or "")
         step_no = int(spec.step_no)
@@ -2208,6 +2241,7 @@ class LivePlanAdapter:
         delta.setdefault("lot_size", int(spec.lot_size))
         quantity = abs(int(spec.quantity))
         side = str(spec.side)
+        immediate_mis = spec.lane == LANE_MIS and spec.release_rule == RULE_IMMEDIATE
         release_evidence: Dict[str, Any] = {}
         if released_by:
             release_evidence["released_by"] = str(released_by)
@@ -2308,6 +2342,7 @@ class LivePlanAdapter:
                         "plan_id": plan_id,
                         "step_no": step_no,
                         "strategy_id": strategy_id,
+                        **({"mis_target_quantity": spec.target_quantity} if immediate_mis and not spec.increases_exposure else {}),
                     },
                 },
             },
@@ -2332,6 +2367,7 @@ class LivePlanAdapter:
         try:
             result = await self.intent_handler.handle(intent, context={
                 "plan_id": plan_id, "increases_exposure": bool(spec.increases_exposure), "on_claim": on_claim,
+                **({"send_guard": send_guard} if send_guard is not None else {}),
             })
         except Exception as exc:  # noqa: BLE001 - transport uncertainty is not a retry
             not_sent = isinstance(exc, OrderNotSent)
@@ -2341,6 +2377,11 @@ class LivePlanAdapter:
                 stored = await asyncio.to_thread(self.submissions.get, plan_id=plan_id, step_no=step_no)
                 return dict(stored or {})
             if not_sent or getattr(exc, "definite_rejection", False):
+                refusal = {}
+                if not_sent:
+                    refusal["not_sent"] = True
+                    if immediate_mis:
+                        refusal["refusal_code"] = exc.detail.get("code") if isinstance(exc.detail, dict) else exc.detail
                 self.barrier.record_work_event(
                     account_id=account_id,
                     strategy_id=strategy_id,
@@ -2357,7 +2398,7 @@ class LivePlanAdapter:
                         "delta": delta,
                         "error": str(exc),
                         "broker_rejection": not not_sent,
-                        **({"not_sent": True} if not_sent else {}),
+                        **refusal,
                         **release_evidence,
                         **({"execution_order": execution_order} if execution_order else {}),
                     },
@@ -3490,6 +3531,8 @@ class LivePlanAdapter:
         plan: Mapping[str, Any],
         evaluation_authority: Mapping[str, Any],
         binding: Mapping[str, Any],
+        *,
+        reduce_only: bool = False,
     ) -> None:
         """Every exposure-increasing control is re-read at the moment of dispatch.
 
@@ -3499,7 +3542,7 @@ class LivePlanAdapter:
         adapter cannot verify it and says so instead of implying a check.
         """
         owner_flatten = self._is_owner_flatten_authority(evaluation_authority)
-        if not owner_flatten:
+        if not owner_flatten and not reduce_only:
             self._check_approval(plan)
             self._check_reservation(plan)
         if self.authority_reader is None:
@@ -3592,7 +3635,7 @@ class LivePlanAdapter:
             "lane": str(getattr(spec, "lane", "") or ""),
             "event": self._STEP_EVENT.get(state, "submitted"),
             "state": state,
-            "refusal_reason": self._STEP_REASON.get(state),
+            "refusal_reason": detail.get("refusal_code") or self._STEP_REASON.get(state),
             "broker_order_ids": [str(value) for value in (stored.get("broker_order_ids") or [])],
             "depends_on": [int(value) for value in (getattr(spec, "depends_on", ()) or ())],
             "withheld": state == "withheld",

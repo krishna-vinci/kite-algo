@@ -21,6 +21,7 @@ already means.
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Mapping, Optional
 
 from backend.strategies.compiler.base import ValidationRefusal
@@ -30,6 +31,26 @@ MIS_PRODUCT = "MIS"
 
 #: A refusal that ends the evaluation (Phase 3 semantics).
 MIS_OVERNIGHT_REFUSED = "MIS_OVERNIGHT_REFUSED"
+
+
+def single_mis_leg(plan: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
+    """The signed target of a single-instrument MIS plan."""
+    resolved = plan.get("resolved_plan") or {}
+    legs = resolved.get("legs") or []
+    if resolved.get("target_kind") != "single_instrument" or len(legs) != 1:
+        return None
+    leg = legs[0]
+    return leg if leg.get("product") == MIS_PRODUCT and leg.get("signed_quantity") is not None else None
+
+
+def entry_cutoff(exchange: str, now: datetime) -> Optional[str]:
+    """Return the reached MIS square-off time in local exchange time."""
+    from backend.api.services.protection import _parse_schedule_datetime
+    from backend.strategies.mis_squareoff import scheduled_time_for
+
+    scheduled = scheduled_time_for(exchange, MIS_PRODUCT)
+    due = _parse_schedule_datetime(scheduled, now=now)
+    return scheduled if due is not None and now >= due else None
 
 
 def _as_hold_days(value: Any) -> Optional[int]:

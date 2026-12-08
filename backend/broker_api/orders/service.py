@@ -409,15 +409,35 @@ class OrdersService:
                 send_order = lambda: kite.place_order(
                     variety=variety_value, **params
                 )
+
+            strategy_mis_exit = (
+                purpose == "other" and priority == "reduction"
+                and admission.is_strategy_mis_exit(getattr(req.product, "value", req.product), claim_source)
+            )
+
             def guarded_send():
-                send_guard()
+                if send_guard is not None:
+                    send_guard()
+                if strategy_mis_exit:
+                    from backend.strategies.mis_squareoff import check_live_exit_size
+
+                    check_live_exit_size(
+                        SessionLocal,
+                        account_id=account_id,
+                        run_id=str(attribution.strategy_run_id) if attribution else "",
+                        exchange=req.exchange.value,
+                        symbol=req.tradingsymbol,
+                        signed_quantity=req.quantity if req.transaction_type.value == "BUY" else -req.quantity,
+                        require_binding=claim_source == "hosted_adapter",
+                        target_quantity=attribution.metadata.get("mis_target_quantity") if attribution else None,
+                    )
                 return send_order()
 
             try:
                 broker_reply = await run_kite_write_action(
                     "place_order",
                     corr_id,
-                    guarded_send if send_guard is not None else send_order,
+                    guarded_send if strategy_mis_exit or send_guard is not None else send_order,
                     meta=log_ctx,
                     priority=priority,
                     deadline=claim_deadline,

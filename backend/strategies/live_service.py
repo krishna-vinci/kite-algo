@@ -47,6 +47,7 @@ from backend.strategies.plan_pipeline import (
 )
 from backend.strategies.live_settings import hosted_live_disabled_detail, hosted_live_enabled
 from backend.strategies.live_sequence import (
+    LANE_MIS,
     BLOCKER_HEDGE_NOT_FILLED,
     BLOCKER_HEDGE_SHORT_NOT_CLOSED,
     BLOCKER_OPTION_ROLL_NOT_PROVEN,
@@ -222,7 +223,9 @@ class LivePlanExecutor:
 
     # ------------------------------------------------------------------ entry
 
-    async def execute(self, plan: Mapping[str, Any], *, actor: str) -> Dict[str, Any]:
+    async def execute(
+        self, plan: Mapping[str, Any], *, actor: str, mis_reduction: Optional[int] = None
+    ) -> Dict[str, Any]:
         plan_id = str(plan.get("plan_id") or "")
         plan_kind = str(plan.get("plan_kind") or "")
         reservation = self.ledger.for_plan(plan_id)
@@ -254,7 +257,7 @@ class LivePlanExecutor:
                     "LIVE_PLAN_COMPOSITION_EMPTY", {"plan_id": plan_id}
                 )
             lane = lane_for_plan(plan)
-            increasing = any(self._increases_exposure(dict(leg)) for leg in legs)
+            increasing = mis_reduction is None and any(self._increases_exposure(dict(leg)) for leg in legs)
             # The C2 per-lane allowlist, checked at ADMISSION: a lane that this
             # deployment has not opened cannot take NEW exposure. A plan whose
             # frozen legs only reduce is still admitted, so closing a lane never
@@ -270,7 +273,7 @@ class LivePlanExecutor:
                 ready, detail = await trading_readiness.entry_gate()
                 if not ready:
                     raise ExecutionRefusal("LIVE_ENTRY_NOT_READY", detail)
-            if increasing or reservation is not None:
+            if increasing or (mis_reduction is None and reservation is not None):
                 self._reservation_preconditions(reservation)
         except ExecutionRefusal as exc:
             self._record_refusal(
@@ -336,6 +339,8 @@ class LivePlanExecutor:
                 lane=lane,
                 sequence=self.sequence,
                 quote_reader=quote_reader,
+                **({"mis_reduction": mis_reduction} if mis_reduction is not None else {}),
+                **({"mis_clock": self._session_clock} if lane == LANE_MIS else {}),
             )
         except ExecutionRefusal as exc:
             self._record_refusal(
@@ -991,7 +996,7 @@ class LivePlanExecutor:
         parent: Optional[Mapping[str, Any]] = None,
     ) -> tuple[bool, str, Dict[str, Any]]:
         """The lane's own release rule. Portfolio/roll dependencies live in
-        ``depends_on``; MIS additionally owns the platform's square-off clock, a
+        ``depends_on``; legacy MIS steps use the platform's square-off clock, a
         roll close owns its replacement-fill proof and a structure hedge owns its
         proven short closure."""
         rule = str(getattr(spec, "release_rule", ""))

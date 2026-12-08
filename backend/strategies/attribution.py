@@ -505,7 +505,9 @@ class SqlAttributionStore:
 
     # ------------------------------------------------------- strategy closure
 
-    def run_binding(self, *, strategy_run_id: str, db: Optional[Any] = None) -> Optional[Dict[str, str]]:
+    def run_binding(
+        self, *, strategy_run_id: str, db: Optional[Any] = None, strict: bool = False
+    ) -> Optional[Dict[str, str]]:
         """The run's trusted binding, or ``None`` when the run is unbound.
 
         ``None`` is the legacy signal: an unbound run keeps run-scoped behavior
@@ -520,6 +522,8 @@ class SqlAttributionStore:
                 )
             ).scalar_one_or_none()
         except SQLAlchemyError:
+            if strict:
+                raise
             # A database predating the binding table behaves as unbound.
             return None
         finally:

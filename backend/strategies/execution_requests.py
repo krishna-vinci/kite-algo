@@ -46,6 +46,7 @@ from backend.strategies.models import (
     HostedStrategy,
     StrategyJob,
 )
+from backend.strategies.mis_policy import single_mis_leg
 from backend.strategies.plan_pipeline import PlanExecutionPipeline, PipelineRefusal
 from backend.platform.owner_alerts import alert_owner_nowait
 
@@ -55,6 +56,7 @@ ATTEMPT_AUTHORITY_STATUSES = ("starting", "running")
 
 #: Request states from which the dispatcher may claim work.
 DISPATCHABLE_STATUSES = ("queued",)
+MIS_REDUCTION_DECISION = "mis_reduction"
 
 #: Request states that can have dispatched a plan's work. A dependent release is
 #: bound to the request that started the plan, whatever the strategy's mode says
@@ -513,6 +515,7 @@ class ExecutionRequestService:
                 execution_environment=environment,
                 session=session,
             )
+            reduction = self._mis_reduction(plan) if environment == "live" else {}
             if structure_refusal is not None:
                 decision.update(
                     {
@@ -525,6 +528,14 @@ class ExecutionRequestService:
                         },
                     }
                 )
+            elif reduction:
+                decision.update(reduction)
+                if decision["status"] == "queued":
+                    decision.update(
+                        decision_kind=MIS_REDUCTION_DECISION,
+                        decision_actor=str(job.token_id or ""),
+                        decision_at=moment,
+                    )
             elif mode == "autonomous":
                 evaluation = self.authorization.evaluate(
                     strategy_id=strategy_id,
@@ -868,6 +879,22 @@ class ExecutionRequestService:
             session.commit()
         return [row for row in claimed if row is not None]
 
+    def _mis_reduction(self, plan: Mapping[str, Any]) -> Dict[str, Any]:
+        leg = single_mis_leg(plan)
+        if leg is None:
+            return {}
+        from backend.strategies.execution import PaperPlanExecutor
+        from backend.strategies.live_readers import LiveEvidenceUnavailable, attributed_position_reader
+
+        try:
+            current = attributed_position_reader(self.session_factory)(plan=plan, leg=leg)
+        except LiveEvidenceUnavailable as exc:
+            return {"status": "refused", "refusal_code": exc.reason_code, "refusal_detail": exc.detail}
+        target = int(leg["signed_quantity"])
+        if (current != target or target == 0) and not PaperPlanExecutor._opens_or_grows_exposure(target, current):
+            return {"status": "queued", "decision_evidence": {"signed_delta": target - current}}
+        return {}
+
     def _claim_one(
         self, session: Any, row: HostedExecutionRequest, moment: datetime
     ) -> Optional[Dict[str, Any]]:
@@ -906,7 +933,8 @@ class ExecutionRequestService:
             )
             return None
 
-        if str(row.authorization_mode) == "autonomous":
+        reduce_only = row.decision_kind == MIS_REDUCTION_DECISION
+        if not reduce_only and str(row.authorization_mode) == "autonomous":
             evaluation = self.authorization.evaluate(
                 strategy_id=strategy_id,
                 mode=current_mode,
@@ -934,7 +962,7 @@ class ExecutionRequestService:
                     moment,
                 )
                 return None
-        elif row.decision_kind != "manual":
+        elif not reduce_only and row.decision_kind != "manual":
             self._refuse_claim(
                 session,
                 row,
@@ -986,7 +1014,9 @@ class ExecutionRequestService:
         step_states = [str(step.get("state") or "") for step in steps]
         outcome_state = status or (step_states[0] if step_states else "submitted")
         if status == "rejected" or (step_states and set(step_states) == {"rejected"}):
-            return {"status": "refused", "refusal_code": "ORDER_REJECTED", "outcome_state": "rejected"}
+            detail = (steps[0].get("detail") or {}) if len(steps) == 1 else {}
+            reason = detail.get("refusal_code")
+            return {"status": "refused", "refusal_code": reason or "ORDER_REJECTED", "outcome_state": "rejected"}
         if status == "no_op" or (step_states and set(step_states) == {"no_op"}):
             return {"status": "refused", "refusal_code": "NO_OP", "outcome_state": "no_op"}
         if status in ("uncertain",) or "uncertain" in step_states:
@@ -1062,7 +1092,7 @@ class ExecutionRequestService:
                         "stage": "dispatch_boundary",
                     },
                 }
-            if str(row.authorization_mode) == "autonomous":
+            if str(row.authorization_mode) == "autonomous" and row.decision_kind != MIS_REDUCTION_DECISION:
                 evaluation = self.authorization.evaluate(
                     strategy_id=str(row.strategy_id),
                     mode=current_mode,
@@ -1135,42 +1165,45 @@ class ExecutionRequestService:
         environment = str(row["execution_environment"])
         actor = self._dispatch_actor(row)
         detail: Dict[str, Any] = {"environment": environment}
+        reduce_only = row["decision_kind"] == MIS_REDUCTION_DECISION
+        reservation = approval = None
         try:
-            reservation = self.pipeline.reservation_for_plan(str(row["plan_id"]))
-            if reservation is None or str(reservation.get("status")) not in (
-                "active",
-                "renewed",
-            ):
-                reservation = self.pipeline.reserve(
-                    plan, environment=environment, actor=actor
+            if not reduce_only:
+                reservation = self.pipeline.reservation_for_plan(str(row["plan_id"]))
+                if reservation is None or str(reservation.get("status")) not in (
+                    "active",
+                    "renewed",
+                ):
+                    reservation = self.pipeline.reserve(
+                        plan, environment=environment, actor=actor
+                    )
+                approval = self.pipeline.approve(
+                    plan,
+                    actor=actor,
+                    reservation_id=str(reservation["reservation_id"]),
+                    environment=environment,
+                    actor_kind="automatic" if str(row["authorization_mode"]) == "autonomous" else "manual",
+                    # S3: the approval is bound to the immutable version identity the
+                    # REQUEST pinned, so a version, source or policy change after the
+                    # request is a named refusal at release rather than a silent
+                    # re-interpretation of what the owner authorised.
+                    version_binding={
+                        "strategy_version_id": str(row["version_id"]),
+                        "version_number": row["version_number"],
+                        "source_sha256": str(row["source_sha256"]),
+                        "policy_hash": str(row["policy_hash"]),
+                    },
+                    evidence={
+                        "authorization_mode": str(row["authorization_mode"]),
+                        "grant_id": row["grant_id"],
+                        "execution_request_id": str(row["request_id"]),
+                        "execution_environment": environment,
+                        "policy_hash": str(row["policy_hash"]),
+                        "plan_id": str(row["plan_id"]),
+                        "plan_hash": str(row["plan_hash"]),
+                    },
+                    reuse_existing=True,
                 )
-            approval = self.pipeline.approve(
-                plan,
-                actor=actor,
-                reservation_id=str(reservation["reservation_id"]),
-                environment=environment,
-                actor_kind="automatic" if str(row["authorization_mode"]) == "autonomous" else "manual",
-                # S3: the approval is bound to the immutable version identity the
-                # REQUEST pinned, so a version, source or policy change after the
-                # request is a named refusal at release rather than a silent
-                # re-interpretation of what the owner authorised.
-                version_binding={
-                    "strategy_version_id": str(row["version_id"]),
-                    "version_number": row["version_number"],
-                    "source_sha256": str(row["source_sha256"]),
-                    "policy_hash": str(row["policy_hash"]),
-                },
-                evidence={
-                    "authorization_mode": str(row["authorization_mode"]),
-                    "grant_id": row["grant_id"],
-                    "execution_request_id": str(row["request_id"]),
-                    "execution_environment": environment,
-                    "policy_hash": str(row["policy_hash"]),
-                    "plan_id": str(row["plan_id"]),
-                    "plan_hash": str(row["plan_hash"]),
-                },
-                reuse_existing=True,
-            )
         except PipelineRefusal as exc:
             return self.finish(
                 str(request_id),
@@ -1193,10 +1226,14 @@ class ExecutionRequestService:
                 now=moment,
             )
 
-        detail["reservation_id"] = str(reservation["reservation_id"])
+        detail["reservation_id"] = str(reservation["reservation_id"]) if reservation else None
         detail["approval_id"] = str((approval or {}).get("approval_id") or "") or None
         try:
-            result = await self.pipeline.execute(plan, actor=actor)
+            result = await self.pipeline.execute(
+                plan,
+                actor=actor,
+                **({"mis_reduction": int(row["decision_evidence"]["signed_delta"])} if reduce_only else {}),
+            )
         except PipelineRefusal as exc:
             return self.finish(
                 str(request_id),
@@ -1713,7 +1750,7 @@ class ExecutionRequestService:
 
     def _dispatch_actor(self, row: Mapping[str, Any]) -> str:
         """Who the pipeline records as the acting authority, never invented."""
-        if str(row.get("authorization_mode")) == "autonomous":
+        if str(row.get("authorization_mode")) == "autonomous" and row.get("decision_kind") != MIS_REDUCTION_DECISION:
             grant = self.authorization.get_grant(str(row.get("grant_id") or ""))
             if grant is not None:
                 return str(grant.get("issued_by") or row.get("decision_actor") or "")
