@@ -1657,17 +1657,6 @@ class SqlAlchemyStrategyRepository:
         finally:
             session.close()
 
-    def assert_replacement_allowed(self, owner_id: str, strategy_id: str) -> None:
-        """Refuse a replacement attempt while recovery is unreconciled.
-
-        ``create_job`` enforces this in its own transaction; this helper exists
-        for callers that only want the check (and for tests).
-        """
-        if self.has_unreconciled_recovery(owner_id, strategy_id):
-            raise StrategyFenceError(
-                "a previous attempt is in recovery_required; reconcile it before "
-                "starting a new attempt"
-            )
 
     # -- schedules (stored only; not exposed by this slice) -----------------
 

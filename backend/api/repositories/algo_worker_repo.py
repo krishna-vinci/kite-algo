@@ -7,17 +7,16 @@ import hmac
 import os
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from backend.algo_runtime.account_scope import parse_account_scope
-from backend.broker_api.core.redis_events import publish_event
 from backend.broker_api.timeline.worker_timeline import worker_timeline_store
 from backend.app.database import SessionLocal
-from backend.shared.serialization import _hash_token, _json_dumps, _json_loads, _row_mapping, _to_float, _to_int, _utcnow
+from backend.shared.serialization import _hash_token, _json_dumps, _json_loads, _row_mapping, _to_int, _utcnow
 
 if TYPE_CHECKING:  # pragma: no cover
     from backend.strategies.attribution import RunBindingInput
@@ -640,45 +639,6 @@ class SqlAlchemyAlgoWorkerRepository:
         finally:
             db.close()
 
-    def _create_run_sync(self, token: WorkerToken, payload: WorkerRunCreateRequest, strategy_run_id: str) -> Dict[str, Any]:
-        db = self.session_factory()
-        try:
-            row = db.execute(
-                text(
-                    """
-                    INSERT INTO public.algo_worker_runs (
-                        strategy_run_id, token_id, template_id, account_scope, execution_mode,
-                        status, summary_fields_json, risk_schema_json, allowed_actions_json,
-                        runtime_state_json, metadata_json
-                    ) VALUES (
-                        :strategy_run_id, :token_id, :template_id, :account_scope, :execution_mode,
-                        'open', CAST(:summary_fields_json AS JSONB), CAST(:risk_schema_json AS JSONB),
-                        CAST(:allowed_actions_json AS JSONB), CAST(:runtime_state_json AS JSONB),
-                        CAST(:metadata_json AS JSONB)
-                    )
-                    RETURNING *
-                    """
-                ),
-                {
-                    "strategy_run_id": strategy_run_id,
-                    "token_id": token.token_id,
-                    "template_id": payload.template_id,
-                    "account_scope": payload.account_scope,
-                    "execution_mode": payload.execution_mode,
-                    "summary_fields_json": _json_dumps(payload.summary_fields),
-                    "risk_schema_json": _json_dumps(payload.risk_schema),
-                    "allowed_actions_json": _json_dumps(payload.allowed_actions),
-                    "runtime_state_json": _json_dumps(payload.runtime_state),
-                    "metadata_json": _json_dumps(payload.metadata),
-                },
-            ).fetchone()
-            db.commit()
-            return self._run_view(row)
-        except Exception:
-            db.rollback()
-            raise
-        finally:
-            db.close()
 
     def _get_run_sync(self, strategy_run_id: str) -> Optional[Dict[str, Any]]:
         db = self.session_factory()

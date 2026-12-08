@@ -1540,9 +1540,3 @@ class ContinuationService:
             "worker_run_closed": close_run,
             "assessment": reassessed.to_dict(),
         }
-
-
-def _mapping_get(value: Any, key: str, default: Any = None) -> Any:
-    if isinstance(value, Mapping):
-        return value.get(key, default)
-    return getattr(value, key, default)

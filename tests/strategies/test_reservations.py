@@ -615,21 +615,6 @@ class LifecycleTests(ReservationTestCase):
         with self.assertRaises(ReleaseForbidden):
             self.ledger.release(other["reservation_id"], actor_id="app:owner")
 
-    def test_action_required_disposition_is_refused_as_unproven(self):
-        from backend.strategies.reservations import DispositionUnproven
-
-        reservation = self.claim()
-        flagged = self.ledger.require_action(reservation["reservation_id"], actor_id="worker:1", now=NOW)
-        self.assertEqual(flagged["status"], "action_required")
-        # Capacity stays held while flagged — an unresolved plan does not silently
-        # release it.
-        self.assertEqual(self.ledger.held_notional(account_id="kite:A"), 1000.0)
-
-        with self.assertRaises(DispositionUnproven) as ctx:
-            self.ledger.confirm_disposition(reservation["reservation_id"], actor_id="app:owner")
-        self.assertEqual(ctx.exception.reason_code, "DISPOSITION_UNPROVEN")
-        self.assertEqual(self.ledger.held_notional(account_id="kite:A"), 1000.0)
-
     def test_unstarted_cancellation_releases_atomically(self):
         reservation = self.claim()
         released = self.ledger.release(

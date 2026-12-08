@@ -12,7 +12,6 @@ from sqlalchemy import text
 
 from backend.execution_accounting.contracts import ChargesStatus, ExecutionCostContract, signed_cash_flow
 
-from backend.journaling.benchmark import compare_return_series
 from backend.journaling.metrics import (
     average_loss,
     average_win,
@@ -44,7 +43,6 @@ from backend.journaling.models import (
     JournalEquityPoint,
     JournalExecutionFact,
     JournalMetricSnapshot,
-    JournalRule,
     JournalRunStatus,
     JournalRun,
     JournalTimelineActorType,
@@ -66,7 +64,6 @@ from backend.journaling.models import (
     MetricPeriod,
     ReviewState,
     JournalSourceLink,
-    ProjectionState,
     SourceType,
     StrategyFamily,
 )
@@ -82,10 +79,7 @@ from backend.journaling.v2.identity import (
 from backend.journaling.v2.metrics import (
     build_environment_episode_metrics,
     build_episode_outcome,
-    build_paper_live_comparison,
-    build_strategy_template_scorecards,
 )
-from backend.journaling.v2.notes import markdown_to_search_text
 
 
 ZERO = Decimal("0")
@@ -157,28 +151,8 @@ def _enum_value(value: Any) -> Any:
     return getattr(value, "value", value)
 
 
-def _window_start(now: datetime, window: str) -> Optional[datetime]:
-    anchor = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
-    if window == "day":
-        return anchor - timedelta(days=1)
-    if window == "week":
-        return anchor - timedelta(days=7)
-    if window == "month":
-        return anchor - timedelta(days=30)
-    if window == "year":
-        return anchor - timedelta(days=365)
-    if window == "since_inception":
-        return None
-    raise ValueError(f"Unsupported window: {window}")
 
 
-def _normalize_period(period: str) -> str:
-    normalized = str(period or "month").strip().lower()
-    if normalized in {"all", "inception", "since_inception"}:
-        return "since_inception"
-    if normalized in AGGREGATE_WINDOWS:
-        return normalized
-    raise ValueError(f"Unsupported period: {period}")
 
 
 def _option_strategy_journal_status(source_status: Optional[str]) -> str:
@@ -203,31 +177,6 @@ def _option_strategy_review_state(source_status: Optional[str], execution_result
     return "pending"
 
 
-def _safe_metrics(metrics: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    base = {
-        "execution_fact_count": 0,
-        "trading_day_count": 0,
-        "gross_profit": ZERO,
-        "gross_loss": ZERO,
-        "net_pnl": ZERO,
-        "total_fees": ZERO,
-        "win_rate": None,
-        "average_win": None,
-        "average_loss": None,
-        "profit_factor": None,
-        "expectancy": None,
-        "cumulative_return": None,
-        "max_drawdown": None,
-        "max_drawdown_duration": 0,
-        "sharpe_ratio": None,
-        "sortino_ratio": None,
-        "max_win_streak": 0,
-        "max_loss_streak": 0,
-        "ending_equity": None,
-    }
-    if metrics:
-        base.update(metrics)
-    return base
 
 
 def _looks_like_uuid(value: str) -> bool:
@@ -871,6 +820,37 @@ class JournalService:
         )
         return [_serialize_decimal(item.model_dump(mode="python")) for item in events]
 
+    def compute_v2_environment_metrics(self, *, environment_id: str, calc_version: str = DEFAULT_V2_CALC_VERSION) -> Dict[str, Any]:
+        environment_id = _require_uuid("environment_id", environment_id)
+        environment = self.repository.get_execution_environment(environment_id)
+        if environment is None:
+            raise LookupError(f"Unknown environment_id: {environment_id}")
+
+        closed_episodes = self.repository.list_closed_episodes(environment_id=environment_id, limit=5000)
+        outcomes = []
+        for episode in closed_episodes:
+            facts = self.repository.list_execution_facts_for_episode(str(episode.id))
+            outcomes.append(build_episode_outcome(episode=episode, facts=facts))
+        metrics = build_environment_episode_metrics(outcomes)
+        self.repository.replace_metric_snapshot(
+            JournalMetricSnapshot(
+                environment_id=environment_id,
+                subject_type="environment",
+                subject_id=environment_id,
+                window="since_inception",
+                calc_version=calc_version,
+                identity_rule_version="journal_v2_identity_v1",
+                grouping_rule_version="journal_v2_grouping_v1",
+                computed_at=_utcnow(),
+                metrics=metrics,
+            )
+        )
+        return {
+            "environment_id": environment_id,
+            "closed_episode_count": len(closed_episodes),
+            "metrics": _serialize_decimal(metrics),
+        }
+
     def _ensure_v2_episode_in_environment(self, episode_id: str, environment_id: str) -> None:
         normalized_episode_id = _require_uuid("episode_id", episode_id)
         episode = self.repository.get_episode_detail(normalized_episode_id)
@@ -887,13 +867,6 @@ class JournalService:
         if str(context.environment_id) != str(environment_id):
             raise ValueError("execution_context_id does not belong to environment_id")
 
-    def _ensure_v2_note_in_environment(self, note_id: str, environment_id: str) -> None:
-        normalized_note_id = _require_uuid("note_id", note_id)
-        note = self.repository.get_note(normalized_note_id)
-        if note is None:
-            raise LookupError(f"Unknown note_id: {normalized_note_id}")
-        if str(note.environment_id) != str(environment_id):
-            raise ValueError("note_id does not belong to environment_id")
 
     def append_timeline_event(
         self,
@@ -944,104 +917,8 @@ class JournalService:
         except Exception:
             logger.warning("journal_v2.timeline_emit_failed", extra={"timeline": kwargs}, exc_info=True)
 
-    def ensure_v2_episode(
-        self,
-        *,
-        environment_id: str,
-        execution_context_id: str,
-        episode_seq: int | None = None,
-        status: str = "draft",
-        opened_at: datetime | None = None,
-        metadata: Dict[str, Any] | None = None,
-    ) -> str:
-        episode_id = self.repository.ensure_episode(
-            environment_id=environment_id,
-            execution_context_id=execution_context_id,
-            episode_seq=episode_seq,
-            status=status,
-            opened_at=opened_at,
-            metadata=metadata,
-        )
-        self._append_timeline_event_best_effort(
-            environment_id=environment_id,
-            execution_context_id=execution_context_id,
-            episode_id=episode_id,
-            subject_type="episode",
-            subject_id=episode_id,
-            channel="lifecycle",
-            event_type="episode_opened",
-            payload={"status": status, "episode_seq": episode_seq},
-            occurred_at=opened_at,
-        )
-        return episode_id
 
-    def close_v2_episode(
-        self,
-        episode_id: str,
-        *,
-        status: str = "closed",
-        closed_at: datetime | None = None,
-        metadata: Dict[str, Any] | None = None,
-    ) -> None:
-        episode = self.repository.get_episode_detail(episode_id)
-        if episode is None:
-            raise LookupError(f"Unknown episode_id: {episode_id}")
-        self.repository.update_episode_status(
-            episode_id,
-            status=status,
-            closed_at=closed_at,
-            metadata=metadata,
-        )
-        self._append_timeline_event_best_effort(
-            environment_id=str(episode.environment_id),
-            execution_context_id=str(episode.execution_context_id),
-            episode_id=episode_id,
-            subject_type="episode",
-            subject_id=episode_id,
-            channel="lifecycle",
-            event_type="episode_closed",
-            payload={"status": status},
-            occurred_at=closed_at,
-        )
 
-    def create_v2_execution_intent(
-        self,
-        *,
-        environment_id: str,
-        execution_context_id: str | None = None,
-        episode_id: str | None = None,
-        channel: str | None = None,
-        intent_type: str | None = None,
-        idempotency_key: str | None = None,
-        status: str = "pending",
-        requested_at: datetime | None = None,
-        payload: Dict[str, Any] | None = None,
-        metadata: Dict[str, Any] | None = None,
-    ) -> str:
-        intent_id = self.repository.create_execution_intent(
-            environment_id=environment_id,
-            execution_context_id=execution_context_id,
-            episode_id=episode_id,
-            channel=channel,
-            intent_type=intent_type,
-            idempotency_key=idempotency_key,
-            status=status,
-            requested_at=requested_at,
-            payload=payload,
-            metadata=metadata,
-        )
-        self._append_timeline_event_best_effort(
-            environment_id=environment_id,
-            execution_context_id=execution_context_id,
-            episode_id=episode_id,
-            subject_type="intent",
-            subject_id=intent_id,
-            channel=channel,
-            event_type="intent_created",
-            payload={"intent_type": intent_type, "status": status},
-            occurred_at=requested_at,
-        )
-        return intent_id
 
     def list_v2_strategies(
         self,
@@ -1125,237 +1002,10 @@ class JournalService:
             raise LookupError(f"Unknown episode_id: {normalized_episode_id}")
         return self._build_v2_episode_detail_response(refreshed, environment)
 
-    def list_v2_unresolved(self, *, environment_id: str) -> Dict[str, Any]:
-        environment_id = _require_uuid("environment_id", environment_id)
-        environment = self.repository.get_execution_environment(environment_id)
-        if environment is None:
-            raise LookupError(f"Unknown environment_id: {environment_id}")
-        items = [
-            _serialize_decimal(item)
-            for item in self.repository.list_unresolved_items(environment_id=environment_id)
-        ]
-        return {
-            "environment_id": environment_id,
-            "items": items,
-            "count": len(items),
-        }
 
-    def compute_v2_environment_metrics(self, *, environment_id: str, calc_version: str = DEFAULT_V2_CALC_VERSION) -> Dict[str, Any]:
-        environment_id = _require_uuid("environment_id", environment_id)
-        environment = self.repository.get_execution_environment(environment_id)
-        if environment is None:
-            raise LookupError(f"Unknown environment_id: {environment_id}")
 
-        closed_episodes = self.repository.list_closed_episodes(environment_id=environment_id, limit=5000)
-        outcomes = []
-        for episode in closed_episodes:
-            facts = self.repository.list_execution_facts_for_episode(str(episode.id))
-            outcomes.append(build_episode_outcome(episode=episode, facts=facts))
-        metrics = build_environment_episode_metrics(outcomes)
-        self.repository.replace_metric_snapshot(
-            JournalMetricSnapshot(
-                environment_id=environment_id,
-                subject_type="environment",
-                subject_id=environment_id,
-                window="since_inception",
-                calc_version=calc_version,
-                identity_rule_version="journal_v2_identity_v1",
-                grouping_rule_version="journal_v2_grouping_v1",
-                computed_at=_utcnow(),
-                metrics=metrics,
-            )
-        )
-        return {
-            "environment_id": environment_id,
-            "closed_episode_count": len(closed_episodes),
-            "metrics": _serialize_decimal(metrics),
-        }
 
-    def compute_v2_environment_strategy_metrics(
-        self,
-        *,
-        environment_id: str,
-        calc_version: str = DEFAULT_V2_CALC_VERSION,
-    ) -> Dict[str, Any]:
-        environment_id = _require_uuid("environment_id", environment_id)
-        environment = self.repository.get_execution_environment(environment_id)
-        if environment is None:
-            raise LookupError(f"Unknown environment_id: {environment_id}")
 
-        rows: list[dict[str, Any]] = []
-        for template_row in self.repository.list_strategy_templates_for_environment(environment_id=environment_id):
-            template_id = str(template_row.get("template_id") or "")
-            if not template_id:
-                continue
-            closed_episodes = self.repository.list_closed_episodes_for_environment_template(
-                environment_id=environment_id,
-                template_id=template_id,
-                limit=5000,
-            )
-            outcomes = [
-                build_episode_outcome(
-                    episode=episode,
-                    facts=self.repository.list_execution_facts_for_episode(str(episode.id)),
-                )
-                for episode in closed_episodes
-            ]
-            metrics = build_environment_episode_metrics(outcomes)
-            self.repository.replace_metric_snapshot(
-                JournalMetricSnapshot(
-                    environment_id=environment_id,
-                    subject_type="strategy_template",
-                    subject_id=template_id,
-                    window="since_inception",
-                    calc_version=calc_version,
-                    identity_rule_version="journal_v2_identity_v1",
-                    grouping_rule_version="journal_v2_grouping_v1",
-                    computed_at=_utcnow(),
-                    metrics=metrics,
-                )
-            )
-            rows.append(
-                {
-                    "template_id": template_id,
-                    "strategy_family": template_row.get("strategy_family") or "unknown_strategy",
-                    "display_name": template_row.get("display_name") or template_row.get("template_key") or template_id,
-                    "metrics": _serialize_decimal(metrics),
-                }
-            )
-
-        scorecards = [
-            _serialize_decimal(
-                {
-                    "template_id": scorecard.template_id,
-                    "strategy_family": scorecard.strategy_family,
-                    "display_name": scorecard.display_name,
-                    "metrics": scorecard.metrics,
-                }
-            )
-            for scorecard in build_strategy_template_scorecards(rows)
-        ]
-        return {"environment_id": environment_id, "items": scorecards, "count": len(scorecards)}
-
-    def compare_v2_paper_live_for_template(
-        self,
-        *,
-        template_id: str,
-        paper_environment_id: str,
-        live_environment_id: str,
-        calc_version: str = DEFAULT_V2_CALC_VERSION,
-    ) -> Dict[str, Any]:
-        normalized_template_id = str(template_id or "").strip()
-        if not normalized_template_id:
-            raise ValueError("template_id is required")
-        paper_environment_id = _require_uuid("paper_environment_id", paper_environment_id)
-        live_environment_id = _require_uuid("live_environment_id", live_environment_id)
-
-        paper_environment = self.repository.get_execution_environment(paper_environment_id)
-        if paper_environment is None:
-            raise LookupError(f"Unknown paper_environment_id: {paper_environment_id}")
-        live_environment = self.repository.get_execution_environment(live_environment_id)
-        if live_environment is None:
-            raise LookupError(f"Unknown live_environment_id: {live_environment_id}")
-        if str(getattr(paper_environment.mode, "value", paper_environment.mode)) != "paper":
-            raise ValueError("paper_environment_id must reference a paper environment")
-        if str(getattr(live_environment.mode, "value", live_environment.mode)) != "live":
-            raise ValueError("live_environment_id must reference a live environment")
-
-        def _metrics_for_environment(environment_id: str) -> dict[str, Any]:
-            episodes = self.repository.list_closed_episodes_for_environment_template(
-                environment_id=environment_id,
-                template_id=normalized_template_id,
-                limit=5000,
-            )
-            outcomes = [
-                build_episode_outcome(
-                    episode=episode,
-                    facts=self.repository.list_execution_facts_for_episode(str(episode.id)),
-                )
-                for episode in episodes
-            ]
-            metrics = build_environment_episode_metrics(outcomes)
-            return _serialize_decimal(metrics)
-
-        paper_metrics = _metrics_for_environment(paper_environment_id)
-        live_metrics = _metrics_for_environment(live_environment_id)
-        payload = build_paper_live_comparison(
-            template_id=normalized_template_id,
-            paper_metrics=paper_metrics,
-            live_metrics=live_metrics,
-        )
-        payload["paper_environment_id"] = paper_environment_id
-        payload["live_environment_id"] = live_environment_id
-        return _serialize_decimal(payload)
-
-    def recompute_v2_metrics(
-        self,
-        *,
-        environment_id: str,
-        subject_type: str,
-        subject_id: str,
-        window: str = "since_inception",
-        calc_version: str = DEFAULT_V2_CALC_VERSION,
-    ) -> Dict[str, Any]:
-        environment_id = _require_uuid("environment_id", environment_id)
-        normalized_subject_type = str(subject_type or "").strip()
-        normalized_window = _normalize_period(window)
-        if normalized_window != "since_inception":
-            raise ValueError("V2 recompute currently supports window=since_inception only")
-
-        if normalized_subject_type == "environment":
-            return self.compute_v2_environment_metrics(environment_id=environment_id, calc_version=calc_version)
-
-        if normalized_subject_type == "strategy_template":
-            episodes = self.repository.list_closed_episodes_for_environment_template(
-                environment_id=environment_id,
-                template_id=subject_id,
-                limit=5000,
-            )
-        elif normalized_subject_type == "strategy_deployment":
-            episodes = self.repository.list_closed_episodes_for_environment_deployment(
-                environment_id=environment_id,
-                deployment_id=subject_id,
-                limit=5000,
-            )
-        elif normalized_subject_type == "episode":
-            episode = self.repository.get_episode_detail(subject_id)
-            if episode is None:
-                raise LookupError(f"Unknown episode_id: {subject_id}")
-            if str(episode.environment_id) != str(environment_id):
-                raise ValueError("episode_id does not belong to environment_id")
-            episodes = [episode] if str(episode.status) == "closed" else []
-        else:
-            raise ValueError("subject_type must be one of: episode, strategy_template, strategy_deployment, environment")
-
-        outcomes = [
-            build_episode_outcome(
-                episode=episode,
-                facts=self.repository.list_execution_facts_for_episode(str(episode.id)),
-            )
-            for episode in episodes
-        ]
-        metrics = build_environment_episode_metrics(outcomes)
-        self.repository.replace_metric_snapshot(
-            JournalMetricSnapshot(
-                environment_id=environment_id,
-                subject_type=normalized_subject_type,
-                subject_id=subject_id,
-                window=normalized_window,
-                calc_version=calc_version,
-                identity_rule_version="journal_v2_identity_v1",
-                grouping_rule_version="journal_v2_grouping_v1",
-                computed_at=_utcnow(),
-                metrics=metrics,
-            )
-        )
-        return {
-            "environment_id": environment_id,
-            "subject_type": normalized_subject_type,
-            "subject_id": subject_id,
-            "window": normalized_window,
-            "metrics": _serialize_decimal(metrics),
-            "closed_episode_count": len(episodes),
-        }
 
     def _queue_unresolved_identity(
         self,
@@ -1381,196 +1031,11 @@ class JournalService:
             },
         )
 
-    def create_v2_note(
-        self,
-        *,
-        environment_id: str,
-        subject_type: str,
-        subject_id: str,
-        note_type: str,
-        title: str,
-        body_markdown: str,
-        episode_id: str | None = None,
-        body_json: Dict[str, Any] | None = None,
-        effective_at: datetime | None = None,
-        author_id: str | None = None,
-        tags: List[str] | None = None,
-        metadata: Dict[str, Any] | None = None,
-    ) -> str:
-        normalized_environment_id = _require_uuid("environment_id", environment_id)
-        environment = self.repository.get_execution_environment(normalized_environment_id)
-        if environment is None:
-            raise LookupError(f"Unknown environment_id: {normalized_environment_id}")
-        normalized_episode_id = None
-        if episode_id is not None:
-            normalized_episode_id = _require_uuid("episode_id", episode_id)
-            self._ensure_v2_episode_in_environment(normalized_episode_id, normalized_environment_id)
 
-        body_text = markdown_to_search_text(body_markdown)
-        note_id = self.repository.create_note(
-            environment_id=normalized_environment_id,
-            subject_type=subject_type,
-            subject_id=subject_id,
-            episode_id=normalized_episode_id,
-            note_type=note_type,
-            title=title,
-            body_markdown=body_markdown,
-            body_text=body_text,
-            body_json=body_json,
-            effective_at=effective_at,
-            author_id=author_id,
-            tags=tags,
-            metadata=metadata,
-        )
-        self._append_timeline_event_best_effort(
-            environment_id=normalized_environment_id,
-            episode_id=normalized_episode_id,
-            subject_type=subject_type,
-            subject_id=subject_id,
-            channel="notes",
-            event_type="note_created",
-            payload={"note_id": note_id, "note_type": note_type, "title": title},
-            occurred_at=effective_at,
-        )
-        return note_id
 
-    def update_v2_note(
-        self,
-        note_id: str,
-        *,
-        environment_id: str | None = None,
-        subject_type: str | None = None,
-        subject_id: str | None = None,
-        title: str | None = None,
-        body_markdown: str | None = None,
-        body_json: Dict[str, Any] | None = None,
-        tags: List[str] | None = None,
-        metadata: Dict[str, Any] | None = None,
-        editor_id: str | None = None,
-        change_reason: str | None = None,
-    ) -> None:
-        existing = self.repository.get_note(note_id)
-        if existing is None:
-            raise LookupError(f"Unknown note_id: {note_id}")
 
-        if environment_id is not None and str(existing.environment_id) != str(environment_id):
-            raise ValueError("environment_id mismatch for note update")
-        if subject_type is not None and str(existing.subject_type) != str(subject_type):
-            raise ValueError("subject_type mismatch for note update")
-        if subject_id is not None and str(existing.subject_id) != str(subject_id):
-            raise ValueError("subject_id mismatch for note update")
 
-        body_text: str | None = None
-        if body_markdown is not None:
-            body_text = markdown_to_search_text(body_markdown)
 
-        self.repository.update_note(
-            note_id,
-            title=title,
-            body_markdown=body_markdown,
-            body_text=body_text,
-            body_json=body_json,
-            tags=tags,
-            metadata=metadata,
-            editor_id=editor_id,
-            change_reason=change_reason,
-        )
-        self._append_timeline_event_best_effort(
-            environment_id=str(existing.environment_id),
-            episode_id=existing.episode_id,
-            subject_type=str(existing.subject_type),
-            subject_id=str(existing.subject_id),
-            channel="notes",
-            event_type="note_updated",
-            payload={"note_id": note_id, "title": title, "change_reason": change_reason},
-        )
-
-    def get_v2_note(self, note_id: str, *, environment_id: str) -> Dict[str, Any] | None:
-        normalized_environment_id = _require_uuid("environment_id", environment_id)
-        normalized_note_id = _require_uuid("note_id", note_id)
-        note = self.repository.get_note(normalized_note_id)
-        if note is None:
-            return None
-        if str(note.environment_id) != normalized_environment_id:
-            raise ValueError("note_id does not belong to environment_id")
-        return _serialize_decimal(note.model_dump(mode="python"))
-
-    def list_v2_notes(
-        self,
-        environment_id: str,
-        *,
-        subject_type: str | None = None,
-        subject_id: str | None = None,
-        episode_id: str | None = None,
-        note_type: str | None = None,
-        limit: int = 100,
-        offset: int = 0,
-    ) -> List[Dict[str, Any]]:
-        normalized_environment_id = _require_uuid("environment_id", environment_id)
-        environment = self.repository.get_execution_environment(normalized_environment_id)
-        if environment is None:
-            raise LookupError(f"Unknown environment_id: {normalized_environment_id}")
-        normalized_episode_id = None
-        if episode_id is not None:
-            normalized_episode_id = _require_uuid("episode_id", episode_id)
-            self._ensure_v2_episode_in_environment(normalized_episode_id, normalized_environment_id)
-        notes = self.repository.list_notes(
-            normalized_environment_id,
-            subject_type=subject_type,
-            subject_id=subject_id,
-            episode_id=normalized_episode_id,
-            note_type=note_type,
-            limit=limit,
-            offset=offset,
-        )
-        return [_serialize_decimal(item.model_dump(mode="python")) for item in notes]
-
-    def list_v2_note_revisions(self, note_id: str, *, environment_id: str) -> List[Dict[str, Any]]:
-        normalized_environment_id = _require_uuid("environment_id", environment_id)
-        normalized_note_id = _require_uuid("note_id", note_id)
-        note = self.repository.get_note(normalized_note_id)
-        if note is None:
-            raise LookupError(f"Unknown note_id: {normalized_note_id}")
-        if str(note.environment_id) != normalized_environment_id:
-            raise ValueError("note_id does not belong to environment_id")
-        revisions = self.repository.list_note_revisions(normalized_note_id)
-        return [_serialize_decimal(item.model_dump(mode="python")) for item in revisions]
-
-    def attach_v2_file_metadata(
-        self,
-        *,
-        environment_id: str,
-        subject_type: str,
-        subject_id: str,
-        storage_key: str,
-        mime_type: str,
-        note_id: str | None = None,
-        sha256: str | None = None,
-        size_bytes: int | None = None,
-        ocr_text: str | None = None,
-        metadata: Dict[str, Any] | None = None,
-    ) -> str:
-        normalized_environment_id = _require_uuid("environment_id", environment_id)
-        environment = self.repository.get_execution_environment(normalized_environment_id)
-        if environment is None:
-            raise LookupError(f"Unknown environment_id: {normalized_environment_id}")
-        normalized_note_id = None
-        if note_id is not None:
-            normalized_note_id = _require_uuid("note_id", note_id)
-            self._ensure_v2_note_in_environment(normalized_note_id, normalized_environment_id)
-
-        return self.repository.attach_file_metadata(
-            environment_id=normalized_environment_id,
-            subject_type=subject_type,
-            subject_id=subject_id,
-            storage_key=storage_key,
-            mime_type=mime_type,
-            note_id=normalized_note_id,
-            sha256=sha256,
-            size_bytes=size_bytes,
-            ocr_text=ocr_text,
-            metadata=metadata,
-        )
 
     def ensure_v2_worker_context(
         self,
@@ -1806,34 +1271,6 @@ class JournalService:
             )
         return items
 
-    def list_trades_page(
-        self,
-        *,
-        run_id: Optional[str] = None,
-        strategy_family: Optional[str] = None,
-        execution_mode: Optional[str] = None,
-        source_type: Optional[str] = None,
-        page: int = 1,
-        page_size: int = 200,
-    ) -> Dict[str, Any]:
-        safe_page = max(1, int(page))
-        safe_page_size = max(1, int(page_size))
-        offset = (safe_page - 1) * safe_page_size
-        items = self.list_trades(
-            run_id=run_id,
-            strategy_family=strategy_family,
-            execution_mode=execution_mode,
-            source_type=source_type,
-            limit=safe_page_size,
-            offset=offset,
-        )
-        total = self.repository.count_trade_rows(
-            run_id=run_id,
-            strategy_family=strategy_family,
-            execution_mode=execution_mode,
-            source_type=source_type,
-        )
-        return {"items": items, "total": total, "page": safe_page, "page_size": safe_page_size}
 
     def list_strategies(self, *, strategy_family: Optional[str] = None, execution_mode: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
         rows = self.repository.list_strategy_rollups(strategy_family=strategy_family, execution_mode=execution_mode, limit=limit)
@@ -1858,23 +1295,6 @@ class JournalService:
             )
         return items
 
-    def get_review_queue(self, *, limit: int = 100, review_state: Optional[str] = None) -> Dict[str, Any]:
-        items = [
-            _serialize_decimal(
-                {
-                    **row,
-                    "execution_fact_count": int(row.get("execution_fact_count") or 0),
-                    "decision_event_count": int(row.get("decision_event_count") or 0),
-                    "source_link_count": int(row.get("source_link_count") or 0),
-                    "net_pnl": _to_decimal(row.get("net_pnl")) if row.get("net_pnl") is not None else None,
-                }
-            )
-            for row in self.repository.list_review_queue_rows(limit=limit, review_state=review_state)
-        ]
-        return {
-            "items": items,
-            "count": len(items),
-        }
 
     def list_rules(
         self,
@@ -1892,308 +1312,12 @@ class JournalService:
         )
         return [_serialize_decimal(rule.model_dump(mode="python")) for rule in rules]
 
-    def create_rule(self, rule: JournalRule) -> Dict[str, Any]:
-        rule_id = self.repository.upsert_rule(rule)
-        created = self.repository.get_rule(rule_id)
-        if created is None:
-            raise ValueError(f"Failed to load created rule: {rule_id}")
-        return _serialize_decimal(created.model_dump(mode="python"))
 
-    def update_rule(self, rule_id: str, updates: Dict[str, Any]) -> Dict[str, Any]:
-        existing = self.repository.get_rule(rule_id)
-        if existing is None:
-            raise ValueError(f"Unknown rule_id: {rule_id}")
-        payload = existing.model_dump(mode="python")
-        payload.update({key: value for key, value in updates.items() if value is not None})
-        if updates.get("metadata"):
-            merged = dict(existing.metadata or {})
-            merged.update(updates["metadata"])
-            payload["metadata"] = merged
-        payload["id"] = rule_id
-        next_rule = JournalRule(**payload)
-        self.repository.upsert_rule(next_rule)
-        stored = self.repository.get_rule(rule_id)
-        return _serialize_decimal((stored or next_rule).model_dump(mode="python"))
 
-    def get_calendar_summary(
-        self,
-        *,
-        start_day: Optional[date] = None,
-        end_day: Optional[date] = None,
-        strategy_family: Optional[str] = None,
-        execution_mode: Optional[str] = None,
-        limit: int = 366,
-    ) -> Dict[str, Any]:
-        rows = self.repository.list_calendar_summary_rows(
-            start_day=start_day,
-            end_day=end_day,
-            strategy_family=strategy_family,
-            execution_mode=execution_mode,
-            limit=limit,
-        )
-        items: List[Dict[str, Any]] = []
-        for row in rows:
-            realized_pnl = _to_decimal(row.get("realized_pnl"))
-            total_fees_value = _to_decimal(row.get("total_fees"))
-            trade_count = int(row.get("trade_count") or 0)
-            items.append(
-                _serialize_decimal(
-                    {
-                        "trading_day": row.get("trading_day"),
-                        "trade_count": trade_count,
-                        "run_count": int(row.get("run_count") or 0),
-                        "winning_trade_count": int(row.get("winning_trade_count") or 0),
-                        "losing_trade_count": int(row.get("losing_trade_count") or 0),
-                        "realized_pnl": realized_pnl,
-                        "total_fees": total_fees_value,
-                        "net_pnl": realized_pnl - total_fees_value,
-                        "win_rate": _safe_ratio(Decimal(int(row.get("winning_trade_count") or 0)), Decimal(trade_count)) if trade_count else None,
-                    }
-                )
-            )
-        return {
-            "items": items,
-            "count": len(items),
-        }
 
-    def get_insights_feed(self, *, limit: int = 20) -> Dict[str, Any]:
-        review_queue = self.get_review_queue(limit=max(1, min(limit, 20))).get("items", [])
-        strategies = self.list_strategies(limit=max(1, min(limit, 20)))
-        calendar = self.get_calendar_summary(limit=max(1, min(limit, 20))).get("items", [])
-        aggregates = self.get_aggregate_summaries()
 
-        items: List[Dict[str, Any]] = []
-        for strategy in strategies[:limit]:
-            items.append(
-                {
-                    "type": "strategy_rollup",
-                    "title": f"{strategy['strategy_family']} / {strategy['strategy_name']}",
-                    "summary": f"{strategy['run_count']} runs, net pnl {strategy['net_pnl']}",
-                    "context": strategy,
-                    "timestamp": strategy.get("latest_started_at"),
-                }
-            )
-        for queue_item in review_queue[:limit - len(items)]:
-            items.append(
-                {
-                    "type": "review_queue",
-                    "title": f"Review {queue_item['strategy_family']} run",
-                    "summary": f"Run {queue_item['id']} has {queue_item['execution_fact_count']} trades and review_state {queue_item['review_state']}",
-                    "context": queue_item,
-                    "timestamp": queue_item.get("ended_at") or queue_item.get("started_at"),
-                }
-            )
-        if calendar:
-            items.append(
-                {
-                    "type": "calendar_day",
-                    "title": f"Latest trading day {calendar[0]['trading_day']}",
-                    "summary": f"{calendar[0]['trade_count']} trades, net pnl {calendar[0]['net_pnl']}",
-                    "context": calendar[0],
-                    "timestamp": calendar[0].get("trading_day"),
-                }
-            )
-        items.append(
-            {
-                "type": "aggregate",
-                "title": "Since inception summary",
-                "summary": f"Net pnl {aggregates['since_inception']['metrics']['net_pnl']}",
-                "context": aggregates["since_inception"],
-                "timestamp": _utcnow(),
-            }
-        )
-        items.sort(key=lambda item: str(item.get("timestamp") or ""), reverse=True)
-        return {"items": _serialize_decimal(items[:limit])}
 
-    def get_summary(
-        self,
-        *,
-        period: str = "month",
-        strategy_family: Optional[str] = None,
-        execution_mode: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        window = _normalize_period(period)
-        aggregate = self.get_aggregate_summaries(
-            strategy_family=strategy_family,
-            execution_mode=execution_mode,
-        ).get(window, {})
-        metrics = dict((aggregate.get("metrics") or {}))
-        benchmark = self.get_benchmark_comparison(
-            period=window,
-            strategy_family=strategy_family,
-            execution_mode=execution_mode,
-        )
-        metrics["benchmark_return"] = benchmark.get("benchmark_return")
-        metrics["excess_return"] = benchmark.get("excess_return")
-        return _serialize_decimal(
-            {
-                "period": window,
-                "strategy_family": strategy_family,
-                "execution_mode": execution_mode,
-                **metrics,
-            }
-        )
 
-    def get_benchmark_comparison(
-        self,
-        *,
-        period: str = "month",
-        strategy_family: Optional[str] = None,
-        execution_mode: Optional[str] = None,
-        benchmark_id: str = "NIFTY50",
-    ) -> Dict[str, Any]:
-        window = _normalize_period(period)
-        anchor = _utcnow()
-        start_at = _window_start(anchor, window)
-        trades = self.repository.list_trade_rows(
-            strategy_family=strategy_family,
-            execution_mode=execution_mode,
-            limit=10000,
-        )
-        runs = self.repository.list_runs(strategy_family=strategy_family, limit=1000)
-        if execution_mode is not None:
-            runs = [run for run in runs if str(run.execution_mode) == str(execution_mode)]
-        if start_at is not None:
-            trades = [
-                trade for trade in trades if ((_coerce_datetime(trade.get("fill_timestamp")) or anchor) >= start_at)
-            ]
-            runs = [run for run in runs if ((_coerce_datetime(run.started_at) or anchor) >= start_at)]
-
-        capital_basis = sum(_to_decimal(getattr(run, "capital_committed", None), default=ZERO) for run in runs)
-        if capital_basis <= ZERO:
-            capital_basis = Decimal("1")
-
-        daily_net: Dict[date, Decimal] = defaultdict(lambda: ZERO)
-        for trade in trades:
-            fill_at = _coerce_datetime(trade.get("fill_timestamp"))
-            if fill_at is None:
-                continue
-            gross = _to_decimal(trade.get("gross_cash_flow")) if trade.get("gross_cash_flow") is not None else ZERO
-            fees_total = _to_decimal(trade.get("fees_amount")) + _to_decimal(trade.get("taxes_amount")) + _to_decimal(trade.get("slippage_amount"))
-            daily_net[fill_at.date()] += gross - fees_total
-
-        benchmark_prices = self.repository.list_benchmark_prices(
-            benchmark_id,
-            start_day=start_at.date() if start_at else None,
-            end_day=anchor.date(),
-        )
-        aggregate_points = [
-            JournalEquityPoint(
-                subject_type="portfolio",
-                subject_id="aggregate",
-                interval="1d",
-                as_of=_normalize_interval_day(trading_day),
-                starting_equity=capital_basis,
-                ending_equity=capital_basis + pnl,
-                realized_pnl=pnl,
-                return_pct=(pnl / capital_basis) if capital_basis > ZERO else None,
-            )
-            for trading_day, pnl in sorted(daily_net.items())
-        ]
-        comparison = compare_return_series(aggregate_points, benchmark_prices)
-        portfolio_series = [
-            {"date": point.trading_day.isoformat(), "value": float(point.subject_cumulative_return)}
-            for point in comparison
-        ]
-        benchmark_series = [
-            {"date": point.trading_day.isoformat(), "value": float(point.benchmark_cumulative_return)}
-            for point in comparison
-        ]
-        benchmark_return = comparison[-1].benchmark_cumulative_return if comparison else None
-        portfolio_return = comparison[-1].subject_cumulative_return if comparison else None
-        return _serialize_decimal(
-            {
-                "benchmark_id": benchmark_id,
-                "benchmark_name": benchmark_id,
-                "period": window,
-                "portfolio_return": portfolio_return,
-                "benchmark_return": benchmark_return,
-                "excess_return": (portfolio_return - benchmark_return) if portfolio_return is not None and benchmark_return is not None else None,
-                "portfolio_series": portfolio_series,
-                "benchmark_series": benchmark_series,
-            }
-        )
-
-    def get_aggregate_summaries(
-        self,
-        *,
-        now: Optional[datetime] = None,
-        strategy_family: Optional[str] = None,
-        execution_mode: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        anchor = now or _utcnow()
-        trades = self.repository.list_trade_rows(
-            strategy_family=strategy_family,
-            execution_mode=execution_mode,
-            limit=10000,
-        )
-        runs = self.repository.list_runs(strategy_family=strategy_family, limit=1000)
-        result: Dict[str, Any] = {}
-        for window in AGGREGATE_WINDOWS:
-            start_at = _window_start(anchor, window)
-            scoped_trades = [
-                trade
-                for trade in trades
-                if start_at is None or ((_coerce_datetime(trade.get("fill_timestamp")) or anchor) >= start_at)
-            ]
-            scoped_runs = [
-                run
-                for run in runs
-                if execution_mode is None or str(run.execution_mode) == str(execution_mode)
-            ]
-            if start_at is not None:
-                scoped_runs = [run for run in scoped_runs if (_coerce_datetime(run.started_at) or anchor) >= start_at]
-            pnls = [
-                _to_decimal(row.get("gross_cash_flow")) - (_to_decimal(row.get("fees_amount")) + _to_decimal(row.get("taxes_amount")) + _to_decimal(row.get("slippage_amount")))
-                for row in scoped_trades
-                if row.get("gross_cash_flow") is not None
-            ]
-            fee_values = [
-                _to_decimal(row.get("fees_amount")) + _to_decimal(row.get("taxes_amount")) + _to_decimal(row.get("slippage_amount"))
-                for row in scoped_trades
-            ]
-            daily_net: Dict[date, Decimal] = defaultdict(lambda: ZERO)
-            for row in scoped_trades:
-                fill_at = _coerce_datetime(row.get("fill_timestamp"))
-                if fill_at is None:
-                    continue
-                gross = _to_decimal(row.get("gross_cash_flow")) if row.get("gross_cash_flow") is not None else ZERO
-                fees_total = _to_decimal(row.get("fees_amount")) + _to_decimal(row.get("taxes_amount")) + _to_decimal(row.get("slippage_amount"))
-                daily_net[fill_at.date()] += gross - fees_total
-            metrics = _safe_metrics(
-                {
-                    "window": window,
-                    "run_count": len(scoped_runs),
-                    "closed_run_count": len([run for run in scoped_runs if str(run.status) in {"closed", "reviewed"}]),
-                    "execution_fact_count": len(scoped_trades),
-                    "trading_day_count": len(daily_net),
-                    "gross_profit": gross_profit(pnls),
-                    "gross_loss": gross_loss(pnls),
-                    "net_pnl": net_pnl(pnls),
-                    "total_fees": total_fees(fee_values),
-                    "win_rate": win_rate(pnls),
-                    "average_win": average_win(pnls),
-                    "average_loss": average_loss(pnls),
-                    "profit_factor": profit_factor(pnls),
-                    "expectancy": expectancy(pnls),
-                    "max_win_streak": streaks(pnls).get("max_win_streak", 0),
-                    "max_loss_streak": streaks(pnls).get("max_loss_streak", 0),
-                    "review_completion_rate": _safe_ratio(
-                        Decimal(len([run for run in scoped_runs if str(run.review_state) == "reviewed"])),
-                        Decimal(len(scoped_runs)),
-                    ) if scoped_runs else None,
-                    "rule_adherence_rate": None,
-                }
-            )
-            result[window] = _serialize_decimal(
-                {
-                    "window": window,
-                    "start_at": start_at,
-                    "end_at": anchor,
-                    "metrics": metrics,
-                }
-            )
-        return result
 
     def link_source(self, run_id: str, link: JournalSourceLink) -> JournalSourceLink:
         self._require_run(run_id)
@@ -2435,42 +1559,6 @@ class JournalService:
         )
         return resolved_run_id
 
-    def ensure_investment_run(
-        self,
-        *,
-        portfolio_tag: str,
-        strategy_name: str,
-        execution_mode: str = "live",
-        source_key_2: Optional[str] = None,
-        metadata: Optional[Dict[str, Any]] = None,
-    ) -> str:
-        existing = self.repository.find_source_link(
-            source_type=SourceType.INVESTING_STRATEGY,
-            source_key=str(portfolio_tag),
-            source_key_2=source_key_2,
-        )
-        if existing is not None:
-            return str(existing.run_id)
-
-        created = self.create_run(
-            JournalRun(
-                strategy_family="investment_strategy",
-                strategy_name=strategy_name,
-                execution_mode=execution_mode or "live",
-                status="open",
-                capital_basis_type="portfolio_nav",
-                metadata=metadata or {},
-            ),
-            source_links=[
-                JournalSourceLink(
-                    run_id="placeholder",
-                    source_type=SourceType.INVESTING_STRATEGY,
-                    source_key=str(portfolio_tag),
-                    source_key_2=source_key_2,
-                )
-            ],
-        )
-        return str((created.get("run") or {}).get("id"))
 
     def record_paper_order(self, *, run_id: str, order_id: str) -> None:
         self.link_source(
@@ -2595,9 +1683,6 @@ class JournalService:
                     exc_info=True,
                 )
 
-    def _normalize_attribution_source_system(self, attribution: Dict[str, Any] | None, *, default: str) -> str:
-        payload = dict(attribution or {})
-        return str(payload.get("source_system") or payload.get("source") or default).strip() or default
 
     def _ensure_v2_execution_context(
         self,
@@ -2983,166 +2068,8 @@ class JournalService:
             "position_effect": position_effect,
         }
 
-    def backfill_v1_review_notes_to_v2(
-        self,
-        *,
-        apply: bool,
-        limit: int,
-        mode: str | None = None,
-        account_scope: str | None = None,
-    ) -> Dict[str, Any]:
-        mode_filter = str(mode or "").strip().lower() or None
-        if mode_filter not in {None, "live", "paper"}:
-            raise ValueError("mode must be one of: live, paper")
 
-        scanned = 0
-        created = 0
-        updated = 0
-        unresolved = 0
-        skipped = 0
-        failed = 0
-        candidates = self.repository.list_v1_review_note_candidates(
-            limit=max(1, int(limit)),
-            environment_mode=mode_filter,
-            account_scope=(str(account_scope or "").strip() or None),
-        )
-        preview: List[Dict[str, Any]] = []
 
-        for row in candidates:
-            scanned += 1
-            run_id = str(row.get("id") or "").strip()
-            review_notes = str(row.get("review_notes") or "").strip()
-            execution_mode = str(row.get("execution_mode") or "").strip().lower()
-            if not run_id or not review_notes:
-                skipped += 1
-                continue
-
-            resolved_mode = "paper" if execution_mode == "paper" else "live"
-            account_scope = str(row.get("account_ref") or "").strip()
-            if not account_scope:
-                account_scope = f"legacy:{resolved_mode}:{run_id}"
-
-            source_links = self.repository.list_source_links(run_id)
-            resolution_confidence = "0.90" if source_links else "0.55"
-            preview_item = {
-                "run_id": run_id,
-                "execution_mode": resolved_mode,
-                "account_scope": account_scope,
-                "resolution_confidence": resolution_confidence,
-            }
-            preview.append(preview_item)
-            if not apply:
-                continue
-            try:
-                environment_id = self.resolve_v2_environment_id(mode=resolved_mode, account_scope=account_scope)
-                context_id = self.repository.ensure_execution_context(
-                    environment_id=environment_id,
-                    source_system="v1_journal_run",
-                    external_run_id=run_id,
-                    status="closed",
-                    metadata={
-                        "identity_rule_version": "v1_legacy_backfill",
-                        "resolution_confidence": resolution_confidence,
-                    },
-                )
-                episode_id = self.repository.ensure_episode(
-                    environment_id=environment_id,
-                    execution_context_id=context_id,
-                    episode_seq=1,
-                    status="closed",
-                    metadata={
-                        "identity_rule_version": "v1_legacy_backfill",
-                        "resolution_confidence": resolution_confidence,
-                    },
-                )
-                note_id = self.create_v2_note(
-                    environment_id=environment_id,
-                    subject_type="run",
-                    subject_id=run_id,
-                    episode_id=episode_id,
-                    note_type="post_exit_review",
-                    title="Backfilled V1 review notes",
-                    body_markdown=review_notes,
-                    metadata={
-                        "source": "v1_review_notes",
-                        "identity_rule_version": "v1_legacy_backfill",
-                        "resolution_confidence": resolution_confidence,
-                    },
-                )
-                created += 1
-
-                decision_events = self.repository.list_decision_events(run_id)
-                for decision in decision_events:
-                    self._append_timeline_event_best_effort(
-                        environment_id=environment_id,
-                        execution_context_id=context_id,
-                        episode_id=episode_id,
-                        subject_type="run",
-                        subject_id=run_id,
-                        channel="decision",
-                        event_type="legacy_decision_event_backfilled",
-                        occurred_at=decision.occurred_at,
-                        payload={
-                            "decision_event_id": decision.id,
-                            "decision_type": decision.decision_type,
-                            "actor_type": decision.actor_type,
-                            "summary": decision.summary,
-                            "context": decision.context,
-                            "source": "v1_decision_events",
-                            "backfilled_note_id": note_id,
-                            "identity_rule_version": "v1_legacy_backfill",
-                            "resolution_confidence": resolution_confidence,
-                        },
-                    )
-                    updated += 1
-            except LookupError:
-                unresolved += 1
-            except Exception:
-                failed += 1
-
-        return {
-            "apply": apply,
-            "limit": max(1, int(limit)),
-            "mode": mode_filter,
-            "account_scope": (str(account_scope or "").strip() or None),
-            "scanned": scanned,
-            "created": created,
-            "updated": updated,
-            "unresolved": unresolved,
-            "skipped": skipped,
-            "failed": failed,
-            "items": preview,
-        }
-
-    def backfill_journal_v2(
-        self,
-        *,
-        apply: bool,
-        limit: int,
-        mode: str | None = None,
-        account_scope: str | None = None,
-    ) -> Dict[str, Any]:
-        return self.backfill_v1_review_notes_to_v2(
-            apply=apply,
-            limit=limit,
-            mode=mode,
-            account_scope=account_scope,
-        )
-
-    def update_run_review(self, run_id: str, *, review_status: str, notes: Optional[str] = None) -> Dict[str, Any]:
-        mapped_review_state = {
-            "pending": "pending",
-            "in_progress": "in_progress",
-            "completed": "reviewed",
-            "reviewed": "reviewed",
-            "skipped": "waived",
-            "waived": "waived",
-        }.get(str(review_status), str(review_status))
-        run = self._require_run(run_id)
-        metadata = dict(run.metadata or {})
-        if notes is not None:
-            metadata["review_notes"] = notes
-        return self.update_run(run_id, review_state=mapped_review_state, metadata=metadata)
 
     def append_decision_event(self, run_id: str, event: JournalDecisionEvent) -> JournalDecisionEvent:
         self._require_run(run_id)
@@ -3206,34 +2133,6 @@ class JournalService:
             items.append(payload)
         return items
 
-    def list_runs_page(
-        self,
-        *,
-        strategy_family: Optional[str] = None,
-        execution_mode: Optional[str] = None,
-        status: Optional[str] = None,
-        review_state: Optional[str] = None,
-        page: int = 1,
-        page_size: int = 100,
-    ) -> Dict[str, Any]:
-        safe_page = max(1, int(page))
-        safe_page_size = max(1, int(page_size))
-        offset = (safe_page - 1) * safe_page_size
-        items = self.list_runs(
-            strategy_family=strategy_family,
-            execution_mode=execution_mode,
-            status=status,
-            review_state=review_state,
-            limit=safe_page_size,
-            offset=offset,
-        )
-        total = self.repository.count_runs(
-            strategy_family=strategy_family,
-            execution_mode=execution_mode,
-            status=status,
-            review_state=review_state,
-        )
-        return {"items": items, "total": total, "page": safe_page, "page_size": safe_page_size}
 
     def recompute_run_summary(self, run_id: str, *, calc_version: str = DEFAULT_CALC_VERSION) -> Dict[str, Any]:
         run = self._require_run(run_id)
@@ -3258,42 +2157,6 @@ class JournalService:
             "equity_points": _serialize_decimal([point.model_dump(mode="python") for point in equity_points]),
         }
 
-    def get_run_summary(self, run_id: str, *, calc_version: str = DEFAULT_CALC_VERSION) -> Dict[str, Any]:
-        snapshot = self.repository.get_latest_metric_snapshot(
-            subject_type="run",
-            subject_id=run_id,
-            window="since_inception",
-            calc_version=calc_version,
-        )
-        if snapshot is None:
-            self.recompute_run_summary(run_id, calc_version=calc_version)
-            snapshot = self.repository.get_latest_metric_snapshot(
-                subject_type="run",
-                subject_id=run_id,
-                window="since_inception",
-                calc_version=calc_version,
-            )
-        run = self._require_run(run_id)
-        equity_points = self.repository.list_equity_points(subject_type="run", subject_id=run_id, interval="1d")
-        benchmark_prices = self.repository.list_benchmark_prices(run.benchmark_id)
-        comparison = compare_return_series(equity_points, benchmark_prices)
-        return {
-            "run_id": run_id,
-            "benchmark_id": run.benchmark_id,
-            "metrics": _serialize_decimal(snapshot.metrics if snapshot else {}),
-            "comparison": _serialize_decimal([
-                {
-                    "trading_day": point.trading_day,
-                    "subject_return_pct": point.subject_return_pct,
-                    "benchmark_return_pct": point.benchmark_return_pct,
-                    "excess_return_pct": point.excess_return_pct,
-                    "subject_cumulative_return": point.subject_cumulative_return,
-                    "benchmark_cumulative_return": point.benchmark_cumulative_return,
-                    "excess_cumulative_return": point.excess_cumulative_return,
-                }
-                for point in comparison
-            ]),
-        }
 
     def refresh_benchmark_daily_prices(
         self,
@@ -3354,59 +2217,6 @@ class JournalService:
                 results.append({"run_id": str(run.id), "error": str(exc)})
         return results
 
-    def backfill_option_strategy_runs(self, *, limit: int = 100, apply: bool = False) -> Dict[str, Any]:
-        candidates = self._load_unlinked_option_strategy_runs(limit=limit)
-        created_run_ids: List[str] = []
-        preview_items: List[Dict[str, Any]] = []
-        for row in candidates:
-            preview_items.append(
-                {
-                    "option_strategy_run_id": str(row.get("id")),
-                    "execution_mode": row.get("execution_mode") or "paper",
-                    "status": row.get("status"),
-                    "underlying": row.get("underlying"),
-                    "user_intent": row.get("user_intent"),
-                }
-            )
-            if not apply:
-                continue
-            metadata = {
-                "option_strategy_run": {
-                    "underlying": row.get("underlying"),
-                    "expiry": row.get("expiry").isoformat() if row.get("expiry") else None,
-                    "user_intent": row.get("user_intent"),
-                    "inferred_structure": row.get("inferred_structure"),
-                    "inferred_family": row.get("inferred_family"),
-                    "algo_instance_id": row.get("algo_instance_id"),
-                }
-            }
-            run = JournalRun(
-                strategy_family="options_strategy",
-                strategy_name=row.get("inferred_structure") or row.get("user_intent"),
-                entry_surface="quick_trade",
-                execution_mode=row.get("execution_mode") or "paper",
-                account_ref=None,
-                status="closed" if row.get("status") == "success" else "open",
-                capital_basis_type="margin_used",
-                started_at=row.get("created_at") or _utcnow(),
-                source_summary={"backfilled_from": "option_strategy_runs"},
-                metadata=metadata,
-            )
-            run_id = self.repository.create_run(run)
-            self.repository.link_source(
-                JournalSourceLink(
-                    run_id=run_id,
-                    source_type=SourceType.OPTION_STRATEGY_RUN,
-                    source_key=str(row["id"]),
-                )
-            )
-            created_run_ids.append(run_id)
-        return {
-            "apply": apply,
-            "candidate_count": len(candidates),
-            "created_run_ids": created_run_ids,
-            "candidates": preview_items,
-        }
 
     def _build_run_metrics(
         self,
@@ -3556,24 +2366,5 @@ class JournalService:
                     "end_day": end_day,
                     "aliases": aliases,
                 },
-            ).mappings().all()
-        return [dict(row) for row in rows]
-
-    def _load_unlinked_option_strategy_runs(self, *, limit: int) -> List[Dict[str, Any]]:
-        with self.repository.unit_of_work() as db:
-            rows = db.execute(
-                text(
-                    """
-                    SELECT osr.*
-                    FROM public.option_strategy_runs osr
-                    LEFT JOIN public.journal_source_links jsl
-                      ON jsl.source_type = 'option_strategy_run'
-                     AND jsl.source_key = CAST(osr.id AS text)
-                    WHERE jsl.id IS NULL
-                    ORDER BY osr.created_at ASC
-                    LIMIT :limit
-                    """
-                ),
-                {"limit": max(1, int(limit))},
             ).mappings().all()
         return [dict(row) for row in rows]

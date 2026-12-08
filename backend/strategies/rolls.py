@@ -100,16 +100,8 @@ class RollPlanMismatch(RollError):
     reason_code = "ROLL_PLAN_MISMATCH"
 
 
-class RollCloseNotReleased(RollError):
-    """A close was attempted before the roll released it."""
-
-    reason_code = "ROLL_CLOSE_NOT_RELEASED"
 
 
-class RollUnknown(RollError):
-    """A plan names a roll that does not exist for this strategy."""
-
-    reason_code = "ROLL_UNKNOWN"
 
 
 class RollNotFlat(RollError):

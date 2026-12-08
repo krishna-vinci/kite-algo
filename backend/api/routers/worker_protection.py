@@ -6,7 +6,7 @@ import json
 import os
 import uuid
 from datetime import datetime, timedelta
-from typing import Any, AsyncGenerator, Dict, List, Mapping, NoReturn, Optional, Tuple
+from typing import Any, AsyncGenerator, Dict, List, NoReturn, Optional, Tuple
 from fastapi import APIRouter, HTTPException, Query, Request, WebSocket
 from fastapi.responses import StreamingResponse
 from sqlalchemy import text
@@ -19,7 +19,7 @@ from backend.options.protection.ownership import (
     OWNER_UNKNOWN as _OPTION_PROTECTION_OWNER_UNKNOWN,
     OptionProtectionOwnerRefusal,
 )
-from backend.api.schemas.worker import WorkerDecisionEventRequest, WorkerProtectionPatchRequest, WorkerRiskPatchRequest, WorkerRunPnlLeg, WorkerRunPnlSnapshot, WorkerRunPnlTotals, WorkerFundsSegment, WorkerFundsSnapshot, WorkerExitRequest
+from backend.api.schemas.worker import WorkerDecisionEventRequest, WorkerProtectionPatchRequest, WorkerRiskPatchRequest, WorkerRunPnlLeg, WorkerRunPnlSnapshot, WorkerRunPnlTotals, WorkerFundsSegment, WorkerFundsSnapshot
 from backend.api.routers.worker_shared import *
 from backend.api.services.hosted_attempt import (
     assert_hosted_discretionary_mutation_allowed,
@@ -596,17 +596,6 @@ async def _worker_run_pnl_stream(request: Request, run: Dict[str, Any], *, inter
                 heartbeat_counter = 0
         await asyncio.sleep(safe_interval)
 
-async def _option_run_status_for_worker(request: Request, strategy_run_id: str) -> str | None:
-    try:
-        from backend.options.execution.store import get_option_run_store
-
-        store = get_option_run_store()
-        run = await asyncio.to_thread(store.get_run, strategy_run_id)
-        return str(run.status or "")
-    except KeyError:
-        return None
-    except Exception:
-        return _OPTION_PROTECTION_STATE_UNAVAILABLE
 
 async def _option_run_protection_snapshot_for_worker(
     request: Request,

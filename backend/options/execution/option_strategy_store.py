@@ -101,13 +101,6 @@ class OptionStrategyStore:
         finally:
             session.close()
 
-    def get_linked_journal_run_id(self, run_id: str) -> str | None:
-        if self._journal_service is None:
-            return None
-        return self._journal_service.resolve_run_id(
-            source_type="option_strategy_run",
-            source_key=str(run_id),
-        )
 
     def _mirror_journal_run(
         self,

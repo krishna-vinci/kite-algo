@@ -30,7 +30,6 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from sqlalchemy import func, select, text
-from sqlalchemy.exc import SQLAlchemyError
 
 from backend.strategies.attribution_models import (
     LivePlanSubmission,
@@ -133,10 +132,6 @@ class ReleaseForbidden(ReservationError):
     reason_code = "RELEASE_FORBIDDEN"
 
 
-class DispositionUnproven(ReservationError):
-    """V1 has no proved execution state, so disposition cannot be confirmed."""
-
-    reason_code = "DISPOSITION_UNPROVEN"
 
 
 @dataclass(frozen=True)
@@ -212,12 +207,6 @@ class ReservationLedger:
             if owns_db:
                 session.close()
 
-    def available_capacity(
-        self, *, account_id: str, allocation_inr: Optional[float], db: Optional[Any] = None
-    ) -> Optional[float]:
-        if allocation_inr is None:
-            return None
-        return float(allocation_inr) - self.held_notional(account_id=account_id, db=db)
 
     # -- claim --------------------------------------------------------------
 
@@ -595,13 +584,6 @@ class ReservationLedger:
             if owns:
                 session.close()
 
-    def _account_for(self, session: Any, plan_id: str) -> str:
-        row = session.execute(
-            select(StrategyReservation.account_id).where(
-                StrategyReservation.plan_id == str(plan_id)
-            )
-        ).first()
-        return str(row[0]) if row is not None else ""
 
     def _authorized_increase_inr(
         self, session: Any, reservation_id: str, *, authorization_key: Optional[str] = None
@@ -955,24 +937,6 @@ class ReservationLedger:
             row.status = "action_required"
         return self.get(reservation_id)
 
-    def confirm_disposition(
-        self, reservation_id: str, *, actor_id: Optional[str] = None, now: Optional[datetime] = None
-    ) -> Dict[str, Any]:
-        """Refuse in V1: there is no proved execution state to confirm against.
-
-        ``action_required`` releases unused capacity only after the execution state
-        is proven AND the account owner confirms the disposition. Neither exists
-        yet, so this refuses rather than releasing capacity on an unproven guess.
-        """
-        raise DispositionUnproven(
-            {
-                "reservation_id": str(reservation_id),
-                "message": (
-                    "Disposition cannot be confirmed in V1: no proved execution state exists, "
-                    "so unused capacity stays held."
-                ),
-            }
-        )
 
     # -- reads --------------------------------------------------------------
 

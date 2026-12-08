@@ -5,7 +5,7 @@ import hashlib
 import logging
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -404,43 +404,7 @@ class BracketRuntimeStore:
                 action_reason="exit_placement_failed",
             )
 
-    def has_active_bracket_for_run(self, strategy_run_id: str) -> bool:
-        db = self.session_factory()
-        try:
-            row = db.execute(
-                text(
-                    """
-                    SELECT 1
-                    FROM public.bracket_intents
-                    WHERE strategy_run_id = :strategy_run_id
-                      AND status = ANY(:states)
-                    LIMIT 1
-                    """
-                ),
-                {"strategy_run_id": strategy_run_id, "states": list(BRACKET_ACTIVE_STATES)},
-            ).fetchone()
-            return bool(row)
-        finally:
-            db.close()
 
-    def has_pending_actions_for_run(self, strategy_run_id: str) -> bool:
-        db = self.session_factory()
-        try:
-            row = db.execute(
-                text(
-                    """
-                    SELECT 1
-                    FROM public.bracket_actions
-                    WHERE strategy_run_id = :strategy_run_id
-                      AND status IN ('pending', 'claimed')
-                    LIMIT 1
-                    """
-                ),
-                {"strategy_run_id": strategy_run_id},
-            ).fetchone()
-            return bool(row)
-        finally:
-            db.close()
 
     def request_cancel_bracket(self, db: Session, *, strategy_run_id: str, bracket_intent_id: str) -> Dict[str, Any]:
         intent = self.get_bracket_intent(db, strategy_run_id=strategy_run_id, bracket_intent_id=bracket_intent_id)

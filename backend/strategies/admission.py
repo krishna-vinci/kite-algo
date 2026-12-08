@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from backend.strategies import market_session
@@ -36,9 +36,6 @@ from backend.strategies.attribution_models import (
     AccountReconciliationVersion,
     StrategyAdmissionPolicy,
     effective_allocation,
-    StrategyPositionProjection,
-    StrategyProjectionState,
-    StrategyReservation,
 )
 from backend.strategies.reservations import ReservationLedger
 
@@ -312,33 +309,6 @@ class AdmissionService:
 
     # -- post-plan exposure (per instrument, canonical coordinates) ---------
 
-    def capacity_held_inr(
-        self,
-        *,
-        account_id: str,
-        strategy_id: str,
-        execution_environment: str,
-        exclude_plan_id: Optional[str] = None,
-    ) -> Dict[str, float]:
-        """Capacity held for ONE strategy in ONE environment (shared rule).
-
-        Delegates to :mod:`backend.strategies.financing` so admission and the
-        reservation ledger can never drift: the rule is defined once.
-
-        ``exclude_plan_id`` is passed through for send-time re-evaluation: the
-        plan's own reservation is the claim being re-checked, so it must not be
-        counted as capacity held beside the plan.
-        """
-        from backend.strategies.financing import capacity_held
-
-        with self.session_factory() as session:
-            return capacity_held(
-                session,
-                account_id=account_id,
-                strategy_id=strategy_id,
-                execution_environment=execution_environment,
-                exclude_plan_id=exclude_plan_id,
-            )
 
     def plan_exposure(
         self,
@@ -358,35 +328,7 @@ class AdmissionService:
                 session, plan, execution_environment=execution_environment
             )
 
-    def attributed_consumption(
-        self, *, strategy_id: str, account_id: str, reference_price: Optional[float]
-    ) -> float:
-        """Σ approximate notional of the strategy's live book (G1 projection).
 
-        This is *attributed consumption*: exposure the strategy already holds, so
-        it counts against the allocation before any new plan may claim capacity.
-        """
-        price = _as_float(reference_price) or 0.0
-        with self.session_factory() as session:
-            rows = session.execute(
-                select(StrategyPositionProjection.net_quantity).where(
-                    StrategyPositionProjection.account_id == str(account_id),
-                    StrategyPositionProjection.strategy_id == str(strategy_id),
-                    StrategyPositionProjection.execution_environment == "live",
-                )
-            ).scalars().all()
-        return float(sum(abs(float(quantity or 0)) for quantity in rows) * abs(price))
-
-    def reserved_notional(self, *, account_id: str, strategy_id: Optional[str] = None) -> float:
-        """Capacity currently held by reservations on the account."""
-        with self.session_factory() as session:
-            query = select(func.coalesce(func.sum(StrategyReservation.reserved_notional_inr), 0.0)).where(
-                StrategyReservation.account_id == str(account_id),
-                StrategyReservation.status.in_(CAPACITY_HOLDING_STATUSES),
-            )
-            if strategy_id is not None:
-                query = query.where(StrategyReservation.strategy_id == str(strategy_id))
-            return float(session.execute(query).scalar() or 0.0)
 
     def reconciliation_version(self, *, account_id: str) -> int:
         with self.session_factory() as session:

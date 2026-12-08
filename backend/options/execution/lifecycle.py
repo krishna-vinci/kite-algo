@@ -194,9 +194,3 @@ def mark_closed(state: OptionRunState) -> OptionRunState:
     next_state = transition_to(state, OptionRunStatus.EXITED)
     next_state.pending_legs = []
     return next_state
-
-
-def mark_settled(state: OptionRunState) -> OptionRunState:
-    next_state = transition_to(state, OptionRunStatus.SETTLED)
-    next_state.pending_legs = []
-    return next_state

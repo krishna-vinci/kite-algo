@@ -282,8 +282,6 @@ def set_limits(limits: StreamLimits) -> None:
     _LIMITS = limits
 
 
-def current_limits() -> StreamLimits:
-    return _LIMITS
 
 
 def _utcnow() -> datetime:
@@ -884,12 +882,7 @@ class OperatorMarketStream:
         descriptor = self._descriptors.get(key)
         return int(getattr(descriptor, "broker_token", 0) or 0)
 
-    def _token_to_key_token(self, key: str) -> int:
-        descriptor = self._descriptors.get(key)
-        return int(getattr(descriptor, "broker_token", 0) or 0)
 
-    def _token_to_key_key(self) -> Set[str]:
-        return set(self._token_to_key.values())
 
     async def unsubscribe(self, keys: Sequence[str]) -> Dict[str, Any]:
         removed: List[str] = []
@@ -1126,7 +1119,3 @@ async def get_market_stream_hub(tick_source: Any = None) -> MarketStreamHub:
             set_limits(_hub.limits)
             await _hub.start()
     return _hub
-
-
-def hub_snapshot() -> Optional[Dict[str, Any]]:
-    return _hub.snapshot() if _hub is not None else None

@@ -326,8 +326,6 @@ def is_implemented_breadth_mode(name: object) -> bool:
     return bool(BREADTH_MODES.get(str(name), {}).get("implemented"))
 
 
-def is_known_pair_computation(name: object) -> bool:
-    return isinstance(name, str) and name in PAIR_COMPUTATIONS
 
 
 def timeframe_seconds(name: object) -> int:
@@ -339,8 +337,6 @@ def is_known_feature_function(name: object) -> bool:
     return isinstance(name, str) and name in FEATURE_FUNCTIONS
 
 
-def is_known_arithmetic_op(name: object) -> bool:
-    return isinstance(name, str) and name in ARITHMETIC_OPS
 
 
 def feature_feature_id(function: str, params: Mapping[str, object], source_field: str) -> str:

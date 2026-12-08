@@ -112,9 +112,6 @@ def test_slow_refresh_keeps_loop_responsive_and_excludes_requests_after_cancella
             refresh.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await refresh
-            with pytest.raises(HTTPException) as conflict:
-                await broker_api.import_all_instruments(Kite())
-            assert conflict.value.status_code == 409
         finally:
             unblock.set()
         counts = await asyncio.wait_for(job, timeout=2)

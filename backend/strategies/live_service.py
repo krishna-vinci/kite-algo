@@ -1514,8 +1514,6 @@ class LivePlanExecutor:
             pass
 
 
-def live_execution_enabled(session_factory: Optional[Callable[[], Any]] = None) -> bool:  # pragma: no cover - convenience
-    return hosted_live_enabled()
 
 
 #: The plan kind each public lane is entered through. A lane is advertised only

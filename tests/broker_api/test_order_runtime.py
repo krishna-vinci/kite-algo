@@ -10,7 +10,6 @@ from tests.support.test_support import install_dependency_stubs
 
 install_dependency_stubs()
 
-from backend.broker_api.instruments.instruments_repository import InstrumentsRepository
 from backend.broker_api.orders.order_runtime import (
     CanonicalOrderEventRuntime,
     RealTimePositionsService,
@@ -883,16 +882,3 @@ class OrderRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(processed, 1)
         bracket_store.mark_projection_inconsistent_if_linked.assert_called_once()
         publish_event.assert_not_awaited()
-
-
-class InstrumentsRepositoryTests(unittest.TestCase):
-    def test_session_factory_is_closed_after_each_query(self):
-        session = MagicMock()
-        session.execute.return_value = FakeResult(scalar=15)
-        repo = InstrumentsRepository(db=lambda: session)
-
-        lot_size = repo.get_lot_size(12345)
-
-        self.assertEqual(lot_size, 15)
-        session.execute.assert_called_once()
-        session.close.assert_called_once()

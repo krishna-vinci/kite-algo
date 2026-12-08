@@ -12,7 +12,6 @@ import os
 import unittest
 
 from backend.options.protection.hedge_gate import (
-    entry_blocked_by_protection,
     hedge_fill_gate,
     hedge_fill_timeout_seconds,
 )
@@ -178,11 +177,6 @@ class DegenerateInputTests(unittest.TestCase):
 
 
 class PartialEntryProtectionTests(unittest.TestCase):
-    def test_a_triggered_guard_blocks_new_legs(self):
-        self.assertTrue(entry_blocked_by_protection({"status": "triggered"}))
-        self.assertFalse(entry_blocked_by_protection({"status": "monitoring"}))
-        self.assertFalse(entry_blocked_by_protection({}))
-
     def test_blocking_new_legs_is_not_blocking_exits(self):
         """A guard that stopped exits would trap the half-built structure."""
         decision = hedge_fill_gate(

@@ -986,14 +986,6 @@ def _plan_pipeline(request: Request, session_factory: Any) -> PlanExecutionPipel
     )
 
 
-def _execution_request_service(request: Request, session_factory: Any):
-    from backend.strategies.execution_requests import ExecutionRequestService
-
-    return ExecutionRequestService(
-        session_factory,
-        pipeline=_plan_pipeline(request, session_factory),
-        authorization=_authorization_service(session_factory),
-    )
 
 
 def _plan_or_404(store: Any, *, owner: str, repo: Any, strategy_id: str, plan_id: str) -> Dict[str, Any]:

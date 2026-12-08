@@ -22,7 +22,7 @@ import math
 import threading
 from collections import OrderedDict, deque
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from backend.alerts import features as feature_functions
 from backend.alerts.predicates import Observation
@@ -78,20 +78,6 @@ def feature_functions_feature_id(function: str, params: dict, source: str) -> st
     return f"{function}:{canonical}:{source}"
 
 
-def _bars_from_observations(observations: Sequence[Observation]) -> list[dict]:
-    bars = []
-    for obs in observations:
-        bars.append(
-            {
-                "ts": obs.ts,
-                "open": obs.open,
-                "high": obs.high,
-                "low": obs.low,
-                "close": obs.close,
-                "volume": obs.volume,
-            }
-        )
-    return bars
 
 
 class _Window:
@@ -183,9 +169,6 @@ class FeatureEngine:
                 self._latest.pop(window_key, None)
                 self._window_lru.pop(window_key, None)
 
-    def has_declarations(self, instrument_key: str, timeframe: str) -> bool:
-        with self._lock:
-            return bool(self._specs.get((instrument_key, timeframe)))
 
     # -- warmup --------------------------------------------------------------
 

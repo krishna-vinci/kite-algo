@@ -26,7 +26,7 @@ from __future__ import annotations
 import math
 import os
 from dataclasses import dataclass, field
-from typing import Any, Dict, Mapping, Optional
+from typing import Any, Dict, Optional
 
 #: How long a hedge leg may remain unfilled before the structure stops waiting.
 HEDGE_FILL_TIMEOUT_ENV = "OPTION_HEDGE_FILL_TIMEOUT_SECONDS"
@@ -166,31 +166,3 @@ def hedge_fill_gate(
             "unreleased_quantity": dependent - released,
         },
     )
-
-
-def hedge_legs(legs: Any) -> list:
-    """Protective BUY legs: what a structure relies on to bound its liability."""
-    return [
-        dict(leg)
-        for leg in (legs or [])
-        if str(leg.get("side") or leg.get("transaction_type") or "").upper() == "BUY"
-    ]
-
-
-def short_legs(legs: Any) -> list:
-    """SELL legs: the ones whose release must be gated."""
-    return [
-        dict(leg)
-        for leg in (legs or [])
-        if str(leg.get("side") or leg.get("transaction_type") or "").upper() == "SELL"
-    ]
-
-
-def entry_blocked_by_protection(protection_state: Mapping[str, Any]) -> bool:
-    """Whether a triggered structure guard stops new legs from being submitted.
-
-    Protection triggering during a partial entry blocks NEW risk; it never blocks
-    the exits that reduce what is already on. A guard that stopped exits would trap
-    a half-built structure in exactly the shape the guard fired to avoid.
-    """
-    return str((protection_state or {}).get("status") or "") == "triggered"

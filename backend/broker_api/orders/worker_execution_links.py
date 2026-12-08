@@ -6,7 +6,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from backend.app.database import SessionLocal
-from backend.shared.serialization import _json_loads, _row_mapping, _to_int
+from backend.shared.serialization import _row_mapping
 
 
 class WorkerExecutionLinksStore:
@@ -241,114 +241,8 @@ class WorkerExecutionLinksStore:
         finally:
             db.close()
 
-    def has_execution_links_for_run(self, *, strategy_run_id: str, account_id: str, db: Optional[Session] = None) -> bool:
-        owns_db = db is None
-        session = db or self.session_factory()
-        try:
-            row = session.execute(
-                text(
-                    """
-                    SELECT 1
-                    FROM public.worker_live_execution_links
-                    WHERE strategy_run_id = :strategy_run_id
-                      AND account_id = :account_id
-                    LIMIT 1
-                    """
-                ),
-                {"strategy_run_id": strategy_run_id, "account_id": account_id},
-            ).fetchone()
-            return bool(row)
-        finally:
-            if owns_db:
-                session.close()
 
-    def list_attribution_refs_for_run(self, *, strategy_run_id: str, account_id: str, db: Optional[Session] = None) -> Dict[str, List[str]]:
-        owns_db = db is None
-        session = db or self.session_factory()
-        try:
-            rows = session.execute(
-                text(
-                    """
-                    SELECT broker_order_id, client_order_ref
-                    FROM public.worker_live_execution_links
-                    WHERE strategy_run_id = :strategy_run_id
-                      AND account_id = :account_id
-                    """
-                ),
-                {"strategy_run_id": strategy_run_id, "account_id": account_id},
-            ).fetchall()
-            broker_order_ids = sorted(
-                {
-                    str(_row_mapping(row).get("broker_order_id") or "").strip()
-                    for row in rows
-                    if str(_row_mapping(row).get("broker_order_id") or "").strip()
-                }
-            )
-            client_order_refs = sorted(
-                {
-                    str(_row_mapping(row).get("client_order_ref") or "").strip()
-                    for row in rows
-                    if str(_row_mapping(row).get("client_order_ref") or "").strip()
-                }
-            )
-            return {"broker_order_ids": broker_order_ids, "client_order_refs": client_order_refs}
-        finally:
-            if owns_db:
-                session.close()
 
-    def has_unresolved_execution_for_run(self, *, strategy_run_id: str, account_id: str, db: Optional[Session] = None) -> bool:
-        owns_db = db is None
-        session = db or self.session_factory()
-        try:
-            net_row = session.execute(
-                text(
-                    """
-                    SELECT COALESCE(SUM(
-                        CASE
-                            WHEN UPPER(COALESCE(otf.transaction_type, '')) = 'BUY' THEN otf.quantity
-                            WHEN UPPER(COALESCE(otf.transaction_type, '')) = 'SELL' THEN -otf.quantity
-                            ELSE 0
-                        END
-                    ), 0) AS net_quantity
-                    FROM public.worker_live_execution_links wl
-                    INNER JOIN public.order_trade_fills otf
-                      ON otf.account_id = wl.account_id
-                     AND otf.trade_id = wl.trade_id
-                    WHERE wl.strategy_run_id = :strategy_run_id
-                      AND wl.account_id = :account_id
-                      AND wl.trade_id IS NOT NULL
-                    """
-                ),
-                {"strategy_run_id": strategy_run_id, "account_id": account_id},
-            ).fetchone()
-            net_quantity = _to_int(_row_mapping(net_row).get("net_quantity"))
-            if net_quantity != 0:
-                return True
-
-            non_terminal = session.execute(
-                text(
-                    """
-                    SELECT 1
-                    FROM public.worker_live_execution_links wl
-                    LEFT JOIN public.order_state_projection osp
-                      ON osp.account_id = wl.account_id
-                     AND osp.order_id = wl.broker_order_id
-                    WHERE wl.strategy_run_id = :strategy_run_id
-                      AND wl.account_id = :account_id
-                      AND wl.trade_id IS NULL
-                      AND (
-                        osp.order_id IS NULL
-                        OR UPPER(COALESCE(osp.latest_status, '')) NOT IN ('COMPLETE', 'CANCELLED', 'REJECTED', 'LAPSED')
-                      )
-                    LIMIT 1
-                    """
-                ),
-                {"strategy_run_id": strategy_run_id, "account_id": account_id},
-            ).fetchone()
-            return bool(non_terminal)
-        finally:
-            if owns_db:
-                session.close()
 
 
 worker_execution_links_store = WorkerExecutionLinksStore()

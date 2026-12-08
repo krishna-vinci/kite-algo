@@ -250,7 +250,6 @@ def test_bfo_contracts_alias_broker_token_and_keep_catalog_metadata(catalog_repo
     assert {row["instrument_token"] for row in contracts} == {2001, 2002}
     assert {row["option_type"] for row in contracts} == {"CE", "PE"}
     assert {row["lot_size"] for row in contracts} == {20}
-    assert catalog_repo.get_lot_size(2001) == 20
     instrument = catalog_repo.get_instrument_by_token(2001)
     assert instrument is not None
     assert instrument["tick_size"] == pytest.approx(0.05)

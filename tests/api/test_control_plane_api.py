@@ -13,7 +13,6 @@ from tests.support.test_support import install_dependency_stubs
 install_dependency_stubs()
 
 from backend.api.services.control_plane import (  # noqa: E402
-    build_empty_snapshot,
     build_strategy_positions_snapshot,
     cancel_control_strategy_orders,
     compute_worker_health,
@@ -255,17 +254,6 @@ class ControlPlaneHealthTests(unittest.TestCase):
         self.assertEqual(healthy["heartbeat_age_sec"], 20)
         self.assertEqual(stale["health_status"], "stale")
         self.assertEqual(disconnected["health_status"], "disconnected")
-
-
-class ControlPlaneSnapshotContractTests(unittest.TestCase):
-    def test_empty_snapshot_has_stable_top_level_contract(self):
-        snapshot = build_empty_snapshot(now=datetime(2026, 4, 25, 12, 0, tzinfo=timezone.utc))
-
-        self.assertEqual(snapshot["generated_at"], "2026-04-25T12:00:00+00:00")
-        self.assertEqual(snapshot["totals"]["strategy_count"], 0)
-        self.assertEqual(snapshot["totals"]["open_strategy_count"], 0)
-        self.assertEqual(snapshot["strategies"], [])
-        self.assertEqual(snapshot["unattributed"]["display_name"], "Manual / unattributed broker exposure")
 
 
 class ControlPlaneAggregationTests(unittest.IsolatedAsyncioTestCase):

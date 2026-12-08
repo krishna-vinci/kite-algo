@@ -72,7 +72,6 @@ from backend.options.market.freshness import (
 from .live_limit_orders import (
     # Re-exported under its historical name: C1.1's drift bound and the
     # bounded-LIMIT derivation it feeds now both live in ``live_limit_orders``.
-    DEFAULT_STAGED_BUY_MAX_PRICE_DRIFT_PCT,
     LIVE_LIMIT_TICK_UNKNOWN,
     ORDER_TYPE_LIMIT,
     ORDER_TYPE_MARKET,
@@ -907,27 +906,6 @@ class LivePlanAdapter:
                 )
         return detail
 
-    @classmethod
-    def _single_leg(cls, plan: Mapping[str, Any]) -> Dict[str, Any]:
-        plan_id = str(plan.get("plan_id") or "")
-        plan_kind = str(plan.get("plan_kind") or "")
-        if plan_kind not in LIVE_SUPPORTED_PLAN_KINDS:
-            raise LiveRefusal(
-                "LIVE_PLAN_KIND_UNSUPPORTED",
-                {
-                    "plan_id": plan_id,
-                    "plan_kind": plan_kind,
-                    "supported": list(LIVE_SUPPORTED_PLAN_KINDS),
-                    "message": "live support remains incomplete: this plan kind is not carried",
-                },
-            )
-        legs = cls._legs(plan)
-        if len(legs) != 1:
-            raise LiveRefusal(
-                "LIVE_PLAN_COMPOUND_UNSUPPORTED",
-                {"plan_id": plan_id, "plan_kind": plan_kind, "leg_count": len(legs)},
-            )
-        return legs[0]
 
     def _check_binding(self, plan: Mapping[str, Any], binding: Mapping[str, Any]) -> Dict[str, Any]:
         plan_id = str(plan.get("plan_id") or "")
@@ -3893,36 +3871,6 @@ class LivePlanAdapter:
             steps=steps,
         )
 
-    def _as_submission(self, stored: Mapping[str, Any]) -> LiveSubmission:
-        """One stored claim as a ``LiveSubmission`` (no parent protocol needed)."""
-        state = str(stored.get("state") or "")
-        return LiveSubmission(
-            plan_id=str(stored.get("plan_id") or ""),
-            state=state,
-            step_ref=str(stored.get("step_ref") or ""),
-            broker_order_ids=[str(value) for value in (stored.get("broker_order_ids") or [])],
-            reason_code=self._STEP_REASON.get(state),
-            detail={
-                **dict(stored.get("delta_snapshot") or {}),
-                **dict(stored.get("detail") or {}),
-            },
-            steps=[
-                {
-                    "step_no": int(stored.get("step_no") or 0),
-                    "step_ref": str(stored.get("step_ref") or ""),
-                    "event": self._STEP_EVENT.get(state, "submitted"),
-                    "state": state,
-                    "refusal_reason": self._STEP_REASON.get(state),
-                    "broker_order_ids": [
-                        str(value) for value in (stored.get("broker_order_ids") or [])
-                    ],
-                    "detail": {
-                        **dict(stored.get("delta_snapshot") or {}),
-                        **dict(stored.get("detail") or {}),
-                    },
-                }
-            ],
-        )
 
     @staticmethod
     def _is_explicit_rejection(result: Any) -> bool:

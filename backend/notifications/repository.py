@@ -490,44 +490,7 @@ class SqlAlchemyNotificationRepository:
             stmt = stmt.where(DeliveryAttempt.outcome == str(outcome))
         return int(session.execute(stmt).scalar_one())
 
-    def get_due_and_stale(self, now: datetime, *, db: Optional[Session] = None):
-        """Return ``(due, stale)`` deliveries at ``now``.
 
-        ``due``: pending/retrying rows claimable right now.
-        ``stale``: delivering rows whose lease expired (crashed workers).
-        """
-        if db is not None:
-            return self._get_due_and_stale(db, now)
-        session = self._session()
-        try:
-            return self._get_due_and_stale(session, now)
-        finally:
-            session.close()
-
-    def _get_due_and_stale(self, session, now):
-        due = list(
-            session.execute(
-                select(Delivery)
-                .where(
-                    Delivery.status.in_(("pending", "retrying")),
-                    or_(Delivery.next_attempt_at.is_(None), Delivery.next_attempt_at <= now),
-                    or_(Delivery.lease_until.is_(None), Delivery.lease_until <= now),
-                )
-                .order_by(Delivery.created_at.asc(), Delivery.id.asc())
-            ).scalars().all()
-        )
-        stale = list(
-            session.execute(
-                select(Delivery)
-                .where(
-                    Delivery.status == "delivering",
-                    Delivery.lease_until.is_not(None),
-                    Delivery.lease_until <= now,
-                )
-                .order_by(Delivery.created_at.asc(), Delivery.id.asc())
-            ).scalars().all()
-        )
-        return due, stale
 
     # -- run-scoped notifications (hosted strategies) -----------------------
 

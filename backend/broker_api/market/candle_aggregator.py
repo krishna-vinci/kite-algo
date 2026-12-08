@@ -6,20 +6,18 @@ Lightweight, resilient, and handles edge cases properly.
 import logging
 import asyncio
 import json
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 from typing import List, Dict, Any, Optional, Set, Tuple
 from dataclasses import dataclass
 from uuid import uuid4
 
 import httpx
-import pytz
 from redis.exceptions import ConnectionError as RedisConnectionError
 
 from .candle_storage import CandleStorage, IST
 from backend.broker_api.core.redis_events import get_redis
 from backend.broker_api.orders.market_runtime_client import get_market_runtime_client, market_runtime_enabled
 from backend.app.database import get_db
-from sqlalchemy.orm import Session
 from sqlalchemy import text
 
 logger = logging.getLogger(__name__)
@@ -183,14 +181,6 @@ class CandleAggregator:
             'stats': self.stats
         }
 
-    async def set_external_tokens(self, owner_id: str, tokens: Set[int] | List[int]) -> None:
-        normalized = {int(token) for token in (tokens or []) if token is not None}
-        if normalized:
-            self.external_token_sources[str(owner_id)] = normalized
-        else:
-            self.external_token_sources.pop(str(owner_id), None)
-        if self.running:
-            await self._refresh_subscriptions()
     
     # ===== Tick Processing =====
     

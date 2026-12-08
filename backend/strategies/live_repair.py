@@ -37,8 +37,6 @@ from __future__ import annotations
 import json
 import uuid
 from datetime import datetime, timezone
-from hashlib import file_digest
-from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from sqlalchemy import text
@@ -86,15 +84,6 @@ DISPOSITION_ABANDONED = "residual_abandoned"
 DISPOSITION_STAGED_DEPENDENT_ABANDONED = "staged_dependent_abandoned"
 
 
-def broker_evidence_file(path: str | Path) -> Dict[str, str]:
-    evidence_path = Path(path).resolve(strict=True)
-    if not evidence_path.is_file():
-        raise ValueError("broker evidence must be a file")
-    with evidence_path.open("rb") as evidence:
-        return {
-            "evidence_path": str(evidence_path),
-            "evidence_sha256": file_digest(evidence, "sha256").hexdigest(),
-        }
 
 
 class LiveRepairRefusal(RuntimeError):
@@ -631,86 +620,6 @@ class LiveRepairService:
             "disposition": disposition,
         }
 
-    def resolve_uncertain_with_broker_evidence(
-        self, *, plan_id: str, step_no: int, actor: str, evidence: str | Path,
-        settle_capacity: bool = True,
-    ) -> Dict[str, Any]:
-        """Record the owner's broker evidence of no fill for an uncertain send.
-
-        The one-off cleanup can defer settlement to its versioned reservation
-        item so capacity has a separate transaction and audit row.
-        """
-        plan_id = str(plan_id)
-        step_no = int(step_no)
-        target = {"plan_id": plan_id, "step_no": step_no}
-        try:
-            detail = {
-                **broker_evidence_file(evidence),
-                "resolution": "owner_broker_evidence",
-                "actor_id": str(actor),
-            }
-        except (OSError, ValueError) as exc:
-            raise LiveRepairRefusal("LIVE_REPAIR_EVIDENCE_REQUIRED", target) from exc
-
-        plan = self._plan_book(plan_id)
-        if plan is None:
-            raise LiveRepairRefusal("LIVE_REPAIR_PLAN_NOT_FOUND", target)
-        book = {
-            "account_id": str(plan["account_id"]),
-            "strategy_id": str(plan["strategy_id"]),
-            "execution_environment": LIVE_ENVIRONMENT,
-        }
-        with self.session_factory() as session:
-            self.barrier.lock_book(session, **book)
-            step = self._step_for_update(session, **target)
-            if step["state"] != "uncertain":
-                raise LiveRepairRefusal("LIVE_REPAIR_NOT_REQUIRED", {**target, "state": step["state"]})
-            intents = session.execute(
-                text(
-                    "SELECT intent_id, status, broker_order_id FROM public.live_order_intents "
-                    "WHERE account_id = :account_id AND idempotency_key = :step_ref FOR UPDATE"
-                ),
-                {"account_id": book["account_id"], "step_ref": step["step_ref"]},
-            ).mappings().all()
-            if self._order_ids(step["broker_order_ids"]) or any(
-                intent["broker_order_id"] is not None for intent in intents
-            ) or self._detail_of(step).get("filled_quantity"):
-                raise LiveRepairRefusal("LIVE_REPAIR_BROKER_ORDER_RECORDED", target)
-            if not intents or any(intent["status"] != "failed" for intent in intents):
-                raise LiveRepairRefusal("LIVE_REPAIR_NO_FAILED_SEND_PROOF", target)
-
-            result = session.execute(
-                text(
-                    "UPDATE public.live_plan_submissions SET state = 'rejected', "
-                    "detail = detail || CAST(:detail AS jsonb), updated_at = NOW(), "
-                    "consumer_token = NULL, consumer_until = NULL "
-                    "WHERE plan_id = :plan_id AND step_no = :step_no AND state = 'uncertain' "
-                    "AND (consumer_until IS NULL OR consumer_until <= NOW())"
-                ),
-                {**target, "detail": json.dumps(detail)},
-            )
-            if result.rowcount != 1:
-                raise LiveRepairRefusal("LIVE_REPAIR_RACE_LOST", target)
-            self.barrier.record_work_event_once(
-                **book, event="work_resolved", ref=str(step["step_ref"]),
-                detail={**detail, "plan_id": plan_id, "outcome": "rejected"},
-                dedupe_key=plan_id, db=session,
-            )
-            self._record_trail(session, **target, disposition=detail, event="rejected")
-            snapshot = step["delta_snapshot"] or {}
-            self.sequence.record_leg_outcome(
-                **target, outcome="rejected", filled=0,
-                ordered=abs(int(snapshot.get("quantity") or 0)), db=session,
-            )
-            session.commit()
-
-        capacity = {}
-        if settle_capacity:
-            capacity = self._settle_capacity(
-                plan_id=plan_id, filled=0, actor=actor, release_reason="owner_broker_evidence",
-            )
-            self._record_capacity(**target, capacity=capacity)
-        return {**target, "state": "rejected", "disposition": detail, "capacity": capacity}
 
     #: The state a staged dependent buy is dispositioned FROM.
     STAGED_DEPENDENT_PRIOR_STATE = "withheld"
@@ -1539,14 +1448,3 @@ class LiveRepairService:
                     orders = []
             return not list(orders or [])
         return True
-
-    @staticmethod
-    def _state_of(session: Any, plan_id: str, step_no: int) -> str:
-        row = session.execute(
-            text(
-                "SELECT state FROM public.live_plan_submissions "
-                "WHERE plan_id = :plan_id AND step_no = :step_no"
-            ),
-            {"plan_id": str(plan_id), "step_no": int(step_no)},
-        ).first()
-        return str(row[0] or "") if row is not None else ""

@@ -21,19 +21,6 @@ from backend.platform.owner_alerts import alert_owner_nowait
 daily_token_ready: asyncio.Event = asyncio.Event()
 
 
-async def ensure_daily_token_ready(timeout: float = 900.0) -> None:
-    """
-    Wait until the daily system token has been refreshed and the gate is opened.
-    Logs if waiting exceeds timeout but continues to wait afterwards.
-    """
-    try:
-        if daily_token_ready.is_set():
-            return
-        logging.info("[GATE] Waiting for daily system token refresh to complete...")
-        await asyncio.wait_for(daily_token_ready.wait(), timeout=timeout)
-    except asyncio.TimeoutError:
-        logging.warning("[GATE] Still waiting for system token refresh; continuing to wait without timeout.")
-        await daily_token_ready.wait()
 
 async def _schedule_daily_token_refresh() -> None:
     """

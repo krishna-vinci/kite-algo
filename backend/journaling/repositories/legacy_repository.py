@@ -17,24 +17,17 @@ from backend.app.database import SessionLocal
 from backend.journaling.models import (
     BenchmarkDailyPrice,
     BenchmarkDefinition,
-    JournalAttachment,
     JournalDecisionEvent,
     JournalEpisode,
     JournalEquityPoint,
     JournalExecutionContext,
     JournalExecutionEnvironment,
     JournalExecutionFact,
-    JournalExecutionIntent,
     JournalMetricSnapshot,
-    JournalNote,
-    JournalNoteRevision,
     JournalRule,
-    JournalRuleEvidence,
     JournalRun,
     JournalRunLeg,
-    JournalStrategyDeployment,
     JournalStrategyTemplate,
-    JournalStrategyVariant,
     JournalSourceLink,
     JournalTimelineEvent,
     ProjectionState,
@@ -289,30 +282,6 @@ class JournalRepository:
         finally:
             db.close()
 
-    def count_runs(self, *, strategy_family: Optional[str] = None, execution_mode: Optional[str] = None, status: Optional[str] = None, review_state: Optional[str] = None) -> int:
-        db = self.session_factory()
-        try:
-            row = db.execute(
-                text(
-                    """
-                    SELECT COUNT(*)
-                    FROM public.journal_runs
-                    WHERE (:strategy_family IS NULL OR strategy_family = :strategy_family)
-                      AND (:execution_mode IS NULL OR execution_mode = :execution_mode)
-                      AND (:status IS NULL OR status = :status)
-                      AND (:review_state IS NULL OR review_state = :review_state)
-                    """
-                ),
-                {
-                    "strategy_family": strategy_family,
-                    "execution_mode": execution_mode,
-                    "status": status,
-                    "review_state": review_state,
-                },
-            )
-            return int(row.scalar_one())
-        finally:
-            db.close()
 
     def list_runs(self, *, strategy_family: Optional[str] = None, execution_mode: Optional[str] = None, status: Optional[str] = None, review_state: Optional[str] = None, updated_after: Optional[datetime] = None, limit: int = 100, offset: int = 0) -> List[JournalRun]:
         db = self.session_factory()
@@ -346,65 +315,7 @@ class JournalRepository:
         finally:
             db.close()
 
-    def list_v1_review_note_candidates(
-        self,
-        *,
-        limit: int = 100,
-        environment_mode: str | None = None,
-        account_scope: str | None = None,
-    ) -> List[Dict[str, Any]]:
-        db = self.session_factory()
-        try:
-            rows = db.execute(
-                text(
-                    """
-                    SELECT
-                        id,
-                        execution_mode,
-                        account_ref,
-                        metadata_json ->> 'review_notes' AS review_notes,
-                        ended_at,
-                        updated_at
-                    FROM public.journal_runs
-                    WHERE COALESCE(metadata_json ->> 'review_notes', '') <> ''
-                      AND (:environment_mode IS NULL OR execution_mode = :environment_mode)
-                      AND (:account_scope IS NULL OR account_ref = :account_scope)
-                    ORDER BY COALESCE(ended_at, updated_at, started_at) ASC, id ASC
-                    LIMIT :limit
-                    """
-                ),
-                {
-                    "environment_mode": environment_mode,
-                    "account_scope": account_scope,
-                    "limit": max(1, int(limit)),
-                },
-            ).mappings().all()
-            return [_row_mapping(row) for row in rows]
-        finally:
-            db.close()
 
-    def list_strategy_templates_for_environment(self, *, environment_id: str) -> list[dict[str, Any]]:
-        db = self.session_factory()
-        try:
-            rows = db.execute(
-                text(
-                    """
-                    SELECT DISTINCT
-                        st.id AS template_id,
-                        st.strategy_family,
-                        st.template_key,
-                        st.display_name
-                    FROM public.journal_execution_contexts ctx
-                    INNER JOIN public.journal_strategy_templates st ON st.id = ctx.strategy_template_id
-                    WHERE ctx.environment_id = CAST(:environment_id AS uuid)
-                    ORDER BY st.strategy_family ASC, st.template_key ASC
-                    """
-                ),
-                {"environment_id": environment_id},
-            ).mappings().all()
-            return [_row_mapping(row) for row in rows]
-        finally:
-            db.close()
 
     def list_run_legs(self, run_id: str) -> List[JournalRunLeg]:
         db = self.session_factory()
@@ -846,36 +757,6 @@ class JournalRepository:
         finally:
             db.close()
 
-    def find_open_live_runs_for_instrument(self, *, account_id: str, instrument_token: int, product: str) -> List[Dict[str, Any]]:
-        db = self.session_factory()
-        try:
-            rows = db.execute(
-                text(
-                    """
-                    SELECT
-                        jr.id AS run_id,
-                        SUM(CASE WHEN UPPER(jef.side) = 'BUY' THEN jef.quantity ELSE -jef.quantity END) AS net_quantity
-                    FROM public.journal_runs jr
-                    INNER JOIN public.journal_execution_facts jef ON jef.run_id = jr.id
-                    WHERE jr.execution_mode = 'live'
-                      AND jr.status = 'open'
-                      AND jr.account_ref = :account_id
-                      AND COALESCE(jef.payload_json -> 'broker_fill' ->> 'instrument_token', '') = :instrument_token
-                      AND COALESCE(jef.payload_json -> 'broker_fill' ->> 'product', '') = :product
-                      AND jef.source_type = 'live_fill'
-                    GROUP BY jr.id
-                    HAVING SUM(CASE WHEN UPPER(jef.side) = 'BUY' THEN jef.quantity ELSE -jef.quantity END) <> 0
-                    """
-                ),
-                {
-                    "account_id": account_id,
-                    "instrument_token": str(int(instrument_token)),
-                    "product": product,
-                },
-            ).mappings().all()
-            return [_row_mapping(row) for row in rows]
-        finally:
-            db.close()
 
     def mark_run_externally_closed_if_flat(self, *, run_id: str) -> None:
         db = self.session_factory()
@@ -938,62 +819,6 @@ class JournalRepository:
         finally:
             db.close()
 
-    def upsert_run_leg(self, run_id: str, leg: JournalRunLeg) -> int:
-        db = self.session_factory()
-        try:
-            result = db.execute(
-                text(
-                    """
-                    INSERT INTO public.journal_run_legs (
-                        run_id,
-                        instrument_token,
-                        exchange,
-                        tradingsymbol,
-                        product,
-                        leg_role,
-                        direction,
-                        opened_quantity,
-                        closed_quantity,
-                        net_quantity,
-                        metadata_json
-                    ) VALUES (
-                        CAST(:run_id AS uuid),
-                        :instrument_token,
-                        :exchange,
-                        :tradingsymbol,
-                        :product,
-                        :leg_role,
-                        :direction,
-                        :opened_quantity,
-                        :closed_quantity,
-                        :net_quantity,
-                        CAST(:metadata_json AS jsonb)
-                    )
-                    RETURNING id
-                    """
-                ),
-                {
-                    "run_id": run_id,
-                    "instrument_token": leg.instrument_token,
-                    "exchange": leg.exchange,
-                    "tradingsymbol": leg.tradingsymbol,
-                    "product": leg.product,
-                    "leg_role": leg.leg_role,
-                    "direction": leg.direction,
-                    "opened_quantity": leg.opened_quantity,
-                    "closed_quantity": leg.closed_quantity,
-                    "net_quantity": leg.net_quantity,
-                    "metadata_json": _json_dumps(leg.metadata),
-                },
-            )
-            leg_id = int(result.scalar_one())
-            db.commit()
-            return leg_id
-        except Exception:
-            db.rollback()
-            raise
-        finally:
-            db.close()
 
     def link_source(self, link: JournalSourceLink) -> int:
         db = self.session_factory()
@@ -1227,104 +1052,7 @@ class JournalRepository:
         finally:
             db.close()
 
-    def upsert_rule(self, rule: JournalRule) -> str:
-        db = self.session_factory()
-        try:
-            if rule.id:
-                db.execute(
-                    text(
-                        """
-                        UPDATE public.journal_rules
-                        SET family_scope = :family_scope,
-                            strategy_scope = :strategy_scope,
-                            title = :title,
-                            rule_type = :rule_type,
-                            enforcement_level = :enforcement_level,
-                            status = :status,
-                            version = :version,
-                            description = :description,
-                            metadata_json = CAST(:metadata_json AS jsonb),
-                            updated_at = NOW()
-                        WHERE id = CAST(:rule_id AS uuid)
-                        """
-                    ),
-                    {
-                        "rule_id": rule.id,
-                        "family_scope": rule.family_scope,
-                        "strategy_scope": rule.strategy_scope,
-                        "title": rule.title,
-                        "rule_type": rule.rule_type,
-                        "enforcement_level": rule.enforcement_level,
-                        "status": rule.status,
-                        "version": rule.version,
-                        "description": rule.description,
-                        "metadata_json": _json_dumps(rule.metadata),
-                    },
-                )
-                db.commit()
-                return rule.id
 
-            row = db.execute(
-                text(
-                    """
-                    INSERT INTO public.journal_rules (
-                        family_scope,
-                        strategy_scope,
-                        title,
-                        rule_type,
-                        enforcement_level,
-                        status,
-                        version,
-                        description,
-                        metadata_json,
-                        created_at
-                    ) VALUES (
-                        :family_scope,
-                        :strategy_scope,
-                        :title,
-                        :rule_type,
-                        :enforcement_level,
-                        :status,
-                        :version,
-                        :description,
-                        CAST(:metadata_json AS jsonb),
-                        :created_at
-                    )
-                    RETURNING id
-                    """
-                ),
-                {
-                    "family_scope": rule.family_scope,
-                    "strategy_scope": rule.strategy_scope,
-                    "title": rule.title,
-                    "rule_type": rule.rule_type,
-                    "enforcement_level": rule.enforcement_level,
-                    "status": rule.status,
-                    "version": rule.version,
-                    "description": rule.description,
-                    "metadata_json": _json_dumps(rule.metadata),
-                    "created_at": rule.created_at,
-                },
-            )
-            rule_id = str(row.scalar_one())
-            db.commit()
-            return rule_id
-        except Exception:
-            db.rollback()
-            raise
-        finally:
-            db.close()
-
-    def get_rule(self, rule_id: str) -> Optional[JournalRule]:
-        db = self.session_factory()
-        try:
-            row = db.execute(
-                text("SELECT * FROM public.journal_rules WHERE id = CAST(:rule_id AS uuid)"),
-                {"rule_id": rule_id},
-            ).mappings().first()
-            return self._rule_from_row(row) if row else None
-        finally:
-            db.close()
 
     def list_rules(
         self,
@@ -1359,38 +1087,6 @@ class JournalRepository:
         finally:
             db.close()
 
-    def count_trade_rows(
-        self,
-        *,
-        run_id: Optional[str] = None,
-        strategy_family: Optional[str] = None,
-        execution_mode: Optional[str] = None,
-        source_type: Optional[str] = None,
-    ) -> int:
-        db = self.session_factory()
-        try:
-            row = db.execute(
-                text(
-                    """
-                    SELECT COUNT(*)
-                    FROM public.journal_execution_facts jef
-                    INNER JOIN public.journal_runs jr ON jr.id = jef.run_id
-                    WHERE (:run_id IS NULL OR jef.run_id = CAST(:run_id AS uuid))
-                      AND (:strategy_family IS NULL OR jr.strategy_family = :strategy_family)
-                      AND (:execution_mode IS NULL OR jr.execution_mode = :execution_mode)
-                      AND (:source_type IS NULL OR jef.source_type = :source_type)
-                    """
-                ),
-                {
-                    "run_id": run_id,
-                    "strategy_family": strategy_family,
-                    "execution_mode": execution_mode,
-                    "source_type": source_type,
-                },
-            )
-            return int(row.scalar_one())
-        finally:
-            db.close()
 
     def list_trade_rows(
         self,
@@ -1500,141 +1196,8 @@ class JournalRepository:
         finally:
             db.close()
 
-    def list_review_queue_rows(
-        self,
-        *,
-        limit: int = 100,
-        review_state: Optional[str] = None,
-    ) -> List[Dict[str, Any]]:
-        db = self.session_factory()
-        try:
-            rows = db.execute(
-                text(
-                    """
-                    SELECT
-                        jr.id,
-                        jr.strategy_family,
-                        jr.strategy_name,
-                        jr.entry_surface,
-                        jr.execution_mode,
-                        jr.status,
-                        jr.review_state,
-                        jr.started_at,
-                        jr.ended_at,
-                        COUNT(DISTINCT jef.id) AS execution_fact_count,
-                        COUNT(DISTINCT jde.id) AS decision_event_count,
-                        COUNT(DISTINCT jsl.id) AS source_link_count,
-                        COALESCE(jms.metrics_json ->> 'net_pnl', NULL) AS net_pnl
-                    FROM public.journal_runs jr
-                    LEFT JOIN public.journal_execution_facts jef ON jef.run_id = jr.id
-                    LEFT JOIN public.journal_decision_events jde ON jde.run_id = jr.id
-                    LEFT JOIN public.journal_source_links jsl ON jsl.run_id = jr.id
-                     LEFT JOIN public.journal_metric_snapshots jms
-                       ON jms.subject_type = 'run'
-                      AND jms.subject_id = CAST(jr.id AS text)
-                      AND jms.time_window = 'since_inception'
-                    WHERE jr.review_state IN ('pending', 'in_progress')
-                      AND (:review_state IS NULL OR jr.review_state = :review_state)
-                    GROUP BY jr.id, jms.metrics_json
-                    ORDER BY COALESCE(jr.ended_at, jr.started_at) DESC
-                    LIMIT :limit
-                    """
-                ),
-                {
-                    "review_state": review_state,
-                    "limit": max(1, int(limit)),
-                },
-            ).mappings().all()
-            return [_row_mapping(row) for row in rows]
-        finally:
-            db.close()
 
-    def list_calendar_summary_rows(
-        self,
-        *,
-        start_day: Optional[date] = None,
-        end_day: Optional[date] = None,
-        strategy_family: Optional[str] = None,
-        execution_mode: Optional[str] = None,
-        limit: int = 366,
-    ) -> List[Dict[str, Any]]:
-        db = self.session_factory()
-        try:
-            rows = db.execute(
-                text(
-                    """
-                    SELECT
-                        DATE(jef.fill_timestamp) AS trading_day,
-                        COUNT(*) AS trade_count,
-                        COUNT(DISTINCT jef.run_id) AS run_count,
-                        SUM(COALESCE(jef.gross_cash_flow, 0)) AS realized_pnl,
-                        SUM(COALESCE(jef.fees_amount, 0) + COALESCE(jef.taxes_amount, 0) + COALESCE(jef.slippage_amount, 0)) AS total_fees,
-                        SUM(CASE WHEN COALESCE(jef.gross_cash_flow, 0) > 0 THEN 1 ELSE 0 END) AS winning_trade_count,
-                        SUM(CASE WHEN COALESCE(jef.gross_cash_flow, 0) < 0 THEN 1 ELSE 0 END) AS losing_trade_count
-                    FROM public.journal_execution_facts jef
-                    INNER JOIN public.journal_runs jr ON jr.id = jef.run_id
-                    WHERE (:start_day IS NULL OR DATE(jef.fill_timestamp) >= :start_day)
-                      AND (:end_day IS NULL OR DATE(jef.fill_timestamp) <= :end_day)
-                      AND (:strategy_family IS NULL OR jr.strategy_family = :strategy_family)
-                      AND (:execution_mode IS NULL OR jr.execution_mode = :execution_mode)
-                    GROUP BY DATE(jef.fill_timestamp)
-                    ORDER BY trading_day DESC
-                    LIMIT :limit
-                    """
-                ),
-                {
-                    "start_day": start_day,
-                    "end_day": end_day,
-                    "strategy_family": strategy_family,
-                    "execution_mode": execution_mode,
-                    "limit": max(1, int(limit)),
-                },
-            ).mappings().all()
-            return [_row_mapping(row) for row in rows]
-        finally:
-            db.close()
 
-    def append_rule_evidence(self, evidence: JournalRuleEvidence) -> int:
-        db = self.session_factory()
-        try:
-            row = db.execute(
-                text(
-                    """
-                    INSERT INTO public.journal_rule_evidence (
-                        run_id,
-                        rule_id,
-                        result,
-                        notes,
-                        evidence_json,
-                        created_at
-                    ) VALUES (
-                        CAST(:run_id AS uuid),
-                        CAST(:rule_id AS uuid),
-                        :result,
-                        :notes,
-                        CAST(:evidence_json AS jsonb),
-                        :created_at
-                    )
-                    RETURNING id
-                    """
-                ),
-                {
-                    "run_id": evidence.run_id,
-                    "rule_id": evidence.rule_id,
-                    "result": evidence.result,
-                    "notes": evidence.notes,
-                    "evidence_json": _json_dumps(evidence.evidence),
-                    "created_at": evidence.created_at,
-                },
-            )
-            evidence_id = int(row.scalar_one())
-            db.commit()
-            return evidence_id
-        except Exception:
-            db.rollback()
-            raise
-        finally:
-            db.close()
 
     def upsert_equity_point(self, point: JournalEquityPoint) -> int:
         db = self.session_factory()
@@ -1774,50 +1337,6 @@ class JournalRepository:
         finally:
             db.close()
 
-    def upsert_benchmark_definition(self, definition: BenchmarkDefinition) -> str:
-        db = self.session_factory()
-        try:
-            db.execute(
-                text(
-                    """
-                    INSERT INTO public.benchmark_definitions (
-                        benchmark_id,
-                        name,
-                        source_list,
-                        instrument_token,
-                        metadata_json,
-                        updated_at
-                    ) VALUES (
-                        :benchmark_id,
-                        :name,
-                        :source_list,
-                        :instrument_token,
-                        CAST(:metadata_json AS jsonb),
-                        NOW()
-                    )
-                    ON CONFLICT (benchmark_id) DO UPDATE
-                    SET name = EXCLUDED.name,
-                        source_list = EXCLUDED.source_list,
-                        instrument_token = EXCLUDED.instrument_token,
-                        metadata_json = EXCLUDED.metadata_json,
-                        updated_at = NOW()
-                    """
-                ),
-                {
-                    "benchmark_id": definition.benchmark_id,
-                    "name": definition.name,
-                    "source_list": definition.source_list,
-                    "instrument_token": definition.instrument_token,
-                    "metadata_json": _json_dumps(definition.metadata),
-                },
-            )
-            db.commit()
-            return definition.benchmark_id
-        except Exception:
-            db.rollback()
-            raise
-        finally:
-            db.close()
 
     def upsert_benchmark_daily_price(self, price: BenchmarkDailyPrice) -> None:
         db = self.session_factory()
@@ -2281,59 +1800,8 @@ class JournalRepository:
         finally:
             db.close()
 
-    def list_strategy_templates(self, *, strategy_family: str | None = None) -> list[JournalStrategyTemplate]:
-        db = self.session_factory()
-        try:
-            rows = db.execute(
-                text(
-                    """
-                    SELECT *
-                    FROM public.journal_strategy_templates
-                    WHERE (:strategy_family IS NULL OR strategy_family = :strategy_family)
-                    ORDER BY strategy_family ASC, template_key ASC
-                    """
-                ),
-                {"strategy_family": strategy_family},
-            ).mappings().all()
-            return [self._strategy_template_from_row(row) for row in rows]
-        finally:
-            db.close()
 
-    def list_strategy_variants(self, *, template_id: str) -> list[JournalStrategyVariant]:
-        db = self.session_factory()
-        try:
-            rows = db.execute(
-                text(
-                    """
-                    SELECT *
-                    FROM public.journal_strategy_variants
-                    WHERE template_id = CAST(:template_id AS uuid)
-                    ORDER BY variant_key ASC
-                    """
-                ),
-                {"template_id": template_id},
-            ).mappings().all()
-            return [self._strategy_variant_from_row(row) for row in rows]
-        finally:
-            db.close()
 
-    def list_strategy_deployments(self, *, template_id: str) -> list[JournalStrategyDeployment]:
-        db = self.session_factory()
-        try:
-            rows = db.execute(
-                text(
-                    """
-                    SELECT *
-                    FROM public.journal_strategy_deployments
-                    WHERE template_id = CAST(:template_id AS uuid)
-                    ORDER BY deployment_key ASC
-                    """
-                ),
-                {"template_id": template_id},
-            ).mappings().all()
-            return [self._strategy_deployment_from_row(row) for row in rows]
-        finally:
-            db.close()
 
     def get_execution_environment(self, environment_id: str) -> JournalExecutionEnvironment | None:
         db = self.session_factory()
@@ -2766,108 +2234,8 @@ class JournalRepository:
         finally:
             db.close()
 
-    def list_closed_episodes_for_template_and_mode(
-        self,
-        *,
-        template_id: str,
-        mode: str,
-        limit: int = 5000,
-    ) -> list[JournalEpisode]:
-        db = self.session_factory()
-        try:
-            rows = db.execute(
-                text(
-                    """
-                    SELECT ep.*
-                    FROM public.journal_episodes ep
-                    INNER JOIN public.journal_execution_contexts ctx ON ctx.id = ep.execution_context_id
-                    INNER JOIN public.journal_execution_environments env ON env.id = ep.environment_id
-                    WHERE ep.status = 'closed'
-                      AND env.mode = :mode
-                      AND (
-                        ctx.strategy_template_id = CAST(:template_id AS uuid)
-                        OR COALESCE(ctx.metadata_json ->> 'strategy_template_id', '') = :template_id
-                      )
-                    ORDER BY COALESCE(ep.closed_at, ep.opened_at) ASC, ep.episode_seq ASC
-                    LIMIT :limit
-                    """
-                ),
-                {
-                    "template_id": template_id,
-                    "mode": mode,
-                    "limit": max(1, int(limit)),
-                },
-            ).mappings().all()
-            return [self._episode_from_row(row) for row in rows]
-        finally:
-            db.close()
 
-    def list_closed_episodes_for_environment_template(
-        self,
-        *,
-        environment_id: str,
-        template_id: str,
-        limit: int = 5000,
-    ) -> list[JournalEpisode]:
-        db = self.session_factory()
-        try:
-            rows = db.execute(
-                text(
-                    """
-                    SELECT ep.*
-                    FROM public.journal_episodes ep
-                    INNER JOIN public.journal_execution_contexts ctx ON ctx.id = ep.execution_context_id
-                    WHERE ep.environment_id = CAST(:environment_id AS uuid)
-                      AND ep.status = 'closed'
-                      AND (
-                        ctx.strategy_template_id = CAST(:template_id AS uuid)
-                        OR COALESCE(ctx.metadata_json ->> 'strategy_template_id', '') = :template_id
-                      )
-                    ORDER BY COALESCE(ep.closed_at, ep.opened_at) ASC, ep.episode_seq ASC
-                    LIMIT :limit
-                    """
-                ),
-                {
-                    "environment_id": environment_id,
-                    "template_id": template_id,
-                    "limit": max(1, int(limit)),
-                },
-            ).mappings().all()
-            return [self._episode_from_row(row) for row in rows]
-        finally:
-            db.close()
 
-    def list_closed_episodes_for_environment_deployment(
-        self,
-        *,
-        environment_id: str,
-        deployment_id: str,
-        limit: int = 5000,
-    ) -> list[JournalEpisode]:
-        db = self.session_factory()
-        try:
-            rows = db.execute(
-                text(
-                    """
-                    SELECT ep.*
-                    FROM public.journal_episodes ep
-                    INNER JOIN public.journal_execution_contexts ctx ON ctx.id = ep.execution_context_id
-                    WHERE ep.environment_id = CAST(:environment_id AS uuid)
-                      AND ep.status = 'closed'
-                      AND ctx.strategy_deployment_id = CAST(:deployment_id AS uuid)
-                    ORDER BY COALESCE(ep.closed_at, ep.opened_at) ASC, ep.episode_seq ASC
-                    LIMIT :limit
-                    """
-                ),
-                {
-                    "environment_id": environment_id,
-                    "deployment_id": deployment_id,
-                    "limit": max(1, int(limit)),
-                },
-            ).mappings().all()
-            return [self._episode_from_row(row) for row in rows]
-        finally:
-            db.close()
 
     def create_unresolved_item(
         self,
@@ -2924,40 +2292,6 @@ class JournalRepository:
         finally:
             db.close()
 
-    def list_unresolved_items(self, *, environment_id: str, limit: int = 200, offset: int = 0) -> list[dict[str, Any]]:
-        db = self.session_factory()
-        try:
-            rows = db.execute(
-                text(
-                    """
-                    SELECT *
-                    FROM public.journal_unresolved_queue
-                    WHERE environment_id = CAST(:environment_id AS uuid)
-                      AND status = 'open'
-                    ORDER BY created_at DESC
-                    LIMIT :limit
-                    OFFSET :offset
-                    """
-                ),
-                {
-                    "environment_id": environment_id,
-                    "limit": max(1, int(limit)),
-                    "offset": max(0, int(offset)),
-                },
-            ).mappings().all()
-            items: list[dict[str, Any]] = []
-            for row in rows:
-                payload = _row_mapping(row)
-                payload["raw_identity"] = _decode_json_field(payload.get("raw_identity_json")) or {}
-                payload["candidate_mappings"] = _decode_json_field(payload.get("candidate_mappings_json")) or []
-                payload["metadata"] = _decode_json_field(payload.get("metadata_json")) or {}
-                payload.pop("raw_identity_json", None)
-                payload.pop("candidate_mappings_json", None)
-                payload.pop("metadata_json", None)
-                items.append(payload)
-            return items
-        finally:
-            db.close()
 
     def list_execution_facts_for_episode(self, episode_id: str) -> list[JournalExecutionFact]:
         db = self.session_factory()
@@ -3172,466 +2506,12 @@ class JournalRepository:
         finally:
             db.close()
 
-    def update_execution_intent_status(
-        self,
-        intent_id: str,
-        *,
-        status: str,
-        resolved_at: datetime | None = None,
-        result: dict[str, Any] | None = None,
-        metadata: dict[str, Any] | None = None,
-    ) -> None:
-        db = self.session_factory()
-        try:
-            existing = db.execute(
-                text("SELECT result_json, metadata_json FROM public.journal_execution_intents WHERE id = CAST(:intent_id AS uuid)"),
-                {"intent_id": intent_id},
-            ).mappings().first()
-            existing_payload = _row_mapping(existing) if existing else {}
 
-            merged_result = {
-                **(_decode_json_field(existing_payload.get("result_json")) or {}),
-                **(result or {}),
-            }
-            metadata_json: str | None = None
-            if metadata is not None:
-                merged_metadata = {
-                    **(_decode_json_field(existing_payload.get("metadata_json")) or {}),
-                    **metadata,
-                }
-                metadata_json = _json_dumps(merged_metadata)
 
-            db.execute(
-                text(
-                    """
-                    UPDATE public.journal_execution_intents
-                    SET status = :status,
-                        resolved_at = CASE WHEN :resolved_at IS NULL THEN resolved_at ELSE :resolved_at END,
-                        result_json = CAST(:result_json AS jsonb),
-                        metadata_json = CASE WHEN :metadata_json IS NULL THEN metadata_json ELSE CAST(:metadata_json AS jsonb) END,
-                        updated_at = NOW()
-                    WHERE id = CAST(:intent_id AS uuid)
-                    """
-                ),
-                {
-                    "intent_id": intent_id,
-                    "status": status,
-                    "resolved_at": resolved_at,
-                    "result_json": _json_dumps(merged_result),
-                    "metadata_json": metadata_json,
-                },
-            )
-            db.commit()
-        except Exception:
-            db.rollback()
-            raise
-        finally:
-            db.close()
 
-    def create_note(
-        self,
-        *,
-        environment_id: str,
-        subject_type: str,
-        subject_id: str,
-        note_type: str,
-        title: str,
-        body_markdown: str,
-        episode_id: str | None = None,
-        body_text: str | None = None,
-        body_json: dict[str, Any] | None = None,
-        effective_at: datetime | None = None,
-        author_id: str | None = None,
-        tags: list[str] | None = None,
-        metadata: dict[str, Any] | None = None,
-    ) -> str:
-        normalized_environment_id = _require_uuid_str("environment_id", environment_id)
-        normalized_subject_type = _require_nonblank_str("subject_type", subject_type)
-        normalized_subject_id = _require_nonblank_str("subject_id", subject_id)
-        normalized_note_type = _require_nonblank_str("note_type", note_type)
-        normalized_title = _require_nonblank_str("title", title)
-        normalized_body_markdown = _require_nonblank_str("body_markdown", body_markdown)
-        normalized_episode_id = _require_uuid_str("episode_id", episode_id) if episode_id is not None else None
 
-        db = self.session_factory()
-        try:
-            if normalized_episode_id is not None:
-                episode_row = db.execute(
-                    text("SELECT * FROM public.journal_episodes WHERE id = CAST(:episode_id AS uuid) LIMIT 1"),
-                    {"episode_id": normalized_episode_id},
-                ).mappings().first()
-                if episode_row is None:
-                    raise LookupError(f"Unknown episode_id: {normalized_episode_id}")
-                episode_payload = _row_mapping(episode_row)
-                if str(episode_payload.get("environment_id")) != normalized_environment_id:
-                    raise ValueError("episode_id does not belong to environment_id")
 
-            row = db.execute(
-                text(
-                    """
-                    INSERT INTO public.journal_notes (
-                        environment_id,
-                        subject_type,
-                        subject_id,
-                        episode_id,
-                        note_type,
-                        title,
-                        body_markdown,
-                        body_text,
-                        body_json,
-                        effective_at,
-                        author_id,
-                        tags_json,
-                        metadata_json
-                    ) VALUES (
-                        CAST(:environment_id AS uuid),
-                        :subject_type,
-                        :subject_id,
-                        CAST(:episode_id AS uuid),
-                        :note_type,
-                        :title,
-                        :body_markdown,
-                        :body_text,
-                        CAST(:body_json AS jsonb),
-                        :effective_at,
-                        :author_id,
-                        CAST(:tags_json AS jsonb),
-                        CAST(:metadata_json AS jsonb)
-                    )
-                    RETURNING id
-                    """
-                ),
-                {
-                    "environment_id": normalized_environment_id,
-                    "subject_type": normalized_subject_type,
-                    "subject_id": normalized_subject_id,
-                    "episode_id": normalized_episode_id,
-                    "note_type": normalized_note_type,
-                    "title": normalized_title,
-                    "body_markdown": normalized_body_markdown,
-                    "body_text": body_text if body_text is not None else "",
-                    "body_json": _json_dumps(body_json) if body_json is not None else None,
-                    "effective_at": effective_at,
-                    "author_id": author_id,
-                    "tags_json": _json_dumps(tags or []),
-                    "metadata_json": _json_dumps(metadata or {}),
-                },
-            )
-            note_id = str(row.scalar_one())
-            db.commit()
-            return note_id
-        except Exception:
-            db.rollback()
-            raise
-        finally:
-            db.close()
 
-    def update_note(
-        self,
-        note_id: str,
-        *,
-        title: str | None = None,
-        body_markdown: str | None = None,
-        body_text: str | None = None,
-        body_json: dict | None = None,
-        tags: list[str] | None = None,
-        metadata: dict | None = None,
-        editor_id: str | None = None,
-        change_reason: str | None = None,
-    ) -> None:
-        normalized_note_id = _require_uuid_str("note_id", note_id)
-
-        db = self.session_factory()
-        try:
-            existing_row = db.execute(
-                text("SELECT * FROM public.journal_notes WHERE id = CAST(:note_id AS uuid) LIMIT 1 FOR UPDATE"),
-                {"note_id": normalized_note_id},
-            ).mappings().first()
-            if not existing_row:
-                raise ValueError(f"Unknown note_id: {normalized_note_id}")
-
-            existing = _row_mapping(existing_row)
-            existing_body_markdown = _require_nonblank_str("body_markdown", existing.get("body_markdown"))
-            existing_body_text = str(existing.get("body_text") or "")
-
-            revision_no_row = db.execute(
-                text(
-                    """
-                    SELECT COALESCE(MAX(revision_no), 0) + 1 AS next_revision_no
-                    FROM public.journal_note_revisions
-                    WHERE note_id = CAST(:note_id AS uuid)
-                    """
-                ),
-                {"note_id": normalized_note_id},
-            ).mappings().first()
-            next_revision_no = int((_row_mapping(revision_no_row).get("next_revision_no") if revision_no_row else 1) or 1)
-
-            db.execute(
-                text(
-                    """
-                    INSERT INTO public.journal_note_revisions (
-                        note_id,
-                        revision_no,
-                        body_markdown,
-                        body_text,
-                        editor_id,
-                        edited_at,
-                        change_reason,
-                        metadata_json
-                    ) VALUES (
-                        CAST(:note_id AS uuid),
-                        :revision_no,
-                        :body_markdown,
-                        :body_text,
-                        :editor_id,
-                        NOW(),
-                        :change_reason,
-                        CAST(:metadata_json AS jsonb)
-                    )
-                    """
-                ),
-                {
-                    "note_id": normalized_note_id,
-                    "revision_no": next_revision_no,
-                    "body_markdown": existing_body_markdown,
-                    "body_text": existing_body_text,
-                    "editor_id": editor_id,
-                    "change_reason": change_reason,
-                    "metadata_json": _json_dumps(
-                        {
-                            "title": existing.get("title"),
-                            "body_json": _decode_json_field(existing.get("body_json")),
-                            "tags": _decode_json_field(existing.get("tags_json")) or [],
-                        }
-                    ),
-                },
-            )
-
-            if title is not None:
-                resolved_title = _require_nonblank_str("title", title)
-            else:
-                resolved_title = str(existing.get("title") or "")
-
-            if body_markdown is not None:
-                resolved_body_markdown = _require_nonblank_str("body_markdown", body_markdown)
-            else:
-                resolved_body_markdown = existing_body_markdown
-
-            resolved_body_text = body_text
-            if resolved_body_text is None:
-                if body_markdown is not None:
-                    resolved_body_text = ""
-                else:
-                    resolved_body_text = existing_body_text
-
-            if body_json is not None:
-                resolved_body_json = body_json
-            else:
-                resolved_body_json = _decode_json_field(existing.get("body_json"))
-
-            if tags is not None:
-                resolved_tags = tags
-            else:
-                resolved_tags = _decode_json_field(existing.get("tags_json")) or []
-
-            if metadata is not None:
-                resolved_metadata = {
-                    **(_decode_json_field(existing.get("metadata_json")) or {}),
-                    **metadata,
-                }
-            else:
-                resolved_metadata = _decode_json_field(existing.get("metadata_json")) or {}
-
-            db.execute(
-                text(
-                    """
-                    UPDATE public.journal_notes
-                    SET title = :title,
-                        body_markdown = :body_markdown,
-                        body_text = :body_text,
-                        body_json = CAST(:body_json AS jsonb),
-                        tags_json = CAST(:tags_json AS jsonb),
-                        metadata_json = CAST(:metadata_json AS jsonb),
-                        updated_at = NOW()
-                    WHERE id = CAST(:note_id AS uuid)
-                    """
-                ),
-                {
-                    "note_id": normalized_note_id,
-                    "title": resolved_title,
-                    "body_markdown": resolved_body_markdown,
-                    "body_text": str(resolved_body_text or ""),
-                    "body_json": _json_dumps(resolved_body_json) if resolved_body_json is not None else None,
-                    "tags_json": _json_dumps(resolved_tags),
-                    "metadata_json": _json_dumps(resolved_metadata),
-                },
-            )
-            db.commit()
-        except Exception:
-            db.rollback()
-            raise
-        finally:
-            db.close()
-
-    def get_note(self, note_id: str) -> JournalNote | None:
-        normalized_note_id = _require_uuid_str("note_id", note_id)
-        db = self.session_factory()
-        try:
-            row = db.execute(
-                text("SELECT * FROM public.journal_notes WHERE id = CAST(:note_id AS uuid)"),
-                {"note_id": normalized_note_id},
-            ).mappings().first()
-            return self._note_from_row(row) if row else None
-        finally:
-            db.close()
-
-    def list_notes(
-        self,
-        environment_id: str,
-        *,
-        subject_type: str | None = None,
-        subject_id: str | None = None,
-        episode_id: str | None = None,
-        note_type: str | None = None,
-        limit: int = 100,
-        offset: int = 0,
-    ) -> list[JournalNote]:
-        normalized_environment_id = _require_uuid_str("environment_id", environment_id)
-        normalized_episode_id = _require_uuid_str("episode_id", episode_id) if episode_id is not None else None
-        db = self.session_factory()
-        try:
-            rows = db.execute(
-                text(
-                    """
-                    SELECT *
-                    FROM public.journal_notes
-                    WHERE environment_id = CAST(:environment_id AS uuid)
-                      AND (:subject_type IS NULL OR subject_type = :subject_type)
-                      AND (:subject_id IS NULL OR subject_id = :subject_id)
-                      AND (:episode_id IS NULL OR episode_id = CAST(:episode_id AS uuid))
-                      AND (:note_type IS NULL OR note_type = :note_type)
-                    ORDER BY updated_at DESC, created_at DESC, id DESC
-                    LIMIT :limit
-                    OFFSET :offset
-                    """
-                ),
-                {
-                    "environment_id": normalized_environment_id,
-                    "subject_type": subject_type,
-                    "subject_id": subject_id,
-                    "episode_id": normalized_episode_id,
-                    "note_type": note_type,
-                    "limit": max(1, int(limit)),
-                    "offset": max(0, int(offset)),
-                },
-            ).mappings().all()
-            return [self._note_from_row(row) for row in rows]
-        finally:
-            db.close()
-
-    def list_note_revisions(self, note_id: str) -> list[JournalNoteRevision]:
-        normalized_note_id = _require_uuid_str("note_id", note_id)
-        db = self.session_factory()
-        try:
-            rows = db.execute(
-                text(
-                    """
-                    SELECT *
-                    FROM public.journal_note_revisions
-                    WHERE note_id = CAST(:note_id AS uuid)
-                    ORDER BY revision_no ASC, id ASC
-                    """
-                ),
-                {"note_id": normalized_note_id},
-            ).mappings().all()
-            return [self._note_revision_from_row(row) for row in rows]
-        finally:
-            db.close()
-
-    def attach_file_metadata(
-        self,
-        *,
-        environment_id: str,
-        subject_type: str,
-        subject_id: str,
-        storage_key: str,
-        mime_type: str,
-        note_id: str | None = None,
-        sha256: str | None = None,
-        size_bytes: int | None = None,
-        ocr_text: str | None = None,
-        metadata: dict[str, Any] | None = None,
-    ) -> str:
-        normalized_environment_id = _require_uuid_str("environment_id", environment_id)
-        normalized_subject_type = _require_nonblank_str("subject_type", subject_type)
-        normalized_subject_id = _require_nonblank_str("subject_id", subject_id)
-        normalized_storage_key = _require_nonblank_str("storage_key", storage_key)
-        normalized_mime_type = _require_nonblank_str("mime_type", mime_type)
-        normalized_note_id = _require_uuid_str("note_id", note_id) if note_id is not None else None
-
-        db = self.session_factory()
-        try:
-            if normalized_note_id is not None:
-                note_row = db.execute(
-                    text("SELECT * FROM public.journal_notes WHERE id = CAST(:note_id AS uuid) LIMIT 1"),
-                    {"note_id": normalized_note_id},
-                ).mappings().first()
-                if note_row is None:
-                    raise LookupError(f"Unknown note_id: {normalized_note_id}")
-                note_payload = _row_mapping(note_row)
-                if str(note_payload.get("environment_id")) != normalized_environment_id:
-                    raise ValueError("note_id does not belong to environment_id")
-
-            row = db.execute(
-                text(
-                    """
-                    INSERT INTO public.journal_attachments (
-                        environment_id,
-                        subject_type,
-                        subject_id,
-                        note_id,
-                        storage_key,
-                        mime_type,
-                        sha256,
-                        size_bytes,
-                        ocr_text,
-                        metadata_json
-                    ) VALUES (
-                        CAST(:environment_id AS uuid),
-                        :subject_type,
-                        :subject_id,
-                        CAST(:note_id AS uuid),
-                        :storage_key,
-                        :mime_type,
-                        :sha256,
-                        :size_bytes,
-                        :ocr_text,
-                        CAST(:metadata_json AS jsonb)
-                    )
-                    RETURNING id
-                    """
-                ),
-                {
-                    "environment_id": normalized_environment_id,
-                    "subject_type": normalized_subject_type,
-                    "subject_id": normalized_subject_id,
-                    "note_id": normalized_note_id,
-                    "storage_key": normalized_storage_key,
-                    "mime_type": normalized_mime_type,
-                    "sha256": sha256,
-                    "size_bytes": size_bytes,
-                    "ocr_text": ocr_text,
-                    "metadata_json": _json_dumps(metadata or {}),
-                },
-            )
-            attachment_id = str(row.scalar_one())
-            db.commit()
-            return attachment_id
-        except Exception:
-            db.rollback()
-            raise
-        finally:
-            db.close()
 
     def append_timeline_event(self, event: JournalTimelineEvent) -> str:
         normalized_environment_id = _require_uuid_str("environment_id", event.environment_id)
@@ -3770,33 +2650,6 @@ class JournalRepository:
         finally:
             db.close()
 
-    def list_episode_timeline_events_for_episodes(self, episode_ids: list[str]) -> dict[str, list[JournalTimelineEvent]]:
-        normalized_episode_ids = [_require_uuid_str("episode_id", episode_id) for episode_id in episode_ids]
-        if not normalized_episode_ids:
-            return {}
-
-        db = self.session_factory()
-        try:
-            rows = db.execute(
-                text(
-                    """
-                    SELECT *
-                    FROM public.journal_timeline_events
-                    WHERE episode_id IN :episode_ids
-                    ORDER BY episode_id ASC, occurred_at ASC, id ASC
-                    """
-                ).bindparams(bindparam("episode_ids", expanding=True)),
-                {"episode_ids": normalized_episode_ids},
-            ).mappings().all()
-            grouped: dict[str, list[JournalTimelineEvent]] = {}
-            for row in rows:
-                event = self._timeline_event_from_row(row)
-                if event.episode_id is None:
-                    continue
-                grouped.setdefault(event.episode_id, []).append(event)
-            return grouped
-        finally:
-            db.close()
 
     def set_projection_state(self, state: ProjectionState) -> None:
         db = self.session_factory()
@@ -3849,29 +2702,6 @@ class JournalRepository:
         finally:
             db.close()
 
-    def list_equity_points(self, *, subject_type: str, subject_id: str, interval: Optional[str] = None) -> List[JournalEquityPoint]:
-        db = self.session_factory()
-        try:
-            rows = db.execute(
-                text(
-                    """
-                    SELECT *
-                    FROM public.journal_equity_points
-                    WHERE subject_type = :subject_type
-                      AND subject_id = :subject_id
-                      AND (:interval IS NULL OR interval = :interval)
-                    ORDER BY as_of ASC, id ASC
-                    """
-                ),
-                {
-                    "subject_type": subject_type,
-                    "subject_id": subject_id,
-                    "interval": interval,
-                },
-            ).mappings().all()
-            return [self._equity_point_from_row(row) for row in rows]
-        finally:
-            db.close()
 
     def delete_equity_points(self, *, subject_type: str, subject_id: str, interval: Optional[str] = None) -> None:
         db = self.session_factory()
@@ -4047,25 +2877,6 @@ class JournalRepository:
             updated_at=payload.get("updated_at") or datetime.utcnow(),
         )
 
-    def _execution_intent_from_row(self, row: Any) -> JournalExecutionIntent:
-        payload = _row_mapping(row)
-        return JournalExecutionIntent(
-            id=str(payload.get("id")) if payload.get("id") is not None else None,
-            environment_id=str(payload.get("environment_id")),
-            execution_context_id=str(payload.get("execution_context_id")) if payload.get("execution_context_id") is not None else None,
-            episode_id=str(payload.get("episode_id")) if payload.get("episode_id") is not None else None,
-            channel=payload.get("channel"),
-            intent_type=payload.get("intent_type"),
-            idempotency_key=payload.get("idempotency_key"),
-            status=payload.get("status") or "pending",
-            requested_at=payload.get("requested_at") or datetime.utcnow(),
-            resolved_at=payload.get("resolved_at"),
-            payload=_decode_json_field(payload.get("payload_json")) or {},
-            result=_decode_json_field(payload.get("result_json")) or {},
-            metadata=_decode_json_field(payload.get("metadata_json")) or {},
-            created_at=payload.get("created_at") or datetime.utcnow(),
-            updated_at=payload.get("updated_at") or datetime.utcnow(),
-        )
 
     def _strategy_template_from_row(self, row: Any) -> JournalStrategyTemplate:
         payload = _row_mapping(row)
@@ -4079,30 +2890,7 @@ class JournalRepository:
             updated_at=payload.get("updated_at") or datetime.utcnow(),
         )
 
-    def _strategy_variant_from_row(self, row: Any) -> JournalStrategyVariant:
-        payload = _row_mapping(row)
-        return JournalStrategyVariant(
-            id=str(payload.get("id")) if payload.get("id") is not None else None,
-            template_id=str(payload.get("template_id")),
-            variant_key=payload.get("variant_key"),
-            display_name=payload.get("display_name"),
-            metadata=_decode_json_field(payload.get("metadata_json")) or {},
-            created_at=payload.get("created_at") or datetime.utcnow(),
-            updated_at=payload.get("updated_at") or datetime.utcnow(),
-        )
 
-    def _strategy_deployment_from_row(self, row: Any) -> JournalStrategyDeployment:
-        payload = _row_mapping(row)
-        return JournalStrategyDeployment(
-            id=str(payload.get("id")) if payload.get("id") is not None else None,
-            template_id=str(payload.get("template_id")),
-            variant_id=str(payload.get("variant_id")) if payload.get("variant_id") is not None else None,
-            deployment_key=payload.get("deployment_key"),
-            display_name=payload.get("display_name"),
-            metadata=_decode_json_field(payload.get("metadata_json")) or {},
-            created_at=payload.get("created_at") or datetime.utcnow(),
-            updated_at=payload.get("updated_at") or datetime.utcnow(),
-        )
 
     def _run_leg_from_row(self, row: Any) -> JournalRunLeg:
         payload = _row_mapping(row)
@@ -4177,24 +2965,6 @@ class JournalRepository:
             context=_decode_json_field(payload.get("context_json")) or {},
         )
 
-    def _equity_point_from_row(self, row: Any) -> JournalEquityPoint:
-        payload = _row_mapping(row)
-        return JournalEquityPoint(
-            id=payload.get("id"),
-            subject_type=payload.get("subject_type"),
-            subject_id=payload.get("subject_id"),
-            interval=payload.get("interval"),
-            as_of=payload.get("as_of") or datetime.utcnow(),
-            starting_equity=payload.get("starting_equity"),
-            ending_equity=payload.get("ending_equity"),
-            realized_pnl=payload.get("realized_pnl") or Decimal("0"),
-            unrealized_pnl=payload.get("unrealized_pnl") or Decimal("0"),
-            cash_flow=payload.get("cash_flow") or Decimal("0"),
-            fees=payload.get("fees") or Decimal("0"),
-            return_pct=payload.get("return_pct"),
-            benchmark_return_pct=payload.get("benchmark_return_pct"),
-            excess_return_pct=payload.get("excess_return_pct"),
-        )
 
     def _metric_snapshot_from_row(self, row: Any) -> JournalMetricSnapshot:
         payload = _row_mapping(row)
@@ -4250,58 +3020,8 @@ class JournalRepository:
             source=payload.get("source"),
         )
 
-    def _note_from_row(self, row: Any) -> JournalNote:
-        payload = _row_mapping(row)
-        return JournalNote(
-            id=str(payload.get("id")) if payload.get("id") is not None else None,
-            environment_id=str(payload.get("environment_id")),
-            subject_type=str(payload.get("subject_type") or ""),
-            subject_id=str(payload.get("subject_id") or ""),
-            episode_id=str(payload.get("episode_id")) if payload.get("episode_id") is not None else None,
-            note_type=str(payload.get("note_type") or ""),
-            title=str(payload.get("title") or ""),
-            body_markdown=str(payload.get("body_markdown") or ""),
-            body_text=str(payload.get("body_text") or ""),
-            body_json=_decode_json_field(payload.get("body_json")),
-            effective_at=payload.get("effective_at"),
-            author_id=payload.get("author_id"),
-            tags=_decode_json_field(payload.get("tags_json")) or [],
-            metadata=_decode_json_field(payload.get("metadata_json")) or {},
-            created_at=payload.get("created_at") or datetime.utcnow(),
-            updated_at=payload.get("updated_at") or datetime.utcnow(),
-            archived_at=payload.get("archived_at"),
-        )
 
-    def _note_revision_from_row(self, row: Any) -> JournalNoteRevision:
-        payload = _row_mapping(row)
-        return JournalNoteRevision(
-            id=payload.get("id"),
-            note_id=str(payload.get("note_id") or ""),
-            revision_no=int(payload.get("revision_no") or 0),
-            body_markdown=str(payload.get("body_markdown") or ""),
-            body_text=str(payload.get("body_text") or ""),
-            editor_id=payload.get("editor_id"),
-            edited_at=payload.get("edited_at") or datetime.utcnow(),
-            change_reason=payload.get("change_reason"),
-            metadata=_decode_json_field(payload.get("metadata_json")) or {},
-        )
 
-    def _attachment_from_row(self, row: Any) -> JournalAttachment:
-        payload = _row_mapping(row)
-        return JournalAttachment(
-            id=str(payload.get("id")) if payload.get("id") is not None else None,
-            environment_id=str(payload.get("environment_id")),
-            subject_type=str(payload.get("subject_type") or ""),
-            subject_id=str(payload.get("subject_id") or ""),
-            note_id=str(payload.get("note_id")) if payload.get("note_id") is not None else None,
-            storage_key=str(payload.get("storage_key") or ""),
-            mime_type=str(payload.get("mime_type") or ""),
-            sha256=payload.get("sha256"),
-            size_bytes=payload.get("size_bytes"),
-            ocr_text=payload.get("ocr_text"),
-            metadata=_decode_json_field(payload.get("metadata_json")) or {},
-            created_at=payload.get("created_at") or datetime.utcnow(),
-        )
 
     def _timeline_event_from_row(self, row: Any) -> JournalTimelineEvent:
         payload = _row_mapping(row)

@@ -7,7 +7,6 @@ from types import SimpleNamespace
 from backend.journaling.v2.metrics import (
     build_environment_episode_metrics,
     build_episode_outcome,
-    build_paper_live_comparison,
 )
 
 
@@ -110,16 +109,3 @@ def test_episode_outcome_falls_back_to_legacy_charges_when_itemized_total_is_zer
     assert outcome.total_charges == Decimal("2.0")
     assert outcome.cost_breakdown.total_charges == Decimal("2.0")
     assert outcome.cost_breakdown.total_taxes == Decimal("0")
-
-
-def test_paper_live_comparison_payload_never_returns_combined_totals():
-    payload = build_paper_live_comparison(
-        template_id="tmpl-1",
-        paper_metrics={"closed_episode_count": 2, "net_pnl": Decimal("20")},
-        live_metrics={"closed_episode_count": 1, "net_pnl": Decimal("5")},
-    )
-
-    assert payload["template_id"] == "tmpl-1"
-    assert payload["paper"]["net_pnl"] == Decimal("20")
-    assert payload["live"]["net_pnl"] == Decimal("5")
-    assert payload["combined"] is None

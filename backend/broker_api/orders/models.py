@@ -118,8 +118,6 @@ class ModifyOrderRequest(BaseModel):
             raise ValueError("validity_ttl must be greater than 0 for TTL validity.")
         return self
 
-class CancelOrderResponse(BaseModel):
-    order_id: str
 
 class Order(BaseModel):
     model_config = ConfigDict(extra="allow")
@@ -283,15 +281,6 @@ class GTTType(str, Enum):
     SINGLE = "single"
     TWO_LEG = "two-leg"
 
-class GTTStatus(str, Enum):
-    """GTT trigger status"""
-    ACTIVE = "active"
-    TRIGGERED = "triggered"
-    DISABLED = "disabled"
-    EXPIRED = "expired"
-    CANCELLED = "cancelled"
-    REJECTED = "rejected"
-    DELETED = "deleted"
 
 class GTTOrderType(str, Enum):
     """GTT only supports LIMIT orders"""
@@ -360,12 +349,6 @@ class ModifyGTTRequest(BaseModel):
                 raise ValueError("Two-leg GTT must have exactly 2 orders")
         return self
 
-class GTTOrderResult(BaseModel):
-    """Result of a triggered GTT order"""
-    model_config = ConfigDict(extra="allow")
-    status: str
-    order_id: Optional[str] = None
-    rejection_reason: Optional[str] = None
 
 class GTTOrderWithResult(BaseModel):
     """GTT order with execution result"""

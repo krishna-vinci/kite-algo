@@ -92,8 +92,6 @@ class RefreshValidationError(CatalogError):
     """Raised when one broker exchange payload cannot be safely published."""
 
 
-class TokenReuseConflict(RefreshValidationError):
-    """Raised when a current broker token conflicts with another identity."""
 
 
 def normalize_public_key(value: str) -> str:
@@ -907,19 +905,6 @@ class InstrumentCatalog:
             raise AmbiguousInstrumentError(f"instrument lookup is ambiguous: {normalized}")
         return str(_row_value(rows[0], "lifecycle_status") or "").lower() or None
 
-    def resolve_instrument_id(self, instrument_id: str) -> InstrumentDescriptor:
-        normalized = str(instrument_id or "").strip()
-        if not normalized:
-            raise InstrumentNotFoundError("instrument_id is required")
-        rows = self._query(
-            f"""
-            SELECT * FROM {self.VIEW}
-            WHERE broker = :broker AND instrument_id = :instrument_id
-            LIMIT 2
-            """,
-            {"broker": self.broker, "instrument_id": normalized},
-        )
-        return self._resolve_rows(rows, normalized)
 
     def resolve_broker_token(self, broker_token: int, *, broker: Optional[str] = None) -> InstrumentDescriptor:
         try:
@@ -1262,9 +1247,6 @@ class PinnedInstrumentCatalog:
         )
         return str(rows[0]["lifecycle_status"]) if rows else None
 
-    def canonical_instrument(self, instrument_id: str) -> Optional[Mapping[str, Any]]:
-        """Canonical identity as of *now* — used by invalidation, never by resolution."""
-        return self.lifecycle_row(instrument_id)
 
     def lifecycle_row(self, instrument_id: str) -> Optional[Mapping[str, Any]]:
         rows = self._query(

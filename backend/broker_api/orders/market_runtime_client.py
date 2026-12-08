@@ -85,11 +85,6 @@ class MarketRuntimeClient:
             json=payload,
         )
 
-    async def get_owner_subscriptions(self, owner_id: str) -> Dict[str, Any]:
-        return await self._request_json(
-            "GET",
-            f"/internal/market-runtime/subscriptions/{quote(owner_id, safe='')}",
-        )
 
     async def delete_owner(self, owner_id: str) -> Dict[str, Any]:
         return await self._request_json(
@@ -318,9 +313,6 @@ class MarketDataRuntime:
         }
         return mapping.get(status, status.upper())
 
-    async def refresh_status(self) -> Dict[str, Any]:
-        self.runtime_status = await (await get_market_runtime_client()).get_status()
-        return self.runtime_status
 
     async def set_owner_subscriptions(self, owner_id: str, subscriptions: Dict[int, str]) -> Dict[str, Any]:
         normalized = {int(token): _normalize_mode(mode) for token, mode in subscriptions.items()}

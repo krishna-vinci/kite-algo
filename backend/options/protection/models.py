@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -74,11 +74,3 @@ class OptionProtectionReplayRequest(BaseModel):
 
     metric_snapshots: list[OptionProtectionMetricSnapshotModel] = Field(default_factory=list)
     protection: OptionProtectionConfigModel | None = None
-
-
-class OptionProtectionStateResponse(BaseModel):
-    strategy_run_id: str
-    triggered: bool
-    matched_rule: dict[str, Any] | None = None
-    metrics: dict[str, Any] = Field(default_factory=dict)
-    recommended_exit_orders: list[dict[str, Any]] = Field(default_factory=list)

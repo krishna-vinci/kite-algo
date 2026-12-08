@@ -1,7 +1,6 @@
 # broker_api/options_greeks.py
 
-from datetime import datetime, timezone
-from typing import Optional, Dict, Any, Union
+from typing import Optional, Dict, Union
 import numpy as np
 from math import exp, log, pi, sqrt, erf
 
@@ -377,10 +376,6 @@ def prewarm_options_engine() -> bool:
             return False
     return True
 
-def ewma(prev: Optional[float], new: float, alpha: float = 0.2) -> float:
-    if prev is None:
-        return new
-    return alpha * new + (1 - alpha) * prev
 
 # --- Example Usage and Sanity Check ---
 if __name__ == "__main__":

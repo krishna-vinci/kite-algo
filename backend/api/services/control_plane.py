@@ -87,29 +87,6 @@ def _session_status_for_run(run: Dict[str, Any], health: Dict[str, Any]) -> str:
     return "takeover_required"
 
 
-def build_empty_snapshot(*, now: Optional[datetime] = None) -> Dict[str, Any]:
-    generated = now or utcnow()
-    return {
-        "generated_at": isoformat_utc(generated),
-        "totals": {
-            "strategy_count": 0,
-            "open_strategy_count": 0,
-            "position_count": 0,
-            "stale_worker_count": 0,
-            "realized_pnl": 0.0,
-            "unrealized_pnl": 0.0,
-            "net_pnl": 0.0,
-        },
-        "strategies": [],
-        "unattributed": {
-            "display_name": "Manual / unattributed broker exposure",
-            "positions": [],
-            "orders": [],
-            "realized_pnl": 0.0,
-            "unrealized_pnl": 0.0,
-            "net_pnl": 0.0,
-        },
-    }
 
 
 async def build_strategy_positions_snapshot(

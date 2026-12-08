@@ -177,19 +177,6 @@ def is_tradable_constituent(item: Mapping[str, Any]) -> bool:
     )
 
 
-def parse_top_holdings_csv(text: str) -> Dict[str, float]:
-    reader = csv.DictReader(io.StringIO(text.strip()))
-    weights: Dict[str, float] = {}
-    for row in reader:
-        symbol = str(row.get("SYMBOL") or "").strip()
-        value = str(row.get("WEIGHTAGE(%)") or "").strip()
-        if not symbol or not value:
-            continue
-        try:
-            weights[symbol] = float(value)
-        except ValueError:
-            continue
-    return weights
 
 
 def compute_points_contribution(index_previous_close: Optional[float], return_attribution: Optional[float]) -> Optional[float]:

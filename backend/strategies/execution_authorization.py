@@ -297,32 +297,6 @@ class ExecutionAuthorizationService:
             )
             return [self._grant_view(row) for row in rows]
 
-    def audit_trail(self, strategy_id: str, *, limit: int = 100) -> list:
-        with self.session_factory() as session:
-            rows = (
-                session.execute(
-                    select(HostedExecutionAudit)
-                    .where(HostedExecutionAudit.strategy_id == str(strategy_id))
-                    .order_by(HostedExecutionAudit.audit_id.desc())
-                    .limit(int(limit))
-                )
-                .scalars()
-                .all()
-            )
-            return [
-                {
-                    "audit_id": int(row.audit_id),
-                    "strategy_id": str(row.strategy_id),
-                    "subject_kind": str(row.subject_kind),
-                    "subject_id": str(row.subject_id),
-                    "event": str(row.event),
-                    "actor_id": str(row.actor_id),
-                    "actor_kind": str(row.actor_kind),
-                    "detail": dict(row.detail or {}),
-                    "created_at": row.created_at,
-                }
-                for row in rows
-            ]
 
     @staticmethod
     def _grant_view(row: HostedExecutionGrant) -> Dict[str, Any]:

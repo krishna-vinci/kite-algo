@@ -55,11 +55,3 @@ def parse_account_scope(value: str) -> ParsedAccountScope:
         live_account_ref=normalized,
         broker_user_id=normalized_identifier,
     )
-
-
-def is_paper_account_scope(value: str) -> bool:
-    return parse_account_scope(value).mode == "paper"
-
-
-def is_live_account_scope(value: str) -> bool:
-    return parse_account_scope(value).mode == "live"

@@ -4,7 +4,6 @@ import math
 import os
 import time
 from datetime import date, datetime, timezone, timedelta
-from math import floor
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set
 from zoneinfo import ZoneInfo
 import numpy as np
@@ -45,17 +44,6 @@ OPTIONS_SESSIONS_USE_VECTORIZED = True
 DEFAULT_AUTOSTART_UNDERLYINGS = ("NIFTY",)
 
 
-def autostart_underlyings() -> List[str]:
-    """The configured auto-start (and known) underlyings, normalized and de-duplicated."""
-    raw = os.environ.get("OPTIONS_AUTOSTART_UNDERLYINGS")
-    if raw is None:
-        raw = ",".join(DEFAULT_AUTOSTART_UNDERLYINGS)
-    ordered: List[str] = []
-    for part in raw.split(","):
-        symbol = part.strip().upper()
-        if symbol and symbol not in ordered:
-            ordered.append(symbol)
-    return ordered
 
 
 # Constants
@@ -1385,24 +1373,7 @@ class OptionsSessionManager:
         else:
             await self.market_data.delete_owner(self.owner_id)
 
-    async def register_client(self, underlying: str) -> asyncio.Queue:
-        """
-        Registers a client queue for a given underlying.
-        """
-        queue = asyncio.Queue()
-        if underlying not in self.client_queues:
-            self.client_queues[underlying] = []
-        self.client_queues[underlying].append(queue)
-        return queue
 
-    def deregister_client(self, underlying: str, queue: asyncio.Queue):
-        """
-        Deregisters a client queue.
-        """
-        if underlying in self.client_queues:
-            self.client_queues[underlying].remove(queue)
-            if not self.client_queues[underlying]:
-                del self.client_queues[underlying]
 
     def on_ticks(self, ticks: List[Dict[str, Any]]):
         """

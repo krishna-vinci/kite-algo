@@ -22,7 +22,6 @@ from backend.broker_api.instruments.index_ingestion import (
     is_tradable_constituent,
     normalize_source_list,
     parse_constituent_csv,
-    parse_top_holdings_csv,
     _resolve_nse_instrument_map,
 )
 
@@ -104,14 +103,6 @@ class IndexIngestionHelpersTests(unittest.TestCase):
                 }
             )
         )
-
-    def test_parse_top_holdings_csv(self):
-        weights = parse_top_holdings_csv(
-            "SYMBOL,SECURITY,WEIGHTAGE(%)\n"
-            "HDFCBANK,HDFC BANK LTD.,11.25\n"
-            "ICICIBANK,ICICI BANK LTD.,8.57\n"
-        )
-        self.assertEqual(weights, {"HDFCBANK": 11.25, "ICICIBANK": 8.57})
 
     def test_compute_baseline_ff_factor(self):
         self.assertAlmostEqual(compute_baseline_ff_factor(1245.26, 797.7), 1.5610630563, places=10)

@@ -1118,23 +1118,6 @@ class WorkerProtectionRuntime:
         self.option_token_resolver = resolve
         return self.option_token_resolver
 
-    def _option_greeks_loader(self) -> Callable[[str, str], Awaitable[Dict[str, Any] | None]]:
-        """``(underlying, expiry_key) -> get_greeks() payload`` or ``None``.
-
-        No production default exists: unlike a tick or a token, a live chain
-        session needs the app's own ``options_session_manager`` and this
-        runtime is not request-scoped, so the caller injects it (background.py
-        does, from the app it owns). Uninjected, the loader is a no-op and
-        ``net_delta``/``net_vega`` are simply never derived.
-        """
-        if self.option_greeks_loader is not None:
-            return self.option_greeks_loader
-
-        async def unavailable(_underlying: str, _expiry_key: str) -> Dict[str, Any] | None:
-            return None
-
-        self.option_greeks_loader = unavailable
-        return self.option_greeks_loader
 
     def _has_recent_exit_claim(self, state: Dict[str, Any], now: datetime) -> bool:
         """Hold a claim only while its broker submission may still be in flight.

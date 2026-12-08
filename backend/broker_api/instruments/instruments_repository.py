@@ -4,13 +4,11 @@ Provides a repository for querying instrument data.
 Instrument lookups go to the Go market-runtime via HTTP (same Docker bridge,
 ~0.76 ms) and fall back to PostgreSQL when Go is unreachable.
 """
-import asyncio
-import calendar
 import logging
 import time
 from contextlib import contextmanager
-from datetime import date, timedelta
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+from datetime import date
+from typing import Any, Callable, Dict, Iterator, List, Optional
 from urllib.parse import urlencode
 
 import httpx
@@ -58,7 +56,6 @@ def options_exchange_for_symbol(tradingsymbol: str) -> str:
 # ── Go HTTP client singletons ────────────────────────────────────────────────
 _GO_BASE_URL = "http://market-runtime:8780"
 _sync_client: Optional[httpx.Client] = None
-_async_client: Optional[httpx.AsyncClient] = None
 
 
 def _get_sync() -> httpx.Client:
@@ -72,15 +69,6 @@ def _get_sync() -> httpx.Client:
     return _sync_client
 
 
-def _get_async() -> httpx.AsyncClient:
-    global _async_client
-    if _async_client is None:
-        _async_client = httpx.AsyncClient(
-            base_url=_GO_BASE_URL,
-            timeout=httpx.Timeout(0.5, connect=0.3),
-            limits=httpx.Limits(max_keepalive_connections=5, max_connections=10),
-        )
-    return _async_client
 
 
 # ── Circuit breaker ──────────────────────────────────────────────────────────
@@ -230,32 +218,7 @@ class InstrumentsRepository:
                 for row in result
             ]
 
-    def classify_weekly_monthly(
-        self, expiries: List[date]
-    ) -> tuple[List[date], List[date]]:
-        weeklies, monthlies = [], []
-        for expiry in expiries:
-            last_day = calendar.monthrange(expiry.year, expiry.month)[1]
-            last_thursday = max(
-                [
-                    d
-                    for d in range(last_day, 0, -1)
-                    if date(expiry.year, expiry.month, d).weekday() == 3
-                ]
-            )
-            if expiry.day == last_thursday:
-                monthlies.append(expiry)
-            else:
-                weeklies.append(expiry)
-        return sorted(weeklies), sorted(monthlies)
 
-    def select_target_expiries(self, expiries: List[date]) -> List[date]:
-        weeklies, monthlies = self.classify_weekly_monthly(expiries)
-        if weeklies:
-            target = sorted(list(set(weeklies[:4] + monthlies[:2])))
-        else:
-            target = monthlies[:3]
-        return target
 
     def get_expiries_grouped(
         self, underlying: str, today: date
@@ -346,13 +309,6 @@ class InstrumentsRepository:
             ).mappings().all()
             return [dict(row) for row in result]
 
-    def derive_strike_step(self, strikes: List[float]) -> Optional[float]:
-        if len(strikes) < 2:
-            return None
-        diffs = [strikes[i] - strikes[i - 1] for i in range(1, len(strikes))]
-        if not diffs:
-            return None
-        return max(set(diffs), key=diffs.count)
 
     def nearest_strike(self, strikes: List[float], ref: float) -> Optional[float]:
         if not strikes:
@@ -377,28 +333,7 @@ class InstrumentsRepository:
     # PHASE 3: DELTA-BASED STRIKE SELECTION
     # ═══════════════════════════════════════════════════════════════════════
 
-    def get_atm_strike(self, underlying: str, current_spot: float, expiry: date) -> Optional[float]:
-        strikes = self.get_distinct_strikes(underlying, expiry)
-        if not strikes:
-            return None
-        return self.nearest_strike(strikes, current_spot)
 
-    def get_strikes_around_atm(
-        self,
-        atm_strike: float,
-        all_strikes: List[float],
-        count: int = 5
-    ) -> List[float]:
-        if not all_strikes or atm_strike not in all_strikes:
-            return []
-        try:
-            atm_index = all_strikes.index(atm_strike)
-            half = count // 2
-            start = max(0, atm_index - half)
-            end = min(len(all_strikes), atm_index + half + 1)
-            return all_strikes[start:end]
-        except ValueError:
-            return []
 
     # ── HTTP lookups (with circuit breaker + SQL fallback) ───────────────
 
@@ -422,25 +357,6 @@ class InstrumentsRepository:
             _sync_breaker.failure()
             return None
 
-    async def _lookup_token_via_http_async(self, token: int) -> Optional[Dict[str, Any]]:
-        """Async HTTP lookup via Go."""
-        if not _async_breaker._should_try():
-            return None
-        try:
-            resp = await _get_async().get(f"/instruments/{token}")
-        except Exception:
-            _async_breaker.failure()
-            return None
-
-        if resp.status_code == 200:
-            _async_breaker.success()
-            return resp.json()
-        elif resp.status_code == 404:
-            _async_breaker.not_found()
-            return None
-        else:
-            _async_breaker.failure()
-            return None
 
     def _lookup_symbol_via_http(self, exchange: str, symbol: str) -> Optional[Dict[str, Any]]:
         """Synchronous symbol lookup via Go."""
@@ -534,20 +450,6 @@ class InstrumentsRepository:
             return None
         return self.get_instrument_by_exchange_symbol(exchange, tradingsymbol)
 
-    def get_lot_size(self, instrument_token: int) -> Optional[int]:
-        query = text(
-            """
-            SELECT lot_size FROM public.instrument_catalog_published_v
-            WHERE broker = 'kite' AND lifecycle_status = 'active'
-              AND broker_token = :broker_token
-            LIMIT 1
-            """
-        )
-        with self._session_scope() as db:
-            lot_size = db.execute(
-                query, {"broker_token": int(instrument_token)}
-            ).scalar_one_or_none()
-        return int(lot_size) if lot_size is not None else None
 
     def search_market_instruments(self, query: str, *, exchange: Optional[str] = None, limit: int = 20) -> List[Dict[str, object]]:
         """Search the published catalog, with a legacy-table fallback."""

@@ -85,11 +85,6 @@ __all__ = ["router"]
 STALE_AFTER_SECONDS = 300
 
 
-def _workflow_repo(request: Request, session_factory: Any = Depends(_alerts_db)):
-    repository = getattr(request.app.state, "workflow_repository", None)
-    if repository is not None:
-        return repository
-    return SqlAlchemyWorkflowRepository(session_factory)
 
 
 def _iso(value: Any) -> Optional[str]:

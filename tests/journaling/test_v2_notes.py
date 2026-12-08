@@ -7,13 +7,7 @@ from datetime import datetime, timezone
 from pydantic import ValidationError
 
 from backend.journaling.service import JournalService
-from backend.journaling.models import (
-    JournalAttachment,
-    JournalNote,
-    JournalNoteRevision,
-    JournalNoteType,
-    JournalTimelineEvent,
-)
+from backend.journaling.models import JournalTimelineEvent
 from backend.journaling.v2.notes import (
     NOTE_TEMPLATE_ADJUSTMENT,
     NOTE_TEMPLATE_EXIT_REVIEW,
@@ -27,9 +21,7 @@ from backend.journaling.v2.notes import (
 
 
 ENV_ID = "00000000-0000-4000-8000-000000000001"
-ENV_B_ID = "00000000-0000-4000-8000-000000000002"
 EPISODE_ID = "00000000-0000-4000-8000-000000000101"
-NOTE_ID = "00000000-0000-4000-8000-000000000201"
 
 
 SCHEMA_SQL = Path("backend/schema.sql").read_text()
@@ -92,43 +84,6 @@ def test_notes_timeline_revisions_and_attachments_indexes_exist() -> None:
     )
 
 
-def test_journal_note_accepts_markdown_and_tags() -> None:
-    note = JournalNote(
-        environment_id=ENV_ID,
-        subject_type="episode",
-        subject_id=EPISODE_ID,
-        note_type=JournalNoteType.THESIS,
-        title="Breakout thesis",
-        body_markdown="## Setup\n- Strong breakout",
-        tags=["breakout", "nifty"],
-    )
-
-    assert note.body_markdown.startswith("## Setup")
-    assert note.tags == ["breakout", "nifty"]
-
-
-def test_journal_note_rejects_blank_title_or_blank_markdown() -> None:
-    with pytest.raises(ValidationError):
-        JournalNote(
-            environment_id=ENV_ID,
-            subject_type="episode",
-            subject_id=EPISODE_ID,
-            note_type=JournalNoteType.THESIS,
-            title="   ",
-            body_markdown="valid",
-        )
-
-    with pytest.raises(ValidationError):
-        JournalNote(
-            environment_id=ENV_ID,
-            subject_type="episode",
-            subject_id=EPISODE_ID,
-            note_type=JournalNoteType.THESIS,
-            title="Valid title",
-            body_markdown="   ",
-        )
-
-
 def test_journal_timeline_event_requires_nonblank_subject_and_event_fields() -> None:
     with pytest.raises(ValidationError):
         JournalTimelineEvent(
@@ -152,35 +107,6 @@ def test_journal_timeline_event_requires_nonblank_subject_and_event_fields() -> 
             subject_type="episode",
             subject_id="subject-1",
             event_type="   ",
-        )
-
-
-def test_journal_note_revision_requires_revision_no_at_least_one() -> None:
-    with pytest.raises(ValidationError):
-        JournalNoteRevision(
-            note_id=NOTE_ID,
-            revision_no=0,
-            body_markdown="Updated body",
-        )
-
-
-def test_journal_attachment_rejects_blank_storage_key_or_mime_type() -> None:
-    with pytest.raises(ValidationError):
-        JournalAttachment(
-            environment_id=ENV_ID,
-            subject_type="note",
-            subject_id=NOTE_ID,
-            storage_key="   ",
-            mime_type="image/png",
-        )
-
-    with pytest.raises(ValidationError):
-        JournalAttachment(
-            environment_id=ENV_ID,
-            subject_type="note",
-            subject_id=NOTE_ID,
-            storage_key="attachments/abc.png",
-            mime_type="   ",
         )
 
 
@@ -225,13 +151,9 @@ def test_note_templates_are_non_empty_markdown() -> None:
 
 class _FakeServiceNoteRepository:
     def __init__(self) -> None:
-        self._envs = {ENV_ID: {"id": ENV_ID}, ENV_B_ID: {"id": ENV_B_ID}}
+        self._envs = {ENV_ID: {"id": ENV_ID}}
         self._episodes = {EPISODE_ID: {"id": EPISODE_ID, "environment_id": ENV_ID, "execution_context_id": None}}
-        self.create_calls: list[dict] = []
-        self.update_calls: list[dict] = []
-        self._notes: dict[str, dict] = {}
         self._timeline: list[JournalTimelineEvent] = []
-        self._seq = 0
 
     def get_execution_environment(self, environment_id: str):
         return self._envs.get(environment_id)
@@ -249,33 +171,6 @@ class _FakeServiceNoteRepository:
 
         return _Episode(payload)
 
-    def get_execution_context(self, _context_id: str):
-        return None
-
-    def create_note(self, **kwargs):
-        self._seq += 1
-        note_id = f"00000000-0000-4000-8000-{200 + self._seq:012d}"
-        payload = dict(kwargs)
-        payload["id"] = note_id
-        self.create_calls.append(payload)
-        self._notes[note_id] = {
-            "id": note_id,
-            "environment_id": kwargs["environment_id"],
-            "subject_type": kwargs["subject_type"],
-            "subject_id": kwargs["subject_id"],
-            "episode_id": kwargs.get("episode_id"),
-            "note_type": kwargs["note_type"],
-            "title": kwargs["title"],
-            "body_markdown": kwargs["body_markdown"],
-            "body_text": kwargs.get("body_text") or "",
-            "body_json": kwargs.get("body_json"),
-            "effective_at": kwargs.get("effective_at"),
-            "author_id": kwargs.get("author_id"),
-            "tags": kwargs.get("tags") or [],
-            "metadata": kwargs.get("metadata") or {},
-        }
-        return note_id
-
     def append_timeline_event(self, event: JournalTimelineEvent):
         event_id = f"evt-{len(self._timeline) + 1}"
         payload = event.model_dump(mode="python")
@@ -291,119 +186,6 @@ class _FakeServiceNoteRepository:
         offset = int(kwargs.get("offset") or 0)
         limit = int(kwargs.get("limit") or 200)
         return items[offset : offset + limit]
-
-    def update_note(self, note_id: str, **kwargs):
-        self.update_calls.append({"note_id": note_id, **dict(kwargs)})
-
-    def get_note(self, note_id: str):
-        payload = self._notes.get(note_id)
-        return JournalNote(**payload) if payload else None
-
-    def list_notes(self, environment_id: str, **kwargs):
-        items = [item for item in self._notes.values() if item["environment_id"] == environment_id]
-        if kwargs.get("subject_type") is not None:
-            items = [item for item in items if item["subject_type"] == kwargs["subject_type"]]
-        if kwargs.get("subject_id") is not None:
-            items = [item for item in items if item["subject_id"] == kwargs["subject_id"]]
-        return [JournalNote(**item) for item in items]
-
-    def list_note_revisions(self, note_id: str):
-        return [
-            JournalNoteRevision(
-                note_id=note_id,
-                revision_no=1,
-                body_markdown="old",
-                body_text="old",
-            )
-        ]
-
-    def attach_file_metadata(self, **kwargs):
-        return "attachment-1"
-
-
-def test_service_create_note_computes_body_text() -> None:
-    repo = _FakeServiceNoteRepository()
-    service = JournalService(repository=repo)  # type: ignore[arg-type]
-
-    note_id = service.create_v2_note(
-        environment_id=ENV_ID,
-        subject_type="episode",
-        subject_id="ep-1",
-        note_type="thesis",
-        title="Plan",
-        body_markdown="# Idea\n- alpha",
-        tags=["alpha"],
-        metadata={"source": "svc"},
-    )
-
-    assert note_id == NOTE_ID
-    assert repo.create_calls
-    create_payload = repo.create_calls[-1]
-    assert create_payload["body_text"] == "Idea alpha"
-    assert create_payload["body_markdown"].startswith("# Idea")
-    assert create_payload["tags"] == ["alpha"]
-    assert create_payload["metadata"] == {"source": "svc"}
-
-
-def test_service_update_note_computes_body_text() -> None:
-    repo = _FakeServiceNoteRepository()
-    service = JournalService(repository=repo)  # type: ignore[arg-type]
-    note_id = service.create_v2_note(
-        environment_id=ENV_ID,
-        subject_type="episode",
-        subject_id="ep-1",
-        note_type="thesis",
-        title="Plan",
-        body_markdown="old",
-    )
-
-    service.update_v2_note(note_id, body_markdown="## New\n- beta", metadata={"x": 1})
-
-    assert repo.update_calls
-    update_payload = repo.update_calls[-1]
-    assert update_payload["note_id"] == note_id
-    assert update_payload["body_text"] == "New beta"
-    assert update_payload["metadata"] == {"x": 1}
-
-
-def test_service_create_note_rejects_cross_environment_episode() -> None:
-    repo = _FakeServiceNoteRepository()
-    service = JournalService(repository=repo)  # type: ignore[arg-type]
-
-    with pytest.raises(ValueError, match="episode_id does not belong"):
-        service.create_v2_note(
-            environment_id=ENV_B_ID,
-            subject_type="episode",
-            subject_id=EPISODE_ID,
-            episode_id=EPISODE_ID,
-            note_type="thesis",
-            title="Plan",
-            body_markdown="body",
-        )
-
-
-def test_service_attachment_rejects_cross_environment_note() -> None:
-    repo = _FakeServiceNoteRepository()
-    service = JournalService(repository=repo)  # type: ignore[arg-type]
-    note_id = service.create_v2_note(
-        environment_id=ENV_ID,
-        subject_type="strategy_template",
-        subject_id="template-a",
-        note_type="lesson",
-        title="Lesson",
-        body_markdown="body",
-    )
-
-    with pytest.raises(ValueError, match="note_id does not belong"):
-        service.attach_v2_file_metadata(
-            environment_id=ENV_B_ID,
-            subject_type="note",
-            subject_id=note_id,
-            note_id=note_id,
-            storage_key="attachments/note.png",
-            mime_type="image/png",
-        )
-
 
 def test_timeline_events_are_ordered_by_occurred_at_then_event_id() -> None:
     repo = _FakeServiceNoteRepository()

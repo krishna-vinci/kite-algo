@@ -419,23 +419,10 @@ def batch_upsert_instruments(records: list, batch_size: int = 1000):
     finally:
         conn.close()
 
-async def import_instruments_for_exchange(exchange: str, kite: KiteConnect):
-    """Import instruments for a specific exchange."""
-    return await _submit_instrument_job(_import_instruments_for_exchange, exchange, kite)
 
 
-def _import_instruments_for_exchange(exchange: str, kite: KiteConnect):
-    try:
-        instruments = kite.instruments(exchange)
-        count = batch_upsert_instruments(instruments, batch_size=1000)
-        return {"message": f"Imported {count} instruments for exchange {exchange}"}
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to import instruments: {exc}") from exc
 
 
-async def import_all_instruments(kite: KiteConnect = Depends(get_kite)):
-    """Download, validate, and publish all configured exchange masters."""
-    return await _submit_instrument_job(_import_all_instruments, kite)
 
 
 def _import_all_instruments(kite: KiteConnect):
