@@ -1463,6 +1463,31 @@ def test_journal_closes_a_strategy_trade_across_runs(disposable_db, legacy_episo
     ]
 
 
+def test_journal_intraday_trades_end_with_their_day(disposable_db):
+    from backend.journaling.live_projector import LiveJournalProjector
+    from backend.journaling.repository import JournalRepository
+
+    sf = disposable_db
+    seed_strategy(sf)
+    seed_token(sf)
+    seed_run(sf, run_id="run")
+    seed_binding(sf, run_id="run", sid="stg-1")
+    first = datetime(2026, 9, 30, 5, 0, tzinfo=timezone.utc)
+    second = datetime(2026, 12, 8, 5, 0, tzinfo=timezone.utc)
+    trades = [("lost", "BUY", first), ("in", "BUY", second), ("out", "SELL", second + timedelta(minutes=5))]
+    for name, side, at in trades:
+        seed_intent(sf, order_id=name, run_id="run")
+        seed_fill(sf, order_id=name, trade_id=name, qty=1, side=side, at=at.isoformat())
+    _exec(sf, "UPDATE order_trade_fills SET product = 'MIS'")
+    repository = JournalRepository(sf)
+    LiveJournalProjector(repository=repository).project()
+    fact = repository.find_v2_execution_fact_by_source(source_type="live_fill", source_fact_key="kite:A:in")
+    episodes = repository.list_episodes(environment_id=fact.environment_id)
+    assert [(e.status, e.opened_at, e.closed_at) for e in episodes] == [
+        ("closed", second, second + timedelta(minutes=5)), ("cancelled", first, None)
+    ]
+
+
 def test_journal_uses_the_paper_strategy_binding_across_runs(disposable_db):
     from backend.journaling.models import JournalRun
     from backend.journaling.repository import JournalRepository
