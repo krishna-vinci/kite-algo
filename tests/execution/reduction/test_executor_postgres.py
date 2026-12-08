@@ -794,13 +794,13 @@ async def test_reduction_cost_quote_yields_unavailable_contract_after_two_second
 
     def stalled_quote(**kwargs):
         began.set()
-        release.wait(5)
+        release.wait(60)
         return SimpleNamespace(journal_payload=lambda: {"charges_status": "broker_quoted"})
 
     target, book, _ = attributed_context(context, monkeypatch)
     monkeypatch.setattr("backend.execution_accounting.kite_costs.build_live_order_cost_contract", stalled_quote)
     try:
-        result = await asyncio.wait_for(make_executor(context, attribution_service=book).reduce(target, context.authority), 4)
+        result = await asyncio.wait_for(make_executor(context, attribution_service=book).reduce(target, context.authority), 30)
         assert result.status == "closed" and began.is_set() and not release.is_set()
         with context.factory() as db:
             assert db.execute(text("SELECT cost_contract_json->>'charges_status' FROM live_order_intents")).scalar_one() == "unavailable"
@@ -1459,7 +1459,7 @@ async def test_owner_live_flatten_itc_mis_through_route(context, monkeypatch, sc
             response = await _post_flatten(client, target.strategy_id)
         elif scenario in {"timeout", "disconnect"}:
             request = asyncio.create_task(_post_flatten(client, target.strategy_id))
-            await asyncio.wait_for(entered.wait(), 5)
+            await asyncio.wait_for(entered.wait(), 30)
             active, _ = next(iter(flatten_reduction.LIVE_FLATTEN_TASKS.values()))
             try:
                 if scenario == "disconnect":

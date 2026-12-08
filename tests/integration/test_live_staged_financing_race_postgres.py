@@ -474,7 +474,8 @@ def test_two_staged_plans_compete_for_one_account_balance(pg, live_env):
             ), refusal
             exceeded = dict(refusal["reservation_error_detail"])
             assert exceeded["scope"] == "account_funds_increase", exceeded
-            assert float(exceeded["requested_increase_inr"]) == requirement, exceeded
+            # The order is priced at its limit, 0.5% above the quote.
+            assert float(exceeded["requested_increase_inr"]) == pytest.approx(requirement * 1.005), exceeded
             assert float(exceeded["competing_commitments_inr"]) == requirement, exceeded
             # The balance the loser read, once the winner's accepted order blocked
             # its notional: one and a half increases - NOT enough for its own
@@ -777,7 +778,8 @@ def test_a_confirmed_fill_cannot_be_outrun_by_a_pre_lock_funds_read(pg, live_env
             # top of that commitment.
             assert float(exceeded["competing_commitments_inr"]) == requirement, exceeded
             assert float(exceeded["already_authorized_inr"]) == 0.0, exceeded
-            assert float(exceeded["requested_increase_inr"]) == requirement, exceeded
+            # The order is priced at its limit, 0.5% above the quote.
+            assert float(exceeded["requested_increase_inr"]) == pytest.approx(requirement * 1.005), exceeded
             capacity = float(exceeded["account_capacity_inr"])
             assert requirement <= capacity < 2.0 * requirement, exceeded
             assert (
