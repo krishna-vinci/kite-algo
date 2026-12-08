@@ -25,6 +25,7 @@ updates that the broker can resend.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from collections import OrderedDict
@@ -167,8 +168,11 @@ class OrderAlertListener:
         self,
         alert: Callable[..., None] = alert_owner_nowait,
         max_seen: int = 5000,
+        redis: Any = None,
     ) -> None:
         self._alert = alert
+        self._redis = redis
+        self._pending: set[asyncio.Task] = set()
         self._max_seen = max(1, int(max_seen))
         # Bounded FIFO of handled (order_id, status) pairs; Kite can resend them.
         self._seen: OrderedDict[tuple[str, str], None] = OrderedDict()
@@ -196,9 +200,25 @@ class OrderAlertListener:
             if not self._remember((order_id, status)):
                 return
             title, message, tags = formatted
-            self._alert(key=key, title=title, message=message, tags=tags)
+            fields = dict(key=key, title=title, message=message, tags=tags)
+            if self._redis is None:
+                self._alert(**fields)
+            else:
+                task = asyncio.create_task(self._alert_once(fields))
+                self._pending.add(task)
+                task.add_done_callback(self._pending.discard)
         except Exception:  # noqa: BLE001 - a listener never raises into the feed
             logger.warning("Order alert listener failed", exc_info=True)
+
+    async def _alert_once(self, fields: dict) -> None:
+        # Today's order book is replayed after a restart. Keep the same dedupe
+        # key across processes as well as across the two feeds in one process.
+        try:
+            if not await self._redis.set(f"owner-alert:{fields['key']}", "1", nx=True, ex=86400):
+                return
+        except Exception:
+            logger.warning("Order alert dedupe unavailable", exc_info=True)
+        self._alert(**fields)
 
 
 def _order_local_date(order: dict) -> date | None:

@@ -273,6 +273,7 @@ class OrdersService:
         on_claim=None,
         send_guard=None,
         before_send=None,
+        recovery_key: Optional[str] = None,
     ) -> PlaceOrderResponse:
         log_ctx = self._log_context(corr_id, kite, variety=req.variety.value, symbol=req.tradingsymbol)
         redis_client = None
@@ -296,7 +297,9 @@ class OrdersService:
                 cache_key, pending_payload, replay_response = await self._begin_idempotent_order(
                     redis_client,
                     session_id,
-                    idempotency_key,
+                    # A proven-unsent dispatcher retry can outlive the dead
+                    # process's Redis entry. The durable intent keeps its step key.
+                    f"{idempotency_key}:{recovery_key}" if recovery_key else idempotency_key,
                     body_hash,
                     response,
                     log_ctx,

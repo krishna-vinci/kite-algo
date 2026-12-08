@@ -679,7 +679,8 @@ class PlanExecutionPipeline:
         return self._paper_executor_factory()
 
     async def execute(
-        self, plan: Mapping[str, Any], *, actor: str, mis_reduction: Optional[int] = None
+        self, plan: Mapping[str, Any], *, actor: str, mis_reduction: Optional[int] = None,
+        recovery_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Execute one admitted plan through the environment's own executor."""
         from backend.strategies.execution import ExecutionRefusal
@@ -692,6 +693,7 @@ class PlanExecutionPipeline:
         try:
             result = await executor.execute(
                 plan, actor=str(actor),
+                **({"recovery_key": recovery_key} if recovery_key else {}),
                 **({"mis_reduction": mis_reduction} if mis_reduction is not None else {}),
             )
         except ExecutionRefusal as exc:

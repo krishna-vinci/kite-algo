@@ -56,6 +56,7 @@ class HostedExecutionDispatcher:
         claim_timeout_seconds: int = DEFAULT_CLAIM_TIMEOUT_SECONDS,
         enabled: Optional[Callable[[], bool]] = None,
         clock: Optional[Callable[[], datetime]] = None,
+        owns_writer: Optional[Callable[[], bool]] = None,
     ) -> None:
         self.session_factory = session_factory
         self._service = service
@@ -64,6 +65,7 @@ class HostedExecutionDispatcher:
         self.claim_timeout_seconds = max(1, int(claim_timeout_seconds))
         self._enabled = enabled or hosted_execution_dispatch_enabled
         self._clock = clock or _utcnow
+        self._owns_writer = owns_writer
         self._wake_event: Optional[asyncio.Event] = None
         self._state = "starting"
         self._last_pass_at: Optional[datetime] = None
@@ -118,9 +120,13 @@ class HostedExecutionDispatcher:
             self._state = "disabled"
             return counts
         moment = self._clock()
+        live_owner = self._owns_writer is None or self._owns_writer()
         try:
+            if self._owns_writer is not None and live_owner:
+                self.service.recover_single_orders(now=moment)
             recovery = self.service.recover_abandoned_claims(
-                timeout_seconds=self.claim_timeout_seconds, now=moment
+                timeout_seconds=self.claim_timeout_seconds, now=moment,
+                **({"writer_managed_live": True} if self._owns_writer is not None else {}),
             )
             counts["recovered_submitted"] = int(recovery.get("proved_submitted") or 0)
             counts["recovered_unresolved"] = int(recovery.get("unresolved") or 0)
@@ -129,7 +135,10 @@ class HostedExecutionDispatcher:
             counts["recovery_error"] = str(exc)
 
         try:
-            claimed = self.service.claim_next(limit=self.limit, now=moment)
+            claimed = self.service.claim_next(
+                limit=self.limit, now=moment,
+                **({"paper_only": True} if not live_owner else {}),
+            )
         except Exception as exc:  # noqa: BLE001 - one bad claim pass is not fatal
             counts["errors"] += 1
             counts["claim_error"] = str(exc)

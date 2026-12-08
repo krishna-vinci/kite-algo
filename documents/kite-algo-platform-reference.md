@@ -1001,5 +1001,17 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 - Live single-instrument MIS entries are refused at the configured square-off time. Overnight MIS is refused
   at plan validation. Existing steps with the persisted `mis_squareoff` rule retain their original release
   conditions. Paper MIS executes through the paper executor.
+- On writer takeover, kite-app polls Kite's order book immediately and reclaims abandoned order processing
+  leases. For hosted single-instrument CNC and MIS, the stored write claim and its tag recover a broker
+  order ID even if the placement reply was lost. The existing outcome consumer uses the ingested trades
+  to settle the step, reservation and strategy book.
+- A request already reported as `dispatch_unresolved` is settled but never sent later.
+- An interrupted single-instrument dispatch can requeue when the durable write claim was never committed
+  and the attempt and plan still qualify. If those checks fail, the request ends with a named refusal
+  and a `not_sent` outcome. A committed claim with no matching order stays fenced and can be resolved
+  through Safety. Time alone never clears that claim.
+- Go order updates and REST observations feed the same canonical order projection and trade accounting.
+  A later OPEN message cannot reopen a completed order. The owner alert listener shares a dedupe key
+  across both feeds and app restarts while Redis is available.
 - Still open: a rebalance of an invested portfolio can be refused because existing holdings count twice.
 - `examples/hosted_platform/nifty_trend.py` is the reference one-instrument delivery strategy.

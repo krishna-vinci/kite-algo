@@ -1273,6 +1273,9 @@ class _MisKite:
     def order_trades(self, order_id):
         return self.trades.get(order_id, [])
 
+    def orders(self):
+        return [dict(order) for order in self.placed.values()]
+
 
 @pytest.fixture
 def mis_kite(pg, live_env, monkeypatch):
@@ -1322,12 +1325,12 @@ def mis_kite(pg, live_env, monkeypatch):
     return kite
 
 
-async def _mis_plan(client, env, attempt, quantity):
+async def _mis_plan(client, env, attempt, quantity, *, product="MIS"):
     response = await _submit_proposal(
         client, attempt,
         {"target_kind": "single_instrument", "payload": {
             "instrument_token": INFY_TOKEN, "exchange": "NSE", "tradingsymbol": INFY,
-            "product": "MIS", "target_quantity": quantity, "reference_price": 1500.0,
+            "product": product, "target_quantity": quantity, "reference_price": 1500.0,
         }},
         account_scope=env.account_scope,
     )
@@ -2981,3 +2984,345 @@ def _audit_rows(env, plan_id) -> int:
             ).scalar()
             or 0
         )
+
+
+def _go_order_envelope(order, account):
+    """JSON shape emitted by json.Marshal(service.OrderUpdateEnvelope)."""
+    import json
+
+    # All fields of gokiteconnect/v4 Order are emitted, including zero times,
+    # empty strings, nil maps/slices, and integral floats as JSON integers.
+    wire = json.loads("""{
+        "shard_id": 1, "received_at": "2026-12-08T05:44:00Z",
+        "order": {
+            "account_id": "", "placed_by": "", "order_id": "", "exchange_order_id": "",
+            "parent_order_id": "", "status": "", "status_message": "", "status_message_raw": "",
+            "order_timestamp": "0001-01-01T00:00:00Z",
+            "exchange_update_timestamp": "0001-01-01T00:00:00Z",
+            "exchange_timestamp": "0001-01-01T00:00:00Z",
+            "variety": "", "modified": false, "meta": null, "exchange": "",
+            "tradingsymbol": "", "instrument_token": 0, "order_type": "",
+            "transaction_type": "", "validity": "", "validity_ttl": 0, "product": "",
+            "quantity": 0, "disclosed_quantity": 0, "price": 0, "trigger_price": 0,
+            "average_price": 0, "filled_quantity": 0, "pending_quantity": 0,
+            "cancelled_quantity": 0, "auction_number": "", "market_protection": 0,
+            "tag": "", "tags": null, "guid": ""
+        }
+    }""")
+    raw = wire["order"]
+    for key in raw.keys() & order.keys():
+        value = order[key]
+        if isinstance(value, datetime):
+            value = value.astimezone(IST).replace(microsecond=0).isoformat()
+        if isinstance(value, float) and value.is_integer():
+            value = int(value)
+        raw[key] = value
+    # A dealer can differ from the account that owns the order.
+    raw.update(account_id=account, placed_by="DEALER", average_price=1500.25, market_protection=1.5)
+    wire["received_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    return json.loads(json.dumps(wire))
+
+
+@pytest.mark.parametrize(("boundary", "product"), [
+    ("dispatching", "CNC"),
+    ("aged_dispatch", "CNC"),
+    ("before_claim", "MIS"),
+    ("before_claim_authority_ended", "MIS"),
+    ("authority_ended", "CNC"),
+    ("claim_without_order", "CNC"),
+    ("reply_lost_ws_first", "CNC"),
+    ("reply_lost_rest_first", "MIS"),
+    ("ws_before_reply", "MIS"),
+    ("lease_abandoned", "CNC"),
+])
+def test_single_order_restarts_and_go_updates(pg, live_env, mis_kite, monkeypatch, boundary, product):
+    from contextlib import aclosing, asynccontextmanager, suppress
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+    from sqlalchemy import text
+
+    from backend.algo_runtime.intent_bridge import KiteOrdersIntentHandler
+    from backend.app import bootstrap
+    from backend.broker_api.core import redis_events
+    from backend.broker_api.orders import admission, market_runtime_client, order_runtime, service
+    from backend.broker_api.orders.writer import KiteWriter, connect_writer_database
+    from backend.platform.order_alerts import OrderAlertListener
+    from backend.strategies.execution_dispatcher import HostedExecutionDispatcher
+    from tests.integration.test_hosted_execution_governed_release_postgres import (
+        _child_request_execution, _governed_service, _open_autonomous_grant,
+    )
+
+    class ProcessDied(BaseException):
+        pass
+
+    def build_app():
+        return _Env(pg, live_env, broker=KiteOrdersIntentHandler(session_factory=pg["factory"]))
+
+    monkeypatch.setattr(bootstrap, "SessionLocal", pg["factory"])
+    monkeypatch.setattr(bootstrap, "build_kite_client", lambda *_args, **_kwargs: mis_kite)
+    monkeypatch.setattr(bootstrap, "order_loop_interval", lambda *_args, **_kwargs: (15, 600))
+    monkeypatch.setattr(bootstrap, "realtime_positions_service", SimpleNamespace(
+        **vars(mis_kite.cache), reconcile_account_positions=AsyncMock(),
+    ))
+    publish = AsyncMock()
+    monkeypatch.setattr(redis_events, "get_redis", lambda: SimpleNamespace(publish=publish))
+    owner_alert = Mock()
+    monkeypatch.setattr("backend.strategies.execution_requests.alert_owner_nowait", owner_alert)
+    alert_keys = set()
+
+    async def remember_alert(key, value, *, nx, ex):
+        assert nx and ex > 0
+        if key in alert_keys:
+            return False
+        alert_keys.add(key)
+        return True
+
+    @asynccontextmanager
+    async def process():
+        env = build_app()
+        writer = KiteWriter()
+        writer._interval = 0
+        changed = asyncio.Event()
+        requests = _governed_service(env)
+        dispatcher = HostedExecutionDispatcher(env.factory, service=requests, owns_writer=writer.owns_writer_lock)
+        ws = market_runtime_client.MarketDataRuntime()
+        ingestion = order_runtime.CanonicalOrderEventRuntime()
+        consumer = env.consumer()
+        listener = OrderAlertListener(alert=owner_alert, redis=SimpleNamespace(set=remember_alert))
+        ws.add_order_update_listener(listener)
+        env.app.state.order_alert_listener = listener
+        env.app.state.live_outcome_consumer = consumer
+        env.app.state.hosted_execution_dispatcher = dispatcher
+        with monkeypatch.context() as patch:
+            patch.setattr(service, "kite_writer", writer)
+            patch.setattr(bootstrap, "kite_writer", writer)
+            patch.setattr(bootstrap, "order_event_runtime", ingestion)
+            patch.setattr(market_runtime_client, "order_event_runtime", ingestion)
+            writer.start(lambda: connect_writer_database(pg["dsn"]),
+                         before_ownership=bootstrap._recover_writer,
+                         on_ownership=lambda owned: changed.set() if owned else None)
+            try:
+                await asyncio.wait_for(changed.wait(), timeout=3)
+                yield env, writer, changed, requests, dispatcher, ws, ingestion, consumer
+            finally:
+                await writer.stop()
+
+    async def run():
+        async with process() as (env, writer, _, requests, dispatcher, ws, ingestion, consumer):
+            _seed_catalog(env.factory)
+            async with aclosing(await _operator_client(env.app)) as client:
+                attempt = await _prepare_live_attempt(client, account_scope=env.account_scope, lease_until=env.lease_until)
+                plan_id = await _mis_plan(client, env, attempt, 5, product=product)
+                await _open_autonomous_grant(client, env, attempt)
+                request = await _child_request_execution(client, attempt, plan_id, key="restart-test")
+            assert request["status"] == "queued", request
+            request_id = request["request_id"]
+            strategy_id = attempt["strategy_id"]
+
+            async def stop_attempt():
+                async with aclosing(await _operator_client(env.app)) as client:
+                    response = await client.post(
+                        f"/api/strategies/{strategy_id}/jobs/{attempt['job_id']}/stop",
+                        json={"attempt": 1},
+                    )
+                    assert response.status_code == 200, response.text
+
+            entered, release = asyncio.Event(), asyncio.Event()
+            async def pause_reply(*args):
+                entered.set()
+                await release.wait()
+                await accepted(*args)
+
+            async def die_in_writer(*args, **kwargs):
+                raise ProcessDied
+
+            def die_before_claim(*args, **kwargs):
+                raise ProcessDied
+
+            ws_first = boundary in ("reply_lost_ws_first", "ws_before_reply")
+            recovers_fill = boundary.startswith("reply_lost") or boundary in ("ws_before_reply", "lease_abandoned")
+            if boundary in ("dispatching", "aged_dispatch", "authority_ended"):
+                assert requests.claim_next()[0]["request_id"] == request_id
+                if boundary == "authority_ended":
+                    await stop_attempt()
+                if boundary == "aged_dispatch":
+                    counts = requests.recover_abandoned_claims(
+                        timeout_seconds=1, now=datetime.now(timezone.utc) + timedelta(seconds=2),
+                    )
+                    assert counts["unresolved"] == 1
+                    assert requests.get(request_id)["status"] == "dispatch_unresolved"
+                    owner_alert.reset_mock()
+            elif boundary.startswith("before_claim"):
+                with monkeypatch.context() as patch:
+                    patch.setattr(service.OrdersService, "_claim_placement", die_before_claim)
+                    with pytest.raises(ProcessDied):
+                        await dispatcher.poll_once()
+                if boundary == "before_claim_authority_ended":
+                    await stop_attempt()
+            elif boundary == "claim_without_order":
+                with monkeypatch.context() as patch:
+                    patch.setattr(writer, "execute", die_in_writer)
+                    with pytest.raises(ProcessDied):
+                        await dispatcher.poll_once()
+            else:
+                accepted = service.OrdersService._record_accepted_claim
+                with monkeypatch.context() as patch:
+                    patch.setattr(service.OrdersService, "_record_accepted_claim", staticmethod(pause_reply))
+                    task = asyncio.create_task(dispatcher.poll_once())
+                    try:
+                        await asyncio.wait_for(entered.wait(), timeout=5)
+                        opened = dict(mis_kite.placed["MIS-1"])
+                        mis_kite.fill("MIS-1", 2 if boundary == "ws_before_reply" else 5)
+                        complete = _go_order_envelope(mis_kite.placed["MIS-1"], mis_kite.user_id)
+                        if ws_first:
+                            await ws._handle_order_update_message(complete)
+                        if boundary in ("ws_before_reply", "lease_abandoned"):
+                            if not ws_first:
+                                await ingestion.ingest_order_book(env.account_scope, mis_kite.orders())
+                            assert await ingestion.process_pending_events() == 1
+                            assert await ingestion.sync_dirty_orders(mis_kite, mis_kite.cache, account_id=env.account_scope) == 1
+                        if boundary == "ws_before_reply":
+                            assert (await consumer.poll_once())["partial"] == 1, consumer.health()
+                            release.set()
+                            await task
+                            assert _claim(env.factory, plan_id, 1)["state"] == "partial"
+                            mis_kite.fill("MIS-1", 3)
+                            complete = _go_order_envelope(mis_kite.placed["MIS-1"], mis_kite.user_id)
+                            await ws._handle_order_update_message(complete)
+                        if boundary == "lease_abandoned":
+                            release.set()
+                            await task
+                            assert consumer.submissions.acquire_lease(
+                                plan_id=plan_id, step_no=1, token=consumer.consumer_id, lease_seconds=120
+                            )
+                        if boundary == "reply_lost_ws_first":
+                            # Stop just after the canonical processor claims its batch.
+                            with monkeypatch.context() as ingest_patch:
+                                ingest_patch.setattr(ingestion, "_process_order_event", die_before_claim)
+                                with pytest.raises(ProcessDied):
+                                    await ingestion.process_pending_events()
+                    finally:
+                        if not task.done():
+                            task.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await task
+            assert len(mis_kite.placed) == int(recovers_fill)
+            if ws_first:
+                await asyncio.sleep(0)
+                assert owner_alert.call_count == 1
+
+        async with process() as (env, writer, changed, requests, dispatcher, ws, ingestion, consumer):
+            if boundary == "claim_without_order":
+                await dispatcher.poll_once()
+                unknown = requests.get(request_id)
+                assert unknown["status"] == "dispatch_unresolved", unknown
+                assert unknown["refusal_code"] == "KITE_WRITE_OUTCOME_UNKNOWN"
+                assert owner_alert.call_count == 0
+                with env.factory() as db:
+                    claim, = admission.list_open_claims(db)
+                    assert claim["state"] == "unknown"
+                dispatcher._clock = lambda: env.clock() + timedelta(hours=1)
+                await dispatcher.poll_once()
+                assert len(mis_kite.placed) == 0
+                assert requests.get(request_id)["status"] == "dispatch_unresolved"
+                admission.resolve_claim(env.factory, mis_kite, claim["claim_id"], actor="owner",
+                                        outcome="never_created", reason="checked Kite", evidence="no order")
+                await dispatcher.poll_once()
+                assert requests.get(request_id)["refusal_code"] == "KITE_WRITE_NOT_SENT"
+                assert (await consumer.poll_once())["rejected"] == 1, consumer.health()
+                assert len(mis_kite.placed) == 0
+                return
+
+            if not recovers_fill:
+                await dispatcher.poll_once()
+                if boundary.endswith("authority_ended"):
+                    refused = requests.get(request_id)
+                    assert refused["refusal_code"] == "HOSTED_ATTEMPT_STOPPED", refused
+                    assert refused["execution_detail"]["outcome_state"] == "not_sent"
+                    if boundary.startswith("before_claim"):
+                        assert (await consumer.poll_once())["rejected"] == 1, consumer.health()
+                        assert _claim(env.factory, plan_id, 1)["state"] == "rejected"
+                    assert len(mis_kite.placed) == 0
+                    return
+                if boundary == "aged_dispatch":
+                    # The strategy already saw this as ended, so it is never sent later.
+                    settled = requests.get(request_id)
+                    assert (settled["status"], settled["refusal_code"]) == ("refused", "KITE_WRITE_NOT_SENT"), settled
+                    await dispatcher.poll_once()
+                    assert len(mis_kite.placed) == 0
+                    return
+                executed = requests.get(request_id)
+                assert executed["status"] == "executed", executed
+                assert len(mis_kite.placed) == 1
+                opened = dict(mis_kite.placed["MIS-1"])
+                mis_kite.fill("MIS-1", 5)
+                complete = _go_order_envelope(mis_kite.placed["MIS-1"], mis_kite.user_id)
+
+            # Exercise the actual immediate REST pass with a 15-second idle
+            # cadence. The snapshot, canonical processing and trades are real.
+            poll = AsyncMock(wraps=ingestion.ingest_order_book)
+            with monkeypatch.context() as patch:
+                patch.setattr(ingestion, "ingest_order_book", poll)
+                tasks = [
+                    asyncio.create_task(bootstrap._order_runtime_worker(env.app, changed)),
+                    asyncio.create_task(consumer.run_forever()),
+                    asyncio.create_task(dispatcher.run_forever()),
+                ]
+                try:
+                    async with asyncio.timeout(8):
+                        while not (
+                            poll.await_count and _claim(env.factory, plan_id, 1)["state"] == "filled"
+                            and requests.get(request_id)["status"] == "executed"
+                        ):
+                            await asyncio.sleep(0.02)
+                finally:
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+            assert _claim(env.factory, plan_id, 1)["state"] == "filled", consumer.health()
+            assert requests.get(request_id)["status"] == "executed"
+            assert _attributed(env.factory, strategy_id, env.account_scope) == 5
+            await ws._handle_order_update_message(complete)
+            await ws._handle_order_update_message(complete)
+            await ws._handle_order_update_message(_go_order_envelope(opened, mis_kite.user_id))
+
+            # Separate manual order without an app intent or claim.
+            manual = {**mis_kite.placed["MIS-1"], "order_id": "KITE-MANUAL", "tag": "", "quantity": 1,
+                      "filled_quantity": 1, "transaction_type": "SELL"}
+            mis_kite.trades["KITE-MANUAL"] = [{**manual, "trade_id": "MANUAL-TRADE"}]
+            await ws._handle_order_update_message(_go_order_envelope(manual, mis_kite.user_id))
+            await ws._handle_order_update_message(_go_order_envelope(manual, mis_kite.user_id))
+            await ingestion.process_pending_events()
+            await ingestion.sync_dirty_orders(mis_kite, mis_kite.cache, account_id=env.account_scope)
+            await consumer.poll_once()
+            await dispatcher.poll_once()
+            assert len(mis_kite.placed) == 1
+            assert requests.get(request_id)["status"] == "executed", requests.get(request_id)
+            step = _claim(env.factory, plan_id, 1)
+            assert step["state"] == "filled", (step, consumer.health())
+            assert _attributed(env.factory, strategy_id, env.account_scope) == 5
+            assert _execution(env.factory, plan_id)["state"] == "settled"
+            partial_before_reply = boundary == "ws_before_reply"
+            with env.factory() as db:
+                assert db.execute(text("""
+                    SELECT order_id, latest_status, last_seen_filled_quantity, terminal
+                    FROM public.order_state_projection WHERE account_id = :account ORDER BY order_id
+                """), {"account": env.account_scope}).all() == [
+                    ("KITE-MANUAL", "COMPLETE", 1, True), ("MIS-1", "COMPLETE", 5, True),
+                ]
+                assert db.execute(text("""
+                    SELECT order_id, count(*), sum(quantity) FROM public.order_trade_fills
+                    WHERE account_id = :account AND applied_to_position GROUP BY order_id ORDER BY order_id
+                """), {"account": env.account_scope}).all() == [
+                    ("KITE-MANUAL", 1, 1), ("MIS-1", 2 if partial_before_reply else 1, 5),
+                ]
+                assert db.execute(text("""
+                    SELECT count(*) FROM public.canonical_order_events
+                    WHERE source = 'ws' AND processing_state = 'processed' AND account_id = :account
+                """), {"account": env.account_scope}).scalar_one() == 3 + partial_before_reply
+            assert [call.kwargs["key"] for call in owner_alert.call_args_list] == [
+                "order:MIS-1:COMPLETE", "order:KITE-MANUAL:COMPLETE",
+            ]
+            assert [args[0] for args, _ in publish.call_args_list] == ["orders.events"] * (3 + partial_before_reply)
+
+    asyncio.run(run())

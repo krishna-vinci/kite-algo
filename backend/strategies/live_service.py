@@ -224,7 +224,8 @@ class LivePlanExecutor:
     # ------------------------------------------------------------------ entry
 
     async def execute(
-        self, plan: Mapping[str, Any], *, actor: str, mis_reduction: Optional[int] = None
+        self, plan: Mapping[str, Any], *, actor: str, mis_reduction: Optional[int] = None,
+        recovery_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         plan_id = str(plan.get("plan_id") or "")
         plan_kind = str(plan.get("plan_kind") or "")
@@ -339,6 +340,7 @@ class LivePlanExecutor:
                 lane=lane,
                 sequence=self.sequence,
                 quote_reader=quote_reader,
+                **({"recovery_key": recovery_key} if recovery_key else {}),
                 **({"mis_reduction": mis_reduction} if mis_reduction is not None else {}),
                 **({"mis_clock": self._session_clock} if lane == LANE_MIS else {}),
             )

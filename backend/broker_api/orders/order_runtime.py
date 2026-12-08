@@ -548,10 +548,10 @@ class CanonicalOrderEventRuntime:
         needs_reconcile = bool(existing[3])
 
         filled_increased = filled_quantity > prev_filled_quantity
-        if filled_quantity < prev_filled_quantity:
-            needs_reconcile = True
         previous_status = existing[4] if len(existing) > 4 else None
         was_terminal = previous_status in TERMINAL_ORDER_STATUSES
+        if filled_quantity < prev_filled_quantity and event_timestamp >= prev_event_timestamp and not was_terminal:
+            needs_reconcile = True
         dirty_for_trade_sync = dirty_for_trade_sync or filled_increased or (terminal and not was_terminal)
         is_latest = (not was_terminal or terminal) and (
             event_timestamp >= prev_event_timestamp or previous_status == "PLACED" or (terminal and not was_terminal)
@@ -643,6 +643,13 @@ class CanonicalOrderEventRuntime:
         invalidate_connection = False
         try:
             def claim_batch():
+                # The session lock spans claim and processing. Anything already
+                # marked processing belonged to a holder whose lock is gone.
+                db.execute(text("""
+                    UPDATE canonical_order_events SET processing_state = 'pending',
+                        processing_started_at = NULL
+                    WHERE processing_state = 'processing'
+                """))
                 rows = self._claim_pending_events(db, batch_size)
                 db.commit()
                 return rows
@@ -1447,25 +1454,6 @@ def _close_locked_session(db: Optional[Session], *, invalidate_connection: bool 
                 connection.close()
             except Exception:
                 pass
-
-
-async def refresh_processing_stuck_rows() -> None:
-    await ensure_order_runtime_schema_compatibility()
-    db = SessionLocal()
-    try:
-        db.execute(
-            text(
-                """
-                UPDATE canonical_order_events
-                SET processing_state = 'pending'
-                WHERE processing_state = 'processing'
-                  AND COALESCE(processing_started_at, created_at) < NOW() - INTERVAL '2 minutes'
-                """
-            )
-        )
-        db.commit()
-    finally:
-        db.close()
 
 
 async def ensure_order_runtime_schema_compatibility() -> None:

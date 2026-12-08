@@ -52,15 +52,17 @@ def _parse_iso_datetime(value: Any) -> Any:
     return value
 
 
-def _format_ws_timestamp(value: Any) -> str:
+def _format_ws_timestamp(value: Any) -> Optional[str]:
     if isinstance(value, str) and value.strip():
+        if value.startswith("0001-01-01T00:00:00"):
+            return None  # Go's zero time for a missing exchange timestamp.
         return value.strip()
     if isinstance(value, (int, float)):
         return datetime.fromtimestamp(value, tz=timezone.utc).isoformat()
     if isinstance(value, datetime):
         dt = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
         return dt.astimezone(timezone.utc).isoformat()
-    return datetime.now(timezone.utc).isoformat()
+    return None
 
 
 class MarketRuntimeClient:
@@ -551,7 +553,7 @@ class MarketDataRuntime:
             return None
         try:
             return {
-                "user_id": order.get("user_id") or order.get("placed_by") or "unknown",
+                "user_id": order.get("account_id") or order.get("user_id") or order.get("placed_by") or "unknown",
                 "app_id": int(order.get("app_id") or 0),
                 "checksum": "",
                 "source": "websocket",
@@ -562,9 +564,9 @@ class MarketDataRuntime:
                 "status": order.get("status") or "UPDATE",
                 "status_message": order.get("status_message"),
                 "status_message_raw": order.get("status_message_raw"),
-                "order_timestamp": _format_ws_timestamp(order.get("order_timestamp") or order.get("exchange_timestamp") or datetime.now(timezone.utc)),
-                "exchange_update_timestamp": _format_ws_timestamp(order.get("exchange_update_timestamp")) if order.get("exchange_update_timestamp") else None,
-                "exchange_timestamp": _format_ws_timestamp(order.get("exchange_timestamp")) if order.get("exchange_timestamp") else None,
+                "order_timestamp": _format_ws_timestamp(order.get("order_timestamp")),
+                "exchange_update_timestamp": _format_ws_timestamp(order.get("exchange_update_timestamp")),
+                "exchange_timestamp": _format_ws_timestamp(order.get("exchange_timestamp")),
                 "variety": order.get("variety") or "regular",
                 "exchange": order.get("exchange"),
                 "tradingsymbol": order.get("tradingsymbol"),
@@ -583,7 +585,8 @@ class MarketDataRuntime:
                 "pending_quantity": int(order.get("pending_quantity") or 0),
                 "cancelled_quantity": int(order.get("cancelled_quantity") or 0),
                 "unfilled_quantity": int(order.get("unfilled_quantity") or 0),
-                "market_protection": int(order.get("market_protection") or 0),
+                "market_protection": float(order.get("market_protection") or 0),
+                "modified": order.get("modified") is True,
                 "meta": order.get("meta") or {},
                 "tag": order.get("tag"),
                 "tags": order.get("tags"),

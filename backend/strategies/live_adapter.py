@@ -479,6 +479,7 @@ class LiveSubmissionStore:
         detail: Optional[Mapping[str, Any]] = None,
         merge_detail: bool = True,
         consumer_token: Optional[str] = None,
+        awaiting_reply: bool = False,
         db: Any = None,
     ) -> Dict[str, Any]:
         """Write an outcome. Never regresses a terminal row.
@@ -504,7 +505,11 @@ class LiveSubmissionStore:
             f"THEN broker_order_ids ELSE {json_cast.format('broker_order_ids')} END"
         )
         now_expr = "CURRENT_TIMESTAMP" if dialect == "sqlite" else "NOW()"
-        guard = ""
+        guard = (
+            " AND state IN ('pending', 'releasing')"
+            f" AND broker_order_ids = {empty_json}"
+            if awaiting_reply else ""
+        )
         params: Dict[str, Any] = {
             "plan_id": str(plan_id),
             "step_no": int(step_no),
@@ -516,7 +521,7 @@ class LiveSubmissionStore:
             # The lease must still be VALID, not merely named: a slow owner whose
             # lease expired (and whose step another consumer has taken over) must
             # not be able to write an outcome for it.
-            guard = (
+            guard += (
                 " AND consumer_token = :consumer_token"
                 f" AND consumer_until IS NOT NULL AND consumer_until > {now_expr}"
             )
@@ -1816,6 +1821,7 @@ class LivePlanAdapter:
         quote_reader: Any = None,
         mis_reduction: Optional[int] = None,
         mis_clock: Optional[Callable[[], datetime]] = None,
+        recovery_key: Optional[str] = None,
     ) -> LiveSubmission:
         """Validate every control, materialize the durable parent, dispatch the ready steps.
 
@@ -1974,19 +1980,25 @@ class LivePlanAdapter:
                 execution_environment="live",
             )
             self._check_roll_peer_book(plan)
-            _parent, created = sequence.materialize(
+            parent, created = sequence.materialize(
                 plan=plan,
                 lane=resolved_lane,
                 step_specs=specs,
                 detail={"actor": actor, "lane_gates": dict(lane_gates or {})},
                 db=claim_session,
             )
-            if not created:
+            if not created and not recovery_key:
                 # Already materialized (pending/withheld/uncertain/rejected/no_op):
                 # report the DURABLE state, never a second dispatch. A withheld
                 # dependent is released only by the sequence pass, on evidence.
                 claim_session.rollback()
                 return self._submission_view(plan_id, specs)
+            if not created:
+                frozen = parent["step_spec"]
+                if len(frozen) != 1 or len(specs) != 1 or (
+                    frozen[0].step_ref, frozen[0].delta, frozen[0].release_rule
+                ) != (specs[0].step_ref, specs[0].delta, specs[0].release_rule):
+                    raise LiveRefusal("LIVE_RECOVERY_SIZE_CHANGED", {"plan_id": plan_id})
             # Re-read the exposure-increasing authority and the evaluation
             # authority INSIDE the claim transaction: a revocation or expiry
             # between validation and dispatch must roll the whole parent back.
@@ -2024,6 +2036,7 @@ class LivePlanAdapter:
                 quote=quote if len(specs) == 1 else None,
                 quote_reader=quote_reader,
                 send_guard=check_mis_cutoff if mis_entry is spec else None,
+                **({"recovery_key": recovery_key} if recovery_key else {}),
             )
         return self._submission_view(plan_id, specs)
 
@@ -2208,6 +2221,7 @@ class LivePlanAdapter:
         released_by: Optional[str] = None,
         extra_evidence: Optional[Mapping[str, Any]] = None,
         send_guard: Optional[Callable[[], None]] = None,
+        recovery_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Send ONE already-claimed step through the existing intent handler.
 
@@ -2242,6 +2256,11 @@ class LivePlanAdapter:
         quantity = abs(int(spec.quantity))
         side = str(spec.side)
         immediate_mis = spec.lane == LANE_MIS and spec.release_rule == RULE_IMMEDIATE
+        reply_guard = (
+            {"awaiting_reply": True}
+            if plan.get("plan_kind") == "single_instrument" and spec.product in ("CNC", "MIS")
+            else {}
+        )
         release_evidence: Dict[str, Any] = {}
         if released_by:
             release_evidence["released_by"] = str(released_by)
@@ -2362,12 +2381,19 @@ class LivePlanAdapter:
             )
 
         def on_claim(db, claim_id):
+            if recovery_key and not db.execute(text("""
+                SELECT 1 FROM public.hosted_execution_requests
+                WHERE plan_id = :plan AND dispatch_claim_id = :key AND status = 'dispatching'
+                FOR UPDATE
+            """), {"plan": plan_id, "key": recovery_key}).first():
+                raise OrderNotSent(409, "SUBMISSION_FENCED")
             self.submissions.fence_placement(db, plan_id=plan_id, step_no=step_no, step_ref=step_ref, claim_id=claim_id)
 
         try:
             result = await self.intent_handler.handle(intent, context={
                 "plan_id": plan_id, "increases_exposure": bool(spec.increases_exposure), "on_claim": on_claim,
                 **({"send_guard": send_guard} if send_guard is not None else {}),
+                **({"recovery_key": recovery_key} if recovery_key else {}),
             })
         except Exception as exc:  # noqa: BLE001 - transport uncertainty is not a retry
             not_sent = isinstance(exc, OrderNotSent)
@@ -2408,6 +2434,7 @@ class LivePlanAdapter:
                 plan_id=plan_id,
                 step_no=step_no,
                 state="uncertain",
+                **reply_guard,
                 detail={
                     "error": str(exc),
                     "delta": delta,
@@ -2425,6 +2452,7 @@ class LivePlanAdapter:
                 step_no=step_no,
                 state="pending",
                 broker_order_ids=order_ids,
+                **reply_guard,
                 detail={
                     "delta": delta,
                     **release_evidence,
@@ -2463,6 +2491,7 @@ class LivePlanAdapter:
             plan_id=plan_id,
             step_no=step_no,
             state="uncertain",
+            **reply_guard,
             detail={
                 "delta": delta,
                 "result": result,

@@ -36,7 +36,7 @@ from backend.broker_api.broker_api import (
 )
 from backend.broker_api.instruments.index_ingestion import refresh_live_metrics_for_indices
 from backend.broker_api.instruments.instruments_repository import InstrumentsRepository
-from backend.broker_api.orders import order_event_runtime, realtime_positions_service, refresh_processing_stuck_rows
+from backend.broker_api.orders import order_event_runtime, realtime_positions_service
 from backend.broker_api.orders import admission as write_admission
 from backend.broker_api.orders.order_runtime import order_loop_interval, order_session_open
 from backend.broker_api.orders.writer import connect_writer_database, kite_writer
@@ -123,7 +123,10 @@ async def start_live_outcome_consumer(app: FastAPI) -> Optional[asyncio.Task]:
             session_factory=factory,
             authorization=ExecutionRequestService(factory),
         )
-        consumer = LiveOutcomeConsumer(sequence_releaser=releaser.release_sequence)
+        consumer = LiveOutcomeConsumer(
+            sequence_releaser=releaser.release_sequence,
+            owns_writer=kite_writer.owns_writer_lock,
+        )
         app.state.live_outcome_consumer = consumer
         app.state.live_sequence_executor = releaser
 
@@ -236,6 +239,7 @@ async def start_hosted_execution_dispatcher(app: FastAPI) -> Optional[asyncio.Ta
         dispatcher = HostedExecutionDispatcher(
             factory,
             service=ExecutionRequestService(factory, pipeline=pipeline),
+            owns_writer=kite_writer.owns_writer_lock,
         )
         app.state.hosted_execution_dispatcher = dispatcher
         app.state.notify_execution_work_ready = dispatcher.notify_work_ready
@@ -397,6 +401,89 @@ def _kite_writer_health(owned: bool) -> None:
     )
 
 
+async def _recover_writer(conn) -> None:
+    from backend.strategies.live_recovery import reclaim_hosted_leases
+
+    await write_admission.recover_pending(conn, SessionLocal)
+    await reclaim_hosted_leases(conn)
+
+
+async def _order_runtime_worker(app: FastAPI, writer_changed: asyncio.Event) -> None:
+    last_reconcile = last_order_book_poll = float("-inf")
+    owner_token = cached_token = kite_client = None
+    try:
+        book_interval = max(1.0, float(os.getenv("ORDER_ALERT_POLL_SECONDS", "5")))
+    except ValueError:
+        book_interval = 5.0
+
+    def read_poll_account():
+        with SessionLocal() as db:
+            system = db.query(KiteSession).filter_by(session_id="system").first()
+            account_id = make_account_id(getattr(system, "broker_user_id", None))
+            token = getattr(system, "access_token", None)
+            return token, account_id, bool(account_id and write_admission.has_open_claims(db, account_id))
+
+    set_component_status("order_runtime_worker", "healthy", detail="Order runtime worker started")
+    while True:
+        writer_changed.clear()
+        poll_seconds = book_interval
+        try:
+            poll_seconds, reconcile_seconds = order_loop_interval(
+                datetime.now(timezone.utc), session_open_fn=order_session_open
+            )
+            token = kite_writer.ownership_token()
+            if token is not None:
+                took_writer = token is not owner_token
+                if took_writer:
+                    owner_token = token
+                    last_order_book_poll = float("-inf")
+                current_token, account_id, has_claims = await asyncio.to_thread(read_poll_account)
+                if has_claims:
+                    poll_seconds = min(poll_seconds, book_interval)
+                if current_token and current_token != cached_token:
+                    kite_client = build_kite_client(current_token, session_id="system")
+                    cached_token = current_token
+                have_account = current_token and account_id
+                now = asyncio.get_running_loop().time()
+                if have_account and now - last_order_book_poll >= book_interval:
+                    last_order_book_poll = now
+                    try:
+                        orders = await asyncio.to_thread(kite_client.orders)
+                        await order_event_runtime.ingest_order_book(account_id, orders)
+                    except Exception:
+                        logging.warning("REST order book poll failed", exc_info=True)
+                    else:
+                        listener = getattr(app.state, "order_alert_listener", None)
+                        if listener is not None:
+                            feed_broker_order_book(listener, orders)
+                processed = await order_event_runtime.process_pending_events(batch_size=100)
+                synced = await order_event_runtime.sync_dirty_orders(
+                    kite_client, realtime_positions_service, batch_size=25, account_id=account_id,
+                ) if have_account else 0
+                if took_writer or processed or synced:
+                    consumer = getattr(app.state, "live_outcome_consumer", None)
+                    if consumer is not None:
+                        consumer.notify_order_evidence()
+                    dispatcher = getattr(app.state, "hosted_execution_dispatcher", None)
+                    if dispatcher is not None:
+                        dispatcher.notify_work_ready()
+                if have_account and now - last_reconcile >= reconcile_seconds:
+                    await realtime_positions_service.reconcile_account_positions(
+                        kite_client, account_id, corr_id="periodic_reconcile",
+                    )
+                    last_reconcile = now
+                heartbeat("order_runtime_worker", detail="Processed canonical order events and synced dirty orders",
+                          meta={"processed_events": processed, "synced_orders": synced, "poll_seconds": poll_seconds,
+                                "reconcile_seconds": reconcile_seconds, "account_id": account_id})
+        except Exception as exc:
+            logging.error("Order runtime worker error: %s", exc, exc_info=True)
+            set_component_status("order_runtime_worker", "degraded", detail=str(exc))
+        try:
+            await asyncio.wait_for(writer_changed.wait(), timeout=poll_seconds)
+        except asyncio.TimeoutError:
+            pass
+
+
 @asynccontextmanager
 async def combined_lifespan(app: FastAPI):
     try:
@@ -438,11 +525,17 @@ async def _app_lifespan(app: FastAPI):
     try:
         # Ensure the schema is applied before any other database operations
         run_schema_migrations()
-        kite_writer.start(
-            partial(connect_writer_database, DATABASE_URL),
-            on_ownership=_kite_writer_health,
-            before_ownership=lambda conn: write_admission.recover_pending(conn, SessionLocal),
-        )
+        writer_changed = asyncio.Event()
+        ownership = None
+
+        def on_writer_ownership(owned: bool) -> None:
+            nonlocal ownership
+            _kite_writer_health(owned)
+            token = kite_writer.ownership_token()
+            if token is not ownership:
+                ownership = token
+                writer_changed.set()
+
         # Hosted-strategy decisions join the auto-journal in the app process.
         from backend.strategies import journal_bridge
 
@@ -548,7 +641,7 @@ async def _app_lifespan(app: FastAPI):
         await market_data_runtime.start()
         app.state.market_data_runtime = market_data_runtime
         if order_alerts_enabled():
-            order_alert_listener = OrderAlertListener()
+            order_alert_listener = OrderAlertListener(redis=market_data_runtime.redis)
             app.state.order_alert_listener = order_alert_listener
             app.state.order_alert_unsubscribe = market_data_runtime.add_order_update_listener(
                 order_alert_listener
@@ -566,6 +659,14 @@ async def _app_lifespan(app: FastAPI):
                 **market_data_runtime.tick_status_meta(),
             },
         )
+
+        kite_writer.start(
+            partial(connect_writer_database, DATABASE_URL),
+            on_ownership=on_writer_ownership,
+            before_ownership=_recover_writer,
+        )
+        await start_live_outcome_consumer(app)
+        order_runtime_task = asyncio.create_task(_order_runtime_worker(app, writer_changed))
 
         from backend.app.loop_lag import ActivityTracker, LoopLagWatchdog
 
@@ -641,89 +742,7 @@ async def _app_lifespan(app: FastAPI):
             )
             set_component_status("options_sessions", "degraded", detail=str(exc))
 
-        async def _order_runtime_worker():
-            last_reconcile_monotonic = 0.0
-            # kite.orders() for the REST order-alert fallback: bounded, not every loop.
-            last_order_book_poll_monotonic = 0.0
-            try:
-                order_book_poll_seconds = max(1.0, float(os.getenv("ORDER_ALERT_POLL_SECONDS", "5")))
-            except ValueError:
-                order_book_poll_seconds = 5.0
-            startup_recovered = False
-            cached_token = at
-            kite_client = build_kite_client(cached_token, session_id="system")
-            set_component_status("order_runtime_worker", "healthy", detail="Order runtime worker started")
-            while True:
-                try:
-                    if not startup_recovered:
-                        await refresh_processing_stuck_rows()
-                        startup_recovered = True
-                    poll_seconds, reconcile_seconds = order_loop_interval(
-                        datetime.now(timezone.utc), session_open_fn=order_session_open
-                    )
 
-                    def read_poll_account():
-                        with SessionLocal() as db:
-                            system = db.query(KiteSession).filter_by(session_id="system").first()
-                            account = make_account_id(getattr(system, "broker_user_id", None))
-                            token = getattr(system, "access_token", None)
-                            has_claims = bool(account and write_admission.has_open_claims(db, account))
-                            return token, account, has_claims
-
-                    current_token, account_id, has_claims = await asyncio.to_thread(read_poll_account)
-                    await asyncio.sleep(min(poll_seconds, order_book_poll_seconds) if has_claims else poll_seconds)
-                    # Read the token and account together after sleeping, so a token rotation or
-                    # an account change cannot mislabel this snapshot.
-                    current_token, account_id, _ = await asyncio.to_thread(read_poll_account)
-                    if current_token and current_token != cached_token:
-                        kite_client = build_kite_client(current_token, session_id="system")
-                        cached_token = current_token
-
-                    poll_now = asyncio.get_running_loop().time()
-                    if current_token and account_id and poll_now - last_order_book_poll_monotonic >= order_book_poll_seconds:
-                        last_order_book_poll_monotonic = poll_now
-                        try:
-                            broker_order_book = await asyncio.to_thread(kite_client.orders)
-                            await order_event_runtime.ingest_order_book(account_id, broker_order_book)
-                        except Exception:
-                            logging.warning("REST order book poll failed", exc_info=True)
-                        else:
-                            listener = getattr(app.state, "order_alert_listener", None)
-                            if listener is not None:
-                                try:
-                                    feed_broker_order_book(listener, broker_order_book)
-                                except Exception:
-                                    logging.warning("REST order alert feed failed", exc_info=True)
-
-                    processed = await order_event_runtime.process_pending_events(batch_size=100)
-                    synced = await order_event_runtime.sync_dirty_orders(
-                        kite_client, realtime_positions_service, batch_size=25, account_id=account_id,
-                    ) if current_token and account_id else 0
-
-                    now_monotonic = asyncio.get_running_loop().time()
-                    if current_token and account_id and (now_monotonic - last_reconcile_monotonic) >= reconcile_seconds:
-                        await realtime_positions_service.reconcile_account_positions(kite_client, account_id, corr_id="periodic_reconcile")
-                        last_reconcile_monotonic = now_monotonic
-
-                    heartbeat(
-                        "order_runtime_worker",
-                        detail="Processed canonical order events and synced dirty orders",
-                        meta={
-                            "processed_events": processed,
-                            "synced_orders": synced,
-                            "poll_seconds": poll_seconds,
-                            "reconcile_seconds": reconcile_seconds,
-                            "account_id": account_id,
-                        },
-                    )
-                except asyncio.CancelledError:
-                    set_component_status("order_runtime_worker", "stopped", detail="Order runtime worker cancelled")
-                    break
-                except Exception as exc:
-                    logging.error("Order runtime worker error: %s", exc, exc_info=True)
-                    set_component_status("order_runtime_worker", "degraded", detail=str(exc))
-
-        order_runtime_task = asyncio.create_task(_order_runtime_worker())
 
         async def _positions_runtime_subscription_worker():
             owner_id = "backend:realtime-positions"
@@ -966,13 +985,6 @@ async def _app_lifespan(app: FastAPI):
         # front. Publication stays on-demand (no loop is started here).
         ensure_attribution_state(app)
 
-        # Hosted LIVE execution (Phase 1). The deployment setting defaults to
-        # false: with it off the outcome consumer is not started at all, so a
-        # live-disabled deployment performs no live polling or writes. The plan
-        # route constructs the live executor on demand; the setting is enforced
-        # inside it.
-        await start_live_outcome_consumer(app)
-
         # Governed hosted execution (Phase 2): the bounded dispatcher turns an
         # owner approval or a matching autonomous grant into work through the
         # SAME shared pipeline the operator routes use. The paper/live executors
@@ -1151,6 +1163,7 @@ async def _app_lifespan(app: FastAPI):
                 await order_runtime_task
             except (asyncio.CancelledError, Exception):
                 pass
+            set_component_status("order_runtime_worker", "stopped", detail="Order runtime worker cancelled")
     except Exception:
         pass
     # Cancel positions runtime worker

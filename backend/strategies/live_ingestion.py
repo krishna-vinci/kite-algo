@@ -127,8 +127,11 @@ class LiveOutcomeConsumer:
         sequence: Any = None,
         sequence_releaser: Any = None,
         lane_ledger: Any = None,
+        owns_writer: Optional[Callable[[], bool]] = None,
     ) -> None:
         self.session_factory = session_factory or SessionLocal
+        self._owns_writer = owns_writer
+        self._wake_event = asyncio.Event()
         self.barrier = barrier or ExecutionBarrier(session_factory=self.session_factory)
         self.ledger = ledger or ReservationLedger(session_factory=self.session_factory)
         self.submissions = submissions or LiveSubmissionStore(
@@ -190,7 +193,14 @@ class LiveOutcomeConsumer:
     # -------------------------------------------------------------- ingestion
 
     def _pending_rows(self) -> List[Dict[str, Any]]:
+        unsent_plans = []
         with self.session_factory() as session:
+            if session.get_bind().dialect.name == "postgresql":
+                from backend.strategies.live_recovery import restore_hosted_steps, unsent_reservation_plans
+
+                restore_hosted_steps(session)
+                session.commit()
+                unsent_plans = unsent_reservation_plans(session, self.batch_size)
             rows = session.execute(
                 text(
                     """
@@ -209,6 +219,8 @@ class LiveOutcomeConsumer:
                     "limit": self.batch_size,
                 },
             ).fetchall()
+        for plan_id in unsent_plans:
+            self._release_reservation(str(plan_id), reason="recovered_not_sent")
         out: List[Dict[str, Any]] = []
         for row in rows:
             out.append(
@@ -1286,6 +1298,9 @@ class LiveOutcomeConsumer:
 
     # ------------------------------------------------------------------- loop
 
+    def notify_order_evidence(self) -> None:
+        self._wake_event.set()
+
     async def run_forever(
         self, *, health_sink: Optional[Callable[[Dict[str, Any]], None]] = None
     ) -> None:
@@ -1295,8 +1310,10 @@ class LiveOutcomeConsumer:
         # snapshot reading "ok" for a task that is gone.
         try:
             while True:
+                self._wake_event.clear()
                 try:
-                    await self.poll_once()
+                    if self._owns_writer is None or self._owns_writer():
+                        await self.poll_once()
                 except Exception as exc:  # noqa: BLE001 - one bad pass never kills the loop
                     self._note(state="degraded", last_error=str(exc))
                 if health_sink is not None:
@@ -1304,7 +1321,10 @@ class LiveOutcomeConsumer:
                         health_sink(self.health())
                     except Exception:  # noqa: BLE001
                         pass
-                await asyncio.sleep(self.interval_seconds)
+                try:
+                    await asyncio.wait_for(self._wake_event.wait(), self.interval_seconds)
+                except asyncio.TimeoutError:
+                    pass
         except asyncio.CancelledError:
             self._note(state="stopped")
             raise

@@ -19,9 +19,9 @@ The rules that make it safe, stated once:
   strategy row). A revocation that wins denies the claim; a claim that already
   won may have reached the broker, and nothing here pretends otherwise.
 * **A claim is not acceptance.** A dispatcher that dies mid-claim leaves a
-  ``dispatching`` row. Recovery marks it ``executed`` only when the plan's own
-  append-only trail proves the submission happened, and otherwise marks it
-  ``dispatch_unresolved`` - never a blind replay.
+  ``dispatching`` row. The writer's dispatcher recovers single CNC and MIS
+  orders from durable Kite write claims. Only proven-unsent work can requeue.
+  Other plan kinds retain their submission-trail recovery.
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Callable, Dict, Mapping, Optional
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import or_, select, text, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from backend.strategies import journal_bridge
@@ -849,7 +849,7 @@ class ExecutionRequestService:
 
     # -- dispatch -----------------------------------------------------------
 
-    def claim_next(self, *, limit: int = 10, now: Optional[datetime] = None) -> list:
+    def claim_next(self, *, limit: int = 10, now: Optional[datetime] = None, paper_only: bool = False) -> list:
         """Claim up to ``limit`` queued requests, re-deriving authority first.
 
         The claim takes the hosted strategy row ``FOR UPDATE`` — the SAME lock a
@@ -860,11 +860,12 @@ class ExecutionRequestService:
         """
         moment = now or self._clock()
         claimed: list = []
+        scope = (HostedExecutionRequest.execution_environment != "live",) if paper_only else ()
         with self.session_factory() as session:
             candidates = (
                 session.execute(
                     select(HostedExecutionRequest)
-                    .where(HostedExecutionRequest.status.in_(DISPATCHABLE_STATUSES))
+                    .where(HostedExecutionRequest.status.in_(DISPATCHABLE_STATUSES), *scope)
                     .order_by(
                         HostedExecutionRequest.created_at,
                         HostedExecutionRequest.request_id,
@@ -992,6 +993,10 @@ class ExecutionRequestService:
         row.status = "refused"
         row.refusal_code = str(code)
         row.refusal_detail = dict(detail)
+        if (row.execution_detail or {}).get("retry_proven_unsent"):
+            row.refusal_detail = {**row.refusal_detail, "outcome_state": "not_sent"}
+            row.execution_detail = {**row.refusal_detail, "recovered_not_sent": True}
+            row.dispatch_finished_at = moment
         row.updated_at = moment
         session.add(self._audit(row, "refused", str(code), "system", moment))
 
@@ -1069,48 +1074,7 @@ class ExecutionRequestService:
                         "message": "this dispatch claim was superseded",
                     }
                 )
-            strategy = self.authorization.lock_strategy(session, str(row.strategy_id))
-            if strategy is None:
-                return {"refusal_code": "STRATEGY_NOT_FOUND", "detail": {}}
-            refusal = self._attempt_refusal(session, row, moment)
-            if refusal is not None:
-                return {"refusal_code": refusal, "detail": {"stage": "dispatch_boundary"}}
-            current_mode = str(strategy.authorization_mode or "approval_based")
-            policy_hash = self.authorization.policy_hash_for(
-                self.authorization.policy_snapshot(session, strategy)
-            )
-            if policy_hash != str(row.policy_hash):
-                return {
-                    "refusal_code": (
-                        "GRANT_POLICY_CHANGED"
-                        if str(row.authorization_mode) == "autonomous"
-                        else "POLICY_CHANGED"
-                    ),
-                    "detail": {
-                        "policy_hash": str(row.policy_hash),
-                        "current_policy_hash": policy_hash,
-                        "stage": "dispatch_boundary",
-                    },
-                }
-            if str(row.authorization_mode) == "autonomous" and row.decision_kind != MIS_REDUCTION_DECISION:
-                evaluation = self.authorization.evaluate(
-                    strategy_id=str(row.strategy_id),
-                    mode=current_mode,
-                    account_id=str(row.account_id),
-                    environment=str(row.execution_environment),
-                    version_id=str(row.version_id),
-                    source_sha256=str(row.source_sha256),
-                    policy_hash=policy_hash,
-                    grant_id=str(row.grant_id) if row.grant_id else None,
-                    now=moment,
-                    session=session,
-                )
-                if not evaluation.get("authorized"):
-                    return {
-                        "refusal_code": str(evaluation.get("refusal_code") or "GRANT_REQUIRED"),
-                        "detail": {"stage": "dispatch_boundary", "grant_id": row.grant_id},
-                    }
-            return None
+            return self._dispatch_authority_refusal(session, row, moment)
         except ExecutionRequestError:
             session.rollback()
             raise
@@ -1119,6 +1083,52 @@ class ExecutionRequestService:
             raise
         finally:
             session.close()
+
+    def _dispatch_authority_refusal(
+        self, session: Any, row: HostedExecutionRequest, moment: datetime
+    ) -> Optional[Dict[str, Any]]:
+        strategy = self.authorization.lock_strategy(session, str(row.strategy_id))
+        if strategy is None:
+            return {"refusal_code": "STRATEGY_NOT_FOUND", "detail": {}}
+        refusal = self._attempt_refusal(session, row, moment)
+        if refusal is not None:
+            return {"refusal_code": refusal, "detail": {"stage": "dispatch_boundary"}}
+        current_mode = str(strategy.authorization_mode or "approval_based")
+        policy_hash = self.authorization.policy_hash_for(
+            self.authorization.policy_snapshot(session, strategy)
+        )
+        if policy_hash != str(row.policy_hash):
+            return {
+                "refusal_code": (
+                    "GRANT_POLICY_CHANGED"
+                    if str(row.authorization_mode) == "autonomous"
+                    else "POLICY_CHANGED"
+                ),
+                "detail": {
+                    "policy_hash": str(row.policy_hash),
+                    "current_policy_hash": policy_hash,
+                    "stage": "dispatch_boundary",
+                },
+            }
+        if str(row.authorization_mode) == "autonomous" and row.decision_kind != MIS_REDUCTION_DECISION:
+            evaluation = self.authorization.evaluate(
+                strategy_id=str(row.strategy_id),
+                mode=current_mode,
+                account_id=str(row.account_id),
+                environment=str(row.execution_environment),
+                version_id=str(row.version_id),
+                source_sha256=str(row.source_sha256),
+                policy_hash=policy_hash,
+                grant_id=str(row.grant_id) if row.grant_id else None,
+                now=moment,
+                session=session,
+            )
+            if not evaluation.get("authorized"):
+                return {
+                    "refusal_code": str(evaluation.get("refusal_code") or "GRANT_REQUIRED"),
+                    "detail": {"stage": "dispatch_boundary", "grant_id": row.grant_id},
+                }
+        return None
 
     async def dispatch(
         self,
@@ -1163,6 +1173,11 @@ class ExecutionRequestService:
             )
 
         environment = str(row["execution_environment"])
+        recovery_key = (
+            row["dispatch_claim_id"]
+            if (row.get("execution_detail") or {}).get("retry_proven_unsent")
+            else None
+        )
         actor = self._dispatch_actor(row)
         detail: Dict[str, Any] = {"environment": environment}
         reduce_only = row["decision_kind"] == MIS_REDUCTION_DECISION
@@ -1232,6 +1247,7 @@ class ExecutionRequestService:
             result = await self.pipeline.execute(
                 plan,
                 actor=actor,
+                **({"recovery_key": recovery_key} if recovery_key else {}),
                 **({"mis_reduction": int(row["decision_evidence"]["signed_delta"])} if reduce_only else {}),
             )
         except PipelineRefusal as exc:
@@ -1317,6 +1333,12 @@ class ExecutionRequestService:
                 conditions.append(HostedExecutionRequest.status == str(expected_status))
             if claim_id is not None:
                 conditions.append(HostedExecutionRequest.dispatch_claim_id == str(claim_id))
+            if status == "refused" and not dict(detail.get("result") or {}).get("steps"):
+                previous_detail = session.execute(
+                    select(HostedExecutionRequest.execution_detail).where(*conditions).with_for_update()
+                ).scalar_one_or_none()
+                if (previous_detail or {}).get("retry_proven_unsent"):
+                    detail = {**detail, "recovered_not_sent": True, "outcome_state": "not_sent"}
             values: Dict[str, Any] = {
                 "status": str(status),
                 "refusal_code": refusal_code,
@@ -1360,7 +1382,7 @@ class ExecutionRequestService:
             session.add(self._audit(row, str(status), str(refusal_code or ""), "system", moment))
             session.commit()
             view = self._view(row)
-            if status == "dispatch_unresolved":
+            if status == "dispatch_unresolved" and refusal_code != "KITE_WRITE_OUTCOME_UNKNOWN":
                 alert_owner_nowait(
                     key=f"dispatch:{request_id}",
                     title="Order outcome UNKNOWN",
@@ -1380,12 +1402,100 @@ class ExecutionRequestService:
         finally:
             session.close()
 
+    def recover_single_orders(self, *, now: datetime, limit: int = 25) -> None:
+        """Only the writer's serial dispatcher may recover this live lane."""
+        from backend.strategies.live_recovery import interrupted_requests
+        from backend.strategies.proposals import plan_invalidation_state
+
+        with self.session_factory() as session:
+            if session.get_bind().dialect.name != "postgresql":
+                return
+            candidates = interrupted_requests(session, limit)
+
+        for evidence in candidates:
+            order_id = evidence["broker_order_id"] or next(iter(evidence["broker_order_ids"] or []), None)
+            write_state = evidence["write_state"]
+            detail = {"recovered": True}
+            if order_id:
+                status, code = "executed", None
+                detail.update(outcome_state="submitted", broker_order_ids=[order_id],
+                              broker_status=evidence["broker_status"])
+            elif write_state in ("not_sent", "rejected") or evidence["step_state"] in ("rejected", "no_op"):
+                status = "refused"
+                code = {
+                    "not_sent": "KITE_WRITE_NOT_SENT",
+                    "no_op": "NO_OP",
+                }.get(write_state or evidence["step_state"], "ORDER_REJECTED")
+                detail["outcome_state"] = {
+                    "KITE_WRITE_NOT_SENT": "not_sent", "NO_OP": "no_op",
+                }.get(code, "rejected")
+            elif (
+                evidence["claim_id"] or evidence["linked_claim"]
+                or evidence["step_state"] not in (None, "pending", "releasing", "withheld")
+            ):
+                # The canonical write claim is the owner's resolution item.
+                status, code = "dispatch_unresolved", "KITE_WRITE_OUTCOME_UNKNOWN"
+                detail.update(
+                    outcome_state="unknown",
+                    kite_write_claim_id=evidence["claim_id"] or evidence["linked_claim"],
+                    message="Kite acceptance is unconfirmed. Review the write claim in Safety.",
+                )
+            else:
+                with self.session_factory.begin() as session:
+                    row = session.execute(
+                        select(HostedExecutionRequest).where(
+                            HostedExecutionRequest.request_id == evidence["request_id"],
+                            HostedExecutionRequest.status == evidence["status"],
+                            HostedExecutionRequest.dispatch_claim_id == evidence["dispatch_claim_id"],
+                        ).with_for_update()
+                    ).scalar_one_or_none()
+                    if row is None:
+                        continue
+                    if row.status == "dispatch_unresolved":
+                        # The strategy was already told this ended and may have acted
+                        # on it. Settle it; never send it later.
+                        refusal = {"refusal_code": "KITE_WRITE_NOT_SENT"}
+                    else:
+                        refusal = self._dispatch_authority_refusal(session, row, now)
+                    if refusal is None:
+                        plan = self.pipeline.plan(str(evidence["plan_id"]))
+                        if plan is None:
+                            refusal = {"refusal_code": "PLAN_NOT_FOUND"}
+                        elif evidence["plan_hash"] != evidence["current_hash"]:
+                            refusal = {"refusal_code": "PLAN_HASH_CHANGED"}
+                        else:
+                            validity = plan_invalidation_state(plan, session_factory=self.session_factory)
+                            if validity["state"] != "valid":
+                                refusal = {"refusal_code": validity["reason"], "detail": validity}
+                    if refusal is None:
+                        row.status = "queued"
+                        row.dispatch_claim_id = None
+                        row.dispatch_claimed_at = None
+                        row.dispatch_started_at = None
+                        row.dispatch_finished_at = None
+                        row.refusal_code = None
+                        row.refusal_detail = {}
+                        row.execution_detail = {"retry_proven_unsent": True}
+                        row.updated_at = now
+                        session.add(self._audit(row, "queued", "RECOVERED_NOT_SENT", "system", now))
+                        continue
+                    status, code = "refused", refusal["refusal_code"]
+                    detail.update(refusal.get("detail") or {}, outcome_state="not_sent", recovered_not_sent=True)
+            try:
+                self.finish(
+                    evidence["request_id"], status=status, refusal_code=code, detail=detail,
+                    claim_id=evidence["dispatch_claim_id"], expected_status=evidence["status"], now=now,
+                )
+            except ExecutionRequestStateError:
+                continue
+
     def recover_abandoned_claims(
         self,
         *,
         timeout_seconds: int = DEFAULT_CLAIM_TIMEOUT_SECONDS,
         limit: int = 25,
         now: Optional[datetime] = None,
+        writer_managed_live: bool = False,
     ) -> Dict[str, Any]:
         """Inspect claims left ``dispatching`` by a dead or stalled dispatcher.
 
@@ -1407,6 +1517,14 @@ class ExecutionRequestService:
         counts["stale"] = 0
         # Phase 1: read the candidates and CLOSE the session, so resolving a
         # claim never runs a second transaction on the same connection.
+        scope = ()
+        if writer_managed_live:
+            from backend.strategies.live_recovery import SINGLE_KITE_PLAN
+
+            scope = (or_(HostedExecutionRequest.execution_environment != "live", ~select(1)
+                         .select_from(StrategyPlan.__table__.alias("p"))
+                         .where(text(f"p.plan_id = hosted_execution_requests.plan_id AND {SINGLE_KITE_PLAN}"))
+                         .exists()),)
         with self.session_factory() as session:
             rows = (
                 session.execute(
@@ -1415,6 +1533,7 @@ class ExecutionRequestService:
                         HostedExecutionRequest.status == "dispatching",
                         HostedExecutionRequest.dispatch_claimed_at.is_not(None),
                         HostedExecutionRequest.dispatch_claimed_at < cutoff,
+                        *scope,
                     )
                     .order_by(HostedExecutionRequest.dispatch_claimed_at)
                     .limit(int(limit))

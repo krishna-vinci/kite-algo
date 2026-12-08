@@ -50,6 +50,7 @@ class KiteOrdersIntentHandler:
                 response=response, purpose=purpose, priority=priority, claim_source="hosted_adapter",
                 **({"on_claim": context["on_claim"]} if context and context.get("on_claim") is not None else {}),
                 **({"send_guard": context["send_guard"]} if context and context.get("send_guard") is not None else {}),
+                **({"recovery_key": context["recovery_key"]} if context and context.get("recovery_key") else {}),
             )
             return {"mode": "live", "intent_type": intent.intent_type, "result": result.model_dump(mode="json")}
 
