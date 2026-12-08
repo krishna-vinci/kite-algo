@@ -2566,6 +2566,52 @@ def test_snapshot_reads_pending_work_before_the_book(world, monkeypatch):
     assert order == ["_pending", "_publication"]
 
 
+@pytest.mark.parametrize(
+    ("environment", "age_hours", "works", "pending", "rebuilds", "coverage"),
+    [
+        ("live", 20, True, False, 1, "known"),      # held overnight, unchanged
+        ("live", 20, False, False, 1, "unknown"),   # cannot be rebuilt
+        ("live", 20, True, True, 0, "unknown"),     # ingestion owns the next publication
+        ("live", 0, True, False, 0, "known"),
+        ("paper", 0, True, False, 1, "known"),      # paper fills have no other publisher
+        ("paper", 0, False, False, 1, "unknown"),
+    ],
+)
+def test_a_strategy_read_rebuilds_its_own_book(
+    world, monkeypatch, environment, age_hours, works, pending, rebuilds, coverage
+):
+    calls = []
+
+    def publish(_factory, **scope):
+        calls.append(scope)
+        if not works:
+            raise RuntimeError("unreadable")
+        return {"unchanged": True}
+
+    monkeypatch.setattr("backend.strategies.attribution.publish_book_now", publish)
+    with world["factory"]() as session:
+        session.add(
+            StrategyProjectionState(
+                account_id=ACCOUNT, strategy_id=str(world["strategy"].id),
+                execution_environment=environment, projection_version=3, content_sha256="a" * 64,
+                last_rebuild_at=NOW - timedelta(hours=age_hours),
+            )
+        )
+        session.commit()
+    run_id = RUN_ID
+    if pending:
+        run_id = "run_hosted_live"
+        _live_binding(world["factory"], strategy=world["strategy"], run_id=run_id)
+        plan_id, _hash = _plan(world["factory"], strategy=world["strategy"], run_id=run_id, quantity=1)
+        _live_claim(world["factory"], strategy=world["strategy"], plan_id=plan_id, step_no=1,
+                    state="withheld", environment="live", delta={"quantity": 1, "side": "BUY"})
+    result = OwnedWorkSnapshotService(world["factory"]).snapshot(
+        strategy_id=str(world["strategy"].id), account_id=ACCOUNT, execution_environment=environment,
+        strategy_run_id=run_id, now=NOW, refresh_book=True,
+    )
+    assert (len(calls), result["coverage"]) == (rebuilds, coverage)
+
+
 def test_snapshot_merges_a_trail_event_and_a_live_claim_into_one_order(world):
     """One step is ONE unit of work, even when both sources describe it."""
     plan_id, _hash = _plan(world["factory"], strategy=world["strategy"], quantity=5)

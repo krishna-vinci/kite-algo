@@ -17,6 +17,7 @@ approves at dispatch time.
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Dict
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -257,11 +258,13 @@ async def get_owned_work(
                 "message": "this run has no strategy binding, so it has no owned book",
             },
         )
-    snapshot = OwnedWorkSnapshotService(_strategies_session_factory(request)).snapshot(
+    snapshot = await asyncio.to_thread(
+        OwnedWorkSnapshotService(_strategies_session_factory(request)).snapshot,
         strategy_id=str(binding["strategy_id"]),
         account_id=str(binding["account_id"]),
         execution_environment=str(binding["execution_environment"]),
         strategy_run_id=str(strategy_run_id),
+        refresh_book=True,
     )
     return OwnedPositionsResponse(
         strategy_run_id=snapshot["strategy_run_id"],

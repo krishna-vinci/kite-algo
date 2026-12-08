@@ -24,6 +24,7 @@ Three rules decide the shape of the answer:
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
@@ -40,6 +41,8 @@ from backend.strategies.attribution_models import (
     StrategyRunBinding,
 )
 from backend.strategies.models import HostedExecutionRequest
+
+logger = logging.getLogger(__name__)
 
 #: How long a published projection is trusted as fresh evidence. Past it the
 #: snapshot still reports the rows it has, but says the coverage is unknown.
@@ -307,7 +310,13 @@ class OwnedWorkSnapshotService:
         execution_environment: str,
         strategy_run_id: str,
         now: Optional[datetime] = None,
+        refresh_book: bool = False,
     ) -> Dict[str, Any]:
+        """``refresh_book`` recomputes the book for a strategy that asks for it.
+
+        Paper fills have no other publisher. A live book is published only when
+        it changes, so a holding older than the staleness bound needs this too.
+        """
         moment = now or self._clock()
         strategy_id = str(strategy_id)
         account_id = str(account_id)
@@ -328,6 +337,23 @@ class OwnedWorkSnapshotService:
                 environment=environment,
                 moment=moment,
             )
+            if refresh_book and (
+                environment == "paper" or (not pending and not publication["fresh"])
+            ):
+                rebuilt = self._rebuild_book(
+                    account_id=account_id, strategy_id=strategy_id, environment=environment
+                )
+                session.expire_all()
+                publication = self._publication(
+                    session,
+                    account_id=account_id,
+                    strategy_id=strategy_id,
+                    environment=environment,
+                    moment=moment,
+                )
+                publication["fresh"] = rebuilt and publication["published"]
+                if publication["fresh"]:
+                    publication["age_seconds"] = 0.0
             positions = (
                 [
                     dict(row)
@@ -392,6 +418,21 @@ class OwnedWorkSnapshotService:
             "observed_at": moment,
             "notes": notes,
         }
+
+    def _rebuild_book(self, *, account_id: str, strategy_id: str, environment: str) -> bool:
+        from backend.strategies.attribution import publish_book_now
+
+        try:
+            publish_book_now(
+                self.session_factory,
+                account_id=account_id,
+                strategy_id=strategy_id,
+                execution_environment=environment,
+            )
+        except Exception:  # noqa: BLE001 - a book that cannot be rebuilt stays unknown
+            logger.exception("strategy book rebuild failed strategy=%s", strategy_id)
+            return False
+        return True
 
     # -- publication + positions -------------------------------------------
 
