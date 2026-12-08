@@ -387,7 +387,7 @@ class StrategyAttributionAdjustment(Base):
 
     __tablename__ = "strategy_attribution_adjustments"
 
-    adjustment_id = Column(GUID, primary_key=True)
+    adjustment_id = Column(Text, primary_key=True)
     account_id = Column(Text, nullable=False)
     adjustment_kind = Column(Text, nullable=False)
     reason_code = Column(Text, nullable=False)
@@ -419,7 +419,7 @@ class StrategyAttributionAdjustmentLine(Base):
 
     __tablename__ = "strategy_attribution_adjustment_lines"
 
-    adjustment_id = Column(GUID, primary_key=True)
+    adjustment_id = Column(Text, primary_key=True)
     line_no = Column(Integer, primary_key=True)
     strategy_id = Column(Text, nullable=False)
     owner_id = Column(Text, nullable=False)
@@ -461,7 +461,7 @@ class StrategyProposal(Base):
 
     __tablename__ = "strategy_proposals"
 
-    proposal_id = Column(GUID, primary_key=True)
+    proposal_id = Column(Text, primary_key=True)
     strategy_id = Column(Text, nullable=False)
     account_id = Column(Text, nullable=False)
     evaluation_id = Column(Text, nullable=False)
@@ -519,7 +519,7 @@ class StrategyPlan(Base):
 
     __tablename__ = "strategy_plans"
 
-    plan_id = Column(GUID, primary_key=True)
+    plan_id = Column(Text, primary_key=True)
     proposal_id = Column(Text, nullable=False)
     strategy_id = Column(Text, nullable=False)
     account_id = Column(Text, nullable=False)
@@ -591,7 +591,7 @@ class StrategyPlanOptionRun(Base):
 
     __tablename__ = "strategy_plan_option_runs"
 
-    plan_id = Column(GUID, primary_key=True)
+    plan_id = Column(Text, primary_key=True)
     option_run_id = Column(Text, nullable=False)
     worker_run_id = Column(Text, nullable=True)
     strategy_id = Column(Text, nullable=False)
@@ -874,7 +874,7 @@ class StrategyReservation(Base):
 
     __tablename__ = "strategy_reservations"
 
-    reservation_id = Column(GUID, primary_key=True)
+    reservation_id = Column(Text, primary_key=True)
     plan_id = Column(Text, nullable=False)
     strategy_id = Column(Text, nullable=False)
     account_id = Column(Text, nullable=False)
@@ -962,7 +962,7 @@ class StrategyApproval(Base):
 
     __tablename__ = "strategy_approvals"
 
-    approval_id = Column(GUID, primary_key=True)
+    approval_id = Column(Text, primary_key=True)
     plan_id = Column(Text, nullable=False)
     strategy_id = Column(Text, nullable=False)
     account_id = Column(Text, nullable=False)
@@ -1353,7 +1353,7 @@ class StrategyScheduleOccurrence(Base):
 
     __tablename__ = "strategy_schedule_occurrences"
 
-    id = Column(GUID, primary_key=True)
+    id = Column(Text, primary_key=True)
     schedule_id = Column(Text, nullable=False)
     strategy_id = Column(Text, nullable=False)
     occurrence_key = Column(Text, nullable=False)
@@ -1456,7 +1456,7 @@ class StrategyRoll(Base):
 
     __tablename__ = "strategy_rolls"
 
-    roll_id = Column(GUID, primary_key=True)
+    roll_id = Column(Text, primary_key=True)
     strategy_id = Column(Text, nullable=False)
     account_id = Column(Text, nullable=False)
     #: Both identities, retained through the whole transition.

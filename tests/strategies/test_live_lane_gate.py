@@ -769,7 +769,7 @@ async def test_dispatch_step_records_writer_refusal_as_definitely_not_sent():
     from backend.strategies.live_adapter import LivePlanAdapter
 
     handler = SimpleNamespace(handle=AsyncMock(side_effect=KiteWriteNotSent("KITE_WRITE_QUEUE_TIMEOUT")))
-    barrier = SimpleNamespace(record_work_event=Mock())
+    barrier = SimpleNamespace(record_work_event_once=Mock())
     adapter = LivePlanAdapter(
         session_factory=lambda: None,
         admission=object(),
@@ -798,4 +798,4 @@ async def test_dispatch_step_records_writer_refusal_as_definitely_not_sent():
     assert outcome["state"] == "rejected"
     assert outcome["detail"]["not_sent"] is True
     assert outcome["detail"]["broker_rejection"] is False
-    assert barrier.record_work_event.call_args.kwargs["event"] == "work_resolved"
+    assert barrier.record_work_event_once.call_args.kwargs["event"] == "work_resolved"
