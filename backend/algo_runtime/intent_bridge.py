@@ -36,6 +36,11 @@ class KiteOrdersIntentHandler:
         if intent.intent_type == "place_order":
             order_payload = payload.get("order") or {}
             req = PlaceOrderRequest.model_validate(order_payload)
+            preflight = (context or {}).get("before_send")
+
+            async def before_send():
+                await preflight(kite)
+
             result = await self.orders_service.place_order(
                 kite,
                 req,
@@ -45,6 +50,7 @@ class KiteOrdersIntentHandler:
                 response=response, purpose=purpose, priority=priority, claim_source="hosted_adapter",
                 **({"on_claim": context["on_claim"]} if context and context.get("on_claim") is not None else {}),
                 **({"send_guard": context["send_guard"]} if context and context.get("send_guard") is not None else {}),
+                **({"before_send": before_send} if preflight is not None else {}),
                 **({"recovery_key": context["recovery_key"]} if context and context.get("recovery_key") else {}),
             )
             return {"mode": "live", "intent_type": intent.intent_type, "result": result.model_dump(mode="json")}

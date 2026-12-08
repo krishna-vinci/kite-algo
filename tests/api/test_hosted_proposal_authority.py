@@ -838,3 +838,32 @@ async def test_a_run_binding_that_disagrees_with_the_job_is_refused(harness):
         await _submit(harness, child, _payload(child))
     assert exc.value.status_code in (403, 409)
     assert _proposals_for(harness, child) == 0
+
+
+@pytest.mark.asyncio
+async def test_run_now_uses_the_bound_occurrence_and_keeps_its_conflict_fence(harness):
+    from fastapi import HTTPException
+
+    child = harness.mint("bound-run-now", TRADE_CAPS)
+    payload = _payload(child, evaluation_id="worker-local-id", evaluation_kind="run_now")
+    first = await _submit(harness, child, payload)
+    assert first.status == "validated"
+    bound = await _submit(harness, child, _payload(child))
+    assert bound.idempotent and bound.proposal_id == first.proposal_id
+    with pytest.raises(HTTPException) as exc:
+        await _submit(harness, child, payload.model_copy(update={
+            "payload": {**payload.payload, "target_quantity": 7},
+        }))
+    assert exc.value.status_code == 409
+    assert _proposals_for(harness, child) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", [-1, 1.5])
+async def test_a_cnc_target_must_be_nonnegative_and_integral(harness, target):
+    child = harness.mint("invalid-cnc", TRADE_CAPS)
+    payload = _payload(child)
+    payload.payload["target_quantity"] = target
+    result = await _submit(harness, child, payload)
+    assert result.status == "refused"
+    assert result.plan is None

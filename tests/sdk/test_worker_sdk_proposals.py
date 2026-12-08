@@ -182,3 +182,24 @@ def test_managed_run_submits_with_its_own_run_and_nonce():
     _method, _url, kwargs = transport.calls[0]
     assert kwargs["headers"]["X-Worker-Session-Nonce"] == "wsn_hosted_2"
     assert kwargs["json"]["strategy_run_id"] == "run-hosted-1"
+
+
+def test_managed_run_returns_a_proposal_refusal_without_requesting_execution():
+    from kite_algo_worker.managed_run import ManagedRun
+    from kite_algo_worker.run_config import RunConfig
+
+    refusal = {"reason_code": "PAYLOAD_INVALID", "detail": {}}
+    transport = SyncTransport(Response({**REFUSED, "refusal": refusal}))
+    client = KiteAlgoWorkerClient(_config())
+    client.session = transport
+    run = ManagedRun(
+        client=client,
+        config=RunConfig(template_id="hosted:stg-1", account_scope="kite:paper"),
+        run={"strategy_run_id": "run-hosted-1"},
+        session_nonce="wsn_hosted_2",
+    )
+
+    assert run.submit_and_request_execution(PAYLOAD, idempotency_key="evaluation-1") == {
+        "refusal": refusal, "execution_request": None,
+    }
+    assert len(transport.calls) == 1

@@ -3,14 +3,15 @@
 The simplest compiler, and the one that pins the shared contract: the payload
 names a broker coordinate, resolution maps it to a canonical ``instrument_id``
 against the pinned generation, and the resolved leg carries the signed target
-quantity. The sign *is* the direction — a negative target is a short, and zero is
-a real instruction (flatten) rather than an absence.
+quantity. A negative target is a short and is invalid for CNC. Zero closes the
+position.
 
 Only refusals are raised here; nothing is placed, sized in capital, or admitted.
 """
 
 from __future__ import annotations
 
+from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, Mapping
 
 from backend.strategies.compiler.base import (
@@ -32,14 +33,20 @@ class SingleInstrumentCompiler(TargetCompiler):
             raise ValidationRefusal("PAYLOAD_INVALID", {"missing_fields": sorted(missing)})
 
         try:
-            target_quantity = int(payload["target_quantity"])
+            quantity = Decimal(str(payload["target_quantity"]))
+            if not quantity.is_finite() or quantity != quantity.to_integral_value():
+                raise ValueError("target_quantity must be a whole number")
+            target_quantity = int(quantity)
             broker_token = int(payload["instrument_token"])
-        except (TypeError, ValueError) as exc:
+        except (InvalidOperation, TypeError, ValueError, OverflowError) as exc:
             raise ValidationRefusal("PAYLOAD_INVALID", {"reason": str(exc)}) from exc
 
         exchange = str(payload["exchange"]).upper()
         tradingsymbol = str(payload["tradingsymbol"]).upper()
         product = str(payload["product"]).upper()
+
+        if product == "CNC" and target_quantity < 0:
+            raise ValidationRefusal("PAYLOAD_INVALID", {"reason": "A CNC target cannot be below zero"})
 
         mapping = pinned.resolve_token(broker_token, exchange=exchange, symbol=tradingsymbol)
         if mapping is None:

@@ -51,8 +51,6 @@ plans.
   - Option index, premium and MTM stops use fresh live snapshots; position Greeks remain unavailable.
   - **No position Greeks.**
   - No local freeze-quantity data. Supported derivative reductions use Kite autoslice.
-  - **A live daily loss budget blocks all live admissions** once it is set.
-  - **No market-hours gate** in the pipeline.
   - **No real live order has been placed yet.** Everything live has been proven with a fake broker only.
 
 ---
@@ -71,8 +69,8 @@ plans.
 | mcp-go | `compose.mcp-go.yml:8-34` (profile `mcp`) | Go MCP adapter, 73 tools | 18789:8788 |
 
 - **Migrations.** `alembic upgrade head` runs before uvicorn (`compose.yml:123`, `Dockerfile:42`). The repository head
-  is `20261207_000060`. A1 revisions 000059 and 000060 add the reduction ledger, writer budget, and Kite write
-  claims with durable physical order membership.
+  is `20261209_000062`. The data migration caps existing allocations at any tighter gross limit and clears
+  the retired policy fields. Their columns and the original grant records remain in the database.
   - **PARTIAL:** lifespan startup also executes `backend/schema.sql` (`backend/app/bootstrap.py:48-61,296`,
     `backend/app/database.py:26-33`). There are two schema paths.
 - **Deploy.** Build all images first, then recreate `finance-app` first so it migrates, then the rest. See
@@ -328,7 +326,10 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   - Status: queued, starting, running, fencing, recovery_required, stopped, failed or hung.
   - `identity_json` holds the bound evaluation.
 - **`hosted_execution_grants`** (`:403-516`): standing authorisation. A grant is bound to the version, source hash,
-  account, environment and policy hash, and there is one active grant per (strategy, account, environment).
+  account, environment and policy snapshot. There is one active grant per (strategy, account, environment).
+  Grant, queued request and dependent release checks compare the normalized allocation, daily loss and run
+  protection. Legacy snapshots apply the same gross ceiling as the migration before comparison
+  (`backend/strategies/execution_authorization.py`).
 - **`hosted_execution_requests`** (`:519-622`): requested → awaiting_approval or queued → dispatching → executed,
   refused, rejected or dispatch_unresolved.
 - **`account_scope`**: paper needs a paper scope; live needs `kite:<ID>`. It must be listed in
@@ -401,8 +402,9 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 - **Many decisions per job:**
   - **EXISTS for run_now jobs.** They have no bound evaluation, so the child can mint fresh `evaluation_id`s
     (`backend/api/routers/worker_proposals.py:225-280`; test at `tests/strategies/test_proposals.py:776-794`).
-  - **MISSING for scheduled jobs.** A scheduled job is bound to one evaluation: `EVALUATION_IDENTITY_MISMATCH`,
-    plus `UNIQUE(strategy_id, evaluation_id)`.
+  - A scheduled job answers one evaluation. The server records a generic `run_now` submission under the
+    job's scheduled occurrence. A different explicit occurrence or session is refused. Identical retries replay
+    the original decision, and a different target conflicts (`backend/api/routers/worker_proposals.py`).
   - **No test or example runs a periodic market-hours loop.**
 - **Execution is tied to the originating attempt.** The dispatcher rechecks the same run, token, epoch and attempt.
   A live attempt also needs a live lease. A finished attempt may dispatch an already-valid request only if the
@@ -414,6 +416,9 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 - **Kinds: EXISTS.** daily, weekly, monthly and calendar, each with one `at_time` (`:59,128-133,246-338`). Misfire
   grace is 3600 s and overlap is deferred (`:64-70,109-116`).
 - **At most one run per strategy per day.** There is one schedule per strategy, and occurrences are keyed by date.
+  A validated proposal without a request clears the predecessor check once the job ends. A refused or rejected
+  request without a reservation also clears it. Unknown or in-flight sends keep the next occurrence deferred
+  (`backend/strategies/scheduling.py`).
 - **Holiday-aware daily/weekly occurrences: EXISTS** (`:642-651,686-711`, helper `backend/strategies/market_session.py`).
   A daily/weekly occurrence that lands on a weekend or an NSE holiday is still materialised, then recorded `skipped`
   with `market_weekend` / `market_holiday` and the exchange and session date in its detail, so a schedule that did
@@ -441,7 +446,8 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 - **Options reads:** `get_chain`, `get_greeks`, `list_expiries`, `get_mini_chain`, `resolve_contracts`, the leg,
   delta and spread resolvers, `get_pcr`, `get_max_pain` and `ensure_session` (`options/client.py:31-172`).
 - **Trading** (from the `trade` capability): `submit_proposal`, `request_execution`, `execution_requests`,
-  `owned_work` and `submit_and_request_execution` (`managed_run.py:197-262`). Funds and positions reads come with it.
+  `owned_work` and `submit_and_request_execution` (`managed_run.py:197-262`). A proposal refusal returns its
+  reason with `execution_request: None`. Transport errors still raise. Funds and positions reads come with it.
   - **Raw orders and option mutations are refused** for hosted children (`HOSTED_RAW_MUTATION_FORBIDDEN`,
     `backend/api/services/hosted_attempt.py:356-385`).
 - **Notify:** `ctx.run.notify(...)` (`managed_run.py:89-112`).
@@ -484,6 +490,8 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 - **`intent_bundle`.** EQ legs only, with no cap on leg count. **Paper only**: live refuses it with
   `LIVE_PLAN_KIND_UNSUPPORTED`.
 - **`target_weights`.** Needs a universe revision, reference prices, a capital basis and a cash buffer.
+  - CNC quantity targets must be whole numbers at or above zero. The single-instrument compiler enforces this
+    for standalone and bundle legs (`backend/strategies/compiler/single_instrument.py`).
 - **`target_futures`.**
   - Takes whole lots, FUT only, an expiry, and a catalog lot size - or, instead of a token, a SELECTOR:
     `{underlying, exchange, expiry: near|next|far}` resolved once against the pinned generation
@@ -513,12 +521,15 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 
 | Refusal | Condition |
 | --- | --- |
-| `ADMISSION_POLICY_MISSING` | Live needs a policy with `allocation_inr` |
-| `ALLOCATION_EXCEEDED` | Post-plan exposure plus other reservations still outside the attributed book exceeds the allocation. Reduction-only plans bypass this check. |
-| `INSTRUMENT_NOTIONAL_EXCEEDED` | Per-instrument notional over the limit |
-| `GROSS_NOTIONAL_EXCEEDED` | Gross notional over the limit |
-| `MAX_OPEN_INSTRUMENTS_EXCEEDED` | Too many open instruments |
-| `ORDER_RATE_EXCEEDED` | Counts **admissions (reservations)** in `admission_window_seconds`, default 3600, against `admissions_per_window`, which has no default. It does not count orders. |
+| `ADMISSION_POLICY_MISSING` | An exposure-increasing live plan needs a policy with `allocation_inr`. |
+| `ALLOCATION_EXCEEDED` | Post-plan exposure plus commitments outside the attributed book exceed the allocation. |
+
+- Admission, the live entry gate and execution classify from the attributed position and the frozen target.
+  A smaller same-side position or a close reduces exposure. A larger position, a reversal or unknown quantity
+  needs the entry controls (`backend/strategies/financing.py`).
+- `PUT /api/strategies/{id}/admission-policy` accepts the old limit fields and ignores them. Responses expose
+  allocation and daily loss. `GET /api/strategies/{id}/proposals` serializes journal proposal UUIDs as strings
+  (`backend/strategies/proposals.py`).
 
 - **Option risk gate** (`:488-730`):
   - A strategy without a declared policy is refused with `STRATEGY_RISK_POLICY_MISSING`.
@@ -526,13 +537,15 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     `OPTION_NAKED_NOT_PERMITTED`, `OPTION_NAKED_REQUIRES_STOP`, `OPTION_MAX_LOSS_EXCEEDED`, `STRATEGY_NOTIONAL_LIMIT_EXCEEDED`, `MARGIN_INSUFFICIENT`.
   - Reducing exits and adjusts skip this gate.
 - **Live margin and funds.** Evidence must be no older than `ADMISSION_MARGIN_MAX_AGE_SECONDS` (60 s). The basket
-  margin is `required_margin_inr`. Cash below the requirement is refused, except for a staged CNC plan (`:1332-1385`).
+  margin is `required_margin_inr`. Cash below the requirement is refused on increases, with staged funding for
+  CNC rebalances. A reducing MARKET order can proceed without margin evidence or a fresh valuation quote and
+  uses Kite market protection. Bounded LIMIT steps still validate price evidence.
 - **EXISTS: `daily_loss_budget_inr` and the account-wide `account_daily_loss_cap_inr`.**
   - Strategy budget: admission is handed today's realized P&L for the strategy/environment, computed from its
     attributed confirmed fills with an average-cost fold (`backend/strategies/daily_loss.py`; the fill's own IST
     calendar day decides what is "today"), minus order-level charge estimates when the fill source records them. An
     exposure-INCREASING plan is refused with `DAILY_LOSS_BUDGET_EXCEEDED` once the realized loss reaches the budget;
-    reductions are never blocked. Unreadable evidence still refuses with `DAILY_LOSS_BUDGET_UNAVAILABLE`.
+    Unreadable evidence refuses increases with `DAILY_LOSS_BUDGET_UNAVAILABLE`.
   - Account cap: the optional `account_daily_loss_cap_inr` (platform live settings, migration `20260926_000053`)
     is tested against the broker's own day P&L: the sum of Kite's per-position `m2m` (day mark-to-market from the
     last close; column added by migration `20260927_000056`) over the reconciled `account_positions` book, one row
@@ -541,11 +554,9 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     evidence with a cap set refuses too (fail closed), and reductions are never blocked.
   - `GET /api/platform/status` surfaces the cap state as `risk: {day_pnl_inr, cap_inr, cap_reached}`.
   - There is **no automatic flatten** here; a reached cap only refuses new exposure.
-- **Market session gate: EXISTS** (`:1025-1031,1440-1472`, helper `backend/strategies/market_session.py`). A live
-  plan that OPENS or GROWS exposure is refused `MARKET_CLOSED` outside 09:15–15:30 IST on an NSE trading day
-  (weekend / NSE holiday / before_open / after_close in `detail`), and `MARKET_CALENDAR_UNAVAILABLE` when the
-  imported calendar cannot be read (fail closed). Reductions, exits, repairs, flattens and MIS square-offs are never
-  gated, and paper is unchanged. Gated exchanges are NSE, BSE, NFO, BFO and MCX; every other exchange is `not_gated`.
+- **Market session gate.** Live orders require an open session on NSE, BSE, NFO, BFO and MCX. A closed market
+  reports `MARKET_CLOSED`. An unreadable calendar reports `MARKET_CALENDAR_UNAVAILABLE`. The hosted writer
+  rechecks the session for reductions before handoff. Paper uses its existing simulator rules.
   MCX: 09:00 to 23:30 IST during US DST, 23:55 otherwise (`MCX_SESSION_CLOSE` overrides). Holidays/special sessions
   are honoured once imported (`python -m backend.cli.import_exchange_calendar <csv> --exchange MCX --segment COM
   --apply ...`); days without an imported row are flagged `not_verified_holiday`.
@@ -627,8 +638,8 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   | `options` | `option_structure` |
 
   - Single, MIS and futures take **one leg** (`LIVE_PLAN_COMPOUND_UNSUPPORTED`).
-- **Quotes** must be ≤5 s old. Deferred dispatch awaits the live quote reader before freshness validation
-  (`backend/strategies/live_adapter.py:1295-1314,2174-2182`).
+- **Quotes** for exposure increases and bounded LIMIT orders must be ≤5 s old. Deferred dispatch
+  awaits the live quote reader before freshness validation (`backend/strategies/live_adapter.py`).
 - **Order types.**
   - Gated dependent legs use a **bounded LIMIT** (`live_limit_orders.py`): drift is 0.5%
     (`LIVE_OPTION_LIMIT_MAX_DRIFT_PCT` / `LIVE_STAGED_BUY_MAX_PRICE_DRIFT_PCT`), passive tick rounding, and a 10 s
@@ -1019,6 +1030,11 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
   with `HOLDINGS_UNAVAILABLE`. The writer repeats sizing at the queue head. Recovery accounts and republishes
   holding-sale fills, and a negative CNC net never triggers a buy. Account close and the kill switch size from
   positions only (`backend/execution/reduction/{executor,positions}.py`).
+- Hosted single-instrument and portfolio CNC sells use the same sellable-quantity reader as Flatten. Positive
+  CNC day positions can cover same-day buys. A hosted sell must fit both the remaining attributed quantity
+  above the frozen target and the available Kite quantity. The coordinate claim is recorded before checking
+  and the writer checks again at handoff. Missing or insufficient availability records a proven unsent claim
+  (`backend/strategies/live_adapter.py`, `backend/broker_api/orders/service.py`).
 - A running hosted strategy's live single-instrument MIS reduction queues without owner approval and releases
   on dispatch (`backend/strategies/execution_requests.py`, `backend/strategies/live_sequence.py`). The writer
   checks the newly published strategy book under the existing coordinate claim. Configured protection
@@ -1047,4 +1063,6 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
   against available cash in the release transaction
   (`backend/strategies/{admission,financing,reservations,live_adapter}.py`). Exact-quantity `intent_bundle`
   remains a paper execution lane.
-- `examples/hosted_platform/nifty_trend.py` is the reference one-instrument delivery strategy.
+- `examples/hosted_platform/nifty_trend.py` is the reference one-instrument delivery strategy. Its final-date
+  exit needs no index history. `examples/hosted_platform/nifty500_momentum.py` fits whole shares within
+  remaining cash and keeps the equal-weight target.

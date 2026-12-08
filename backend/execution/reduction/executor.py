@@ -25,7 +25,7 @@ from backend.strategies.attribution import SqlAttributionStore
 from .metadata import InstrumentMetadataResolver, MetadataMissing, SUPPORTED_EXCHANGES
 from .models import ReductionResult, is_account_close
 from .ordering import phase_of
-from .positions import HoldingsUnavailable, PositionsUnavailable, read_holding, read_positions
+from .positions import HoldingsUnavailable, PositionsUnavailable, cnc_sellable, read_positions
 from .recovery import lock_operation
 from .sizing import size_reduction, unreserved_quantity
 from .store import ReductionStore
@@ -317,12 +317,9 @@ class ReductionExecutor:
                 raise ReductionBlocked("CNC_NEGATIVE_IS_HOLDING_SALE")
             if uses_holdings and own > 0:
                 try:
-                    held, used = await read_holding(kite, op["exchange"], op["tradingsymbol"], op["instrument_token"])
+                    broker = await cnc_sellable(kite, op["exchange"], op["tradingsymbol"], op["instrument_token"], row)
                 except HoldingsUnavailable as exc:
                     raise ReductionBlocked("HOLDINGS_UNAVAILABLE") from exc
-                # Negative CNC net and used_quantity both report holding sales. Keep the larger debit
-                # even when Kite has already reduced the reported holding quantity.
-                broker = max(0, max(0, broker) + held - max(used, -broker))
             sizing = size_reduction(remaining_target=remaining, own=own, broker=broker,
                                     original_side=op["close_side"], lot_size=instrument.lot_size, attributed=bool(op["strategy_id"]))
             if sizing.outcome != "send":

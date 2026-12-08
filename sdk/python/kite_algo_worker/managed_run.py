@@ -255,13 +255,8 @@ class ManagedRun:
         plan = dict(submitted.get("plan") or {})
         plan_id = str(plan.get("plan_id") or "")
         if not plan_id:
-            # The refusal is the caller's answer, not a crash: name the reason the
-            # platform gave instead of hiding it behind a bare ValueError.
-            refusal = dict(submitted.get("refusal") or {})
-            raise ValueError(
-                "the proposal produced no frozen plan to request: "
-                f"status={submitted.get('status')!r} "
-                f"refusal={refusal or submitted.get('detail') or {}}"
-            )
+            if submitted.get("status") == "refused":
+                return {"refusal": submitted.get("refusal"), "execution_request": None}
+            raise ValueError("the proposal produced no frozen plan to request")
         request = self.request_execution(plan_id, idempotency_key=idempotency_key)
         return {"proposal": submitted, "execution_request": request}

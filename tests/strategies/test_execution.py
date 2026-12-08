@@ -1816,12 +1816,12 @@ class IntentBundleCompilerTests(ExecutionTestCase):
         return compile_plan("intent_bundle", _bundle_payload(legs), pinned)
 
     def test_a_bundle_resolves_to_per_leg_single_instrument_actions(self):
-        resolved = self._compile(BUNDLE_LEGS)
+        resolved = self._compile([BUNDLE_LEGS[0], dict(BUNDLE_LEGS[1], signed_quantity=0)])
         self.assertEqual(resolved["target_kind"], "intent_bundle")
         self.assertEqual(resolved["catalog_generation"], G1)
         self.assertEqual([leg["instrument_id"] for leg in resolved["legs"]], [INST_ID, INST_B])
         self.assertEqual(
-            [leg["signed_quantity"] for leg in resolved["legs"]], [10, -10],
+            [leg["signed_quantity"] for leg in resolved["legs"]], [10, 0],
         )
         # Each leg is a complete single-instrument action: the executor consumes
         # them exactly like standalone single_instrument legs.
@@ -1847,7 +1847,7 @@ class IntentBundleCompilerTests(ExecutionTestCase):
         self.seed_catalog(instrument_id=INST_ID, symbol="RELIANCE", token=738561)
         pinned = PinnedCatalogRead(session_factory=self.factory, generation=G1)
         legs = [dict(BUNDLE_LEGS[0]), dict(BUNDLE_LEGS[1])]
-        legs[1]["broker_token"] = 999999  # no mapping for this token
+        legs[1].update(broker_token=999999, signed_quantity=0)  # no mapping for this token
         with self.assertRaises(ValidationRefusal) as ctx:
             from backend.strategies.compiler import compile_plan
 
@@ -1858,7 +1858,7 @@ class IntentBundleCompilerTests(ExecutionTestCase):
         from backend.strategies.compiler.base import ValidationRefusal
 
         with self.assertRaises(ValidationRefusal) as ctx:
-            self._compile(BUNDLE_LEGS, types={INST_B: "FUT"})
+            self._compile([BUNDLE_LEGS[0], dict(BUNDLE_LEGS[1], signed_quantity=0)], types={INST_B: "FUT"})
         self.assertEqual(ctx.exception.reason_code, "LEG_KIND_UNSUPPORTED")
 
     def test_an_unknown_instrument_kind_fails_closed(self):
@@ -1866,7 +1866,7 @@ class IntentBundleCompilerTests(ExecutionTestCase):
         from backend.strategies.compiler.base import ValidationRefusal
 
         with self.assertRaises(ValidationRefusal) as ctx:
-            self._compile(BUNDLE_LEGS, types={INST_B: None})
+            self._compile([BUNDLE_LEGS[0], dict(BUNDLE_LEGS[1], signed_quantity=0)], types={INST_B: None})
         self.assertEqual(ctx.exception.reason_code, "LEG_KIND_UNSUPPORTED")
 
     def test_the_registry_admits_intent_bundle(self):

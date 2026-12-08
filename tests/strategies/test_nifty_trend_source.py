@@ -81,3 +81,16 @@ def test_a_scheduled_run_answers_its_own_occurrence():
     assert strategy.main(manual) == 0 and strategy.main(scheduled) == 0
     assert manual.evaluation[1] == "run_now"
     assert scheduled.evaluation == ("occ-1", "scheduled_occurrence")
+
+
+def test_final_date_sells_without_index_history_or_a_quote():
+    ctx = _Ctx(held=1, signal="trend", final_date="2000-01-01")
+
+    def unavailable(*args, **kwargs):
+        pytest.fail("the final-date sell should not need market data")
+
+    ctx.client.get_historical_candles = ctx.client.get_quotes = unavailable
+    assert strategy.main(ctx) == 0
+    (payload, _), = ctx.orders
+    assert payload["target_quantity"] == 0
+    assert payload["reference_price"] is None

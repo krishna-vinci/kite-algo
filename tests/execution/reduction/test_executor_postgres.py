@@ -1872,10 +1872,12 @@ async def test_owner_option_executor_accounts_physical_children_before_any_hedge
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("winner", ["flatten", "sender"])
-async def test_flatten_and_hosted_claim_have_one_winner(context, monkeypatch, winner):
+@pytest.mark.parametrize("product", ["MIS", "CNC"])
+async def test_flatten_and_hosted_claim_have_one_winner(context, monkeypatch, winner, product):
     import asyncio
     from threading import Event
     from backend.api.services.owner_actions import OwnerActionsService
+    from backend.broker_api.orders.admission import CoordinateWorking
     from backend.broker_api.orders.writer import OrderNotSent
     from backend.strategies.live_adapter import LiveSubmissionStore
     from backend.strategies.attribution_models import LivePlanSubmission
@@ -1888,8 +1890,9 @@ async def test_flatten_and_hosted_claim_have_one_winner(context, monkeypatch, wi
         db.execute(text("INSERT INTO instrument_catalog_generations (id, status) VALUES (:generation, 'published')"), args)
         db.execute(text("""
             INSERT INTO strategy_proposals (proposal_id, strategy_id, account_id, evaluation_id, evaluation_kind,
-                                            strategy_run_id, target_kind, payload, payload_sha256, status)
-            VALUES (:proposal, :strategy, :account, 'test', 'run_now', :run, 'single_instrument', '{}', 'test', 'validated')
+                                            strategy_run_id, job_id, target_kind, payload, payload_sha256, status)
+            VALUES (:proposal, :strategy, :account, 'sched:race:2026-12-09', 'scheduled_occurrence',
+                    :run, 'race-job', 'single_instrument', '{}', 'test', 'validated')
         """), args)
         db.execute(text("""
             INSERT INTO strategy_plans (plan_id, proposal_id, strategy_id, account_id, plan_kind, plan_hash,
@@ -1902,7 +1905,7 @@ async def test_flatten_and_hosted_claim_have_one_winner(context, monkeypatch, wi
                       execution_environment="live", delta_snapshot={}, state="releasing")
     scope = dict(strategy_id=target.strategy_id, account_id=ACCOUNT, execution_environment="live")
     service = OwnerActionsService(session_factory=context.factory)
-    intent_params = dict(exchange="NSE", tradingsymbol="ITC", product="MIS", transaction_type="SELL", quantity=1,
+    intent_params = dict(exchange="NSE", tradingsymbol="ITC", product=product, transaction_type="SELL", quantity=1,
                          tag="RACE")
     entered, release = Event(), Event()
 
@@ -1936,10 +1939,23 @@ async def test_flatten_and_hosted_claim_have_one_winner(context, monkeypatch, wi
             assert submissions.get(plan_id=plan, step_no=1)["detail"]["kite_write_claim_id"] == claim
     finally:
         release.set()
-    with context.factory() as db:
-        assert db.execute(text("SELECT count(*) FROM kite_write_claims WHERE client_order_ref='RACE'")).scalar_one() == (
-            1 if winner == "sender" else 0
+    async def flatten_claim():
+        return await asyncio.to_thread(
+            context.orders_service._claim_placement, ACCOUNT, ACCOUNT,
+            dict(intent_params, tag="FLATTEN"), purpose="reduction", priority="reduction",
+            source="reduction_executor", autoslice=False,
         )
+
+    if winner == "sender":
+        with pytest.raises(CoordinateWorking):
+            await flatten_claim()
+    else:
+        assert await flatten_claim()
+
+    with context.factory() as db:
+        assert db.execute(text(
+            "SELECT count(*) FROM kite_write_claims WHERE client_order_ref IN ('RACE', 'FLATTEN')"
+        )).scalar_one() == 1
         assert db.query(LivePlanSubmission).filter_by(plan_id=plan).one().state == (
             "releasing" if winner == "sender" else "rejected"
         )

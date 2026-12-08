@@ -325,14 +325,14 @@ class SingleInstrumentTests(ProposalTestCase):
         self.assertEqual(leg["exchange"], "NSE")
         self.assertEqual(leg["tradingsymbol"], "RELIANCE")
 
-        # A negative target is a short, not a refusal.
+        # MIS still supports short targets.
         short = compile_plan(
             "single_instrument",
             {
                 "instrument_token": 100,
                 "exchange": "NSE",
                 "tradingsymbol": "RELIANCE",
-                "product": "CNC",
+                "product": "MIS",
                 "target_quantity": -25,
             },
             pinned,

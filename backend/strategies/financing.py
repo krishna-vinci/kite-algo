@@ -56,9 +56,9 @@ __all__ = [
     "capacity_held",
     "current_book",
     "free_headroom_inr",
+    "increases_exposure",
     "opens_or_grows_exposure",
     "plan_exposure",
-    "reduction_only",
     "staged_funding",
     "weight_target_quantity",
 ]
@@ -100,18 +100,13 @@ def _leg_key(leg: Mapping[str, Any]) -> Tuple[str, str]:
     )
 
 
-def opens_or_grows_exposure(target: int, current: int) -> bool:
-    """The executor's own D-6 funding rule, reused rather than re-derived."""
-    from backend.strategies.execution import PaperPlanExecutor
-
-    return bool(PaperPlanExecutor._opens_or_grows_exposure(int(target or 0), int(current or 0)))
+def opens_or_grows_exposure(target: Optional[int], current: Optional[int]) -> bool:
+    """Unknown quantities, a larger absolute position or a reversal need admission."""
+    return target is None or current is None or abs(target) > abs(current) or target * current < 0
 
 
-def reduction_only(exposure: Mapping[str, Any]) -> bool:
-    rows = exposure["per_instrument"]
-    return any(row["order_quantity"] for row in rows) and not any(
-        row["increases_exposure"] for row in rows
-    )
+def increases_exposure(exposure: Mapping[str, Any]) -> bool:
+    return any(row["increases_exposure"] for row in exposure["per_instrument"])
 
 
 def _floor_to_lot(delta: int, lot: int) -> int:
@@ -189,7 +184,7 @@ def plan_exposure(
     produce: a leg's frozen target where the plan names the coordinate, and
     today's attributed quantity where it does not. Re-applying an unchanged
     target is therefore a zero-quantity, zero-additional-capital operation, and
-    the gross / per-instrument / open-count checks include unchanged held names.
+    the allocation check includes unchanged held names.
 
     Sizing mirrors the executor EXACTLY: a signed quantity is the instruction and
     the DELTA is floored to the pinned lot; a weight leg is sized with
@@ -231,10 +226,12 @@ def plan_exposure(
 
     prices: Dict[Tuple[str, str], float] = {}
     targets: Dict[Tuple[str, str], int] = {}
+    untargeted = set()
     lots: Dict[Tuple[str, str], int] = {}
     long_only: set = set()
     symbols: Dict[Tuple[str, str], str] = {}
     unvalued: List[Dict[str, Any]] = []
+    option_phase = str((resolved.get("option_run") or {}).get("phase") or "")
     for leg in legs:
         key = _leg_key(leg)
         symbol = str(leg.get("tradingsymbol") or leg.get("broker_symbol") or "")
@@ -250,10 +247,14 @@ def plan_exposure(
         lot = lots[key]
         explicit = leg.get("signed_quantity")
         weight = leg.get("target_weight")
-        if explicit is not None:
-            target_qty: Optional[int] = int(float(explicit))
+        if option_phase == "exit":
+            target_qty: Optional[int] = 0
+        elif explicit is not None:
+            target_qty = int(float(explicit))
         elif weight is not None:
-            if capital_basis is None or not valid_price:
+            if float(weight) == 0:
+                target_qty = 0
+            elif capital_basis is None or not valid_price:
                 target_qty = None
             else:
                 target_qty = weight_target_quantity(
@@ -266,6 +267,7 @@ def plan_exposure(
         else:
             target_qty = None
         if target_qty is None:
+            untargeted.add(key)
             unvalued.append(
                 {"coordinate": list(key), "tradingsymbol": symbol, "reason": "no_sized_target"}
             )
@@ -277,6 +279,13 @@ def plan_exposure(
         strategy_id=strategy_id,
         account_id=account_id,
         execution_environment=execution_environment,
+    )
+    unknown_book = bool(unresolved_facts) or (
+        execution_environment == "live"
+        and not current
+        and not _publication(
+            db, account_id=account_id, strategy_id=strategy_id, execution_environment=execution_environment
+        )["complete"]
     )
     roll_peer_mismatches: List[Dict[str, Any]] = []
     if (
@@ -305,7 +314,7 @@ def plan_exposure(
     # roll would be refused POSITION_VALUATION_UNAVAILABLE for a book the plan
     # closes. Their target is flat, so the release is visible as a reduction and
     # the post-plan book is exactly what the run will hold.
-    if str((resolved.get("option_run") or {}).get("phase") or "") == "adjust":
+    if option_phase == "adjust":
         for key in current:
             if key not in targets:
                 targets[key] = 0
@@ -361,7 +370,7 @@ def plan_exposure(
     # not the zero-filtered post book: a coordinate CLOSED to zero is a real
     # reduction and must be visible as a negative order quantity (it is what
     # funds a staged rebalance), even though it is absent from the post book.
-    for key in sorted(set(current) | set(targets)):
+    for key in sorted(set(current) | set(targets) | untargeted):
         before = int(current.get(key, 0))
         price = prices.get(key)
         target = int(targets.get(key, before))
@@ -369,7 +378,12 @@ def plan_exposure(
         if key in long_only and delta < 0:
             delta = max(delta, -before)
         quantity = _floor_to_lot(delta, lots.get(key, 1))
-        increases = key in targets and opens_or_grows_exposure(target, before)
+        increases = (
+            (key in targets or key in untargeted)
+            and opens_or_grows_exposure(
+                targets.get(key), None if unknown_book else before
+            )
+        )
         if increases and price is not None:
             incremental += abs(float(quantity)) * float(price)
         per_instrument.append(

@@ -246,8 +246,8 @@ class ReservationLedger:
             from backend.strategies.financing import (
                 account_capacity_held_inr,
                 capacity_held,
+                increases_exposure,
                 plan_exposure,
-                reduction_only,
             )
 
             SqlAttributionStore._lock_projection(
@@ -271,7 +271,7 @@ class ReservationLedger:
             # commitments. Derive the new commitment from that same book so a
             # fill published between admission and claim cannot leave it stale.
             post_plan_inr: Optional[float] = None
-            pure_reduction = False
+            check_capacity = True
             plan_row = session.execute(
                 select(StrategyPlan).where(StrategyPlan.plan_id == str(request.plan_id))
             ).scalar_one_or_none()
@@ -314,8 +314,8 @@ class ReservationLedger:
                     if str(entry.get("reason"))
                     in ("no_valid_price", "unresolved_projection_fact")
                 ]
-                pure_reduction = reduction_only(exposure)
-                if portfolio_kind and blocking_unvalued and not pure_reduction:
+                check_capacity = increases_exposure(exposure)
+                if portfolio_kind and blocking_unvalued and check_capacity:
                     raise CapacityExceeded(
                         {
                             "account_id": request.account_id,
@@ -352,7 +352,7 @@ class ReservationLedger:
                     scope = "strategy_post_plan"
             if (
                 request.allocation_inr is not None
-                and not pure_reduction
+                and check_capacity
                 and projected > float(request.allocation_inr)
             ):
                 raise CapacityExceeded(
@@ -375,7 +375,7 @@ class ReservationLedger:
                         ),
                     }
                 )
-            if request.account_capacity_inr is not None:
+            if request.account_capacity_inr is not None and check_capacity:
                 account_held = account_capacity_held_inr(
                     session,
                     account_id=request.account_id,

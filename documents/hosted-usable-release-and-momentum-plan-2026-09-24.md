@@ -315,9 +315,8 @@ frozen dataclasses, 2 `StrEnum`s and 7 module-level functions ending in
 `build_monthly_momentum_plan(...)` returning a `PortfolioPlan`. It is a pure
 library — **no `main(ctx)`**, no SDK import, no I/O. Its constants
 (`LOOKBACK_SESSIONS=252`, `TOP_N=15`, the 200/150 SMA windows,
-`BREADTH_THRESHOLD=0.40`, `MAX_POSITION_PERCENT=0.10`,
-`EQUAL_WEIGHT_CAP_MULTIPLIER=1.50`) are strategy parameters; this plan preserves
-them exactly and optimizes nothing.
+and `BREADTH_THRESHOLD=0.40`) are strategy parameters. The current hosted example
+sizes whole shares against its equal-weight target and remaining cash.
 
 ### 7.1 Blocker A — the file cannot be loaded by the production loader
 
@@ -545,7 +544,7 @@ interim answer and needs no state infrastructure.
 4. `tests/strategies/test_nifty500_momentum_source.py` — 53 tests that load the
    real source through the real loader and cover: the regime matrix including the
    failed-breadth override and the retained 200/150 asymmetry; the 253-session
-   ranking requirement; the position cap and whole-share allocation; the
+   ranking requirement, whole-share allocation and
    exact-quantity `intent_bundle` submission (integer targets, no weights);
    15-name target selection; the no-change no-op; the daily breadth exit
    (zero targets, no notional, intent `breadth_exit`); off-schedule recovery

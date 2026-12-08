@@ -19,6 +19,7 @@ import pytest
 # The suite drives its own clock in a disposable database with no imported NSE
 # calendar, so the market session is supplied as EVIDENCE through the production
 # seam rather than guessed (see tests/support/market_session_stub.py).
+from tests.support.kite_writer import fake_kite_writer, started_kite_writer  # noqa: F401
 from tests.support.market_session_stub import open_market_session  # noqa: F401
 
 PG_ADMIN = os.environ.get("RECONCILIATION_PG_ADMIN") or os.environ.get(
@@ -1987,3 +1988,118 @@ def test_a_flatten_plan_that_would_increase_exposure_gets_no_owner_authority(pg)
         asyncio.run(executor.execute(view, actor=OWNER))
     assert ctx.value.reason_code == "TOKEN_NOT_ACTIVE"
     assert broker.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("current", "target", "holdings", "day_quantity", "owned_at_handoff", "sent"),
+    [
+        (2, 1, 11, 0, None, True),
+        (2, 1, 11, 0, 1, False),
+        (1, 0, 11, 0, None, True),
+        (1, 0, 0, 0, None, False),
+        (1, 0, 0, 1, None, True),
+        (1, 0, None, 0, None, False),
+    ],
+)
+async def test_cnc_sell_checks_kite_at_handoff(
+    pg, monkeypatch, started_kite_writer, current, target, holdings, day_quantity, owned_at_handoff, sent,
+):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from sqlalchemy import text
+
+    from backend.algo_runtime.intent_bridge import KiteOrdersIntentHandler
+    from backend.broker_api.orders import live_order_intents, service
+    from backend.broker_api.orders.worker_execution_links import WorkerExecutionLinksStore
+    from backend.execution_accounting.contracts import ExecutionCostContract
+    from backend.strategies.admission import AdmissionService
+    from backend.strategies.plan_pipeline import PlanExecutionPipeline
+
+    factory = pg["factory"]
+    fixture = _LiveFixture(factory, target=target, with_reservation=False)
+    fixture.publish_projection(net_quantity=current)
+    with factory.begin() as db:
+        db.execute(text("""
+            INSERT INTO kite_sessions (session_id, access_token, broker_user_id)
+            VALUES ('system', 'fake', :broker)
+            ON CONFLICT (session_id) DO UPDATE SET broker_user_id = EXCLUDED.broker_user_id
+        """), {"broker": fixture.broker_user_id})
+    AdmissionService(factory).upsert_policy(
+        strategy_id=fixture.strategy_id, account_id=fixture.account_id,
+        updated_by=OWNER, allocation_inr=0, daily_loss_budget_inr=1,
+    )
+    monkeypatch.setattr("backend.strategies.daily_loss.admission_daily_loss_evidence", lambda **_: {
+        "realized_loss_inr": None, "account_daily_loss_cap_inr": 1, "account_day_pnl_inr": None,
+    })
+    margin = Mock(return_value={"usable": -1, "as_of": fixture.now - timedelta(hours=1)})
+    pipeline = PlanExecutionPipeline(factory, margin_reader=margin, clock=lambda: fixture.now)
+    plan = fixture.plan()
+    reservation = pipeline.reserve(plan, environment="live", actor=OWNER)
+    pipeline.approve(plan, actor=OWNER, environment="live", reservation_id=reservation["reservation_id"])
+
+    identity = dict(exchange="NSE", tradingsymbol="RELIANCE", instrument_token=738561)
+    read_holdings = Mock(
+        side_effect=OSError("unavailable") if holdings is None else None,
+        return_value=[dict(identity, quantity=holdings)],
+    )
+    def read_at_kite():
+        rows = read_holdings()
+        if owned_at_handoff is not None:
+            with factory.begin() as db:
+                db.execute(text("""
+                    UPDATE strategy_position_projection SET net_quantity = :quantity
+                    WHERE account_id = :account AND strategy_id = :strategy
+                """), {"quantity": owned_at_handoff, "account": fixture.account_id,
+                       "strategy": fixture.strategy_id})
+        return rows
+
+    place = Mock(return_value="DELIVERY-SELL")
+    kite = SimpleNamespace(
+        access_token="fake",
+        holdings=read_at_kite,
+        positions=lambda: {"net": [dict(identity, product="CNC", quantity=day_quantity,
+                                        day_buy_quantity=day_quantity, day_sell_quantity=0)]} if day_quantity else {"net": []},
+        _post=lambda _route, *, url_args, params: place(**params),
+    )
+    monkeypatch.setattr(
+        "backend.execution_accounting.kite_costs.build_live_order_cost_contract",
+        lambda **_: ExecutionCostContract(),
+    )
+    monkeypatch.setattr(service, "SessionLocal", factory)
+    monkeypatch.setattr(live_order_intents, "SessionLocal", factory)
+    monkeypatch.setattr(service, "worker_execution_links_store", WorkerExecutionLinksStore(factory))
+    monkeypatch.setattr(service, "get_client_account_id", lambda *args, **kwargs: fixture.account_id)
+    monkeypatch.setattr(service, "get_redis", lambda: SimpleNamespace(
+        set=AsyncMock(return_value=True), eval=AsyncMock(return_value=1),
+    ))
+    broker = KiteOrdersIntentHandler(session_factory=factory)
+    monkeypatch.setattr(broker, "_load_kite_client", lambda _: kite)
+    executor = _executor(pg, fixture, live_enabled=True, broker=broker)
+    executor._margin_reader = margin
+    executor._quote_reader = Mock(return_value={"ltp": 1500, "as_of": fixture.now - timedelta(hours=1)})
+    executor._environ["HOSTED_LIVE_LANES"] = "mis"
+
+    result = await executor.execute(plan, actor=OWNER)
+    with factory() as db:
+        claim = db.execute(text("SELECT state FROM kite_write_claims WHERE account_id = :account"),
+                           {"account": fixture.account_id}).scalar_one()
+    assert read_holdings.call_count == 1
+    executor._quote_reader.assert_not_called()
+    margin.assert_not_called()
+    if sent:
+        assert result["status"] == "submitted", result
+        assert claim == "placed"
+        assert place.call_args.kwargs["quantity"] == 1
+        assert place.call_args.kwargs["market_protection"] == -1
+    else:
+        place.assert_not_called()
+        assert claim == "not_sent"
+        if owned_at_handoff is not None:
+            reason = "The strategy no longer owns enough units for this sell"
+        elif holdings is None:
+            reason = "Kite holdings could not be read"
+        else:
+            reason = "The strategy's units are no longer in the Kite account"
+        assert result["steps"][0]["detail"]["message"] == reason

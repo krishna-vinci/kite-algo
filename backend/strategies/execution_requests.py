@@ -29,7 +29,7 @@ from __future__ import annotations
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Any, Callable, Dict, Mapping, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from sqlalchemy import or_, select, text, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -884,7 +884,7 @@ class ExecutionRequestService:
         leg = single_mis_leg(plan)
         if leg is None:
             return {}
-        from backend.strategies.execution import PaperPlanExecutor
+        from backend.strategies.financing import opens_or_grows_exposure
         from backend.strategies.live_readers import LiveEvidenceUnavailable, attributed_position_reader
 
         try:
@@ -892,7 +892,7 @@ class ExecutionRequestService:
         except LiveEvidenceUnavailable as exc:
             return {"status": "refused", "refusal_code": exc.reason_code, "refusal_detail": exc.detail}
         target = int(leg["signed_quantity"])
-        if (current != target or target == 0) and not PaperPlanExecutor._opens_or_grows_exposure(target, current):
+        if (current != target or target == 0) and not opens_or_grows_exposure(target, current):
             return {"status": "queued", "decision_evidence": {"signed_delta": target - current}}
         return {}
 
@@ -919,7 +919,7 @@ class ExecutionRequestService:
         current_mode = str(strategy.authorization_mode or "approval_based")
         policy_snapshot = self.authorization.policy_snapshot(session, strategy)
         policy_hash = self.authorization.policy_hash_for(policy_snapshot)
-        if policy_hash != str(row.policy_hash):
+        if not self.authorization.request_policy_matches(session, row, policy_hash):
             code = (
                 "GRANT_POLICY_CHANGED"
                 if str(row.authorization_mode) == "autonomous"
@@ -1097,7 +1097,7 @@ class ExecutionRequestService:
         policy_hash = self.authorization.policy_hash_for(
             self.authorization.policy_snapshot(session, strategy)
         )
-        if policy_hash != str(row.policy_hash):
+        if not self.authorization.request_policy_matches(session, row, policy_hash):
             return {
                 "refusal_code": (
                     "GRANT_POLICY_CHANGED"
@@ -1758,7 +1758,7 @@ class ExecutionRequestService:
                         ),
                     },
                 )
-            if policy_hash != str(request.policy_hash):
+            if not self.authorization.request_policy_matches(session, request, policy_hash):
                 return self._release_refusal(
                     "GRANT_POLICY_CHANGED",
                     {

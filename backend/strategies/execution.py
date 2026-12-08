@@ -52,7 +52,7 @@ from backend.strategies.attribution_models import (
     StrategyProposal,
     StrategyRunBinding,
 )
-from backend.strategies.financing import weight_target_quantity
+from backend.strategies.financing import opens_or_grows_exposure, weight_target_quantity
 from backend.strategies.reservations import (
     CapacityExceeded,
     HOLDING_STATUSES,
@@ -1469,7 +1469,7 @@ class PaperPlanExecutor:
                     else leg.get("quantity") or 0
                 )
                 delta = target_quantity - current
-                leg["_increases_exposure"] = self._opens_or_grows_exposure(
+                leg["_increases_exposure"] = opens_or_grows_exposure(
                     target_quantity, current
                 )
             else:
@@ -1745,7 +1745,7 @@ class PaperPlanExecutor:
             # The RUN's leg identity: its own open quantity and this step's fills
             # are keyed by it, exactly as the entry and exit lanes key them.
             leg["_run_leg_id"] = str(run_leg.get("leg_id") or f"{plan_id}:{index}")
-            leg["_increases_exposure"] = self._opens_or_grows_exposure(
+            leg["_increases_exposure"] = opens_or_grows_exposure(
                 target_quantity, current
             )
             steps.append((index, leg, quantity, "BUY" if quantity > 0 else "SELL"))
@@ -2874,34 +2874,10 @@ class PaperPlanExecutor:
                 if delta < 0:
                     delta = max(delta, -current)
             quantity = self._floor_to_lot(delta, lot)
-            leg["_increases_exposure"] = self._opens_or_grows_exposure(target, current)
+            leg["_increases_exposure"] = opens_or_grows_exposure(target, current)
             side = "BUY" if quantity > 0 else "SELL"
             steps.append((index, leg, quantity, side))
         return steps
-
-    @staticmethod
-    def _opens_or_grows_exposure(target: int, current: int) -> bool:
-        """Whether reaching ``target`` from ``current`` demands admission (D-6).
-
-        Two shapes need capacity, and only two:
-
-        * the book GROWS (``|target| > |current|``), which includes opening from
-          flat - so a new short is admitted like a new long;
-        * the trade CROSSES FLAT: a reversal closes one side and opens the other,
-          so it creates a new short (or a new long) even when the magnitude does
-          not grow. Measuring exposure with the magnitude alone would let
-          ``+10 -> -5`` sell 15 with no reservation at all.
-
-        Reducing a same-sign position, and closing to flat, are the only shapes
-        that need no reservation.
-        """
-        target = int(target or 0)
-        current = int(current or 0)
-        if target == 0:
-            return False
-        if abs(target) > abs(current):
-            return True
-        return current != 0 and (target > 0) != (current > 0)
 
     def _current_book_quantity(
         self, plan: Mapping[str, Any], leg: Mapping[str, Any], binding: Mapping[str, Any]

@@ -153,25 +153,6 @@ class ExecutionAuthorizationService:
         return {
             "account_id": str(row.account_id),
             "allocation_inr": None if row.allocation_inr is None else float(row.allocation_inr),
-            "per_instrument_notional_inr": (
-                None
-                if row.per_instrument_notional_inr is None
-                else float(row.per_instrument_notional_inr)
-            ),
-            "gross_notional_inr": (
-                None if row.gross_notional_inr is None else float(row.gross_notional_inr)
-            ),
-            "max_open_instruments": (
-                None if row.max_open_instruments is None else int(row.max_open_instruments)
-            ),
-            "admissions_per_window": (
-                None if row.admissions_per_window is None else int(row.admissions_per_window)
-            ),
-            "admission_window_seconds": (
-                None
-                if row.admission_window_seconds is None
-                else int(row.admission_window_seconds)
-            ),
             "daily_loss_budget_inr": (
                 None if row.daily_loss_budget_inr is None else float(row.daily_loss_budget_inr)
             ),
@@ -197,7 +178,19 @@ class ExecutionAuthorizationService:
 
     @staticmethod
     def policy_hash_for(snapshot: Mapping[str, Any]) -> str:
-        return sha256_json(dict(snapshot))
+        normalized = dict(snapshot)
+        admission = normalized.get("admission")
+        if isinstance(admission, Mapping):
+            allocation = admission.get("allocation_inr")
+            gross = admission.get("gross_notional_inr")
+            if allocation is not None and gross is not None:
+                allocation = min(allocation, gross)
+            normalized["admission"] = {
+                "account_id": admission.get("account_id"),
+                "allocation_inr": allocation,
+                "daily_loss_budget_inr": admission.get("daily_loss_budget_inr"),
+            }
+        return sha256_json(normalized)
 
     def policy_basis(self, owner_id: str, strategy_id: str) -> Dict[str, Any]:
         """Current policy snapshot + hash for one owned strategy."""
@@ -625,7 +618,15 @@ class ExecutionAuthorizationService:
                 )
             ).scalar_one_or_none()
             if existing is not None:
-                if str(existing.content_sha256) != content_hash:
+                if (
+                    str(existing.content_sha256) != content_hash
+                    and (
+                        self.policy_hash_for(existing.policy_snapshot) != policy_hash
+                        or str(existing.content_sha256) != sha256_json(
+                            {**content, "policy_hash": str(existing.policy_hash)}
+                        )
+                    )
+                ):
                     raise AuthorizationKeyConflict(
                         {
                             "grant_id": str(existing.grant_id),
@@ -827,6 +828,18 @@ class ExecutionAuthorizationService:
             .first()
         )
 
+    def request_policy_matches(self, session: Any, request: Any, policy_hash: str) -> bool:
+        if str(request.policy_hash) == policy_hash:
+            return True
+        if not request.grant_id:
+            return False
+        grant = self._latest_grant(session, str(request.strategy_id), str(request.grant_id))
+        return (
+            grant is not None
+            and str(grant.policy_hash) == str(request.policy_hash)
+            and self.policy_hash_for(grant.policy_snapshot) == policy_hash
+        )
+
     @staticmethod
     def _grant_refusal(
         grant: Mapping[str, Any],
@@ -853,7 +866,7 @@ class ExecutionAuthorizationService:
             return "GRANT_VERSION_MISMATCH"
         if str(grant.get("source_sha256") or "") != str(source_sha256):
             return "GRANT_SOURCE_CHANGED"
-        if str(grant.get("policy_hash") or "") != str(policy_hash):
+        if ExecutionAuthorizationService.policy_hash_for(grant["policy_snapshot"]) != policy_hash:
             return "GRANT_POLICY_CHANGED"
         return None
 

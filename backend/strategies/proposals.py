@@ -179,7 +179,7 @@ class ProposalStore:
                 {
                     "event": str(row.event),
                     "evaluation_id": row.evaluation_id,
-                    "proposal_id": row.proposal_id,
+                    "proposal_id": str(row.proposal_id) if row.proposal_id is not None else None,
                     "reason_code": row.reason_code,
                     "detail": dict(row.detail or {}),
                 }

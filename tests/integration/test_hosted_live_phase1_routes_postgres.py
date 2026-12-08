@@ -441,9 +441,12 @@ def test_hosted_live_acceptance_through_public_routes(pg, live_env):
 
             policy = await client.put(
                 f"/api/strategies/{strategy_id}/admission-policy",
-                json={"allocation_inr": 1_000_000.0},
+                json={"allocation_inr": 1_000_000.0, "gross_notional_inr": 1, "max_open_instruments": 0},
             )
             assert policy.status_code < 400, policy.text
+            assert policy.json()["allocation_inr"] == 1_000_000.0
+            assert "gross_notional_inr" not in policy.json()
+            assert "max_open_instruments" not in policy.json()
 
             job = await _post(
                 client,
@@ -525,6 +528,10 @@ def test_hosted_live_acceptance_through_public_routes(pg, live_env):
             plan = proposal.json()["plan"]
             entry_plan_id = str(plan["plan_id"])
             assert plan["resolved_plan"]["legs"][0]["instrument_id"] == instrument_id
+
+            listed = await client.get(f"/api/strategies/{strategy_id}/proposals")
+            assert listed.status_code == 200, listed.text
+            assert any(row["proposal_id"] == proposal.json()["proposal_id"] for row in listed.json()["journal"])
 
             # ---------------------------------------- entry through the route
             reserved = await _post(client, f"/api/strategies/{strategy_id}/plans/{entry_plan_id}/reserve")

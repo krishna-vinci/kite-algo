@@ -256,26 +256,9 @@ def platform_risk_ceiling(environ: Optional[Mapping[str, str]] = None) -> Dict[s
 
 
 def operator_risk_policy(policy: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
-    """The operator's own axes, re-expressed as additional ceilings.
-
-    Only the axes that genuinely bound a *structure* are carried across. The
-    allocation and per-instrument/gross notional axes keep their own dedicated
-    admission checks (``ALLOCATION_EXCEEDED`` and friends); repeating them here
-    under a second name would make one violation look like two different
-    controls. The daily-loss budget bounds a single structure's worst case, and
-    the gross notional budget bounds a structure's notional, so both are real
-    ceilings that only tighten.
-    """
-    if not isinstance(policy, Mapping):
-        return {}
-    operator: Dict[str, Any] = {}
-    gross = policy.get("gross_notional_inr")
-    if gross is not None:
-        operator["notional_limit_inr"] = float(gross)
-    budget = policy.get("daily_loss_budget_inr")
-    if budget is not None:
-        operator["max_loss_inr"] = float(budget)
-    return operator
+    """Apply the daily loss budget to the worst-case loss of an option structure."""
+    budget = (policy or {}).get("daily_loss_budget_inr")
+    return {} if budget is None else {"max_loss_inr": float(budget)}
 
 
 # ---------------------------------------------------------------------------

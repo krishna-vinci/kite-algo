@@ -25,7 +25,7 @@ import math
 import os
 from contextlib import nullcontext
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from sqlalchemy import func, select
@@ -54,10 +54,6 @@ ADMISSION_REFUSALS = (
     "ALLOCATION_EXCEEDED",
     "REFERENCE_PRICE_UNAVAILABLE",
     "POSITION_VALUATION_UNAVAILABLE",
-    "INSTRUMENT_NOTIONAL_EXCEEDED",
-    "GROSS_NOTIONAL_EXCEEDED",
-    "MAX_OPEN_INSTRUMENTS_EXCEEDED",
-    "ORDER_RATE_EXCEEDED",
     "DAILY_LOSS_BUDGET_UNAVAILABLE",
     "DAILY_LOSS_BUDGET_EXCEEDED",
     "ACCOUNT_DAILY_LOSS_CAP_REACHED",
@@ -202,11 +198,6 @@ class AdmissionService:
             "strategy_id": str(row.strategy_id),
             "account_id": str(row.account_id),
             "allocation_inr": _as_float(row.allocation_inr),
-            "per_instrument_notional_inr": _as_float(row.per_instrument_notional_inr),
-            "gross_notional_inr": _as_float(row.gross_notional_inr),
-            "max_open_instruments": row.max_open_instruments,
-            "admissions_per_window": row.admissions_per_window,
-            "admission_window_seconds": row.admission_window_seconds,
             "daily_loss_budget_inr": _as_float(row.daily_loss_budget_inr),
             "updated_by": str(row.updated_by),
         }
@@ -218,11 +209,6 @@ class AdmissionService:
         account_id: str,
         updated_by: str,
         allocation_inr: Optional[float] = None,
-        per_instrument_notional_inr: Optional[float] = None,
-        gross_notional_inr: Optional[float] = None,
-        max_open_instruments: Optional[int] = None,
-        admissions_per_window: Optional[int] = None,
-        admission_window_seconds: Optional[int] = None,
         daily_loss_budget_inr: Optional[float] = None,
     ) -> Dict[str, Any]:
         session = self.session_factory()
@@ -239,11 +225,6 @@ class AdmissionService:
                 session.add(row)
             row.account_id = str(account_id)
             row.allocation_inr = allocation_inr
-            row.per_instrument_notional_inr = per_instrument_notional_inr
-            row.gross_notional_inr = gross_notional_inr
-            row.max_open_instruments = max_open_instruments
-            row.admissions_per_window = admissions_per_window
-            row.admission_window_seconds = admission_window_seconds
             row.daily_loss_budget_inr = daily_loss_budget_inr
             row.updated_by = str(updated_by)
             row.updated_at = _utcnow()
@@ -401,30 +382,6 @@ class AdmissionService:
                 query = query.where(StrategyReservation.strategy_id == str(strategy_id))
             return float(session.execute(query).scalar() or 0.0)
 
-    def recent_admission_count(
-        self, *, strategy_id: str, window_seconds: int, now: Optional[datetime] = None
-    ) -> int:
-        """Prior admissions in the trailing window, from the reservation ledger.
-
-        The ledger is the right place to count: an admission that produced no
-        reservation did not spend anything, and counting attempts would let a
-        refused caller exhaust its own rate budget.
-        """
-        moment = now or _utcnow()
-        cutoff = moment - timedelta(seconds=int(window_seconds))
-        with self.session_factory() as session:
-            return int(
-                session.execute(
-                    select(func.count())
-                    .select_from(StrategyReservation)
-                    .where(
-                        StrategyReservation.strategy_id == str(strategy_id),
-                        StrategyReservation.created_at >= cutoff,
-                    )
-                ).scalar()
-                or 0
-            )
-
     def reconciliation_version(self, *, account_id: str) -> int:
         with self.session_factory() as session:
             row = session.execute(
@@ -496,7 +453,7 @@ class AdmissionService:
 
         The options lane (an ENTRY, or an ADJUST that increases exposure) is
         gated on the whole policy; every other lane is only tightened by the
-        notional limit, which composes with the existing allocation/gross checks
+        notional limit, which composes with the allocation check
         rather than replacing them. EXITS and risk-REDUCING adjustments are never
         blocked: closing risk is not a decision this policy gets to refuse.
         """
@@ -516,12 +473,6 @@ class AdmissionService:
 
         is_adjust = is_option_adjust_plan(plan)
         is_option = is_adjust or is_option_entry_plan(plan)
-        if is_adjust:
-            if not any(row.get("increases_exposure") for row in exposure["per_instrument"]):
-                detail["risk_policy_applies"] = False
-                detail["risk_policy_reason"] = "risk_reducing_adjust"
-                return None
-
         declared = self.declared_risk_policy(plan)
         ceiling = platform_risk_ceiling()
         operator = operator_risk_policy(policy) if is_option else {}
@@ -1119,29 +1070,8 @@ class AdmissionService:
                 exc_info=True,
             )
 
-        policy = self.policy_for(strategy_id)
-        if policy is None:
-            if is_live:
-                # A live policy row is mandatory: without a recorded allocation
-                # there is nothing to enforce against, and an unenforced limit
-                # that looks enforced is worse than a refusal.
-                return AdmissionVerdict(
-                    False,
-                    "ADMISSION_POLICY_MISSING",
-                    {"strategy_id": strategy_id, "execution_environment": environment},
-                )
-        elif is_live and policy.get("allocation_inr") is None:
-            return AdmissionVerdict(
-                False,
-                "ADMISSION_POLICY_MISSING",
-                {
-                    "strategy_id": strategy_id,
-                    "message": "A live strategy requires an allocation_inr in its admission policy",
-                },
-            )
-
         from backend.strategies.attribution import SqlAttributionStore
-        from backend.strategies.financing import capacity_held, plan_exposure, reduction_only
+        from backend.strategies.financing import capacity_held, increases_exposure, plan_exposure
 
         notional = self.plan_notional(plan)
         # The book and the reservation offsets must come from the same publication.
@@ -1152,7 +1082,28 @@ class AdmissionService:
                 session, account_id=account_id, strategy_id=strategy_id,
                 execution_environment=environment, exclude_plan_id=exclude_plan_id,
             )
-        pure_reduction = reduction_only(exposure)
+        increasing = increases_exposure(exposure)
+        policy = self.policy_for(strategy_id)
+        if policy is None:
+            if is_live and increasing:
+                # A live policy row is mandatory: without a recorded allocation
+                # there is nothing to enforce against, and an unenforced limit
+                # that looks enforced is worse than a refusal.
+                return AdmissionVerdict(
+                    False,
+                    "ADMISSION_POLICY_MISSING",
+                    {"strategy_id": strategy_id, "execution_environment": environment},
+                )
+        elif is_live and increasing and policy.get("allocation_inr") is None:
+            return AdmissionVerdict(
+                False,
+                "ADMISSION_POLICY_MISSING",
+                {
+                    "strategy_id": strategy_id,
+                    "message": "A live strategy requires an allocation_inr in its admission policy",
+                },
+            )
+
         resolved_for_roll = plan.get("resolved_plan") or {}
         roll_role = str((resolved_for_roll.get("roll") or {}).get("role") or "")
         if exposure.get("roll_peer_mismatches") and roll_role == "open_new":
@@ -1167,13 +1118,8 @@ class AdmissionService:
                     ),
                 },
             )
-        # The market clock is the FIRST environmental precondition: a live plan
-        # that OPENS or GROWS a position is refused while its exchange is shut,
-        # before any limit or margin work is done on a decision that cannot run.
-        # Reductions, exits, repairs, flattens and MIS square-offs are never
-        # gated: closing a position is exactly what a closed market still needs.
         if is_live:
-            market_refusal = self._market_session_refusal(plan, exposure, moment=moment)
+            market_refusal = self._market_session_refusal(plan, moment=moment)
             if market_refusal is not None:
                 return market_refusal
         # The enforced requirement is the INCREMENTAL funding the plan needs, not
@@ -1265,15 +1211,8 @@ class AdmissionService:
             "per_leg": notional["per_leg"],
         }
 
-        if policy is not None:
-            configured_notional_axes = (
-                (policy.get("allocation_inr") is not None and not pure_reduction)
-                or policy.get("per_instrument_notional_inr") is not None
-                or policy.get("gross_notional_inr") is not None
-            )
-            if configured_notional_axes and (
-                notional["reference_price_missing"] or notional["capital_basis_missing"]
-            ):
+        if increasing and policy is not None and policy.get("allocation_inr") is not None:
+            if notional["reference_price_missing"] or notional["capital_basis_missing"]:
                 # A configured notional limit with no price - or a weighted leg with
                 # no frozen capital basis - is unknown evidence, and unknown evidence
                 # never admits.
@@ -1290,7 +1229,7 @@ class AdmissionService:
                         ),
                     },
                 )
-            if configured_notional_axes and exposure["unvalued"]:
+            if exposure["unvalued"]:
                 # An unchanged HELD coordinate the plan does not price is unknown
                 # evidence about this strategy's own book: refusing by name is the
                 # honest behaviour, and valuing it as zero would under-state the
@@ -1308,7 +1247,6 @@ class AdmissionService:
                     },
                 )
 
-        if policy is not None and policy.get("allocation_inr") is not None:
             current = float(exposure["current_exposure_inr"] or 0.0)
             desired = float(exposure["desired_exposure_inr"] or 0.0)
             # The budget test is on the DESIRED POST-PLAN book: what the strategy
@@ -1336,60 +1274,10 @@ class AdmissionService:
                     **staging,
                 }
             )
-            if projected > float(policy["allocation_inr"]) and not pure_reduction:
+            if projected > float(policy["allocation_inr"]):
                 return AdmissionVerdict(False, "ALLOCATION_EXCEEDED", detail)
 
-        if policy is not None and policy.get("per_instrument_notional_inr") is not None:
-            limit = float(policy["per_instrument_notional_inr"])
-            # Includes unchanged held coordinates: the limit is on the strategy's
-            # own post-plan book, not merely on the legs this plan touches.
-            worst = max(
-                (float(row["notional_inr"]) for row in exposure["per_instrument"] if row["notional_inr"] is not None),
-                default=0.0,
-            )
-            detail.update({"per_instrument_limit_inr": limit, "worst_leg_notional_inr": worst})
-            if worst > limit:
-                return AdmissionVerdict(False, "INSTRUMENT_NOTIONAL_EXCEEDED", detail)
-
-        if policy is not None and policy.get("gross_notional_inr") is not None:
-            limit = float(policy["gross_notional_inr"])
-            gross = float(exposure["desired_exposure_inr"] or 0.0) + pending
-            detail.update({"gross_limit_inr": limit, "projected_gross_inr": gross})
-            if gross > limit:
-                return AdmissionVerdict(False, "GROSS_NOTIONAL_EXCEEDED", detail)
-
-        if policy is not None and policy.get("max_open_instruments") is not None:
-            limit = int(policy["max_open_instruments"])
-            # The post-plan instrument set already contains the unchanged held
-            # coordinates, so this is not "existing + new" (which double-counts a
-            # name the plan keeps).
-            projected_open = int(exposure["post_instruments"])
-            detail.update(
-                {"max_open_instruments": limit, "projected_open_instruments": projected_open}
-            )
-            if projected_open > limit:
-                return AdmissionVerdict(False, "MAX_OPEN_INSTRUMENTS_EXCEEDED", detail)
-
-        if policy is not None and policy.get("admissions_per_window") is not None:
-            window = int(policy.get("admission_window_seconds") or 3600)
-            limit = int(policy["admissions_per_window"])
-            recent = self.recent_admission_count(
-                strategy_id=strategy_id, window_seconds=window, now=moment
-            )
-            detail.update(
-                {"admissions_per_window": limit, "window_seconds": window, "recent_admissions": recent}
-            )
-            if recent >= limit:
-                return AdmissionVerdict(False, "ORDER_RATE_EXCEEDED", detail)
-
-        # The plan's OWN direction decides whether a loss control applies: a
-        # reduction or an exit is never blocked by a realized loss, only exposure
-        # that GROWS the book.
-        increases_exposure = any(
-            row.get("increases_exposure") for row in exposure["per_instrument"]
-        )
-
-        if policy is not None and policy.get("daily_loss_budget_inr") is not None:
+        if increasing and policy is not None and policy.get("daily_loss_budget_inr") is not None:
             budget = float(policy["daily_loss_budget_inr"])
             detail.update(
                 {
@@ -1413,7 +1301,7 @@ class AdmissionService:
                         ),
                     },
                 )
-            if increases_exposure and float(realized_loss_inr) >= budget:
+            if float(realized_loss_inr) >= budget:
                 return AdmissionVerdict(
                     False,
                     "DAILY_LOSS_BUDGET_EXCEEDED",
@@ -1426,7 +1314,7 @@ class AdmissionService:
                     },
                 )
 
-        if is_live and account_daily_loss_cap_inr is not None:
+        if is_live and increasing and account_daily_loss_cap_inr is not None:
             cap = float(account_daily_loss_cap_inr)
             detail.update(
                 {
@@ -1438,7 +1326,7 @@ class AdmissionService:
             # P&L that cannot be read refuses new exposure like a reached cap.
             evidence_unavailable = account_day_pnl_inr is None
             cap_reached = evidence_unavailable or float(account_day_pnl_inr) <= -cap
-            if cap_reached and increases_exposure:
+            if cap_reached:
                 return AdmissionVerdict(
                     False,
                     "ACCOUNT_DAILY_LOSS_CAP_REACHED",
@@ -1466,7 +1354,7 @@ class AdmissionService:
             detail=detail,
             margin_evidence=margin_evidence,
             execution_environment=environment,
-        )
+        ) if increasing else None
         if risk_refusal is not None:
             return risk_refusal
 
@@ -1491,7 +1379,7 @@ class AdmissionService:
             for leg in (plan.get("resolved_plan") or {}).get("legs") or []
             if str(leg.get("instrument_type") or "").upper() == "FUT"
         ]
-        if futures_legs:
+        if futures_legs and increasing:
             from backend.strategies.futures_margin import (
                 futures_peak_refusal,
                 peak_margin_evidence,
@@ -1509,7 +1397,7 @@ class AdmissionService:
             if refusal is not None:
                 return AdmissionVerdict(False, "MARGIN_INSUFFICIENT", {**detail, **refusal})
 
-        if is_live:
+        if is_live and increasing:
             if cnc_short:
                 # A live CNC leg targets a SHORT. The cash segment is long-only,
                 # so a short target - or a reduction that crosses flat into one -
@@ -1582,7 +1470,7 @@ class AdmissionService:
                     "MARGIN_UNAVAILABLE",
                     {**detail, "required_inr": requirement},
                 )
-        else:
+        elif increasing and not is_live:
             funds = dict(paper_funds or {})
             if funds:
                 available = _as_float(funds.get("available_funds"))
@@ -1617,27 +1505,18 @@ class AdmissionService:
         except Exception:  # noqa: BLE001 - an unreadable catalog is not "valid"
             return {"state": "invalidated", "reason": "CATALOG_STATE_UNAVAILABLE"}
 
+    def market_session_state(self, exchange: str, moment: datetime) -> Dict[str, Any]:
+        return dict(self._market_session_provider(exchange, moment) or {})
+
     def _market_session_refusal(
         self,
         plan: Mapping[str, Any],
-        exposure: Mapping[str, Any],
         *,
         moment: datetime,
     ) -> Optional[AdmissionVerdict]:
-        """Refuse a live exposure-INCREASING plan while its exchange is shut.
-
-        Only a plan that OPENS or GROWS exposure needs an open session, and the
-        executor's own D-6 rule (``increases_exposure`` on every post-plan
-        coordinate) is what decides that - so a reduction, exit, repair, flatten
-        or MIS square-off is never gated. The exchange is the plan's own, and
-        the calendar is read through the imported, verified service; an
-        unreadable calendar fails closed by NAME rather than reading as open.
-        """
-        if not _increases_exposure(exposure):
-            return None
         gated = [key for key in _plan_exchanges(plan) if market_session.is_gated_exchange(key)]
         for exchange in gated:
-            state = dict(self._market_session_provider(exchange, moment) or {})
+            state = self.market_session_state(exchange, moment)
             if bool(state.get("open")):
                 continue
             detail = {
@@ -1678,18 +1557,6 @@ class AdmissionService:
             }
         return None
 
-    def _open_instrument_count(self, *, strategy_id: str, account_id: str) -> int:
-        with self.session_factory() as session:
-            rows = session.execute(
-                select(StrategyPositionProjection.instrument_token).where(
-                    StrategyPositionProjection.account_id == str(account_id),
-                    StrategyPositionProjection.strategy_id == str(strategy_id),
-                    StrategyPositionProjection.execution_environment == "live",
-                    StrategyPositionProjection.net_quantity != 0,
-                )
-            ).scalars().all()
-        return len(set(rows))
-
 
 def _plan_exchanges(plan: Mapping[str, Any]) -> List[str]:
     """The distinct exchanges this plan trades on, in first-seen order."""
@@ -1699,18 +1566,6 @@ def _plan_exchanges(plan: Mapping[str, Any]) -> List[str]:
         if key and key not in exchanges:
             exchanges.append(key)
     return exchanges
-
-
-def _increases_exposure(exposure: Mapping[str, Any]) -> bool:
-    """Whether the post-plan book OPENS or GROWS a coordinate.
-
-    ``financing.plan_exposure`` already carries the executor's own D-6 verdict on
-    every coordinate, so admission reuses that rather than re-deriving whether a
-    buy reduces a short or grows a long.
-    """
-    return any(
-        bool(row.get("increases_exposure")) for row in (exposure.get("per_instrument") or [])
-    )
 
 
 def _coerce_datetime(value: Any) -> datetime:

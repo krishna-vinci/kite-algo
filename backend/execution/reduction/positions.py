@@ -120,3 +120,13 @@ async def read_holding(kite: Any, exchange: str, symbol: str, token: int) -> tup
         return matches[0] if matches else (0, 0)
     except Exception as exc:
         raise HoldingsUnavailable("broker holdings are unavailable or invalid") from exc
+
+
+async def cnc_sellable(kite: Any, exchange: str, symbol: str, token: int, position: BrokerPosition | None) -> int:
+    if position is not None and position.instrument_token != token:
+        raise PositionsUnavailable("position instrument token does not match")
+    net = position.quantity if position is not None else 0
+    held, used = await read_holding(kite, exchange, symbol, token)
+    # Kite reports delivery sales in used quantity and/or negative day net.
+    # They can describe the same sales, so subtract only the larger debit.
+    return max(0, max(0, net) + held - max(used, -net))

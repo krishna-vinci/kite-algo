@@ -728,6 +728,24 @@ class ApprovalService:
             binding["policy_hash"] = policy_hash
         return binding
 
+    def legacy_grant_policy_matches(self, plan_id: str, pinned_hash: str, current_hash: str) -> bool:
+        from backend.strategies.execution_authorization import ExecutionAuthorizationService
+        from backend.strategies.models import HostedExecutionRequest
+
+        try:
+            with self.session_factory() as session:
+                requests = session.execute(
+                    select(HostedExecutionRequest).where(
+                        HostedExecutionRequest.plan_id == plan_id,
+                        HostedExecutionRequest.policy_hash == pinned_hash,
+                        HostedExecutionRequest.grant_id.is_not(None),
+                    )
+                ).scalars().all()
+                service = ExecutionAuthorizationService(session_factory=self.session_factory)
+                return any(service.request_policy_matches(session, request, current_hash) for request in requests)
+        except SQLAlchemyError:
+            return False
+
     def current_policy_hash(self, strategy_id: str) -> Optional[str]:
         """The strategy's CURRENT admission + protection policy hash, or ``None``.
 

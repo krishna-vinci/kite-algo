@@ -272,13 +272,6 @@ def _option_available_funds(kite: Any) -> Optional[float]:
     return _live_balance(equity)
 
 
-def _option_is_reduction_only(plan: Mapping[str, Any], legs: list[Any]) -> bool:
-    option_run = dict((plan.get("resolved_plan") or {}).get("option_run") or {})
-    return str(option_run.get("phase") or "") == "exit" or all(
-        float(leg.get("signed_quantity") or 0.0) <= 0 for leg in legs
-    )
-
-
 def option_live_margin_evidence(
     account_scope: str,
     plan: Mapping[str, Any],
@@ -307,7 +300,7 @@ def option_live_margin_evidence(
         items = _option_margin_items(kite, account_scope, legs)
         if items is None:
             return None
-        if _option_is_reduction_only(plan, legs):
+        if (resolved.get("option_run") or {}).get("phase") == "exit":
             required = 0.0
             final_required = 0.0
             peak_required = 0.0
@@ -467,6 +460,11 @@ class PlanExecutionPipeline:
     def margin(self, plan: Mapping[str, Any], environment: str) -> Optional[Dict[str, Any]]:
         if environment != "live":
             return None
+        from backend.strategies.financing import increases_exposure, plan_exposure
+
+        with self.session_factory() as db:
+            if not increases_exposure(plan_exposure(db, plan, execution_environment=environment)):
+                return None
         account_scope = str(plan.get("account_id") or "")
         if self._margin_reader is not None:
             try:

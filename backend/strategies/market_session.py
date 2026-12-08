@@ -3,7 +3,7 @@
 One place decides whether an exchange is open right now, so the live admission
 gate and the hosted scheduler cannot drift apart:
 
-* an exposure-INCREASING live plan needs an OPEN session;
+* a live plan needs an open trading session;
 * a daily/weekly schedule occurrence that lands on a weekend or an NSE holiday
   is recorded as skipped with that reason, never run and never silently dropped.
 

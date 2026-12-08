@@ -636,11 +636,11 @@ class AdmissionPolicyRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     allocation_inr: Optional[float] = Field(default=None, ge=0)
-    per_instrument_notional_inr: Optional[float] = Field(default=None, ge=0)
-    gross_notional_inr: Optional[float] = Field(default=None, ge=0)
-    max_open_instruments: Optional[int] = Field(default=None, ge=0)
-    admissions_per_window: Optional[int] = Field(default=None, gt=0)
-    admission_window_seconds: Optional[int] = Field(default=None, gt=0)
+    per_instrument_notional_inr: Any = None
+    gross_notional_inr: Any = None
+    max_open_instruments: Any = None
+    admissions_per_window: Any = None
+    admission_window_seconds: Any = None
     daily_loss_budget_inr: Optional[float] = Field(default=None, ge=0)
 
 
@@ -650,11 +650,6 @@ class AdmissionPolicyResponse(BaseModel):
     strategy_id: str
     account_id: str
     allocation_inr: Optional[float] = None
-    per_instrument_notional_inr: Optional[float] = None
-    gross_notional_inr: Optional[float] = None
-    max_open_instruments: Optional[int] = None
-    admissions_per_window: Optional[int] = None
-    admission_window_seconds: Optional[int] = None
     daily_loss_budget_inr: Optional[float] = None
     updated_by: str = ""
 

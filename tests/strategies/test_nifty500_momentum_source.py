@@ -537,23 +537,22 @@ def test_ranking_needs_253_aligned_sessions():
     assert "requires 253 completed candles" in excluded["SHORT"]
 
 
-def test_position_cap_rejects_a_single_expensive_share():
+def test_whole_shares_are_limited_by_remaining_cash():
     module = momentum_module()
     ranked = (
-        module.RankedStock("RICH", 1, Decimal("0.5"), Decimal("20000")),
-        module.RankedStock("CHEAP", 2, Decimal("0.4"), Decimal("400")),
+        module.RankedStock("RICH", 1, Decimal("0.5"), Decimal("90000")),
+        module.RankedStock("TOO_MUCH", 2, Decimal("0.45"), Decimal("80000")),
+        module.RankedStock("CHEAP", 3, Decimal("0.4"), Decimal("400")),
     )
-    targets, _, equal_target, position_cap, _, excluded = module.allocate_equal_weight(
+    targets, _, equal_target, _, excluded = module.allocate_equal_weight(
         ranked_stocks=ranked,
-        strategy_fund=Decimal("150000"),
+        strategy_fund=Decimal("160000"),
         exposure=Decimal("1"),
         target_count=2,
     )
-    assert equal_target == Decimal("75000")
-    assert position_cap == Decimal("15000")
-    assert excluded["RICH"] == "single_share_exceeds_position_cap"
-    assert [target.symbol for target in targets] == ["CHEAP"]
-    assert targets[0].quantity == 37
+    assert equal_target == Decimal("80000")
+    assert excluded == {"TOO_MUCH": "insufficient_remaining_capital"}
+    assert [(row.symbol, row.quantity) for row in targets] == [("RICH", 1), ("CHEAP", 175)]
 
 
 # -- calendar and schedule ---------------------------------------------------
