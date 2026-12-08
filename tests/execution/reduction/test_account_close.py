@@ -150,7 +150,7 @@ async def test_account_close_drive_row_refusal_branches(case, expected, code):
     elif case == "unknown_status":
         executor._orders.return_value = [dict(order, status="MYSTERY")]
     elif case == "unsettled":
-        service.store.unsettled.return_value = True
+        service.store.unsettled.side_effect = lambda *_, retired=None, **__: not retired
         executor._orders.return_value = [dict(order, status="CANCELLED")]
     elif case in {"missing_order", "changed_order", "changed_before_cancel", "foreign_order", "sub_lot",
                   "missing_side", "orphan_filled", "cancel_unbooked"}:
@@ -205,7 +205,7 @@ async def test_account_close_drive_row_refusal_branches(case, expected, code):
                 child, state="blocked", accounting_complete=True,
             )
         elif case == "settle_unknown_claim":
-            service.store.unsettled.return_value = True
+            service.store.unsettled.side_effect = lambda *_, retired=None, **__: not retired
         else:
             op["progress"][_key(row)]["cancelling"] = "X"
     elif case == "flat_became_open_before_cancel":

@@ -2453,6 +2453,10 @@ class OwnerActionsService:
                     refreshed = None
                 views.append(_job_stop_view(refreshed or job))
         unproven = [view for view in views if not view["proven_stopped"]]
+        if approvals and stop_evaluator and not unproven and scope["execution_environment"] == "live":
+            # A leftover approval must never block the owner's exit. With the
+            # evaluator stopped, withdraw it; the live fence covers sent work.
+            approvals = self._withdraw_approvals(scope, approvals, actor=actor, reason=reason)
         stop = {
             "requested": bool(jobs) or bool(approvals),
             "state": "unproven" if unproven else "confirmed",
@@ -2503,6 +2507,30 @@ class OwnerActionsService:
                 },
             )
         return stop
+
+    def _withdraw_approvals(self, scope, approvals, *, actor, reason) -> List[str]:
+        """Revoke the approvals and return those that are still active."""
+        from backend.strategies.approvals import ApprovalError, ApprovalService
+
+        service = ApprovalService(self.session_factory)
+        for approval_id in approvals:
+            try:
+                service.revoke(approval_id, actor_id=str(actor))
+            except ApprovalError:
+                continue  # The re-read below decides whether it still blocks.
+        remaining = self._evaluation_authority(scope)["approvals"]
+        remaining = list(approvals) if remaining is None else remaining
+        self.record_audit(
+            scope,
+            action="flatten_withdrew_approvals",
+            actor=str(actor),
+            evidence={
+                "withdrawn": sorted(set(approvals) - set(remaining)),
+                "still_active": remaining,
+                "reason": str(reason or ""),
+            },
+        )
+        return remaining
 
     def _attribute_books(
         self, scope: Mapping[str, Any]

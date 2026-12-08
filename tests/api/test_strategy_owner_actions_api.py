@@ -1273,6 +1273,7 @@ def _seed_approval(
     strategy_id,
     approval_id="approval-1",
     plan_id="plan-approved",
+    account=ACCOUNT,
 ):
     """One durable ACTIVE owner approval, with the rows its FKs require."""
     from backend.strategies.attribution_models import StrategyReservation
@@ -1285,7 +1286,7 @@ def _seed_approval(
                 reservation_id=f"res-{approval_id}",
                 plan_id=str(plan_id),
                 strategy_id=str(strategy_id),
-                account_id=ACCOUNT,
+                account_id=account,
                 evaluation_id=f"eval-{plan_id}",
                 execution_environment="paper",
                 status="active",
@@ -1301,7 +1302,7 @@ def _seed_approval(
                 approval_id=approval_id,
                 plan_id=str(plan_id),
                 strategy_id=str(strategy_id),
-                account_id=ACCOUNT,
+                account_id=account,
                 reservation_id=f"res-{approval_id}",
                 plan_hash="hash-approved",
                 exposure_snapshot_version=1,
@@ -2833,6 +2834,34 @@ async def test_flatten_still_refuses_for_a_never_submitted_but_still_queued_plan
 
     assert detail["rejection_reason"] == "FLATTEN_EVALUATION_ACTIVE"
     assert detail["stop"]["approvals"] == ["approval-queued"]
+
+
+@pytest.mark.asyncio
+async def test_live_flatten_withdraws_the_approval_of_a_withheld_sell(session_factory, monkeypatch):
+    """The owner's exit must not need a separate approval step first."""
+    account = "kite:liveuser"
+    monkeypatch.setenv("HOSTED_STRATEGY_ACCOUNT_SCOPES", account)
+    async with _client(session_factory, monkeypatch) as client:
+        strategy_id = await _create_live_strategy(client, account)
+    _seed_plan(session_factory, strategy_id=strategy_id, plan_id="plan-approved", resolved=_resolved_plan(),
+               account=account)
+    _seed_approval(session_factory, strategy_id=strategy_id, account=account)
+    _seed_live_claim(session_factory, strategy_id=strategy_id, plan_id="plan-approved", account=account,
+                     order_id="", state="withheld")
+    with session_factory.begin() as db:
+        db.query(LivePlanSubmission).filter_by(plan_id="plan-approved").one().broker_order_ids = []
+    _seed_projection(session_factory, strategy_id=strategy_id, instrument_id=EQ_ID, product="MIS",
+                     net_quantity=1, environment="live", account=account)
+    _seed_catalog(session_factory)
+    async with _client(session_factory, monkeypatch) as client:
+        declined = await _post_flatten(client, strategy_id, stop_evaluator=False)
+        assert declined.status_code == 409, declined.text
+        response = await _post_flatten(client, strategy_id)
+    assert response.status_code == 200, response.text
+    assert _flatten_item(response.json(), "nonoption_reduction")
+    with session_factory() as db:
+        assert db.execute(text("SELECT status FROM strategy_approvals")).scalar_one() == "revoked"
+        assert db.query(LivePlanSubmission).filter_by(plan_id="plan-approved").one().state == "rejected"
 
 
 @pytest.mark.asyncio
