@@ -1107,6 +1107,11 @@ export function HostedStrategyComposer() {
             </p>
           ) : null}
         </div>
+        {trades ? (
+          <div className="mt-4">
+            <LimitsFields limits={limits} onChange={setLimits} />
+          </div>
+        ) : null}
       </Panel>
       <Panel title="When it runs">
         <div className="flex flex-col gap-4">
@@ -1318,17 +1323,6 @@ export function HostedStrategyComposer() {
                   {authorizationModeExplanation(AUTONOMOUS)}
                 </span>
               </button>
-            </div>
-            <div className="flex flex-col gap-2">
-              <p className="text-sm font-medium">
-                {desiredMode === AUTONOMOUS
-                  ? "Money limits"
-                  : "Money limits"}
-              </p>
-              <p className="text-xs text-muted-foreground">
-                Without money for this strategy, it cannot buy.
-              </p>
-              <LimitsFields limits={limits} onChange={setLimits} />
             </div>
           </div>
         )}

@@ -139,7 +139,7 @@ describe("journal v2 pages", () => {
     );
 
     await waitFor(() => expect(fetchJournalEnvironmentsMock).toHaveBeenCalled());
-    const selectors = screen.getAllByRole("combobox", { name: /Environment/i });
+    const selectors = screen.getAllByRole("combobox", { name: /Account/i });
     expect(selectors).toHaveLength(2);
     for (const selector of selectors) {
       expect(selector).toHaveTextContent("Paper E2E");

@@ -31,7 +31,7 @@ type EnvironmentSelectorProps = {
 // ---------------------------------------------------------------------------
 
 function envLabel(env: JournalEnvironment): string {
-  return env.display_name || `${env.mode === "live" ? "Real money" : env.mode === "paper" ? "Practice" : "Test only"} · ${env.account_scope}`;
+  return env.display_name || env.account_scope.replace(/^kite:/, "");
 }
 
 // ---------------------------------------------------------------------------
@@ -46,7 +46,7 @@ export function EnvironmentSelector({
   environments,
   selectedEnvironmentId = "",
   onSelectEnvironment,
-  label = "Environment",
+  label = "Account",
   loading = false,
   error = null,
   disabled = false,
@@ -71,21 +71,8 @@ export function EnvironmentSelector({
     );
   }
 
-  // Only 1 environment — the mode toggle already distinguishes live/paper, so this dropdown adds no value
-  if (environments.length <= 1 && !loading && !error) {
+  if (environments.length <= 1) {
     return null;
-  }
-
-  // No environments and not loading — show helpful empty state
-  if (environments.length === 0 && !loading && !error) {
-    return (
-      <div className="flex flex-col gap-1">
-        <span className="text-xs text-muted-foreground">{label}</span>
-        <div className="flex h-9 items-center rounded-md border border-dashed border-muted-foreground/30 px-3 text-xs text-muted-foreground">
-          No trading environments yet. Run the algobot to create one.
-        </div>
-      </div>
-    );
   }
 
   return (
@@ -107,7 +94,7 @@ export function EnvironmentSelector({
           className="w-fit min-w-40"
           aria-label={label}
         >
-          <SelectValue placeholder="Select environment" />
+          <SelectValue placeholder="Choose an account" />
         </SelectTrigger>
         <SelectContent>
           <SelectGroup>
