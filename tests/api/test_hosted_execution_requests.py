@@ -2531,6 +2531,41 @@ def test_snapshot_separates_paper_and_live_and_never_relabels(world):
     assert withheld["tradingsymbol"] == "INFY"
 
 
+@pytest.mark.parametrize(
+    ("state", "pending"),
+    [("filled", 0), ("rejected", 0), ("residual_abandoned", 0), ("finalizing", 1)],
+)
+def test_a_settled_live_claim_ends_its_submitted_trail_event(world, state, pending):
+    run_id = "run_hosted_live"
+    _live_binding(world["factory"], strategy=world["strategy"], run_id=run_id)
+    plan_id, _hash = _plan(world["factory"], strategy=world["strategy"], run_id=run_id, quantity=1)
+    with world["factory"]() as session:
+        session.add(
+            StrategyPlanExecutionEvent(
+                id=str(uuid.uuid4()), plan_id=plan_id, step_no=1, event="submitted",
+                actor_id=OWNER, detail={"quantity": 1, "side": "BUY"},
+            )
+        )
+        session.commit()
+    _live_claim(
+        world["factory"], strategy=world["strategy"], plan_id=plan_id, step_no=1,
+        state=state, environment="live", delta={"quantity": 1, "side": "BUY"},
+    )
+    assert len(_snapshot_env(world, environment="live", run_id=run_id)["pending"]) == pending
+
+
+def test_snapshot_reads_pending_work_before_the_book(world, monkeypatch):
+    order = []
+    for name in ("_pending", "_publication"):
+        real = getattr(OwnedWorkSnapshotService, name)
+        monkeypatch.setattr(
+            OwnedWorkSnapshotService, name,
+            lambda self, *a, _real=real, _name=name, **k: (order.append(_name), _real(self, *a, **k))[1],
+        )
+    _snapshot_env(world, environment="paper", run_id=RUN_ID)
+    assert order == ["_pending", "_publication"]
+
+
 def test_snapshot_merges_a_trail_event_and_a_live_claim_into_one_order(world):
     """One step is ONE unit of work, even when both sources describe it."""
     plan_id, _hash = _plan(world["factory"], strategy=world["strategy"], quantity=5)

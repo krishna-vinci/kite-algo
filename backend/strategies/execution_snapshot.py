@@ -313,6 +313,14 @@ class OwnedWorkSnapshotService:
         account_id = str(account_id)
         environment = str(execution_environment)
         with self.session_factory() as session:
+            # Pending first: a fill is published to the book before its claim turns
+            # terminal, so this order can never miss the fill in both places.
+            pending = self._pending(
+                session,
+                account_id=account_id,
+                strategy_id=strategy_id,
+                environment=environment,
+            )
             publication = self._publication(
                 session,
                 account_id=account_id,
@@ -332,12 +340,6 @@ class OwnedWorkSnapshotService:
                 ]
                 if publication["published"]
                 else []
-            )
-            pending = self._pending(
-                session,
-                account_id=account_id,
-                strategy_id=strategy_id,
-                environment=environment,
             )
             option_runs, option_coverage = self._option_runs(
                 session,
@@ -923,7 +925,6 @@ class OwnedWorkSnapshotService:
                     LivePlanSubmission.strategy_id == strategy_id,
                     LivePlanSubmission.account_id == account_id,
                     LivePlanSubmission.execution_environment == environment,
-                    LivePlanSubmission.state.not_in(list(TERMINAL_SUBMISSION_STATES)),
                 )
                 .order_by(LivePlanSubmission.plan_id, LivePlanSubmission.step_no)
             )
@@ -932,6 +933,10 @@ class OwnedWorkSnapshotService:
         )
         for row in rows:
             key = (str(row.plan_id), int(row.step_no))
+            if str(row.state) in TERMINAL_SUBMISSION_STATES:
+                # Live fills settle the claim only; the trail keeps "submitted".
+                merged.pop(key, None)
+                continue
             delta = dict(row.delta_snapshot or {})
             detail = dict(row.detail or {})
             requested = _as_float(delta.get("quantity"))
