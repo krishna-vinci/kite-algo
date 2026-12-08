@@ -128,11 +128,11 @@ export function previewSentence(preview: AlertsPreviewResponse | null): string |
     return `With the current price as the sample, this alert would fire (${fired} notification${fired === 1 ? "" : "s"}).`;
   }
   if (preview.evaluation === "dry_run_no_data") {
-    return "Not enough data to preview yet; it will be checked against the live market once saved.";
+    return "Not enough data to preview yet; it will be checked against the market once saved.";
   }
   const unknown = (preview.unknown_reasons ?? []).filter(Boolean);
   if (unknown.length > 0) {
-    return `With the current price as the sample this would not fire yet, and ${unknown.length} input${unknown.length === 1 ? "" : "s"} could not be evaluated.`;
+    return `With the current price as the sample this would not fire yet, and ${unknown.length} input${unknown.length === 1 ? "" : "s"} could not be checked.`;
   }
   return "With the current price as the sample, this alert would not fire yet.";
 }

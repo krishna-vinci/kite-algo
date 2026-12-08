@@ -66,11 +66,11 @@ export function PeriodKpiGrid({ metrics }: { metrics: AnalyticsMetrics }) {
         <PnlBadge value={metrics.net_pnl} className="text-base font-semibold" />
       </JournalKpiCard>
 
-      <JournalKpiCard label="Gross P&L">
+      <JournalKpiCard label="P&L before charges">
         <PnlBadge value={metrics.gross_pnl} className="text-base font-semibold" />
       </JournalKpiCard>
 
-      <JournalKpiCard label="Total Charges">
+      <JournalKpiCard label="Charges">
         <span className="text-base font-semibold tabular-nums text-[var(--red)]">
           <MetricValue value={fmtNum(metrics.total_charges)} />
         </span>
@@ -85,7 +85,7 @@ export function PeriodKpiGrid({ metrics }: { metrics: AnalyticsMetrics }) {
         </div>
       </JournalKpiCard>
 
-      <JournalKpiCard label="Win Rate">
+      <JournalKpiCard label="Win rate">
         <span className="text-base font-semibold tabular-nums">
           <MetricValue value={fmtPct(metrics.win_rate)} />
         </span>
@@ -104,11 +104,11 @@ export function PeriodKpiGridExtended({ metrics }: { metrics: AnalyticsMetrics }
         <PnlBadge value={metrics.net_pnl} className="text-base font-semibold" />
       </JournalKpiCard>
 
-      <JournalKpiCard label="Gross P&L">
+      <JournalKpiCard label="P&L before charges">
         <PnlBadge value={metrics.gross_pnl} className="text-base font-semibold" />
       </JournalKpiCard>
 
-      <JournalKpiCard label="Total Charges">
+      <JournalKpiCard label="Charges">
         <span className="text-base font-semibold tabular-nums text-[var(--red)]">
           <MetricValue value={fmtNum(metrics.total_charges)} />
         </span>
@@ -120,7 +120,7 @@ export function PeriodKpiGridExtended({ metrics }: { metrics: AnalyticsMetrics }
         </span>
       </JournalKpiCard>
 
-      <JournalKpiCard label="Win Rate">
+      <JournalKpiCard label="Win rate">
         <span className="text-base font-semibold tabular-nums">
           <MetricValue value={fmtPct(metrics.win_rate)} />
         </span>
@@ -163,7 +163,7 @@ export function StrategySummaryTable({
           <tr className="border-b border-border">
             <th className="pb-2 pr-4 text-left font-medium text-muted-foreground">Strategy</th>
             <th className="pb-2 pr-4 text-right font-medium text-muted-foreground">Trades</th>
-            <th className="pb-2 pr-4 text-right font-medium text-muted-foreground">Win Rate</th>
+            <th className="pb-2 pr-4 text-right font-medium text-muted-foreground">Win rate</th>
             <th className="pb-2 pr-4 text-right font-medium text-muted-foreground">Net P&L</th>
             <th className="pb-2 text-right font-medium text-muted-foreground">Charges</th>
           </tr>

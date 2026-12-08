@@ -1,5 +1,6 @@
 "use client";
 
+import { plainWord } from "@/lib/format";
 import { AlertCircleIcon, CircleHelpIcon, PlusIcon, SendIcon } from "lucide-react";
 import { useState } from "react";
 
@@ -58,7 +59,7 @@ export function ChannelsPanel({ scope }: Readonly<{ scope: string | null }>) {
   return (
     <div className="flex flex-col gap-4">
       <Panel tone="subtle">
-        <h3 className="text-sm font-semibold">Add or update a destination</h3>
+        <h3 className="text-sm font-semibold">Add or change a place to send alerts</h3>
         <div className="mt-3 grid gap-3 sm:grid-cols-3">
           <div className="flex flex-col gap-1">
             <Label htmlFor="channel-name">Name</Label>
@@ -139,13 +140,13 @@ export function ChannelsPanel({ scope }: Readonly<{ scope: string | null }>) {
       ) : channelsQuery.error ? (
         <Alert variant="destructive">
           <AlertCircleIcon />
-          <AlertTitle>Could not load destinations</AlertTitle>
+          <AlertTitle>Could not load places to send alerts</AlertTitle>
           <AlertDescription>
-            {alertsErrorMessage(channelsQuery.error, "The channels request failed.")}
+            {alertsErrorMessage(channelsQuery.error, "Could not load channels.")}
           </AlertDescription>
         </Alert>
       ) : channels.length === 0 ? (
-        <p className="text-sm text-muted-foreground">No destinations configured yet.</p>
+        <p className="text-sm text-muted-foreground">No places to send alerts yet.</p>
       ) : (
         <ul className="flex flex-col gap-2">
           {channels.map((channel) => (
@@ -197,10 +198,10 @@ export function ChannelsPanel({ scope }: Readonly<{ scope: string | null }>) {
 
       {test.data ? (
         <Alert>
-          <AlertTitle>Test result: {test.data.status}</AlertTitle>
+          <AlertTitle>Test result: {plainWord(test.data.status)}</AlertTitle>
           <AlertDescription>
-            {test.data.detail || "Provider responded."}
-            {test.data.provider_id ? ` (provider id ${test.data.provider_id})` : ""}
+            {test.data.detail || "The service accepted it."}
+            {test.data.provider_id ? ` (id ${test.data.provider_id})` : ""}
           </AlertDescription>
         </Alert>
       ) : null}
@@ -251,10 +252,10 @@ export function TokensPanel({ scope }: Readonly<{ scope: string | null }>) {
   return (
     <div className="flex flex-col gap-4">
       <Panel tone="subtle">
-        <h3 className="text-sm font-semibold">Mint a worker token</h3>
+        <h3 className="text-sm font-semibold">Create an access token</h3>
         <p className="mt-1 text-xs text-muted-foreground">
           {presetsQuery.data?.note ??
-            "Tokens carry least-privilege presets. No execution action is offered here."}
+            "Each token can only do what you choose. None of them can place orders."}
         </p>
         <div className="mt-3 grid gap-3 sm:grid-cols-2">
           <div className="flex flex-col gap-1">
@@ -262,15 +263,15 @@ export function TokensPanel({ scope }: Readonly<{ scope: string | null }>) {
             <Input id="token-label" value={label} onChange={(event) => setLabel(event.target.value)} />
           </div>
           <div className="flex flex-col gap-1">
-            <Label htmlFor="token-scope">Account scope (fixed)</Label>
+            <Label htmlFor="token-scope">Account (fixed)</Label>
             <Input id="token-scope" value={accountScope} readOnly aria-readonly="true" />
           </div>
         </div>
 
-        <div role="radiogroup" aria-label="Token actions" className="mt-3 flex flex-wrap gap-2">
+        <div role="radiogroup" aria-label="What the token may do" className="mt-3 flex flex-wrap gap-2">
           {([
-            ["preset", "Least-privilege preset"],
-            ["custom", "Individual actions (advanced)"],
+            ["preset", "Ready-made choice"],
+            ["custom", "Pick actions one by one"],
           ] as const).map(([value, text]) => (
             <button
               key={value}
@@ -294,7 +295,7 @@ export function TokensPanel({ scope }: Readonly<{ scope: string | null }>) {
             <Label htmlFor="token-preset">Preset</Label>
             <Select value={preset ?? presets[0]?.id} onValueChange={setPreset}>
               <SelectTrigger id="token-preset">
-                <SelectValue placeholder="Select preset" />
+                <SelectValue placeholder="Choose one" />
               </SelectTrigger>
               <SelectContent>
                 {presets.map((option) => (
@@ -325,8 +326,7 @@ export function TokensPanel({ scope }: Readonly<{ scope: string | null }>) {
                 </label>
               ))}
               <p className="mt-1 text-xs text-muted-foreground">
-                Only alerts-platform actions are listed. Execution actions (order submission, risk
-                updates, runs, GTT) are not offered by this surface and are refused by the server.
+                Only alert actions are listed. Tokens made here can never place orders.
               </p>
             </fieldset>
             <fieldset className="flex flex-col gap-1">
@@ -351,16 +351,15 @@ export function TokensPanel({ scope }: Readonly<{ scope: string | null }>) {
                 ))}
               </div>
               <p className="mt-1 text-xs text-muted-foreground">
-                A live-capable alerts token is not offered: alerts never place orders.
+                A real-money token is not offered here, because alerts never place orders.
               </p>
             </fieldset>
           </div>
         )}
 
         <p className="mt-2 text-xs text-muted-foreground">
-          Account scope is fixed server-side to <span className="font-mono">{accountScope}</span>.
-          A token&apos;s scope <em>is</em> the alerts owner, which is why it cannot be chosen here —
-          and why the generated token reads exactly the workflows this page shows.
+          The account is fixed to <span className="font-mono">{accountScope}</span>.
+          The token belongs to your own account, so it reads exactly the alerts this page shows.
         </p>
         <Button
           className="mt-3"
@@ -402,13 +401,13 @@ export function TokensPanel({ scope }: Readonly<{ scope: string | null }>) {
       ) : tokensQuery.error ? (
         <Alert variant="destructive">
           <AlertCircleIcon />
-          <AlertTitle>Could not load worker tokens</AlertTitle>
+          <AlertTitle>Could not load access tokens</AlertTitle>
           <AlertDescription>
-            {alertsErrorMessage(tokensQuery.error, "The tokens request failed.")}
+            {alertsErrorMessage(tokensQuery.error, "Could not load tokens.")}
           </AlertDescription>
         </Alert>
       ) : tokens.length === 0 ? (
-        <p className="text-sm text-muted-foreground">No worker tokens issued yet.</p>
+        <p className="text-sm text-muted-foreground">No access tokens yet.</p>
       ) : (
         <ul className="flex flex-col gap-2">
           {tokens.map((token) => (
@@ -427,8 +426,7 @@ export function TokensPanel({ scope }: Readonly<{ scope: string | null }>) {
                   // reads an empty alerts view, which looks like "nothing is
                   // configured" instead of "wrong scope".
                   <p className="mt-1 text-xs text-amber-300">
-                    This token&apos;s scope is not one you are authorized for — it will see a
-                    different (possibly empty) set of alerts.
+                    This token is for a different account, so it will see different alerts, or none.
                   </p>
                 ) : null}
               </div>
@@ -442,7 +440,7 @@ export function TokensPanel({ scope }: Readonly<{ scope: string | null }>) {
                   disabled={revoke.isPending}
                   onClick={() => revoke.mutate(token.token_id)}
                 >
-                  Revoke
+                  Turn off
                 </Button>
               </div>
             </li>
@@ -452,13 +450,13 @@ export function TokensPanel({ scope }: Readonly<{ scope: string | null }>) {
 
       {revoke.error ? (
         <p className="text-xs text-rose-300">
-          {alertsErrorMessage(revoke.error, "Could not revoke the token.")}
+          {alertsErrorMessage(revoke.error, "Could not turn off the token.")}
         </p>
       ) : null}
 
       <OneTimeSecretDialog
         open={secret !== null}
-        title="Worker token created"
+        title="Access token created"
         description="Store this token now. It is the only time it will be shown."
         secret={secret}
         onClose={() => setSecret(null)}
@@ -490,10 +488,9 @@ export function ProducersPanel({ scope }: Readonly<{ scope: string | null }>) {
   return (
     <div className="flex flex-col gap-4">
       <Panel tone="subtle">
-        <h3 className="text-sm font-semibold">Register a producer</h3>
+        <h3 className="text-sm font-semibold">Add a data source</h3>
         <p className="mt-1 text-xs text-muted-foreground">
-          A producer credential is <strong>not</strong> a worker token: it can only submit values
-          for its own producer, and cannot read alerts, runs or orders.
+          A data source key is <strong>not</strong> a limited access token: it can only send values for its own data source, and cannot read alerts, runs or orders.
         </p>
         <div className="mt-3 grid gap-3 sm:grid-cols-2">
           <div className="flex flex-col gap-1">
@@ -501,7 +498,7 @@ export function ProducersPanel({ scope }: Readonly<{ scope: string | null }>) {
             <Input id="producer-name" value={name} onChange={(event) => setName(event.target.value)} />
           </div>
           <div className="flex flex-col gap-1">
-            <Label htmlFor="producer-ttl">Default TTL (seconds, optional)</Label>
+            <Label htmlFor="producer-ttl">How long a value stays valid (seconds, optional)</Label>
             <Input
               id="producer-ttl"
               type="number"
@@ -511,7 +508,7 @@ export function ProducersPanel({ scope }: Readonly<{ scope: string | null }>) {
           </div>
         </div>
         <div className="mt-3 flex flex-col gap-1">
-          <Label htmlFor="producer-schema">Value schema (JSON, optional)</Label>
+          <Label htmlFor="producer-schema">Allowed values (JSON, optional)</Label>
           <Textarea
             id="producer-schema"
             rows={3}
@@ -520,8 +517,7 @@ export function ProducersPanel({ scope }: Readonly<{ scope: string | null }>) {
             onChange={(event) => setSchemaText(event.target.value)}
           />
           <p className="text-xs text-muted-foreground">
-            Declared fields the producer is allowed to submit (typed scalars only — there is no code
-            execution in the ingestion path).
+            The fields this source may send. Plain numbers and text only.
           </p>
           {schemaError ? <p className="text-xs text-rose-300">{schemaError}</p> : null}
         </div>
@@ -534,7 +530,7 @@ export function ProducersPanel({ scope }: Readonly<{ scope: string | null }>) {
             try {
               const parsed = JSON.parse(schemaText || "{}");
               if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-                throw new Error("value schema must be a JSON object");
+                throw new Error("allowed values must be a JSON object");
               }
               valueSchema = parsed as Record<string, unknown>;
             } catch (error) {
@@ -550,11 +546,11 @@ export function ProducersPanel({ scope }: Readonly<{ scope: string | null }>) {
           }}
         >
           <PlusIcon className="size-4" aria-hidden />
-          Register
+          Add
         </Button>
         {create.error ? (
           <p className="mt-2 text-xs text-rose-300">
-            {alertsErrorMessage(create.error, "Could not register the producer.")}
+            {alertsErrorMessage(create.error, "Could not add the data source.")}
           </p>
         ) : null}
       </Panel>
@@ -562,12 +558,12 @@ export function ProducersPanel({ scope }: Readonly<{ scope: string | null }>) {
       {limits ? (
         <Panel tone="subtle">
           <p className="text-xs text-muted-foreground/60">
-            Sampling &amp; limits
+            How often values are read
           </p>
           <ul className="mt-2 flex flex-wrap gap-4 text-xs text-muted-foreground">
-            <li>max payload: {limits.max_payload_bytes} bytes</li>
+            <li>largest message: {limits.max_payload_bytes} bytes</li>
             <li>max fields: {limits.max_fields}</li>
-            <li>future skew: {limits.max_future_skew_s}s</li>
+            <li>furthest ahead: {limits.max_future_skew_s}s</li>
             <li>max lateness: {limits.max_lateness_s}s</li>
             <li>retention: {limits.retention_s}s</li>
             <li>rows/producer: {limits.max_rows_per_producer}</li>
@@ -577,9 +573,9 @@ export function ProducersPanel({ scope }: Readonly<{ scope: string | null }>) {
       ) : healthQuery.error ? (
         <Alert variant="destructive">
           <AlertCircleIcon />
-          <AlertTitle>Could not load signal health</AlertTitle>
+          <AlertTitle>Could not load data health</AlertTitle>
           <AlertDescription>
-            {alertsErrorMessage(healthQuery.error, "The signals health request failed.")}
+            {alertsErrorMessage(healthQuery.error, "Could not load data health.")}
           </AlertDescription>
         </Alert>
       ) : null}
@@ -589,7 +585,7 @@ export function ProducersPanel({ scope }: Readonly<{ scope: string | null }>) {
       {producerHealth.length > 0 ? (
         <Panel tone="subtle">
           <p className="text-xs text-muted-foreground/60">
-            Producer status
+            Data source status
           </p>
           <ul className="mt-2 flex flex-col gap-1 text-xs text-muted-foreground">
             {producerHealth.map((entry) => {
@@ -612,13 +608,13 @@ export function ProducersPanel({ scope }: Readonly<{ scope: string | null }>) {
       ) : producersQuery.error ? (
         <Alert variant="destructive">
           <AlertCircleIcon />
-          <AlertTitle>Could not load producers</AlertTitle>
+          <AlertTitle>Could not load data sources</AlertTitle>
           <AlertDescription>
-            {alertsErrorMessage(producersQuery.error, "The producers request failed.")}
+            {alertsErrorMessage(producersQuery.error, "Could not load data sources.")}
           </AlertDescription>
         </Alert>
       ) : producers.length === 0 ? (
-        <p className="text-sm text-muted-foreground">No producers registered yet.</p>
+        <p className="text-sm text-muted-foreground">No data sources yet.</p>
       ) : (
         <ul className="flex flex-col gap-2">
           {producers.map((producer) => (
@@ -660,7 +656,7 @@ export function ProducersPanel({ scope }: Readonly<{ scope: string | null }>) {
                     })
                   }
                 >
-                  Issue credential
+                  Create a key
                 </Button>
                 <Button
                   size="xs"
@@ -668,7 +664,7 @@ export function ProducersPanel({ scope }: Readonly<{ scope: string | null }>) {
                   disabled={revoke.isPending}
                   onClick={() => revoke.mutate(producer.name)}
                 >
-                  Revoke producer
+                  Remove data source
                 </Button>
               </div>
               {expanded === producer.name ? (
@@ -690,27 +686,25 @@ export function ProducersPanel({ scope }: Readonly<{ scope: string | null }>) {
 
       {revoke.error || issueCredential.error || revokeCredential.error ? (
         <ul className="flex flex-col gap-1 text-xs text-rose-300">
-          {revoke.error ? <li>{alertsErrorMessage(revoke.error, "Could not revoke the producer.")}</li> : null}
+          {revoke.error ? <li>{alertsErrorMessage(revoke.error, "Could not remove the data source.")}</li> : null}
           {issueCredential.error ? (
-            <li>{alertsErrorMessage(issueCredential.error, "Could not issue a credential.")}</li>
+            <li>{alertsErrorMessage(issueCredential.error, "Could not create a key.")}</li>
           ) : null}
           {revokeCredential.error ? (
-            <li>{alertsErrorMessage(revokeCredential.error, "Could not revoke the credential.")}</li>
+            <li>{alertsErrorMessage(revokeCredential.error, "Could not turn off the key.")}</li>
           ) : null}
         </ul>
       ) : null}
 
       <p className="flex items-start gap-2 text-xs text-muted-foreground">
         <CircleHelpIcon className="mt-0.5 size-3 shrink-0" aria-hidden />
-        Values are SAMPLED by the consuming stage&apos;s candle clock and never trigger evaluation
-        on their own, so a value can expire between evaluations. There is no fallback: a missing or
-        expired value makes the condition unknown rather than false.
+        Values are read when the alert checks the market, not when they arrive. A value can expire between checks. A missing or expired value makes the condition unknown, not false.
       </p>
 
       <OneTimeSecretDialog
         open={secret !== null}
-        title="Producer credential issued"
-        description="Store this now — it is a producer credential, not a worker token."
+        title="Key created"
+        description="Store this now. It is a data source key, not an access token."
         secret={secret}
         onClose={() => setSecret(null)}
       />
@@ -728,7 +722,7 @@ type ProducerDetailsProps = Readonly<{
 /**
  * Credential metadata and recent values for one producer.
  *
- * Credentials are NON-SECRET metadata read from the API so an operator can
+ * Keys are NON-SECRET metadata read from the API so an operator can
  * revoke one later by its token id; the secret itself is shown once at issue
  * time and is not recoverable. Values are shown with their `status` and
  * `expires_at` because a retained value may already be unusable by a rule.
@@ -743,15 +737,15 @@ function ProducerDetails({ producer, scope, onRevokeCredential, revoking }: Prod
   return (
     <div className="mt-3 grid gap-4 border-t border-border/50 pt-3 lg:grid-cols-2">
       <div className="flex flex-col gap-2">
-        <p className="text-xs text-muted-foreground/60">Credentials</p>
+        <p className="text-xs text-muted-foreground/60">Keys</p>
         {credentialsQuery.isLoading ? (
           <Skeleton className="h-16 w-full rounded-lg" />
         ) : credentialsQuery.error ? (
           <p className="text-xs text-rose-300">
-            {alertsErrorMessage(credentialsQuery.error, "Could not load credentials.")}
+            {alertsErrorMessage(credentialsQuery.error, "Could not load keys.")}
           </p>
         ) : credentials.length === 0 ? (
-          <p className="text-sm text-muted-foreground">No credentials issued.</p>
+          <p className="text-sm text-muted-foreground">No keys yet.</p>
         ) : (
           <ul className="flex flex-col gap-2">
             {credentials.map((credential) => (
@@ -762,7 +756,7 @@ function ProducerDetails({ producer, scope, onRevokeCredential, revoking }: Prod
                 <div>
                   <p className="font-mono text-xs">{credential.token_id}</p>
                   <p className="text-xs text-muted-foreground">
-                    {credential.status}
+                    {plainWord(credential.status)}
                     {credential.created_at ? ` · issued ${formatTimestamp(credential.created_at)}` : ""}
                     {credential.last_used_at ? ` · used ${formatTimestamp(credential.last_used_at)}` : ""}
                   </p>
@@ -773,14 +767,14 @@ function ProducerDetails({ producer, scope, onRevokeCredential, revoking }: Prod
                   disabled={revoking || credential.status !== "active"}
                   onClick={() => onRevokeCredential(credential.token_id)}
                 >
-                  Revoke
+                  Turn off
                 </Button>
               </li>
             ))}
           </ul>
         )}
         <p className="text-xs text-muted-foreground">
-          Metadata only — the secret is shown once at issue time and cannot be retrieved.
+          The secret is shown once when the key is made and cannot be shown again.
         </p>
       </div>
 
@@ -801,7 +795,7 @@ function ProducerDetails({ producer, scope, onRevokeCredential, revoking }: Prod
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-mono text-xs">{value.instrument_key ?? "—"}</span>
                   <Badge variant={value.status === "accepted" ? "secondary" : "destructive"}>
-                    {value.status}
+                    {plainWord(value.status)}
                   </Badge>
                 </div>
                 <p className="text-xs text-muted-foreground">
@@ -813,8 +807,7 @@ function ProducerDetails({ producer, scope, onRevokeCredential, revoking }: Prod
           </ul>
         )}
         <p className="text-xs text-muted-foreground">
-          A value can be retained but already expired — &quot;accepted&quot; and &quot;still
-          usable&quot; are different questions.
+          A value can be saved but already expired.
         </p>
       </div>
     </div>
@@ -833,7 +826,7 @@ export function PlatformHealthPanel({ scope }: Readonly<{ scope: string | null }
     return (
       <Alert variant="destructive">
         <AlertCircleIcon />
-        <AlertTitle>Platform health unavailable</AlertTitle>
+        <AlertTitle>Health check unavailable</AlertTitle>
         <AlertDescription>
           {healthQuery.error instanceof Error ? healthQuery.error.message : "No data."}
         </AlertDescription>
@@ -848,7 +841,7 @@ export function PlatformHealthPanel({ scope }: Readonly<{ scope: string | null }
     <div className="flex flex-col gap-4">
       <Panel tone="subtle">
         <p className="text-xs text-muted-foreground/60">
-          Evaluation worker
+          Alert checker
         </p>
         {runtimeView.kind === "unknown" ? (
           <p className="mt-2 text-sm">
@@ -880,11 +873,11 @@ export function PlatformHealthPanel({ scope }: Readonly<{ scope: string | null }
         <>
           <Panel tone="subtle">
             <p className="text-xs text-muted-foreground/60">
-              Required tasks
+              Needed jobs
             </p>
             {Object.keys(runtime.tasks ?? {}).length === 0 ? (
               <p className="mt-2 text-sm text-muted-foreground">
-                The worker did not report task state. Treat liveness as unknown rather than healthy.
+                The checker did not report its jobs. Treat it as not known to be working.
               </p>
             ) : (
               <ul className="mt-2 flex flex-col gap-2">
@@ -907,7 +900,7 @@ export function PlatformHealthPanel({ scope }: Readonly<{ scope: string | null }
 
           <Panel tone="subtle">
             <p className="text-xs text-muted-foreground/60">
-              Freshness counters
+              How recent the data is
             </p>
             <ul className="mt-2 flex flex-wrap gap-4 text-sm">
               {/* An absent counter is UNKNOWN, not zero: reporting 0 would
@@ -927,7 +920,7 @@ export function PlatformHealthPanel({ scope }: Readonly<{ scope: string | null }
               </li>
               {Object.entries(runtime.rejected_ticks ?? {}).map(([reason, count]) => (
                 <li key={reason}>
-                  rejected · {reason}: {count}
+                  not accepted · {plainWord(reason)}: {count}
                 </li>
               ))}
             </ul>
@@ -947,9 +940,9 @@ export function OperationsPage({ scope }: Readonly<{ scope: string | null }>) {
 
   const tabs = [
     ["channels", "Channels"],
-    ["tokens", "Worker tokens"],
-    ["producers", "External producers"],
-    ["health", "Platform health"],
+    ["tokens", "Access tokens"],
+    ["producers", "Data sources"],
+    ["health", "Health"],
   ] as const;
 
   return (
@@ -963,7 +956,7 @@ export function OperationsPage({ scope }: Readonly<{ scope: string | null }>) {
         </div>
       </div>
 
-      <div role="tablist" aria-label="Operations sections" className="flex flex-wrap gap-2">
+      <div role="tablist" aria-label="Sections" className="flex flex-wrap gap-2">
         {tabs.map(([value, label]) => (
           <button
             key={value}

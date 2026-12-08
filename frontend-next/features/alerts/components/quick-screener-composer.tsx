@@ -61,7 +61,7 @@ type Outcome =
 function generatedName(universeNames: string[], condition: string, topN: number): string {
   const scope = universeNames.filter(Boolean).join(", ");
   if (!scope) return "";
-  return `${scope} — ${condition} (top ${topN})`.slice(0, 120);
+  return `${scope}: ${condition} (top ${topN})`.slice(0, 120);
 }
 
 export function QuickScreenerComposer({ scope }: { scope: string | null }) {
@@ -214,7 +214,7 @@ export function QuickScreenerComposer({ scope }: { scope: string | null }) {
       {outcome?.kind === "activation-failed" ? (
         <Alert variant="destructive" role="alert">
           <AlertCircleIcon className="size-4" />
-          <AlertTitle>Saved as a draft — activation failed</AlertTitle>
+          <AlertTitle>Saved as a draft. Turning it on failed</AlertTitle>
           <AlertDescription className="flex flex-col gap-2">
             <span>{outcome.reason}</span>
             <Link className="underline" href={`/alerts/screeners/${outcome.workflowId}`}>

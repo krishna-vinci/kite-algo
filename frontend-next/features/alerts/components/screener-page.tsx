@@ -1,5 +1,6 @@
 "use client";
 
+import { plainWord } from "@/lib/format";
 import Link from "next/link";
 import { AlertCircleIcon, PlayIcon } from "lucide-react";
 import { useState } from "react";
@@ -86,7 +87,7 @@ function RunMembers({ runId, scope }: Readonly<{ runId: string; scope: string | 
     <Panel tone="subtle">
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-sm font-medium">Latest run</span>
-        <StatusBadge tone={runStatusTone(run.status)}>{run.status}</StatusBadge>
+        <StatusBadge tone={runStatusTone(run.status)}>{plainWord(run.status)}</StatusBadge>
         <span className="text-xs text-muted-foreground">{member_count} member rows</span>
       </div>
 
@@ -107,10 +108,10 @@ function RunMembers({ runId, scope }: Readonly<{ runId: string; scope: string | 
       {/* Coverage and data freshness are what make "complete" verifiable rather
           than asserted. */}
       {coverage ? (
-        <p className="mt-2 text-xs text-muted-foreground">Coverage — {coverage}</p>
+        <p className="mt-2 text-xs text-muted-foreground">Coverage: {coverage}</p>
       ) : null}
       {freshness ? (
-        <p className="mt-1 text-xs text-muted-foreground">Data freshness — {freshness}</p>
+        <p className="mt-1 text-xs text-muted-foreground">Data freshness: {freshness}</p>
       ) : null}
 
       <Table>
@@ -211,8 +212,7 @@ function AttachmentBaselines({
 
           {attachment.members.length === 0 ? (
             <p className="mt-3 text-sm text-muted-foreground">
-              No baseline rows yet — this attachment has never seen a complete run and will only
-              initialize on the next one.
+              No earlier results yet. This attachment has never seen a complete run and will start on the next one.
             </p>
           ) : (
             <Table className="mt-3">
@@ -292,7 +292,7 @@ export function ScreenerPage({
         <AlertTitle>{notFound ? "Screener not found" : "Could not load this screener"}</AlertTitle>
         <AlertDescription>
           {notFound
-            ? "This screener does not exist in the selected scope."
+            ? "This screener was not found for this account."
             : alertsErrorMessage(workflowQuery.error, "The request failed.")}
         </AlertDescription>
       </Alert>
@@ -354,7 +354,7 @@ export function ScreenerPage({
         {trigger.data?.status && trigger.data.status !== "already_finalized" ? (
           <span className="text-xs text-muted-foreground">
             Run {trigger.data.run_id ? trigger.data.run_id.slice(0, 8) : ""} accepted (
-            {trigger.data.status}).
+            {plainWord(trigger.data.status)}).
           </span>
         ) : null}
       </div>
@@ -477,7 +477,7 @@ export function ScreenerPage({
                     return (
                       <TableRow key={id}>
                         <TableCell>
-                          <StatusBadge tone={runStatusTone(run.status)}>{run.status}</StatusBadge>
+                          <StatusBadge tone={runStatusTone(run.status)}>{plainWord(run.status)}</StatusBadge>
                         </TableCell>
                         <TableCell className="text-sm text-muted-foreground">
                           {formatTimestamp(run.created_at ?? null) ?? "—"}
@@ -522,8 +522,7 @@ export function ScreenerPage({
           {/* Read from capabilities, not hard-coded: ties are broken by the
               server's ranker, so the UI must report what it actually does. */}
           <p className="text-xs text-muted-foreground">
-            Tie-break: {capabilitiesQuery.data?.capabilities.screener.tie_break ?? "…"} — equal
-            scores still have a stable order.
+            Tie-break: {capabilitiesQuery.data?.capabilities.screener.tie_break ?? "…"} Equal scores keep a steady order.
           </p>
         </div>
       ) : (

@@ -305,22 +305,12 @@ export type AdmissionPolicy = {
   strategy_id: string;
   account_id: string;
   allocation_inr: number | null;
-  per_instrument_notional_inr: number | null;
-  gross_notional_inr: number | null;
-  max_open_instruments: number | null;
-  admissions_per_window: number | null;
-  admission_window_seconds: number | null;
   daily_loss_budget_inr: number | null;
   updated_by: string;
 };
 
 export type AdmissionPolicyPayload = {
   allocation_inr?: number | null;
-  per_instrument_notional_inr?: number | null;
-  gross_notional_inr?: number | null;
-  max_open_instruments?: number | null;
-  admissions_per_window?: number | null;
-  admission_window_seconds?: number | null;
   daily_loss_budget_inr?: number | null;
 };
 
@@ -328,11 +318,6 @@ export type AdmissionPolicyPayload = {
 export type AdmissionEvidence = {
   account_id: string;
   allocation_inr: number | null;
-  per_instrument_notional_inr: number | null;
-  gross_notional_inr: number | null;
-  max_open_instruments: number | null;
-  admissions_per_window: number | null;
-  admission_window_seconds: number | null;
   daily_loss_budget_inr: number | null;
 };
 

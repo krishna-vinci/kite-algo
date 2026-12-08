@@ -104,7 +104,7 @@ function AddVersionForm({ strategyId, latest }: Readonly<{ strategyId: string; l
         </summary>
         <div className="mt-3 flex flex-col gap-4">
           <div className="grid gap-1.5">
-            <Label htmlFor="ver-schema">Settings it accepts (JSON Schema)</Label>
+            <Label htmlFor="ver-schema">Settings it accepts (JSON)</Label>
             <Textarea
               id="ver-schema"
               rows={8}
@@ -119,7 +119,7 @@ function AddVersionForm({ strategyId, latest }: Readonly<{ strategyId: string; l
             {(
               [
                 ["data", "Read market data"],
-                ["trade", "Ask to place trades"],
+                ["trade", "Place trades"],
                 ["notify", "Send you alerts"],
               ] as const
             ).map(([key, label]) => (
@@ -140,8 +140,7 @@ function AddVersionForm({ strategyId, latest }: Readonly<{ strategyId: string; l
           Save as a new version
         </Button>
         <p className="mt-2 text-sm text-muted-foreground">
-          Saved versions never change. To use this one, choose it in Schedule or Run now. Trading without asking
-          needs your approval again for a new version.
+          Saved versions never change. To use this one, choose it in Schedule or Run now. Trading by itself needs your permission again for a new version.
         </p>
       </div>
     </div>
@@ -172,7 +171,7 @@ function CodeTab({ strategyId, versions }: Readonly<{ strategyId: string; versio
                     {version.source}
                   </pre>
                   <p className="pb-3 font-mono text-xs break-all text-muted-foreground">
-                    Fingerprint {version.source_sha256}
+                    Code checksum {version.source_sha256}
                   </p>
                 </details>
               </li>
@@ -359,21 +358,27 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
     },
     {
       value: "limits",
-      label: "Money and approval",
+      label: "Money",
       content: (
         <HostedAuthorizationPanel strategy={strategy} versions={versions} options={optionsQuery.data} />
       ),
     },
-    ...(usesOptions
-      ? [{ value: "options", label: "Options trades", content: <HostedOptionsPanel strategyId={strategyId} /> }]
-      : []),
     {
-      value: "code",
-      label: "Code",
-      content: versionsQuery.isLoading ? (
-        <Skeleton className="h-64 w-full" />
-      ) : (
-        <CodeTab strategyId={strategyId} versions={versions} />
+      value: "advanced",
+      label: "Advanced",
+      content: (
+        <div className="flex flex-col gap-8">
+          {usesOptions ? (
+            <Section title="Options positions">
+              <HostedOptionsPanel strategyId={strategyId} />
+            </Section>
+          ) : null}
+          {versionsQuery.isLoading ? (
+            <Skeleton className="h-64 w-full" />
+          ) : (
+            <CodeTab strategyId={strategyId} versions={versions} />
+          )}
+        </div>
       ),
     },
   ];

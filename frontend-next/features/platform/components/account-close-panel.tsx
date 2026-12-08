@@ -142,7 +142,7 @@ export function AccountClosePanel({
     <Panel aria-labelledby="close-account-heading" className="space-y-4 p-3 sm:p-5">
       <h2 id="close-account-heading" className="text-lg font-semibold">Close account</h2>
       <p className="text-sm text-muted-foreground">
-        Review your open positions and orders in Kite. Closing the account also turns off new live trades.
+        Review your open positions and orders in Kite. Closing the account also turns off new real-money trades.
       </p>
       <Button
         variant="outline"
@@ -176,7 +176,7 @@ export function AccountClosePanel({
             <p className="text-muted-foreground">Holdings, orders on holdings, commodities and currency positions stay as they are.</p>
           </div>
           <div>
-            <h3 className="font-medium">Good Till Triggered orders (GTTs)</h3>
+            <h3 className="font-medium">Good Till Triggered orders (GTT)</h3>
             <p className="text-muted-foreground">{review.preview.gtt_warning}</p>
             {!!review.preview.gtts.length && (
               <ul className="mt-1 list-disc space-y-1 pl-5 text-muted-foreground">

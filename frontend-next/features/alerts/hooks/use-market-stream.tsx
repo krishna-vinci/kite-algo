@@ -109,39 +109,6 @@ export function useMarketQuote(key: string | null | undefined): {
   return { quote: stream.getQuote(key) ?? snapshot, status };
 }
 
-/** Live quotes for a bounded set of instruments (detail page member list). */
-export function useMarketQuotes(keys: string[]): Record<string, MarketQuote | undefined> {
-  const stream = useStream();
-  const joined = keys.join(",");
-  const [quotes, setQuotes] = useState<Record<string, MarketQuote | undefined>>({});
-
-  useEffect(() => {
-    const list = joined ? joined.split(",") : [];
-    const refresh = () => {
-      const next: Record<string, MarketQuote | undefined> = {};
-      for (const key of list) next[key] = stream.getQuote(key);
-      setQuotes(next);
-    };
-    const unregister = list.map((key) => stream.register(key));
-    const off = list.map((key) => stream.subscribeQuote(key, refresh));
-    const offStatus = stream.subscribeStatus(refresh);
-    return () => {
-      off.forEach((fn) => fn());
-      offStatus();
-      unregister.forEach((fn) => fn());
-    };
-  }, [stream, joined]);
-
-  return quotes;
-}
-
-export function useMarketStreamStatus(): StreamStatus {
-  const stream = useStream();
-  const [status, setStatus] = useState<StreamStatus>(() => stream.getStatus());
-  useEffect(() => stream.subscribeStatus(setStatus), [stream]);
-  return status;
-}
-
 /**
  * Register an instrument only while its element is visible.
  *

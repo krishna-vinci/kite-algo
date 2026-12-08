@@ -71,7 +71,7 @@ describe("describeAlertState", () => {
   it("does not claim an alert is watching before it has been evaluated", () => {
     const view = describeAlertState({ lifecycle: "active", quote: quote("LIVE"), lastEvaluatedAt: null });
     expect(view.state).toBe("waiting-first-crossing");
-    expect(view.hint).toContain("silent");
+    expect(view.hint).toContain("sends no message");
   });
 
   it("says watching only with a live feed and a real evaluation", () => {
@@ -105,8 +105,8 @@ describe("describeLastChecked", () => {
   });
 
   it("says nothing has been evaluated when there is nothing", () => {
-    expect(describeLastChecked(null, null)).toBe("not evaluated yet");
-    expect(describeLastChecked(undefined, undefined)).toBe("not evaluated yet");
+    expect(describeLastChecked(null, null)).toBe("not checked yet");
+    expect(describeLastChecked(undefined, undefined)).toBe("not checked yet");
   });
 });
 

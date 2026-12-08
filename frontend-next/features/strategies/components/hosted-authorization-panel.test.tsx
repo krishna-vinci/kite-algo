@@ -38,11 +38,6 @@ const POLICY: PolicySnapshot = {
   admission: {
     account_id: "kite:paper",
     allocation_inr: null,
-    per_instrument_notional_inr: null,
-    gross_notional_inr: null,
-    max_open_instruments: null,
-    admissions_per_window: null,
-    admission_window_seconds: null,
     daily_loss_budget_inr: null,
   },
   protection: { stale_exit_policy: "none", max_duration_s: 21600, progress_deadline_s: 600 },
@@ -131,11 +126,6 @@ beforeEach(() => {
     strategy_id: "s-1",
     account_id: "kite:paper",
     allocation_inr: 100000,
-    per_instrument_notional_inr: null,
-    gross_notional_inr: null,
-    max_open_instruments: null,
-    admissions_per_window: null,
-    admission_window_seconds: null,
     daily_loss_budget_inr: null,
     updated_by: "app:admin",
   });
@@ -220,7 +210,7 @@ describe("hosted authorization panel", () => {
 
   it("issues nothing merely because the page rendered", async () => {
     renderPanel();
-    await waitFor(() => expect(screen.getByText(/review trades first/i)).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText(/ask me each time/i)).toBeInTheDocument());
     expect(issueExecutionGrant).not.toHaveBeenCalled();
     expect(setAuthorizationMode).not.toHaveBeenCalled();
     expect(saveAdmissionPolicy).not.toHaveBeenCalled();
@@ -232,18 +222,18 @@ describe("hosted authorization panel", () => {
     await waitFor(() => expect(screen.getByTestId("grant-summary")).toBeInTheDocument());
 
     // Without limits the button refuses: the platform never invents capital.
-    await user.click(screen.getByRole("button", { name: /^approve$/i }));
-    expect(toast.error).toHaveBeenCalledWith(expect.stringMatching(/set your limits/i));
+    await user.click(screen.getByRole("button", { name: /^allow$/i }));
+    expect(toast.error).toHaveBeenCalledWith(expect.stringMatching(/set the money/i));
     expect(issueExecutionGrant).not.toHaveBeenCalled();
 
-    await user.type(screen.getByLabelText(/money it may use/i), "100000");
+    await user.type(screen.getByLabelText(/money for this strategy/i), "100000");
     await waitFor(() =>
-      expect(screen.getByTestId("grant-summary")).toHaveTextContent(/money it may use ₹1,00,000/),
+      expect(screen.getByTestId("grant-summary")).toHaveTextContent(/money for this strategy ₹1,00,000/),
     );
     expect(screen.getByTestId("grant-summary")).toHaveTextContent(/version 1 of opening range/);
-    expect(screen.getByTestId("grant-summary")).toHaveTextContent(/Paper account/);
+    expect(screen.getByTestId("grant-summary")).toHaveTextContent(/Practice/);
 
-    await user.click(screen.getByRole("button", { name: /^approve$/i }));
+    await user.click(screen.getByRole("button", { name: /^allow$/i }));
     await waitFor(() => expect(setAuthorizationMode).toHaveBeenCalled());
     await waitFor(() => expect(saveAdmissionPolicy).toHaveBeenCalledWith("s-1", { allocation_inr: 100000 }));
     await waitFor(() =>
@@ -297,20 +287,20 @@ describe("hosted authorization panel", () => {
       }),
     );
     renderPanel();
-    expect(await screen.findByText(/allowed to trade within these limits/i)).toBeInTheDocument();
+    expect(await screen.findByText(/allowed to trade by itself within/i)).toBeInTheDocument();
     expect(screen.getByText("₹1,00,000")).toBeInTheDocument();
     // Revocation is never described as cancelling an in-flight order.
     expect(screen.getByText(/does not cancel orders already at Kite/i)).toBeInTheDocument();
 
     const user = userEvent.setup();
     // Limits can be changed without stopping first; the saved numbers are the start.
-    expect(screen.queryByLabelText(/money it may use/i)).toBeNull();
-    await user.click(screen.getByRole("button", { name: /change limits/i }));
-    expect(screen.getByLabelText(/money it may use/i)).toBeInTheDocument();
+    expect(screen.queryByLabelText(/money for this strategy/i)).toBeNull();
+    await user.click(screen.getByRole("button", { name: /change money/i }));
+    expect(screen.getByLabelText(/money for this strategy/i)).toBeInTheDocument();
     expect(revokeExecutionGrant).not.toHaveBeenCalled();
 
-    await user.click(screen.getByRole("button", { name: /stop automatic trading/i }));
-    await user.click(screen.getByRole("button", { name: /stop automatic trading/i }));
+    await user.click(screen.getByRole("button", { name: /stop trading by itself/i }));
+    await user.click(screen.getByRole("button", { name: /stop trading by itself/i }));
     await waitFor(() =>
       expect(revokeExecutionGrant).toHaveBeenCalledWith("s-1", { grant_id: "g-1", reason: null }),
     );

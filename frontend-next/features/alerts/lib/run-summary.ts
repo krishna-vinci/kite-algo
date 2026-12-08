@@ -71,7 +71,7 @@ export function readScreenerRun(run: ScreenerRunLike): RunReading {
       const symbols = warming > 0 ? `${warming} symbol(s) still warming` : `${unavailable} symbol(s) without daily candles`;
       return {
         summary:
-          `No candle data to scan yet — ${symbols}. This is missing data, not a market result. ` +
+          `No candle data to scan yet: ${symbols}. This is missing data, not a market result. ` +
           "Fetch candle history, then run again.",
         dataLimited: true,
         ranked: false,

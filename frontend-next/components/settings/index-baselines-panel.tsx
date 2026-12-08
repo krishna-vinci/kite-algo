@@ -152,31 +152,31 @@ function IndexStatusCard({
   const refreshConst = useMutation({
     mutationFn: () => refreshConstituents([sourceList]),
     onSuccess: () => {
-      toast.success(`${label} constituents refreshed`);
+      toast.success(`${label} companies refreshed`);
       void queryClient.invalidateQueries({ queryKey: ["indexStatus", sourceList] });
       void queryClient.invalidateQueries({ queryKey: ["indexConstituents", sourceList] });
     },
-    onError: () => toast.error(`Failed to refresh ${label} constituents`),
+    onError: () => toast.error(`Could not refresh ${label} companies`),
   });
 
   const refreshLive = useMutation({
     mutationFn: () => refreshLiveMetrics(),
     onSuccess: () => {
-      toast.success(`Live metrics refreshed`);
+      toast.success(`Live numbers refreshed`);
       void queryClient.invalidateQueries({ queryKey: ["indexStatus", sourceList] });
       void queryClient.invalidateQueries({ queryKey: ["indexConstituents", sourceList] });
     },
-    onError: () => toast.error(`Failed to refresh live metrics`),
+    onError: () => toast.error(`Could not refresh live numbers`),
   });
 
   const reseedDefault = useMutation({
     mutationFn: () => seedDefaultBaseline(sourceList as "Nifty50" | "NiftyBank"),
     onSuccess: () => {
-      toast.success(`${label} default baseline seeded`);
+      toast.success(`${label} default weights restored`);
       void queryClient.invalidateQueries({ queryKey: ["indexStatus", sourceList] });
       void queryClient.invalidateQueries({ queryKey: ["indexConstituents", sourceList] });
     },
-    onError: () => toast.error(`Failed to reseed ${label} baseline`),
+    onError: () => toast.error(`Could not restore ${label} weights`),
   });
 
   const anyLoading = refreshConst.isPending || refreshLive.isPending || reseedDefault.isPending;
@@ -196,18 +196,18 @@ function IndexStatusCard({
       )}
 
       {statusQuery.isError && (
-        <p className="mt-3 text-xs text-rose-300">Failed to load status</p>
+        <p className="mt-3 text-xs text-rose-300">Could not load the status</p>
       )}
 
       {state && (
         <>
           <div className="mt-3 grid gap-2 sm:grid-cols-2">
-            <MetricSlot label="Constituent refresh" value={formatTs(state.last_constituent_refresh_at)} />
+            <MetricSlot label="Company list refresh" value={formatTs(state.last_constituent_refresh_at)} />
             {hasLiveRefresh && (
-              <MetricSlot label="Live refresh" value={formatTs(state.last_live_refresh_at)} />
+              <MetricSlot label="Live numbers refresh" value={formatTs(state.last_live_refresh_at)} />
             )}
             {state.pending_review_count > 0 && (
-              <MetricSlot label="Pending review" value={`${state.pending_review_count} symbols`} />
+              <MetricSlot label="Needs your review" value={`${state.pending_review_count} symbols`} />
             )}
           </div>
 
@@ -238,11 +238,11 @@ function IndexStatusCard({
 
       <div className="mt-4 flex flex-wrap gap-2">
         <ActionButton onClick={() => refreshConst.mutate()} loading={refreshConst.isPending} disabled={anyLoading}>
-          Refresh constituents
+          Refresh companies
         </ActionButton>
         {hasLiveRefresh && (
           <ActionButton onClick={() => refreshLive.mutate()} loading={refreshLive.isPending} disabled={anyLoading}>
-            Refresh live
+            Refresh live numbers
           </ActionButton>
         )}
         {hasBaseline && (
@@ -252,10 +252,10 @@ function IndexStatusCard({
               loading={reseedDefault.isPending}
               disabled={anyLoading}
             >
-              Reseed default
+              Restore default
             </ActionButton>
             <ActionButton onClick={onOpenEditor} variant="primary" disabled={anyLoading}>
-              Edit baseline
+              Edit weights
             </ActionButton>
           </>
         )}
@@ -374,12 +374,12 @@ function BaselineEditor({
         normalize_freefloat: true,
       }),
     onSuccess: () => {
-      toast.success(`${label} baseline saved`);
+      toast.success(`${label} weights saved`);
       void queryClient.invalidateQueries({ queryKey: ["indexStatus", sourceList] });
       void queryClient.invalidateQueries({ queryKey: ["indexConstituents", sourceList] });
       onClose();
     },
-    onError: () => toast.error(`Failed to save ${label} baseline`),
+    onError: () => toast.error(`Could not save ${label} baseline`),
   });
 
   const handleSave = useCallback(() => {
@@ -395,8 +395,8 @@ function BaselineEditor({
 
   return (
     <Panel
-      eyebrow={`${sourceList} baseline editor`}
-      title={`${label} — edit baseline weights`}
+      eyebrow={`${sourceList} weights editor`}
+      title={`${label}: edit weights`}
       action={
         <button
           type="button"
@@ -409,9 +409,7 @@ function BaselineEditor({
       }
     >
       <p className="mb-4 max-w-3xl text-xs leading-5 text-muted-foreground">
-        Baseline weights are normalized to total 100. They anchor live derived metrics (return attribution, points
-        contribution) against the index. Edit weights below to reflect the intended index composition. Saving will
-        POST entries and normalize free-float market cap proportionally.
+        Weights add up to 100. They are used to compare your results with the index. Change them below to match the index. When you save, they are scaled to add up to 100.
       </p>
 
       {/* Toolbar */}
@@ -420,9 +418,9 @@ function BaselineEditor({
           type="text"
           value={filterText}
           onChange={(e) => setFilterText(e.target.value)}
-          placeholder="Filter symbol / company / sector…"
+          placeholder="Filter by symbol, company or sector…"
           className="rounded-xl border border-border/60 bg-background/60 px-3 py-2 text-xs text-foreground placeholder:text-dim focus:border-primary/40 focus:outline-none"
-          aria-label="Filter constituents"
+          aria-label="Filter companies"
         />
         <label className="flex items-center gap-2 text-xs text-muted-foreground select-none cursor-pointer">
           <input
@@ -431,7 +429,7 @@ function BaselineEditor({
             onChange={(e) => setShowReviewOnly(e.target.checked)}
             className="accent-primary"
           />
-          Review only
+          Needs review only
         </label>
         <div className="ml-auto flex items-center gap-3">
           <span
@@ -441,7 +439,7 @@ function BaselineEditor({
           </span>
           {sumWarning && (
             <span className="text-xs text-amber-300/80">
-              ≠ 100 — will be normalized on save
+              Does not add up to 100. It will be scaled when you save
             </span>
           )}
         </div>
@@ -449,14 +447,14 @@ function BaselineEditor({
 
       {/* Table */}
       {constitQuery.isLoading ? (
-        <div className="flex h-32 items-center justify-center text-xs text-dim">Loading constituents…</div>
+        <div className="flex h-32 items-center justify-center text-xs text-dim">Loading companies…</div>
       ) : constitQuery.isError ? (
         <div className="flex h-32 items-center justify-center text-xs text-rose-300">
-          Failed to load constituents
+          Could not load companies
         </div>
       ) : rows.length === 0 ? (
         <div className="flex h-32 items-center justify-center text-xs text-dim">
-          No constituent data available
+          No company data available
         </div>
       ) : (
         <div className="overflow-auto rounded-lg border border-border/60">
@@ -467,8 +465,8 @@ function BaselineEditor({
                 <th className="px-3 py-2 font-medium">Symbol</th>
                 <th className="px-3 py-2 font-medium">Company</th>
                 <th className="px-3 py-2 font-medium">Sector</th>
-                <th className="px-3 py-2 font-medium text-right">Baseline wt</th>
-                <th className="px-3 py-2 font-medium text-right">Live wt</th>
+                <th className="px-3 py-2 font-medium text-right">Weight</th>
+                <th className="px-3 py-2 font-medium text-right">Live weight</th>
                 <th className="px-3 py-2 font-medium text-center">State</th>
                 <th className="px-3 py-2 font-medium text-right">Edit weight</th>
               </tr>
@@ -530,7 +528,7 @@ function BaselineEditor({
             loading={saveMutation.isPending}
             disabled={rows.length === 0}
           >
-            Save baseline
+            Save weights
           </ActionButton>
         </div>
       </div>
@@ -572,7 +570,7 @@ function Nifty500MembershipPanel() {
   return (
     <div className="space-y-2">
       <ActionButton onClick={handleExpand}>
-        {expanded ? "Collapse membership" : "View membership"}
+        {expanded ? "Hide the list" : "Show the list"}
       </ActionButton>
 
       {expanded && constitQuery.isLoading && (
@@ -580,7 +578,7 @@ function Nifty500MembershipPanel() {
       )}
 
       {expanded && constitQuery.isError && (
-        <p className="text-xs text-rose-300 pl-1">Failed to load membership</p>
+        <p className="text-xs text-rose-300 pl-1">Could not load the list</p>
       )}
 
       {expanded && constitQuery.data && (
@@ -625,13 +623,11 @@ export function IndexBaselinesPanel() {
     <Panel
       id="index-baselines"
       eyebrow="indices"
-      title="Index baselines"
+      title="Index lists"
       action={<StatusBadge tone="neutral">operator</StatusBadge>}
     >
       <p className="mb-4 max-w-3xl text-xs leading-5 text-muted-foreground">
-        Nifty 50 and Nifty Bank use normalized baseline weights (total = 100) for computing live derived
-        metrics like return attribution and points contribution. Monthly constituent refreshes update
-        membership; baseline weights should be reviewed after any change. Nifty 500 is membership-only.
+        Nifty 50 and Nifty Bank use weights that add up to 100 to compare your results with the index. Companies are refreshed monthly. Check the weights after any change. Nifty 500 is a list of companies only.
       </p>
 
       <div className="grid gap-4 lg:grid-cols-2 xl:grid-cols-3">

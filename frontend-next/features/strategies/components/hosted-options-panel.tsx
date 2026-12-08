@@ -42,15 +42,12 @@ import {
   useCancelPendingWork,
   useDeadSubmission,
   useFlattenStatus,
-  useHostedJobs,
-  useHostedStrategy,
   useOptionExitAssessment,
   useOptionRun,
   useOptionRunRepairAssessment,
   useOptionRuns,
   usePendingWork,
   useResolveDeadSubmission,
-  useStopHostedJob,
   useSubmitFlatten,
   useSubmitOptionExit,
   useSubmitOptionRunRepair,
@@ -73,8 +70,9 @@ import {
   optionLegStateTone,
   optionRunStatusLabel,
   optionRunStatusTone,
-  withRefusalCopy,
 } from "@/features/strategies/lib/format";
+import { refusalCode, withRefusalCopy } from "@/features/strategies/lib/request-text";
+import { plainWord } from "@/lib/format";
 import type {
   DeadSubmissionDisposition,
   DeadSubmissionEvidence,
@@ -83,7 +81,6 @@ import type {
   FlattenManifestItem,
   FlattenOperationResult,
   FlattenStopView,
-  HostedJobSummary,
   OptionExitAssessment,
   OptionRun,
   OptionRunLeg,
@@ -106,24 +103,23 @@ function ProtectionOwnerLine({ owner, optionRunId }: Readonly<{ owner: Protectio
   if (owner === null) {
     return (
       <p className="text-xs text-muted-foreground" data-testid={`protection-owner-none-${optionRunId}`}>
-        No protection owner.
+        Nothing is protecting this run.
       </p>
     );
   }
   if (!("owner_run_id" in owner)) {
     return (
       <Alert variant="destructive" data-testid={`protection-owner-unknown-${optionRunId}`}>
-        <AlertTitle>Protection ownership unreadable</AlertTitle>
+        <AlertTitle>Cannot tell what protects this run</AlertTitle>
         <AlertDescription>
-          The platform could not read who owns this run&apos;s protection. New exposure is blocked until it
-          can.
+          The app could not read what protects this run. New buying is paused until it can.
         </AlertDescription>
       </Alert>
     );
   }
   return (
     <p className="text-xs text-muted-foreground" data-testid={`protection-owner-info-${optionRunId}`}>
-      Protection owner: <span className="font-mono">{owner.owner_run_id.slice(0, 8)}…</span> · epoch{" "}
+      Protected by: <span className="font-mono">{owner.owner_run_id.slice(0, 8)}…</span> ·{" "}
       {owner.owner_epoch} · {owner.action_state} · policy{" "}
       <span className="font-mono">{owner.policy_version.slice(0, 8)}…</span>
     </p>
@@ -142,12 +138,12 @@ function OptionLegsTable({ legs }: Readonly<{ legs: OptionRunLeg[] }>) {
     <Table>
       <TableHeader>
         <TableRow>
-          <TableHead>Tradingsymbol</TableHead>
+          <TableHead>Symbol</TableHead>
           <TableHead>Side</TableHead>
-          <TableHead>Role</TableHead>
-          <TableHead>Ratio</TableHead>
-          <TableHead>Target qty</TableHead>
-          <TableHead>Own open qty</TableHead>
+          <TableHead>Part</TableHead>
+          <TableHead>Size</TableHead>
+          <TableHead>Wanted</TableHead>
+          <TableHead>Held</TableHead>
           <TableHead>State</TableHead>
         </TableRow>
       </TableHeader>
@@ -208,9 +204,9 @@ function OptionRunDetailSection({
   return (
     <div className="flex flex-col gap-4">
       <div>
-        <h4 className="text-sm font-medium">Edges timeline</h4>
+        <h4 className="text-sm font-medium">What happened</h4>
         {detail.edges.length === 0 ? (
-          <p className="mt-1 text-xs text-muted-foreground">No edges recorded yet.</p>
+          <p className="mt-1 text-xs text-muted-foreground">Nothing recorded yet.</p>
         ) : (
           <ul className="mt-1 flex flex-col gap-1 text-xs">
             {detail.edges.map((edge, index) => (
@@ -224,10 +220,10 @@ function OptionRunDetailSection({
         )}
       </div>
       <div>
-        <h4 className="text-sm font-medium">Frozen policies</h4>
+        <h4 className="text-sm font-medium">Rules for this run</h4>
         <dl className="mt-1 grid gap-2 text-xs sm:grid-cols-3">
           <div>
-            <dt className="text-muted-foreground">Protection policy</dt>
+            <dt className="text-muted-foreground">Protection</dt>
             <dd>{detail.frozen.protection_policy ? JSON.stringify(detail.frozen.protection_policy) : "not declared"}</dd>
           </div>
           <div>
@@ -241,16 +237,19 @@ function OptionRunDetailSection({
         </dl>
       </div>
       <div>
-        <h4 className="text-sm font-medium">Refusals</h4>
+        <h4 className="text-sm font-medium">Orders not placed</h4>
         {detail.refusals.length === 0 ? (
-          <p className="mt-1 text-xs text-muted-foreground">No refusals recorded for this run.</p>
+          <p className="mt-1 text-xs text-muted-foreground">No orders were refused for this run.</p>
         ) : (
           <ul className="mt-1 flex flex-col gap-1 text-xs">
             {detail.refusals.map((refusal) => (
               <li key={refusal.request_id}>
-                <span className="font-mono">{refusal.refusal_code}</span> —{" "}
                 {withRefusalCopy(refusal.refusal_code)}
                 <span className="ml-1 text-muted-foreground">({formatTimestamp(refusal.at)})</span>
+                <details className="inline-block align-top">
+                  <summary className="ml-2 cursor-pointer text-muted-foreground">Details</summary>
+                  <span className="font-mono">{refusalCode(refusal.refusal_code)}</span>
+                </details>
               </li>
             ))}
           </ul>
@@ -266,7 +265,7 @@ function OptionRunDetailSection({
             </p>
           ) : (
             <p className="mt-1 text-xs text-muted-foreground">
-              not available{detail.greeks.reason ? ` (${detail.greeks.reason})` : ""}
+              not available
             </p>
           )}
         </div>
@@ -274,11 +273,11 @@ function OptionRunDetailSection({
           <h4 className="text-sm font-medium">P&amp;L</h4>
           {detail.pnl.available ? (
             <p className="mt-1 text-xs">
-              premium {detail.pnl.premium} · mtm {detail.pnl.mtm}
+              premium {detail.pnl.premium} · open profit or loss {detail.pnl.mtm}
             </p>
           ) : (
             <p className="mt-1 text-xs text-muted-foreground">
-              not available{detail.pnl.reason ? ` (${detail.pnl.reason})` : ""}
+              not available
             </p>
           )}
         </div>
@@ -295,7 +294,7 @@ function DeadSubmissionEvidencePanel({ evidence }: Readonly<{ evidence: DeadSubm
   return (
     <dl className="grid gap-2 text-xs sm:grid-cols-2">
       <div>
-        <dt className="text-muted-foreground">Trail state</dt>
+        <dt className="text-muted-foreground">Trailing stop</dt>
         <dd>{evidence.trail_state}</dd>
       </div>
       <div>
@@ -303,8 +302,8 @@ function DeadSubmissionEvidencePanel({ evidence }: Readonly<{ evidence: DeadSubm
         <dd>{evidence.source}</dd>
       </div>
       <div>
-        <dt className="text-muted-foreground">Platform status</dt>
-        <dd>{evidence.status}</dd>
+        <dt className="text-muted-foreground">Status</dt>
+        <dd>{plainWord(evidence.status)}</dd>
       </div>
       <div>
         <dt className="text-muted-foreground">Filled quantity</dt>
@@ -360,7 +359,7 @@ export function ResolveDeadSubmissionDialog({
         disposition,
         reason: reason.trim(),
       });
-      toast.success("Disposition recorded. Takeover/repair can proceed once this settles.");
+      toast.success("Saved. You can now fix or close this run.");
       onOpenChange(false);
       reset();
     } catch (error) {
@@ -380,17 +379,16 @@ export function ResolveDeadSubmissionDialog({
     >
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>Resolve unanswered step</DialogTitle>
+          <DialogTitle>Mark an unknown order</DialogTitle>
           <DialogDescription>
-            This records what the platform can already prove about one unanswered submission. It does not
-            send any order. You can only choose from the platform&apos;s own allowed outcomes below.
+            This records what you found in Kite for one order whose result is not known. It does not send any order. Choose from the outcomes below.
           </DialogDescription>
         </DialogHeader>
         {evidenceQuery.isLoading ? (
           <Skeleton className="h-24 w-full rounded-md" />
         ) : evidenceQuery.isError || !evidence ? (
           <Alert variant="destructive">
-            <AlertTitle>Could not load this step&apos;s evidence</AlertTitle>
+            <AlertTitle>Could not load this order&apos;s details</AlertTitle>
             <AlertDescription>{hostedErrorMessage(evidenceQuery.error)}</AlertDescription>
           </Alert>
         ) : (
@@ -398,12 +396,12 @@ export function ResolveDeadSubmissionDialog({
             <DeadSubmissionEvidencePanel evidence={evidence} />
             {evidence.allowed_dispositions.length === 0 ? (
               <p className="text-xs text-muted-foreground">
-                The platform does not offer any disposition for this step yet.
+                There is nothing to choose for this order yet.
               </p>
             ) : (
               <div className="flex flex-col gap-2">
-                <p className="text-xs font-medium">Choose the outcome the platform allows:</p>
-                <div className="flex flex-wrap gap-2" role="radiogroup" aria-label="Allowed disposition">
+                <p className="text-xs font-medium">Choose what happened to it:</p>
+                <div className="flex flex-wrap gap-2" role="radiogroup" aria-label="What happened">
                   {evidence.allowed_dispositions.map((option) => (
                     <Button
                       key={option}
@@ -443,7 +441,7 @@ export function ResolveDeadSubmissionDialog({
             data-testid="dead-submission-confirm"
           >
             {mutation.isPending ? <Loader2Icon className="size-3 animate-spin" aria-hidden /> : null}
-            Confirm disposition
+            Save
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -474,7 +472,7 @@ function OptionRunRepairPanel({
     try {
       await mutation.mutateAsync({ action: confirmAction, evidence_digest: assessment.evidence_digest });
       toast.success(
-        confirmAction === "close_flat" ? "Run closed (flat)." : "Residual close submitted.",
+        confirmAction === "close_flat" ? "Run closed." : "Closing order sent.",
       );
       setConfirmAction(null);
     } catch (error) {
@@ -486,19 +484,19 @@ function OptionRunRepairPanel({
 
   return (
     <div className="flex flex-col gap-3 rounded-lg border p-3">
-      <h4 className="text-sm font-medium">Repair</h4>
+      <h4 className="text-sm font-medium">Fix this run</h4>
       {assessmentQuery.isLoading ? (
         <Skeleton className="h-16 w-full rounded-md" />
       ) : assessmentQuery.isError || !assessment ? (
         <Alert variant="destructive">
-          <AlertTitle>Could not load the repair assessment</AlertTitle>
+          <AlertTitle>Could not check this run</AlertTitle>
           <AlertDescription>{hostedErrorMessage(assessmentQuery.error)}</AlertDescription>
         </Alert>
       ) : (
         <>
           <p className="text-xs text-muted-foreground" data-testid={`option-repair-state-${optionRunId}`}>
-            State: <span className="font-medium text-foreground">{assessment.state}</span>
-            {assessment.reason_code ? ` — ${withRefusalCopy(assessment.reason_code)}` : ""}
+            State: <span className="font-medium text-foreground">{plainWord(assessment.state).toLowerCase()}</span>
+            {assessment.reason_code ? `. ${withRefusalCopy(assessment.reason_code)}` : ""}
           </p>
           {assessment.reasons.length > 0 ? (
             <ul className="list-disc pl-5 text-xs text-muted-foreground">
@@ -511,8 +509,8 @@ function OptionRunRepairPanel({
             <Table>
               <TableHeader>
                 <TableRow>
-                  <TableHead>Tradingsymbol</TableHead>
-                  <TableHead>Transaction</TableHead>
+                  <TableHead>Symbol</TableHead>
+                  <TableHead>Buy or sell</TableHead>
                   <TableHead>Qty</TableHead>
                   <TableHead>Product</TableHead>
                 </TableRow>
@@ -536,7 +534,7 @@ function OptionRunRepairPanel({
                 onClick={() => setConfirmAction("close_flat")}
                 disabled={mutation.isPending}
               >
-                Close (flat)
+                Mark as closed
               </Button>
             ) : null}
             {assessment.state === "residual" ? (
@@ -545,12 +543,12 @@ function OptionRunRepairPanel({
                 onClick={() => setConfirmAction("close_residual")}
                 disabled={mutation.isPending}
               >
-                Close residual
+                Close what is left
               </Button>
             ) : null}
             {assessment.state === "ambiguous" || assessment.state === "not_repairable" ? (
               <p className="text-xs text-muted-foreground">
-                No repair action is available while this run&apos;s state is {assessment.state}.
+                No repair action is available while this run&apos;s state is {plainWord(assessment.state).toLowerCase()}.
               </p>
             ) : null}
           </div>
@@ -559,12 +557,9 @@ function OptionRunRepairPanel({
               className="flex flex-col gap-2 border-t pt-3"
               data-testid={`option-resolve-dead-submission-${optionRunId}`}
             >
-              <h5 className="text-xs font-medium">Unanswered step{unresolvedSteps.length > 1 ? "s" : ""}</h5>
+              <h5 className="text-xs font-medium">{unresolvedSteps.length > 1 ? "Orders with unknown results" : "Order with unknown result"}</h5>
               <p className="text-xs text-muted-foreground">
-                This run is ambiguous because a step of its adjust may still be submitting. If the platform
-                can prove a step below is actually dead — never reached the broker, or already terminal —
-                resolving it lets takeover/repair proceed. It does not send any order, and it cannot be typed
-                in: only the platform&apos;s own allowed outcomes are offered.
+                This run may still have an order in progress. If an order below never reached Kite, or is already finished there, mark it so you can fix or close this run. This does not send any order.
               </p>
               <div className="flex flex-col gap-2">
                 {unresolvedSteps.map((step) => (
@@ -583,7 +578,7 @@ function OptionRunRepairPanel({
                       onClick={() => setResolveStep({ planId: step.plan_id, stepNo: step.step_no })}
                       data-testid={`option-resolve-dead-submission-trigger-${step.plan_id}-${step.step_no}`}
                     >
-                      Resolve unanswered step
+                      Mark an unknown order
                     </Button>
                   </div>
                 ))}
@@ -617,12 +612,12 @@ function OptionRunRepairPanel({
         <DialogContent>
           <DialogHeader>
             <DialogTitle>
-              {confirmAction === "close_flat" ? "Close this run as flat?" : "Submit the residual close?"}
+              {confirmAction === "close_flat" ? "Mark this run as closed?" : "Send the closing order?"}
             </DialogTitle>
             <DialogDescription>
               {confirmAction === "close_flat"
-                ? "This run's own confirmed fills show nothing open. Confirming records the run as closed; no orders are sent."
-                : "This sends exactly the closing orders below through the platform's governed exit."}
+                ? "Its fills show nothing left open. Confirming marks the run as closed. No orders are sent."
+                : "This sends the closing orders listed below."}
             </DialogDescription>
           </DialogHeader>
           {confirmAction === "close_residual" && assessment ? (
@@ -664,14 +659,14 @@ function exitBlocked(assessment: OptionExitAssessment): boolean {
 
 function OptionExitClosePlanTable({ legs }: Readonly<{ legs: OptionExitAssessment["close_plan"] }>) {
   if (legs.length === 0) {
-    return <p className="text-xs text-muted-foreground">This run&apos;s own fills show nothing left to close.</p>;
+    return <p className="text-xs text-muted-foreground">Its fills show nothing left to close.</p>;
   }
   return (
     <Table>
       <TableHeader>
         <TableRow>
-          <TableHead>Tradingsymbol</TableHead>
-          <TableHead>Transaction</TableHead>
+          <TableHead>Symbol</TableHead>
+          <TableHead>Buy or sell</TableHead>
           <TableHead>Qty</TableHead>
           <TableHead>Product</TableHead>
         </TableRow>
@@ -722,13 +717,13 @@ function OptionRunExitPanel({
       const result = await mutation.mutateAsync({ evidence_digest: evidenceDigest, reason: "owner_exit" });
       if (result.status === "complete") {
         setStage("complete");
-        toast.success("Run exited.");
+        toast.success("Run closed.");
       } else if (result.status === "accepted") {
         setStage("accepted");
-        toast.success("Stage submitted. This run stays open until every stage completes.");
+        toast.success("Sent. This run stays open until every step is done.");
       } else {
         setStage(null);
-        setActionError(result.refusal ? withRefusalCopy(result.refusal) : "The platform blocked this exit.");
+        setActionError(result.refusal ? withRefusalCopy(result.refusal) : "This exit could not be sent.");
       }
     } catch (error) {
       setStage(null);
@@ -753,10 +748,9 @@ function OptionRunExitPanel({
 
   return (
     <div className="flex flex-col gap-3 rounded-lg border p-3">
-      <h4 className="text-sm font-medium">Exit structure</h4>
+      <h4 className="text-sm font-medium">Close this options position</h4>
       <p className="text-xs text-muted-foreground">
-        Governed exit of this run&apos;s own confirmed fills. Shorts close first; hedges are released only
-        after every short in this run is proven closed — a run may need more than one stage to fully exit.
+        Sold options are bought back first. The protective options are sold only after that, so it can take more than one step.
       </p>
       <Button
         size="sm"
@@ -764,7 +758,7 @@ function OptionRunExitPanel({
         onClick={() => setOpen(true)}
         data-testid={`option-exit-structure-trigger-${optionRunId}`}
       >
-        Exit structure
+        Close this options position
       </Button>
       <Dialog
         open={open}
@@ -775,36 +769,35 @@ function OptionRunExitPanel({
       >
         <DialogContent className="sm:max-w-2xl">
           <DialogHeader>
-            <DialogTitle>Exit this option run?</DialogTitle>
+            <DialogTitle>Close this options position?</DialogTitle>
             <DialogDescription>
-              This sends the platform&apos;s own governed exit for this run&apos;s confirmed fills — never a
-              freshly built order list. Hedges stay in place until every short is proven closed.
+              This sends real orders to Kite. Sold options are bought back first. The protective options stay until then.
             </DialogDescription>
           </DialogHeader>
           {assessmentQuery.isLoading ? (
             <Skeleton className="h-24 w-full rounded-md" />
           ) : assessmentQuery.isError || !assessment ? (
             <Alert variant="destructive">
-              <AlertTitle>Could not load the exit assessment</AlertTitle>
+              <AlertTitle>Could not check whether this can be closed</AlertTitle>
               <AlertDescription>{hostedErrorMessage(assessmentQuery.error)}</AlertDescription>
             </Alert>
           ) : (
             <>
               {assessment.protective_stage_state !== "resolved" ? (
                 <Alert variant="destructive" data-testid="option-exit-structure-protective-unresolved">
-                  <AlertTitle>Protective exit unresolved</AlertTitle>
+                  <AlertTitle>Protective exit not finished</AlertTitle>
                   <AlertDescription>{withRefusalCopy("OPTION_PROTECTIVE_EXIT_UNRESOLVED")}</AlertDescription>
                 </Alert>
               ) : null}
               {assessment.adjust_owner_state !== "finished" ? (
                 <Alert variant="destructive" data-testid="option-exit-structure-adjust-in-flight">
-                  <AlertTitle>Adjustment in flight</AlertTitle>
+                  <AlertTitle>Change in progress</AlertTitle>
                   <AlertDescription>{withRefusalCopy("OPTION_RUN_ADJUST_IN_FLIGHT")}</AlertDescription>
                 </Alert>
               ) : null}
               {assessment.state === "ambiguous" ? (
                 <Alert variant="destructive" data-testid="option-exit-structure-ambiguous">
-                  <AlertTitle>Evidence ambiguous</AlertTitle>
+                  <AlertTitle>Cannot tell what is held</AlertTitle>
                   <AlertDescription>{withRefusalCopy("OPTION_RUN_EVIDENCE_AMBIGUOUS")}</AlertDescription>
                 </Alert>
               ) : null}
@@ -819,28 +812,27 @@ function OptionRunExitPanel({
                 </ul>
               ) : null}
               <div>
-                <h5 className="text-xs font-medium">This stage&apos;s close plan (shorts first)</h5>
+                <h5 className="text-xs font-medium">Orders for this step (sold options first)</h5>
                 <OptionExitClosePlanTable legs={assessment.close_plan} />
               </div>
               <p className="text-xs text-muted-foreground">
-                This is a multi-stage exit: hedges in this run are released only once every short is proven
-                closed by confirmed fills. Confirming submits exactly this stage — not the whole exit.
+                This closes in steps. Confirming sends only this step, not the whole exit.
               </p>
               {stage === "accepted" ? (
                 <Alert data-testid="option-exit-structure-stage-message">
-                  <AlertTitle>Stage submitted</AlertTitle>
+                  <AlertTitle>Step sent</AlertTitle>
                   <AlertDescription>
-                    This run stays open until every stage completes.
+                    This run stays open until every step is done.
                     {canContinue
-                      ? " The next stage is now releasable."
-                      : " Waiting for the next stage to become releasable."}
+                      ? " The next step is ready."
+                      : " Waiting before the next step is ready."}
                   </AlertDescription>
                 </Alert>
               ) : null}
               {stage === "complete" ? (
                 <Alert data-testid="option-exit-structure-complete-message">
-                  <AlertTitle>Run exited</AlertTitle>
-                  <AlertDescription>This run&apos;s own fills are flat and it is now exited.</AlertDescription>
+                  <AlertTitle>Run closed</AlertTitle>
+                  <AlertDescription>Its fills show nothing left. It is closed.</AlertDescription>
                 </Alert>
               ) : null}
             </>
@@ -857,7 +849,7 @@ function OptionRunExitPanel({
             {stage === "accepted" ? (
               <Button onClick={continueExit} disabled={!canContinue || mutation.isPending} data-testid="option-exit-structure-continue">
                 {mutation.isPending ? <Loader2Icon className="size-3 animate-spin" aria-hidden /> : null}
-                Continue exit
+                Continue closing
               </Button>
             ) : (
               <Button
@@ -866,7 +858,7 @@ function OptionRunExitPanel({
                 data-testid="option-exit-structure-confirm"
               >
                 {mutation.isPending ? <Loader2Icon className="size-3 animate-spin" aria-hidden /> : null}
-                Confirm exit
+                Confirm
               </Button>
             )}
           </DialogFooter>
@@ -922,17 +914,15 @@ function OptionRunCard({
       <CardContent className="flex flex-col gap-3">
         {run.protective_exit_unresolved ? (
           <Alert variant="destructive" data-testid={`option-run-protective-warning-${run.option_run_id}`}>
-            <AlertTitle>Protective exit unresolved</AlertTitle>
+            <AlertTitle>Protective exit not finished</AlertTitle>
             <AlertDescription>
-              This run&apos;s protective exit has not resolved. Treat this run&apos;s risk as unmanaged
-              until it does.
+              This run&apos;s protective exit is not finished. Treat it as unprotected until it is.
             </AlertDescription>
           </Alert>
         ) : null}
         {run.coverage === "unknown" ? (
           <p className="text-xs text-amber-600 dark:text-amber-400">
-            This run&apos;s own leg coverage could not be fully verified — the legs below may be
-            incomplete.
+            The app could not check every part of this run, so the list below may be incomplete.
           </p>
         ) : null}
         <ProtectionOwnerLine owner={run.protection_owner} optionRunId={run.option_run_id} />
@@ -961,9 +951,8 @@ function OptionRunsCoverageWarning({ coverageReason }: Readonly<{ coverageReason
       <AlertTitle>This list may be incomplete</AlertTitle>
       <AlertDescription>
         <span>
-          The platform could not prove it read every option run for this strategy
-          {coverageReason ? ` (${coverageReason})` : ""}. An empty or short list here is NOT proof that
-          no structures are open — retry, or check the server, before assuming there is nothing left.
+          The app could not read every options position for this strategy
+          {coverageReason ? ` (${coverageReason})` : ""}. A short or empty list does not mean nothing is open. Try again, or check Kite.
         </span>
       </AlertDescription>
     </Alert>
@@ -971,7 +960,7 @@ function OptionRunsCoverageWarning({ coverageReason }: Readonly<{ coverageReason
 }
 
 // ---------------------------------------------------------------------------
-// Cancel pending work (B2.6b §1)
+// Cancel waiting orders (B2.6b §1)
 // ---------------------------------------------------------------------------
 
 function PendingWorkPreviewTable({ items }: Readonly<{ items: PendingWorkItem[] }>) {
@@ -980,21 +969,21 @@ function PendingWorkPreviewTable({ items }: Readonly<{ items: PendingWorkItem[] 
   return (
     <div className="flex flex-col gap-4">
       <p className="text-xs text-muted-foreground">
-        Protective (hedge) orders and exit/reduction orders are never cancelled by this action.
+        Protective orders and orders that close a position are never cancelled here.
       </p>
       <div>
-        <h5 className="text-xs font-medium">Eligible to cancel ({eligible.length})</h5>
+        <h5 className="text-xs font-medium">Can be cancelled ({eligible.length})</h5>
         {eligible.length === 0 ? (
           <p className="mt-1 text-xs text-muted-foreground">
-            No pending entry work currently qualifies for cancellation.
+            No waiting buy orders can be cancelled.
           </p>
         ) : (
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>Plan / step</TableHead>
-                <TableHead>Order id</TableHead>
-                <TableHead>Remaining qty</TableHead>
+                <TableHead>Order</TableHead>
+                <TableHead>Kite order id</TableHead>
+                <TableHead>Left</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -1012,16 +1001,16 @@ function PendingWorkPreviewTable({ items }: Readonly<{ items: PendingWorkItem[] 
         )}
       </div>
       <div>
-        <h5 className="text-xs font-medium">Not cancellable ({ineligible.length})</h5>
+        <h5 className="text-xs font-medium">Cannot be cancelled ({ineligible.length})</h5>
         {ineligible.length === 0 ? (
-          <p className="mt-1 text-xs text-muted-foreground">Every candidate qualifies.</p>
+          <p className="mt-1 text-xs text-muted-foreground">All of them can be cancelled.</p>
         ) : (
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>Plan / step</TableHead>
-                <TableHead>Order id</TableHead>
-                <TableHead>Remaining qty</TableHead>
+                <TableHead>Order</TableHead>
+                <TableHead>Kite order id</TableHead>
+                <TableHead>Left</TableHead>
                 <TableHead>Reason</TableHead>
               </TableRow>
             </TableHeader>
@@ -1034,7 +1023,7 @@ function PendingWorkPreviewTable({ items }: Readonly<{ items: PendingWorkItem[] 
                   <TableCell className="font-mono text-xs">{item.order_id ?? "—"}</TableCell>
                   <TableCell className="text-sm">{item.remaining_quantity ?? "—"}</TableCell>
                   <TableCell className="text-xs text-muted-foreground">
-                    {item.reason_code ? withRefusalCopy(item.reason_code) : "Not eligible."}
+                    {item.reason_code ? withRefusalCopy(item.reason_code) : "Cannot be cancelled."}
                   </TableCell>
                 </TableRow>
               ))}
@@ -1064,7 +1053,7 @@ export function CancelPendingWorkControl({ strategyId }: Readonly<{ strategyId: 
     setPromptRefresh(false);
     try {
       await mutation.mutateAsync({ evidence_digest: preview.evidence_digest, reason: "owner_cancel" });
-      toast.success("Cancellation submitted for the eligible pending work.");
+      toast.success("Cancel sent for the waiting orders.");
       setOpen(false);
     } catch (error) {
       setActionError(hostedErrorMessage(error));
@@ -1082,7 +1071,7 @@ export function CancelPendingWorkControl({ strategyId }: Readonly<{ strategyId: 
         onClick={() => setOpen(true)}
         data-testid="option-control-cancel-pending"
       >
-        Cancel pending work
+        Cancel waiting orders
       </Button>
       <Dialog
         open={open}
@@ -1096,27 +1085,25 @@ export function CancelPendingWorkControl({ strategyId }: Readonly<{ strategyId: 
       >
         <DialogContent className="sm:max-w-2xl">
           <DialogHeader>
-            <DialogTitle>Cancel pending work</DialogTitle>
+            <DialogTitle>Cancel waiting orders</DialogTitle>
             <DialogDescription>
-              Cancels only pending, exposure-increasing entry orders this strategy owns. Protective (hedge)
-              orders and exit/reduction orders are never cancelled by this action.
+              Cancels only the buy orders this strategy has waiting. Protective orders and orders that close a position are never cancelled here.
             </DialogDescription>
           </DialogHeader>
           {previewQuery.isLoading ? (
             <Skeleton className="h-24 w-full rounded-md" />
           ) : previewQuery.isError || !preview ? (
             <Alert variant="destructive">
-              <AlertTitle>Could not load the preview</AlertTitle>
+              <AlertTitle>Could not load the list</AlertTitle>
               <AlertDescription>{hostedErrorMessage(previewQuery.error)}</AlertDescription>
             </Alert>
           ) : (
             <>
               {coverageUnknown ? (
                 <Alert variant="destructive" data-testid="pending-work-coverage-warning">
-                  <AlertTitle>Coverage unknown</AlertTitle>
+                  <AlertTitle>Cannot tell if the list is complete</AlertTitle>
                   <AlertDescription>
-                    The platform could not prove it read every candidate, so cancellation stays disabled
-                    until it can.
+                    The app could not read every order, so cancelling is off until it can.
                   </AlertDescription>
                 </Alert>
               ) : null}
@@ -1133,13 +1120,13 @@ export function CancelPendingWorkControl({ strategyId }: Readonly<{ strategyId: 
                   onClick={() => void previewQuery.refetch()}
                   data-testid="cancel-pending-refresh"
                 >
-                  Refresh preview
+                  Refresh the list
                 </Button>
               ) : null}
             </div>
           ) : null}
           {!coverageUnknown && preview && eligibleCount === 0 ? (
-            <p className="text-xs text-muted-foreground">Nothing eligible to cancel right now.</p>
+            <p className="text-xs text-muted-foreground">Nothing to cancel right now.</p>
           ) : null}
           <DialogFooter>
             <Button variant="outline" onClick={() => setOpen(false)}>
@@ -1147,7 +1134,7 @@ export function CancelPendingWorkControl({ strategyId }: Readonly<{ strategyId: 
             </Button>
             <Button onClick={confirmCancel} disabled={confirmDisabled} data-testid="cancel-pending-confirm">
               {mutation.isPending ? <Loader2Icon className="size-3 animate-spin" aria-hidden /> : null}
-              Confirm cancel
+              Confirm
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -1165,20 +1152,20 @@ function blockedItemGuidance(item: FlattenManifestItem): ReactNode {
   if (item.kind === "option_exit") {
     return (
       <span className="text-foreground">
-        Open this run&apos;s <span className="font-medium">Details</span>, then use its own{" "}
-        <span className="font-medium">Exit structure</span> (or resolve its unanswered step) below.
+        Open this run&apos;s <span className="font-medium">Details</span>, then use{" "}
+        <span className="font-medium">Close this options position</span> (or mark its unknown order) below.
       </span>
     );
   }
   if (item.kind === "cancel_pending") {
     return (
       <span className="text-foreground">
-        Review this candidate through <span className="font-medium">Cancel pending work</span> above.
+        Review this order through <span className="font-medium">Cancel waiting orders</span> above.
       </span>
     );
   }
   if (item.kind === "nonoption_reduction") {
-    return <span className="text-foreground">Check the reason above before retrying flatten.</span>;
+    return <span className="text-foreground">Check the reason above before selling everything again.</span>;
   }
   return null;
 }
@@ -1192,9 +1179,9 @@ function FlattenManifestTable({ items }: Readonly<{ items: FlattenManifestItem[]
       <TableHeader>
         <TableRow>
           <TableHead>Item</TableHead>
-          <TableHead>Kind</TableHead>
+          <TableHead>Type</TableHead>
           <TableHead>State</TableHead>
-          <TableHead>Quantity left and reason</TableHead>
+          <TableHead>Left, and why</TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>
@@ -1256,11 +1243,11 @@ function FlattenStopSummary({ stop }: Readonly<{ stop: FlattenStopView | null | 
   if (!stop) return null;
   return (
     <p className="text-xs text-muted-foreground" data-testid="flatten-stop-state">
-      Strategy stop:{" "}
+      Strategy stopped:{" "}
       <span className="font-medium text-foreground">{stop.requested ? "requested" : "not requested"}</span> ·
-      state {stop.state}
-      {stop.jobs.length > 0 ? ` · ${stop.jobs.length} job(s)` : ""}
-      {stop.reason ? ` · ${stop.reason}` : ""}
+      {plainWord(stop.state).toLowerCase()}
+      {stop.jobs.length > 0 ? ` · ${stop.jobs.length} run(s)` : ""}
+      {stop.reason ? ` · ${plainWord(stop.reason)}` : ""}
     </p>
   );
 }
@@ -1275,7 +1262,7 @@ function FlattenDoneConditionsList({
   if (entries.length === 0) return null;
   return (
     <div className="flex flex-col gap-1" data-testid="flatten-done-conditions">
-      <h5 className="text-xs font-medium">Finished when</h5>
+      <h5 className="text-xs font-medium">Done when</h5>
       <ul className="flex flex-col gap-0.5 text-xs">
         {entries.map(([key, met]) => (
           <li key={key} className="flex items-center gap-2">
@@ -1291,7 +1278,7 @@ function FlattenDoneConditionsList({
       </ul>
       {missing.length > 0 ? (
         <p className="text-xs text-muted-foreground" data-testid="flatten-missing">
-          Still needed: {missing.map((key) => flattenDoneConditionLabel(key)).join(", ")}
+          Still to do: {missing.map((key) => flattenDoneConditionLabel(key)).join(", ")}
         </p>
       ) : null}
     </div>
@@ -1370,7 +1357,7 @@ export function FlattenControl({
         onClick={() => setOpen(true)}
         data-testid="option-control-flatten"
       >
-        Close everything it holds
+        Sell everything it holds
       </Button>
       <Dialog
         open={open}
@@ -1381,7 +1368,7 @@ export function FlattenControl({
       >
         <DialogContent className="sm:max-w-2xl">
           <DialogHeader>
-            <DialogTitle>Close everything this strategy holds?</DialogTitle>
+            <DialogTitle>Sell everything this strategy holds?</DialogTitle>
             <DialogDescription>
               {live ? (
                 <span className="font-medium text-live">This sends real orders to Kite. </span>
@@ -1426,8 +1413,7 @@ export function FlattenControl({
           {!result || result.status === "blocked" ? (
             result && result.status === "blocked" ? (
               <p className="text-xs text-muted-foreground">
-                It stopped at the items above. Fix what each one says, then continue. What is already
-                closed stays closed.
+                It stopped at the items above. Fix what each one says, then continue. What is already closed stays closed.
               </p>
             ) : (
               <div className="flex flex-col gap-2">
@@ -1439,7 +1425,7 @@ export function FlattenControl({
                   .
                 </p>
                 <Input
-                  aria-label="Type the strategy name to confirm flatten"
+                  aria-label="Type the strategy name to confirm"
                   placeholder={nameLoaded ? strategyName : ""}
                   value={confirmText}
                   onChange={(event) => setConfirmText(event.target.value)}
@@ -1460,7 +1446,7 @@ export function FlattenControl({
               </p>
               {unresolvedSteps.length > 0 ? (
                 <div>
-                  <p className="text-xs font-medium">Steps to resolve:</p>
+                  <p className="text-xs font-medium">Orders to check:</p>
                   <ul className="list-disc pl-5 text-xs">
                     {unresolvedSteps.map((step) => (
                       <li key={`${step.plan_id}-${step.step_no}`} className="font-mono">
@@ -1472,7 +1458,7 @@ export function FlattenControl({
               ) : null}
               {protectiveStages.length > 0 ? (
                 <div data-testid="flatten-protective-stages">
-                  <p className="text-xs font-medium">Protective stages still open:</p>
+                  <p className="text-xs font-medium">Protective orders still open:</p>
                   <ul className="list-disc pl-5 text-xs">
                     {protectiveStages.map((stage, index) => (
                       <li key={index} className="font-mono break-all">
@@ -1512,7 +1498,7 @@ export function FlattenControl({
                 data-testid="flatten-confirm"
               >
                 {mutation.isPending ? <Loader2Icon className="size-3 animate-spin" aria-hidden /> : null}
-                Close everything
+                Sell everything
               </Button>
             ) : null}
           </DialogFooter>
@@ -1523,140 +1509,21 @@ export function FlattenControl({
 }
 
 // ---------------------------------------------------------------------------
-// Four controls
-// ---------------------------------------------------------------------------
-
-function ControlCard({
-  title,
-  description,
-  children,
-}: Readonly<{ title: string; description: string; children: ReactNode }>) {
-  return (
-    <div className="flex flex-col gap-2 rounded-lg border p-3">
-      <h4 className="text-sm font-medium">{title}</h4>
-      <p className="text-xs text-muted-foreground">{description}</p>
-      {children}
-    </div>
-  );
-}
-
-export function OptionsControls({
-  strategyId,
-  strategyName,
-  jobs,
-}: Readonly<{ strategyId: string; strategyName: string; jobs: HostedJobSummary[] }>) {
-  // Stop evaluator uses the existing per-attempt job stop
-  // (`POST /{strategy_id}/jobs/{job_id}/stop`); its own note is explicit that
-  // it "does not cancel orders or flatten" — exactly the "stop evaluator"
-  // semantics asked for here. Cancel pending work (B2.6b §1) is wired below.
-  // Exit structure (B2.6b S2) is wired per option run — see
-  // `OptionRunExitPanel` on each run's expanded card — because it acts on
-  // exactly one run's own fills at a time. This top-level card stays purely
-  // informational rather than acting on a run it cannot itself pick. Flatten
-  // (B2.6b S3) is wired below through `FlattenControl`.
-  const activeJob = jobs.find((job) =>
-    ["queued", "starting", "running", "fencing"].includes(job.status),
-  );
-  const stopMutation = useStopHostedJob(strategyId, activeJob?.job_id ?? "");
-  const [confirmStop, setConfirmStop] = useState(false);
-
-  async function confirmStopEvaluator() {
-    if (!activeJob) return;
-    try {
-      await stopMutation.mutateAsync({ attempt: activeJob.attempt });
-      toast.success(
-        "Stop requested. No new evaluations will start; holdings and protection stay as they are.",
-      );
-      setConfirmStop(false);
-    } catch (error) {
-      toast.error(hostedErrorMessage(error));
-    }
-  }
-
-  return (
-    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-      <ControlCard title="Stop evaluator" description="No new evaluations; holdings and protection stay.">
-        <Button
-          size="sm"
-          variant="outline"
-          onClick={() => setConfirmStop(true)}
-          disabled={!activeJob || stopMutation.isPending}
-          data-testid="option-control-stop-evaluator"
-        >
-          Stop evaluator
-        </Button>
-        {!activeJob ? <p className="text-xs text-muted-foreground">No active attempt to stop.</p> : null}
-      </ControlCard>
-      <ControlCard
-        title="Cancel pending work"
-        description="Cancels pending entries only; never protective or exit orders."
-      >
-        <CancelPendingWorkControl strategyId={strategyId} />
-      </ControlCard>
-      <ControlCard
-        title="Exit structure"
-        description="Exits one option run's structure at a time — never every run at once."
-      >
-        <p className="text-xs text-muted-foreground" data-testid="option-control-exit-structure">
-          Open a run&apos;s <span className="font-medium text-foreground">Details</span> below, then use its
-          own <span className="font-medium text-foreground">Exit structure</span> control. Each run exits
-          separately, so hedges are never released across runs.
-        </p>
-      </ControlCard>
-      <ControlCard
-        title="Close everything"
-        description="Stops the strategy, then closes only what it holds. The rest of your account is not touched."
-      >
-        <FlattenControl strategyId={strategyId} strategyName={strategyName} />
-      </ControlCard>
-      <Dialog open={confirmStop} onOpenChange={setConfirmStop}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Stop the evaluator?</DialogTitle>
-            <DialogDescription>
-              This stops attempt #{activeJob?.attempt} from starting new evaluations. It does not cancel
-              orders, exit any structure, or touch protection — those stay exactly as they are.
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setConfirmStop(false)}>
-              Cancel
-            </Button>
-            <Button onClick={confirmStopEvaluator} disabled={stopMutation.isPending}>
-              {stopMutation.isPending ? <Loader2Icon className="size-3 animate-spin" aria-hidden /> : null}
-              Confirm stop
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-    </div>
-  );
-}
-
-// ---------------------------------------------------------------------------
 // Top-level panel
 // ---------------------------------------------------------------------------
 
 export function HostedOptionsPanel({ strategyId }: Readonly<{ strategyId: string }>) {
   const runsQuery = useOptionRuns(strategyId);
-  const jobsQuery = useHostedJobs(strategyId);
-  const strategyQuery = useHostedStrategy(strategyId);
   const runs = runsQuery.data?.runs ?? [];
-  const jobs = jobsQuery.data?.jobs ?? [];
   const coverage = runsQuery.data?.coverage;
 
   return (
     <div className="flex flex-col gap-6">
-      <OptionsControls
-        strategyId={strategyId}
-        strategyName={strategyQuery.data?.name ?? ""}
-        jobs={jobs}
-      />
       {runsQuery.isLoading ? (
         <Skeleton className="h-24 w-full rounded-md" />
       ) : runsQuery.isError ? (
         <Alert variant="destructive">
-          <AlertTitle>Could not load option runs</AlertTitle>
+          <AlertTitle>Could not load options positions</AlertTitle>
           <AlertDescription>{hostedErrorMessage(runsQuery.error)}</AlertDescription>
         </Alert>
       ) : (
@@ -1665,7 +1532,7 @@ export function HostedOptionsPanel({ strategyId }: Readonly<{ strategyId: string
             <OptionRunsCoverageWarning coverageReason={runsQuery.data?.coverage_reason ?? ""} />
           ) : null}
           {runs.length === 0 && coverage !== "unknown" ? (
-            <p className="text-sm text-muted-foreground">No option runs for this strategy.</p>
+            <p className="text-sm text-muted-foreground">No options positions for this strategy.</p>
           ) : null}
           {runs.length > 0 ? (
             <div className="flex flex-col gap-4">

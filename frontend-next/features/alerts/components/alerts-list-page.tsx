@@ -459,10 +459,9 @@ function AlertsListPageInner() {
       {fellBack ? (
         <Alert>
           <AlertCircleIcon />
-          <AlertTitle>Scope not authorized</AlertTitle>
+          <AlertTitle>Account not available</AlertTitle>
           <AlertDescription>
-            The requested scope is not in your authorized list. Showing the default scope
-            instead; the server would have rejected it.
+            That account is not available. Showing your default account instead.
           </AlertDescription>
         </Alert>
       ) : null}
@@ -523,13 +522,13 @@ function AlertsListPageInner() {
           <AlertCircleIcon />
           <AlertTitle>Could not load alerts</AlertTitle>
           <AlertDescription>
-            {alertsErrorMessage(scopesErrorValue, "The scopes request failed.")}
+            {alertsErrorMessage(scopesErrorValue, "Could not load accounts.")}
           </AlertDescription>
         </Alert>
       ) : workflowsQuery.error ? (
         <Alert variant="destructive">
           <AlertCircleIcon />
-          <AlertTitle>Failed to load alerts</AlertTitle>
+          <AlertTitle>Could not load alerts</AlertTitle>
           <AlertDescription>
             {alertsErrorMessage(workflowsQuery.error, "Unknown error")}
           </AlertDescription>

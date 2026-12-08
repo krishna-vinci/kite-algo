@@ -21,18 +21,18 @@ const DEFAULT_ACCOUNT_SCOPE = "kite:paper-a";
 const MODE_OPTIONS = [
   {
     value: "paper",
-    label: "Paper",
-    description: "Simulated execution without broker order placement.",
+    label: "Practice",
+    description: "Practice orders only. Nothing reaches Kite.",
   },
   {
     value: "dry_run",
-    label: "Dry run",
-    description: "Validate order intents and risk flows without live execution.",
+    label: "Test only",
+    description: "Checks orders without sending them.",
   },
   {
     value: "live",
-    label: "Live",
-    description: "Allow real broker-backed runs for the resolved Kite account scope.",
+    label: "Real money",
+    description: "Allows real orders in your Kite account.",
   },
 ] as const;
 
@@ -40,49 +40,53 @@ const ACTION_OPTIONS = [
   {
     value: "heartbeat",
     label: "Heartbeat",
-    description: "Worker health pings and telemetry updates.",
+    description: "Tell the app the program is still running.",
   },
   {
     value: "runs:create",
     label: "Create runs",
-    description: "Create new strategy runs.",
+    description: "Start new runs.",
   },
   {
     value: "runs:read",
     label: "Read runs",
-    description: "Read run state, orders, trades, funds, and P&L.",
+    description: "Read a run's orders, trades, cash and profit.",
   },
   {
     value: "intents:submit",
-    label: "Submit intents",
-    description: "Submit order/basket intents for the run.",
+    label: "Place orders",
+    description: "Ask the app to place orders for a run.",
   },
   {
     value: "risk:update",
     label: "Update risk",
-    description: "Patch risk and protection values.",
+    description: "Change stop-loss and protection values.",
   },
   {
     value: "runs:exit",
     label: "Exit runs",
-    description: "Request backend-managed exits.",
+    description: "Ask the app to close a run's positions.",
   },
   {
     value: "funds:read",
-    label: "Read funds",
-    description: "Read account and run funds snapshots.",
+    label: "Read cash",
+    description: "Read your cash and each run's cash.",
   },
   {
     value: "market:read",
     label: "Read market",
-    description: "Read symbols, quotes, candles, snapshots, and options market data.",
+    description: "Read share lists, prices, candles and option prices.",
   },
   {
     value: "market:stream",
     label: "Stream market",
-    description: "Stream worker market ticks/candles.",
+    description: "Receive live prices as they change.",
   },
 ] as const;
+
+function modeLabel(mode: string): string {
+  return MODE_OPTIONS.find((item) => item.value === mode)?.label ?? mode;
+}
 
 function isPaperScope(value: string | null | undefined): boolean {
   const normalized = String(value || "").trim().toLowerCase();
@@ -100,9 +104,9 @@ function isPaperScope(value: string | null | undefined): boolean {
 
 function describeTokenScope(token: AlgoWorkerToken): string {
   const scope = token.accountScope?.trim() || "";
-  if (!scope) return "Any paper scope";
+  if (!scope) return "Any practice account";
   if (token.allowedModes.includes("live") && !isPaperScope(scope)) {
-    return `Live ${scope} + any paper scope`;
+    return `Real money ${scope} + any practice account`;
   }
   return scope;
 }
@@ -212,18 +216,18 @@ function TokenRow({
       <div className="min-w-0">
         <div className="flex flex-wrap items-center gap-2">
           <p className="truncate text-sm font-semibold text-foreground">{token.name}</p>
-          <StatusBadge tone={statusTone}>{token.status}</StatusBadge>
+          <StatusBadge tone={statusTone}>{token.status === "active" ? "Active" : token.status === "revoked" ? "Turned off" : token.status}</StatusBadge>
         </div>
         <div className="mt-2 grid gap-2 text-xs text-muted-foreground sm:grid-cols-2 xl:grid-cols-4">
           <span className="min-w-0 truncate font-mono">{token.tokenId}</span>
-          <span>Scope: {describeTokenScope(token)}</span>
+          <span>Account: {describeTokenScope(token)}</span>
           <span>Last used: {formatDate(token.lastUsedAt)}</span>
           <span>Expires: {formatDate(token.expiresAt)}</span>
         </div>
         <div className="mt-2 flex flex-wrap gap-1.5">
           {token.allowedModes.map((mode) => (
             <span key={mode} className="rounded-lg border border-border/60 px-2 py-0.5 text-xs text-muted-foreground">
-              {mode}
+              {modeLabel(mode)}
             </span>
           ))}
           {token.allowedTemplates.length > 0 ? (
@@ -246,7 +250,7 @@ function TokenRow({
           onClick={() => onRevoke(token.tokenId)}
           disabled={token.status !== "active" || revoking}
         >
-          Revoke
+          Turn off
         </IconButton>
       </div>
     </div>
@@ -304,11 +308,11 @@ function WorkerQuickGuide({ token }: { token: CreatedAlgoWorkerToken | null }) {
       <div className="rounded-xl border border-border/70 bg-background/45 p-3">
         <div className="mb-3 flex items-center gap-2">
           <Terminal aria-hidden size={15} className="text-primary" />
-          <p className="text-xs font-semibold text-muted-foreground">Create run</p>
+          <p className="text-xs font-semibold text-muted-foreground">Start a run</p>
         </div>
         {token?.allowedModes.includes("live") && token.accountScope && !isPaperScope(token.accountScope) ? (
           <p className="mb-3 text-xs leading-5 text-muted-foreground">
-            This token is live-bound to <span className="font-mono text-primary">{token.accountScope}</span>, but it can still create paper or dry-run runs with <span className="font-mono text-primary">account_scope: &quot;{DEFAULT_ACCOUNT_SCOPE}&quot;</span> when those modes are enabled.
+            This token is for real money on <span className="font-mono text-primary">{token.accountScope}</span>but it can still start practice or test runs with <span className="font-mono text-primary">account_scope: &quot;{DEFAULT_ACCOUNT_SCOPE}&quot;</span> when those are allowed.
           </p>
         ) : null}
         <CodeBlock value={createRunSnippet} />
@@ -316,14 +320,14 @@ function WorkerQuickGuide({ token }: { token: CreatedAlgoWorkerToken | null }) {
       <div className="rounded-xl border border-border/70 bg-background/45 p-3">
         <div className="mb-3 flex items-center gap-2">
           <ShieldCheck aria-hidden size={15} className="text-primary" />
-          <p className="text-xs font-semibold text-muted-foreground">Submit intent</p>
+          <p className="text-xs font-semibold text-muted-foreground">Place an order</p>
         </div>
         <CodeBlock value={orderSnippet} />
       </div>
       <div className="rounded-xl border border-border/70 bg-background/45 p-3">
         <div className="mb-3 flex items-center gap-2">
           <RefreshCw aria-hidden size={15} className="text-primary" />
-          <p className="text-xs font-semibold text-muted-foreground">Patch risk</p>
+          <p className="text-xs font-semibold text-muted-foreground">Change stop-loss</p>
         </div>
         <CodeBlock value={riskSnippet} />
       </div>
@@ -333,7 +337,7 @@ function WorkerQuickGuide({ token }: { token: CreatedAlgoWorkerToken | null }) {
 
 export function AlgoWorkerAccessPanel() {
   const queryClient = useQueryClient();
-  const [name, setName] = useState("paper-worker");
+  const [name, setName] = useState("my-program");
   const [accountScope, setAccountScope] = useState(DEFAULT_ACCOUNT_SCOPE);
   const [manualLiveAccountScope, setManualLiveAccountScope] = useState("");
   const [templatesText, setTemplatesText] = useState("");
@@ -364,7 +368,7 @@ export function AlgoWorkerAccessPanel() {
   const createMutation = useMutation({
     mutationFn: () =>
       createAlgoWorkerToken({
-        name: name.trim() || "paper-worker",
+        name: name.trim() || "my-program",
         accountScope: effectiveAccountScope,
         allowedModes: selectedModes,
         allowedActions: selectedActions,
@@ -373,7 +377,7 @@ export function AlgoWorkerAccessPanel() {
     onSuccess: (token) => {
       setCreatedToken(token);
       queryClient.invalidateQueries({ queryKey: TOKEN_QUERY_KEY });
-      toast.success("Worker token created");
+      toast.success("Access token created");
     },
     onError: (error: unknown) => {
       const detail =
@@ -381,7 +385,7 @@ export function AlgoWorkerAccessPanel() {
           ? error.message
           : typeof error === "string"
             ? error
-            : "Could not create worker token";
+            : "Could not create the access token";
       toast.error(detail);
     },
   });
@@ -390,7 +394,7 @@ export function AlgoWorkerAccessPanel() {
     mutationFn: revokeAlgoWorkerToken,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: TOKEN_QUERY_KEY });
-      toast.success("Worker token revoked");
+      toast.success("Access token turned off");
     },
     onError: (error: unknown) => {
       const detail =
@@ -398,7 +402,7 @@ export function AlgoWorkerAccessPanel() {
           ? error.message
           : typeof error === "string"
             ? error
-            : "Could not revoke worker token";
+            : "Could not turn off the access token";
       toast.error(detail);
     },
   });
@@ -409,15 +413,15 @@ export function AlgoWorkerAccessPanel() {
   return (
     <Panel
       id="algo-worker-access"
-      eyebrow="automation"
-      title="Algo worker access"
+      eyebrow="outside programs"
+      title="Access for outside programs"
       action={<StatusBadge tone={activeCount > 0 ? "positive" : "neutral"}>{activeCount} active</StatusBadge>}
     >
       <div className="grid gap-4 xl:grid-cols-[minmax(0,0.85fr)_minmax(0,1.15fr)]">
         <div className="rounded-xl border border-border/70 bg-background/45 p-4">
           <div className="flex items-center gap-2">
             <KeyRound aria-hidden size={16} className="text-primary" />
-            <p className="text-sm font-semibold text-foreground">New worker token</p>
+            <p className="text-sm font-semibold text-foreground">New access token</p>
           </div>
           <div className="mt-4 grid gap-3">
             <label className="grid gap-1.5 text-xs text-muted-foreground">
@@ -429,7 +433,7 @@ export function AlgoWorkerAccessPanel() {
               />
             </label>
             <label className="grid gap-1.5 text-xs text-muted-foreground">
-              Account scope
+              Account
               <input
                 value={liveModeEnabled ? (brokerUserId ? resolvedLiveAccountScope : manualLiveAccountScope) : accountScope}
                 onChange={(event) => {
@@ -445,12 +449,12 @@ export function AlgoWorkerAccessPanel() {
               />
               {liveModeEnabled ? (
                 <span className="text-xs leading-4 text-dim">
-                  Live worker tokens are bound to a Kite broker user id for live runs. Current profile: {brokerUserId ? <span className="font-mono text-primary">{brokerUserId}</span> : "not available"}. When auto-resolve is unavailable, enter the broker user id manually. The same token can still create paper or dry-run runs on scopes like <span className="font-mono text-primary">{DEFAULT_ACCOUNT_SCOPE}</span> when those modes are enabled.
+                  Real-money tokens are tied to your Kite user id. Current profile: {brokerUserId ? <span className="font-mono text-primary">{brokerUserId}</span> : "not available"}. If it cannot be found, enter your Kite user id. The same token can still start practice or test runs on accounts like <span className="font-mono text-primary">{DEFAULT_ACCOUNT_SCOPE}</span> when those are allowed.
                 </span>
               ) : null}
             </label>
             <label className="grid gap-1.5 text-xs text-muted-foreground">
-              Template allow-list
+              Allowed strategy names
               <input
                 value={templatesText}
                 onChange={(event) => setTemplatesText(event.target.value)}
@@ -459,7 +463,7 @@ export function AlgoWorkerAccessPanel() {
               />
             </label>
             <div className="rounded-xl border border-border/70 bg-background/50 p-3">
-              <p className="text-xs font-semibold text-muted-foreground">Execution modes</p>
+              <p className="text-xs font-semibold text-muted-foreground">What it may do</p>
               <div className="mt-2 grid gap-2 md:grid-cols-3">
                 {MODE_OPTIONS.map((mode) => (
                   <label key={mode.value} className="flex items-start gap-2 rounded-lg border border-border/70 bg-background/35 px-2.5 py-2 text-xs text-foreground/80">
@@ -481,12 +485,12 @@ export function AlgoWorkerAccessPanel() {
                   </label>
                 ))}
               </div>
-              {selectedModes.length === 0 ? <p className="mt-2 text-xs text-amber-200">Select at least one execution mode.</p> : null}
+              {selectedModes.length === 0 ? <p className="mt-2 text-xs text-amber-200">Choose at least one.</p> : null}
             </div>
 
             <div className="rounded-xl border border-border/70 bg-background/50 p-3">
               <div className="flex items-center justify-between gap-2">
-                <p className="text-xs font-semibold text-muted-foreground">Worker capabilities</p>
+                <p className="text-xs font-semibold text-muted-foreground">Allowed actions</p>
                 <button
                   type="button"
                   className="rounded-lg border border-border/70 px-2 py-1 text-xs font-semibold text-muted-foreground transition-colors hover:border-primary/30 hover:text-foreground"
@@ -514,7 +518,7 @@ export function AlgoWorkerAccessPanel() {
                   </label>
                 ))}
               </div>
-              {selectedActions.length === 0 ? <p className="mt-2 text-xs text-amber-200">Select at least one worker capability.</p> : null}
+              {selectedActions.length === 0 ? <p className="mt-2 text-xs text-amber-200">Choose at least one action.</p> : null}
             </div>
 
             {liveModeEnabled ? (
@@ -522,9 +526,9 @@ export function AlgoWorkerAccessPanel() {
                 <div className="flex items-start gap-2">
                   <AlertTriangle aria-hidden size={15} className="mt-0.5 shrink-0" />
                   <div>
-                    <p className="font-semibold text-amber-100">Live worker tokens can place real broker orders.</p>
+                    <p className="font-semibold text-amber-100">Real-money tokens can place real orders.</p>
                     <p className="mt-1 text-amber-100/80">
-                      Keep this token only on trusted worker machines. The worker must still set <span className="font-mono">KITE_ALGO_ENABLE_LIVE=1</span> and create runs with required live metadata. If paper or dry-run mode is also enabled, this same token can be reused without generating another token.
+                      Keep this token only on computers you trust. The program must still set <span className="font-mono">KITE_ALGO_ENABLE_LIVE=1</span> If practice or test is also allowed, the same token works for those too.
                     </p>
                   </div>
                 </div>
@@ -536,23 +540,23 @@ export function AlgoWorkerAccessPanel() {
                     disabled={!resolvedLiveAccountScope}
                     className="mt-1 h-4 w-4 rounded border-amber-200/60"
                   />
-                  <span>I understand this token can place live orders for {resolvedLiveAccountScope || "the resolved Kite account"}.</span>
+                  <span>I understand this token can place real orders for {resolvedLiveAccountScope || "your Kite account"}.</span>
                 </label>
                 {kiteProfileQuery.isPending ? (
-                  <p className="mt-2 text-amber-100/80">Loading Kite profile. If it does not resolve, you can enter the broker user id manually.</p>
+                  <p className="mt-2 text-amber-100/80">Loading your Kite profile. If it does not load, enter your Kite user id.</p>
                 ) : null}
                 {kiteProfileQuery.isError ? (
-                  <p className="mt-2 text-amber-100/80">Could not load Kite profile. Login to Kite and refresh, or enter the Kite broker user id manually.</p>
+                  <p className="mt-2 text-amber-100/80">Could not load your Kite profile. Log in to Kite and refresh, or enter your Kite user id.</p>
                 ) : null}
                 {!brokerUserId && !kiteProfileQuery.isPending ? (
-                  <p className="mt-2 text-amber-100/80">Enter a Kite broker user id such as <span className="font-mono">AB1234</span>. We will bind the token to <span className="font-mono">{resolvedLiveAccountScope || "kite:YOUR_BROKER_USER_ID"}</span>.</p>
+                  <p className="mt-2 text-amber-100/80">Enter your Kite user id, such as <span className="font-mono">AB1234</span>. The token will be tied to <span className="font-mono">{resolvedLiveAccountScope || "kite:YOUR_BROKER_USER_ID"}</span>.</p>
                 ) : null}
               </div>
             ) : null}
 
             <div className="rounded-xl border border-border/70 bg-background/40 p-3 text-xs leading-5 text-muted-foreground">
               <p>
-                <span className="font-semibold text-foreground/80">Options SDK note:</span> <span className="font-mono text-primary">market:read</span> and <span className="font-mono text-primary">runs:read</span> are required for option market snapshots and run-state reads via <span className="font-mono text-primary">/api/algo-workers/worker/options/*</span>.
+                <span className="font-semibold text-foreground/80">Note for options:</span> <span className="font-mono text-primary">market:read</span> and <span className="font-mono text-primary">runs:read</span> are needed to read option prices and run state through <span className="font-mono text-primary">/api/algo-workers/worker/options/*</span>.
               </p>
             </div>
             <IconButton
@@ -560,28 +564,28 @@ export function AlgoWorkerAccessPanel() {
               variant="primary"
               onClick={() => {
                 if (invalidSelection) {
-                  toast.error("Select at least one execution mode and worker capability");
+                  toast.error("Choose at least one thing it may do and one action");
                   return;
                 }
                 if (liveModeEnabled && !resolvedLiveAccountScope) {
-                  toast.error("Login to Kite or enter a Kite broker user id before creating a live token");
+                  toast.error("Log in to Kite or enter your Kite user id before creating a real-money token");
                   return;
                 }
                 createMutation.mutate();
               }}
               disabled={createMutation.isPending || liveTokenBlocked || invalidSelection}
             >
-              {liveModeEnabled ? (selectedModes.includes("paper") ? "Generate paper + live token" : "Generate live-only token") : "Generate"}
+              {liveModeEnabled ? (selectedModes.includes("paper") ? "Generate practice + real-money token" : "Generate real-money-only token") : "Generate"}
             </IconButton>
           </div>
 
           {createdToken ? (
             <div className="mt-4 rounded-xl border border-primary/30 bg-primary/10 p-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="text-xs font-semibold text-primary">Token shown once</p>
+                <p className="text-xs font-semibold text-primary">Shown only once</p>
                 <IconButton
                   icon={<Copy aria-hidden size={14} />}
-                  onClick={() => copyText(createdToken.token, "Worker token")}
+                  onClick={() => copyText(createdToken.token, "Access token")}
                 >
                   Copy
                 </IconButton>
@@ -597,7 +601,7 @@ export function AlgoWorkerAccessPanel() {
 
         <div className="space-y-3">
           <div className="flex items-center justify-between gap-2">
-            <p className="text-xs font-semibold text-muted-foreground">Issued tokens</p>
+            <p className="text-xs font-semibold text-muted-foreground">Tokens you made</p>
             <IconButton
               icon={<RefreshCw aria-hidden size={14} />}
               onClick={() => tokensQuery.refetch()}
@@ -607,12 +611,12 @@ export function AlgoWorkerAccessPanel() {
             </IconButton>
           </div>
           {tokensQuery.isLoading ? (
-            <div className="rounded-xl border border-border/70 bg-background/45 p-4 text-sm text-muted-foreground">Loading worker tokens...</div>
+            <div className="rounded-xl border border-border/70 bg-background/45 p-4 text-sm text-muted-foreground">Loading access tokens…</div>
           ) : tokensQuery.isError ? (
-            <div className="rounded-xl border border-rose-400/30 bg-rose-400/10 p-4 text-sm text-rose-300">Could not load worker tokens.</div>
+            <div className="rounded-xl border border-rose-400/30 bg-rose-400/10 p-4 text-sm text-rose-300">Could not load access tokens.</div>
           ) : sortedTokens.length === 0 ? (
             <div className="rounded-xl border border-dashed border-border/70 bg-background/40 p-4 text-sm text-muted-foreground">
-              No worker tokens yet. Generate one for paper, dry-run, or a combined paper + dry-run + live worker.
+              No access tokens yet. Generate one for practice, test, or all of them together.
             </div>
           ) : (
             sortedTokens.map((token) => (
@@ -630,12 +634,12 @@ export function AlgoWorkerAccessPanel() {
       <div className="mt-4 rounded-xl border border-border/70 bg-background/35 p-4">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div>
-            <p className="text-sm font-semibold text-foreground">Worker usage contract</p>
+            <p className="text-sm font-semibold text-foreground">How an outside program uses it</p>
             <p className="mt-1 text-xs leading-5 text-muted-foreground">
-              Set <span className="font-mono text-primary">API_BASE</span>, send the bearer token, create one strategy run, submit idempotent intents, patch risk only through the run, and close the run when the strategy exits. A live-bound token can still be reused for paper or dry-run runs when those modes are enabled.
+              Set <span className="font-mono text-primary">API_BASE</span>, send the token, start one run, place orders through that run, change stop-loss only through the run, and close the run when the strategy ends. A real-money token can also be used for practice or test runs when those are allowed.
             </p>
           </div>
-          <StatusBadge tone="warning">multi-mode v1</StatusBadge>
+          
         </div>
         <WorkerQuickGuide token={createdToken} />
       </div>

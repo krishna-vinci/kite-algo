@@ -81,7 +81,7 @@ describe("describeSuppression", () => {
 
 describe("deliveryStatusLabel", () => {
   it("calls 'delivered' what it is: provider acceptance, not human receipt", () => {
-    expect(deliveryStatusLabel("delivered").label).toBe("provider accepted");
+    expect(deliveryStatusLabel("delivered").label).toBe("sent");
   });
 
   it("marks failures as danger", () => {

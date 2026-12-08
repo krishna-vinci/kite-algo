@@ -26,13 +26,13 @@ type ScopeSelectProps = Readonly<{
  */
 export function ScopeSelect({ scopes, value, onChange, disabled }: ScopeSelectProps) {
   if (scopes.length === 0) {
-    return <span className="text-sm text-muted-foreground">No authorized scope</span>;
+    return <span className="text-sm text-muted-foreground">No account available</span>;
   }
 
   return (
     <Select value={value ?? undefined} onValueChange={onChange} disabled={disabled}>
-      <SelectTrigger size="sm" aria-label="Alert scope" className="min-w-[14rem]">
-        <SelectValue placeholder="Select scope" />
+      <SelectTrigger size="sm" aria-label="Alerts account" className="min-w-[14rem]">
+        <SelectValue placeholder="Select account" />
       </SelectTrigger>
       <SelectContent>
         {scopes.map((option) => (

@@ -9,6 +9,7 @@ import {
   updateOptionsSettings,
   updatePlatformLiveSettings,
 } from "@/lib/platform/api";
+import { pollEvery } from "@/lib/owner/market";
 import type { OptionsSettingsPayload } from "@/lib/platform/types";
 
 export const platformKeys = {
@@ -17,12 +18,12 @@ export const platformKeys = {
   optionsSettings: () => ["platform", "options-settings"] as const,
 };
 
-/** Top-bar mode chip + status dots. Polls every 15s per the P2-UX contract. */
+/** Top-bar mode chip + status dots. Quick while the market is open, slow otherwise. */
 export function usePlatformStatus() {
   return useQuery({
     queryKey: platformKeys.status(),
     queryFn: fetchPlatformStatus,
-    refetchInterval: 15_000,
+    refetchInterval: pollEvery(15_000, 120_000),
   });
 }
 

@@ -191,7 +191,7 @@ function blockingIssues(result: SourceReadiness): string[] {
   }
   for (const name of result.imports.missing) {
     issues.push(
-      `${name} is not installed in the strategy runner. Remove the import or use one of the supported packages.`,
+      `${name} is not available to strategies. Remove the import or use one of the supported packages.`,
     );
   }
   const unique: string[] = [];
@@ -213,11 +213,11 @@ function uncertaintyReasons(result: SourceReadiness): string[] {
     .map((check) => `${check.detail}${check.remediation ? ` — ${check.remediation}` : ""}`);
   if (result.imports.dynamic) {
     reasons.push(
-      "The source imports modules dynamically, so the static check cannot confirm what it will load.",
+      "The code loads modules while it runs, so the app cannot check what it will use.",
     );
   }
   for (const name of result.imports.optional_missing) {
-    reasons.push(`${name} is imported behind an ImportError guard and is not in the runner.`);
+    reasons.push(`${name} is optional in the code and is not available to strategies.`);
   }
   return [...new Set(reasons)];
 }
@@ -322,7 +322,7 @@ export function HostedStrategyComposer() {
 
   const environment = environmentChoice ?? preferredCreateMode(options?.execution_modes ?? []);
   // Practice and real money live in different accounts. The right one follows the
-  // choice of mode, unless the owner names one under More options.
+  // choice of mode, unless the owner names one under Advanced.
   const scopes = options?.account_scopes ?? [];
   const isPracticeScope = (scope: string) => scope.toLowerCase().includes("paper");
   const matchingScope = scopes.find((scope) => isPracticeScope(scope) === (environment !== LIVE_MODE));
@@ -363,7 +363,7 @@ export function HostedStrategyComposer() {
   function onSourceChange(next: string) {
     if (byteLength(next) > MAX_SOURCE_BYTES) {
       setSourceNotice(
-        `That source is larger than the platform's ${MAX_SOURCE_BYTES / 1024} KB limit. Nothing was changed.`,
+        `That code is larger than the ${MAX_SOURCE_BYTES / 1024} KB limit. Nothing was changed.`,
       );
       return;
     }
@@ -379,11 +379,11 @@ export function HostedStrategyComposer() {
     try {
       const parsed = JSON.parse(schemaText);
       if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-        return { ok: false as const, error: "The schema must be a JSON object." };
+        return { ok: false as const, error: "The settings description must be a JSON object." };
       }
       return { ok: true as const, value: parsed as Record<string, unknown> };
     } catch {
-      return { ok: false as const, error: "The schema is not valid JSON." };
+      return { ok: false as const, error: "The settings description is not valid JSON." };
     }
   }, [advancedSchema, schemaFromFields, schemaText]);
 
@@ -433,40 +433,40 @@ export function HostedStrategyComposer() {
   }, [desiredMode, environment, name, permissions.notify, trades]);
 
   function validate(): string | null {
-    if (!source.trim()) return "Paste or choose the Python source first.";
+    if (!source.trim()) return "Paste or choose the Python code first.";
     // `sourceNotice` is deliberately NOT checked here: it reports an input
     // action that was refused while leaving the source untouched, so refusing
     // the launch over it would block a strategy that the readiness check has
     // already answered for.
     if (readinessStale || readiness.kind === "checking") {
-      return "Waiting for the readiness check on the current source.";
+      return "Checking the code.";
     }
     if (readiness.kind === "blocked") {
-      return "Fix the source problems above before creating the strategy.";
+      return "Fix the problems above before creating the strategy.";
     }
     if (readiness.kind === "unknown" && !acceptUnknown) {
-      return "This source cannot be certified ready. Read the notes and tick the acknowledgement to continue.";
+      return "The app could not fully check this code. Read the notes and tick the box to continue.";
     }
     if (readiness.kind !== "ready" && readiness.kind !== "unknown") {
-      return "The readiness check has not answered for this source yet.";
+      return "The code check has not finished yet.";
     }
     if (!name.trim()) return "Give the strategy a name.";
-    if (!accountScope) return "No authorized account is available on this deployment.";
+    if (!accountScope) return "No Kite account is available.";
     if (!options || !isModeSupported(options, environment)) {
-      return `This deployment does not offer ${environmentLabel(environment)} right now.`;
+      return `${environmentLabel(environment)} is not available right now.`;
     }
     if (environment === LIVE_MODE && liveDisabledByPlatform) {
-      return "This deployment's platform status reports live trading is off right now.";
+      return "Real-money trading is off right now.";
     }
     if (!versionSchema.ok) return versionSchema.error;
-    if (trades && desiredMode === AUTONOMOUS && Object.keys(limitsPayload(limits)).length === 0) {
-      return "Set at least the money it may use.";
+    if (trades && desiredMode === AUTONOMOUS && !limitsPayload(limits).allocation_inr) {
+      return "Set the money for this strategy.";
     }
     if (!trades && !permissions.data && !permissions.notify) {
-      return "Choose at least one permission, or the strategy can do nothing.";
+      return "Choose at least one thing it may do, or the strategy can do nothing.";
     }
     if (!paramValues.valid) {
-      return `Check the parameters: ${Object.values(paramValues.errors)[0] ?? "a value is missing."}`;
+      return `Check the settings: ${Object.values(paramValues.errors)[0] ?? "a value is missing."}`;
     }
     if (runStyle === "schedule") {
       if (!knownTimezone(scheduleDraft.timezone)) {
@@ -476,7 +476,7 @@ export function HostedStrategyComposer() {
         scheduleDraft.scheduleKind === "calendar" &&
         scheduleDraft.calendarDates.split(",").map((entry) => entry.trim()).filter(Boolean).length === 0
       ) {
-        return "Add at least one calendar date for the schedule.";
+        return "Add at least one date for the schedule.";
       }
     }
     return null;
@@ -509,11 +509,9 @@ export function HostedStrategyComposer() {
     if (rowFingerprint !== expectedFingerprint) {
       setStartOver(true);
       setFailure(
-        `A strategy named "${row.name}" already exists with different name, account, environment or ` +
-          `timing settings (it is on ${row.default_account_scope} in ${environmentLabel(
-            row.default_execution_mode,
-          )}), which is not what this page is configured for. Nothing was adopted or changed: start a ` +
-          `new strategy, or put these settings back to match it.`,
+        `A strategy named "${row.name}" already exists with different settings (it is on ${environmentLabel(
+          row.default_execution_mode,
+        )}). Nothing was changed. Start a new strategy, or put these settings back to match it.`,
       );
       return null;
     }
@@ -573,7 +571,7 @@ export function HostedStrategyComposer() {
     }
     if (file.size > MAX_SOURCE_BYTES) {
       setSourceNotice(
-        `That file is ${Math.ceil(file.size / 1024)} KB; the platform stores at most ${
+        `That file is ${Math.ceil(file.size / 1024)} KB; the app keeps at most ${
           MAX_SOURCE_BYTES / 1024
         } KB. The current source was kept.`,
       );
@@ -617,7 +615,7 @@ export function HostedStrategyComposer() {
       if (next.strategyId && next.strategyFingerprint !== strategyKey) {
         setStartOver(true);
         setFailure(
-          "This strategy already exists with different name, account, environment or timing settings. Those are fixed on the created strategy — start a new strategy, or put the values back.",
+          "This strategy already exists with different settings. Start a new strategy, or put the values back.",
         );
         return;
       }
@@ -674,11 +672,11 @@ export function HostedStrategyComposer() {
         next.grantFingerprint = undefined;
         next.launchKey = undefined;
         next.launchFingerprint = undefined;
-        setNotice("Your edits are being registered as a new version of this strategy.");
+        setNotice("Your edits are being saved as a new version of this strategy.");
         setSteps({ ...next });
       }
       if (!next.versionId) {
-        setBusy("Registering the source version…");
+        setBusy("Saving the code…");
         try {
           const version = await createHostedVersion(next.strategyId as string, versionPayload);
           next.versionId = version.version_id;
@@ -694,7 +692,7 @@ export function HostedStrategyComposer() {
           next.versionId = matched.version_id;
           next.versionFingerprint = versionKey;
           setNotice(
-            `Version v${matched.version} registered by the previous attempt is being reused instead of registering a second copy.`,
+            `Version v${matched.version} was already saved by the earlier try, so it is being reused.`,
           );
           setSteps({ ...next });
         }
@@ -713,7 +711,7 @@ export function HostedStrategyComposer() {
           (Object.keys(decidedLimits).length > 0 || alreadyRecorded) &&
           next.policyFingerprint !== limitsKey
         ) {
-          setBusy("Recording your limits…");
+          setBusy("Saving your limits…");
           await saveAdmissionPolicy(next.strategyId as string, decidedLimits);
           next.policyFingerprint = limitsKey;
           setSteps({ ...next });
@@ -722,7 +720,7 @@ export function HostedStrategyComposer() {
 
       if (trades && desiredMode === AUTONOMOUS) {
         if (next.serverMode !== AUTONOMOUS || next.modeUnconfirmed) {
-          setBusy("Recording the authorization mode…");
+          setBusy("Saving who approves trades…");
           // The write may reach the server even when its answer never comes
           // back, so the mode stays UNCONFIRMED until the response lands.
           next.modeUnconfirmed = true;
@@ -741,7 +739,7 @@ export function HostedStrategyComposer() {
           next.grantFingerprint = limitsKey;
           setSteps({ ...next });
         }
-        setBusy("Issuing the authorization…");
+        setBusy("Allowing it to trade by itself…");
         await issueExecutionGrant(next.strategyId as string, {
           idempotency_key: next.grantKey,
           version_id: next.versionId as string,
@@ -759,7 +757,7 @@ export function HostedStrategyComposer() {
         //
         // A strategy this session created and never switched stays untouched:
         // its ``serverMode`` is review-first, so this is a no-op.
-        setBusy("Switching back to review-first…");
+        setBusy("Switching back to asking you each time…");
         await setAuthorizationMode(next.strategyId as string, {
           mode: APPROVAL_BASED,
           reason: "review-first chosen while creating the strategy",
@@ -804,8 +802,8 @@ export function HostedStrategyComposer() {
         void client.invalidateQueries({ queryKey: hostedKeys.schedule(next.strategyId as string) });
         toast.success(
           runStyle === "session"
-            ? "Live session saved. It starts at the next market open and stops before close."
-            : "Schedule saved. The strategy starts at its next occurrence.",
+            ? "Saved. It starts at the next market open and stops before close."
+            : "Schedule saved. The strategy starts at its next scheduled time.",
         );
         router.push(`/strategies/${next.strategyId}`);
       } else {
@@ -815,7 +813,7 @@ export function HostedStrategyComposer() {
           next.launchFingerprint = launchKey;
           setSteps({ ...next });
         }
-        setBusy("Queueing the first attempt…");
+        setBusy("Starting the first run…");
         await runHostedStrategy(next.strategyId as string, {
           version_id: next.versionId as string,
           params: paramValues.value,
@@ -827,10 +825,10 @@ export function HostedStrategyComposer() {
         void client.invalidateQueries({ queryKey: hostedKeys.jobs(next.strategyId as string) });
         toast.success(
           environment === LIVE_MODE && trades && desiredMode === AUTONOMOUS
-            ? "Started with real money, inside the limits you approved."
+            ? "Started with real money, within the money you set."
             : environment === LIVE_MODE
               ? "Started with real money. Every trade waits for your approval."
-              : "Started on paper.",
+              : "Started on practice.",
         );
         router.push(`/strategies/${next.strategyId}`);
       }
@@ -845,7 +843,7 @@ export function HostedStrategyComposer() {
     <div className="flex flex-col gap-5">
       <PageHeader
         title="New strategy"
-        description="Start on paper. You can move it to real money later, with your own limits."
+        description="Start on practice. You can move it to real money later."
       />
       <div className="grid gap-3 md:grid-cols-2">
         <button
@@ -865,7 +863,7 @@ export function HostedStrategyComposer() {
           onClick={() => document.getElementById("composer-source")?.focus()}
           className="flex flex-col rounded-lg border bg-card p-4 text-left transition-colors hover:bg-secondary/60"
         >
-          <span className="font-semibold">Bring your own Python</span>
+          <span className="font-semibold">Bring your own code</span>
           <span className="mt-1 block text-muted-foreground">
             Paste it, drop a file, or begin from the small starter below.
           </span>
@@ -929,7 +927,7 @@ export function HostedStrategyComposer() {
           </div>
           <Textarea
             id="composer-source"
-            aria-label="Python source"
+            aria-label="Python code"
             className="h-[18rem] max-h-[45vh] overflow-y-auto font-mono text-xs"
             spellCheck={false}
             value={source}
@@ -952,16 +950,16 @@ export function HostedStrategyComposer() {
               <Checkbox
                 checked={acceptUnknown}
                 onCheckedChange={(value) => setAcceptUnknown(value === true)}
-                aria-label="Acknowledge the unverified source"
+                aria-label="Continue with unchecked code"
               />
               <span>
-                I understand this source cannot be certified ready, and I want to run it anyway.
+                I understand the app could not fully check this code, and I want to run it anyway.
               </span>
             </label>
           ) : null}
           {readiness.kind === "ready" && readiness.result.profile ? (
             <p className="text-xs text-muted-foreground">
-              Runner profile <code>{readiness.result.profile.id}</code> · Python{" "}
+              Runs on <code>{readiness.result.profile.id}</code> · Python{" "}
               {readiness.result.profile.python} ·{" "}
               {readiness.result.profile.runtime_pip_install
                 ? "installs packages at run time"
@@ -1038,9 +1036,9 @@ export function HostedStrategyComposer() {
                     setAdvancedSchema(enabled);
                     if (enabled) setSchemaText(JSON.stringify(schemaFromFields, null, 2));
                   }}
-                  aria-label="Use a JSON Schema instead"
+                  aria-label="Describe the settings in JSON instead"
                 />
-                Use a JSON Schema instead
+                Describe the settings in JSON instead
               </label>
             )}
             {advancedSchema ? (
@@ -1052,10 +1050,10 @@ export function HostedStrategyComposer() {
                 )}
                 <details open={!example}>
                   <summary className="w-fit cursor-pointer text-muted-foreground hover:text-foreground">
-                    Settings description (JSON Schema)
+                    Settings description (JSON)
                   </summary>
                   <Textarea
-                    aria-label="Parameters schema (JSON Schema)"
+                    aria-label="Settings description (JSON)"
                     rows={8}
                     spellCheck={false}
                     className="mt-2 font-mono text-xs"
@@ -1104,7 +1102,7 @@ export function HostedStrategyComposer() {
               This places real orders in your Kite account.
               {liveLaneSummary(options) ? ` Switched on now: ${liveLaneSummary(options)}.` : ""}
               {liveRequiresOwnerApproval(options)
-                ? " Nothing is sent without your approval: of each trade, or of the limits below."
+                ? " Nothing is sent without your approval, either for each trade or for the money below."
                 : ""}
             </p>
           ) : null}
@@ -1275,8 +1273,7 @@ export function HostedStrategyComposer() {
       <Panel title="Who approves trades">
         {!trades ? (
           <p className="text-sm text-muted-foreground" data-testid="authorization-inapplicable">
-            This strategy is not allowed to ask for trades, so there is nothing to approve. You can
-            change that under More options.
+            This strategy does not place trades, so there is nothing to approve. You can change that under Advanced.
           </p>
         ) : (
           <div className="flex flex-col gap-4">
@@ -1325,11 +1322,11 @@ export function HostedStrategyComposer() {
             <div className="flex flex-col gap-2">
               <p className="text-sm font-medium">
                 {desiredMode === AUTONOMOUS
-                  ? "Limits it must stay within"
-                  : "Limits every trade is checked against"}
+                  ? "Money limits"
+                  : "Money limits"}
               </p>
               <p className="text-xs text-muted-foreground">
-                Without a limit on the money it may use, its trades are refused.
+                Without money for this strategy, it cannot buy.
               </p>
               <LimitsFields limits={limits} onChange={setLimits} />
             </div>
@@ -1349,7 +1346,7 @@ export function HostedStrategyComposer() {
           ) : (
             <ChevronRightIcon className="size-4" aria-hidden />
           )}
-          More options
+          Advanced
         </Button>
         {advancedOpen ? (
           <div className="flex flex-col gap-5">
@@ -1375,8 +1372,8 @@ export function HostedStrategyComposer() {
                     ],
                     [
                       "trade",
-                      "Ask to place trades",
-                      "Every trade is still checked against your limits.",
+                      "Place trades",
+                      "Every trade is still checked against your money limits.",
                     ],
                     [
                       "notify",
@@ -1404,13 +1401,13 @@ export function HostedStrategyComposer() {
                 </p>
               </div>
             </Panel>
-            <Panel title="Account and timing">
+            <Panel title="Account and safety">
               <div className="grid gap-4 md:grid-cols-2">
                 <div className="grid gap-1.5">
                   <Label htmlFor="composer-scope">Account</Label>
                   <Select value={accountScope} onValueChange={setAccountChoice}>
                     <SelectTrigger id="composer-scope" className="w-full">
-                      <SelectValue placeholder="Select an authorized account" />
+                      <SelectValue placeholder="Select an account" />
                     </SelectTrigger>
                     <SelectContent>
                       {(options?.account_scopes ?? []).map((scope) => (
@@ -1422,7 +1419,7 @@ export function HostedStrategyComposer() {
                   </Select>
                 </div>
                 <div className="grid gap-1.5">
-                  <Label htmlFor="composer-kind">Run kind</Label>
+                  <Label htmlFor="composer-kind">Runs</Label>
                   <Select value={jobKind} onValueChange={setJobKindChoice}>
                     <SelectTrigger id="composer-kind" className="w-full">
                       <SelectValue />
@@ -1439,7 +1436,7 @@ export function HostedStrategyComposer() {
                   </Select>
                 </div>
                 <div className="grid gap-1.5">
-                  <Label htmlFor="composer-stale">If the strategy stops reporting</Label>
+                  <Label htmlFor="composer-stale">If the strategy stops responding</Label>
                   <Select value={staleExitPolicy} onValueChange={setPolicyChoice}>
                     <SelectTrigger id="composer-stale" className="w-full">
                       <SelectValue />
@@ -1488,7 +1485,7 @@ export function HostedStrategyComposer() {
             {!trades
               ? "It only reads and reports. It cannot trade."
               : desiredMode === AUTONOMOUS
-                ? "It trades without asking, inside your limits, until you stop it or change its code or limits."
+                ? "It trades without asking, within your money limits, until you stop it. If you change its code or money, you must allow it again."
                 : "Every trade waits for you under Approvals before anything is sent."}
           </p>
           {steps.versionId ? (
@@ -1515,7 +1512,7 @@ export function HostedStrategyComposer() {
                   </span>
                 ) : steps.strategyId ? (
                   <span className="mt-2 block">
-                    What was already saved is kept. Press Start again to continue from the step that failed.
+                    What was already saved is kept. Press Start again to continue.
                   </span>
                 ) : null}
               </AlertDescription>

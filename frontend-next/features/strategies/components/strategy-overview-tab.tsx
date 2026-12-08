@@ -119,7 +119,7 @@ export function StrategyOverviewTab({ strategy }: Readonly<{ strategy: StrategyO
         </Section>
       ) : null}
 
-      <Section title="Trades" note={strategy.mode === "live" ? undefined : "on paper"}>
+      <Section title="Trades" note={strategy.mode === "live" ? undefined : "on practice"}>
         {trades.isLoading ? (
           <Surface>
             <LoadingRows rows={2} />

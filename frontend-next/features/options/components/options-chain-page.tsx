@@ -1,16 +1,7 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import { useEffect, useMemo, useState } from "react";
-import {
-  CartesianGrid,
-  Line,
-  LineChart,
-  ReferenceLine,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from "recharts";
 
 import { Empty, Figure, Figures, LoadError, LoadingRows, PageHeader, Section, Surface } from "@/components/shared/page";
 import { Button } from "@/components/ui/button";
@@ -29,7 +20,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { rupees, signedRupees } from "@/lib/format";
+import { rupees } from "@/lib/format";
 import { inMarketHours } from "@/lib/owner/market";
 import { cn } from "@/lib/utils";
 import { OPTION_UNDERLYINGS } from "@/lib/options/types";
@@ -43,6 +34,12 @@ import {
   useStartOptionSession,
 } from "@/features/options/hooks/use-options-queries";
 import { computePayoffProfile, totalPayoff, type OptionSide, type PayoffLeg } from "@/features/options/lib/payoff";
+
+/** The chart library is heavy and only needed once a payoff is drawn. */
+const PayoffChart = dynamic(() => import("@/features/options/components/payoff-chart").then((m) => m.PayoffChart), {
+  ssr: false,
+  loading: () => <div className="h-64 w-full" aria-hidden />,
+});
 
 function fmtNum(value: number | null | undefined, dp = 2): string {
   if (value === null || value === undefined || Number.isNaN(value)) return "Not known";
@@ -234,7 +231,7 @@ export function OptionsChainPage() {
         actions={
           <>
             <Select value={underlying} onValueChange={(value) => setUnderlying(value as OptionUnderlying)}>
-              <SelectTrigger className="w-40" aria-label="Underlying">
+              <SelectTrigger className="w-40" aria-label="Index or share">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -418,7 +415,7 @@ export function OptionsChainPage() {
                   </dd>
                 </div>
                 <div>
-                  <dt className="text-muted-foreground">Delta, theta, vega</dt>
+                  <dt className="text-muted-foreground">Delta, theta and vega</dt>
                   <dd className="font-medium">
                     {fmtNum(payoff.netGreeks.delta, 1)}, {fmtNum(payoff.netGreeks.theta, 1)},{" "}
                     {fmtNum(payoff.netGreeks.vega, 1)}
@@ -426,49 +423,7 @@ export function OptionsChainPage() {
                 </div>
               </dl>
 
-              <div className="h-64 w-full text-xs">
-                <ResponsiveContainer width="100%" height="100%">
-                  <LineChart data={chart} margin={{ left: 0, right: 8, top: 8, bottom: 0 }}>
-                    <CartesianGrid vertical={false} stroke="var(--border-soft)" />
-                    <XAxis
-                      dataKey="spot"
-                      type="number"
-                      domain={["dataMin", "dataMax"]}
-                      tickFormatter={(v: number) => fmtInt(v)}
-                      stroke="var(--dim)"
-                      tickLine={false}
-                    />
-                    <YAxis
-                      tickFormatter={(v: number) => (Math.abs(v) >= 1e5 ? compactIndian(Math.abs(v)).replace(/^/, v < 0 ? "−" : "") : fmtInt(v))}
-                      stroke="var(--dim)"
-                      tickLine={false}
-                      axisLine={false}
-                      width={64}
-                    />
-                    <Tooltip
-                      formatter={(value) => [signedRupees(Math.round(Number(value))), "Result"]}
-                      labelFormatter={(label) => `${underlying} at ${fmtInt(Number(label))}`}
-                      contentStyle={{
-                        background: "var(--popover)",
-                        border: "1px solid var(--border)",
-                        borderRadius: 6,
-                        color: "var(--text)",
-                      }}
-                      itemStyle={{ color: "var(--text)" }}
-                    />
-                    <ReferenceLine y={0} stroke="var(--muted)" />
-                    {chain?.spot_ltp != null && (
-                      <ReferenceLine
-                        x={chain.spot_ltp}
-                        stroke="var(--blue)"
-                        strokeDasharray="4 4"
-                        label={{ value: "Now", fill: "var(--blue)", position: "insideTopRight", fontSize: 12 }}
-                      />
-                    )}
-                    <Line type="linear" dataKey="pnl" stroke="var(--text)" dot={false} strokeWidth={2} isAnimationActive={false} />
-                  </LineChart>
-                </ResponsiveContainer>
-              </div>
+              <PayoffChart data={chart} underlying={underlying} spot={chain?.spot_ltp ?? null} />
             </div>
           )}
         </Section>

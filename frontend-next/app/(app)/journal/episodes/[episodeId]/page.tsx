@@ -1,5 +1,6 @@
 "use client";
 
+import { plainWord } from "@/lib/format";
 import { useStrategyName } from "@/components/journal/strategy-name";
 import { Suspense, useEffect, useRef, useState } from "react";
 import Link from "next/link";
@@ -119,9 +120,9 @@ function LegsTable({ legs }: { legs: JournalV2EpisodeLegView[] }) {
             <TableHead>Exchange</TableHead>
             <TableHead>Product</TableHead>
             <TableHead>Direction</TableHead>
-            <TableHead className="text-right">Open Qty</TableHead>
-            <TableHead className="text-right">Closed Qty</TableHead>
-            <TableHead className="text-right">Net Qty</TableHead>
+            <TableHead className="text-right">Bought</TableHead>
+            <TableHead className="text-right">Sold</TableHead>
+            <TableHead className="text-right">Left</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
@@ -172,7 +173,7 @@ function FillsTable({ fills }: { fills: JournalV2ExecutionFillView[] }) {
             <TableHead>Side</TableHead>
             <TableHead className="text-right">Qty</TableHead>
             <TableHead className="text-right">Price</TableHead>
-            <TableHead className="text-right">Gross Flow</TableHead>
+            <TableHead className="text-right">Amount</TableHead>
             <TableHead className="text-right">Fees</TableHead>
             <TableHead className="text-right">Taxes</TableHead>
             <TableHead className="text-right">STT</TableHead>
@@ -297,7 +298,7 @@ function NotesPanel({ initialNotes, environmentId, episodeId, onSaved }: NotesPa
       onSaved(res.notes ?? draft);
       setSavedAt(new Date());
     } catch (err) {
-      setSaveError(err instanceof Error ? err.message : "Failed to save notes");
+      setSaveError(err instanceof Error ? err.message : "Could not save notes");
     } finally {
       setSaving(false);
     }
@@ -325,7 +326,7 @@ function NotesPanel({ initialNotes, environmentId, episodeId, onSaved }: NotesPa
         size="sm"
         className="self-end"
       >
-        {saving ? "Saving…" : "Save Notes"}
+        {saving ? "Saving…" : "Save notes"}
       </Button>
     </div>
   );
@@ -426,8 +427,7 @@ function EpisodeDetailContent({ params }: EpisodeDetailPageProps) {
       {!environmentId ? (
         <Panel className="p-4 md:p-5">
           <p className="text-sm text-muted-foreground">
-            Add <span className="tabular-nums text-foreground/90">environment_id</span> to the URL
-            or select an environment to load this episode.
+            Add <span className="tabular-nums text-foreground/90">environment_id</span> to the address or choose an account to load this trade.
           </p>
         </Panel>
       ) : null}
@@ -459,7 +459,7 @@ function EpisodeDetailContent({ params }: EpisodeDetailPageProps) {
             {/* Status badges row */}
             <div className="flex flex-wrap items-center gap-2">
               <StatusBadge tone={episodeStatusTone(episode.status)}>
-                {episode.status}
+                {plainWord(episode.status)}
               </StatusBadge>
               {episode.direction ? (
                 <StatusBadge tone="neutral">{episode.direction}</StatusBadge>
@@ -503,11 +503,11 @@ function EpisodeDetailContent({ params }: EpisodeDetailPageProps) {
                   value={`₹${fmt(outcome.net_pnl)}`}
                 />
                 <KpiCard
-                  label="Gross P&L"
+                  label="P&L before charges"
                   value={`₹${fmt(outcome.gross_pnl)}`}
                 />
                 <KpiCard
-                  label="Total Charges"
+                  label="Charges"
                   value={`₹${fmt(outcome.total_charges)}`}
                 />
                 <KpiCard
@@ -521,17 +521,17 @@ function EpisodeDetailContent({ params }: EpisodeDetailPageProps) {
             {outcome?.cost_breakdown ? (
               <div className="rounded-lg border border-border/60 bg-background/30 px-4 py-3">
                 <p className="mb-2 text-xs text-dim">
-                  Cost Breakdown
+                  Cost breakdown
                 </p>
                 <div className="flex flex-wrap gap-4 text-xs text-muted-foreground">
                   {[
                     ["Brokerage", outcome.cost_breakdown.brokerage],
-                    ["Exch TXN", outcome.cost_breakdown.exchange_txn_charge],
+                    ["Exchange charges", outcome.cost_breakdown.exchange_txn_charge],
                     ["STT", outcome.cost_breakdown.stt],
-                    ["Stamp Duty", outcome.cost_breakdown.stamp_duty],
+                    ["Stamp duty", outcome.cost_breakdown.stamp_duty],
                     ["SEBI", outcome.cost_breakdown.sebi_charge],
                     ["GST", outcome.cost_breakdown.gst],
-                    ["Total Taxes", outcome.cost_breakdown.total_taxes],
+                    ["Total taxes", outcome.cost_breakdown.total_taxes],
                   ].map(([label, val]) => (
                     <span key={label as string} className="flex gap-1.5">
                       <span className="text-dim">{label as string}</span>

@@ -7,7 +7,8 @@ import { useQuery } from "@tanstack/react-query";
 import { ArrowLeftIcon } from "lucide-react";
 
 import { fetchStrategyDeepDive } from "@/lib/analytics/api";
-import { EquityCurveChart } from "@/components/analytics/equity-curve-chart";
+import dynamic from "next/dynamic";
+
 import { MetricValue } from "@/components/shared/metric-value";
 import { PnlBadge } from "@/components/shared/pnl-badge";
 import { Button } from "@/components/ui/button";
@@ -15,6 +16,11 @@ import { Separator } from "@/components/ui/separator";
 import { useWorkspace } from "@/components/workspace/workspace-provider";
 import type { Period } from "@/components/shared/period-selector";
 import type { AnalyticsMetrics } from "@/lib/analytics/types";
+
+const EquityCurveChart = dynamic(() => import("@/components/analytics/equity-curve-chart").then((m) => m.EquityCurveChart), {
+  ssr: false,
+  loading: () => <div className="h-60 w-full" aria-hidden />,
+});
 
 function toNum(v: string | number | null | undefined): number | null {
   if (v === null || v === undefined || v === "") return null;
@@ -73,44 +79,44 @@ function PerformanceMetrics({ m }: { m: AnalyticsMetrics }) {
   return (
     <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
       <MetricSection title="P&amp;L">
-        <MetricRow label="Gross P&L" value={fmtCcy(m.gross_pnl)} />
+        <MetricRow label="P&L before charges" value={fmtCcy(m.gross_pnl)} />
         <MetricRow label="Net P&L" value={<PnlBadge value={m.net_pnl} formatter={(n) => fmtCcy(n).replace("₹", "")} className="text-xs" />} />
-        <MetricRow label="Total Charges" value={<span className="text-[var(--red)]">{fmtCcy(m.total_charges)}</span>} />
-        <MetricRow label="Cost Ratio" value={m.cost_ratio !== null ? `${Number(m.cost_ratio).toFixed(1)}%` : "—"} />
+        <MetricRow label="Charges" value={<span className="text-[var(--red)]">{fmtCcy(m.total_charges)}</span>} />
+        <MetricRow label="Charges against profit" value={m.cost_ratio !== null ? `${Number(m.cost_ratio).toFixed(1)}%` : "—"} />
       </MetricSection>
 
       <MetricSection title="Win / Loss">
-        <MetricRow label="Win Rate" value={m.win_rate !== null ? `${Number(m.win_rate).toFixed(1)}%` : "—"} />
+        <MetricRow label="Win rate" value={m.win_rate !== null ? `${Number(m.win_rate).toFixed(1)}%` : "—"} />
         <MetricRow label="Wins / Losses" value={`${m.win_count}W · ${m.loss_count}L`} />
-        <MetricRow label="Avg Win" value={<span className="text-[var(--green)]">{fmtCcy(m.average_win)}</span>} />
-        <MetricRow label="Avg Loss" value={<span className="text-[var(--red)]">{fmtCcy(m.average_loss)}</span>} />
+        <MetricRow label="Average win" value={<span className="text-[var(--green)]">{fmtCcy(m.average_win)}</span>} />
+        <MetricRow label="Average loss" value={<span className="text-[var(--red)]">{fmtCcy(m.average_loss)}</span>} />
         <MetricRow label="Profit Factor" value={fmtRatio(m.profit_factor)} />
-        <MetricRow label="Expectancy" value={fmtCcy(m.expectancy)} />
+        <MetricRow label="Average per trade" value={fmtCcy(m.expectancy)} />
       </MetricSection>
 
       <MetricSection title="Risk">
-        <MetricRow label="Sharpe Ratio" value={fmtRatio(m.sharpe_ratio)} />
-        <MetricRow label="Sortino Ratio" value={fmtRatio(m.sortino_ratio)} />
-        <MetricRow label="Max Drawdown" value={<span className="text-[var(--red)]">{m.max_drawdown !== null ? `${Number(m.max_drawdown).toFixed(1)}%` : "—"}</span>} />
-        <MetricRow label="DD Duration" value={m.max_drawdown_duration_days !== null ? `${m.max_drawdown_duration_days}d` : "—"} />
-        <MetricRow label="R-Multiple" value={fmtRatio(m.r_multiple)} />
-        <MetricRow label="Cumulative Return" value={fmtPct(m.cumulative_return)} />
+        <MetricRow label="Sharpe ratio" value={fmtRatio(m.sharpe_ratio)} />
+        <MetricRow label="Sortino ratio" value={fmtRatio(m.sortino_ratio)} />
+        <MetricRow label="Biggest fall" value={<span className="text-[var(--red)]">{m.max_drawdown !== null ? `${Number(m.max_drawdown).toFixed(1)}%` : "—"}</span>} />
+        <MetricRow label="Longest fall" value={m.max_drawdown_duration_days !== null ? `${m.max_drawdown_duration_days}d` : "—"} />
+        <MetricRow label="Reward vs risk" value={fmtRatio(m.r_multiple)} />
+        <MetricRow label="Total return" value={fmtPct(m.cumulative_return)} />
       </MetricSection>
 
-      <MetricSection title="Trade Stats">
+      <MetricSection title="Trade stats">
         <MetricRow label="Closed trades" value={<MetricValue value={m.closed_episode_count} />} />
-        <MetricRow label="Avg Hold Time" value={fmtDuration(m.hold_seconds_avg)} />
-        <MetricRow label="Max Win Streak" value={m.max_win_streak} />
-        <MetricRow label="Max Loss Streak" value={m.max_loss_streak} />
+        <MetricRow label="Average time held" value={fmtDuration(m.hold_seconds_avg)} />
+        <MetricRow label="Longest winning streak" value={m.max_win_streak} />
+        <MetricRow label="Longest losing streak" value={m.max_loss_streak} />
         <MetricRow label="MAE" value={fmtCcy(m.mae)} />
         <MetricRow label="MFE" value={fmtCcy(m.mfe)} />
       </MetricSection>
 
-      <MetricSection title="Charges Breakdown">
+      <MetricSection title="Charges">
         <MetricRow label="Brokerage" value={fmtCcy(m.cost_breakdown.brokerage)} />
-        <MetricRow label="Exchange TXN" value={fmtCcy(m.cost_breakdown.exchange_txn_charge)} />
+        <MetricRow label="Exchange charges" value={fmtCcy(m.cost_breakdown.exchange_txn_charge)} />
         <MetricRow label="STT" value={fmtCcy(m.cost_breakdown.stt)} />
-        <MetricRow label="Stamp Duty" value={fmtCcy(m.cost_breakdown.stamp_duty)} />
+        <MetricRow label="Stamp duty" value={fmtCcy(m.cost_breakdown.stamp_duty)} />
         <MetricRow label="SEBI" value={fmtCcy(m.cost_breakdown.sebi_charge)} />
         <MetricRow label="GST" value={fmtCcy(m.cost_breakdown.gst)} />
       </MetricSection>
@@ -126,7 +132,7 @@ function WinLossDistribution({ winCount, lossCount }: { winCount: number; lossCo
   return (
     <div className="rounded-xl border border-border/60 bg-background/40 p-4">
       <div className="flex items-center justify-between gap-3">
-        <p className="text-xs text-muted-foreground">Win / Loss Distribution</p>
+        <p className="text-xs text-muted-foreground">Wins and losses</p>
         <p className="text-xs text-muted-foreground">{winCount}W · {lossCount}L</p>
       </div>
       <div className="mt-3 h-3 overflow-hidden rounded-full bg-muted/40">
@@ -170,7 +176,7 @@ export default function JournalStrategyDeepDivePage() {
   if (!envId) {
     return (
       <div className="rounded-xl border border-border/60 bg-muted/20 px-4 py-8 text-center text-sm text-muted-foreground">
-        Select an environment to view strategy analytics.
+        Choose an account to see strategy analytics.
       </div>
     );
   }
@@ -199,14 +205,13 @@ export default function JournalStrategyDeepDivePage() {
           </Link>
         </Button>
         <div className="rounded-xl border border-rose-400/30 bg-rose-400/5 px-4 py-3 text-sm text-rose-300">
-          Failed to load strategy data: {error instanceof Error ? error.message : "Unknown error"}
+          Could not load strategy data: {error instanceof Error ? error.message : "Something went wrong"}
         </div>
       </div>
     );
   }
 
   if (!data) return null;
-
 
   return (
     <div className="flex flex-col gap-5">
@@ -246,7 +251,7 @@ export default function JournalStrategyDeepDivePage() {
             />
           </div>
           <div className="rounded-lg border border-border/60 bg-background/40 px-3 py-1.5 text-center">
-            <p className="text-xs text-muted-foreground">Win Rate</p>
+            <p className="text-xs text-muted-foreground">Win rate</p>
             <p className="mt-0.5 text-sm font-semibold tabular-nums">
               {data.metrics.win_rate !== null ? `${Number(data.metrics.win_rate).toFixed(1)}%` : "—"}
             </p>
@@ -256,7 +261,7 @@ export default function JournalStrategyDeepDivePage() {
             <p className="mt-0.5 text-sm font-semibold tabular-nums">{fmtRatio(data.metrics.sharpe_ratio)}</p>
           </div>
           <div className="rounded-lg border border-border/60 bg-background/40 px-3 py-1.5 text-center">
-            <p className="text-xs text-muted-foreground">Max DD</p>
+            <p className="text-xs text-muted-foreground">Biggest fall</p>
             <p className="mt-0.5 text-sm font-semibold tabular-nums text-[var(--red)]">
               {data.metrics.max_drawdown !== null ? `${Number(data.metrics.max_drawdown).toFixed(1)}%` : "—"}
             </p>
@@ -270,7 +275,7 @@ export default function JournalStrategyDeepDivePage() {
 
       {data.equity_curve.length > 0 && (
         <div>
-          <p className="mb-2 text-xs font-medium text-muted-foreground">Equity Curve</p>
+          <p className="mb-2 text-xs font-medium text-muted-foreground">Equity curve</p>
           <div className="rounded-xl border border-border/60 bg-background/40 p-4">
             <EquityCurveChart points={data.equity_curve} height={240} />
           </div>
@@ -278,7 +283,7 @@ export default function JournalStrategyDeepDivePage() {
       )}
 
       <div>
-        <p className="mb-3 text-xs font-medium text-muted-foreground">Performance Breakdown</p>
+        <p className="mb-3 text-xs font-medium text-muted-foreground">Performance</p>
         <PerformanceMetrics m={data.metrics} />
       </div>
 

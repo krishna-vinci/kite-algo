@@ -39,7 +39,7 @@ import { formatTimestamp } from "@/features/alerts/lib/format";
 const KIND_HELP: Record<string, string> = {
   explicit: "A hand-picked list of EXCHANGE:SYMBOL keys.",
   index: "The constituents of a supported index list this install can resolve.",
-  portfolio: "Owner-scoped holdings. Read-only and provider-driven — no configuration.",
+  portfolio: "Your holdings. Read-only.",
   screener: "The ranked members of a screener workflow, feeding downstream alerts.",
 };
 
@@ -201,8 +201,7 @@ export function UniversesPage({ scope }: Readonly<{ scope: string | null }>) {
 
             {kind === "portfolio" ? (
               <p className="text-sm text-muted-foreground">
-                Portfolio membership is derived from the authorized holdings and is read-only. There
-                is nothing to configure — resolve it to snapshot current members.
+                Your portfolio list comes from your holdings and cannot be edited. Refresh it to update the list.
               </p>
             ) : null}
 
@@ -310,8 +309,7 @@ export function UniversesPage({ scope }: Readonly<{ scope: string | null }>) {
             {/* Preview is explicitly non-persisting; saying so prevents an
                 operator thinking membership has been saved. */}
             <p>
-              {preview.data.members.length} member(s), {preview.data.rejected.length} rejected — not
-              saved.
+              {preview.data.members.length} member(s), {preview.data.rejected.length} rejected, not saved.
             </p>
             <p className="mt-1 font-mono text-xs text-muted-foreground">
               {preview.data.members.slice(0, 12).join(", ")}
@@ -342,7 +340,7 @@ export function UniversesPage({ scope }: Readonly<{ scope: string | null }>) {
           </AlertDescription>
         </Alert>
       ) : universes.length === 0 ? (
-        <p className="text-sm text-muted-foreground">No universes in this scope yet.</p>
+        <p className="text-sm text-muted-foreground">No lists for this account yet.</p>
       ) : (
         <div className="rounded-xl border border-border/70 bg-card/60">
           <Table>
@@ -389,8 +387,7 @@ export function UniversesPage({ scope }: Readonly<{ scope: string | null }>) {
 
       <p className="flex items-center gap-2 text-xs text-muted-foreground">
         <RefreshCwIcon className="size-3" aria-hidden />
-        Resolution consults the live catalog and writes a revision — it is deliberately not
-        automatic.
+        Refreshing reads the latest list and saves a new version. It never happens by itself.
       </p>
     </div>
   );

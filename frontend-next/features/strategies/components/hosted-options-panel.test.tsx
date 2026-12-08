@@ -3,7 +3,12 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { HostedOptionsPanel, OptionsControls, ResolveDeadSubmissionDialog } from "./hosted-options-panel";
+import {
+  CancelPendingWorkControl,
+  FlattenControl,
+  HostedOptionsPanel,
+  ResolveDeadSubmissionDialog,
+} from "./hosted-options-panel";
 import { ApiClientError } from "@/lib/api/client";
 import type {
   DeadSubmissionEvidence,
@@ -170,9 +175,9 @@ describe("hosted options panel: repair panel", () => {
     const user = userEvent.setup();
 
     await user.click(await screen.findByRole("button", { name: /details/i }));
-    await screen.findByText(/close residual/i);
+    await screen.findByText(/close what is left/i);
 
-    await user.click(screen.getByRole("button", { name: /close residual/i }));
+    await user.click(screen.getByRole("button", { name: /close what is left/i }));
     await user.click(await screen.findByRole("button", { name: /^confirm$/i }));
 
     await waitFor(() =>
@@ -183,8 +188,8 @@ describe("hosted options panel: repair panel", () => {
     );
 
     const error = await screen.findByTestId("option-repair-error");
-    expect(error).toHaveTextContent(/evidence changed/i);
-    expect(error).toHaveTextContent(/OPTION_RUN_REPAIR_EVIDENCE_CHANGED/);
+    expect(error).toHaveTextContent(/changed since it was checked/i);
+    expect(error).not.toHaveTextContent(/OPTION_RUN_REPAIR_EVIDENCE_CHANGED/);
 
     // Named 409 refusal re-reads the assessment.
     await waitFor(() => expect(fetchOptionRunRepair).toHaveBeenCalledTimes(2));
@@ -277,35 +282,18 @@ describe("hosted options panel: controls", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     return render(
       <QueryClientProvider client={client}>
-        <OptionsControls strategyId="s-1" strategyName={strategyName} jobs={jobs} />
+        <>
+          <CancelPendingWorkControl strategyId="s-1" />
+          <FlattenControl strategyId="s-1" strategyName={strategyName} />
+        </>
       </QueryClientProvider>,
     );
   }
 
-  it("renders exit structure as an informational per-run pointer, and flatten as an enabled destructive control", () => {
+  it("offers sell everything and cancel waiting orders as enabled controls", () => {
     renderControls([job()]);
-
-    // Exit structure now works per run (see the per-run panel), so the
-    // top-level card is informational, not a disabled control.
-    const exitCard = screen.getByTestId("option-control-exit-structure");
-    expect(exitCard.tagName).not.toBe("BUTTON");
-    expect(exitCard).toHaveTextContent(/details/i);
-    expect(exitCard).toHaveTextContent(/exit structure/i);
-
-    // Flatten (B2.6b S3) is wired: it opens the strong confirm dialog.
     expect(screen.getByTestId("option-control-flatten")).toBeEnabled();
-
-    // Stop evaluator has a real route (job stop) and an active job, so it is wired.
-    expect(screen.getByTestId("option-control-stop-evaluator")).toBeEnabled();
-
-    // Cancel pending work (B2.6b §1) is wired: it opens the preview dialog.
     expect(screen.getByTestId("option-control-cancel-pending")).toBeEnabled();
-  });
-
-  it("disables stop evaluator too when there is no active attempt to stop", () => {
-    renderControls([]);
-    expect(screen.getByTestId("option-control-stop-evaluator")).toBeDisabled();
-    expect(screen.getByText(/no active attempt to stop/i)).toBeInTheDocument();
   });
 
   function pendingWorkPreview(overrides: Partial<PendingWorkPreview> = {}): PendingWorkPreview {
@@ -352,7 +340,7 @@ describe("hosted options panel: controls", () => {
     const ineligibleRow = await screen.findByTestId("pending-work-ineligible-row");
     expect(ineligibleRow).toHaveTextContent("plan-2");
     expect(ineligibleRow).toHaveTextContent(/protective/i);
-    expect(ineligibleRow).toHaveTextContent("CANCEL_PROTECTIVE_ORDER_FORBIDDEN");
+    expect(ineligibleRow).not.toHaveTextContent("CANCEL_PROTECTIVE_ORDER_FORBIDDEN");
     expect(screen.getByTestId("pending-work-eligible-row")).toHaveTextContent("plan-1");
 
     await user.click(screen.getByTestId("cancel-pending-confirm"));
@@ -380,7 +368,7 @@ describe("hosted options panel: controls", () => {
     await user.click(screen.getByTestId("cancel-pending-confirm"));
 
     const error = await screen.findByTestId("cancel-pending-error");
-    expect(error).toHaveTextContent(/CANCEL_EVIDENCE_CHANGED/);
+    expect(error).toHaveTextContent(/changed since you looked/i);
     expect(screen.getByTestId("cancel-pending-refresh")).toBeInTheDocument();
 
     // The refusal re-reads the preview.
@@ -488,8 +476,8 @@ describe("hosted options panel: exit structure (B2.6b S2)", () => {
     );
     // Wait for the assessment to load (the close plan renders) before the
     // caller clicks confirm, so the button is not still disabled mid-fetch.
-    await screen.findByText(/close plan \(shorts first\)/i);
-    await waitFor(() => expect(screen.getByRole("button", { name: /^confirm exit$/i })).toBeEnabled());
+    await screen.findByText(/orders for this step/i);
+    await waitFor(() => expect(screen.getByRole("button", { name: /^confirm$/i })).toBeEnabled());
     return user;
   }
 
@@ -504,7 +492,7 @@ describe("hosted options panel: exit structure (B2.6b S2)", () => {
     });
 
     const user = await openExitDialog(run);
-    await user.click(screen.getByRole("button", { name: /^confirm exit$/i }));
+    await user.click(screen.getByRole("button", { name: /^confirm$/i }));
 
     await waitFor(() =>
       expect(submitOptionExit).toHaveBeenCalledWith("s-1", "opt_run_1", {
@@ -513,7 +501,7 @@ describe("hosted options panel: exit structure (B2.6b S2)", () => {
       }),
     );
     expect(await screen.findByTestId("option-exit-structure-complete-message")).toHaveTextContent(
-      /run exited/i,
+      /run closed/i,
     );
   });
 
@@ -525,11 +513,11 @@ describe("hosted options panel: exit structure (B2.6b S2)", () => {
     );
 
     const user = await openExitDialog(run);
-    await user.click(screen.getByRole("button", { name: /^confirm exit$/i }));
+    await user.click(screen.getByRole("button", { name: /^confirm$/i }));
 
     const error = await screen.findByTestId("option-exit-structure-error-opt_run_1");
-    expect(error).toHaveTextContent(/adjustment is still in flight/i);
-    expect(error).toHaveTextContent("OPTION_RUN_ADJUST_IN_FLIGHT");
+    expect(error).toHaveTextContent(/already in progress/i);
+    expect(error).not.toHaveTextContent("OPTION_RUN_ADJUST_IN_FLIGHT");
 
     await waitFor(() => expect(fetchOptionExit).toHaveBeenCalledTimes(2));
   });
@@ -545,12 +533,12 @@ describe("hosted options panel: exit structure (B2.6b S2)", () => {
     });
 
     const user = await openExitDialog(run);
-    await user.click(screen.getByRole("button", { name: /^confirm exit$/i }));
+    await user.click(screen.getByRole("button", { name: /^confirm$/i }));
 
     const stageMessage = await screen.findByTestId("option-exit-structure-stage-message");
     expect(stageMessage).toHaveTextContent(/stays open/i);
     expect(screen.queryByTestId("option-exit-structure-complete-message")).not.toBeInTheDocument();
-    expect(screen.queryByText(/run exited/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/run closed/i)).not.toBeInTheDocument();
   });
 });
 
@@ -559,7 +547,10 @@ describe("hosted options panel: flatten (B2.6b S3)", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     return render(
       <QueryClientProvider client={client}>
-        <OptionsControls strategyId="s-1" strategyName="Test Strategy" jobs={jobs} />
+        <>
+          <CancelPendingWorkControl strategyId="s-1" />
+          <FlattenControl strategyId="s-1" strategyName="Test Strategy" />
+        </>
       </QueryClientProvider>,
     );
   }
@@ -639,8 +630,8 @@ describe("hosted options panel: flatten (B2.6b S3)", () => {
     await user.click(screen.getByTestId("flatten-confirm"));
 
     // Label is derived from kind + detail, not a server-sent label field.
-    expect(await screen.findByText("Option run opt_run_1")).toBeInTheDocument();
-    expect(screen.getByText("Pending entry plan-entry step 1")).toBeInTheDocument();
+    expect(await screen.findByText("Options position")).toBeInTheDocument();
+    expect(screen.getByText("Waiting buy order, step 1")).toBeInTheDocument();
     expect(screen.getByText("ITC (MIS)")).toBeVisible();
     expect(screen.getByText("Quantity left: 4")).toBeVisible();
     expect(screen.getByText("Checking this book and its orders.")).toBeVisible();
@@ -648,8 +639,8 @@ describe("hosted options panel: flatten (B2.6b S3)", () => {
     expect(screen.getByText("The short option must close first.")).toBeVisible();
 
     const blocked = screen.getByTestId("flatten-item-blocked-option_exit:opt_run_1");
-    expect(blocked).toHaveTextContent(/cannot read this run's own fills/i);
-    expect(blocked).toHaveTextContent("OPTION_RUN_EVIDENCE_AMBIGUOUS");
+    expect(blocked).toHaveTextContent(/cannot read this position's fills/i);
+    expect(blocked).not.toHaveTextContent("OPTION_RUN_EVIDENCE_AMBIGUOUS");
     expect(screen.getByTestId("flatten-resume")).toBeInTheDocument();
     // A resume does not require retyping the strategy name.
     expect(screen.queryByTestId("flatten-confirm-name-input")).not.toBeInTheDocument();
@@ -669,8 +660,8 @@ describe("hosted options panel: flatten (B2.6b S3)", () => {
     await user.click(screen.getByTestId("flatten-confirm"));
 
     const error = await screen.findByTestId("flatten-error");
-    expect(error).toHaveTextContent(/active evaluation could not be proven stopped/i);
-    expect(error).toHaveTextContent("FLATTEN_EVALUATION_ACTIVE");
+    expect(error).toHaveTextContent(/strategy may still be running/i);
+    expect(error).not.toHaveTextContent("FLATTEN_EVALUATION_ACTIVE");
   });
 
   it("reads the DEAD_SUBMISSION_UNRESOLVED 409's own steps and protective_stages, not unresolved_steps", async () => {
@@ -742,9 +733,9 @@ describe("hosted options panel: flatten (B2.6b S3)", () => {
     expect(stopState).toHaveTextContent("confirmed");
 
     const conditions = screen.getByTestId("flatten-done-conditions");
-    expect(conditions).toHaveTextContent(/every option run's own fills are flat/i);
+    expect(conditions).toHaveTextContent(/every options position is closed/i);
 
-    expect(screen.getByTestId("flatten-missing")).toHaveTextContent(/every option run's own fills are flat/i);
+    expect(screen.getByTestId("flatten-missing")).toHaveTextContent(/every options position is closed/i);
   });
 });
 
@@ -761,8 +752,8 @@ describe("hosted options panel: protection owner", () => {
     renderPanel();
 
     const warning = await screen.findByTestId(`protection-owner-unknown-${run.option_run_id}`);
-    expect(warning).toHaveTextContent(/could not read who owns/i);
-    expect(warning).toHaveTextContent(/new exposure is blocked/i);
+    expect(warning).toHaveTextContent(/could not read what protects/i);
+    expect(warning).toHaveTextContent(/new buying is paused/i);
   });
 
   it("renders the neutral 'no protection owner' line when there is none", async () => {
@@ -777,7 +768,7 @@ describe("hosted options panel: protection owner", () => {
     renderPanel();
 
     expect(await screen.findByTestId(`protection-owner-none-${run.option_run_id}`)).toHaveTextContent(
-      /no protection owner/i,
+      /nothing is protecting this run/i,
     );
   });
 });

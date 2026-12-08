@@ -10,6 +10,8 @@ type JournalWorkspaceHeaderProps = {
   setPeriod: (next: AnalysisPeriod) => void;
 };
 
+const modeWord = (mode: "live" | "paper") => (mode === "live" ? "Real money" : "Practice");
+
 export function JournalWorkspaceHeader({ period, setPeriod }: JournalWorkspaceHeaderProps) {
   const { environments, environmentsLoading, environmentsError, selectedEnvironmentId, selectedMode, setSelectedEnvironmentId, setSelectedMode } =
     useJournalWorkspace();
@@ -18,7 +20,7 @@ export function JournalWorkspaceHeader({ period, setPeriod }: JournalWorkspaceHe
   return (
     <div className="space-y-4">
       <JournalHeader period={period} onPeriodChange={setPeriod} showPeriodSelector={false} />
-      <div className="flex flex-wrap items-center gap-2" role="tablist" aria-label="Journal modes">
+      <div className="flex flex-wrap items-center gap-2" role="tablist" aria-label="Real money or practice">
         {(["live", "paper"] as const).map((mode) => {
           const active = selectedMode === mode;
           return (
@@ -30,7 +32,7 @@ export function JournalWorkspaceHeader({ period, setPeriod }: JournalWorkspaceHe
               className={`rounded-full border px-3 py-1.5 text-xs font-medium transition-colors ${active ? "border-primary/40 bg-primary/10 text-primary" : "border-border/70 bg-background/60 text-muted-foreground hover:border-primary/25 hover:text-foreground"}`}
               onClick={() => setSelectedMode(mode)}
             >
-              {mode}
+              {modeWord(mode)}
             </button>
           );
         })}

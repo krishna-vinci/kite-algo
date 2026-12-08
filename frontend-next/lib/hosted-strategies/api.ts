@@ -13,7 +13,6 @@ import type {
   AdmissionPolicy,
   AdmissionPolicyPayload,
   AdmissionVerdict,
-  ApprovalRow,
   AuthorizationModeResponse,
   AuthorizationStatus,
   CalendarSessions,
@@ -25,7 +24,6 @@ import type {
   ExecutionGrantRevokeResponse,
   ExecutionRequestDecisionResponse,
   ExecutionRequestList,
-  ExecutionRequestRow,
   PendingApprovalList,
   FlattenActionPayload,
   FlattenOperationResult,
@@ -54,7 +52,6 @@ import type {
   PlanDetail,
   ReconciliationAction,
   ReconciliationInspection,
-  ReservationRow,
   RunNotificationList,
   RunNowPayload,
   RunNowResponse,
@@ -272,15 +269,6 @@ export async function fetchPendingApprovals(): Promise<PendingApprovalList> {
   return apiFetch<PendingApprovalList>(`${BASE}/approvals/pending`);
 }
 
-export async function fetchExecutionRequest(
-  strategyId: string,
-  requestId: string,
-): Promise<ExecutionRequestRow> {
-  return apiFetch<ExecutionRequestRow>(
-    `${BASE}/${encodeURIComponent(strategyId)}/execution-requests/${encodeURIComponent(requestId)}`,
-  );
-}
-
 export async function fetchAdmissionPolicy(strategyId: string): Promise<AdmissionPolicy | null> {
   try {
     return await apiFetch<AdmissionPolicy>(
@@ -371,20 +359,6 @@ export async function previewPlanAdmission(
     `${BASE}/${encodeURIComponent(strategyId)}/plans/${encodeURIComponent(planId)}/admission`,
     { method: "POST", json: {} },
   );
-}
-
-export async function fetchReservations(strategyId: string): Promise<ReservationRow[]> {
-  const body = await apiFetch<{ reservations: ReservationRow[] }>(
-    `${BASE}/${encodeURIComponent(strategyId)}/reservations`,
-  );
-  return body.reservations;
-}
-
-export async function fetchApprovals(strategyId: string): Promise<ApprovalRow[]> {
-  const body = await apiFetch<{ approvals: ApprovalRow[] }>(
-    `${BASE}/${encodeURIComponent(strategyId)}/approvals`,
-  );
-  return body.approvals;
 }
 
 export async function fetchHostedPositions(

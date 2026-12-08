@@ -22,7 +22,7 @@ describe("hosted strategy format helpers", () => {
 
   it("labels unknown statuses without inventing a state", () => {
     expect(jobStatusLabel("running")).toBe("Running");
-    expect(jobStatusLabel("recovery_required")).toBe("Held, needs clearing");
+    expect(jobStatusLabel("recovery_required")).toBe("Stopped, needs checking");
     expect(jobStatusLabel("made_up")).toBe("made_up");
     expect(jobStatusLabel(null)).toBe("Unknown");
   });
@@ -37,7 +37,7 @@ describe("hosted strategy format helpers", () => {
   it("frames a successful run-now response as queued, and a replay as a replay", () => {
     expect(runNowMessage(false)).toMatch(/Queued/);
     expect(runNowMessage(false)).toMatch(/not started/);
-    expect(runNowMessage(true)).toMatch(/replayed/);
+    expect(runNowMessage(true)).toMatch(/Already queued/);
   });
 
   it("renders failure/warning tones distinctly", () => {
@@ -49,21 +49,18 @@ describe("hosted strategy format helpers", () => {
     const conflict = new ApiClientError(409, {
       detail: { rejection_reason: "IDEMPOTENCY_CONFLICT", message: "different request" },
     });
-    expect(hostedErrorMessage(conflict)).toContain("different request");
-    expect(hostedErrorMessage(conflict)).toContain("IDEMPOTENCY_CONFLICT");
-    const blocked = new ApiClientError(409, {
-      detail: { rejection_reason: "EXECUTION_QUIESCENCE_UNVERIFIED", blocking_reasons: ["STALE_LEDGER"] },
-    });
-    expect(hostedErrorMessage(blocked)).toContain("EXECUTION_QUIESCENCE_UNVERIFIED");
-    // Known codes get operator copy; the raw code stays alongside it.
+    expect(hostedErrorMessage(conflict)).toContain("already used with different settings");
+    expect(hostedErrorMessage(conflict)).not.toContain("IDEMPOTENCY_CONFLICT");
+    // A known code becomes a sentence without the code in it.
     const strategyBlocked = new ApiClientError(409, { detail: "STRATEGY_BLOCKED" });
-    expect(hostedErrorMessage(strategyBlocked)).toContain("active or unreconciled attempt");
-    expect(hostedErrorMessage(strategyBlocked)).toContain("STRATEGY_BLOCKED");
-    // An unknown reason keeps the server's blocking reasons.
+    expect(hostedErrorMessage(strategyBlocked)).toContain("not finished or not checked");
+    expect(hostedErrorMessage(strategyBlocked)).not.toContain("STRATEGY_BLOCKED");
+    // An unknown code never becomes the headline.
     const unknown = new ApiClientError(409, {
       detail: { rejection_reason: "SOMETHING_NEW", blocking_reasons: ["A", "B"] },
     });
-    expect(hostedErrorMessage(unknown)).toBe("SOMETHING_NEW (A, B)");
+    expect(hostedErrorMessage(unknown)).not.toContain("SOMETHING_NEW");
+    expect(hostedErrorMessage(unknown)).toMatch(/Check Kite/);
     expect(hostedErrorMessage(new Error("boom"))).toBe("boom");
     expect(hostedErrorMessage("nope")).toBe("Request failed");
   });

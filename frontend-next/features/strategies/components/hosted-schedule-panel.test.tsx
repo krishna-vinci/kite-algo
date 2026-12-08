@@ -178,7 +178,7 @@ describe("hosted schedule panel", () => {
     expect(screen.getByTestId("schedule-last")).toHaveTextContent(/MISFIRE_GRACE_EXCEEDED/);
     const policy = screen.getByTestId("schedule-policy").textContent ?? "";
     expect(policy).toMatch(/within 1 hour/i);
-    expect(policy).toMatch(/waits until the earlier one has finished/i);
+    expect(policy).toMatch(/waits for the earlier one to finish/i);
   });
 
   it("disables a schedule without touching the strategy", async () => {
@@ -277,6 +277,6 @@ describe("hosted schedule panel", () => {
     );
     renderPanel();
     const message = await screen.findByTestId("calendar-unavailable");
-    expect(message).toHaveTextContent(/CALENDAR_RANGE_UNCOVERED/);
+    expect(message).toHaveTextContent(/calendar does not cover these dates/);
   });
 });

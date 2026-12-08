@@ -15,10 +15,10 @@ const rowStates: Record<string, string> = {
 };
 
 const killLiveReasons: Record<string, string> = {
-  ended_by_owner: "The kill switch ended after live settings changed.",
+  ended_by_owner: "The kill switch ended after the real-money settings changed.",
   day_changed: "This kill switch ended when the trading day changed.",
   market_closed: "An exchange was closed. Check the positions in Kite.",
-  owner_action_required: "The live positions or orders need your attention in Kite.",
+  owner_action_required: "Your real-money positions or orders need your attention in Kite.",
 };
 
 function positionKey(row: SafetyPosition) {
@@ -114,8 +114,8 @@ export function SafetyProgress({
       <ProgressRows rows={rows} />
       {paper.length > 0 && (
         <p className="text-muted-foreground">
-          Paper trading: {paperClosed} of {paper.length} {paper.length === 1 ? "strategy is flat" : "strategies are flat"}.
-          {!running && paperClosed < paper.length ? " Check the remaining paper positions in Strategies." : ""}
+          Practice trading: {paperClosed} of {paper.length} {paper.length === 1 ? "strategy is flat" : "strategies are flat"}.
+          {!running && paperClosed < paper.length ? " Check the remaining practice positions in Strategies." : ""}
         </p>
       )}
       {operation?.gtt_warning && <p className="text-muted-foreground">{operation.gtt_warning}</p>}

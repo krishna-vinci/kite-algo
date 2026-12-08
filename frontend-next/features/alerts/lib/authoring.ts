@@ -13,12 +13,6 @@
 
 import type { AlertsCapabilities } from "@/features/alerts/types";
 
-// ---------------------------------------------------------------------------
-// operands and conditions
-// ---------------------------------------------------------------------------
-
-export type OperandKind = "constant" | "field" | "indicator";
-
 export type Operand =
   | { kind: "constant"; value: number }
   | { kind: "field"; name: string }
@@ -325,7 +319,7 @@ export function universeDraftIssues(universe: UniverseDraft): string[] {
     issues.push("A universe expression needs at least one reference.");
   }
   if (universe.union.some((ref) => ref.name.trim() === "")) {
-    issues.push("Every universe reference needs a name — an empty one is not a wildcard.");
+    issues.push("Every list reference needs a name. An empty one is not a wildcard.");
   }
   return issues;
 }
@@ -697,17 +691,17 @@ export function documentToDraft(document: Record<string, unknown> | null): Draft
 
   const stages = Array.isArray(document.stages) ? document.stages : [];
   if (stages.length !== 1) {
-    return { ok: false, reason: `This alert has ${stages.length} stages; this editor models exactly one.` };
+    return { ok: false, reason: `This alert has ${stages.length} steps; this editor handles exactly one.` };
   }
   const stage = stages[0] as Record<string, unknown>;
   if (stage.type !== "signal") {
-    return { ok: false, reason: `Stage type '${String(stage.type)}' is not editable here.` };
+    return { ok: false, reason: `Step type '${String(stage.type)}' is not editable here.` };
   }
   if (stage.sequence || stage.breadth) {
     return {
       ok: false,
       reason:
-        "This stage uses a sequence or a breadth condition, which the structured editor does not model. Use the advanced editor.",
+        "This step uses a sequence or a breadth condition, which this editor cannot show. Use the advanced editor.",
     };
   }
   // Canonical documents carry these as empty arrays even when unused.
@@ -766,7 +760,7 @@ export function documentToDraft(document: Record<string, unknown> | null): Draft
     conditions.push(parsed.condition);
   }
   if (conditions.length === 0) {
-    return { ok: false, reason: "This stage has no conditions to edit." };
+    return { ok: false, reason: "This step has no conditions to edit." };
   }
 
   const alerts = Array.isArray(document.alerts) ? document.alerts : [];

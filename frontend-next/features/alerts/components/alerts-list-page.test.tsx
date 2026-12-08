@@ -149,7 +149,7 @@ describe("AlertsListPage", () => {
     expect(screen.getByText(/NSE:INFY/)).toBeInTheDocument();
   });
 
-  it("shows 'not evaluated yet' when the backend reports stale === null", async () => {
+  it("shows 'not checked yet' when the backend reports stale === null", async () => {
     // A never-evaluated workflow must not read as healthy. stale === null is the
     // API's explicit "nothing has been evaluated" signal.
     vi.mocked(fetchAlertsWorkflows).mockResolvedValue({
@@ -172,7 +172,7 @@ describe("AlertsListPage", () => {
     renderPage();
 
     await screen.findByText("NIFTY breakout");
-    expect(screen.getByText("not evaluated yet")).toBeInTheDocument();
+    expect(screen.getByText("not checked yet")).toBeInTheDocument();
   });
 
   it("surfaces a never-firing warning badge with its message", async () => {
@@ -225,7 +225,7 @@ describe("AlertsListPage", () => {
 
     renderPage();
 
-    expect(await screen.findByText("Failed to load alerts")).toBeInTheDocument();
+    expect(await screen.findByText("Could not load alerts")).toBeInTheDocument();
     expect(screen.getByText("boom")).toBeInTheDocument();
   });
 

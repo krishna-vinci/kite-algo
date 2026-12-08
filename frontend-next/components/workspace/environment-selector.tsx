@@ -31,7 +31,7 @@ type EnvironmentSelectorProps = {
 // ---------------------------------------------------------------------------
 
 function envLabel(env: JournalEnvironment): string {
-  return env.display_name || `${env.mode} · ${env.account_scope}`;
+  return env.display_name || `${env.mode === "live" ? "Real money" : env.mode === "paper" ? "Practice" : "Test only"} · ${env.account_scope}`;
 }
 
 // ---------------------------------------------------------------------------

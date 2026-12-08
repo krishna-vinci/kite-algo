@@ -70,14 +70,14 @@ function ClaimResolution({ claim, post, onResolved }: {
     }}>
       <DialogTrigger asChild>
         <Button size="sm" variant="outline" disabled={post.pending || resolution.isSuccess}
-          aria-label={`Resolve unknown order for ${claim.tradingsymbol}`}>
-          Resolve
+          aria-label={`Mark unknown order for ${claim.tradingsymbol}`}>
+          Mark
         </Button>
       </DialogTrigger>
       <DialogContent showCloseButton={!post.pending} className="max-h-[90dvh] overflow-y-auto p-4 sm:p-6">
         <DialogHeader>
-          <DialogTitle className="break-words">Resolve order for {claim.tradingsymbol}</DialogTitle>
-          <DialogDescription>Check the orders in Kite before recording what you found.</DialogDescription>
+          <DialogTitle className="break-words">Mark order for {claim.tradingsymbol}</DialogTitle>
+          <DialogDescription>Check the orders in Kite before saving what you found.</DialogDescription>
         </DialogHeader>
         <form className="space-y-3" onSubmit={(event) => { event.preventDefault(); submit(); }}>
           <fieldset className="space-y-2" disabled={post.pending}>
@@ -101,13 +101,13 @@ function ClaimResolution({ claim, post, onResolved }: {
             <Textarea id={`${id}-reason`} value={reason} onChange={(event) => setReason(event.target.value)} disabled={post.pending} required />
           </div>
           <div className="space-y-2">
-            <Label htmlFor={`${id}-evidence`}>Evidence from Kite</Label>
+            <Label htmlFor={`${id}-evidence`}>What you saw in Kite</Label>
             <Textarea id={`${id}-evidence`} value={evidence} onChange={(event) => setEvidence(event.target.value)} disabled={post.pending} required />
           </div>
           {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
           <DialogFooter>
             <Button type="button" variant="outline" disabled={post.pending} onClick={() => setOpen(false)}>Cancel</Button>
-            <Button type="submit" disabled={!valid || post.pending}>{post.pending ? "Saving…" : "Confirm resolution"}</Button>
+            <Button type="submit" disabled={!valid || post.pending}>{post.pending ? "Saving…" : "Save"}</Button>
           </DialogFooter>
         </form>
       </DialogContent>
@@ -130,7 +130,7 @@ export function WriteClaimsPanel({ post }: { post: SafetyPost }) {
   return (
     <Panel aria-labelledby="unknown-orders-heading" className="space-y-4 p-3 sm:p-5">
       <h2 id="unknown-orders-heading" className="text-lg font-semibold">Orders with an unknown result</h2>
-      <p className="text-sm text-muted-foreground">The app locks the affected position so nothing is sent twice. Check the orders in Kite before resolving a lock.</p>
+      <p className="text-sm text-muted-foreground">The app pauses the affected position so nothing is sent twice. Check the orders in Kite, then mark what you found.</p>
       <Button variant="outline" size="sm" disabled={claims.isFetching || post.pending} onClick={() => {
         setNotice("");
         void claims.refetch();
@@ -151,7 +151,7 @@ export function WriteClaimsPanel({ post }: { post: SafetyPost }) {
                   {claim.side === "BUY" ? "Buy" : "Sell"} · Quantity {claim.quantity} · {claimAge(claim.age_seconds)}
                 </p>
               </div>
-              <ClaimResolution claim={claim} post={post} onResolved={() => setNotice(`Resolution recorded for ${claim.tradingsymbol}.`)} />
+              <ClaimResolution claim={claim} post={post} onResolved={() => setNotice(`Saved for ${claim.tradingsymbol}.`)} />
             </li>
           ))}
         </ul>

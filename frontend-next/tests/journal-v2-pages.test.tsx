@@ -212,8 +212,8 @@ describe("journal v2 pages", () => {
 
     // KPI headings
     expect(screen.getByText(/Net P&L/i)).toBeInTheDocument();
-    expect(screen.getByText(/Gross P&L/i)).toBeInTheDocument();
-    expect(screen.getAllByText(/Total Charges/i).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText(/P&L before charges/i)).toBeInTheDocument();
+    expect(screen.getAllByText(/^Charges$/i).length).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByText(/Trades/i).length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText(/Win Rate/i)).toBeInTheDocument();
 
@@ -382,8 +382,8 @@ describe("journal v2 pages", () => {
 
     // KPI labels
     expect(screen.getAllByText(/Net P&L/i).length).toBeGreaterThanOrEqual(1);
-    expect(screen.getAllByText(/Gross P&L/i).length).toBeGreaterThanOrEqual(1);
-    expect(screen.getAllByText(/Total Charges/i).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText(/P&L before charges/i).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText(/^Charges$/i).length).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByText(/Win Rate/i).length).toBeGreaterThanOrEqual(1);
 
     // Daily breakdown section
@@ -446,7 +446,7 @@ describe("journal v2 pages", () => {
     );
 
     await waitFor(() =>
-      expect(screen.getByText(/Failed to load week view/i)).toBeInTheDocument(),
+      expect(screen.getByText(/Could not load the week/i)).toBeInTheDocument(),
     );
     expect(screen.getByText(/Network error/i)).toBeInTheDocument();
   });
@@ -459,7 +459,7 @@ describe("journal v2 pages", () => {
       </JournalWorkspaceProvider>,
     );
 
-    expect(screen.getByText(/Select an environment/i)).toBeInTheDocument();
+    expect(screen.getByText(/Choose an account/i)).toBeInTheDocument();
   });
 
   // ── Month view ───────────────────────────────────────────────────────────
@@ -490,7 +490,7 @@ describe("journal v2 pages", () => {
     expect(screen.getByText(/Profit Factor/i)).toBeInTheDocument();
 
     // Weekly breakdown section
-    expect(screen.getByText(/Weekly Breakdown/i)).toBeInTheDocument();
+    expect(screen.getByText(/Weekly breakdown/i)).toBeInTheDocument();
 
     // Week link points to /journal/week
     const weekLinks = screen.getAllByRole("link");
@@ -550,7 +550,7 @@ describe("journal v2 pages", () => {
     );
 
     await waitFor(() =>
-      expect(screen.getByText(/Failed to load month view/i)).toBeInTheDocument(),
+      expect(screen.getByText(/Could not load the month/i)).toBeInTheDocument(),
     );
     expect(screen.getByText(/Server error/i)).toBeInTheDocument();
   });
@@ -563,7 +563,7 @@ describe("journal v2 pages", () => {
       </JournalWorkspaceProvider>,
     );
 
-    expect(screen.getByText(/Select an environment/i)).toBeInTheDocument();
+    expect(screen.getByText(/Choose an account/i)).toBeInTheDocument();
   });
 
   // ---------------------------------------------------------------------------
@@ -694,7 +694,7 @@ describe("journal v2 pages", () => {
     expect(screen.getByText(/Net P&L/i)).toBeInTheDocument();
     expect(screen.getAllByText(/1,250\.50/).length).toBeGreaterThan(0);
     // Gross P&L
-    expect(screen.getByText(/Gross P&L/i)).toBeInTheDocument();
+    expect(screen.getByText(/P&L before charges/i)).toBeInTheDocument();
     // Legs table symbol
     expect(screen.getByText(/NIFTY25APR24500CE/i)).toBeInTheDocument();
     // Fills table side badge

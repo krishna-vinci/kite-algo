@@ -118,10 +118,9 @@ export function ScreenerEditor({ scope, initialDraft, baseDocument, edit }: Scre
     return (
       <Alert variant="destructive">
         <AlertCircleIcon />
-        <AlertTitle>Capabilities unavailable</AlertTitle>
+        <AlertTitle>Options unavailable</AlertTitle>
         <AlertDescription>
-          The screener editor is driven entirely by the backend&apos;s declared capabilities, so it
-          cannot render without them.
+          The screener editor needs a list of options from the app, and it could not load them.
         </AlertDescription>
       </Alert>
     );
@@ -540,8 +539,7 @@ export function ScreenerEditor({ scope, initialDraft, baseDocument, edit }: Scre
 
             {draft.attachments.length === 0 ? (
               <p className="text-sm text-muted-foreground">
-                No attachments. The scan still runs and its results are inspectable — it just does
-                not notify.
+                No attachments. The scan still runs and you can see its results, but it sends no message.
               </p>
             ) : null}
 
@@ -619,7 +617,7 @@ export function ScreenerEditor({ scope, initialDraft, baseDocument, edit }: Scre
                       <Link className="underline" href="/alerts/operations">
                         Add one under Alerts → Operations
                       </Link>{" "}
-                      — an attachment with no channel can never notify.
+                      An attachment with no channel can never send a message.
                     </p>
                   ) : (
                     channels.map((channel) => {
@@ -825,7 +823,7 @@ export function ScreenerEditor({ scope, initialDraft, baseDocument, edit }: Scre
 
       <details className="rounded-xl border border-border/70 bg-card/60 p-5">
         <summary className="cursor-pointer text-sm text-muted-foreground">
-          Document preview (canonical shape)
+          Preview
         </summary>
         <pre className="mt-3 overflow-auto text-xs">{JSON.stringify(document, null, 2)}</pre>
       </details>

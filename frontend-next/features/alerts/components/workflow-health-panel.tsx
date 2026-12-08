@@ -71,7 +71,7 @@ export function WorkflowHealthPanel({
 
       <Panel tone="subtle">
         <p className="text-xs text-muted-foreground/60">
-          Worker runtime
+          Checker status
         </p>
         {runtime.kind === "unknown" ? (
           <p className="mt-2 flex items-start gap-2 text-sm text-muted-foreground">
@@ -114,8 +114,7 @@ export function WorkflowHealthPanel({
           </ul>
         )}
         <p className="mt-2 text-xs text-muted-foreground">
-          These counts are persisted when a notification is skipped, so they are available even when
-          the worker runtime section above reads as unknown.
+          These counts are saved when a notification is skipped, so they are available even when the checker status above is not known.
         </p>
       </Panel>
 
@@ -125,7 +124,7 @@ export function WorkflowHealthPanel({
             <TableRow>
               <TableHead>Instrument</TableHead>
               <TableHead>State</TableHead>
-              <TableHead>Last evaluated</TableHead>
+              <TableHead>Last checked</TableHead>
               <TableHead>Data</TableHead>
               <TableHead>Failures</TableHead>
             </TableRow>

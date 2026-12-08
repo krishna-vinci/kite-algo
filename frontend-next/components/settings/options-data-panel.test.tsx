@@ -75,10 +75,10 @@ describe("OptionsDataPanel", () => {
 
     expect(await screen.findByLabelText("Always run NIFTY")).toBeChecked();
     expect(screen.getByLabelText("Always run BANKNIFTY")).not.toBeChecked();
-    expect(screen.getByLabelText("Chain refresh (seconds)")).toHaveValue(5);
-    expect(screen.getByLabelText("Toggle update on ticks")).toBeChecked();
-    expect(screen.getByLabelText("Min interval between tick-driven updates (seconds)")).toHaveValue(1);
-    expect(screen.getByLabelText("Stop idle on-demand chains after (minutes)")).toHaveValue(15);
+    expect(screen.getByLabelText("Price refresh (seconds)")).toHaveValue(5);
+    expect(screen.getByLabelText("Update on every price change")).toBeChecked();
+    expect(screen.getByLabelText("Shortest time between updates (seconds)")).toHaveValue(1);
+    expect(screen.getByLabelText("Stop unused option prices after (minutes)")).toHaveValue(15);
 
     // Sessions table
     const niftyRow = screen.getByRole("cell", { name: "NIFTY" }).closest("tr");
@@ -127,24 +127,24 @@ describe("OptionsDataPanel", () => {
 
     renderWithQueryClient(<OptionsDataPanel />);
 
-    const cadenceInput = await screen.findByLabelText("Chain refresh (seconds)");
+    const cadenceInput = await screen.findByLabelText("Price refresh (seconds)");
     await user.clear(cadenceInput);
     await user.type(cadenceInput, "11");
 
     expect(
-      screen.getByText("Chain refresh must be between 1 and 10 seconds."),
+      screen.getByText("Price refresh must be between 1 and 10 seconds."),
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Save options data settings" })).toBeDisabled();
 
     // Back to a valid cadence, but push min interval above it.
     await user.clear(cadenceInput);
     await user.type(cadenceInput, "5");
-    const minIntervalInput = screen.getByLabelText("Min interval between tick-driven updates (seconds)");
+    const minIntervalInput = screen.getByLabelText("Shortest time between updates (seconds)");
     await user.clear(minIntervalInput);
     await user.type(minIntervalInput, "9.5");
 
     expect(
-      screen.getByText("Min interval cannot be greater than the chain refresh interval."),
+      screen.getByText("Shortest time cannot be longer than the price refresh time."),
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Save options data settings" })).toBeDisabled();
   });

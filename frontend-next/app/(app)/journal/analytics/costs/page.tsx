@@ -5,10 +5,16 @@ import { useSearchParams } from "next/navigation";
 import { useQuery } from "@tanstack/react-query";
 
 import { fetchCostAnalysis } from "@/lib/analytics/api";
-import { CostBreakdownChart } from "@/components/analytics/cost-breakdown-chart";
+import dynamic from "next/dynamic";
+
 import { CostBreakdownTable } from "@/components/shared/cost-breakdown-table";
 import { useWorkspace } from "@/components/workspace/workspace-provider";
 import type { Period } from "@/components/shared/period-selector";
+
+const CostBreakdownChart = dynamic(() => import("@/components/analytics/cost-breakdown-chart").then((m) => m.CostBreakdownChart), {
+  ssr: false,
+  loading: () => <div className="h-64 w-full" aria-hidden />,
+});
 
 function toNum(v: string | number | null | undefined): number | null {
   if (v === null || v === undefined || v === "") return null;
@@ -31,7 +37,7 @@ export default function JournalAnalyticsCostsPage() {
   if (!envId) {
     return (
       <div className="rounded-xl border border-border/60 bg-muted/20 px-4 py-8 text-center text-sm text-muted-foreground">
-        Select an environment to view cost analysis.
+        Choose an account to see cost analysis.
       </div>
     );
   }
@@ -48,7 +54,7 @@ export default function JournalAnalyticsCostsPage() {
   if (error) {
     return (
       <div className="rounded-xl border border-rose-400/30 bg-rose-400/5 px-4 py-3 text-sm text-rose-300">
-        Failed to load cost analysis: {error instanceof Error ? error.message : "Unknown error"}
+        Could not load cost analysis: {error instanceof Error ? error.message : "Something went wrong"}
       </div>
     );
   }
@@ -60,7 +66,7 @@ export default function JournalAnalyticsCostsPage() {
   return (
     <div className="flex flex-col gap-6">
       <div>
-        <h3 className="mb-1 text-sm font-medium text-muted-foreground">Cost Breakdown by Strategy</h3>
+        <h3 className="mb-1 text-sm font-medium text-muted-foreground">Cost breakdown by Strategy</h3>
         <p className="mb-3 text-xs text-muted-foreground">
           Stacked trading costs per strategy for the selected period.
         </p>

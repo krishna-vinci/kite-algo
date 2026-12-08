@@ -43,7 +43,7 @@ describe("Strategies page", () => {
     expect(within(needs).getByText("Live trend")).toBeInTheDocument();
     expect(within(needs).getByText("Real money")).toBeInTheDocument();
     expect(within(needs).getByText(/waiting for your approval/)).toBeInTheDocument();
-    expect(within(screen.getByTestId("strategy-b")).getByText("Paper")).toBeInTheDocument();
+    expect(within(screen.getByTestId("strategy-b")).getByText("Practice")).toBeInTheDocument();
 
     // Switched-off strategies are folded away, not lost.
     expect(screen.queryByText("Old test")).not.toBeInTheDocument();

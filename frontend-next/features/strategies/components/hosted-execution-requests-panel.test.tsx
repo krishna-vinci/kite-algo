@@ -205,8 +205,8 @@ describe("hosted execution requests panel", () => {
     });
     renderPanel();
     const refusal = await screen.findByTestId("request-refusal");
-    expect(refusal).toHaveTextContent(/revoked/i);
-    expect(refusal).toHaveTextContent(/GRANT_REVOKED/);
+    expect(refusal).toHaveTextContent(/stopped this strategy from trading by itself/i);
+    expect(refusal).not.toHaveTextContent(/GRANT_REVOKED/);
     expect(screen.getByTestId("request-status-req-3")).toHaveTextContent("Sent");
     expect(screen.getByText("No trade seen for it.")).toBeInTheDocument();
   });

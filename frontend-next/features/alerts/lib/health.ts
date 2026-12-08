@@ -18,12 +18,12 @@ export type StaleReasonView = {
 const STALE_REASONS: Record<string, StaleReasonView> = {
   no_accepted_tick: {
     label: "never received data",
-    detail: "Nothing has ever been evaluated for this subscription.",
+    detail: "Nothing has ever been checked for this alert.",
     action: "Check that it is activated and wired to an instrument that trades.",
   },
   tick_age_exceeded: {
     label: "feed has gone quiet",
-    detail: "It was evaluating, and the feed has since stopped delivering.",
+    detail: "It was being checked, and the price feed has since stopped.",
     action: "This is a data problem, not a rule problem. Expect no signals until data resumes.",
   },
   continuity_invalidated: {
@@ -34,8 +34,8 @@ const STALE_REASONS: Record<string, StaleReasonView> = {
   },
   not_an_ltp_subscription: {
     label: "candle clock",
-    detail: "This subscription evaluates on completed candles, which have no tick age.",
-    action: "Nothing — candle freshness is a different mechanism and no tick age is reported.",
+    detail: "This alert is checked on completed candles, so it has no price age.",
+    action: "Nothing. Candle freshness works differently and no price age is reported.",
   },
 };
 
@@ -67,7 +67,7 @@ export function readRuntimeAvailability(runtime: AlertsRuntimeHealth | undefined
       reason: runtime?.reason ?? "not_reported",
       note:
         (typeof runtime?.note === "string" && runtime.note) ||
-        "The API could not read the evaluation worker's health, so quarantine and failure state are UNKNOWN — not zero.",
+        "The app could not read the alert checker's health, so the number of stopped or failed alerts is not known. It is not zero.",
     };
   }
   const quarantined = runtime.quarantined ? Object.keys(runtime.quarantined).length : 0;
@@ -90,18 +90,18 @@ export function readRuntimeAvailability(runtime: AlertsRuntimeHealth | undefined
  * counters, which are in-memory and reported as unknown when unreachable.
  */
 const SUPPRESSION_REASONS: Record<string, string> = {
-  session_cap: "per-session notification cap reached",
-  cooldown: "within the cooldown window after a previous notification",
-  already_fired: "already fired (once / once-per-session)",
-  storm_budget: "delivery budget or admission warming",
-  feed_gap: "a feed gap was detected",
-  stale_bar: "a stale candle was dropped",
-  warmup: "insufficient warmup history",
-  duplicate_occurrence: "duplicate occurrence already recorded",
-  not_owner: "another worker holds the evaluation lease",
-  lease_lost: "the evaluation lease was lost",
-  ltp_gap: "an LTP silence gap invalidated continuity",
-  candle_correction: "a corrected candle was handled",
+  session_cap: "limit of messages for the session reached",
+  cooldown: "too soon after the last message",
+  already_fired: "already sent (once only)",
+  storm_budget: "too many messages or still warming up",
+  feed_gap: "the price feed had a gap",
+  stale_bar: "an old candle was ignored",
+  warmup: "not enough history yet",
+  duplicate_occurrence: "already sent for this time",
+  not_owner: "another checker is already handling it",
+  lease_lost: "this checker lost its turn",
+  ltp_gap: "prices stopped arriving for a while",
+  candle_correction: "a corrected candle was dealt with",
 };
 
 export function describeSuppression(reason: string): string {
@@ -112,7 +112,7 @@ export function describeSuppression(reason: string): string {
 export function deliveryStatusLabel(status: string): { label: string; tone: "positive" | "warning" | "danger" | "neutral" } {
   switch (status) {
     case "delivered":
-      return { label: "provider accepted", tone: "positive" };
+      return { label: "sent", tone: "positive" };
     case "pending":
       return { label: "pending", tone: "neutral" };
     case "failed":

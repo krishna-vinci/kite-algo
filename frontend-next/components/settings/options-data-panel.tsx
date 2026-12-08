@@ -48,20 +48,20 @@ function draftFromSettings(data: OptionsSettings): OptionsDraft {
 
 function validateDraft(draft: OptionsDraft): string | null {
   if (draft.alwaysOn.length > MAX_ALWAYS_ON) {
-    return `Choose at most ${MAX_ALWAYS_ON} always-on underlyings.`;
+    return `Choose at most ${MAX_ALWAYS_ON} always-on indexes or shares.`;
   }
   if (!Number.isInteger(draft.cadenceSec) || draft.cadenceSec < CADENCE_MIN || draft.cadenceSec > CADENCE_MAX) {
-    return `Chain refresh must be between ${CADENCE_MIN} and ${CADENCE_MAX} seconds.`;
+    return `Price refresh must be between ${CADENCE_MIN} and ${CADENCE_MAX} seconds.`;
   }
   if (
     !Number.isFinite(draft.minIntervalSec) ||
     draft.minIntervalSec < MIN_INTERVAL_MIN ||
     draft.minIntervalSec > MIN_INTERVAL_MAX
   ) {
-    return `Min interval must be between ${MIN_INTERVAL_MIN} and ${MIN_INTERVAL_MAX} seconds.`;
+    return `Shortest time must be between ${MIN_INTERVAL_MIN} and ${MIN_INTERVAL_MAX} seconds.`;
   }
   if (draft.minIntervalSec > draft.cadenceSec) {
-    return "Min interval cannot be greater than the chain refresh interval.";
+    return "Shortest time cannot be longer than the price refresh time.";
   }
   if (!Number.isInteger(draft.idleStopMinutes) || draft.idleStopMinutes < 0 || draft.idleStopMinutes > IDLE_STOP_MAX) {
     return `Idle stop must be between 0 and ${IDLE_STOP_MAX} minutes (0 keeps chains running until market close).`;
@@ -140,7 +140,7 @@ export function OptionsDataPanel() {
       return;
     }
     if (draft.alwaysOn.length >= MAX_ALWAYS_ON) {
-      toast.error(`You can keep at most ${MAX_ALWAYS_ON} underlyings always-on.`);
+      toast.error(`You can keep at most ${MAX_ALWAYS_ON} indexes or shares always on.`);
       return;
     }
     const nextSet = new Set(draft.alwaysOn);
@@ -211,9 +211,7 @@ export function OptionsDataPanel() {
               What &ldquo;always-on&rdquo; means
             </p>
             <p className="mt-1 text-sm leading-6 text-muted-foreground">
-              Always-on underlyings keep their option chain running continuously. Others start on demand
-              when a strategy, the Options page, or protection needs them, and stop again after the idle
-              timeout below.
+              Always-on indexes or shares keep their option prices updating all the time. Others start when a strategy, the Options page or a stop-loss needs them, and stop again after the idle time below.
             </p>
           </div>
         </div>
@@ -221,12 +219,12 @@ export function OptionsDataPanel() {
         <div className="space-y-4 rounded-xl border border-border/70 bg-background/45 p-4">
           <div>
             <p className="text-xs font-semibold text-muted-foreground">
-              Always-on underlyings (max {MAX_ALWAYS_ON})
+              Always-on indexes or shares (max {MAX_ALWAYS_ON})
             </p>
             <p className="mt-1 text-xs text-muted-foreground">
               {draft.alwaysOn.length === 0
-                ? "On-demand only: no chain runs until a strategy, the Options page or protection needs one."
-                : "Leave all unchecked to run every chain on demand only."}
+                ? "None always on: prices start only when a strategy, the Options page or a stop-loss needs them."
+                : "Leave all unticked to start everything only when needed."}
             </p>
             <div className="mt-2 grid gap-2 sm:grid-cols-2">
               {data.available_underlyings.map((underlying) => (
@@ -246,12 +244,12 @@ export function OptionsDataPanel() {
               ))}
             </div>
             <p className="mt-1 text-xs text-dim">
-              Others start on demand when a strategy, the Options page, or protection needs them.
+              Others start when a strategy, the Options page or a stop-loss needs them.
             </p>
           </div>
 
           <label className="grid gap-1.5 text-xs text-muted-foreground" htmlFor="options-cadence">
-            Chain refresh (seconds)
+            Price refresh (seconds)
             <input
               id="options-cadence"
               type="number"
@@ -264,21 +262,21 @@ export function OptionsDataPanel() {
             />
           </label>
           <p className="text-xs text-dim">
-            Default 5s. Index and premium stop levels do not depend on this.
+            Default 5s. Stop-loss levels do not depend on this.
           </p>
 
           <label className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-background/35 px-3 py-2 text-sm text-foreground/80">
-            <span className="font-medium">Update on ticks</span>
+            <span className="font-medium">Update on every price change</span>
             <Switch
               checked={draft.tickDriven}
               onCheckedChange={(checked) => setDraft({ ...draft, tickDriven: checked })}
-              aria-label="Toggle update on ticks"
+              aria-label="Update on every price change"
             />
           </label>
 
           {draft.tickDriven && (
             <label className="grid gap-1.5 text-xs text-muted-foreground" htmlFor="options-min-interval">
-              Min interval between tick-driven updates (seconds)
+              Shortest time between updates (seconds)
               <input
                 id="options-min-interval"
                 type="number"
@@ -293,7 +291,7 @@ export function OptionsDataPanel() {
           )}
 
           <label className="grid gap-1.5 text-xs text-muted-foreground" htmlFor="options-idle-stop">
-            Stop idle on-demand chains after (minutes)
+            Stop unused option prices after (minutes)
             <input
               id="options-idle-stop"
               type="number"
@@ -314,7 +312,7 @@ export function OptionsDataPanel() {
               value={reason}
               onChange={(event) => setReason(event.target.value)}
               rows={2}
-              placeholder="e.g. widening BANKNIFTY refresh for the new spread strategy"
+              placeholder="e.g. slower refresh for BANKNIFTY"
               className="rounded-xl border border-border/70 bg-background/70 px-3 py-2 text-sm text-foreground outline-none transition-colors focus:border-primary/45"
             />
           </label>
@@ -333,18 +331,18 @@ export function OptionsDataPanel() {
       </div>
 
       <div className="mt-4">
-        <p className="text-xs font-semibold text-muted-foreground">Sessions</p>
+        <p className="text-xs font-semibold text-muted-foreground">Running now</p>
         <div className="mt-2 overflow-auto rounded-xl border border-border/60">
           <table className="w-full text-left text-xs">
             <thead className="bg-background/60 text-xs text-dim">
               <tr>
-                <th className="px-3 py-2 font-medium">Underlying</th>
+                <th className="px-3 py-2 font-medium">Index or share</th>
                 <th className="px-3 py-2 font-medium">Running</th>
                 <th className="px-3 py-2 font-medium">Always-on</th>
-                <th className="px-3 py-2 font-medium">Reasons</th>
+                <th className="px-3 py-2 font-medium">Why</th>
                 <th className="px-3 py-2 font-medium">Last used</th>
                 <th className="px-3 py-2 font-medium">Last update</th>
-                <th className="px-3 py-2 font-medium text-right">Tokens</th>
+                <th className="px-3 py-2 font-medium text-right">Instruments</th>
               </tr>
             </thead>
             <tbody>
@@ -366,7 +364,7 @@ export function OptionsDataPanel() {
               {data.sessions.length === 0 && (
                 <tr>
                   <td colSpan={7} className="px-3 py-4 text-center text-dim">
-                    No sessions running.
+                    Nothing is running.
                   </td>
                 </tr>
               )}
