@@ -34,12 +34,13 @@ def coordinate(row):
 def _message(code, product, short):
     if code == "BROKER_POSITION_ABSENT":
         if product == "CNC":
-            return "Kite shows no position. The shares may be in holdings and must be sold in Kite."
+            return "Kite shows no sellable CNC shares for this strategy book."
         return "Kite shows no position, but the strategy still has an attributed quantity."
     if code == "HEDGE_PROTECTS_OPEN_SHORT":
         return f"Close the short {short} first." if short else "Close the related short option first."
     return {
         "MARKET_CLOSED": "The exchange is closed. Try Flatten again when it opens.",
+        "HOLDINGS_UNAVAILABLE": "Kite holdings could not be read or validated. Try Flatten again when holdings are available.",
         "POSITION_FLAT": "The strategy book and broker position are flat.",
         "TARGET_ACCOUNTED": "The close filled and its trades are accounted.",
         "STRATEGY_POSITION_ABSENT": "The strategy book is flat.",

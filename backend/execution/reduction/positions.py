@@ -14,6 +14,10 @@ class PositionsUnavailable(RuntimeError):
     """Fresh broker positions could not be read or validated."""
 
 
+class HoldingsUnavailable(RuntimeError):
+    """Fresh broker holdings could not be read or validated."""
+
+
 def _integer_quantity(value: Any, field: str) -> int:
     if isinstance(value, bool):
         raise PositionsUnavailable(f"position {field} is a boolean")
@@ -82,3 +86,37 @@ async def read_positions(kite: Any) -> dict[tuple[str, str, str], BrokerPosition
     except Exception as exc:
         raise PositionsUnavailable("positions payload is invalid") from exc
 
+
+async def read_holding(kite: Any, exchange: str, symbol: str, token: int) -> tuple[int, int]:
+    """Return unpledged delivery quantity and used quantity for one share.
+
+    A demat holding has no exchange: Kite often labels an NSE purchase as BSE,
+    with the BSE token. The exact row wins; otherwise the other exchange's row
+    for the same symbol is the same holding.
+    """
+    try:
+        payload = await asyncio.to_thread(kite.holdings)
+        if not isinstance(payload, list):
+            raise ValueError("holdings payload is not a list")
+        holdings = {}
+        for row in payload:
+            if not isinstance(row, Mapping):
+                raise ValueError("holding row is not a mapping")
+            identity = (_required_text(row, "exchange"), _required_text(row, "tradingsymbol"),
+                        _integer_quantity(row.get("instrument_token"), "instrument_token"))
+            quantity = _integer_quantity(row.get("quantity"), "quantity")
+            t1 = _integer_quantity(row.get("t1_quantity", 0), "t1_quantity")
+            used = _integer_quantity(row.get("used_quantity", 0), "used_quantity")
+            pledged = _integer_quantity(row.get("collateral_quantity", 0), "collateral_quantity")
+            if identity in holdings or identity[2] <= 0 or min(quantity, t1, used, pledged) < 0:
+                raise ValueError("duplicate or invalid holding row")
+            holdings[identity] = quantity + t1 - pledged, used
+        if (exchange, symbol, token) in holdings:
+            return holdings[exchange, symbol, token]
+        other = {"NSE": "BSE", "BSE": "NSE"}.get(exchange)
+        matches = [row for key, row in holdings.items() if key[:2] == (other, symbol)]
+        if len(matches) > 1:
+            raise ValueError("ambiguous holding")
+        return matches[0] if matches else (0, 0)
+    except Exception as exc:
+        raise HoldingsUnavailable("broker holdings are unavailable or invalid") from exc

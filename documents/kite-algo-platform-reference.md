@@ -983,6 +983,15 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 - `GET /worker/runs/{id}/positions` rebuilds the strategy's own book when it is stale, and always for paper.
 - A held live position that matches the published book does not block the strategy's next run.
 - Live Flatten withdraws leftover approvals once the evaluator is proven stopped.
-- Still open: MIS reductions wait for square-off, Flatten cannot sell settled holdings, and a rebalance of an
-  invested portfolio can be refused because existing holdings count against the allocation twice.
+- Live owner Flatten can sell CNC holdings for an attributed strategy. Each send is capped by the freshly
+  published strategy book and by Kite's CNC net plus the available holding of the same share. Kite may label an NSE
+  purchase as a BSE holding, so the other exchange's row for the symbol is accepted when there is no exact row.
+  Availability includes T+1 shares, deducts pledged collateral, and applies the larger of `used_quantity` and
+  the negative CNC net as a debit. If Kite already reduced the holding quantity for a sale, this can undercount.
+  Working orders retain the existing clearance checks, and an unreadable or malformed holdings snapshot blocks
+  with `HOLDINGS_UNAVAILABLE`. The writer repeats sizing at the queue head. Recovery accounts and republishes
+  holding-sale fills, and a negative CNC net never triggers a buy. Account close and the kill switch size from
+  positions only (`backend/execution/reduction/{executor,positions}.py`).
+- Still open: MIS reductions wait for square-off, and a rebalance of an invested portfolio can be refused
+  because existing holdings count against the allocation twice.
 - `examples/hosted_platform/nifty_trend.py` is the reference one-instrument delivery strategy.

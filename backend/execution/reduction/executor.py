@@ -25,7 +25,7 @@ from backend.strategies.attribution import SqlAttributionStore
 from .metadata import InstrumentMetadataResolver, MetadataMissing, SUPPORTED_EXCHANGES
 from .models import ReductionResult, is_account_close
 from .ordering import phase_of
-from .positions import PositionsUnavailable, read_positions
+from .positions import HoldingsUnavailable, PositionsUnavailable, read_holding, read_positions
 from .recovery import lock_operation
 from .sizing import size_reduction, unreserved_quantity
 from .store import ReductionStore
@@ -38,7 +38,7 @@ _WORKING_STATUSES = {
 }
 _RETRY_DELAYS = (1, 2, 4)
 _TRANSIENT_READS = {
-    "POSITIONS_UNAVAILABLE", "ORDER_BOOK_UNAVAILABLE", "KITE_SESSION_UNAVAILABLE",
+    "POSITIONS_UNAVAILABLE", "HOLDINGS_UNAVAILABLE", "ORDER_BOOK_UNAVAILABLE", "KITE_SESSION_UNAVAILABLE",
     "STRATEGY_BOOK_UNAVAILABLE", "REDUCTION_PREFLIGHT_UNAVAILABLE", "ORDER_FILLS_NOT_ACCOUNTED",
 }
 _ALERT_STATES = {"blocked", "uncertain", "exhausted", "mismatch", "sign_changed"}
@@ -296,9 +296,14 @@ class ReductionExecutor:
         except Exception as exc:
             raise ReductionBlocked("STRATEGY_BOOK_UNAVAILABLE") from exc
 
+    @staticmethod
+    def _uses_holdings(op):
+        return op["product"] == "CNC" and bool(op["strategy_id"]) and op["authority_kind"] == "owner_flatten"
+
     async def _sizing(self, op, kite, instrument, *, placement_tag=None):
         own = unreserved_quantity(await self._own_quantity(op), op["retained_own_qty"])
         remaining = None if op["target_qty"] is None else max(0, op["target_qty"] - op["filled_qty"])
+        uses_holdings = self._uses_holdings(op)
         for read in range(4):
             try:
                 positions = await read_positions(kite)
@@ -308,8 +313,16 @@ class ReductionExecutor:
             if row and row.instrument_token != op["instrument_token"]:
                 raise ReductionBlocked("INSTRUMENT_METADATA_MISSING")
             broker = row.quantity if row else 0
-            if op["product"] == "CNC" and (broker < 0 or own < 0):
+            if op["product"] == "CNC" and (own < 0 or (broker < 0 and not uses_holdings)):
                 raise ReductionBlocked("CNC_NEGATIVE_IS_HOLDING_SALE")
+            if uses_holdings and own > 0:
+                try:
+                    held, used = await read_holding(kite, op["exchange"], op["tradingsymbol"], op["instrument_token"])
+                except HoldingsUnavailable as exc:
+                    raise ReductionBlocked("HOLDINGS_UNAVAILABLE") from exc
+                # Negative CNC net and used_quantity both report holding sales. Keep the larger debit
+                # even when Kite has already reduced the reported holding quantity.
+                broker = max(0, max(0, broker) + held - max(used, -broker))
             sizing = size_reduction(remaining_target=remaining, own=own, broker=broker,
                                     original_side=op["close_side"], lot_size=instrument.lot_size, attributed=bool(op["strategy_id"]))
             if sizing.outcome != "send":
@@ -318,7 +331,8 @@ class ReductionExecutor:
                 await self.per_strategy_hedge_block(op, kite, instrument, positions, placement_tag)
             midnight = datetime.combine(self.clock().astimezone(sessions.IST).date(), time.min, sessions.IST)
             accounted = await self._db(self.store.accounted_today, op, sizing.side, midnight, midnight + timedelta(days=1))
-            if (row.day_sell_quantity if sizing.side == "SELL" else row.day_buy_quantity) >= accounted:
+            day_quantity = (row.day_sell_quantity if sizing.side == "SELL" else row.day_buy_quantity) if row else 0
+            if day_quantity >= accounted:
                 return sizing, own, broker
             if read < 3:
                 await self.sleep(1)
@@ -633,7 +647,11 @@ class ReductionExecutor:
                 return await self._finish(op, "exhausted", "REDUCTION_ROUND_LIMIT", remaining=sizing.quantity, accounted=True)
             round_no = op["rounds_used"] + 1
             tag = "RX" + uuid4().hex[:10].upper()
-            ceiling = min(abs(own), abs(broker)) if op["strategy_id"] else abs(broker)
+            if self._uses_holdings(op):
+                # A broker availability cap can leave part of this book for a later round or attempt.
+                ceiling = own
+            else:
+                ceiling = min(abs(own), abs(broker)) if op["strategy_id"] else abs(broker)
             record = partial(self._record_claim, op, round_no, tag, sizing, ceiling)
 
             async def read_preflight():

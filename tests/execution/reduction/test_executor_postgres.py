@@ -456,7 +456,7 @@ async def test_chain_lock_and_caller_cancellation(context, monkeypatch):
     assert result.status == "closed" and len(context.kite.sent) == 1
 
 
-def attributed_context(context, monkeypatch, *, fail=False):
+def bind_strategy(context):
     from dataclasses import replace
     from backend.strategies.repository import SqlAlchemyStrategyRepository
 
@@ -479,6 +479,11 @@ def attributed_context(context, monkeypatch, *, fail=False):
             ) VALUES (:run, :strategy, :owner, :account, 'live', :owner, 'audited_mapping')
         """), {"run": run_id, "strategy": strategy_id, "owner": owner, "account": ACCOUNT})
 
+    return replace(context.target, strategy_id=strategy_id, run_id=run_id)
+
+
+def attributed_context(context, monkeypatch, *, fail=False):
+    target = bind_strategy(context)
     redis = SimpleNamespace(set=AsyncMock(return_value=True), eval=AsyncMock(return_value=1))
     monkeypatch.setattr(service, "get_redis", lambda: redis)
     context.kite.qty = 1
@@ -503,8 +508,7 @@ def attributed_context(context, monkeypatch, *, fail=False):
              "product": "MIS", "net_quantity": publications[-1]}
         ]
 
-    return (replace(context.target, strategy_id=strategy_id, run_id=run_id),
-            SimpleNamespace(publish=publish, open_positions=AsyncMock(side_effect=read)), publications)
+    return target, SimpleNamespace(publish=publish, open_positions=AsyncMock(side_effect=read)), publications
 
 
 @pytest.mark.asyncio
@@ -1385,7 +1389,7 @@ async def test_account_close_ignores_gtt_failure_and_removes_flat_stop_without_m
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", ["normal", "market_closed", "double_click", "restart", "timeout", "disconnect", "holdings"])
+@pytest.mark.parametrize("scenario", ["normal", "market_closed", "double_click", "restart", "timeout", "disconnect"])
 async def test_owner_live_flatten_itc_mis_through_route(context, monkeypatch, scenario):
     import asyncio
     from backend.api.services import flatten_reduction
@@ -1394,15 +1398,6 @@ async def test_owner_live_flatten_itc_mis_through_route(context, monkeypatch, sc
 
     target, book, publications = attributed_context(context, monkeypatch)
     monkeypatch.setenv("HOSTED_STRATEGY_ACCOUNT_SCOPES", ACCOUNT)
-    product = "CNC" if scenario == "holdings" else "MIS"
-    if scenario == "holdings":
-        context.kite.qty = 0
-        read = book.open_positions
-
-        async def positions_in_cnc(**scope):
-            return [dict(row, product="CNC") for row in await read(**scope)]
-
-        book.open_positions = positions_in_cnc
     instrument = str(uuid4())
     with context.factory.begin() as db:
         db.execute(text("""
@@ -1414,9 +1409,9 @@ async def test_owner_live_flatten_itc_mis_through_route(context, monkeypatch, sc
             INSERT INTO strategy_position_projection
               (account_id, strategy_id, execution_environment, identity_kind, identity_key, product,
                canonical_instrument_id, instrument_token, exchange, tradingsymbol, net_quantity, projection_version)
-            VALUES (:account, :strategy, 'live', 'canonical', :instrument, :product,
+            VALUES (:account, :strategy, 'live', 'canonical', :instrument, 'MIS',
                     :instrument, 408065, 'NSE', 'ITC', 1, 1)
-        """), {"account": ACCOUNT, "strategy": target.strategy_id, "instrument": instrument, "product": product})
+        """), {"account": ACCOUNT, "strategy": target.strategy_id, "instrument": instrument})
 
     publish = book.publish
 
@@ -1499,11 +1494,6 @@ async def test_owner_live_flatten_itc_mis_through_route(context, monkeypatch, sc
                 assert response.json()["items"][0]["detail"]["attempt"] == 2
     assert response.status_code == 200, response.text
     result = response.json()
-    if scenario == "holdings":
-        assert result["status"] == "blocked" and result["refusal"] == "BROKER_POSITION_ABSENT"
-        assert "must be sold in Kite" in result["items"][0]["detail"]["reason"]
-        assert not context.kite.sent
-        return
     assert result["status"] == "complete", result
     assert result["items"][0]["detail"]["quantity_at_start"] == 1
     assert result["items"][0]["detail"]["quantity_left"] == 0
@@ -1516,12 +1506,207 @@ async def test_owner_live_flatten_itc_mis_through_route(context, monkeypatch, sc
                               {"strategy": target.strategy_id}).scalar_one() == 0
 
 
+@pytest.fixture(scope="module")
+def delivery_catalog(factory):
+    with factory.begin() as db:
+        ids = {"instrument": str(uuid4()), "generation": str(uuid4())}
+        db.execute(text("""
+            INSERT INTO instrument_catalog_generations (id, status, published_at)
+            VALUES (:generation, 'published', NOW() - interval '1 week')
+        """), ids)
+        db.execute(text("""
+            INSERT INTO instrument_catalog_records
+                (instrument_id, identity_key, public_key, exchange, tradingsymbol, name, instrument_type, lot_size)
+            VALUES (:instrument, :instrument, 'NSE:ITC', 'NSE', 'ITC', 'ITC', 'EQ', 1)
+        """), ids)
+        db.execute(text("""
+            INSERT INTO instrument_broker_mappings
+                (instrument_id, broker, broker_exchange, broker_symbol, broker_token, valid_from_generation, is_current)
+            VALUES (:instrument, 'kite', 'NSE', 'ITC', 408065, :generation, true)
+        """), ids)
+
+
+async def delivery_book(context, monkeypatch, quantity, holding):
+    from backend.broker_api.orders.models import PlaceOrderRequest
+    from backend.broker_api.orders.worker_execution_links import WorkerExecutionLinksStore
+    from backend.strategies.attribution import SqlAttributionStore, StrategyAttributionService
+
+    target = bind_strategy(context)
+    kite = context.kite
+    identity = dict(exchange="NSE", tradingsymbol="ITC", instrument_token=408065)
+    holding.update(identity)
+    kite.qty = 0
+    bought = 0
+
+    def positions():
+        return {"net": [dict(identity, product="CNC", quantity=kite.qty, day_buy_quantity=max(bought, kite.qty + kite.sold),
+                             day_sell_quantity=kite.sold)] if kite.qty or kite.sold else []}
+
+    def place(**params):
+        nonlocal bought
+        amount = params["quantity"] if kite.fill is None else kite.fill
+        if params["transaction_type"] == "BUY":
+            bought += amount
+            kite.qty += amount
+        else:
+            assert amount <= holding["quantity"] + holding.get("t1_quantity", 0) + kite.qty
+            kite.qty -= amount
+            kite.sold += amount
+            holding["used_quantity"] = holding.get("used_quantity", 0) + amount
+        order_id = uuid4().hex
+        kite.sent.append(params)
+        kite.orders_by_id[order_id] = dict(
+            params, order_id=order_id, status="COMPLETE" if amount == params["quantity"] else "OPEN",
+            exchange_order_id=order_id, instrument_token=408065, average_price=100, filled_quantity=amount,
+            order_timestamp=context.clock(), exchange_update_timestamp=context.clock(),
+        )
+        return order_id
+
+    monkeypatch.setattr(kite, "positions", positions)
+    monkeypatch.setattr(kite, "holdings", lambda: [dict(holding)], raising=False)
+    monkeypatch.setattr(kite, "place_order", place)
+    links = WorkerExecutionLinksStore(context.factory)
+    monkeypatch.setattr(service, "worker_execution_links_store", links)
+    context.runtime.execution_links_store = links
+    redis = SimpleNamespace(set=AsyncMock(return_value=True), eval=AsyncMock(return_value=1))
+    monkeypatch.setattr(service, "get_redis", lambda: redis)
+    book = StrategyAttributionService(SqlAttributionStore(session_factory=context.factory))
+    executor = make_executor(context, attribution_service=book)
+    context.clock.now -= timedelta(days=1)
+    try:
+        buy = await context.orders_service.place_order(kite, PlaceOrderRequest(
+            exchange="NSE", tradingsymbol="ITC", product="CNC", transaction_type="BUY",
+            quantity=quantity, variety="regular", order_type="MARKET", attribution={
+                "strategy_run_id": target.run_id, "strategy_name": target.strategy_id, "strategy_family": "test",
+                "execution_mode": "live", "account_ref": ACCOUNT, "entry_surface": "test",
+                "client_order_ref": "BUY" + uuid4().hex[:10],
+            },
+        ), "delivery-entry")
+        scope = dict(account_id=ACCOUNT, strategy_id=target.strategy_id, execution_environment="live")
+        await executor._observe(scope, kite.orders())
+        await executor._sync(scope, kite, [buy.order_id])
+        await book.publish(**scope)
+        assert [row["net_quantity"] for row in await book.open_positions(**scope)] == [quantity]
+    finally:
+        context.clock.now += timedelta(days=1)
+    kite.qty = bought = 0
+    kite.sent.clear()
+    kite.orders_by_id.clear()
+    return target.strategy_id, book, executor, scope
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["overnight", "t1", "partial", "lost_reply", "pledged", "used", "net_debit",
+                                      "reduced_balance", "open_sell", "unreadable", "malformed", "wrong_identity",
+                                      "queue_head", "limited", "mixed", "other_exchange"])
+async def test_owner_flatten_cnc_delivery(context, monkeypatch, delivery_catalog, scenario):
+    import asyncio
+
+    from tests.api.test_strategy_owner_actions_api import _client, _flatten_item, _post_flatten
+
+    kite = context.kite
+    quantity = 2 if scenario in {"partial", "limited", "mixed"} else 1
+    holding = {"quantity": 10 + quantity}
+    if scenario == "t1":
+        holding.update(quantity=0, t1_quantity=1)
+    if scenario in {"pledged", "limited"}:
+        holding.update(collateral_quantity=11)
+    if scenario in {"partial", "mixed"}:
+        holding.update(collateral_quantity=10)
+    if scenario == "mixed":
+        holding["quantity"] -= 1
+    if scenario in {"used", "net_debit", "reduced_balance"}:
+        holding.update(quantity=2, used_quantity=2 if scenario != "net_debit" else 0)
+    strategy_id, book, executor, scope = await delivery_book(context, monkeypatch, quantity, holding)
+    monkeypatch.setenv("HOSTED_STRATEGY_ACCOUNT_SCOPES", ACCOUNT)
+    blocked = None
+    expected_sells = [1]
+    if scenario == "partial":
+        kite.fill = 1
+        expected_sells = [2, 1]
+    if scenario == "limited":
+        expected_sells = [1, 1]
+    if scenario == "mixed":
+        expected_sells = [2]
+        kite.qty = 1
+    if scenario == "lost_reply":
+        place = kite.place_order
+
+        def lose_reply(**params):
+            place(**params)
+            kite.hide_until = 100
+            raise TimeoutError("broker accepted before connection was lost")
+
+        monkeypatch.setattr(kite, "place_order", lose_reply)
+    if scenario in {"pledged", "used", "net_debit", "reduced_balance", "wrong_identity", "queue_head"}:
+        blocked = "BROKER_POSITION_ABSENT"
+    if scenario in {"net_debit", "reduced_balance"}:
+        kite.qty, kite.sold = -2, 2
+    if scenario == "wrong_identity":
+        monkeypatch.setattr(kite, "holdings", lambda: [dict(holding, instrument_token=11),
+                                                     dict(holding, tradingsymbol="TCS")])
+    if scenario == "other_exchange":
+        monkeypatch.setattr(kite, "holdings", lambda: [dict(holding, exchange="BSE", instrument_token=128209924)])
+    if scenario == "queue_head":
+        monkeypatch.setattr(kite, "holdings", Mock(side_effect=[[dict(holding)], [], []]))
+    if scenario == "open_sell":
+        kite.orders_by_id["manual-sell"] = dict(order_id="manual-sell", exchange="NSE", tradingsymbol="ITC",
+                                               product="CNC", status="OPEN", transaction_type="SELL", quantity=1,
+                                               filled_quantity=0, pending_quantity=1)
+        blocked = "BROKER_ORDER_WORKING"
+    if scenario in {"unreadable", "malformed"}:
+        read = (Mock(side_effect=OSError("unavailable")) if scenario == "unreadable"
+                else lambda: [dict(holding, used_quantity=True)])
+        monkeypatch.setattr(kite, "holdings", read)
+        blocked = "HOLDINGS_UNAVAILABLE"
+
+    async with _client(context.factory, monkeypatch, username="executor-test", reduction_executor=executor) as client:
+        if scenario == "overnight":
+            first, response = await asyncio.gather(_post_flatten(client, strategy_id), _post_flatten(client, strategy_id))
+            assert first.json()["operation_id"] == response.json()["operation_id"]
+        else:
+            response = await _post_flatten(client, strategy_id)
+        if scenario == "limited":
+            first = response.json()
+            assert first["status"] == "blocked" and first["refusal"] == "BROKER_POSITION_ABSENT", first
+            assert _flatten_item(first, "nonoption_reduction")["detail"]["quantity_left"] == 1
+            assert kite.sold == 1
+            holding["collateral_quantity"] = 10
+            response = await _post_flatten(client, strategy_id)
+            assert response.json()["operation_id"] == first["operation_id"]
+    assert response.status_code == 200, response.text
+    if scenario == "lost_reply":
+        assert response.json()["refusal"] == "BROKER_OUTCOME_UNKNOWN"
+        assert kite.qty == -1 and len(kite.sent) == 1
+        kite.hide_until = 0
+        executor = make_executor(context, attribution_service=book)
+        assert (await executor.recover())["recovered"] == 1
+    if blocked:
+        body = response.json()
+        assert body["status"] == "blocked" and body["refusal"] == blocked, body
+        assert not kite.sent and not kite.cancelled
+        return
+    async with _client(context.factory, monkeypatch, username="executor-test", reduction_executor=executor) as client:
+        resumed = await _post_flatten(client, strategy_id)
+    assert resumed.status_code == 200 and resumed.json()["status"] == "complete", resumed.text
+    completed = resumed.json() if scenario == "lost_reply" else response.json()
+    assert completed["status"] == "complete", completed
+    item = _flatten_item(completed, "nonoption_reduction")
+    assert item["detail"]["quantity_left"] == 0 and item["detail"]["accounting_complete"]
+    assert [(row["transaction_type"], row["quantity"]) for row in kite.sent] == [("SELL", n) for n in expected_sells]
+    assert kite.sold == quantity and kite.qty == -quantity + (1 if scenario == "mixed" else 0)
+    assert holding["quantity"] + holding.get("t1_quantity", 0) + kite.qty == (0 if scenario == "t1" else 10)
+    assert await book.open_positions(**scope) == []
+
+
 @pytest.mark.asyncio
 async def test_account_close_keeps_only_flat_cnc_holdings_sales(context, monkeypatch):
     multi_position_kite(context, monkeypatch, [
         ("NSE", "HOLD", "CNC", 0, "EQ", ""), ("NSE", "STOP", "MIS", 0, "EQ", ""),
     ])
     closer = account_close(context)
+    holdings = Mock(return_value=[dict(exchange="NSE", tradingsymbol="HOLD", instrument_token=11, quantity=11)])
+    monkeypatch.setattr(context.kite, "holdings", holdings, raising=False)
     for order_id, product, symbol, kind in (("hold", "CNC", "HOLD", "LIMIT"), ("stop", "MIS", "STOP", "SL")):
         context.kite.orders_by_id[order_id] = dict(
             order_id=order_id, exchange="NSE", tradingsymbol=symbol, product=product,
@@ -1531,6 +1716,8 @@ async def test_account_close_keeps_only_flat_cnc_holdings_sales(context, monkeyp
     preview = await closer.preview("owner")
     response = await closer.start("owner", preview["confirm_token"], "Close")
     assert response["complete"] and context.kite.cancelled == ["stop"]
+    holdings.assert_not_called()
+    assert not context.kite.sent
     assert next(row for row in response["rows"] if row["symbol"] == "HOLD")["reason"] == "Order on holdings, not touched."
 
 

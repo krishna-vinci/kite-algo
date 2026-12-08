@@ -2971,6 +2971,13 @@ async def test_live_flatten_reduces_other_books_when_one_submission_is_dead(sess
                and row["state"] == "blocked" for row in items)
 
 
+def test_live_flatten_explains_cnc_holdings_refusals():
+    from backend.api.services.flatten_reduction import _message
+
+    assert "could not be read or validated" in _message("HOLDINGS_UNAVAILABLE", "CNC", None)
+    assert "no sellable CNC shares" in _message("BROKER_POSITION_ABSENT", "CNC", None)
+
+
 def test_live_flatten_manifest_keeps_option_progress_across_stages():
     from backend.api.services.flatten_reduction import merge_option_stage_items
 
