@@ -470,6 +470,7 @@ class ScheduleScheduler:
         strategy_id: str,
         account_scope: str,
         before_due_at: datetime,
+        owner_id: Optional[str] = None,
     ) -> bool:
         """Whether an earlier occurrence of this schedule is still unresolved.
 
@@ -537,21 +538,27 @@ class ScheduleScheduler:
         for proposal, reservation, job, reconciled_at, request, request_reservation, unresolved_send in rows:
             ended = job in QUIET_JOB_STATUSES or (job == "recovery_required" and reconciled_at is not None)
             if not proposal:
-                if not ended:
-                    return True
+                blocked = not ended
+            elif proposal == "refused":
                 continue
-            if proposal == "refused":
-                continue
-            if (
+            elif (
                 unresolved_send or request in ("dispatching", "dispatch_unresolved")
                 or reservation in UNRESOLVED_RESERVATION_STATUSES
             ):
+                blocked = True
+            else:
+                blocked = (proposal == "validated" and not reservation
+                           and not (request in ("refused", "rejected") and not request_reservation)
+                           and (request is not None or not ended))
+            if blocked:
+                attempt = getattr(self._submitter, "finish_predecessor_continuation", None)
+                if owner_id and job == "recovery_required" and not ended and callable(attempt):
+                    attempt(owner_id=owner_id, strategy_id=strategy_id)
+                    return self.previous_work_unresolved(
+                        schedule_id=schedule_id, strategy_id=strategy_id, account_scope=account_scope,
+                        before_due_at=before_due_at,
+                    )
                 return True
-            if proposal == "validated" and not reservation:
-                if request in ("refused", "rejected") and not request_reservation:
-                    continue
-                if request is not None or not ended:
-                    return True
         return False
 
     # -- the tick -----------------------------------------------------------
@@ -833,6 +840,7 @@ class ScheduleScheduler:
             strategy_id=str(schedule.get("strategy_id") or ""),
             account_scope=str(schedule.get("account_scope") or ""),
             before_due_at=occurrence.due_at,
+            owner_id=str(schedule.get("owner_id") or ""),
         ):
             # Overlap policy: not skipped forever and not run anyway. The row
             # stays pending so the next tick retries it - and our claim is given

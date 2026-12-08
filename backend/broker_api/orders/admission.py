@@ -17,9 +17,23 @@ from backend.broker_api.orders.autoslice import autoslice_parent_id
 from backend.broker_api.orders.writer import OrderNotSent
 from backend.broker_api.session.kite_session import get_client_account_id, make_account_id
 
-OPEN_CLAIMS = """(
-    state IN ('pending', 'unknown', 'placed', 'working')
-    OR (state = 'terminal' AND fills_accounted_quantity < filled_quantity)
+CNC_SETTLED_ORDER = """
+    product = 'CNC' AND (state = 'terminal' OR NOT autoslice) AND (
+        SELECT COALESCE(SUM(f.quantity), 0)
+        FROM public.order_trade_fills f
+        WHERE f.account_id = kite_write_claims.account_id AND f.applied_to_position
+          AND f.order_id IN (SELECT kite_write_claims.broker_order_id UNION ALL
+                             SELECT o.broker_order_id FROM public.kite_write_claim_orders o
+                             WHERE o.claim_id = kite_write_claims.claim_id)
+    ) >= GREATEST(filled_quantity, COALESCE((
+        SELECT p.last_seen_filled_quantity FROM public.order_state_projection p
+        WHERE p.account_id = kite_write_claims.account_id AND p.order_id = kite_write_claims.broker_order_id
+          AND p.terminal
+    ), CASE WHEN state = 'terminal' THEN filled_quantity ELSE quantity END))
+"""
+OPEN_CLAIMS = f"""(
+    state IN ('pending', 'unknown') OR (state IN ('placed', 'working') AND NOT ({CNC_SETTLED_ORDER}))
+    OR (state = 'terminal' AND fills_accounted_quantity < filled_quantity AND NOT ({CNC_SETTLED_ORDER}))
 )"""
 _IST = ZoneInfo("Asia/Kolkata")
 TERMINAL_ORDER_STATUSES = frozenset({"COMPLETE", "CANCELLED", "REJECTED", "LAPSED"})
@@ -67,28 +81,32 @@ def _strategy_cnc_order_open(db, coordinate, side, client_order_ref):
         JOIN public.strategy_run_bindings owner ON owner.strategy_run_id = prior.strategy_run_id
             AND owner.account_id = prior.account_id AND owner.execution_environment = 'live'
             AND owner.strategy_id = binding.strategy_id
-        WHERE ours.account_id = :account_id AND ours.client_order_ref = :tag
-          AND (c.state IN ('pending', 'unknown', 'placed', 'working') OR (
-            c.state = 'terminal' AND c.filled_quantity > 0
-            AND (c.fills_accounted_quantity < c.filled_quantity OR (NOT EXISTS (
-                SELECT 1 FROM public.live_plan_submissions s
-                WHERE s.account_id = c.account_id AND s.strategy_id = owner.strategy_id
-                  AND s.step_ref = prior.idempotency_key
-                  AND (s.detail ->> 'kite_write_claim_id' = c.claim_id OR s.broker_order_ids ? c.broker_order_id)
-                  AND (s.state = 'filled' OR s.detail ->> 'published_generation' IS NOT NULL)
-            )
-            AND NOT EXISTS (
-                SELECT 1 FROM public.reduction_operation_orders r
-                JOIN public.reduction_operations op ON op.op_id = r.op_id
-                WHERE r.claim_id = c.claim_id AND r.slice_no = 0
-                  AND op.strategy_id = owner.strategy_id
-                  AND r.filled_qty = c.filled_quantity AND r.fills_ingested_qty >= c.filled_quantity
-                  AND (r.round_no < op.rounds_used OR op.accounting_complete)
-                  AND op.ledger_version IS NOT NULL
-            )))
-          ))
+        LEFT JOIN public.strategy_projection_state book ON book.account_id = owner.account_id
+            AND book.strategy_id = owner.strategy_id AND book.execution_environment = 'live'
+        LEFT JOIN public.order_state_projection broker ON broker.account_id = c.account_id
+            AND broker.order_id = c.broker_order_id AND broker.terminal
+        CROSS JOIN LATERAL (
+            SELECT COALESCE(SUM(quantity), 0) AS quantity, MAX(applied_at) AS applied_at
+            FROM public.order_trade_fills
+            WHERE account_id = c.account_id AND applied_to_position AND applied_at IS NOT NULL
+              AND order_id IN (SELECT c.broker_order_id UNION ALL
+                               SELECT o.broker_order_id FROM public.kite_write_claim_orders o WHERE o.claim_id = c.claim_id)
+        ) fills
+        WHERE ours.account_id = :account_id AND ours.client_order_ref = :tag AND (
+            c.state IN ('pending', 'unknown')
+            OR (c.state IN ('placed', 'working') AND broker.order_id IS NULL
+                AND (c.autoslice OR fills.quantity < c.quantity))
+            OR (c.state IN ('placed', 'working', 'terminal')
+                AND (fills.quantity < GREATEST(c.filled_quantity, broker.last_seen_filled_quantity)
+                     OR (fills.quantity > 0 AND COALESCE(book.last_rebuild_at, '-infinity') < fills.applied_at)))
+        )
         LIMIT 1
     """), {**coordinate, "side": side, "tag": client_order_ref}).first() is not None
+
+
+def lock_fill_evidence(db, account_id, *, shared=False):
+    lock = "pg_advisory_xact_lock_shared" if shared else "pg_advisory_xact_lock"
+    db.execute(text(f"SELECT {lock}(hashtextextended(:key, 0))"), {"key": f"fill-evidence:{account_id}"})
 
 
 def claim_write(db, *, account_id, exchange, tradingsymbol, product, side, quantity,
@@ -499,10 +517,11 @@ def update_modified_quantity(db, account_id, order_id, quantity):
 
 
 def list_open_claims(db):
-    return [dict(row) for row in db.execute(text(f"""
+    rows = db.execute(text(f"""
         SELECT *, GREATEST(0, EXTRACT(EPOCH FROM NOW() - created_at))::bigint AS age_seconds
         FROM public.kite_write_claims WHERE {OPEN_CLAIMS} ORDER BY created_at, claim_id
-    """)).mappings()]
+    """)).mappings()
+    return [dict(row, state="unknown") if _stale_placement(row) else dict(row) for row in rows]
 
 
 def has_open_claims(db, account_id):
@@ -511,20 +530,39 @@ def has_open_claims(db, account_id):
     """), {"account": account_id}).scalar_one()
 
 
+def _stale_placement(row):
+    return (row["state"] in ("placed", "working")
+            and row["created_at"].astimezone(_IST).date() < datetime.now(_IST).date())
+
+
+def _resolution_orders(db, row):
+    orders = _children(db, row["claim_id"])
+    if not orders and _stale_placement(row) and not row["autoslice"] and row["broker_order_id"]:
+        order_id = row["broker_order_id"]
+        accounted = db.scalar(text("""
+            SELECT COALESCE(SUM(quantity), 0) FROM public.order_trade_fills
+            WHERE account_id = :account AND order_id = :order AND applied_to_position
+        """), {"account": row["account_id"], "order": order_id})
+        return [{"broker_order_id": order_id, "quantity": row["quantity"], "accounted": accounted}]
+    return orders
+
+
 def resolve_claim(session_factory, kite, claim_id, *, actor, outcome, reason, evidence):
     if not reason.strip() or not evidence.strip() or outcome not in ("never_created", "accepted_children_only"):
         raise HTTPException(422, "Outcome, reason and evidence are required")
     with session_factory() as db:
         initial = db.execute(text("""
-            SELECT account_id, state, reconcile_reason FROM public.kite_write_claims WHERE claim_id = :id
+            SELECT * FROM public.kite_write_claims WHERE claim_id = :id
         """), {"id": claim_id}).mappings().one_or_none()
         if initial is None:
             raise HTTPException(404, "Write claim not found")
         if initial["account_id"] != system_account(db):
             raise HTTPException(409, "ACCOUNT_NOT_RECONCILED")
-    if outcome == "never_created" and initial["state"] != "unknown":
+        known_orders = _resolution_orders(db, initial) if _stale_placement(initial) else []
+    stale = _stale_placement(initial)
+    if outcome == "never_created" and initial["state"] != "unknown" and not stale:
         raise HTTPException(409, "UNKNOWN_WRITE_CLAIM_REQUIRED")
-    if outcome == "accepted_children_only" and initial["reconcile_reason"] != "AUTOSLICE_SHORT":
+    if outcome == "accepted_children_only" and initial["reconcile_reason"] != "AUTOSLICE_SHORT" and not stale:
         raise HTTPException(409, "AUTOSLICE_SHORT_REQUIRED")
     if initial["account_id"] != get_client_account_id(kite, session_factory=session_factory):
         raise HTTPException(409, "ACCOUNT_NOT_RECONCILED")
@@ -534,6 +572,14 @@ def resolve_claim(session_factory, kite, claim_id, *, actor, outcome, reason, ev
             not isinstance(order, dict) or not _order_id(order.get("order_id")) for order in orders
         ):
             raise ValueError("Invalid broker order book")
+        if stale and outcome == "accepted_children_only":
+            visible = {order["order_id"] for order in orders}
+            for known in known_orders:
+                oid = known["broker_order_id"]
+                if oid not in visible:
+                    history = kite.order_history(oid)
+                    if history and history[-1].get("order_id") == oid:
+                        orders = [*orders, history[-1]]
     except Exception as exc:
         raise HTTPException(503, "BROKER_ORDER_BOOK_UNAVAILABLE") from exc
 
@@ -542,14 +588,18 @@ def resolve_claim(session_factory, kite, claim_id, *, actor, outcome, reason, ev
         if row is None or row["account_id"] != initial["account_id"]:
             raise HTTPException(409, "WRITE_CLAIM_CHANGED")
         verify_account(db, initial["account_id"])
-        children = {order["broker_order_id"]: order for order in _children(db, claim_id)}
+        children = {order["broker_order_id"]: order for order in _resolution_orders(db, row)}
+        stale = _stale_placement(row)
         tag_matches = {order["order_id"]: order for order in orders if row["client_order_ref"] in _tags(order)}
         if outcome == "never_created":
-            if row["state"] != "unknown" or row["broker_order_id"] or children or tag_matches:
+            if ((row["state"] != "unknown" and not stale) or row["broker_order_id"]
+                    or children or tag_matches or row["filled_quantity"]):
                 raise HTTPException(409, "WRITE_CLAIM_HAS_BROKER_EVIDENCE")
-            mark_claim(db, claim_id, state="not_sent")
+            db.execute(text("UPDATE public.kite_write_claims SET state = 'not_sent', updated_at = NOW() WHERE claim_id = :id"),
+                       {"id": claim_id})
         else:
-            if row["reconcile_reason"] != "AUTOSLICE_SHORT" or not children:
+            short = row["reconcile_reason"] == "AUTOSLICE_SHORT"
+            if (not short and not stale) or not children:
                 raise HTTPException(409, "AUTOSLICE_SHORT_REQUIRED")
             snapshot = {order["order_id"]: order for order in orders if (
                 order["order_id"] in children or autoslice_parent_id(order) == row["broker_order_id"]
@@ -557,11 +607,20 @@ def resolve_claim(session_factory, kite, claim_id, *, actor, outcome, reason, ev
             )}
             if snapshot.keys() != children.keys() or any(
                 str(order.get("status") or "").upper() not in TERMINAL_ORDER_STATUSES
-                or _number(order.get("quantity")) != children[oid]["quantity"]
+                or _number(order.get("quantity")) != (children[oid]["quantity"] or (
+                    row["quantity"] if stale and not row["autoslice"] else None))
                 or _number(order.get("filled_quantity")) != children[oid]["accounted"]
                 for oid, order in snapshot.items()
             ):
                 raise HTTPException(409, "AUTOSLICE_CHILDREN_UNVERIFIED")
+            if stale and not short:
+                quantity = sum(order["quantity"] for order in snapshot.values())
+                filled = sum(order["filled_quantity"] for order in snapshot.values())
+                if quantity != row["quantity"] or filled < row["filled_quantity"]:
+                    raise HTTPException(409, "AUTOSLICE_CHILDREN_UNVERIFIED")
+                if not row["autoslice"] and not _link_order(db, row, row["broker_order_id"]):
+                    raise HTTPException(409, "WRITE_CLAIM_CHANGED")
+                mark_claim(db, claim_id, state="terminal", filled_quantity=filled, fills_accounted_quantity=filled)
             db.execute(text("""
                 UPDATE public.kite_write_claims SET receipt_kind = 'owner_confirmed' WHERE claim_id = :id
             """), {"id": claim_id})

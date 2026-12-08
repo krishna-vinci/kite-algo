@@ -419,7 +419,8 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   grace is 3600 s and overlap is deferred (`:64-70,109-116`).
 - **At most one run per strategy per day.** There is one schedule per strategy, and occurrences are keyed by date.
   A validated proposal without a request clears the predecessor check once the job ends. A refused or rejected
-  request without a reservation also clears it. Unknown or in-flight sends keep the next occurrence deferred
+  request without a reservation also clears it. Before deferring for a recovery-required job, the scheduler
+  tries automatic continuation and checks the predecessor again. Unknown or in-flight sends keep it deferred
   (`backend/strategies/scheduling.py`).
 - **Holiday-aware daily/weekly occurrences: EXISTS** (`:642-651,686-711`, helper `backend/strategies/market_session.py`).
   A daily/weekly occurrence that lands on a weekend or an NSE holiday is still materialised, then recorded `skipped`
@@ -857,8 +858,9 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   `api/routers/{journal,analytics}.py`). Hosted strategies: paper and live fills land on a journal run keyed by
   the strategy run. Episodes for a bound strategy follow its fills by instrument and product across runs and
   trading days. An episode closes at the fill that brings the net quantity to zero. The existing maintenance
-  cycle repairs projected episodes and their timeline events from the fill ledger, including timestamps and prior splits. Empty superseded
-  episodes retain their IDs and notes. Live ownership uses the same order links and run bindings as the owner
+  cycle repairs projected episodes and their timeline events from the fill ledger. It reuses an episode only
+  when all of its fills belong to the same trade. Empty superseded episodes retain their IDs and notes.
+  Live ownership uses the same order links and run bindings as the owner
   trade view. A partial itemized fee update preserves previously recorded charges for omitted fields
   (`backend/journaling/{live_projector,runtime}.py`, `backend/journaling/repositories/{episodes,legacy_repository}.py`).
   Execution-request decisions and protection exits are attached to their originating runs
@@ -1042,9 +1044,10 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
   All hosted reductions also re-read the attributed quantity at handoff. The order must reduce exposure
   within the frozen target. An insufficient position records a proven unsent claim
   (`backend/strategies/live_adapter.py`, `backend/broker_api/orders/service.py`).
-- The CNC claim transaction keeps a same-side order from the same strategy and share from going out
-  across NSE and BSE while an earlier order can still fill or its fills are unpublished. This includes
-  Flatten rounds (`backend/broker_api/orders/admission.py`).
+- The CNC claim transaction checks the same strategy and share across NSE and BSE, including Flatten.
+  An earlier order blocks while it can still fill, has an unknown outcome, or has fills newer than the
+  strategy book's rebuild. An earlier-day placement with an unknown outcome is listed in Safety and still
+  requires broker evidence for resolution (`backend/broker_api/orders/admission.py`).
 - The writer prices a hosted CNC buy using the fresh quote or, for a staged buy, the same bounded
   limit price used for authorization. The resulting book plus pending buys must fit the effective allocation,
   and the order must fit available cash. MARKET orders retain market protection
@@ -1059,9 +1062,9 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
   at plan validation. Existing steps with the persisted `mis_squareoff` rule retain their original release
   conditions. Paper MIS executes through the paper executor.
 - On writer takeover, kite-app polls Kite's order book immediately and reclaims abandoned order processing
-  leases. For hosted single-instrument CNC and MIS, the stored write claim and its tag recover a broker
-  order ID even if the placement reply was lost. The existing outcome consumer uses the ingested trades
-  to settle the step, reservation and strategy book.
+  leases. For hosted single-instrument CNC and MIS and CNC portfolios, a uniquely matched write claim
+  restores the broker order ID after a lost reply. A definite zero-fill portfolio rejection settles through
+  the same outcome consumer as ordinary orders (`backend/strategies/live_recovery.py`).
 - A request already reported as `dispatch_unresolved` is settled without replay. For portfolios,
   durable proof of no send releases the scheduled predecessor once the steps and reservation are
   settled. Unknown broker outcomes continue to block it (`backend/strategies/live_recovery.py`).

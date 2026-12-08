@@ -796,6 +796,7 @@ class CanonicalOrderEventRuntime:
         *,
         mark_applied: bool = False,
     ) -> int:
+        admission.lock_fill_evidence(db, account_id, shared=True)
         inserted = 0
         for trade in trades:
             trade_id = str(trade.get("trade_id") or "").strip()
@@ -815,7 +816,7 @@ class CanonicalOrderEventRuntime:
                     ) VALUES (
                         :account_id, :trade_id, :order_id, :instrument_token, :exchange, :tradingsymbol,
                         :product, :transaction_type, :quantity, :price, :fill_timestamp, CAST(:payload_json AS JSONB),
-                        :applied_to_position, :applied_at
+                        :applied_to_position, CASE WHEN :applied_to_position THEN clock_timestamp() END
                     )
                     ON CONFLICT (account_id, trade_id) DO NOTHING
                     RETURNING trade_id
@@ -835,7 +836,6 @@ class CanonicalOrderEventRuntime:
                     "fill_timestamp": fill_timestamp,
                     "payload_json": json.dumps(trade, default=str),
                     "applied_to_position": mark_applied,
-                    "applied_at": datetime.now(timezone.utc) if mark_applied else None,
                 },
             )
             if result.fetchone():
@@ -1009,7 +1009,7 @@ class CanonicalOrderEventRuntime:
                     """
                     UPDATE order_trade_fills
                     SET applied_to_position = TRUE,
-                        applied_at = NOW()
+                        applied_at = clock_timestamp()
                     WHERE account_id = :account_id AND trade_id = :trade_id
                     """
                 ),

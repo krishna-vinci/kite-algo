@@ -363,6 +363,35 @@ def test_owner_never_created_requires_unknown_fresh_absence_and_evidence(factory
     assert resolve()["state"] == "not_sent"
 
 
+def test_yesterdays_placement_is_unknown_until_terminal_broker_evidence(factory):
+    from fastapi import HTTPException
+
+    claim_id = claim(factory, tag="YESTERDAY")
+    with factory.begin() as db:
+        admission.mark_claim(db, claim_id, state="placed", broker_order_id="YESTERDAY-ORDER")
+        db.execute(text("UPDATE kite_write_claims SET created_at = NOW() - interval '1 day' WHERE claim_id = :id"),
+                   {"id": claim_id})
+        assert admission.list_open_claims(db)[0]["state"] == "unknown"
+
+    kite = Kite(factory)
+    kite.orders = lambda: []
+    kite.order_history = lambda oid: [snapshot(oid, "YESTERDAY", status="OPEN", filled=0)]
+
+    def resolve(outcome):
+        return admission.resolve_claim(
+            factory, kite, claim_id, actor="app:owner", outcome=outcome, reason="checked", evidence="Kite history",
+        )
+
+    with pytest.raises(HTTPException, match="WRITE_CLAIM_HAS_BROKER_EVIDENCE"):
+        resolve("never_created")
+    with pytest.raises(HTTPException, match="AUTOSLICE_CHILDREN_UNVERIFIED"):
+        resolve("accepted_children_only")
+    kite.order_history = lambda oid: [snapshot(oid, "YESTERDAY", status="CANCELLED", filled=0)]
+    assert resolve("accepted_children_only")["state"] == "terminal"
+    with factory() as db:
+        assert not admission.list_open_claims(db)
+
+
 @pytest.mark.asyncio
 async def test_broker_rejection_frees_claim_and_modify_updates_only_on_ack(factory, started_kite_writer, monkeypatch):
     kite = Kite(factory)
