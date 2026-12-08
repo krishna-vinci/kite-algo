@@ -196,13 +196,34 @@ class ReservationTestCase(unittest.TestCase):
 
 
 class CapacityClaimTests(ReservationTestCase):
-    def seed_cnc_plan(self, plan_id, *, target_quantity):
-        """A CNC portfolio plan with a priced, explicitly sized coordinate.
+    def seed_cnc_plan(self, plan_id, *, target_quantity, replacement_quantity=None):
+        """A CNC portfolio plan with priced, explicitly sized coordinates.
 
         The ledger revalidates the POST-PLAN book for this lane, so the fixture
         must be a real portfolio plan (not the empty structural stub the other
         cases use).
         """
+        legs = [
+            {
+                "instrument_id": "inst-REL",
+                "product": "CNC",
+                "tradingsymbol": "RELIANCE",
+                "signed_quantity": int(target_quantity),
+                "reference_price": 100.0,
+                "lot_size": 1,
+            },
+        ]
+        if replacement_quantity is not None:
+            legs.append(
+                {
+                    "instrument_id": "inst-INFY",
+                    "product": "CNC",
+                    "tradingsymbol": "INFY",
+                    "signed_quantity": int(replacement_quantity),
+                    "reference_price": 100.0,
+                    "lot_size": 1,
+                }
+            )
         with self.factory() as session:
             session.execute(
                 text(
@@ -226,20 +247,7 @@ class CapacityClaimTests(ReservationTestCase):
                     "pid": plan_id,
                     "prop": f"prop-{plan_id}",
                     "gen": G1,
-                    "resolved": __import__("json").dumps(
-                        {
-                            "legs": [
-                                {
-                                    "instrument_id": "inst-REL",
-                                    "product": "CNC",
-                                    "tradingsymbol": "RELIANCE",
-                                    "signed_quantity": int(target_quantity),
-                                    "reference_price": 100.0,
-                                    "lot_size": 1,
-                                }
-                            ]
-                        }
-                    ),
+                    "resolved": __import__("json").dumps({"legs": legs}),
                 },
             )
             session.commit()
@@ -313,7 +321,7 @@ class CapacityClaimTests(ReservationTestCase):
         from backend.strategies.reservations import CapacityExceeded
 
         self.publish_book(80)  # 8000 held against a 10000 allocation
-        self.seed_cnc_plan("plan-1", target_quantity=95)
+        self.seed_cnc_plan("plan-1", target_quantity=65, replacement_quantity=15)
         request = replace(
             self._cnc_request("plan-1"),
             account_capacity_inr=0.0,
@@ -389,6 +397,26 @@ class CapacityClaimTests(ReservationTestCase):
         self.ledger.release(
             claimed["reservation_id"], reason="terminal_unfilled_no_attempt", now=NOW
         )
+
+    def test_a_buy_only_claim_cannot_defer_cash(self):
+        from dataclasses import replace
+
+        from backend.strategies.reservations import CapacityExceeded
+
+        self.publish_book(80)
+        self.seed_cnc_plan("plan-1", target_quantity=95)
+        request = replace(
+            self._cnc_request("plan-1"),
+            account_capacity_inr=0.0,
+            staged_increase_inr=1500.0,
+        )
+        with self.assertRaises(CapacityExceeded) as ctx:
+            self.ledger.claim(request, now=NOW)
+
+        self.assertEqual(ctx.exception.detail["scope"], "account_funds")
+        self.assertEqual(ctx.exception.detail["requested_inr"], 1500.0)
+        self.assertEqual(ctx.exception.detail["deferred_increase_inr"], 0.0)
+        self.assertIsNone(self.ledger.for_plan("plan-1"))
 
     def test_an_unstaged_claim_still_enforces_the_account_cap(self):
         """The control: without staging the same zero-cash claim is refused."""

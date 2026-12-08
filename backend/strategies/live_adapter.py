@@ -1335,6 +1335,7 @@ class LivePlanAdapter:
         *,
         margin_evidence: Optional[Mapping[str, Any]],
         catalog_state: Optional[Mapping[str, Any]],
+        db: Optional[Any] = None,
     ) -> Dict[str, Any]:
         plan_id = str(plan.get("plan_id") or "")
         resolved_target_kind = str((plan.get("resolved_plan") or {}).get("target_kind") or "")
@@ -1394,6 +1395,7 @@ class LivePlanAdapter:
             # the plan's own reservation here would charge it twice (the live
             # send-time double-count).
             exclude_plan_id=plan_id,
+            db=db,
             **evidence,
         )
         if not bool(verdict.admitted):
@@ -1528,6 +1530,7 @@ class LivePlanAdapter:
         funds_reader: Optional[Callable[[], Any]],
         margin_evidence: Optional[Mapping[str, Any]],
         catalog_state: Optional[Mapping[str, Any]],
+        db: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """STAGE 2 - the authoritative funds read, the freshness bound and admission.
 
@@ -1578,7 +1581,7 @@ class LivePlanAdapter:
                 },
             )
         self._check_admission(
-            plan, margin_evidence=funds, catalog_state=catalog_state
+            plan, margin_evidence=funds, catalog_state=catalog_state, db=db
         )
         return funds
 
@@ -3207,6 +3210,7 @@ class LivePlanAdapter:
                     funds_reader=funds_reader,
                     margin_evidence=margin_evidence,
                     catalog_state=catalog_state,
+                    db=session,
                 )
                 try:
                     authorization = self.ledger.authorize_staged_increase(

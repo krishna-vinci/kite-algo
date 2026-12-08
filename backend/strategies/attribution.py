@@ -22,8 +22,8 @@ Three properties are structural, not conventional:
   false flat.
 * **The projection is a full recompute**, inside one transaction whose advisory
   lock is taken *before* the fact snapshot, so an older snapshot can never
-  overwrite a newer rebuild. ``content_sha256`` exists only for idempotence and
-  is never chronology evidence.
+  overwrite a newer rebuild. ``content_sha256`` identifies equal book content
+  and is never chronology evidence.
 
 Unresolved facts are never guessed at: they remain explicit ``identity_kind="raw"``
 rows carrying a catalog-evidence era, so facts from the same era net across dates
@@ -97,6 +97,7 @@ class TradeFact:
     signed_quantity: int
     effective_at: datetime
     pinned_generation: Optional[str] = None
+    order_id: Optional[str] = None
 
 
 class PositionKey(NamedTuple):
@@ -902,6 +903,7 @@ class SqlAttributionStore:
                     signed_quantity=int(values.get("signed_quantity") or 0),
                     effective_at=_as_datetime(values.get("fill_timestamp")),
                     pinned_generation=None,
+                    order_id=order_id,
                 )
             )
         return facts
@@ -924,7 +926,7 @@ class SqlAttributionStore:
             rows = session.execute(
                 text(
                     """
-                    SELECT pt.trade_id, po.instrument_token, po.exchange, po.tradingsymbol, po.product,
+                    SELECT pt.trade_id, pt.order_id, po.instrument_token, po.exchange, po.tradingsymbol, po.product,
                            CASE WHEN UPPER(pt.transaction_type) = 'BUY' THEN pt.quantity ELSE -pt.quantity END AS signed_quantity,
                            pt.trade_timestamp,
                            COALESCE(po.metadata_json -> 'attribution' ->> 'strategy_run_id',
@@ -964,6 +966,7 @@ class SqlAttributionStore:
                     product=str(values.get("product") or ""),
                     signed_quantity=int(values.get("signed_quantity") or 0),
                     effective_at=_as_datetime(values.get("trade_timestamp")),
+                    order_id=str(values["order_id"]),
                     pinned_generation=None,
                 )
             )
@@ -1195,7 +1198,10 @@ class SqlAttributionStore:
             session.close()
 
     @staticmethod
-    def _lock_projection(session: Any, account_id: str, strategy_id: str, execution_environment: str) -> None:
+    def _lock_projection(
+        session: Any, account_id: str, strategy_id: str, execution_environment: str,
+        *, shared: bool = False,
+    ) -> None:
         """Serialize recomputes for one book. PostgreSQL only; SQLite no-op.
 
         ``pg_advisory_xact_lock`` is transaction-scoped, so the lock is held from
@@ -1203,8 +1209,9 @@ class SqlAttributionStore:
         """
         if session.bind.dialect.name != "postgresql":
             return
+        lock = "pg_advisory_xact_lock_shared" if shared else "pg_advisory_xact_lock"
         session.execute(
-            text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+            text(f"SELECT {lock}(hashtextextended(:key, 0))"),
             {"key": f"{account_id}:{strategy_id}:{execution_environment}"},
         )
 
@@ -1294,7 +1301,10 @@ class StrategyAttributionService:
 
     # ------------------------------------------------------------------ syncing
 
-    def _publish_sync(self, *, account_id: str, strategy_id: str, execution_environment: str) -> Dict[str, Any]:
+    def _snapshot_pipeline(
+        self, account_id: str, strategy_id: str, execution_environment: str,
+        order_ids: Optional[Set[str]] = None,
+    ):
         captured: Dict[str, Any] = {"unresolved": [], "anomalies": [], "folded_facts": 0}
 
         def _resolve_and_fold(db: Any, bound_run_ids: Set[str]) -> Tuple[List[Dict[str, Any]], str]:
@@ -1330,6 +1340,8 @@ class StrategyAttributionService:
                     facts = [replace(fact, execution_environment="dry_run") for fact in facts]
 
             captured["folded_facts"] = len(facts)
+            if order_ids is not None and not any(fact.order_id in order_ids for fact in facts):
+                return [], ""
 
             resolved: List[Tuple[TradeFact, PositionKey]] = []
             representative: Dict[PositionKey, TradeFact] = {}
@@ -1338,6 +1350,12 @@ class StrategyAttributionService:
                 resolved.append((fact, key))
                 representative.setdefault(key, fact)
 
+            if order_ids:
+                captured["order_fills"] = {
+                    fact.source_key: (fact.order_id, fact.signed_quantity)
+                    for fact, key in resolved
+                    if fact.order_id in order_ids and key.identity_kind == "canonical"
+                }
             positions = AttributionFold.fold(resolved)
 
             rows: List[Dict[str, Any]] = []
@@ -1378,11 +1396,39 @@ class StrategyAttributionService:
             captured["anomalies"] = anomalies
             return rows, _content_sha256(rows)
 
+        return _resolve_and_fold, captured
+
+    def matching_published_fills(
+        self, db: Any, *, account_id: str, strategy_id: str,
+        execution_environment: str, order_ids: Set[str], content_sha256: str,
+    ) -> Dict[str, int]:
+        """Read order quantities when their aggregate fold matches the published book.
+
+        A mismatch leaves reservations held until attribution catches up. Compare
+        the actual book content because live publication precedes consumption.
+        """
+        fold, evidence = self._snapshot_pipeline(
+            account_id, strategy_id, execution_environment, order_ids,
+        )
+        bound = self.store.bound_run_ids(
+            account_id=account_id, strategy_id=strategy_id,
+            execution_environment=execution_environment, db=db,
+        )
+        _, digest = fold(db, bound)
+        if digest != content_sha256:
+            return {}
+        totals: Dict[str, int] = {}
+        for order_id, quantity in evidence["order_fills"].values():
+            totals[order_id] = totals.get(order_id, 0) + quantity
+        return totals
+
+    def _publish_sync(self, *, account_id: str, strategy_id: str, execution_environment: str) -> Dict[str, Any]:
+        fold, captured = self._snapshot_pipeline(account_id, strategy_id, execution_environment)
         result = self.store.recompute_publish(
             account_id=account_id,
             strategy_id=strategy_id,
             execution_environment=execution_environment,
-            resolve_and_fold=_resolve_and_fold,
+            resolve_and_fold=fold,
         )
         return {
             "strategy_id": strategy_id,
@@ -1441,9 +1487,8 @@ class StrategyAttributionService:
 def _content_sha256(rows: Sequence[Dict[str, Any]]) -> str:
     """Content hash over the row serialization.
 
-    Used **only** for idempotence (recognising an unchanged recompute). It is
-    never chronology evidence: a matching hash says "the facts produced the same
-    book", not "this snapshot is newer than another".
+    A matching hash says the fold produced the same book. It carries no
+    information about the order of snapshots.
     """
     payload = json.dumps(list(rows), sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
