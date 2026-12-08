@@ -527,7 +527,6 @@ def main() -> None:
     from sqlalchemy.orm import sessionmaker
 
     from .repository import SqlAlchemyNotificationRepository
-    from backend.app.database import POSTGRES_ENGINE_OPTIONS
     from backend.workflows.worker_entry import (
         build_delivery_resolver,
         build_subscription_loader,
@@ -535,7 +534,7 @@ def main() -> None:
     )
 
     database_url = resolve_database_url()
-    engine = create_engine(database_url, **POSTGRES_ENGINE_OPTIONS)
+    engine = create_engine(database_url, pool_pre_ping=True)
     session_factory = sessionmaker(bind=engine, expire_on_commit=False)
     try:
         notification_repo = SqlAlchemyNotificationRepository(session_factory)

@@ -57,11 +57,11 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.dialects.postgresql import ARRAY as PG_ARRAY
-from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from sqlalchemy.types import CHAR, JSON as SA_JSON, TypeDecorator
+from sqlalchemy.types import JSON as SA_JSON, TypeDecorator
 
+from backend.shared.guid import GUID
 from backend.workflows.repository import Base
 
 __all__ = [
@@ -143,18 +143,6 @@ class UniverseSourceUnavailable(UniverseError):
 # ---------------------------------------------------------------------------
 # dialect-adaptive column types
 # ---------------------------------------------------------------------------
-
-
-class GUID(TypeDecorator):
-    """UUID on PostgreSQL, CHAR(36) elsewhere (SQLite tests)."""
-
-    impl = CHAR
-    cache_ok = True
-
-    def load_dialect_impl(self, dialect):  # type: ignore[override]
-        if dialect.name == "postgresql":
-            return dialect.type_descriptor(PG_UUID(as_uuid=False))
-        return dialect.type_descriptor(CHAR(36))
 
 
 class StringArray(TypeDecorator):
@@ -684,7 +672,7 @@ class UniverseService:
         """
         from sqlalchemy import or_ as _or
 
-        from backend.workflows.repository import Workflow, WorkflowRevision
+        from backend.workflows.repository import Workflow
         from backend.workflows.screener_repository import ScreenerRun, ScreenerRunMember
 
         workflow_ref = str(config.get("workflow") or "").strip()

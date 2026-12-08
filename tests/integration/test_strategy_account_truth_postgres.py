@@ -35,7 +35,6 @@ from alembic.config import Config  # noqa: E402
 from sqlalchemy import create_engine, text  # noqa: E402
 from sqlalchemy.orm import sessionmaker  # noqa: E402
 
-from backend.app.database import POSTGRES_ENGINE_OPTIONS  # noqa: E402
 from backend.strategies.account_truth import (  # noqa: E402
     AccountTruthStore,
 )
@@ -191,7 +190,7 @@ class _PgTestCase(unittest.TestCase):
             admin.dispose()
         self._created.append(dbname)
         db_url = _url_for(dbname)
-        engine = create_engine(db_url, **POSTGRES_ENGINE_OPTIONS)
+        engine = create_engine(db_url, pool_pre_ping=True)
         _upgrade(db_url, revision)
         self.addCleanup(engine.dispose)
         return sessionmaker(bind=engine)

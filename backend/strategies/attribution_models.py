@@ -53,6 +53,7 @@ from sqlalchemy import (
     text,
 )
 
+from backend.shared.guid import GUID
 from backend.workflows.repository import Base
 
 #: Binding provenance vocabulary (mirrors ``ck_binding_source``).
@@ -296,7 +297,7 @@ class BrokerTradeFact(Base):
 
     __tablename__ = "broker_trade_facts"
 
-    fact_id = Column(Text, primary_key=True)
+    fact_id = Column(GUID, primary_key=True)
     account_id = Column(Text, nullable=False)
     trade_id = Column(Text, nullable=False)
     broker_order_id = Column(Text, nullable=False)
@@ -386,7 +387,7 @@ class StrategyAttributionAdjustment(Base):
 
     __tablename__ = "strategy_attribution_adjustments"
 
-    adjustment_id = Column(Text, primary_key=True)
+    adjustment_id = Column(GUID, primary_key=True)
     account_id = Column(Text, nullable=False)
     adjustment_kind = Column(Text, nullable=False)
     reason_code = Column(Text, nullable=False)
@@ -418,7 +419,7 @@ class StrategyAttributionAdjustmentLine(Base):
 
     __tablename__ = "strategy_attribution_adjustment_lines"
 
-    adjustment_id = Column(Text, primary_key=True)
+    adjustment_id = Column(GUID, primary_key=True)
     line_no = Column(Integer, primary_key=True)
     strategy_id = Column(Text, nullable=False)
     owner_id = Column(Text, nullable=False)
@@ -460,7 +461,7 @@ class StrategyProposal(Base):
 
     __tablename__ = "strategy_proposals"
 
-    proposal_id = Column(Text, primary_key=True)
+    proposal_id = Column(GUID, primary_key=True)
     strategy_id = Column(Text, nullable=False)
     account_id = Column(Text, nullable=False)
     evaluation_id = Column(Text, nullable=False)
@@ -518,7 +519,7 @@ class StrategyPlan(Base):
 
     __tablename__ = "strategy_plans"
 
-    plan_id = Column(Text, primary_key=True)
+    plan_id = Column(GUID, primary_key=True)
     proposal_id = Column(Text, nullable=False)
     strategy_id = Column(Text, nullable=False)
     account_id = Column(Text, nullable=False)
@@ -590,7 +591,7 @@ class StrategyPlanOptionRun(Base):
 
     __tablename__ = "strategy_plan_option_runs"
 
-    plan_id = Column(Text, primary_key=True)
+    plan_id = Column(GUID, primary_key=True)
     option_run_id = Column(Text, nullable=False)
     worker_run_id = Column(Text, nullable=True)
     strategy_id = Column(Text, nullable=False)
@@ -705,7 +706,7 @@ class OptionProtectionOwnerEvent(Base):
 
     __tablename__ = "option_protection_owner_events"
 
-    id = Column(Text, primary_key=True)
+    id = Column(GUID, primary_key=True)
     option_run_id = Column(Text, nullable=False)
     owner_epoch = Column(BigInteger, nullable=False)
     event = Column(Text, nullable=False)
@@ -796,7 +797,7 @@ class StrategyProposalJournal(Base):
 
     __tablename__ = "strategy_proposal_journal"
 
-    id = Column(Text, primary_key=True)
+    id = Column(GUID, primary_key=True)
     strategy_id = Column(Text, nullable=False)
     evaluation_id = Column(Text, nullable=True)
     proposal_id = Column(Text, nullable=True)
@@ -873,7 +874,7 @@ class StrategyReservation(Base):
 
     __tablename__ = "strategy_reservations"
 
-    reservation_id = Column(Text, primary_key=True)
+    reservation_id = Column(GUID, primary_key=True)
     plan_id = Column(Text, nullable=False)
     strategy_id = Column(Text, nullable=False)
     account_id = Column(Text, nullable=False)
@@ -926,7 +927,7 @@ class StrategyReservationEvent(Base):
 
     __tablename__ = "strategy_reservation_events"
 
-    id = Column(Text, primary_key=True)
+    id = Column(GUID, primary_key=True)
     reservation_id = Column(Text, nullable=False)
     event = Column(Text, nullable=False)
     actor_id = Column(Text, nullable=True)
@@ -961,7 +962,7 @@ class StrategyApproval(Base):
 
     __tablename__ = "strategy_approvals"
 
-    approval_id = Column(Text, primary_key=True)
+    approval_id = Column(GUID, primary_key=True)
     plan_id = Column(Text, nullable=False)
     strategy_id = Column(Text, nullable=False)
     account_id = Column(Text, nullable=False)
@@ -1109,7 +1110,7 @@ class StrategyExecutionBarrierEvent(Base):
 
     __tablename__ = "strategy_execution_barrier_events"
 
-    id = Column(Text, primary_key=True)
+    id = Column(GUID, primary_key=True)
     account_id = Column(Text, nullable=False)
     strategy_id = Column(Text, nullable=False)
     execution_environment = Column(Text, nullable=False)
@@ -1157,7 +1158,7 @@ class StrategySettlementAssessment(Base):
 
     __tablename__ = "strategy_settlement_assessments"
 
-    id = Column(Text, primary_key=True)
+    id = Column(GUID, primary_key=True)
     account_id = Column(Text, nullable=False)
     strategy_id = Column(Text, nullable=False)
     execution_environment = Column(Text, nullable=False)
@@ -1230,7 +1231,7 @@ class StrategyPlanExecutionEvent(Base):
 
     __tablename__ = "strategy_plan_execution_events"
 
-    id = Column(Text, primary_key=True)
+    id = Column(GUID, primary_key=True)
     plan_id = Column(Text, nullable=False)
     step_no = Column(Integer, nullable=False)
     event = Column(Text, nullable=False)
@@ -1352,7 +1353,7 @@ class StrategyScheduleOccurrence(Base):
 
     __tablename__ = "strategy_schedule_occurrences"
 
-    id = Column(Text, primary_key=True)
+    id = Column(GUID, primary_key=True)
     schedule_id = Column(Text, nullable=False)
     strategy_id = Column(Text, nullable=False)
     occurrence_key = Column(Text, nullable=False)
@@ -1420,7 +1421,7 @@ class StrategySquareoffEvidence(Base):
 
     __tablename__ = "strategy_squareoff_evidence"
 
-    id = Column(Text, primary_key=True)
+    id = Column(GUID, primary_key=True)
     account_id = Column(Text, nullable=False)
     strategy_id = Column(Text, nullable=False)
     strategy_run_id = Column(Text, nullable=False)
@@ -1455,7 +1456,7 @@ class StrategyRoll(Base):
 
     __tablename__ = "strategy_rolls"
 
-    roll_id = Column(Text, primary_key=True)
+    roll_id = Column(GUID, primary_key=True)
     strategy_id = Column(Text, nullable=False)
     account_id = Column(Text, nullable=False)
     #: Both identities, retained through the whole transition.
@@ -1500,7 +1501,7 @@ class StrategyRollEvent(Base):
 
     __tablename__ = "strategy_roll_events"
 
-    id = Column(Text, primary_key=True)
+    id = Column(GUID, primary_key=True)
     roll_id = Column(Text, nullable=False)
     event = Column(Text, nullable=False)
     detail = Column(JSON, nullable=False, server_default=text("'{}'"))
@@ -1531,7 +1532,7 @@ class OptionSettlementEvidence(Base):
 
     __tablename__ = "option_settlement_evidence"
 
-    id = Column(Text, primary_key=True)
+    id = Column(GUID, primary_key=True)
     account_id = Column(Text, nullable=False)
     option_run_id = Column(Text, nullable=False)
     structure_digest = Column(Text, nullable=False)
