@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from datetime import datetime
 
 from sqlalchemy import text
 
+from backend.broker_api.core.timestamps import IST
 from backend.journaling.repositories.shared import JournalBaseRepository
 from backend.journaling.v2.episodes import classify_position_effect
 from backend.strategies.attribution import SqlAttributionStore
@@ -78,12 +80,14 @@ class JournalEpisodeRepository(JournalBaseRepository):
                 if mode == "paper" and not strategy:
                     continue
                 book = ("strategy", strategy) if strategy else ("run", row["context_id"])
-                key = (row["environment_id"], book, row["instrument_token"], row["product"])
+                # Intraday positions never carry over, so each day is its own trade.
+                day = row["fill_timestamp"].astimezone(IST).date() if row["product"] == "MIS" else None
+                key = (row["environment_id"], book, row["instrument_token"], row["product"], day)
                 books[key].append(row)
 
             used_episodes = set()
             moved_episodes = {}
-            for fills in books.values():
+            for (_, book, *_), fills in books.items():
                 quantity = 0
                 episode = []
                 for fill in fills:
@@ -95,7 +99,8 @@ class JournalEpisodeRepository(JournalBaseRepository):
                     if quantity == 0:
                         self._repair_episode(db, episode, used_episodes, moved_episodes)
                         episode = []
-                if episode:
+                # The owner's own open holdings stay where they are: Kite shows those.
+                if episode and book[0] == "strategy":
                     self._repair_episode(db, episode, used_episodes, moved_episodes)
 
             for old_id, new_id in moved_episodes.items():
@@ -115,6 +120,8 @@ class JournalEpisodeRepository(JournalBaseRepository):
         opened_at = opening["fill_timestamp"]
         closed_at = last_fill["fill_timestamp"] if quantity == 0 else None
         status = "closed" if closed_at else "open"
+        if status == "open" and opening["product"] == "MIS" and opened_at.astimezone(IST).date() < datetime.now(IST).date():
+            status = "cancelled"  # squared off outside the app; its exit is unknown
         instrument = f"{opening['instrument_token']}:{opening['product']}"
         position_map = {instrument: quantity}
         existing = next(
