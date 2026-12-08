@@ -11,6 +11,7 @@ from redis.exceptions import ConnectionError as RedisConnectionError
 
 from backend.broker_api.orders.order_runtime import order_event_runtime
 from backend.broker_api.core.redis_events import get_redis, publish_event
+from backend.broker_api.core.timestamps import parse_kite_timestamp
 from backend.app.monitor import heartbeat
 from backend.shared import fastjson
 
@@ -60,8 +61,7 @@ def _format_ws_timestamp(value: Any) -> Optional[str]:
     if isinstance(value, (int, float)):
         return datetime.fromtimestamp(value, tz=timezone.utc).isoformat()
     if isinstance(value, datetime):
-        dt = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
-        return dt.astimezone(timezone.utc).isoformat()
+        return parse_kite_timestamp(value).astimezone(timezone.utc).isoformat()
     return None
 
 

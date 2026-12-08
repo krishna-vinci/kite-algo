@@ -2910,14 +2910,18 @@ class JournalService:
         )
         instrument_key = f"{instrument_token or 'unknown'}:{str(product_value or '').upper()}"
 
-        episode_id, position_effect, previous_qty, next_qty = self._resolve_episode_for_fill(
-            environment_id=environment_id,
-            execution_context_id=execution_context_id,
-            instrument_key=instrument_key,
-            side=side,
-            quantity=int(quantity),
-            fill_timestamp=fill_timestamp,
-        )
+        strategy_binding = getattr(self.repository, "has_strategy_binding", None)
+        if callable(strategy_binding) and strategy_binding(mode, account_scope, normalized_external_run_id) is True:
+            episode_id, position_effect, previous_qty, next_qty = None, None, 0, 0
+        else:
+            episode_id, position_effect, previous_qty, next_qty = self._resolve_episode_for_fill(
+                environment_id=environment_id,
+                execution_context_id=execution_context_id,
+                instrument_key=instrument_key,
+                side=side,
+                quantity=int(quantity),
+                fill_timestamp=fill_timestamp,
+            )
 
         intent_id = self.repository.create_execution_intent(
             environment_id=environment_id,

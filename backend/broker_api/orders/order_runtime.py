@@ -29,6 +29,7 @@ from backend.app.database import SessionLocal, engine
 from backend.journaling.live_projector import LiveJournalProjector
 from backend.shared.serialization import _to_float, _to_int
 from backend.broker_api.core.redis_events import get_redis, publish_event, pubsub_iter
+from backend.broker_api.core.timestamps import parse_kite_timestamp
 from backend.broker_api.session.kite_session import KiteSession, get_session_account_id, make_account_id
 from . import admission
 from .basket_execution import BasketExecutionStore, basket_execution_store
@@ -134,26 +135,7 @@ def order_loop_interval(
 
 
 def _parse_timestamp(value: Any) -> datetime:
-    if isinstance(value, datetime):
-        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
-    if isinstance(value, (int, float)):
-        return datetime.fromtimestamp(value, tz=timezone.utc)
-    if isinstance(value, str):
-        candidate = value.strip()
-        if not candidate:
-            return datetime.now(timezone.utc)
-        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S.%f%z", "%Y-%m-%dT%H:%M:%S%z"):
-            try:
-                parsed = datetime.strptime(candidate, fmt)
-                return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
-            except Exception:
-                continue
-        try:
-            parsed = datetime.fromisoformat(candidate.replace("Z", "+00:00"))
-            return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
-        except Exception:
-            pass
-    return datetime.now(timezone.utc)
+    return parse_kite_timestamp(value) or datetime.now(timezone.utc)
 
 
 def _position_key(exchange: str, tradingsymbol: str, product: str) -> str:
@@ -431,16 +413,9 @@ class CanonicalOrderEventRuntime:
         observations = []
         for order in orders:
             payload = dict(order)
-            # Kite's timezone-less REST datetimes are exchange-local (IST).
             for key in ("order_timestamp", "exchange_timestamp", "exchange_update_timestamp"):
                 if payload.get(key):
-                    raw = payload[key]
-                    parsed = _parse_timestamp(raw)
-                    if (isinstance(raw, datetime) and raw.tzinfo is None) or (
-                        isinstance(raw, str) and len(raw.strip()) == 19
-                    ):
-                        parsed = parsed.replace(tzinfo=IST)
-                    payload[key] = parsed.isoformat()
+                    payload[key] = _parse_timestamp(payload[key]).isoformat()
             row = self.normalize_payload("rest", payload)
             encoded = json.dumps(payload, sort_keys=True, default=str)
             fingerprint = hashlib.sha256(f"{account_id}:{encoded}".encode()).hexdigest()

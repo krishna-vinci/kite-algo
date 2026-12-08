@@ -51,6 +51,7 @@ from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Sequence, S
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
+from backend.broker_api.core.timestamps import parse_kite_timestamp
 from backend.strategies.attribution_models import (
     AccountIngestState,
     AccountReconciliationVersion,
@@ -287,7 +288,7 @@ class AccountTruthStore:
                         fill_price=_optional_float(
                             trade.get("average_price") or trade.get("price")
                         ),
-                        trade_timestamp=_parse_timestamp(
+                        trade_timestamp=parse_kite_timestamp(
                             trade.get("fill_timestamp")
                             or trade.get("exchange_timestamp")
                             or trade.get("order_timestamp")
@@ -1140,15 +1141,3 @@ def _optional_float(value: Any) -> Optional[float]:
         return float(value)
     except (TypeError, ValueError):
         return None
-
-
-def _parse_timestamp(value: Any) -> Optional[datetime]:
-    if value is None or value == "":
-        return None
-    if isinstance(value, datetime):
-        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
-    try:
-        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)

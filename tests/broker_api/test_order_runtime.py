@@ -219,6 +219,61 @@ class FakeCompatDB:
 
 
 class OrderRuntimeTests(unittest.IsolatedAsyncioTestCase):
+    def test_rest_order_and_trade_times(self):
+        runtime = CanonicalOrderEventRuntime(execution_links_store=MagicMock())
+        order_at = datetime(2026, 12, 9, 18, 31)
+        expected = datetime(2026, 12, 9, 13, 1, tzinfo=timezone.utc)
+        db = MagicMock()
+        with patch("backend.broker_api.orders.order_runtime.SessionLocal") as sessions:
+            sessions.begin.return_value = nullcontext(db)
+            runtime._queue_order_book("kite:A", [{
+                "order_id": "O1", "status": "COMPLETE", "order_timestamp": order_at,
+                "exchange_update_timestamp": "2026-12-09 18:31:00.123",
+            }])
+        observations = db.execute.call_args.args[1]
+        self.assertEqual(observations[0]["event_timestamp"], expected.replace(microsecond=123000))
+        self.assertEqual(observations[0]["exchange_update_timestamp"], observations[0]["event_timestamp"])
+
+        for raw in (order_at, "2026-12-09 18:31:00", "2026-12-09T18:31:00+05:30", expected):
+            with self.subTest(raw=raw):
+                runtime._store_trade_fills(db, "kite:A", "O1", [{"trade_id": "T1", "fill_timestamp": raw}])
+                self.assertEqual(db.execute.call_args.args[1]["fill_timestamp"], expected)
+
+    async def test_postback_and_go_order_times(self):
+        from backend.broker_api.orders.models import PostbackPayload
+
+        runtime = CanonicalOrderEventRuntime()
+        runtime.ingest_event = AsyncMock()
+        db = MagicMock()
+        payload = PostbackPayload.model_construct(order_id="O1", order_timestamp="2026-12-09 18:31:00")
+        await runtime.ingest_webhook_event(payload, "test", db)
+        postback = runtime.ingest_event.call_args.kwargs
+        normalized = runtime.normalize_payload(postback["source"], postback["payload"])
+        expected = datetime(2026, 12, 9, 13, 1, tzinfo=timezone.utc)
+        self.assertEqual(normalized["event_timestamp"], expected)
+        self.assertEqual(payload.get_event_timestamp(), expected)
+
+        from backend.broker_api.orders.market_runtime_client import MarketDataRuntime
+
+        for raw in ("2026-12-09T18:31:00+05:30", "2026-12-09T13:01:00Z"):
+            payload = MarketDataRuntime._normalize_order_update_payload(
+                None, {"order_id": "O1", "order_timestamp": raw, "exchange_update_timestamp": "0001-01-01T00:00:00Z"}
+            )
+            await runtime.ingest_ws_event(payload, "test")
+            ws = runtime.ingest_event.call_args.kwargs
+            self.assertEqual(runtime.normalize_payload(ws["source"], ws["payload"])["event_timestamp"], expected)
+
+    async def test_redis_worker_event_serializes_datetimes(self):
+        from backend.broker_api.core.redis_events import publish_event
+
+        redis = MagicMock(publish=AsyncMock())
+        at = datetime(2026, 12, 9, 13, 1, tzinfo=timezone.utc)
+        with patch("backend.broker_api.core.redis_events.get_redis", return_value=redis):
+            await publish_event("worker.execution.events", {"fill": {"at": at}})
+        channel, payload = redis.publish.call_args.args
+        self.assertEqual(channel, "worker.execution.events")
+        self.assertEqual(json.loads(payload), {"fill": {"at": "2026-12-09T13:01:00+00:00"}})
+
     def test_order_loop_interval_uses_fast_cadence_for_session_windows(self):
         now = datetime(2026, 9, 29, 10, 0, tzinfo=timezone.utc)
         active = lambda _exchange, moment: moment is now

@@ -1300,3 +1300,193 @@ class TestBindingProvenanceAndOwnerApi:
         assert _scalar(
             disposable_db, "SELECT status FROM public.hosted_strategies WHERE id=:sid", {"sid": row.id}
         ) == "active"
+
+
+def test_kite_fill_time_migration_preserves_identity_and_reverses_exactly(disposable_db):
+    from importlib import import_module
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+
+    from backend.strategies.attribution import AttributionFold
+    from backend.strategies.daily_loss import session_date
+
+    sf = disposable_db
+    migration = import_module("backend.alembic.versions.20261209_000063_kite_fill_times")
+    seed_strategy(sf)
+    seed_token(sf)
+    seed_run(sf)
+    seed_binding(sf, run_id="run-1", sid="stg-1")
+    first = seed_generation(sf, published_at="2026-12-09 00:00+00")
+    moved = seed_generation(sf, published_at="2026-12-09 16:00+00")
+    seed_mapping(sf, instrument_id=seed_instrument(sf), from_gen=first)
+    seed_mapping(sf, instrument_id=seed_instrument(sf, symbol="NEW"), token=999, from_gen=moved)
+    for trade, token, raw, at in (
+        ("old", 738561, "2026-12-09 19:00:00", "2026-12-09 19:00+00"),
+        ("aware", 738561, "2026-12-09T19:00:00+05:30", "2026-12-09 13:30+00"),
+        ("new", 738561, "2026-12-09 19:00:00", "2026-12-09 13:30+00"),
+        ("boundary", 999, "2026-12-09 19:00:00", "2026-12-09 19:00+00"),
+        ("ambiguous", 738561, "2026-12-99 19:00:00", "2026-12-09 19:00+00"),
+    ):
+        seed_link(sf, order_id=trade)
+        seed_fill(sf, order_id=trade, trade_id=trade, token=token, at=at)
+        _exec(sf, """
+            UPDATE order_trade_fills SET payload_json = jsonb_build_object('fill_timestamp', CAST(:raw AS text))
+            WHERE trade_id = :trade
+        """, {"raw": raw, "trade": trade})
+
+    store = SqlAttributionStore(sf)
+
+    def book():
+        orders, _ = store.resolve_owned_orders(account_id="kite:A")
+        facts = store.iter_live_trade_facts(account_id="kite:A", owned_orders=orders, bound_run_ids={"run-1"})
+        return AttributionFold.fold((fact, store.resolve_fact_identity(fact)) for fact in facts)
+
+    def snapshot():
+        return _rows(sf, "SELECT trade_id, fill_timestamp, payload_json FROM order_trade_fills ORDER BY trade_id")
+
+    def apply(step):
+        with sf.begin() as db, Operations.context(MigrationContext.configure(db.connection())):
+            step()
+
+    before, book_before = snapshot(), book()
+    apply(migration.upgrade)
+    after = snapshot()
+    assert [row.trade_id for row in after if row not in before] == ["old"]
+    repaired = next(row.fill_timestamp for row in after if row.trade_id == "old")
+    assert repaired == datetime(2026, 12, 9, 13, 30, tzinfo=timezone.utc)
+    assert session_date(repaired).isoformat() == "2026-12-09"
+    assert book() == book_before
+    apply(migration.upgrade)
+    assert snapshot() == after
+    apply(migration.downgrade)
+    assert snapshot() == before
+    assert book() == book_before
+
+
+@pytest.mark.parametrize("legacy_episodes", [False, True])
+def test_journal_closes_a_strategy_trade_across_runs(disposable_db, legacy_episodes):
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from backend.journaling.live_projector import LiveJournalProjector
+    from backend.journaling.repository import JournalRepository
+    from backend.journaling.runtime import JournalRuntimeWorker
+    from backend.journaling.v2.metrics import build_episode_outcome
+    from backend.platform.owner_views import strategy_fills, strategy_trades, trade_results
+
+    sf = disposable_db
+    seed_strategy(sf)
+    seed_token(sf)
+    for run in ("run-buy", "run-sell"):
+        seed_run(sf, run_id=run)
+        seed_binding(sf, run_id=run, sid="stg-1")
+
+    seed_intent(sf, order_id="buy", run_id="run-buy")
+    _exec(sf, """
+        UPDATE live_order_intents
+        SET strategy_family = 'single_instrument', cost_contract_json = '{"brokerage": "2"}'::jsonb
+        WHERE broker_order_id = 'buy'
+    """)
+    seed_link(sf, order_id="sell", run_id="run-sell")
+    repository = JournalRepository(sf)
+    projector = LiveJournalProjector(repository=repository)
+    buy_at = datetime(2026, 12, 8, 4, 0, tzinfo=timezone.utc)
+    sell_at = datetime(2026, 12, 9, 4, 0, tzinfo=timezone.utc)
+    strategy = SimpleNamespace(id="stg-1", default_account_scope="kite:A", default_execution_mode="live")
+
+    def project():
+        if legacy_episodes:
+            with patch.object(repository, "has_strategy_binding", return_value=False), \
+                    patch.object(repository, "repair_fill_episodes"):
+                projector.project()
+        else:
+            projector.project()
+
+    seed_fill(sf, order_id="buy", trade_id="buy", qty=2, at=buy_at.isoformat())
+    project()
+    buy = repository.find_v2_execution_fact_by_source(source_type="live_fill", source_fact_key="kite:A:buy")
+    assert buy and buy.episode_id
+    assert repository.update_episode_notes(episode_id=buy.episode_id, environment_id=buy.environment_id, notes="Entry note")
+    seed_fill(sf, order_id="sell", trade_id="sell-partial", qty=1, side="SELL", at=sell_at.isoformat())
+    _exec(sf, "UPDATE order_trade_fills SET price = 112 WHERE trade_id = 'sell-partial'")
+    _exec(sf, """
+        INSERT INTO order_state_projection (account_id, order_id, latest_status, latest_event_timestamp, terminal)
+        VALUES ('kite:A', 'sell', 'CANCELLED', :at, true)
+    """, {"at": sell_at})
+    project()
+    if legacy_episodes:
+        sell = repository.find_v2_execution_fact_by_source(source_type="live_fill", source_fact_key="kite:A:sell-partial")
+        assert sell and sell.episode_id != buy.episode_id
+        assert repository.update_episode_notes(
+            episode_id=sell.episode_id, environment_id=sell.environment_id, notes="Exit note"
+        )
+        _exec(sf, "UPDATE journal_execution_facts SET fill_timestamp = fill_timestamp + interval '5 hours 30 minutes'")
+        with patch.object(projector.journal_service, "refresh_due_benchmarks"), \
+                patch.object(projector.journal_service, "refresh_recent_run_metrics"):
+            JournalRuntimeWorker(service=projector.journal_service).run_once()
+    partial = repository.list_episodes(environment_id=buy.environment_id)
+    assert [(e.id, e.status, e.opened_at, e.closed_at) for e in partial] == [(buy.episode_id, "open", buy_at, None)]
+
+    later = sell_at + timedelta(minutes=2)
+    seed_link(sf, order_id="sell-rest", run_id="run-sell")
+    seed_fill(sf, order_id="sell-rest", trade_id="sell-rest", qty=1, side="SELL", at=later.isoformat())
+    _exec(sf, "UPDATE order_trade_fills SET price = 114 WHERE trade_id = 'sell-rest'")
+    projector.project()
+    repository.repair_fill_episodes()
+    episodes = repository.list_episodes(environment_id=buy.environment_id)
+    assert [(e.id, e.status, e.opened_at, e.closed_at, e.notes) for e in episodes] == [
+        (buy.episode_id, "closed", buy_at, later, "Entry note")
+    ]
+    if legacy_episodes:
+        assert repository.get_episode_detail(sell.episode_id).notes == "Exit note"
+
+    facts = repository.list_execution_facts_for_episode(buy.episode_id)
+    assert [(f.fill_timestamp, f.position_effect) for f in facts] == [
+        (buy_at, "open"), (sell_at, "reduce"), (later, "close")
+    ]
+    outcome = build_episode_outcome(episode=episodes[0], facts=facts)
+    assert outcome.gross_pnl == 26 == trade_results(strategy_fills(sf, strategy))["realized_pnl"]
+    assert outcome.net_pnl == 24
+    assert [item["at"] for item in strategy_trades(sf, strategy)] == [
+        later.isoformat(), sell_at.isoformat(), buy_at.isoformat()
+    ]
+
+
+def test_journal_uses_the_paper_strategy_binding_across_runs(disposable_db):
+    from backend.journaling.models import JournalRun
+    from backend.journaling.repository import JournalRepository
+    from backend.journaling.service import JournalService
+
+    sf = disposable_db
+    scope = "kite:paper-a"
+    seed_strategy(sf, account=scope)
+    seed_token(sf, account_scope=scope)
+    seed_paper_account(sf, scope=scope)
+    repository = JournalRepository(sf)
+    service = JournalService(repository=repository)
+    for day, side in ((8, "buy"), (9, "sell")):
+        run_id, order_id, trade_id = f"paper-run-{day}", f"order-{day}", f"trade-{day}"
+        at = datetime(2026, 12, day, 4, 0, tzinfo=timezone.utc)
+        seed_run(sf, run_id=run_id, account=scope, mode="paper")
+        seed_binding(sf, run_id=run_id, sid="stg-1", account=scope, env="paper")
+        seed_paper_order(sf, order_id=order_id, run_id=run_id)
+        seed_paper_trade(sf, order_id=order_id, trade_id=trade_id, side=side, at=at.isoformat())
+        journal_run_id = repository.create_run(JournalRun(
+            strategy_family="investment_strategy", strategy_name="Paper practice",
+            entry_surface="paper_runtime", execution_mode="paper", account_ref=scope,
+            capital_basis_type="cash_deployed",
+        ))
+        service.record_paper_trade(
+            run_id=journal_run_id, trade_id=trade_id, order_id=order_id,
+            trade_timestamp=at, side=side.upper(), quantity=100, price=100,
+            payload={"strategy_run_id": run_id, "instrument_token": 738561, "product": "CNC"},
+        )
+
+    repository.repair_fill_episodes()
+    episodes = repository.list_episodes()
+    assert len(episodes) == 1
+    assert episodes[0].status == "closed"
+    assert episodes[0].opened_at.day == 8
+    assert episodes[0].closed_at.day == 9
+    assert len(repository.list_execution_facts_for_episode(episodes[0].id)) == 2

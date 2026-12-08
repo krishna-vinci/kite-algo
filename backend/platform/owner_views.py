@@ -13,11 +13,12 @@ import logging
 import threading
 import time as clock
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence
 
 from sqlalchemy import bindparam, func, select, text
 
+from backend.broker_api.core.timestamps import parse_kite_timestamp
 from backend.strategies import daily_loss
 from backend.strategies.attribution import SqlAttributionStore
 from backend.strategies.attribution_models import (
@@ -36,7 +37,6 @@ from backend.strategies.models import (
 
 logger = logging.getLogger(__name__)
 
-IST = timezone(timedelta(hours=5, minutes=30))
 
 #: How long one Kite read is shared between callers.
 PORTFOLIO_TTL_SECONDS = 10.0
@@ -55,10 +55,7 @@ def _iso(value: Any) -> Optional[str]:
 
 
 def _broker_time(value: Any) -> Optional[str]:
-    """Kite sends exchange wall-clock times with no zone; they are IST."""
-    if not isinstance(value, datetime):
-        return str(value) if value else None
-    return value.replace(tzinfo=IST).isoformat()
+    return _iso(parse_kite_timestamp(value))
 
 
 def _number(value: Any) -> float:
@@ -548,16 +545,13 @@ def strategy_trades(session_factory: Callable[[], Any], strategy: Any) -> List[D
                     {"tokens": sorted({fill.instrument_token for fill in fills})},
                 )
             }
-    live = str(strategy.default_execution_mode) == "live"
     trades = []
     for fill in fills:
         symbol, exchange = symbols.get(fill.instrument_token, (None, None))
-        # Live fills are stored with Kite's IST wall clock labelled as UTC.
-        moment = fill.effective_at.replace(tzinfo=IST) if live else fill.effective_at
         trades.append(
             {
                 "order_id": fill.order_id,
-                "at": _iso(moment),
+                "at": _iso(fill.effective_at),
                 "symbol": symbol,
                 "exchange": exchange,
                 "product": fill.product,

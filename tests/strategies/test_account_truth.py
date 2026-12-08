@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import asyncio
 import unittest
+from datetime import datetime, timezone
+from unittest.mock import patch
 
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import sessionmaker
@@ -26,6 +28,7 @@ from sqlalchemy.pool import StaticPool
 
 from backend.strategies.attribution import SqlAttributionStore, StrategyAttributionService
 from backend.strategies.account_truth import AccountTruthService, AccountTruthStore
+from backend.strategies.attribution_models import BrokerTradeFact
 
 
 def test_owner_channels_reads_orm_rows_and_dicts():
@@ -150,6 +153,17 @@ class AccountTruthTestCase(unittest.TestCase):
 
 
 class IngestTests(AccountTruthTestCase):
+    def test_trade_times_from_kite_are_saved_as_the_same_instant(self):
+        expected = datetime(2026, 12, 9, 13, 1, tzinfo=timezone.utc)
+        trades = [
+            {**self._trade("T-1"), "fill_timestamp": datetime(2026, 12, 9, 18, 31)},
+            {**self._trade("T-2"), "fill_timestamp": expected},
+        ]
+        with self.factory() as db, patch.object(db, "add", wraps=db.add) as add:
+            self.store.ingest_trades(account_id="kite:A", trades=trades, db=db)
+            facts = [call.args[0] for call in add.call_args_list if isinstance(call.args[0], BrokerTradeFact)]
+            self.assertEqual([obj.trade_timestamp for obj in facts], [expected, expected])
+
     def test_ingest_persists_untracked_fills(self):
         """Fills with NO platform link still land in the account's truth."""
         trades = [

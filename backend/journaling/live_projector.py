@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Dict, Optional
@@ -9,6 +10,9 @@ from backend.execution_accounting.contracts import ChargesStatus, ExecutionCostC
 from .models import JournalExecutionFact, SourceType
 from .repository import JournalRepository
 from .service import JournalService
+
+
+logger = logging.getLogger(__name__)
 
 
 def _parse_fill_timestamp(value: Any) -> datetime:
@@ -55,6 +59,8 @@ class LiveJournalProjector:
         external_exit = 0
         for fill in self.repository.list_unprojected_live_fills(batch_size=batch_size):
             intent = self.repository.find_live_order_intent(account_id=str(fill["account_id"]), order_id=str(fill["order_id"]))
+            if not intent and fill.get("owner_run_id"):
+                intent = {"account_id": fill["account_id"], "strategy_run_id": fill["owner_run_id"]}
             resolution = "live_intent"
             if intent:
                 run_id = self.repository.ensure_live_strategy_run_for_intent(intent=intent)
@@ -109,8 +115,8 @@ class LiveJournalProjector:
                     attribution.setdefault("product", fill.get("product"))
                 if fill.get("instrument_token") is not None:
                     attribution.setdefault("instrument_token", fill.get("instrument_token"))
-                strategy_run_id = str(attribution.get("strategy_run_id") or "").strip() if attribution else ""
-                external_run_id = strategy_run_id or str(run_id)
+                strategy_run_id = (intent or {}).get("strategy_run_id") or attribution.get("strategy_run_id")
+                external_run_id = str(strategy_run_id or run_id)
                 self.journal_service.record_v2_execution_fill(
                     mode="live",
                     account_scope=str(fill.get("account_id") or ""),
@@ -134,8 +140,8 @@ class LiveJournalProjector:
                     payload={"broker_fill": fill, "cost_contract": cost_contract_payload, "resolution": resolution},
                 )
             except Exception:
-                # Preserve existing V1 projection behavior during dual-write period.
-                pass
+                logger.warning("Could not project live fill %s to the Journal", source_key, exc_info=True)
             if resolution == "external_exit":
                 self.repository.mark_run_externally_closed_if_flat(run_id=run_id)
+        self.repository.repair_fill_episodes()
         return {"projected": projected, "imported": imported, "external_exit": external_exit}
