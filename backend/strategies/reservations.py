@@ -242,52 +242,25 @@ class ReservationLedger:
             #   1. this STRATEGY's own budget, in THIS environment;
             #   2. the ACCOUNT's actual funds, across strategies, when the caller
             #      has authoritative evidence for them.
-            # The old check summed account-wide consumed+held (no environment) and
-            # compared it to a single strategy's allocation, so strategy B spent
-            # strategy A's budget.
+            from backend.strategies.attribution import SqlAttributionStore
             from backend.strategies.financing import (
                 account_capacity_held_inr,
                 capacity_held,
                 plan_exposure,
+                reduction_only,
             )
 
+            SqlAttributionStore._lock_projection(
+                session, request.account_id, request.strategy_id,
+                request.execution_environment, shared=True,
+            )
             capacity = capacity_held(
-                session,
-                account_id=request.account_id,
-                strategy_id=request.strategy_id,
+                session, account_id=request.account_id, strategy_id=request.strategy_id,
                 execution_environment=request.execution_environment,
             )
             held = float(capacity["held_inr"])
-
-            # CONSTRAINT 1 (necessary, always): the strategy's OTHER unfilled
-            # commitments plus THIS plan's own incremental funding must fit the
-            # allocation. Two concurrent plans each admitted at 95 against a 100
-            # budget (current 80 + 15) both pass a per-plan check, so the ledger
-            # must sum the outstanding cash demands under the lock. The gate is
-            # on ``held`` (unfilled + consumed-not-yet-published), never on
-            # account-wide rows and never on another environment's book.
-            if (
-                request.allocation_inr is not None
-                and held + float(request.requirement_inr) > float(request.allocation_inr)
-            ):
-                raise CapacityExceeded(
-                    {
-                        "account_id": request.account_id,
-                        "strategy_id": request.strategy_id,
-                        "execution_environment": request.execution_environment,
-                        "scope": "strategy_budget_held",
-                        "allocation_inr": float(request.allocation_inr),
-                        "held_inr": held,
-                        "requested_inr": float(request.requirement_inr),
-                        "capacity_evidence": {
-                            key: str(value) for key, value in capacity.items()
-                        },
-                        "message": (
-                            "Capacity is already committed; the first durable reservation wins "
-                            "and this plan is refused rather than queued or resized."
-                        ),
-                    }
-                )
+            requirement_inr = float(request.requirement_inr)
+            staged_increase_inr = request.staged_increase_inr
 
             # DURABLE BUDGET REVALIDATION, under the account lock and against the
             # PERSISTED plan + the CURRENT book - never the detached admission
@@ -295,24 +268,14 @@ class ReservationLedger:
             # individually-admitted plans both pass (current 80, budget 100, two
             # buys of 15: 0+15 and 15+15 both fit) and overspend the budget by 10.
             # The gate is the DESIRED POST-PLAN book plus the OTHER unfilled
-            # commitments, which is the same arithmetic admission showed and the
-            # same arithmetic this transaction can re-derive from fresh rows.
+            # commitments. Derive the new commitment from that same book so a
+            # fill published between admission and claim cannot leave it stale.
             post_plan_inr: Optional[float] = None
+            pure_reduction = False
             plan_row = session.execute(
                 select(StrategyPlan).where(StrategyPlan.plan_id == str(request.plan_id))
             ).scalar_one_or_none()
-            # A plan row with NO resolved legs carries no portfolio to value (a
-            # focused ledger fixture, or a structurally empty plan); the
-            # post-plan revalidation below is meaningful only for a plan that
-            # actually declares coordinates.
-            #
-            # SCOPE matches the executor's own staged-financing lane
-            # (``execution.CNC_REBALANCE_PLAN_KINDS``): the post-plan book is a
-            # NOTIONAL CNC portfolio. A futures roll deliberately carries both
-            # contracts at claim time (peak-margin semantics) and an option
-            # structure is measured by its own run, so neither may be charged the
-            # generic portfolio arithmetic. Those lanes keep the necessary
-            # ``held + requirement <= allocation`` gate below.
+            # A plan without resolved legs carries no portfolio to revalue.
             from backend.strategies.execution import CNC_REBALANCE_PLAN_KINDS
 
             declared_legs = (
@@ -320,11 +283,12 @@ class ReservationLedger:
                 if plan_row is not None
                 else []
             )
-            cnc_lane = (
+            portfolio_kind = (
                 plan_row is not None
                 and str(plan_row.plan_kind) in CNC_REBALANCE_PLAN_KINDS
             )
-            if plan_row is not None and declared_legs and cnc_lane:
+            cnc_portfolio = portfolio_kind and all(leg.get("product") == "CNC" for leg in declared_legs)
+            if plan_row is not None and declared_legs and (portfolio_kind or request.requirement_inr == 0):
                 exposure = plan_exposure(
                     session,
                     {
@@ -350,7 +314,8 @@ class ReservationLedger:
                     if str(entry.get("reason"))
                     in ("no_valid_price", "unresolved_projection_fact")
                 ]
-                if blocking_unvalued:
+                pure_reduction = reduction_only(exposure)
+                if portfolio_kind and blocking_unvalued and not pure_reduction:
                     raise CapacityExceeded(
                         {
                             "account_id": request.account_id,
@@ -364,32 +329,46 @@ class ReservationLedger:
                             ),
                         }
                     )
-                post_plan_inr = (
-                    None
-                    if exposure["desired_exposure_inr"] is None
-                    else float(exposure["desired_exposure_inr"])
-                )
+                if portfolio_kind:
+                    post_plan_inr = exposure["desired_exposure_inr"]
+                if cnc_portfolio and post_plan_inr is not None and not exposure["unvalued"]:
+                    requirement_inr = float(exposure["incremental_funding_inr"])
+                    if staged_increase_inr is not None:
+                        orders = [item["order_quantity"] for item in exposure["per_instrument"]]
+                        staged_increase_inr = (
+                            min(float(staged_increase_inr), requirement_inr)
+                            if min(orders, default=0) < 0 < max(orders, default=0)
+                            else 0.0
+                        )
 
-            # Unfilled commitments OTHER than this plan (this plan has no
-            # reservation yet, so every unfilled row is another plan's work).
-            other_unfilled = float(capacity["unfilled_commitments_inr"])
-            if request.allocation_inr is not None and post_plan_inr is not None and (
-                post_plan_inr + other_unfilled > float(request.allocation_inr)
+            # A sized CNC portfolio uses the same book and commitments as
+            # admission. Other lanes retain their existing capacity tests.
+            projected = held + requirement_inr
+            scope = "strategy_budget_held"
+            if post_plan_inr is not None:
+                post_plan_total = post_plan_inr + (held if cnc_portfolio else capacity["unfilled_commitments_inr"])
+                if cnc_portfolio or post_plan_total > projected:
+                    projected = post_plan_total
+                    scope = "strategy_post_plan"
+            if (
+                request.allocation_inr is not None
+                and not pure_reduction
+                and projected > float(request.allocation_inr)
             ):
                 raise CapacityExceeded(
                     {
                         "account_id": request.account_id,
                         "strategy_id": request.strategy_id,
                         "execution_environment": request.execution_environment,
-                        "scope": "strategy_post_plan",
+                        "scope": scope,
                         "allocation_inr": float(request.allocation_inr),
                         "post_plan_inr": post_plan_inr,
-                        "other_unfilled_inr": other_unfilled,
+                        "other_unfilled_inr": capacity["unfilled_commitments_inr"],
                         "held_inr": held,
                         "capacity_evidence": {
                             key: str(value) for key, value in capacity.items()
                         },
-                        "requested_inr": float(request.requirement_inr),
+                        "requested_inr": requirement_inr,
                         "message": (
                             "This strategy's post-plan book, together with the commitments "
                             "other plans already hold, exceeds its allocation."
@@ -409,8 +388,8 @@ class ReservationLedger:
                 # NOT credited here as a projection: it is deferred, and each
                 # dependent increase must be authorized later against CONFIRMED
                 # money (``authorize_staged_increase``) under the same lock.
-                deferred = float(request.staged_increase_inr or 0.0)
-                immediate_cash = max(0.0, float(request.requirement_inr) - deferred)
+                deferred = float(staged_increase_inr or 0.0)
+                immediate_cash = max(0.0, requirement_inr - deferred)
                 if account_held + immediate_cash > float(request.account_capacity_inr):
                     raise CapacityExceeded(
                         {
@@ -438,7 +417,7 @@ class ReservationLedger:
                 evaluation_id=str(request.evaluation_id),
                 execution_environment=str(request.execution_environment),
                 status="active",
-                reserved_notional_inr=float(request.requirement_inr),
+                reserved_notional_inr=requirement_inr,
                 margin_evidence=_json_safe(request.margin_evidence) or None,
                 margin_as_of=request.margin_as_of,
                 valid_until=request.valid_until,
@@ -451,16 +430,12 @@ class ReservationLedger:
                 event="created",
                 actor_id=request.actor_id,
                 detail={
-                    "reserved_notional_inr": float(request.requirement_inr),
+                    "reserved_notional_inr": requirement_inr,
                     "valid_until": request.valid_until.isoformat(),
                     # Durable proof of the DEFERRED phase: this reservation does
                     # not authorize its own increases to spend. Each one is
                     # authorized separately, later, against confirmed money.
-                    "staged_increase_inr": (
-                        float(request.staged_increase_inr)
-                        if request.staged_increase_inr is not None
-                        else None
-                    ),
+                    "staged_increase_inr": staged_increase_inr,
                 },
                 at=moment,
             )
@@ -846,6 +821,7 @@ class ReservationLedger:
         strategy_id: str,
         execution_environment: str,
         now: Optional[datetime] = None,
+        db: Optional[Any] = None,
     ) -> list[str]:
         """Expire lapsed unstarted reservations only when no work exists.
 
@@ -855,7 +831,7 @@ class ReservationLedger:
         ``advanced`` event - keeps holding capacity.
         """
         moment = now or _utcnow()
-        session = self.session_factory()
+        session = db if db is not None else self.session_factory()
         expired: list[str] = []
         try:
             self._lock_account(session, str(account_id))
@@ -903,13 +879,16 @@ class ReservationLedger:
                     at=moment,
                 )
                 expired.append(reservation_id)
-            session.commit()
+            if db is None:
+                session.commit()
             return expired
         except Exception:
-            session.rollback()
+            if db is None:
+                session.rollback()
             raise
         finally:
-            session.close()
+            if db is None:
+                session.close()
 
     @staticmethod
     def _has_live_work(session: Any, plan_id: str) -> bool:

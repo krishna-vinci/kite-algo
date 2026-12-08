@@ -676,6 +676,52 @@ def test_settled_assessment_goes_stale_when_new_work_appears(disposable_db, pape
     assert latest["stale"] is True
 
 
+@pytest.mark.parametrize("first_fill", [10, 5], ids=["settled", "partial"])
+def test_invested_cnc_intent_bundle_can_rebalance(disposable_db, paper_env, monkeypatch, first_fill):
+    from backend.strategies.plan_pipeline import PlanExecutionPipeline
+
+    sf = disposable_db
+    monkeypatch.setenv("PAPER_PARTIAL_FILL_RATIO", str(first_fill / 10))
+    seed_strategy(sf)
+    seed_catalog(sf)
+    seed_run_binding(sf)
+    service = AdmissionService(session_factory=sf)
+    service.upsert_policy(
+        strategy_id=STRATEGY, account_id=ACCOUNT, allocation_inr=15 * PRICE, updated_by=OWNER
+    )
+
+    def target(quantity):
+        _, result = submit_plan(
+            sf, evaluation_id=str(uuid.uuid4()), target_kind="intent_bundle",
+            legs=[{
+                "instrument_token": TOKEN, "exchange": "NSE", "tradingsymbol": "RELIANCE",
+                "product": "CNC", "target_quantity": quantity, "reference_price": PRICE,
+            }],
+        )
+        return result["plan"]
+
+    entry = target(10)
+    ledger, reservation = admit_and_reserve(sf, entry)
+    executor = build_executor(sf, _paper_service(sf))
+    run(executor.execute(entry, actor=OWNER))
+    status = ledger.get(reservation["reservation_id"])["status"]
+    assert status == ("consumed" if first_fill == 10 else "renewed")
+    attribution = StrategyAttributionService(SqlAttributionStore(session_factory=sf))
+    report = attribution.publish_now(account_id=ACCOUNT, strategy_id=STRATEGY, execution_environment="paper")
+    assert report["folded_facts"] == 1
+
+    second = target(first_fill + 5)
+    verdict = service.evaluate(second, execution_environment="paper")
+    assert verdict.detail["current_exposure_inr"] == first_fill * PRICE
+    assert verdict.admitted, verdict.as_dict()
+    assert verdict.detail["plan_requirement_inr"] == 5 * PRICE
+    assert verdict.detail["projected_inr"] == 15 * PRICE
+    above = service.evaluate(target(first_fill + 6), execution_environment="paper")
+    assert above.refusal_reason == "ALLOCATION_EXCEEDED", above.as_dict()
+    held = PlanExecutionPipeline(session_factory=sf).reserve(second, environment="paper", actor=OWNER)
+    assert held["reserved_notional_inr"] == 5 * PRICE
+
+
 def test_capacity_after_consumption_cannot_double_spend(disposable_db, paper_env):
     plan = _prepared(disposable_db)
     ledger, reservation = admit_and_reserve(disposable_db, plan, allocation=15000.0)

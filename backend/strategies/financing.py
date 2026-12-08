@@ -41,6 +41,9 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 from sqlalchemy import func, select
 
 from backend.strategies.attribution_models import (
+    LivePlanSubmission,
+    StrategyPlan,
+    StrategyPlanExecutionEvent,
     StrategyPositionProjection,
     StrategyProjectionState,
     StrategyReservation,
@@ -55,6 +58,7 @@ __all__ = [
     "free_headroom_inr",
     "opens_or_grows_exposure",
     "plan_exposure",
+    "reduction_only",
     "staged_funding",
     "weight_target_quantity",
 ]
@@ -101,6 +105,13 @@ def opens_or_grows_exposure(target: int, current: int) -> bool:
     from backend.strategies.execution import PaperPlanExecutor
 
     return bool(PaperPlanExecutor._opens_or_grows_exposure(int(target or 0), int(current or 0)))
+
+
+def reduction_only(exposure: Mapping[str, Any]) -> bool:
+    rows = exposure["per_instrument"]
+    return any(row["order_quantity"] for row in rows) and not any(
+        row["increases_exposure"] for row in rows
+    )
 
 
 def _floor_to_lot(delta: int, lot: int) -> int:
@@ -412,13 +423,14 @@ def _publication(
             )
         ).first()
     except Exception:  # noqa: BLE001 - a missing/unreadable marker is no evidence
-        return {"published_at": None, "complete": False}
+        return {"published_at": None, "complete": False, "content_sha256": None}
     if row is None:
-        return {"published_at": None, "complete": False}
+        return {"published_at": None, "complete": False, "content_sha256": None}
     return {
         "published_at": _as_aware(row[0]),
         # A publication without a content digest is not a complete snapshot.
         "complete": bool(row[1]),
+        "content_sha256": row[1],
     }
 
 
@@ -453,6 +465,59 @@ def _consumption_times(db: Any, *, reservation_ids: List[str]) -> Dict[str, date
     return stamps
 
 
+def _published_reservation_fills(
+    db: Any, *, account_id: str, strategy_id: str, environment: str,
+    content_sha256: str, plans: Mapping[str, Mapping[str, Any]],
+) -> Dict[str, Tuple[float, bool]]:
+    """Value buys already in the book at the prices used to reserve them."""
+    if environment == "live":
+        submission = LivePlanSubmission
+        rows = db.execute(
+            select(submission.plan_id, submission.step_no, submission.broker_order_ids, submission.detail)
+            .where(submission.plan_id.in_(plans))
+        )
+        steps = []
+        for plan_id, step, orders, detail in rows:
+            cursor = detail.get("cursor") or {}
+            filled = cursor.get("filled_quantity") or detail.get("filled_quantity") or 0
+            steps.append((plan_id, step, tuple(orders or ()), int(filled)))
+    else:
+        event = StrategyPlanExecutionEvent
+        rows = db.execute(
+            select(event.plan_id, event.step_no, event.paper_order_id, func.max(event.filled_quantity))
+            .where(
+                event.plan_id.in_(plans),
+                event.paper_order_id.is_not(None),
+            ).group_by(event.plan_id, event.step_no, event.paper_order_id)
+        )
+        steps = [(plan_id, step, (order,), int(filled or 0)) for plan_id, step, order, filled in rows]
+    order_ids = {order for _, _, orders, _ in steps for order in orders}
+    if not order_ids:
+        return {}
+
+    from backend.strategies.attribution import SqlAttributionStore, StrategyAttributionService
+
+    fills = StrategyAttributionService(SqlAttributionStore(lambda: db)).matching_published_fills(
+        db, account_id=account_id, strategy_id=strategy_id,
+        execution_environment=environment, order_ids=order_ids, content_sha256=content_sha256,
+    )
+    result: Dict[str, Tuple[float, bool]] = {}
+    counted_orders = set()
+    for plan_id, step, orders, known_quantity in steps:
+        covered, complete = result.get(plan_id, (0.0, True))
+        legs = plans[plan_id]["legs"]
+        leg = legs[step - 1] if 0 < step <= len(legs) else {}
+        price = _as_float(leg.get("reference_price")) or 0.0
+        target = _as_float(leg.get("signed_quantity", leg.get("target_weight"))) or 0.0
+        quantities = [fills.get(order, 0) for order in orders if order not in counted_orders]
+        counted_orders.update(orders)
+        if price > 0 and target > 0:
+            covered += price * sum(max(0, quantity) for quantity in quantities)
+        complete = complete and known_quantity > 0 and sum(map(abs, quantities)) >= known_quantity
+        result[plan_id] = (covered, complete)
+    return result
+
+
 def capacity_held(
     db: Any,
     *,
@@ -463,21 +528,10 @@ def capacity_held(
 ) -> Dict[str, Any]:
     """Capacity held for ONE strategy in ONE environment, with its evidence.
 
-    The evidence rule for a ``consumed`` reservation is deliberately strict,
-    because a wrong "already published" answer releases budget that is still
-    spent:
-
-    * the reservation must carry an IMMUTABLE consumption timestamp - the
-      server-written ``consumed`` event (the reservation row itself has no
-      ``consumed_at``, and ``created_at`` is NOT that timestamp: a rebuild that
-      lands between creation and consumption proves nothing about the fill);
-    * the book must have been (re)published AT OR AFTER that consumption
-      timestamp, so the fills the consumption followed are inside the snapshot;
-    * the publication must be a COMPLETE one (``strategy_projection_state`` with
-      a ``content_sha256``), not a bare/partial row.
-
-    Anything else leaves the reservation holding capacity. The consumed history
-    is always in the ledger for audit; it is simply still budget.
+    A complete publication after consumption proves the fill is in the book.
+    CNC also publishes before consumption in live, and an unfinished plan may
+    have some fills in the book. Match those orders to the published fold so
+    the allocation only carries their remaining commitment.
 
     ``exclude_plan_id`` exists for the SEND-TIME re-evaluation of an already
     reserved plan: the plan's own reservation was made for exactly this
@@ -495,6 +549,7 @@ def capacity_held(
         StrategyReservation.reservation_id,
         StrategyReservation.status,
         StrategyReservation.reserved_notional_inr,
+        StrategyReservation.plan_id,
     ).where(
         StrategyReservation.account_id == str(account_id),
         StrategyReservation.strategy_id == str(strategy_id),
@@ -508,37 +563,56 @@ def capacity_held(
     rows = db.execute(statement).all()
     consumed_ids = [str(row[0]) for row in rows if str(row[1]) == "consumed"]
     consumed_at = _consumption_times(db, reservation_ids=consumed_ids)
+
+    def published_after_consumption(reservation_id: str) -> bool:
+        stamp = consumed_at.get(reservation_id)
+        return bool(stamp and published["complete"] and published["published_at"]
+                    and published["published_at"] >= stamp)
+
+    candidates = {
+        plan_id for reservation_id, status, amount, plan_id in rows
+        if amount and (status in PENDING_COMMITMENT_STATUSES
+                       or (str(reservation_id) in consumed_at
+                           and not published_after_consumption(str(reservation_id))))
+    }
+    fills = {}
+    if candidates and published["complete"]:
+        plans = db.execute(
+            select(StrategyPlan.plan_id, StrategyPlan.resolved_plan)
+            .where(StrategyPlan.plan_id.in_(candidates))
+        )
+        cnc_plans = {
+            plan_id: resolved for plan_id, resolved in plans
+            if (resolved or {}).get("legs")
+            and all(leg.get("product") == "CNC" for leg in resolved["legs"])
+        }
+        if cnc_plans:
+            fills = _published_reservation_fills(
+                db, account_id=account_id, strategy_id=strategy_id, environment=execution_environment,
+                content_sha256=published["content_sha256"], plans=cnc_plans,
+            )
     unfilled = 0.0
     consumed_published = 0.0
     consumed_unpublished = 0.0
-    for reservation_id, status, notional in rows:
+    for reservation_id, status, notional, plan_id in rows:
         value = float(notional or 0.0)
+        covered, complete = fills.get(plan_id, (0.0, False))
         if str(status) in PENDING_COMMITMENT_STATUSES:
-            unfilled += value
+            unfilled += max(0.0, value - covered)
             continue
-        stamp = consumed_at.get(str(reservation_id))
-        if (
-            stamp is not None
-            and published["complete"]
-            and published["published_at"] is not None
-            and published["published_at"] >= stamp
-        ):
+        if published_after_consumption(str(reservation_id)) or complete:
             consumed_published += value
         else:
-            consumed_unpublished += value
+            consumed_published += min(value, covered)
+            consumed_unpublished += max(0.0, value - covered)
     return {
         "unfilled_commitments_inr": float(unfilled),
         "consumed_published_inr": float(consumed_published),
         "consumed_unpublished_inr": float(consumed_unpublished),
-        # What capacity a NEW plan must fit beside: unfilled commitments plus any
-        # consumed reservation whose fill is not provably inside the published
-        # book.
+        # Capacity a new plan must fit beside, including fills awaiting publication.
         "held_inr": float(unfilled + consumed_unpublished),
-        # Everything this strategy's budget is ALREADY committed to, including
-        # published fills. This is the number a concurrent claim must be measured
-        # against: two plans must not both be admitted against the same headroom
-        # (the budget is spent by a fill whether or not the book has caught up).
-        "committed_inr": float(unfilled + consumed_unpublished + consumed_published),
+        # The original ledger totals remain available separately for audit.
+        "committed_inr": sum((float(row[2] or 0.0) for row in rows), 0.0),
         "consumed_evidence": {
             str(reservation_id): (
                 "published" if consumed_at.get(str(reservation_id)) else "no_consumption_event"

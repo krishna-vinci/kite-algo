@@ -1016,6 +1016,161 @@ def test_cnc_full_snapshot_sequences_reductions_before_dependent_increases(pg, l
     assert reservation["status"] == "consumed", dict(reservation)
 
 
+async def _cnc_weight_target(client, env, attempt, revision_id, *, reliance, infy):
+    response = await _submit_proposal(
+        client, attempt,
+        {
+            "target_kind": "target_weights",
+            "payload": {
+                "universe_revision_id": revision_id,
+                "target_weights": {RELIANCE: reliance, INFY: infy},
+                "reference_prices": {RELIANCE: 1500.0, INFY: 1500.0},
+            },
+        },
+        account_scope=env.account_scope,
+    )
+    assert response.status_code < 400, response.text
+    return response.json()["plan"]
+
+
+@pytest.mark.parametrize("first_fill", [9, 3], ids=["settled", "partial"])
+def test_invested_cnc_target_weights_can_rebalance(pg, live_env, first_fill):
+    env = _Env(pg, live_env)
+    catalog = _seed_catalog(env.factory)
+
+    async def scenario():
+        client = await _operator_client(env.app)
+        try:
+            attempt = await _prepare_live_attempt(
+                client, account_scope=env.account_scope, lease_until=env.lease_until
+            )
+            strategy_id = attempt["strategy_id"]
+            prefix = f"/api/strategies/{strategy_id}"
+
+            async def allocate(amount):
+                response = await client.put(
+                    f"{prefix}/admission-policy", json={"allocation_inr": amount},
+                )
+                assert response.status_code < 400, response.text
+
+            async def target(reliance, infy):
+                return await _cnc_weight_target(
+                    client, env, attempt, catalog["universe_revision_id"],
+                    reliance=reliance, infy=infy,
+                )
+
+            async def reserve(plan):
+                return await client.post(f"{prefix}/plans/{plan['plan_id']}/reserve")
+
+            await allocate(15000)
+            settled = first_fill == 9
+            entry = await target(0, 0.9 if settled else 0.6)
+            executed, reservation = await _execute(client, strategy_id, entry["plan_id"])
+            assert executed.status_code < 400, executed.text
+            assert executed.json()["broker_order_ids"] == ["O-A"]
+            _ingest_fill(
+                env.factory, account_id=env.account_scope, run_id=attempt["run_id"],
+                order_id="O-A", trade_id="TR-FIRST-MONTH", quantity=first_fill,
+                side="BUY", symbol=INFY, token=INFY_TOKEN, terminal=settled,
+            )
+            if not settled:
+                # Positions can publish the fill while the order still reads
+                # pending to the live consumer. The published buy counts once.
+                published = await client.post(f"{prefix}/positions/rebuild?environment=live")
+                assert published.status_code < 400, published.text
+                assert [claim["state"] for claim in _claims(env.factory, entry["plan_id"])] == ["pending"]
+                assert _attributed(env.factory, strategy_id, env.account_scope) == first_fill
+                unfinished = await reserve(await target(0.2, 0.3))
+                assert unfinished.status_code < 400, unfinished.text
+                assert unfinished.json()["reserved_notional_inr"] == 3000
+
+            counts = await env.consumer().poll_once()
+            assert counts["filled" if settled else "partial"] == 1, counts
+            assert _attributed(env.factory, strategy_id, env.account_scope) == first_fill
+            held = env.executor.ledger.get(reservation["reservation_id"])
+            if settled:
+                assert held["status"] == "consumed"
+                rebalance = await target(0.9, 0)
+                executed, _ = await _execute(client, strategy_id, rebalance["plan_id"])
+                assert executed.status_code < 400, executed.text
+                assert executed.json()["broker_order_ids"] == ["O-B"]
+                assert len(env.broker.calls) == 2
+                assert env.broker.calls[-1][0].payload["order"]["transaction_type"] == "SELL"
+                _ingest_fill(
+                    env.factory, account_id=env.account_scope, run_id=attempt["run_id"],
+                    order_id="O-B", trade_id="TR-SECOND-MONTH-SELL", quantity=9,
+                    side="SELL", symbol=INFY, token=INFY_TOKEN,
+                )
+                counts = await env.consumer().poll_once()
+                assert counts["sequence_released"] == 1, counts
+                assert env.broker.calls[-1][0].payload["order"]["transaction_type"] == "BUY"
+                _ingest_fill(
+                    env.factory, account_id=env.account_scope, run_id=attempt["run_id"],
+                    order_id="O-C", trade_id="TR-SECOND-MONTH-BUY", quantity=9,
+                    side="BUY", symbol=RELIANCE, token=RELIANCE_TOKEN,
+                )
+                counts = await env.consumer().poll_once()
+                assert counts["filled"] == 1, counts
+
+                above = await target(0.9, 0.1)
+                reduction = await target(0.8, 0)
+                await allocate(11000)
+                refused = await reserve(above)
+                assert refused.json()["detail"]["admission"]["rejection_reason"] == "ALLOCATION_EXCEEDED"
+                reserved = await reserve(reduction)
+                assert reserved.status_code < 400, reserved.text
+                assert reserved.json()["reserved_notional_inr"] == 0
+            else:
+                assert held["status"] in ("active", "renewed")
+                # Other commitments are the 4500 remainder and the 3000 reservation.
+                refused = await reserve(await target(0.3, 0.3))
+                admission = refused.json()["detail"]["admission"]
+                assert admission["rejection_reason"] == "ALLOCATION_EXCEEDED"
+                assert admission["detail"]["pending_commitments_inr"] == 7500
+                assert admission["detail"]["projected_inr"] == 16500
+
+                await _race_last_cnc_headroom(
+                    env, [await target(0.2, 0.3), await target(0.2, 0.3)],
+                )
+        finally:
+            await client.aclose()
+
+    asyncio.run(scenario())
+
+
+async def _race_last_cnc_headroom(env, plans):
+    from threading import Barrier
+
+    from backend.strategies.plan_pipeline import PlanExecutionPipeline
+    from backend.strategies.reservations import CapacityExceeded
+
+    ready = Barrier(2)
+    pipeline = PlanExecutionPipeline(
+        session_factory=env.factory,
+        margin_reader=lambda account, plan: {"usable": 5000000, "as_of": env.clock()},
+    )
+    admit = pipeline.admit
+
+    def admit_then_race(plan, *, environment):
+        verdict = admit(plan, environment=environment)
+        assert verdict["admitted"], verdict
+        assert verdict["detail"]["projected_inr"] == 15000
+        ready.wait(timeout=10)
+        return verdict
+
+    pipeline.admit = admit_then_race
+    results = await asyncio.gather(*(
+        asyncio.to_thread(pipeline.reserve, plan, environment="live", actor="app:admin")
+        for plan in plans
+    ), return_exceptions=True)
+    accepted = [item for item in results if isinstance(item, dict)]
+    declined = [item for item in results if isinstance(item, CapacityExceeded)]
+    assert len(accepted) == len(declined) == 1, results
+    assert accepted[0]["reserved_notional_inr"] == 3000
+    assert declined[0].detail["scope"] == "strategy_post_plan"
+    assert declined[0].detail["held_inr"] == 10500
+
+
 def _fresh_executor(env):
     """A SECOND executor instance: another process reading the same durable rows."""
     _app, executor = _build_app(env.factory, env.broker, env.clock, mis_clock=env.session)

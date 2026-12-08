@@ -23,6 +23,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
@@ -1071,6 +1072,7 @@ class AdmissionService:
         account_daily_loss_cap_inr: Optional[float] = None,
         catalog_state: Optional[Mapping[str, Any]] = None,
         exclude_plan_id: Optional[str] = None,
+        db: Optional[Any] = None,
     ) -> AdmissionVerdict:
         """Evaluate every control in order; the first refusal wins (D-2).
 
@@ -1090,6 +1092,9 @@ class AdmissionService:
         capacity held BESIDE the plan, and the requirement is added separately.
         Reserve-time admission (and every other caller) passes nothing, so every
         existing reservation still counts.
+
+        Staged live release passes the transaction already holding the account
+        lock so both the expiry sweep and capacity read can reuse it.
         """
         moment = now or _utcnow()
         environment = str(execution_environment or "live").lower()
@@ -1098,12 +1103,14 @@ class AdmissionService:
         is_live = environment == "live"
 
         try:
-            self._reservation_ledger.expire_lapsed(
-                account_id=account_id,
-                strategy_id=strategy_id,
-                execution_environment=environment,
-                now=moment,
-            )
+            with (db.begin_nested() if db is not None else nullcontext()):
+                self._reservation_ledger.expire_lapsed(
+                    account_id=account_id,
+                    strategy_id=strategy_id,
+                    execution_environment=environment,
+                    now=moment,
+                    db=db,
+                )
         except Exception:  # noqa: BLE001 - a sweep fault must not change admission
             logger.warning(
                 "lapsed reservation sweep failed for strategy %s in %s",
@@ -1133,8 +1140,19 @@ class AdmissionService:
                 },
             )
 
+        from backend.strategies.attribution import SqlAttributionStore
+        from backend.strategies.financing import capacity_held, plan_exposure, reduction_only
+
         notional = self.plan_notional(plan)
-        exposure = self.plan_exposure(plan, execution_environment=environment)
+        # The book and the reservation offsets must come from the same publication.
+        with (nullcontext(db) if db is not None else self.session_factory()) as session:
+            SqlAttributionStore._lock_projection(session, account_id, strategy_id, environment, shared=True)
+            exposure = plan_exposure(session, plan, execution_environment=environment)
+            capacity = capacity_held(
+                session, account_id=account_id, strategy_id=strategy_id,
+                execution_environment=environment, exclude_plan_id=exclude_plan_id,
+            )
+        pure_reduction = reduction_only(exposure)
         resolved_for_roll = plan.get("resolved_plan") or {}
         roll_role = str((resolved_for_roll.get("roll") or {}).get("role") or "")
         if exposure.get("roll_peer_mismatches") and roll_role == "open_new":
@@ -1162,16 +1180,8 @@ class AdmissionService:
         # the whole target book: re-applying an unchanged target costs nothing,
         # and a sell leg funds nothing until it actually fills.
         requirement = float(exposure["incremental_funding_inr"])
-        capacity = self.capacity_held_inr(
-            account_id=account_id,
-            strategy_id=strategy_id,
-            execution_environment=environment,
-            exclude_plan_id=exclude_plan_id,
-        )
-        # Capacity held is the strategy's OWN unfilled commitments plus any
-        # consumed reservation whose exposure is not yet visible in the published
-        # book. A consumed reservation whose fill IS published is carried by the
-        # attributed position instead, never charged twice.
+        # The book already carries published fills. Add only other commitments
+        # that still sit outside it.
         pending = float(capacity["held_inr"])
         # STAGED FINANCING (CNC portfolio lane only): a rebalance that both
         # REDUCES and INCREASES exposure places its reductions first and releases
@@ -1257,7 +1267,7 @@ class AdmissionService:
 
         if policy is not None:
             configured_notional_axes = (
-                policy.get("allocation_inr") is not None
+                (policy.get("allocation_inr") is not None and not pure_reduction)
                 or policy.get("per_instrument_notional_inr") is not None
                 or policy.get("gross_notional_inr") is not None
             )
@@ -1326,7 +1336,7 @@ class AdmissionService:
                     **staging,
                 }
             )
-            if projected > float(policy["allocation_inr"]):
+            if projected > float(policy["allocation_inr"]) and not pure_reduction:
                 return AdmissionVerdict(False, "ALLOCATION_EXCEEDED", detail)
 
         if policy is not None and policy.get("per_instrument_notional_inr") is not None:

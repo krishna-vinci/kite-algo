@@ -508,7 +508,7 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 | Refusal | Condition |
 | --- | --- |
 | `ADMISSION_POLICY_MISSING` | Live needs a policy with `allocation_inr` |
-| `ALLOCATION_EXCEEDED` | Post-plan allocation over the limit |
+| `ALLOCATION_EXCEEDED` | Post-plan exposure plus other reservations still outside the attributed book exceeds the allocation. Reduction-only plans bypass this check. |
 | `INSTRUMENT_NOTIONAL_EXCEEDED` | Per-instrument notional over the limit |
 | `GROSS_NOTIONAL_EXCEEDED` | Gross notional over the limit |
 | `MAX_OPEN_INSTRUMENTS_EXCEEDED` | Too many open instruments |
@@ -1013,5 +1013,11 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 - Go order updates and REST observations feed the same canonical order projection and trade accounting.
   A later OPEN message cannot reopen a completed order. The owner alert listener shares a dedupe key
   across both feeds and app restarts while Redis is available.
-- Still open: a rebalance of an invested portfolio can be refused because existing holdings count twice.
+- CNC rebalances can use the strategy's allocation for the resulting portfolio. Admission counts other plans'
+  outstanding commitments and uses attribution evidence to count published full or partial fills once. The
+  reservation ledger repeats the allocation calculation under the account lock. Reduction-only plans bypass the
+  allocation ceiling. Live `target_weights` buys wait for their own confirmed sells and recheck admission
+  against available cash in the release transaction
+  (`backend/strategies/{admission,financing,reservations,live_adapter}.py`). Exact-quantity `intent_bundle`
+  remains a paper execution lane.
 - `examples/hosted_platform/nifty_trend.py` is the reference one-instrument delivery strategy.
