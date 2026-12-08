@@ -180,7 +180,7 @@ describe("HostedJobDetailPage", () => {
 
     expect(await screen.findByText(/could not confirm it ended/)).toBeInTheDocument();
     expect(screen.getByText("unconfirmed")).toBeInTheDocument();
-    expect(screen.getByText("Paper")).toBeInTheDocument();
+    expect(screen.getByText("Practice")).toBeInTheDocument();
     expect(await screen.findByText(/Logs not collected/)).toBeInTheDocument();
   });
 
@@ -216,7 +216,7 @@ describe("HostedJobDetailPage", () => {
     renderPage();
 
     expect(await screen.findByText(/log is incomplete/i)).toBeInTheDocument();
-    expect(await screen.findByText(/cannot yet prove that no order is still open/)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /clear and allow it to run again/i })).toBeDisabled();
+    expect(await screen.findByText(/cannot yet tell that the run stopped trading/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /check it and allow it to run again/i })).toBeDisabled();
   });
 });

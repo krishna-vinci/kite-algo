@@ -252,7 +252,7 @@ export default function JournalMonthPage() {
   if (!queryEnabled) {
     return (
       <div className="rounded-xl border border-dashed border-border/70 bg-background/40 px-4 py-8 text-center text-sm text-muted-foreground">
-        Select an environment to view the monthly journal.
+        Choose an account to see the monthly journal.
       </div>
     );
   }
@@ -269,9 +269,9 @@ export default function JournalMonthPage() {
       ) : error ? (
         <Alert variant="destructive">
           <AlertCircleIcon />
-          <AlertTitle>Failed to load month view</AlertTitle>
+          <AlertTitle>Could not load the month</AlertTitle>
           <AlertDescription>
-            {error instanceof Error ? error.message : "Unknown error"}
+            {error instanceof Error ? error.message : "Something went wrong"}
           </AlertDescription>
         </Alert>
       ) : !data ? (
@@ -297,7 +297,7 @@ export default function JournalMonthPage() {
             calendarError
               ? calendarError instanceof Error
                 ? calendarError.message
-                : "Failed to load calendar"
+                : "Could not load the calendar"
               : null
           }
         />
@@ -367,7 +367,7 @@ function MonthContent({
         <section aria-label="Weekly breakdown">
           <div className="mb-2 flex items-center gap-2">
             <h3 className="text-xs font-semibold text-muted-foreground">
-              Weekly Breakdown
+              Weekly breakdown
             </h3>
             <Badge variant="secondary" className="text-xs">
               {buckets.length} weeks
@@ -418,7 +418,7 @@ function MonthContent({
         <section aria-label="Strategy performance">
           <div className="mb-2">
             <h3 className="text-xs font-semibold text-muted-foreground">
-              Strategy Performance
+              Strategy performance
             </h3>
           </div>
           <Card className="py-4">
@@ -433,7 +433,7 @@ function MonthContent({
       <section aria-label="Cost breakdown">
         <div className="mb-2">
           <h3 className="text-xs font-semibold text-muted-foreground">
-            Monthly Cost Breakdown
+            Monthly cost breakdown
           </h3>
         </div>
         <Card className="py-4">

@@ -4,18 +4,13 @@ import { useQuery } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 
 import { fetchPortfolio, fetchStrategiesOverview, fetchStrategyTrades } from "@/lib/owner/api";
-import { inMarketHours } from "@/lib/owner/market";
+import { pollEvery } from "@/lib/owner/market";
 
 export const ownerKeys = {
   portfolio: ["owner", "portfolio"] as const,
   strategies: ["owner", "strategies"] as const,
   trades: (strategyId: string) => ["owner", "strategies", strategyId, "trades"] as const,
 };
-
-/** Quick while the market is open, slow when nothing can change. Hidden tabs do not poll. */
-function pollEvery(openMs: number, closedMs: number) {
-  return () => (inMarketHours(new Date()) ? openMs : closedMs);
-}
 
 export function usePortfolio() {
   return useQuery({

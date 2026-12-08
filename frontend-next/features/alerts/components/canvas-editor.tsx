@@ -349,7 +349,7 @@ export function CanvasEditor({
     return (
       <Alert variant="destructive">
         <AlertTitle>Alert not found</AlertTitle>
-        <AlertDescription>This alert does not exist in the selected scope.</AlertDescription>
+        <AlertDescription>This alert was not found for this account.</AlertDescription>
       </Alert>
     );
   }
@@ -395,7 +395,7 @@ export function CanvasEditor({
             <Redo2Icon className="size-4" aria-hidden /> Redo
           </Button>
           <Button size="sm" variant="outline" onClick={() => commit({ document: addStage(document, `s${stageIds(document).length + 1}`) })}>
-            Add stage
+            Add step
           </Button>
           <Button size="sm" variant="outline" onClick={() => commit({ document: addAlert(document, `a${alertsOf(document).length + 1}`, stageIds(document)[0] ?? "") })}>
             Add alert
@@ -418,7 +418,7 @@ export function CanvasEditor({
         <AlertTitle>Layout and semantics save differently</AlertTitle>
         <AlertDescription className="flex flex-wrap items-center gap-3">
           <span>
-            Moving nodes saves to the layout table — no revision, unchanged hash. Changing nodes,
+            Moving nodes only saves the layout. It does not make a new version. Changing nodes,
             connections or properties saves a new draft revision under{" "}
             <span className="font-mono">expected_revision {baseRevision}</span>.
           </span>
@@ -629,7 +629,7 @@ function NodeInspector({ node, document, workflowId, channelOptions, onError, on
     return (
       <div className="flex flex-col gap-3">
         <div className="flex flex-col gap-1">
-          <Label htmlFor="inspect-stage-id">Stage id</Label>
+          <Label htmlFor="inspect-stage-id">Step name</Label>
           <div className="flex gap-2">
             <Input id="inspect-stage-id" value={renameValue} onChange={(event) => setRenameValue(event.target.value)} />
             <Button
@@ -637,7 +637,7 @@ function NodeInspector({ node, document, workflowId, channelOptions, onError, on
               variant="outline"
               onClick={() => {
                 if (stageIds(document).includes(renameValue) && renameValue !== localId) {
-                  onError(`A stage '${renameValue}' already exists.`);
+                  onError(`A step '${renameValue}' already exists.`);
                   return;
                 }
                 onError(null);
@@ -674,7 +674,7 @@ function NodeInspector({ node, document, workflowId, channelOptions, onError, on
         </div>
 
         <div className="flex flex-col gap-1">
-          <Label htmlFor="inspect-input">Input stage (layer dependency)</Label>
+          <Label htmlFor="inspect-input">Step it builds on</Label>
           <Select
             value={currentInput || "none"}
             onValueChange={(value) => {
@@ -730,12 +730,12 @@ function NodeInspector({ node, document, workflowId, channelOptions, onError, on
         </div>
 
         <div className="flex flex-col gap-1">
-          <Label htmlFor="inspect-source">Source stage</Label>
+          <Label htmlFor="inspect-source">Source step</Label>
           <Select
             value={String(alert.source ?? "") || undefined}
             onValueChange={(source) => onCommit(updateAlert(document, localId, { source }))}
           >
-            <SelectTrigger id="inspect-source"><SelectValue placeholder="Select a stage" /></SelectTrigger>
+            <SelectTrigger id="inspect-source"><SelectValue placeholder="Select a step" /></SelectTrigger>
             <SelectContent>
               {stageIds(document).map((id) => (
                 <SelectItem key={id} value={id}>{id}</SelectItem>
@@ -796,8 +796,7 @@ function NodeInspector({ node, document, workflowId, channelOptions, onError, on
     <div className="flex flex-col gap-3">
       <p className="font-mono text-sm">{localId}</p>
       <p className="text-xs text-muted-foreground">
-        This is a channel <strong>reference</strong>. Removing it deletes the binding from every
-        alert; it does not delete the configured channel.
+        This is a channel <strong>reference</strong>. Removing it removes it from every alert. The channel itself stays.
       </p>
       <Button size="sm" variant="outline" onClick={onRemove}>
         <Trash2Icon className="size-4" aria-hidden /> Remove reference

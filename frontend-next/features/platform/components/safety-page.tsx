@@ -78,14 +78,14 @@ export function SafetyPage() {
       <Panel aria-labelledby="safety-state-heading" className="space-y-3 p-3 sm:p-5">
         <h2 id="safety-state-heading" className="text-lg font-semibold">Current state</h2>
         <p role="status" className="text-sm">
-          {readiness.isError ? `Live trading checks could not be loaded. ${NO_CONFIRMATION}`
-            : readiness.isPending ? "Checking live trading readiness…"
-            : readiness.data.entry_open ? "Live entry checks passed." : "Live entry checks are blocking new live trades."}
+          {readiness.isError ? `Real-money trading checks could not be loaded. ${NO_CONFIRMATION}`
+            : readiness.isPending ? "Checking whether real-money trading is ready…"
+            : readiness.data.entry_open ? "All checks passed." : "A check is failing, so new real-money trades are blocked."}
         </p>
-        {checking && <p role="status" className="text-sm">Checking for running operations…</p>}
+        {checking && <p role="status" className="text-sm">Checking what is running…</p>}
         {(discoveryFailed || (close.progress.isError && accountRunning)) && (
           <div className="space-y-2">
-            <p role="alert" className="text-sm text-destructive">Operation status could not be checked. {NO_CONFIRMATION}</p>
+            <p role="alert" className="text-sm text-destructive">Could not check what is running. {NO_CONFIRMATION}</p>
             <Button variant="outline" size="sm" onClick={() => {
               if (accountStatus || acceptedClose) void close.progress.refetch();
               else void close.active.refetch();
@@ -94,7 +94,7 @@ export function SafetyPage() {
           </div>
         )}
         {!checking && !discoveryFailed && !accountRunning && !killRunning && (
-          <p className="text-sm text-muted-foreground">No safety operation is running.</p>
+          <p className="text-sm text-muted-foreground">Nothing is running.</p>
         )}
         {acceptedClose && !accountStatus && accountRunning && (
           <p role="status" className="text-sm">Close account is in progress. Loading positions…</p>
@@ -120,13 +120,13 @@ export function SafetyPage() {
       <Panel aria-labelledby="kill-switch-heading" className="space-y-4 p-3 sm:p-5">
         <h2 id="kill-switch-heading" className="text-lg font-semibold">Kill switch</h2>
         <p className="text-sm text-muted-foreground">
-          Turns off new live trades and stops all strategies. It tries to close every open position in Kite on supported exchanges,
-          including positions you opened yourself. It also closes paper positions. Holdings, commodities and currency stay in Kite.
+          Turns off new real-money trades and stops all strategies. It tries to close every open position in Kite on supported exchanges,
+          including positions you opened yourself. It also closes practice positions. Holdings, commodities and currency stay in Kite.
         </p>
         <p className="text-sm text-muted-foreground">
-          Live trading stays off until you turn it back on in{" "}
+          Real-money trading stays off until you turn it back on in{" "}
           <Link href="/settings?tab=live-trading" className="rounded-sm font-medium text-primary underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">
-            Live settings
+            Settings
           </Link>.
         </p>
         <form className="max-w-md space-y-3" onSubmit={(event) => { event.preventDefault(); submitKillSwitch(); }}>

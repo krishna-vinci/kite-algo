@@ -16,9 +16,9 @@ export const DRY_RUN_MODE = "dry_run";
 export const LIVE_MODE = "live";
 
 const MODE_LABELS: Record<string, string> = {
-  [PAPER_MODE]: "Paper",
-  [DRY_RUN_MODE]: "Dry run",
-  [LIVE_MODE]: "Live",
+  [PAPER_MODE]: "Practice",
+  [DRY_RUN_MODE]: "Test only",
+  [LIVE_MODE]: "Real money",
 };
 
 export function executionModeLabel(mode: string | null | undefined): string {
@@ -32,9 +32,9 @@ export function executionModeLabel(mode: string | null | undefined): string {
  * mode below: "paper" is an environment, "review first" is a decision rule.
  */
 const ENVIRONMENT_LABELS: Record<string, string> = {
-  [PAPER_MODE]: "Paper account (no real orders)",
-  [DRY_RUN_MODE]: "Dry run (no orders at all)",
-  [LIVE_MODE]: "Live account (real orders)",
+  [PAPER_MODE]: "Practice (no real orders)",
+  [DRY_RUN_MODE]: "Test only (no orders at all)",
+  [LIVE_MODE]: "Real money (real orders)",
 };
 
 export function environmentLabel(mode: string | null | undefined): string {
@@ -47,8 +47,8 @@ export const APPROVAL_BASED = "approval_based";
 export const AUTONOMOUS = "autonomous";
 
 const AUTHORIZATION_MODE_LABELS: Record<string, string> = {
-  [APPROVAL_BASED]: "Review trades first",
-  [AUTONOMOUS]: "Trade automatically within my limits",
+  [APPROVAL_BASED]: "Ask me each time",
+  [AUTONOMOUS]: "Allow it to trade by itself",
 };
 
 export function authorizationModeLabel(mode: string | null | undefined): string {
@@ -61,14 +61,10 @@ export function authorizationModeExplanation(mode: string | null | undefined): s
     case APPROVAL_BASED:
       return "Every trade waits until you approve it.";
     case AUTONOMOUS:
-      return "It trades without asking, but only inside the limits you approve below. New code or new limits need your approval again.";
+      return "It trades without asking, within the money you set. If you change its code or its money, you must allow it again.";
     default:
-      return "This deployment did not report an authorization mode for the strategy.";
+      return "The app does not know whether this strategy asks first.";
   }
-}
-
-export function isKnownAuthorizationMode(mode: string | null | undefined): boolean {
-  return String(mode ?? "").trim() in AUTHORIZATION_MODE_LABELS;
 }
 
 /**
@@ -79,18 +75,6 @@ export function isKnownAuthorizationMode(mode: string | null | undefined): boole
 export const PERMISSION_KEYS = ["data", "trade", "notify"] as const;
 export type PermissionKey = (typeof PERMISSION_KEYS)[number];
 
-const PERMISSION_LABELS: Record<PermissionKey, string> = {
-  data: "Read market data",
-  trade: "Propose trades",
-  notify: "Send notifications",
-};
-
-const PERMISSION_PURPOSES: Record<PermissionKey, string> = {
-  data: "Quotes, candles, indices, indicators, option chains and owned universes.",
-  trade: "Submit trade proposals for admission and your approval. It never places an order on its own.",
-  notify: "Publish run notifications through the configured channels.",
-};
-
 /** The version's saved permissions, wherever this server version nests them. */
 export function versionCapabilities(
   version: { capabilities_snapshot?: Record<string, unknown> } | undefined,
@@ -99,14 +83,6 @@ export function versionCapabilities(
   const nested = snapshot.capabilities;
   const source = (nested && typeof nested === "object" ? nested : snapshot) as Record<string, unknown>;
   return { data: source.data === true, trade: source.trade === true, notify: source.notify === true };
-}
-
-export function permissionLabel(key: string): string {
-  return PERMISSION_LABELS[key as PermissionKey] ?? key;
-}
-
-export function permissionPurpose(key: string): string {
-  return PERMISSION_PURPOSES[key as PermissionKey] ?? "";
 }
 
 /** The modes this deployment's server actually offers, in server order. */
@@ -130,9 +106,9 @@ export function liveModeSupported(options: HostedStrategyOptions | undefined): b
  * is presentation only, and an unknown lane keeps its raw code.
  */
 export const LIVE_LANE_LABELS: Record<string, string> = {
-  cnc: "CNC / portfolio",
-  mis: "MIS",
-  futures: "Futures / rolls",
+  cnc: "Delivery",
+  mis: "Intraday",
+  futures: "Futures and rolls",
   options: "Options",
 };
 
@@ -216,16 +192,16 @@ export function blockingJob(jobs: readonly HostedJobSummary[]): HostedJobSummary
 
 export function unsupportedModeReason(mode: string): string {
   if (String(mode) === LIVE_MODE) {
-    return "Live execution is not enabled on this deployment, so this strategy cannot start an attempt here. Its live mode, history and schedules are untouched, and paper/dry-run strategies are unaffected.";
+    return "Real-money trading is switched off, so this strategy cannot run now. Its history and schedule are kept. Practice strategies still run.";
   }
-  return `This deployment does not offer ${executionModeLabel(mode)}.`;
+  return `${executionModeLabel(mode)} is not available.`;
 }
 
 export function blockingJobReason(job: HostedJobSummary): string {
   if (job.status === "recovery_required") {
-    return `Attempt #${job.attempt} is in recovery and is not reconciled, so a new attempt is refused until it is reconciled.`;
+    return `Run #${job.attempt} was stopped and still needs checking, so a new run cannot start until you check it.`;
   }
-  return `Attempt #${job.attempt} is ${jobStatusLabel(job.status).toLowerCase()}; stop it before starting another attempt.`;
+  return `Run #${job.attempt} is ${jobStatusLabel(job.status).toLowerCase()}. Stop it before starting another run.`;
 }
 
 export type RunNowGate = { blocked: boolean; reason: string | null };
@@ -266,14 +242,14 @@ export function runNowGate({
     return {
       blocked: true,
       reason:
-        "Waiting for this deployment's supported execution modes to load. Run now stays disabled until the server has answered.",
+        "Checking what this strategy can do. Run now is off until that finishes.",
     };
   }
   if (capability === "unavailable" || !options) {
     return {
       blocked: true,
       reason:
-        "This deployment's supported execution modes could not be loaded, so Run now stays disabled. Reload the page to ask the server again.",
+        "The app could not check what this strategy can do, so Run now is off. Reload the page to try again.",
     };
   }
   if (!isModeSupported(options, pinned)) {

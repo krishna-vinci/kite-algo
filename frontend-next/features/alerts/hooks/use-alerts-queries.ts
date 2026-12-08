@@ -134,7 +134,7 @@ export function useAlertsWorkflows(scope: string | null, includeArchived = false
     queryKey: alertsKeys.workflows(scope, includeArchived),
     queryFn: () => fetchAlertsWorkflows({ scope, includeArchived }),
     enabled: Boolean(scope),
-    refetchInterval: 30_000,
+    refetchInterval: 60_000,
   });
 }
 
@@ -163,7 +163,7 @@ export function useAlertsWorkflowHealth(workflowId: string, scope: string | null
     queryKey: alertsKeys.workflowHealth(workflowId, scope),
     queryFn: () => fetchAlertsWorkflowHealth(workflowId, scope),
     enabled: Boolean(workflowId && scope),
-    refetchInterval: 15_000,
+    refetchInterval: 30_000,
   });
 }
 

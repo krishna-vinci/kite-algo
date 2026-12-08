@@ -17,10 +17,10 @@
  * with the contract it depends on. Shipping a half-wired trading quickstart here
  * would teach the wrong shape.
  */
-export const HOSTED_STARTER_SOURCE = `"""Hosted strategy starter.
+export const HOSTED_STARTER_SOURCE = `"""Strategy starter.
 
-This one file runs as the strategy process and defines main(ctx). It has no
-broker, database or supervisor credentials. With the "Read market data"
+This one file is your strategy. It defines main(ctx). It has no access to
+your Kite login or to the app's database. With the "Read market data"
 permission it can read quotes, candles, indices and indicators, and it can
 report progress to the run.
 

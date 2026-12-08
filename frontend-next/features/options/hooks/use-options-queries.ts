@@ -2,6 +2,7 @@
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
+import { pollEvery } from "@/lib/owner/market";
 import { optionsKeys } from "@/features/options/hooks/keys";
 import {
   fetchOptionChain,
@@ -12,7 +13,9 @@ import {
   startOptionSessions,
 } from "@/lib/options/api";
 
-const CHAIN_POLL_MS = 5_000;
+const CHAIN_POLL_MS = pollEvery(5_000, 60_000);
+/** Put/call ratio and max pain move slowly next to the chain itself. */
+const SUMMARY_POLL_MS = pollEvery(15_000, 60_000);
 
 /** `null` data means no active session yet — the page starts one. */
 export function useOptionSession(underlying: string) {
@@ -56,7 +59,7 @@ export function useOptionPcr(underlying: string, expiry: string | null) {
     queryKey: optionsKeys.pcr(underlying, expiry ?? ""),
     queryFn: () => fetchOptionPcr(underlying, expiry as string),
     enabled: Boolean(underlying) && Boolean(expiry),
-    refetchInterval: CHAIN_POLL_MS,
+    refetchInterval: SUMMARY_POLL_MS,
   });
 }
 
@@ -65,6 +68,6 @@ export function useOptionMaxPain(underlying: string, expiry: string | null) {
     queryKey: optionsKeys.maxPain(underlying, expiry ?? ""),
     queryFn: () => fetchOptionMaxPain(underlying, expiry as string),
     enabled: Boolean(underlying) && Boolean(expiry),
-    refetchInterval: CHAIN_POLL_MS,
+    refetchInterval: SUMMARY_POLL_MS,
   });
 }

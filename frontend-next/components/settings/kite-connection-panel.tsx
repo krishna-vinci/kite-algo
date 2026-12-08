@@ -25,7 +25,7 @@ export function KiteConnectionPanel() {
   const query = useQuery({
     queryKey: ["system", "broker-login-health"],
     queryFn: ({ signal }) => apiFetch<LoginHealth>("/api/system/broker-login-health", { signal }),
-    refetchInterval: 30_000,
+    refetchInterval: 300_000,
   });
   const health = query.data;
 

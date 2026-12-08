@@ -248,8 +248,7 @@ export function ConditionEditor({
 
             {group === "level" ? (
               <p className="text-xs text-muted-foreground">
-                This reports whether the condition is currently true — it does not report that
-                it <em>became</em> true.
+                This reports whether the condition is true right now. It does not report that it <em>became</em> true.
               </p>
             ) : null}
 
@@ -284,7 +283,7 @@ export function ConditionEditor({
                   />
                 ) : null}
                 <span className="text-xs text-muted-foreground">
-                  Constant release only — {capabilities.hysteresis.threshold}
+                  Constant release only: {capabilities.hysteresis.threshold}
                 </span>
               </div>
             ) : null}

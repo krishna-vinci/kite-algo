@@ -4,9 +4,15 @@ import { useSearchParams } from "next/navigation";
 import { useQuery } from "@tanstack/react-query";
 
 import { fetchEquityCurve } from "@/lib/analytics/api";
-import { EquityCurveChart } from "@/components/analytics/equity-curve-chart";
+import dynamic from "next/dynamic";
+
 import { useWorkspace } from "@/components/workspace/workspace-provider";
 import type { Period } from "@/components/shared/period-selector";
+
+const EquityCurveChart = dynamic(() => import("@/components/analytics/equity-curve-chart").then((m) => m.EquityCurveChart), {
+  ssr: false,
+  loading: () => <div className="h-80 w-full" aria-hidden />,
+});
 
 function fmtCcy(v: string | number | null | undefined): string {
   const n = Number(v);
@@ -41,7 +47,7 @@ export default function JournalAnalyticsEquityPage() {
   if (!envId) {
     return (
       <div className="rounded-xl border border-border/60 bg-muted/20 px-4 py-8 text-center text-sm text-muted-foreground">
-        Select an environment to view the equity curve.
+        Choose an account to see the equity curve.
       </div>
     );
   }
@@ -55,7 +61,7 @@ export default function JournalAnalyticsEquityPage() {
   if (error) {
     return (
       <div className="rounded-xl border border-rose-400/30 bg-rose-400/5 px-4 py-3 text-sm text-rose-300">
-        Failed to load equity curve: {error instanceof Error ? error.message : "Unknown error"}
+        Could not load equity curve: {error instanceof Error ? error.message : "Something went wrong"}
       </div>
     );
   }
@@ -66,17 +72,17 @@ export default function JournalAnalyticsEquityPage() {
   return (
     <div className="flex flex-col gap-4">
       <div>
-        <h3 className="mb-1 text-sm font-medium text-muted-foreground">Equity Curve</h3>
+        <h3 className="mb-1 text-sm font-medium text-muted-foreground">Equity curve</h3>
         <p className="text-xs text-muted-foreground">
           Cumulative net P&L with benchmark and excess return overlays.
         </p>
       </div>
       {metrics ? (
         <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
-          <StatTile label="Cumulative Return" value={fmtPct(metrics.cumulative_return)} />
-          <StatTile label="Max Drawdown" value={metrics.max_drawdown !== null ? `${Number(metrics.max_drawdown).toFixed(1)}%` : "—"} tone="negative" />
-          <StatTile label="Sharpe Ratio" value={fmtRatio(metrics.sharpe_ratio)} />
-          <StatTile label="Total Charges" value={fmtCcy(metrics.total_charges)} tone="negative" />
+          <StatTile label="Total return" value={fmtPct(metrics.cumulative_return)} />
+          <StatTile label="Biggest fall" value={metrics.max_drawdown !== null ? `${Number(metrics.max_drawdown).toFixed(1)}%` : "—"} tone="negative" />
+          <StatTile label="Sharpe ratio" value={fmtRatio(metrics.sharpe_ratio)} />
+          <StatTile label="Charges" value={fmtCcy(metrics.total_charges)} tone="negative" />
         </div>
       ) : null}
       <div className="rounded-xl border border-border/60 bg-background/40 p-4">

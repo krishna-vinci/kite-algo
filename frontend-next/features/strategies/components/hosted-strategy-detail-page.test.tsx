@@ -166,12 +166,12 @@ describe("HostedStrategyDetailPage run-now gating", () => {
     renderPage();
 
     await waitFor(() =>
-      expect(screen.getByTestId("run-now-blocked-reason")).toHaveTextContent(/Live execution is not enabled/),
+      expect(screen.getByTestId("run-now-blocked-reason")).toHaveTextContent(/Real-money trading is switched off/),
     );
     expect(screen.getByRole("button", { name: /run now/i })).toBeDisabled();
     // The stored mode stays visible; it was not rewritten to paper.
     expect(screen.getByText("Real money")).toBeInTheDocument();
-    expect(screen.queryByText("Paper")).not.toBeInTheDocument();
+    expect(screen.queryByText("Practice")).not.toBeInTheDocument();
   });
 
   it("says real money before a live run, and sends nothing until that is confirmed", async () => {
@@ -196,7 +196,7 @@ describe("HostedStrategyDetailPage run-now gating", () => {
 
     await user.click(screen.getByRole("button", { name: "Run with real money" }));
     await waitFor(() => expect(toast.error).toHaveBeenCalled());
-    expect(vi.mocked(toast.error).mock.calls[0][0]).toMatch(/STRATEGY_BLOCKED/);
+    expect(vi.mocked(toast.error).mock.calls[0][0]).toMatch(/not finished or not checked/);
   });
 
   it("starts from the settings the schedule already uses", async () => {
@@ -224,7 +224,7 @@ describe("HostedStrategyDetailPage run-now gating", () => {
     await waitFor(() => expect(button).toBeEnabled());
     await user.click(button);
     expect(await screen.findByLabelText(/quantity/i)).toHaveValue("25");
-    expect(screen.getByRole("button", { name: "Run on paper" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Run on practice" })).toBeEnabled();
   });
 
   it("offers Stop instead of Run now while a run is going", async () => {
@@ -244,7 +244,7 @@ describe("HostedStrategyDetailPage run-now gating", () => {
 
     await waitFor(() =>
       expect(screen.getByTestId("run-now-blocked-reason")).toHaveTextContent(
-        /supported execution modes could not be loaded/,
+        /could not check what this strategy can do/,
       ),
     );
     expect(screen.getByRole("button", { name: /run now/i })).toBeDisabled();
@@ -285,7 +285,7 @@ describe("HostedStrategyDetailPage job list freshness", () => {
       await client.invalidateQueries({ queryKey: ["hosted", "jobs", "s-1"] });
     });
 
-    await waitFor(() => expect(screen.getByText("Held, needs clearing")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText("Stopped, needs checking")).toBeInTheDocument());
     expect(screen.queryByText("Queued")).not.toBeInTheDocument();
   });
 });

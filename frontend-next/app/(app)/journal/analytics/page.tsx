@@ -74,10 +74,10 @@ function StrategyTable({
             <th className="px-3 py-2 font-medium">Strategy</th>
             <th className="px-3 py-2 text-right font-medium">Trades</th>
             <th className="px-3 py-2 text-right font-medium">Net P&amp;L</th>
-            <th className="px-3 py-2 text-right font-medium">Win Rate</th>
+            <th className="px-3 py-2 text-right font-medium">Win rate</th>
             <th className="px-3 py-2 text-right font-medium">PF</th>
             <th className="px-3 py-2 text-right font-medium">Sharpe</th>
-            <th className="px-3 py-2 text-right font-medium">Max DD</th>
+            <th className="px-3 py-2 text-right font-medium">Biggest fall</th>
           </tr>
         </thead>
         <tbody>
@@ -126,7 +126,7 @@ function StrategyTable({
         </tbody>
       </table>
       <div className="border-t border-border/60 bg-background/40 px-3 py-2 text-xs text-muted-foreground">
-        Strategy rows link to detailed analytics while preserving current period and workspace context.
+        Each strategy opens its own analytics for the same period.
       </div>
     </div>
   );
@@ -176,7 +176,7 @@ export default function JournalAnalyticsDashboardPage() {
   if (!envId) {
     return (
       <div className="rounded-xl border border-border/60 bg-muted/20 px-4 py-8 text-center text-sm text-muted-foreground">
-        Select an environment to view analytics.
+        Choose an account to see analytics.
       </div>
     );
   }
@@ -200,7 +200,7 @@ export default function JournalAnalyticsDashboardPage() {
   if (error) {
     return (
       <div className="rounded-xl border border-rose-400/30 bg-rose-400/5 px-4 py-3 text-sm text-rose-300">
-        Failed to load analytics: {error instanceof Error ? error.message : "Unknown error"}
+        Could not load analytics: {error instanceof Error ? error.message : "Something went wrong"}
       </div>
     );
   }
@@ -221,22 +221,22 @@ export default function JournalAnalyticsDashboardPage() {
           label="Net P&L"
           value={fmtCcy(m.net_pnl)}
           delta={fmtPct(m.cumulative_return)}
-          note={`${m.closed_episode_count} closed episodes`}
+          note={`${m.closed_episode_count} closed trades`}
         />
         <KpiCard
-          label="Win Rate"
+          label="Win rate"
           value={m.win_rate !== null ? `${Number(m.win_rate).toFixed(1)}%` : "—"}
           delta={m.profit_factor !== null ? `PF ${fmtRatio(m.profit_factor)}` : undefined}
-          note={m.expectancy !== null ? `Expectancy ${fmtCcy(m.expectancy)} · streak ${m.max_win_streak}W/${m.max_loss_streak}L` : `streak ${m.max_win_streak}W/${m.max_loss_streak}L`}
+          note={m.expectancy !== null ? `Average per trade ${fmtCcy(m.expectancy)} · streak ${m.max_win_streak}W/${m.max_loss_streak}L` : `streak ${m.max_win_streak}W/${m.max_loss_streak}L`}
         />
         <KpiCard
-          label="Sharpe Ratio"
+          label="Sharpe ratio"
           value={fmtRatio(m.sharpe_ratio)}
           delta={m.sortino_ratio !== null ? `Sortino ${fmtRatio(m.sortino_ratio)}` : undefined}
-          note={m.r_multiple !== null ? `R-Multiple ${fmtRatio(m.r_multiple)}` : "insufficient data"}
+          note={m.r_multiple !== null ? `Reward vs risk ${fmtRatio(m.r_multiple)}` : "insufficient data"}
         />
         <KpiCard
-          label="Max Drawdown"
+          label="Biggest fall"
           value={m.max_drawdown !== null ? `${Number(m.max_drawdown).toFixed(1)}%` : "—"}
           note={
             m.max_drawdown_duration_days !== null
@@ -253,20 +253,20 @@ export default function JournalAnalyticsDashboardPage() {
 
       <div className="grid gap-3 md:grid-cols-3">
         <div className="rounded-xl border border-border/60 bg-background/40 p-4">
-          <p className="mb-1 text-xs text-muted-foreground">Gross P&L</p>
+          <p className="mb-1 text-xs text-muted-foreground">P&L before charges</p>
           <p className="text-lg font-semibold tabular-nums">{fmtCcy(m.gross_pnl)}</p>
         </div>
         <div className="rounded-xl border border-border/60 bg-background/40 p-4">
-          <p className="mb-1 text-xs text-muted-foreground">Total Charges</p>
+          <p className="mb-1 text-xs text-muted-foreground">Charges</p>
           <p className="text-lg font-semibold tabular-nums text-[var(--red)]">{fmtCcy(m.total_charges)}</p>
           {m.cost_ratio !== null && (
             <p className="mt-0.5 text-xs text-muted-foreground">
-              Cost ratio {Number(m.cost_ratio).toFixed(1)}%
+              Charges against profit {Number(m.cost_ratio).toFixed(1)}%
             </p>
           )}
         </div>
         <div className="rounded-xl border border-border/60 bg-background/40 p-4">
-          <p className="mb-1 text-xs text-muted-foreground">Avg Win / Loss</p>
+          <p className="mb-1 text-xs text-muted-foreground">Average win and loss</p>
           <div className="flex items-baseline gap-2">
             <span className="text-sm font-semibold tabular-nums text-[var(--green)]">
               {fmtCcy(m.average_win)}
@@ -284,7 +284,7 @@ export default function JournalAnalyticsDashboardPage() {
 
       <div>
         <h3 className="mb-3 text-sm font-medium text-muted-foreground">
-          Strategy Breakdown{" "}
+          Strategy breakdown{" "}
           <span className="text-xs text-muted-foreground">
             ({data.strategies.length} {data.strategies.length === 1 ? "strategy" : "strategies"})
           </span>
@@ -298,7 +298,7 @@ export default function JournalAnalyticsDashboardPage() {
       </div>
 
       <div className="rounded-xl border border-border/60 bg-background/40 px-3 py-2 text-xs text-muted-foreground">
-        Analytics mode uses the period control in Journal header. Equity and Costs subviews share the same environment and period context.
+        Analytics uses the period chosen at the top of the Journal.
       </div>
     </div>
   );

@@ -18,7 +18,7 @@ export default function JournalAnalyticsStrategiesIndexPage() {
   if (!hasEnv) {
     return (
       <div className="rounded-xl border border-border/60 bg-muted/20 px-4 py-8 text-center text-sm text-muted-foreground">
-        Select an environment to view strategy analytics.
+        Choose an account to see strategy analytics.
       </div>
     );
   }

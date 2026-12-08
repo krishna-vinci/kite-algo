@@ -101,6 +101,12 @@ export function sentenceCase(value: string): string {
   return value ? value.charAt(0).toUpperCase() + value.slice(1) : value;
 }
 
+/** A stored code ("partly_filled") as plain words ("Partly filled"). */
+export function plainWord(value: string | null | undefined): string {
+  const text = String(value ?? "").replace(/[_-]+/g, " ").trim().toLowerCase();
+  return sentenceCase(text);
+}
+
 export function units(quantity: number): string {
   return Math.abs(quantity).toLocaleString("en-IN");
 }

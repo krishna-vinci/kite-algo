@@ -7,8 +7,6 @@ import { anyJobStillMoving } from "@/features/strategies/lib/modes";
 import {
   approveExecutionRequest,
   cancelPendingWork,
-  checkSourceReadiness,
-  createHostedStrategy,
   createHostedVersion,
   fetchAdmissionPolicy,
   fetchAuthorization,
@@ -21,7 +19,6 @@ import {
   fetchHostedJobNotifications,
   fetchHostedJobs,
   fetchHostedOptions,
-  fetchHostedPositions,
   fetchHostedSchedule,
   fetchHostedScheduleOccurrences,
   fetchHostedStrategies,
@@ -52,6 +49,7 @@ import {
   submitOptionRunRepair,
   updateHostedStrategy,
 } from "@/lib/hosted-strategies/api";
+import { pollEvery } from "@/lib/owner/market";
 
 /**
  * Server-authorized selection options (account scopes, modes, kinds, policies).
@@ -116,14 +114,20 @@ export function useHostedJob(strategyId: string | null, jobId: string | null) {
  * what lets "Load more" append instead of replacing what the operator already
  * read (and avoids setState-in-effect accumulation).
  */
-export function useHostedJobLogPages(strategyId: string | null, jobId: string | null, offsets: number[]) {
+export function useHostedJobLogPages(
+  strategyId: string | null,
+  jobId: string | null,
+  offsets: number[],
+  /** Poll only while the run is going; a finished run's log does not change. */
+  poll = true,
+) {
   return useQueries({
     queries: offsets.map((offset) => ({
       queryKey: [...hostedKeys.logs(strategyId ?? "", jobId ?? ""), offset, 200],
       queryFn: () =>
         fetchHostedJobLogs(strategyId as string, jobId as string, { after_seq: offset, limit: 200 }),
       enabled: Boolean(strategyId && jobId),
-      refetchInterval: 5_000,
+      refetchInterval: poll ? 5_000 : false,
     })),
   });
 }
@@ -141,16 +145,6 @@ export function useHostedReconciliation(strategyId: string | null, jobId: string
     queryKey: hostedKeys.reconciliation(strategyId ?? "", jobId ?? ""),
     queryFn: () => inspectHostedReconciliation(strategyId as string, jobId as string),
     enabled: Boolean(strategyId && jobId),
-  });
-}
-
-export function useCreateHostedStrategy() {
-  const client = useQueryClient();
-  return useMutation({
-    mutationFn: createHostedStrategy,
-    onSuccess: () => {
-      void client.invalidateQueries({ queryKey: hostedKeys.strategies() });
-    },
   });
 }
 
@@ -215,15 +209,6 @@ export function useReconcileHostedJob(strategyId: string, jobId: string) {
   });
 }
 
-/**
- * Readiness is a request, not a query: the source is a form value, and the
- * composer decides when it is worth asking (debounced) and which answer is the
- * newest.
- */
-export function useSourceReadiness() {
-  return useMutation({ mutationFn: (source: string) => checkSourceReadiness(source) });
-}
-
 export function useAuthorization(strategyId: string | null) {
   return useQuery({
     queryKey: hostedKeys.authorization(strategyId ?? ""),
@@ -265,7 +250,7 @@ export function usePendingApprovals() {
   return useQuery({
     queryKey: hostedKeys.pendingApprovals(),
     queryFn: fetchPendingApprovals,
-    refetchInterval: 20_000,
+    refetchInterval: pollEvery(20_000, 120_000),
   });
 }
 
@@ -308,14 +293,6 @@ export function useHostedPlan(strategyId: string | null, proposalId: string | nu
     queryKey: hostedKeys.plan(strategyId ?? "", proposalId ?? ""),
     queryFn: () => fetchPlan(strategyId as string, proposalId as string),
     enabled: Boolean(strategyId && proposalId),
-  });
-}
-
-export function useHostedPositions(strategyId: string | null, environment: string) {
-  return useQuery({
-    queryKey: hostedKeys.positions(strategyId ?? "", environment),
-    queryFn: () => fetchHostedPositions(strategyId as string, environment),
-    enabled: Boolean(strategyId && environment),
   });
 }
 

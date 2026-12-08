@@ -103,10 +103,10 @@ function SummaryKpis({ metrics, openCount }: { metrics: AnalyticsMetrics; openCo
       <JournalKpiCard label="Net P&L">
         <PnlBadge value={metrics.net_pnl} className="text-base font-semibold" />
       </JournalKpiCard>
-      <JournalKpiCard label="Gross P&L">
+      <JournalKpiCard label="P&L before charges">
         <PnlBadge value={metrics.gross_pnl} className="text-base font-semibold" />
       </JournalKpiCard>
-      <JournalKpiCard label="Total Charges">
+      <JournalKpiCard label="Charges">
         <PnlBadge value={-Math.abs(Number(metrics.total_charges) || 0)} showSign={false} className="text-base font-semibold" />
       </JournalKpiCard>
       <JournalKpiCard label="Trades">
@@ -122,7 +122,7 @@ function SummaryKpis({ metrics, openCount }: { metrics: AnalyticsMetrics; openCo
           )}
         </div>
       </JournalKpiCard>
-      <JournalKpiCard label="Win Rate">
+      <JournalKpiCard label="Win rate">
         <span className="text-base font-semibold tabular-nums">
           <MetricValue value={fmtPct(metrics.win_rate)} />
         </span>
@@ -316,7 +316,7 @@ export default function JournalDayPage() {
   if (!queryEnabled) {
     return (
       <div className="rounded-xl border border-dashed border-border/70 bg-background/40 px-4 py-8 text-center text-sm text-muted-foreground">
-        Select an environment to view the daily journal.
+        Choose an account to see the daily journal.
       </div>
     );
   }
@@ -331,9 +331,9 @@ export default function JournalDayPage() {
     return (
       <Alert variant="destructive">
         <AlertCircleIcon />
-        <AlertTitle>Failed to load daily view</AlertTitle>
+        <AlertTitle>Could not load the day</AlertTitle>
         <AlertDescription>
-          {error instanceof Error ? error.message : "Unknown error"}
+          {error instanceof Error ? error.message : "Something went wrong"}
         </AlertDescription>
       </Alert>
     );
@@ -375,7 +375,7 @@ export default function JournalDayPage() {
         </section>
       )}
 
-      {/* Strategy groups with closed episodes */}
+      {/* Strategy groups with closed trades */}
       {hasClosedEpisodes && (
         <section aria-label="Closed trades by strategy">
           <SectionHeader label="Closed trades" count={`${metrics.closed_episode_count} closed`} />
@@ -396,7 +396,7 @@ export default function JournalDayPage() {
 
       {/* Cost breakdown */}
       <section aria-label="Cost breakdown">
-        <SectionHeader label="Cost Breakdown" />
+        <SectionHeader label="Cost breakdown" />
         <div className="rounded-lg border border-border/50 bg-muted/20 px-3 py-3">
           <CostBreakdownTable values={costBreakdown} />
         </div>

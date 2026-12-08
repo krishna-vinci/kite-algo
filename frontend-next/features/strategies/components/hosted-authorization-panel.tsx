@@ -65,6 +65,13 @@ import type {
   PolicySnapshot,
 } from "@/lib/hosted-strategies/types";
 
+const GRANT_STATUS: Record<string, string> = {
+  active: "active",
+  revoked: "stopped",
+  superseded: "replaced",
+  expired: "expired",
+};
+
 function limitsList(snapshot: PolicySnapshot | null | undefined): { label: string; value: string }[] {
   const admission = snapshot?.admission;
   if (!admission) return [];
@@ -94,7 +101,7 @@ function GrantFacts({ grant }: Readonly<{ grant: ExecutionGrant }>) {
         ))}
       </dl>
       <p className="text-muted-foreground">
-        Version {grant.version_number}, {environmentLabel(grant.execution_environment)}. Approved{" "}
+        Version {grant.version_number}, {environmentLabel(grant.execution_environment)}. Allowed{" "}
         {formatTimestamp(grant.issued_at)}
         {grant.expires_at ? `, until ${formatTimestamp(grant.expires_at)}` : ", until you stop it"}.
       </p>
@@ -147,7 +154,7 @@ export function HostedAuthorizationPanel({
   const mode = status?.authorization_mode ?? strategy.authorization_mode ?? APPROVAL_BASED;
   const grant = status?.active_grant ?? null;
   const grantUsable = Boolean(status?.grant_usable);
-  const limitsEntered = Object.keys(limitsPayload(limits)).length > 0;
+  const limitsEntered = Boolean(limitsPayload(limits).allocation_inr);
 
   const summary = useMemo(() => {
     const versionLabel = selectedVersion ? `version ${selectedVersion.version}` : "an unselected version";
@@ -162,8 +169,8 @@ export function HostedAuthorizationPanel({
               }`;
             })
             .join(", ")
-        : "no limits yet";
-    return `You allow ${versionLabel} of ${strategy.name} to trade without asking on ${environmentLabel(
+        : "no money set yet";
+    return `You allow ${versionLabel} of ${strategy.name} to trade by itself on ${environmentLabel(
       environment,
     )}, within: ${limitText}${expiresAt ? `, until ${expiresAt}` : ", until you stop it"}.`;
   }, [environment, expiresAt, limits, selectedVersion, strategy.name]);
@@ -177,7 +184,7 @@ export function HostedAuthorizationPanel({
       toast.success(
         result.changed
           ? next === AUTONOMOUS
-            ? "Now set the limits and approve them. It cannot trade until you do."
+            ? "Now set its money and allow it. It cannot trade by itself until you do."
             : "Every trade now waits for your approval."
           : "No change needed.",
       );
@@ -192,12 +199,12 @@ export function HostedAuthorizationPanel({
       return;
     }
     if (!limitsEntered) {
-      toast.error("Set your limits first.");
+      toast.error("Set the money for this strategy first.");
       return;
     }
     try {
       if (mode !== AUTONOMOUS) {
-        await setMode.mutateAsync({ mode: AUTONOMOUS, reason: "required by the authorization" });
+        await setMode.mutateAsync({ mode: AUTONOMOUS, reason: "needed to allow it" });
       }
       await savePolicy.mutateAsync(limitsPayload(limits));
       const created = await issueGrant.mutateAsync({
@@ -208,8 +215,8 @@ export function HostedAuthorizationPanel({
       });
       toast.success(
         created.idempotent
-          ? "This was already approved."
-          : "Approved. You can stop it here at any time.",
+          ? "This was already allowed."
+          : "Allowed. You can stop it here at any time.",
       );
       setChanging(false);
     } catch (error) {
@@ -221,7 +228,7 @@ export function HostedAuthorizationPanel({
     try {
       await revokeGrant.mutateAsync({ grant_id: grant?.grant_id ?? null, reason: revokeReason || null });
       toast.success(
-        "Stopped. It can no longer trade without asking. Orders already at Kite are not cancelled.",
+        "Stopped. It can no longer trade by itself. Orders already at Kite are not cancelled.",
       );
       setRevoking(false);
       setRevokeReason("");
@@ -236,7 +243,7 @@ export function HostedAuthorizationPanel({
   if (authorizationQuery.isError) {
     return (
       <Alert variant="destructive">
-        <AlertTitle>Could not load the approval</AlertTitle>
+        <AlertTitle>Could not load the permission</AlertTitle>
         <AlertDescription>{hostedErrorMessage(authorizationQuery.error)}</AlertDescription>
       </Alert>
     );
@@ -277,16 +284,16 @@ export function HostedAuthorizationPanel({
 
       {!status?.policy_concrete ? (
         <Alert>
-          <AlertTitle>No limits are set</AlertTitle>
+          <AlertTitle>No money is set</AlertTitle>
           <AlertDescription>
-            It cannot trade without asking until you set your own limits below.
+            It cannot trade by itself until you set its money below.
           </AlertDescription>
         </Alert>
       ) : null}
 
       {selectedVersion && !hasTradeCapability ? (
         <p className="text-xs text-muted-foreground" data-testid="authorization-no-trade-capability">
-          This version is not allowed to ask for trades, so it will never place an order.
+          This version does not place trades, so it will never place an order.
         </p>
       ) : null}
 
@@ -296,8 +303,8 @@ export function HostedAuthorizationPanel({
             <span className="flex items-center gap-2 text-sm font-semibold">
               <ShieldCheckIcon className="size-4" aria-hidden />
               {grantUsable
-                ? "Allowed to trade within these limits"
-                : "The approval no longer works. Approve again to continue."}
+                ? "Allowed to trade by itself within"
+                : "The permission no longer works. Allow it again to continue."}
             </span>
             {grantUsable ? (
               revoking ? (
@@ -316,17 +323,17 @@ export function HostedAuthorizationPanel({
                     ) : (
                       <ShieldOffIcon className="size-4" aria-hidden />
                     )}
-                    Stop automatic trading
+                    Stop trading by itself
                   </Button>
                 </div>
               ) : (
                 <div className="flex flex-wrap items-center gap-2">
                   <Button variant="outline" size="sm" onClick={() => setChanging((value) => !value)}>
-                    {changing ? "Keep these limits" : "Change limits"}
+                    {changing ? "Keep this money" : "Change money"}
                   </Button>
                   <Button variant="outline" size="sm" onClick={() => setRevoking(true)}>
                     <ShieldOffIcon className="size-4" aria-hidden />
-                    Stop automatic trading
+                    Stop trading by itself
                   </Button>
                 </div>
               )
@@ -358,7 +365,7 @@ export function HostedAuthorizationPanel({
         <div className="flex flex-col gap-4 rounded-lg border border-border/70 p-4">
           <p className="flex items-center gap-2 text-sm font-semibold">
             <KeyRoundIcon className="size-4" aria-hidden />
-            {changing ? "New limits" : "Set limits and approve"}
+            {changing ? "New money" : "Set money and allow"}
           </p>
           <div className="grid gap-4 md:grid-cols-2">
             <div className="grid gap-1.5">
@@ -400,7 +407,7 @@ export function HostedAuthorizationPanel({
                 onChange={(event) => setExpiresAt(event.target.value)}
               />
               <p className="text-xs text-muted-foreground">
-                Leave empty to allow it until you stop it or change the code or limits.
+                Leave empty to allow it until you stop it or change its code or money.
               </p>
             </div>
           </div>
@@ -419,11 +426,11 @@ export function HostedAuthorizationPanel({
               ) : (
                 <ShieldCheckIcon className="size-4" aria-hidden />
               )}
-              {environment === "live" ? "Approve for real money" : "Approve"}
+              {environment === "live" ? "Allow with real money" : "Allow"}
             </Button>
             {!limitsEntered ? (
               <span className="text-xs text-muted-foreground">
-                Set at least one limit. Nothing is assumed for you.
+                Set the money for this strategy. Nothing is assumed for you.
               </span>
             ) : null}
           </div>
@@ -432,7 +439,7 @@ export function HostedAuthorizationPanel({
 
       {(grantsQuery.data?.length ?? 0) > 0 ? (
         <div className="flex flex-col gap-2">
-          <p className="text-sm font-medium">Earlier approvals</p>
+          <p className="text-sm font-medium">Earlier permissions</p>
           <ul className="flex flex-col gap-2" data-testid="grant-history">
             {grantsQuery.data?.slice(0, 5).map((row) => (
               <li
@@ -440,7 +447,7 @@ export function HostedAuthorizationPanel({
                 className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/60 px-3 py-2 text-xs text-muted-foreground"
               >
                 <span>
-                  Version {row.version_number}, {environmentLabel(row.execution_environment)}: {row.status}
+                  Version {row.version_number}, {environmentLabel(row.execution_environment)}: {GRANT_STATUS[row.status] ?? row.status}
                   {row.expires_at ? ` · expires ${formatTimestamp(row.expires_at)}` : ""}
                 </span>
                 <span>

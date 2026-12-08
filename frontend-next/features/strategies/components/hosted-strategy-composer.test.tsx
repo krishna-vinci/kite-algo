@@ -204,7 +204,7 @@ function renderComposer() {
 async function fillBasics(name = "opening range", source = READY_SOURCE) {
   const user = userEvent.setup();
   await user.type(screen.getByLabelText(/^name$/i), name);
-  await user.type(screen.getByLabelText(/python source/i), source);
+  await user.type(screen.getByLabelText(/python code/i), source);
   await waitFor(() => expect(screen.getByTestId("readiness-ready")).toBeInTheDocument(), {
     timeout: 15_000,
   });
@@ -212,7 +212,7 @@ async function fillBasics(name = "opening range", source = READY_SOURCE) {
 }
 
 function setSource(text: string) {
-  fireEvent.change(screen.getByLabelText(/python source/i), { target: { value: text } });
+  fireEvent.change(screen.getByLabelText(/python code/i), { target: { value: text } });
 }
 
 /**
@@ -221,7 +221,7 @@ function setSource(text: string) {
  * primary flow only asks for name, code, params, mode and run style.
  */
 async function openAdvanced(user: ReturnType<typeof userEvent.setup>) {
-  await user.click(screen.getByRole("button", { name: /more options/i }));
+  await user.click(screen.getByRole("button", { name: /^advanced$/i }));
 }
 
 /** Radix Select is a button + listbox, not a native <select>. */
@@ -282,7 +282,7 @@ describe("hosted strategy composer", () => {
       timeout: 15_000,
     });
     expect(screen.getByRole("button", { name: /^start$/i })).toBeDisabled();
-    expect(screen.getByLabelText(/python source/i)).toHaveValue("print('hello')\n");
+    expect(screen.getByLabelText(/python code/i)).toHaveValue("print('hello')\n");
     expect(createHostedStrategy).not.toHaveBeenCalled();
   });
 
@@ -297,24 +297,24 @@ describe("hosted strategy composer", () => {
     expect(screen.queryByTestId("readiness-ready")).toBeNull();
     expect(screen.getByRole("button", { name: /^start$/i })).toBeDisabled();
 
-    await userEvent.setup().click(screen.getByLabelText(/acknowledge the unverified source/i));
+    await userEvent.setup().click(screen.getByLabelText(/continue with unchecked code/i));
     await waitFor(() => expect(screen.getByRole("button", { name: /^start$/i })).toBeEnabled());
   });
 
   it("refuses an oversized paste without touching the editor contents", async () => {
     renderComposer();
     const user = userEvent.setup();
-    await user.type(screen.getByLabelText(/python source/i), READY_SOURCE);
+    await user.type(screen.getByLabelText(/python code/i), READY_SOURCE);
     setSource("x".repeat(300 * 1024));
 
-    expect(await screen.findByText(/larger than the platform's 256 KB limit/i)).toBeInTheDocument();
+    expect(await screen.findByText(/larger than the 256 KB limit/i)).toBeInTheDocument();
     expect(checkSourceReadiness).not.toHaveBeenCalledWith("x".repeat(300 * 1024));
   });
 
   it("does not refuse the launch over a file drop that changed nothing", async () => {
     renderComposer();
     const user = await fillBasics("drop refusal");
-    const area = screen.getByLabelText(/python source/i);
+    const area = screen.getByLabelText(/python code/i);
 
     // A refused drop leaves the typed source exactly as it was, so it is not a
     // reason to refuse the launch too: the readiness answer for this source
@@ -335,11 +335,11 @@ describe("hosted strategy composer", () => {
     const user = await fillBasics("review first limits");
     await openAdvanced(user);
     // "Propose trades" is on by default now; review-first is the default choice.
-    expect(screen.getByRole("button", { name: /review trades first/i })).toHaveAttribute(
+    expect(screen.getByRole("button", { name: /ask me each time/i })).toHaveAttribute(
       "aria-pressed",
       "true",
     );
-    await user.type(screen.getByLabelText(/money it may use/i), "250000");
+    await user.type(screen.getByLabelText(/money for this strategy/i), "250000");
     await user.click(screen.getByRole("button", { name: /^start$/i }));
 
     await waitFor(() => expect(runHostedStrategy).toHaveBeenCalledTimes(1), { timeout: 15_000 });
@@ -402,7 +402,7 @@ describe("hosted strategy composer", () => {
   it("offers the data-only starter that needs no hidden parameters", async () => {
     renderComposer();
     await userEvent.setup().click(screen.getByRole("button", { name: /insert starter/i }));
-    expect(screen.getByLabelText(/python source/i)).toHaveValue(HOSTED_STARTER_SOURCE);
+    expect(screen.getByLabelText(/python code/i)).toHaveValue(HOSTED_STARTER_SOURCE);
     expect(HOSTED_STARTER_SOURCE).not.toContain("strategy_id");
     await waitFor(() => expect(screen.getByTestId("readiness-ready")).toBeInTheDocument(), {
       timeout: 15_000,
@@ -413,8 +413,8 @@ describe("hosted strategy composer", () => {
     renderComposer();
     const user = await fillBasics("strict params");
     // A strict schema with a required parameter that has no default.
-    await user.click(screen.getByRole("checkbox", { name: /use a json schema instead/i }));
-    const schemaBox = screen.getByLabelText(/parameters schema/i);
+    await user.click(screen.getByRole("checkbox", { name: /describe the settings in json instead/i }));
+    const schemaBox = screen.getByLabelText(/settings description/i);
     fireEvent.change(schemaBox, {
       target: {
         value: JSON.stringify({
@@ -434,7 +434,7 @@ describe("hosted strategy composer", () => {
     await waitFor(() => expect(screen.getByLabelText(/^quantity \*$/i)).toBeInTheDocument());
     // Required with no default: submitting before filling it is refused here.
     await user.click(screen.getByRole("button", { name: /^start$/i }));
-    expect(toast.error).toHaveBeenCalledWith(expect.stringMatching(/check the parameters/i));
+    expect(toast.error).toHaveBeenCalledWith(expect.stringMatching(/check the settings/i));
     expect(createHostedStrategy).not.toHaveBeenCalled();
     vi.mocked(toast.error).mockClear();
 
@@ -480,8 +480,8 @@ describe("hosted strategy composer", () => {
     renderComposer();
     const user = await fillBasics("mode switch");
     await openAdvanced(user);
-    await user.click(screen.getByRole("button", { name: /trade automatically within my limits/i }));
-    await user.type(screen.getByLabelText(/money it may use/i), "50000");
+    await user.click(screen.getByRole("button", { name: /allow it to trade by itself/i }));
+    await user.type(screen.getByLabelText(/money for this strategy/i), "50000");
     await user.click(screen.getByRole("button", { name: /^start$/i }));
     await waitFor(() => expect(screen.getByTestId("composer-error")).toBeInTheDocument(), {
       timeout: 15_000,
@@ -491,7 +491,7 @@ describe("hosted strategy composer", () => {
       reason: "chosen while creating the strategy",
     });
 
-    await user.click(screen.getByRole("button", { name: /review trades first/i }));
+    await user.click(screen.getByRole("button", { name: /ask me each time/i }));
     await user.click(screen.getByRole("button", { name: /^start$/i }));
     await waitFor(() =>
       expect(setAuthorizationMode).toHaveBeenCalledWith("s-1", {
@@ -510,8 +510,8 @@ describe("hosted strategy composer", () => {
     renderComposer();
     const user = await fillBasics("lost mode answer");
     await openAdvanced(user);
-    await user.click(screen.getByRole("button", { name: /trade automatically within my limits/i }));
-    await user.type(screen.getByLabelText(/money it may use/i), "50000");
+    await user.click(screen.getByRole("button", { name: /allow it to trade by itself/i }));
+    await user.type(screen.getByLabelText(/money for this strategy/i), "50000");
     // The mode-write answer itself is lost, so ``serverMode`` stays unknown.
     vi.mocked(setAuthorizationMode).mockRejectedValueOnce(new Error("Network request failed"));
     await user.click(screen.getByRole("button", { name: /^start$/i }));
@@ -521,7 +521,7 @@ describe("hosted strategy composer", () => {
       reason: "chosen while creating the strategy",
     });
 
-    await user.click(screen.getByRole("button", { name: /review trades first/i }));
+    await user.click(screen.getByRole("button", { name: /ask me each time/i }));
     await user.click(screen.getByRole("button", { name: /^start$/i }));
     await waitFor(() =>
       expect(setAuthorizationMode).toHaveBeenCalledWith("s-1", {
@@ -545,8 +545,8 @@ describe("hosted strategy composer", () => {
     renderComposer();
     const user = await fillBasics("adopted autonomous");
     await openAdvanced(user);
-    await user.click(screen.getByRole("button", { name: /review trades first/i }));
-    await user.type(screen.getByLabelText(/money it may use/i), "50000");
+    await user.click(screen.getByRole("button", { name: /ask me each time/i }));
+    await user.type(screen.getByLabelText(/money for this strategy/i), "50000");
     await user.click(screen.getByRole("button", { name: /^start$/i }));
 
     await waitFor(
@@ -565,8 +565,8 @@ describe("hosted strategy composer", () => {
     renderComposer();
     const user = await fillBasics("limits change");
     await openAdvanced(user);
-    await user.click(screen.getByRole("button", { name: /trade automatically within my limits/i }));
-    await user.type(screen.getByLabelText(/money it may use/i), "50000");
+    await user.click(screen.getByRole("button", { name: /allow it to trade by itself/i }));
+    await user.type(screen.getByLabelText(/money for this strategy/i), "50000");
     await user.click(screen.getByRole("button", { name: /^start$/i }));
     await waitFor(() => expect(issueExecutionGrant).toHaveBeenCalledTimes(1), { timeout: 15_000 });
     const firstGrantKey = vi.mocked(issueExecutionGrant).mock.calls[0][1].idempotency_key;
@@ -574,7 +574,7 @@ describe("hosted strategy composer", () => {
     // The owner changes their own number: the authorization is bound to the
     // limits, so the retry records the new ones and issues a NEW request rather
     // than replaying the grant that was bound to the old ones.
-    const allocation = screen.getByLabelText(/money it may use/i);
+    const allocation = screen.getByLabelText(/money for this strategy/i);
     await user.clear(allocation);
     await user.type(allocation, "75000");
     await user.click(screen.getByRole("button", { name: /^start$/i }));
@@ -600,12 +600,12 @@ describe("hosted strategy composer", () => {
     await waitFor(() => expect(screen.getByTestId("readiness-ready")).toBeInTheDocument(), {
       timeout: 15_000,
     });
-    await chooseOption(user, /^trades with$/i, "Dry run (no orders at all)");
+    await chooseOption(user, /^trades with$/i, "Test only (no orders at all)");
     await user.click(screen.getByRole("button", { name: /^start$/i }));
 
     // The refusal is stated on the page (not just a toast), with the way out.
     expect(screen.getByTestId("composer-error")).toHaveTextContent(
-      /already exists with different name, account, environment/i,
+      /already exists with different settings/i,
     );
     expect(createHostedStrategy).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole("button", { name: /start a new strategy/i })).not.toBeNull();
@@ -635,7 +635,7 @@ describe("hosted strategy composer", () => {
     await user.click(screen.getByRole("button", { name: /^start$/i }));
 
     const refusal = await screen.findByTestId("composer-error", {}, { timeout: 15_000 });
-    expect(refusal).toHaveTextContent(/already exists with different name, account, environment/i);
+    expect(refusal).toHaveTextContent(/already exists with different settings/i);
     expect(createHostedVersion).not.toHaveBeenCalled();
     expect(runHostedStrategy).not.toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: /start a new strategy/i })).not.toBeNull();
@@ -690,13 +690,13 @@ describe("hosted strategy composer", () => {
     const user = await fillBasics("data only");
     await openAdvanced(user);
     // "Propose trades" defaults on, so the trade decision is visible immediately.
-    expect(screen.getByRole("button", { name: /review trades first/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /ask me each time/i })).toBeInTheDocument();
     // Review-first still needs admission limits: they are owner numbers, not a
     // default, so the fields are empty and the value is never invented.
-    expect(screen.getByLabelText(/money it may use/i)).toHaveValue("");
+    expect(screen.getByLabelText(/money for this strategy/i)).toHaveValue("");
 
-    await user.click(screen.getByRole("checkbox", { name: /ask to place trades/i }));
+    await user.click(screen.getByRole("checkbox", { name: /place trades/i }));
     expect(screen.getByTestId("authorization-inapplicable")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /trade automatically within my limits/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /allow it to trade by itself/i })).toBeNull();
   });
 });

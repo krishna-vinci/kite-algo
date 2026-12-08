@@ -126,7 +126,7 @@ describe("Safety", () => {
   it("shows the close order and expires a review after two minutes", async () => {
     renderWithQueryClient(<SafetyPage />);
     // Let queries finish before switching to a fake clock for the review.
-    await screen.findByText("No safety operation is running.");
+    await screen.findByText("Nothing is running.");
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-12-08T09:00:00Z"));
 
@@ -180,7 +180,7 @@ describe("Safety", () => {
   it("keeps the kill switch usable when its status cannot be read", async () => {
     onKillStatus = async () => { throw new ApiClientError(500, {}); };
     renderWithQueryClient(<SafetyPage />);
-    expect((await screen.findAllByText(/Operation status could not be checked/)).length).toBeGreaterThan(0);
+    expect((await screen.findAllByText(/Could not check what is running/)).length).toBeGreaterThan(0);
     fireEvent.change(screen.getByLabelText("Type FLATTEN ALL to confirm"), { target: { value: "FLATTEN ALL" } });
     fireEvent.change(screen.getByLabelText("Reason for using the kill switch"), { target: { value: "Emergency" } });
     fireEvent.click(screen.getByRole("button", { name: "Activate kill switch" }));
@@ -238,7 +238,7 @@ describe("Safety", () => {
   it("requires the exact kill switch phrase and a reason, then polls to completion", async () => {
     const final = { ...killStatus, status: "complete", account_close: { ...closeStatus, state: "complete", complete: true } };
     renderWithQueryClient(<SafetyPage />);
-    await screen.findByText("No safety operation is running.");
+    await screen.findByText("Nothing is running.");
     const button = screen.getByRole("button", { name: "Activate kill switch" });
     const phrase = screen.getByLabelText("Type FLATTEN ALL to confirm");
     fireEvent.change(phrase, { target: { value: "FLATTEN ALL" } });
@@ -249,7 +249,7 @@ describe("Safety", () => {
     expect(postCalls("kill-switch")).toHaveLength(0);
     fireEvent.change(phrase, { target: { value: "FLATTEN ALL" } });
     expect(button).toBeEnabled();
-    expect(screen.getByRole("link", { name: "Live settings" })).toHaveAttribute("href", "/settings?tab=live-trading");
+    expect(screen.getByRole("link", { name: "Settings" })).toHaveAttribute("href", "/settings?tab=live-trading");
 
     vi.useFakeTimers();
     onKillStatus = async () => killStatus;
@@ -314,7 +314,7 @@ describe("Safety", () => {
 
     onKillStatus = async () => ({ ...killStatus, status: "blocked", live_state: "ended_by_owner" });
     await advance(2_010);
-    expect(screen.getByText("The kill switch ended after live settings changed.")).toBeVisible();
+    expect(screen.getByText("The kill switch ended after the real-money settings changed.")).toBeVisible();
     const reads = getCalls("kill-switch").length;
     await advance(6_000);
     expect(getCalls("kill-switch")).toHaveLength(reads);
@@ -325,21 +325,21 @@ describe("Safety", () => {
     onResolve = async () => { throw new ApiClientError(409, { detail: "WRITE_CLAIM_HAS_BROKER_EVIDENCE" }); };
     renderWithQueryClient(<SafetyPage />);
     const user = userEvent.setup();
-    await user.click(await screen.findByRole("button", { name: "Resolve unknown order for ITC" }));
+    await user.click(await screen.findByRole("button", { name: "Mark unknown order for ITC" }));
 
     const dialog = within(screen.getByRole("dialog"));
-    const save = dialog.getByRole("button", { name: "Confirm resolution" });
+    const save = dialog.getByRole("button", { name: "Save" });
     await user.click(dialog.getByRole("radio", { name: "I checked Kite. This order was never created" }));
     expect(dialog.queryByRole("radio", { name: /smaller orders/ })).not.toBeInTheDocument();
     fireEvent.change(dialog.getByLabelText("Reason"), { target: { value: "  " } });
-    fireEvent.change(dialog.getByLabelText("Evidence from Kite"), { target: { value: "Checked the Kite order list" } });
+    fireEvent.change(dialog.getByLabelText("What you saw in Kite"), { target: { value: "Checked the Kite order list" } });
     expect(save).toBeDisabled();
     fireEvent.change(dialog.getByLabelText("Reason"), { target: { value: "No matching order" } });
     expect(save).toBeEnabled();
     fireEvent.click(save);
 
     const refusal = await dialog.findByRole("alert");
-    expect(refusal).toHaveTextContent("There is evidence that Kite received this order.");
+    expect(refusal).toHaveTextContent("There is a sign that Kite received this order");
     expect(refusal).toHaveTextContent("Nothing is confirmed. Check Kite.");
     expect(postCalls("write-claims/claim-1/resolve")[0][1]?.json).toEqual({
       outcome: "never_created", reason: "No matching order", evidence: "Checked the Kite order list",
@@ -350,7 +350,7 @@ describe("Safety", () => {
     onClaims = async () => ({ claims: [{ ...claim, state: "working", reconcile_reason: "AUTOSLICE_SHORT" }] });
     renderWithQueryClient(<SafetyPage />);
     const user = userEvent.setup();
-    const trigger = await screen.findByRole("button", { name: "Resolve unknown order for ITC" });
+    const trigger = await screen.findByRole("button", { name: "Mark unknown order for ITC" });
     trigger.focus();
     await user.keyboard("{Enter}");
     const dialog = within(screen.getByRole("dialog"));

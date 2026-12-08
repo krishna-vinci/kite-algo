@@ -288,7 +288,7 @@ export function inferSession(
     return {
       session: "",
       exchange,
-      error: `${exchange} is not part of any session this deployment supports, so this alert cannot be evaluated.`,
+      error: `${exchange} is not part of any trading session the app supports, so this alert cannot be checked.`,
     };
   }
   return {

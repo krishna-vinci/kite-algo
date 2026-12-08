@@ -49,9 +49,9 @@ function job(partial: Partial<HostedJobSummary> = {}): HostedJobSummary {
 
 describe("hosted execution-mode helpers", () => {
   it("labels the known modes and keeps an unknown mode raw", () => {
-    expect(executionModeLabel("paper")).toBe("Paper");
-    expect(executionModeLabel("dry_run")).toBe("Dry run");
-    expect(executionModeLabel("live")).toBe("Live");
+    expect(executionModeLabel("paper")).toBe("Practice");
+    expect(executionModeLabel("dry_run")).toBe("Test only");
+    expect(executionModeLabel("live")).toBe("Real money");
     expect(executionModeLabel("simulated")).toBe("simulated");
     expect(executionModeLabel(null)).toBe("Unknown");
   });
@@ -79,10 +79,10 @@ describe("hosted execution-mode helpers", () => {
 
   it("labels the supported live lanes and reports an unreported list as unknown", () => {
     expect(liveLaneSummary(options({ live_lanes: ["cnc", "mis", "futures", "options"] }))).toBe(
-      "CNC / portfolio · MIS · Futures / rolls · Options",
+      "Delivery · Intraday · Futures and rolls · Options",
     );
     expect(liveLaneSummary(options({ live_lanes: ["cnc", "custom_lane"] }))).toBe(
-      "CNC / portfolio · custom_lane",
+      "Delivery · custom_lane",
     );
     expect(liveLaneSummary(options({ live_lanes: [] }))).toBeNull();
     expect(liveLaneSummary(options())).toBeNull();
@@ -120,9 +120,9 @@ describe("hosted execution-mode helpers", () => {
   it("blocks a live strategy while the deployment does not offer live", () => {
     const gate = runNowGate({ mode: "live", options: options(), jobs: [] });
     expect(gate.blocked).toBe(true);
-    expect(gate.reason).toMatch(/Live execution is not enabled on this deployment/);
+    expect(gate.reason).toMatch(/Real-money trading is switched off/);
     // The strategy keeps its live mode; nothing is rewritten to paper.
-    expect(gate.reason).not.toMatch(/switched/i);
+    expect(gate.reason).not.toMatch(/practice only/i);
   });
 
   it("leaves paper strategies usable while live is disabled", () => {
@@ -139,7 +139,7 @@ describe("hosted execution-mode helpers", () => {
       jobs: [job({ status: "running", replacement_blocked: true })],
     });
     expect(running.blocked).toBe(true);
-    expect(running.reason).toMatch(/Attempt #2 is running/);
+    expect(running.reason).toMatch(/Run #2 is running/);
     expect(running.reason).not.toMatch(/not enabled on this deployment/);
 
     const recovered = runNowGate({
@@ -147,13 +147,13 @@ describe("hosted execution-mode helpers", () => {
       options: options(),
       jobs: [job({ status: "recovery_required", replacement_blocked: true, reconciled_at: null })],
     });
-    expect(recovered.reason).toMatch(/reconciled/);
+    expect(recovered.reason).toMatch(/still needs checking/);
   });
 
   it("holds the launch while the capability is unknown instead of allowing it", () => {
     const loading = runNowGate({ mode: "live", options: undefined, jobs: [] });
     expect(loading.blocked).toBe(true);
-    expect(loading.reason).toMatch(/Waiting for this deployment's supported execution modes/);
+    expect(loading.reason).toMatch(/Checking what this strategy can do/);
 
     const unavailable = runNowGate({
       mode: "live",
@@ -162,7 +162,7 @@ describe("hosted execution-mode helpers", () => {
       capability: "unavailable",
     });
     expect(unavailable.blocked).toBe(true);
-    expect(unavailable.reason).toMatch(/could not be loaded/);
+    expect(unavailable.reason).toMatch(/could not check what this strategy can do/);
   });
 
   it("holds a launch for a paper strategy too until the capability is known", () => {

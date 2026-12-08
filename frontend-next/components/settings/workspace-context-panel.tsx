@@ -11,9 +11,9 @@ import type { JournalEnvironment } from "@/lib/journal/types";
 // ---------------------------------------------------------------------------
 
 function modeLabel(mode: string): string {
-  if (mode === "live") return "Live";
-  if (mode === "dry_run_preview") return "Dry-run preview";
-  return "Paper";
+  if (mode === "live") return "Real money";
+  if (mode === "dry_run_preview") return "Test only";
+  return "Practice";
 }
 
 function modeTone(mode: string): "positive" | "warning" | "neutral" {
@@ -73,7 +73,7 @@ function EnvironmentRow({ env, isActive }: { env: JournalEnvironment; isActive: 
             <span className="font-mono">{env.account_scope}</span>
           )}
           {env.broker_user_id && (
-            <span>Broker: <span className="font-mono text-muted-foreground">{env.broker_user_id}</span></span>
+            <span>Kite user: <span className="font-mono text-muted-foreground">{env.broker_user_id}</span></span>
           )}
         </div>
       </div>
@@ -111,23 +111,21 @@ export function WorkspaceContextPanel() {
   return (
     <Panel
       id="workspace-context"
-      eyebrow="environment"
-      title="Workspace context"
+      eyebrow="accounts"
+      title="Accounts"
       action={
         <StatusBadge tone={loading ? "neutral" : activeTone}>
-          {loading ? "loading" : selectedMode}
+          {loading ? "loading" : modeLabel(selectedMode)}
         </StatusBadge>
       }
     >
       <p className="mb-4 max-w-3xl text-xs leading-5 text-muted-foreground">
-        Read-only view of the active trading environment context. Workspace state is shared across the
-        operator panel, journal, and strategy surfaces. Switch the mode toggle in the header to change
-        context. Environment configuration is managed by the algo backend — no manual edits are needed here.
+        Which account the app is showing right now. Nothing here can be changed.
       </p>
 
       {error ? (
         <div className="rounded-xl border border-rose-400/20 bg-rose-400/5 px-3 py-2 text-xs text-rose-300">
-          Could not load environment context: {error}
+          Could not load your accounts: {error}
         </div>
       ) : loading ? (
         <div className="grid gap-2 sm:grid-cols-3">
@@ -137,20 +135,20 @@ export function WorkspaceContextPanel() {
         </div>
       ) : environments.length === 0 ? (
         <div className="rounded-xl border border-dashed border-border/60 bg-background/35 p-4 text-sm text-muted-foreground">
-          No trading environments detected. Start the algo backend to create environments automatically.
+          No accounts found yet. They appear after you log in to Kite.
         </div>
       ) : (
         <div className="space-y-4">
           {/* Current context summary */}
           <div className="grid gap-2 sm:grid-cols-3">
-            <InfoSlot label="Active mode" value={modeLabel(selectedMode)} />
+            <InfoSlot label="Showing" value={modeLabel(selectedMode)} />
             <InfoSlot
-              label="Active environment"
+              label="Name"
               value={selectedEnvironment ? envDisplayName(selectedEnvironment) : "None selected"}
               mono={!selectedEnvironment?.display_name}
             />
             <InfoSlot
-              label="Account scope"
+              label="Account id"
               value={selectedEnvironment?.account_scope ?? "—"}
               mono
             />
@@ -160,13 +158,13 @@ export function WorkspaceContextPanel() {
           <div className="space-y-2">
             <div className="flex items-center gap-2 text-xs text-dim">
               <Layers aria-hidden size={11} />
-              <span>All environments ({environments.length})</span>
+              <span>All accounts ({environments.length})</span>
             </div>
             {liveEnvs.length > 0 && (
               <div className="space-y-1.5">
                 <div className="flex items-center gap-1.5 text-xs text-dim">
                   <Globe aria-hidden size={10} />
-                  <span>Live</span>
+                  <span>Real money</span>
                 </div>
                 {liveEnvs.map((env) => (
                   <EnvironmentRow
@@ -181,7 +179,7 @@ export function WorkspaceContextPanel() {
               <div className="space-y-1.5">
                 <div className="flex items-center gap-1.5 text-xs text-dim">
                   <Monitor aria-hidden size={10} />
-                  <span>Paper / simulation</span>
+                  <span>Practice</span>
                 </div>
                 {paperEnvs.map((env) => (
                   <EnvironmentRow
@@ -199,13 +197,12 @@ export function WorkspaceContextPanel() {
             <div className="rounded-xl border border-border/60 bg-background/40 p-3 text-xs leading-5 text-muted-foreground">
               <div className="flex items-center gap-2 mb-1">
                 <Database aria-hidden size={12} className="text-primary/60" />
-                <span className="font-semibold text-muted-foreground">Broker binding</span>
+                <span className="font-semibold text-muted-foreground">Kite user</span>
               </div>
               <p>
-                Active environment is bound to broker user{" "}
+                This account belongs to Kite user{" "}
                 <span className="font-mono text-primary">{selectedEnvironment.broker_user_id}</span>.
-                Algo-worker tokens with <span className="font-mono text-primary">live</span> mode resolve
-                to this user for live order routing.
+                Access tokens for real money use this user.
               </p>
             </div>
           )}

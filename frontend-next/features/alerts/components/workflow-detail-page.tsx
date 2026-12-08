@@ -182,7 +182,7 @@ function AlertLiveHeader({
     return (
       <div className="rounded-lg border border-border/60 bg-card/40 px-3 py-2 text-sm text-muted-foreground">
         {workflow.has_universe
-          ? "This alert watches a universe, so no single price represents it. Its members are evaluated as the universe resolves."
+          ? "This alert watches a list, so no single price represents it. Each item is checked on its own."
           : `${workflow.instruments.length} instruments are watched together; per-instrument prices are listed below.`}
       </div>
     );
@@ -230,7 +230,7 @@ export function WorkflowDetailPage({
         <AlertTitle>{notFound ? "Alert not found" : "Could not load this alert"}</AlertTitle>
         <AlertDescription>
           {notFound
-            ? "This alert does not exist in the selected scope."
+            ? "This alert was not found for this account."
             : alertsErrorMessage(workflowQuery.error, "The request failed.")}
         </AlertDescription>
       </Alert>
@@ -310,7 +310,7 @@ export function WorkflowDetailPage({
               // Archiving clears the active revision, so Resume would 409.
               // The only lifecycle action left is to activate a revision again.
               <span className="text-xs text-muted-foreground">
-                Archived — activate a revision to bring it back.
+                Archived. Turn on a version to bring it back.
               </span>
             ) : isActive ? (
               <Button
@@ -385,7 +385,7 @@ export function WorkflowDetailPage({
           {workflow.yaml ? (
             <div className="flex flex-col gap-2">
               <p className="text-xs text-muted-foreground">
-                This YAML parses back to the canonical hash{" "}
+                This YAML reads back to the same alert{" "}
                 <span className="font-mono">
                   {(workflow.revision_in_force?.canonical_hash ?? "").slice(0, 16)}
                 </span>

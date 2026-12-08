@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ChevronLeftIcon, OctagonIcon, ScrollTextIcon, ShieldAlertIcon, WrenchIcon } from "lucide-react";
 import { toast } from "sonner";
 
@@ -29,11 +29,10 @@ import {
   jobStatusTone,
   stopStateLabel,
 } from "@/features/strategies/lib/format";
-import { dayAndTime, sentenceCase } from "@/lib/format";
+import { refusalSentence } from "@/features/strategies/lib/request-text";
+import { dayAndTime, plainWord, sentenceCase } from "@/lib/format";
 import { useNow } from "@/lib/owner/queries";
 import type { JobLogEntry } from "@/lib/hosted-strategies/types";
-
-const EXECUTION_QUIESCENCE_UNVERIFIED = "EXECUTION_QUIESCENCE_UNVERIFIED";
 
 function StopCard({ strategyId, jobId, attempt }: Readonly<{
   strategyId: string;
@@ -64,11 +63,17 @@ function StopCard({ strategyId, jobId, attempt }: Readonly<{
   );
 }
 
-function LogsCard({ strategyId, jobId }: Readonly<{ strategyId: string; jobId: string }>) {
+function LogsCard({ strategyId, jobId, running }: Readonly<{ strategyId: string; jobId: string; running: boolean }>) {
   // Each page is its own query, so "Load more" appends instead of replacing the
   // output the operator has already read.
   const [offsets, setOffsets] = useState<number[]>([0]);
-  const results = useHostedJobLogPages(strategyId, jobId, offsets);
+  const results = useHostedJobLogPages(strategyId, jobId, offsets, running);
+  // One last read when the run ends, so the final lines are not missed.
+  const wasRunning = useRef(running);
+  useEffect(() => {
+    if (wasRunning.current && !running) results.forEach((result) => void result.refetch());
+    wasRunning.current = running;
+  });
   const logs = results[0]?.data;
   const logsQuery = {
     isLoading: results.some((result) => result.isLoading),
@@ -170,7 +175,7 @@ function NotificationsCard({ strategyId, jobId }: Readonly<{ strategyId: string;
                   <div className="flex items-center justify-between">
                     <span className="text-sm font-medium">{delivery.channel_name ?? delivery.channel_id}</span>
                     <Badge variant={delivery.status === "delivered" ? "default" : "secondary"}>
-                      {delivery.status}
+                      {plainWord(delivery.status)}
                     </Badge>
                   </div>
                   {delivery.last_error ? (
@@ -179,7 +184,7 @@ function NotificationsCard({ strategyId, jobId }: Readonly<{ strategyId: string;
                   <ul className="mt-1 flex flex-col gap-0.5 text-xs text-muted-foreground">
                     {delivery.attempt_history.map((attempt) => (
                       <li key={`${delivery.delivery_id}-${attempt.attempt_no}`}>
-                        attempt {attempt.attempt_no}: {attempt.outcome}
+                        Try {attempt.attempt_no}: {plainWord(attempt.outcome)}
                         {attempt.detail ? ` — ${attempt.detail}` : ""}
                       </li>
                     ))}
@@ -205,13 +210,11 @@ function ReconciliationCard({ strategyId, jobId, attempt }: Readonly<{
   const now = useNow();
   const inspection = query.data;
   const assessment = inspection?.assessment;
-  const quiescenceBlocked =
-    assessment?.blocking_reasons?.includes(EXECUTION_QUIESCENCE_UNVERIFIED) ?? false;
 
   async function reconcile() {
     try {
       await reconcileMutation.mutateAsync({ attempt });
-      toast.success("Cleared. The strategy can run again.");
+      toast.success("Checked. The strategy can run again.");
     } catch (error) {
       toast.error(hostedErrorMessage(error));
     }
@@ -222,10 +225,10 @@ function ReconciliationCard({ strategyId, jobId, attempt }: Readonly<{
       <CardHeader>
         <CardTitle className="flex items-center gap-2">
           <WrenchIcon className="size-4" aria-hidden />
-          Clear this run
+          Check this run
         </CardTitle>
         <CardDescription>
-          This run did not end cleanly, so the strategy is held. The app checks its orders and what it
+          This run did not end cleanly, so the strategy is stopped. The app checks its orders and what it
           holds before it lets it run again.
         </CardDescription>
       </CardHeader>
@@ -241,27 +244,21 @@ function ReconciliationCard({ strategyId, jobId, attempt }: Readonly<{
           <>
             <div className="flex flex-wrap items-center gap-3">
               <Badge variant={assessment.allowed ? "default" : "secondary"}>
-                {assessment.allowed ? "Safe to clear" : "Not safe yet"}
+                {assessment.allowed ? "Safe to allow" : "Not safe yet"}
               </Badge>
             </div>
             {assessment.blocking_reasons.length > 0 ? (
               <Alert variant="destructive">
                 <AlertTitle className="flex items-center gap-2">
                   <ShieldAlertIcon className="size-4" aria-hidden />
-                  Why it is still held
+                  Why it is still stopped
                 </AlertTitle>
                 <AlertDescription>
                   <ul className="list-disc pl-4">
                     {assessment.blocking_reasons.map((reason) => (
-                      <li key={reason}>{reason}</li>
+                      <li key={reason}>{refusalSentence(reason)}</li>
                     ))}
                   </ul>
-                  {quiescenceBlocked ? (
-                    <p className="mt-2 text-xs">
-                      The app cannot yet prove that no order is still open for this run. It stays held until
-                      it can.
-                    </p>
-                  ) : null}
                 </AlertDescription>
               </Alert>
             ) : null}
@@ -277,7 +274,7 @@ function ReconciliationCard({ strategyId, jobId, attempt }: Readonly<{
                 onClick={reconcile}
                 disabled={!assessment.allowed || reconcileMutation.isPending}
               >
-                Clear and allow it to run again
+                Check it and allow it to run again
               </Button>
               <p className="text-xs text-muted-foreground">
                 {assessment.allowed
@@ -291,8 +288,7 @@ function ReconciliationCard({ strategyId, jobId, attempt }: Readonly<{
                 <ul className="flex flex-col gap-1 text-xs text-muted-foreground">
                   {inspection.history.map((entry) => (
                     <li key={entry.id}>
-                      {sentenceCase(dayAndTime(entry.created_at, now))}: {blockOutcomeLabel(entry.outcome)} (
-                      {entry.reason_code})
+                      {sentenceCase(dayAndTime(entry.created_at, now))}: {blockOutcomeLabel(entry.outcome)}
                     </li>
                   ))}
                 </ul>
@@ -371,7 +367,7 @@ export function HostedJobDetailPage({ strategyId, jobId }: Readonly<{ strategyId
       {job.replacement_blocked && !stoppable ? (
         <ReconciliationCard strategyId={strategyId} jobId={jobId} attempt={job.attempt} />
       ) : null}
-      <LogsCard strategyId={strategyId} jobId={jobId} />
+      <LogsCard strategyId={strategyId} jobId={jobId} running={stoppable} />
       <NotificationsCard strategyId={strategyId} jobId={jobId} />
 
       <details>

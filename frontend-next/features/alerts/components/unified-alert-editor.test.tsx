@@ -404,7 +404,7 @@ describe("UnifiedAlertEditor", () => {
     );
     fireEvent.click(await screen.findByText("Create and activate"));
 
-    expect(await screen.findByText(/Saved as a draft — activation failed/)).toBeTruthy();
+    expect(await screen.findByText(/Saved as a draft. Turning it on failed/)).toBeTruthy();
     expect(screen.getByText(/Open the draft to retry activation/)).toBeTruthy();
   });
 

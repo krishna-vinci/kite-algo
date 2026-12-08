@@ -14,7 +14,7 @@ export function ModeChip({ mode, className }: Readonly<{ mode: string; className
         className,
       )}
     >
-      {live ? "Real money" : mode === "dry_run" ? "Dry run" : "Paper"}
+      {live ? "Real money" : mode === "dry_run" ? "Test only" : "Practice"}
     </span>
   );
 }

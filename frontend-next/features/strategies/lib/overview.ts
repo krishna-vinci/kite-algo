@@ -5,7 +5,7 @@
  * is never described as if it were trading.
  */
 
-import { refusalSentence } from "@/features/strategies/lib/format";
+import { refusalSentence } from "@/features/strategies/lib/request-text";
 import { dayAndTime, units } from "@/lib/format";
 import type { StrategyOverview, StrategyRun } from "@/lib/owner/types";
 

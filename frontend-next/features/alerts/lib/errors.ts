@@ -57,13 +57,13 @@ export function alertsErrorMessage(error: unknown, fallback: string): string {
     }
 
     if (error.status === 403) {
-      return "This scope or origin is not authorized for you. Nothing was changed.";
+      return "You are not allowed to do this. Nothing was changed.";
     }
     if (error.status === 404) {
-      return "Not found in the selected scope.";
+      return "Not found for this account.";
     }
     if (error.status === 503) {
-      return "A required dependency (catalog or source) is unavailable. This is retryable.";
+      return "Something the app needs is not available. Try again in a minute.";
     }
     return error.message || fallback;
   }

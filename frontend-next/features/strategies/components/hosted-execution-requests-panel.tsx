@@ -17,7 +17,8 @@ import {
   useExecutionRequests,
   useHostedPlan,
 } from "@/features/strategies/hooks/use-hosted-strategies-queries";
-import { hostedErrorMessage, refusalSentence } from "@/features/strategies/lib/format";
+import { hostedErrorMessage } from "@/features/strategies/lib/format";
+import { refusalCode, refusalSentence } from "@/features/strategies/lib/request-text";
 import { requestOutcome, requestTitle, type RequestOutcome } from "@/features/strategies/lib/request-text";
 import { dayAndTime, price, sentenceCase } from "@/lib/format";
 import { previewPlanAdmission } from "@/lib/hosted-strategies/api";
@@ -40,7 +41,7 @@ function PlanLegs({ plan }: Readonly<{ plan: PlanDetail }>) {
   return (
     <>
       {legs.length === 0 ? (
-        <p className="text-muted-foreground">No shares are listed on this plan.</p>
+        <p className="text-muted-foreground">No shares are listed for this order.</p>
       ) : (
         <ul className="flex flex-col gap-1">
           {legs.map((leg, index) => {
@@ -57,7 +58,7 @@ function PlanLegs({ plan }: Readonly<{ plan: PlanDetail }>) {
       )}
       {invalidation.valid === false ? (
         <p className="text-warn">
-          This plan is out of date{invalidation.reason_code ? ` (${invalidation.reason_code})` : ""}.
+          This order is out of date. Run the strategy again.
         </p>
       ) : null}
     </>
@@ -73,8 +74,8 @@ function CheckNow({ strategyId, planId }: Readonly<{ strategyId: string; planId:
       const result = await previewPlanAdmission(strategyId, planId);
       setVerdict(
         result.admitted
-          ? "It fits your limits and cash right now."
-          : `It would be refused now: ${refusalSentence(result.rejection_reason ?? "ADMISSION_REFUSED")}`,
+          ? "It fits your money and cash right now."
+          : `It would not be placed now. ${refusalSentence(result.rejection_reason ?? "ADMISSION_REFUSED")}`,
       );
     } catch (error) {
       setVerdict(hostedErrorMessage(error));
@@ -86,7 +87,7 @@ function CheckNow({ strategyId, planId }: Readonly<{ strategyId: string; planId:
     <div className="flex flex-wrap items-center gap-3">
       <Button size="sm" variant="outline" onClick={check} disabled={busy}>
         {busy ? <Loader2Icon className="size-3 animate-spin" aria-hidden /> : null}
-        Check against limits and cash
+        Check it against my money and cash
       </Button>
       {verdict ? <span role="status">{verdict}</span> : null}
     </div>
@@ -152,13 +153,16 @@ function RequestRow({
           {awaiting ? <CheckNow planId={request.plan_id} strategyId={strategyId} /> : null}
           <p className="text-sm text-muted-foreground">
             {request.decision_kind === "automatic"
-              ? "Allowed by the limits you approved. "
+              ? "Allowed by the money you set. "
               : request.decision_kind === "manual"
                 ? "Decided by you. "
                 : ""}
             Version {request.version_number ?? "not known"}, {live ? "real money" : request.execution_environment}.
           </p>
-          <p className="font-mono text-xs break-all text-muted-foreground">Request {request.request_id}</p>
+          <p className="font-mono text-xs break-all text-muted-foreground">
+            Request {request.request_id}
+            {request.refusal_code ? ` · ${refusalCode(request.refusal_code)}` : ""}
+          </p>
         </div>
       ) : null}
 

@@ -114,7 +114,7 @@ export function CalendarHeatmap({ days, loading, error, month, year, env, mode }
   if (error) {
     return (
       <Panel eyebrow="calendar" title={monthLabel}>
-        <p className="text-sm text-rose-300">Failed to load calendar data.</p>
+        <p className="text-sm text-rose-300">Could not load the calendar data.</p>
       </Panel>
     );
   }

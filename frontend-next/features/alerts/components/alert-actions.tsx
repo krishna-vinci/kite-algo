@@ -201,9 +201,8 @@ export function DeleteWorkflowDialog({
           <div>
             <h2 className="text-sm font-semibold">Delete “{name}”?</h2>
             <p className="mt-1 text-xs text-muted-foreground">
-              This removes the alert and its revisions, and stops it being evaluated
-              {active ? " (it is switched on right now)" : ""}. It cannot be undone — use
-              Archive instead if you may want it back.
+              This removes the alert and its earlier versions, and stops it being checked
+              {active ? " (it is switched on right now)" : ""}. It cannot be undone. Use Archive instead if you may want it back.
             </p>
             <p className="mt-2 text-xs text-muted-foreground">
               The record of what was already sent is kept, so the notification history stays

@@ -23,7 +23,7 @@ const GROUPS: { title: string; kinds: OverviewKind[]; folded?: boolean }[] = [
 const FILTERS = [
   { value: "all", label: "All" },
   { value: "live", label: "Real money" },
-  { value: "paper", label: "Paper" },
+  { value: "paper", label: "Practice" },
 ] as const;
 
 function Group({
@@ -111,7 +111,7 @@ export function HostedStrategiesListPage() {
               </Button>
             }
           >
-            Start with a ready-made example on paper. It uses real prices and no money.
+            Start with a ready-made example in practice mode. It uses real prices and no money.
           </Empty>
         </Surface>
       ) : (

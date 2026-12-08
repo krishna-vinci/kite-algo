@@ -216,7 +216,7 @@ describe("analytics pages", () => {
     await waitFor(() => expect(screen.getAllByText(/Net P&L/i).length).toBeGreaterThanOrEqual(1));
     expect(screen.getAllByText(/Win Rate/i).length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText(/Sharpe Ratio/i)).toBeInTheDocument();
-    expect(screen.getAllByText(/Max Drawdown/i).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText(/Biggest fall/i).length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText(/Best strategy/i)).toBeInTheDocument();
     expect(screen.getByText(/Worst strategy/i)).toBeInTheDocument();
   });
@@ -242,7 +242,7 @@ describe("analytics pages", () => {
     withWorkspace(<AnalyticsDashboardPage />);
 
     await waitFor(() =>
-      expect(screen.getByText(/Failed to load analytics/i)).toBeInTheDocument(),
+      expect(screen.getByText(/Could not load analytics/i)).toBeInTheDocument(),
     );
     expect(screen.getByText(/Server error/i)).toBeInTheDocument();
   });
@@ -253,7 +253,7 @@ describe("analytics pages", () => {
     window.history.pushState({}, "", "/journal/analytics/equity");
     withWorkspace(<AnalyticsEquityPage />);
 
-    expect(screen.getByText(/Select an environment/i)).toBeInTheDocument();
+    expect(screen.getByText(/Choose an account/i)).toBeInTheDocument();
     expect(fetchEquityCurveMock).not.toHaveBeenCalled();
   });
 
@@ -270,8 +270,8 @@ describe("analytics pages", () => {
     );
 
     await waitFor(() => expect(screen.getByText(/Equity Curve/i)).toBeInTheDocument());
-    expect(screen.getByText(/Cumulative Return/i)).toBeInTheDocument();
-    expect(screen.getByText(/Total Charges/i)).toBeInTheDocument();
+    expect(screen.getByText(/Total return/i)).toBeInTheDocument();
+    expect(screen.getByText(/^Charges$/i)).toBeInTheDocument();
   });
 
   it("equity: shows error state when fetch fails", async () => {
@@ -281,7 +281,7 @@ describe("analytics pages", () => {
     withWorkspace(<AnalyticsEquityPage />);
 
     await waitFor(() =>
-      expect(screen.getByText(/Failed to load equity curve/i)).toBeInTheDocument(),
+      expect(screen.getByText(/Could not load equity curve/i)).toBeInTheDocument(),
     );
   });
 
@@ -291,7 +291,7 @@ describe("analytics pages", () => {
     window.history.pushState({}, "", "/journal/analytics/costs");
     withWorkspace(<AnalyticsCostsPage />);
 
-    expect(screen.getByText(/Select an environment/i)).toBeInTheDocument();
+    expect(screen.getByText(/Choose an account/i)).toBeInTheDocument();
     expect(fetchCostAnalysisMock).not.toHaveBeenCalled();
   });
 
@@ -321,7 +321,7 @@ describe("analytics pages", () => {
     withWorkspace(<AnalyticsCostsPage />);
 
     await waitFor(() =>
-      expect(screen.getByText(/Failed to load cost analysis/i)).toBeInTheDocument(),
+      expect(screen.getByText(/Could not load cost analysis/i)).toBeInTheDocument(),
     );
   });
 
@@ -342,7 +342,7 @@ describe("analytics pages", () => {
     window.history.pushState({}, "", "/journal/analytics/strategies/tmpl-1");
     withWorkspace(<StrategyDeepDivePage />);
 
-    expect(screen.getByText(/Select an environment/i)).toBeInTheDocument();
+    expect(screen.getByText(/Choose an account/i)).toBeInTheDocument();
     expect(fetchStrategyDeepDiveMock).not.toHaveBeenCalled();
   });
 
@@ -351,7 +351,7 @@ describe("analytics pages", () => {
     withWorkspace(<AnalyticsStrategiesIndexPage />);
 
     await waitFor(() =>
-      expect(screen.queryByText(/Select an environment to view strategy analytics/i)).not.toBeInTheDocument(),
+      expect(screen.queryByText(/Choose an account to see strategy analytics/i)).not.toBeInTheDocument(),
     );
 
     const overviewLink = screen.getByRole("link", { name: /Analytics Overview/i });
@@ -373,9 +373,9 @@ describe("analytics pages", () => {
 
     await waitFor(() => expect(screen.getByText(/Iron Condor/i)).toBeInTheDocument());
     // metric sections rendered
-    expect(screen.getByText(/Performance Breakdown/i)).toBeInTheDocument();
+    expect(screen.getByText(/^Performance$/i)).toBeInTheDocument();
     expect(screen.getByText(/Wins \/ Losses/i)).toBeInTheDocument();
-    expect(screen.getByText(/Win \/ Loss Distribution/i)).toBeInTheDocument();
+    expect(screen.getByText(/Wins and losses/i)).toBeInTheDocument();
     expect(screen.getByText(/Equity Curve/i)).toBeInTheDocument();
   });
 
@@ -386,7 +386,7 @@ describe("analytics pages", () => {
     withWorkspace(<StrategyDeepDivePage />);
 
     await waitFor(() =>
-      expect(screen.getByText(/Failed to load strategy data/i)).toBeInTheDocument(),
+      expect(screen.getByText(/Could not load strategy data/i)).toBeInTheDocument(),
     );
     expect(screen.getByText(/Strategy not found/i)).toBeInTheDocument();
   });

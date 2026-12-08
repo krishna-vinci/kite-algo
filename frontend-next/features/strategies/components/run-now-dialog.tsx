@@ -80,7 +80,7 @@ function RunNowForm({ strategy, versions, onClose }: RunNowProps & Readonly<{ on
         {live
           ? asksFirst
             ? "This uses real money. The strategy decides now, and every trade it wants waits for your approval."
-            : "This uses real money. The strategy decides now and can place real orders at once, within the limits you set."
+            : "This uses real money. The strategy decides now and can place real orders at once, within the money you set."
           : "This is practice. It uses real prices and places no real orders."}
       </p>
       {versions.length > 1 ? (
@@ -114,7 +114,7 @@ function RunNowForm({ strategy, versions, onClose }: RunNowProps & Readonly<{ on
           data-testid="run-now-confirm"
         >
           {mutation.isPending ? <Loader2Icon className="size-4 animate-spin" aria-hidden /> : null}
-          {live ? "Run with real money" : "Run on paper"}
+          {live ? "Run with real money" : "Run on practice"}
         </Button>
       </DialogFooter>
     </>

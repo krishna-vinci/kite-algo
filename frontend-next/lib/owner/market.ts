@@ -1,3 +1,11 @@
+/**
+ * A polling interval that is quick while the market is open and slow when nothing
+ * can change. Hidden tabs never poll (react-query pauses them by default).
+ */
+export function pollEvery(openMs: number, closedMs: number) {
+  return () => (inMarketHours(new Date()) ? openMs : closedMs);
+}
+
 /** NSE hours on a weekday. Holidays come from the server's readiness check. */
 export function inMarketHours(now: Date): boolean {
   const parts = new Intl.DateTimeFormat("en-GB", {

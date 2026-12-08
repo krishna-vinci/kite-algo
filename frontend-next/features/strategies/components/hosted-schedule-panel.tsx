@@ -16,7 +16,6 @@ import { toast } from "sonner";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -184,7 +183,7 @@ export function HostedSchedulePanel({
       return;
     }
     if (!paramValues.valid) {
-      toast.error(Object.values(paramValues.errors)[0] ?? "Check the parameters.");
+      toast.error(Object.values(paramValues.errors)[0] ?? "Check the settings.");
       return;
     }
     try {
@@ -321,8 +320,7 @@ export function HostedSchedulePanel({
         <div className="flex flex-col gap-2">
           <p className="text-sm font-semibold">No schedule yet</p>
           <p className="text-xs text-muted-foreground">
-            A schedule starts the strategy by itself at the time you choose. It does nothing while the
-            strategy is switched off.
+            A schedule starts the strategy by itself at the time you choose. It does nothing while the strategy is switched off.
           </p>
         </div>
       )}
@@ -474,7 +472,7 @@ export function HostedSchedulePanel({
           </div>
 
           <details>
-            <summary className="w-fit cursor-pointer text-muted-foreground hover:text-foreground">More options</summary>
+            <summary className="w-fit cursor-pointer text-muted-foreground hover:text-foreground">Advanced</summary>
             <div className="mt-3 flex flex-col gap-4">
               <div className="grid gap-4 md:grid-cols-2">
             <div className="grid gap-1.5">
@@ -607,22 +605,12 @@ export function HostedSchedulePanel({
               </ul>
             ) : null}
             <p className="text-xs text-muted-foreground">
-              From the app&apos;s own exchange calendar.
+              From the exchange calendar.
             </p>
           </div>
             </div>
           </details>
 
-          <label className="flex items-center gap-2 text-sm">
-            <Checkbox
-              checked={form.enabled}
-              onCheckedChange={(value) =>
-                setForm((current) => ({ ...current, enabled: value === true }))
-              }
-              aria-label="Schedule enabled"
-            />
-            Turn the schedule on
-          </label>
           <div className="flex items-center gap-3">
             <Button onClick={save} disabled={saveSchedule.isPending}>
               {saveSchedule.isPending ? (

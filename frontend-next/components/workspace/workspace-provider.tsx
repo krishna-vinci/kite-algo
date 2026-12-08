@@ -116,7 +116,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         if (closed) return;
         setEnvironments([]);
         setEnvironmentsError(
-          error instanceof Error ? error.message : "Failed to load environments",
+          error instanceof Error ? error.message : "Could not load environments",
         );
       })
       .finally(() => {

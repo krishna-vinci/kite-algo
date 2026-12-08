@@ -164,7 +164,7 @@ describe("session inference", () => {
   it("reports an unknown exchange instead of guessing", () => {
     const result = inferSession("BSE:SENSEX", SESSIONS);
     expect(result.session).toBe("");
-    expect(result.error).toMatch(/not part of any session/);
+    expect(result.error).toMatch(/not part of any trading session/);
   });
 
   it("refuses to choose when an exchange belongs to several sessions", () => {

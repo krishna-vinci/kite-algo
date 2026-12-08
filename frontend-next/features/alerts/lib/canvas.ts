@@ -39,8 +39,6 @@ export type CanvasGraph = {
   edges: CanvasGraphEdge[];
 };
 
-export const NODE_NAMESPACES: CanvasNodeKind[] = ["stage", "alert", "channel"];
-
 export function stageNodeId(stageId: string): string {
   return `stage:${stageId}`;
 }
@@ -124,7 +122,7 @@ export function buildCanvasGraph(
       y: position.y,
       collapsed: savedById.get(nodeId)?.collapsed ?? false,
       ...(advanced
-        ? { readOnly: true, advancedNote: `stage type '${String(stage.type)}' is not editable here` }
+        ? { readOnly: true, advancedNote: `step type '${String(stage.type)}' is not editable here` }
         : {}),
     });
     // Layered stage chains: an explicit `input` is a real dependency.
@@ -246,10 +244,6 @@ export function stageIds(document: Doc | null): string[] {
   return stagesOf(document).map((stage) => String(stage.id ?? "")).filter(Boolean);
 }
 
-export function alertIds(document: Doc | null): string[] {
-  return alertsOf(document).map((alert) => String(alert.id ?? "")).filter(Boolean);
-}
-
 export function channelNames(document: Doc | null): string[] {
   const names = new Set<string>();
   for (const alert of alertsOf(document)) for (const name of channelsOf(alert)) names.add(name);
@@ -316,7 +310,7 @@ export function canDeleteNode(document: Doc | null, nodeId: string): EditCheck {
     if (dependents.length > 0) {
       return {
         ok: false,
-        reason: `This stage is referenced by ${dependents.join(", ")}. Re-point or remove those first.`,
+        reason: `This step is used by ${dependents.join(", ")}. Change or remove those first.`,
       };
     }
   }
@@ -359,14 +353,6 @@ export function deleteNode(document: Doc, nodeId: string): Doc {
     });
   }
   return next;
-}
-
-export function uniqueNodeId(document: Doc | null, base: string, existing: string[]): string {
-  const taken = new Set(existing);
-  if (!taken.has(base)) return base;
-  let index = 2;
-  while (taken.has(`${base}${index}`)) index += 1;
-  return `${base}${index}`;
 }
 
 export function addStage(document: Doc, id: string): Doc {
