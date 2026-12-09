@@ -891,7 +891,12 @@ Status is per source list: success for `Nifty500` implies nothing about `Nifty50
 ```python
 portfolio = client.get_account_portfolio_snapshot()  # or account_scope="kite:paper-a"
 print(portfolio.coherent, portfolio.coherence_skew_ms, len(portfolio.holdings), len(portfolio.net_positions))
+funds = portfolio.mutual_funds  # holdings, sips, orders
+if funds.get("available"):
+    print(sum(row["value"] for row in funds["holdings"]))
 ```
+
+Mutual fund data is view-only and up to five minutes old. `available: False` means Kite did not answer, not that there are no funds.
 
 A portfolio snapshot is evidence about the broker account at a point in time. It is not strategy ownership, not durable P&L history, and not an execution capability.
 

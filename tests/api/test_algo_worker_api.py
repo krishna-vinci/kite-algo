@@ -5791,6 +5791,10 @@ def test_worker_account_portfolio_route_locks_v1_contract():
                 "backend.broker_api.account.portfolio_snapshot.build_portfolio_snapshot",
                 return_value=dict(fixture),
             ) as snapshot_mock,
+            patch(
+                "backend.broker_api.mutual_funds.snapshot.mutual_fund_cache.read",
+                return_value={"available": True, "holdings": [{"fund": "Index Fund"}]},
+            ),
         ):
             response = client.get(
                 "/api/algo-workers/worker/account/portfolio",
@@ -5803,6 +5807,7 @@ def test_worker_account_portfolio_route_locks_v1_contract():
     assert portfolio_payload["coherent"] is True
     assert portfolio_payload["coherence_skew_ms"] >= 0
     assert portfolio_payload["funds"]["equity"]["available"]["cash"] == 50000
+    assert portfolio_payload["mutual_funds"]["holdings"][0]["fund"] == "Index Fund"
     assert snapshot_mock.call_args.args[1] == "kite:paper-a"
 
 

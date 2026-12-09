@@ -1072,7 +1072,7 @@
       "scope": "run"
     },
     {
-      "description": "Bounded get account portfolio read.",
+      "description": "The whole Kite account: cash, shares, positions, and mutual fund holdings, SIPs and orders.",
       "effect": "read",
       "group": "discovery",
       "idempotent": true,

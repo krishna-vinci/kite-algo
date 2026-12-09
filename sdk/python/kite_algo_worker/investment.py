@@ -286,6 +286,8 @@ class WorkerAccountPortfolioSnapshot(WorkerSourceEnvelope):
     net_positions: List[WorkerPortfolioPosition] = field(default_factory=list)
     day_positions: List[WorkerPortfolioPosition] = field(default_factory=list)
     profile_capabilities: Dict[str, Any] = field(default_factory=dict)
+    #: Fund ``holdings``, ``sips`` and ``orders``. Check ``available`` first: False means unknown, not empty.
+    mutual_funds: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -298,6 +300,7 @@ class WorkerAccountPortfolioSnapshot(WorkerSourceEnvelope):
         object.__setattr__(self, "net_positions", [item if isinstance(item, WorkerPortfolioPosition) else WorkerPortfolioPosition.model_validate(item) for item in list(self.net_positions or [])])
         object.__setattr__(self, "day_positions", [item if isinstance(item, WorkerPortfolioPosition) else WorkerPortfolioPosition.model_validate(item) for item in list(self.day_positions or [])])
         object.__setattr__(self, "profile_capabilities", dict(self.profile_capabilities or {}))
+        object.__setattr__(self, "mutual_funds", dict(self.mutual_funds or {}))
 
 
 __all__ = [

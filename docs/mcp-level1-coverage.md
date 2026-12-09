@@ -1,30 +1,13 @@
 # Kite Algo MCP Level 1
 
-The `kite-algo-mcp` package supports local stdio and authenticated LAN Streamable HTTP over the public
-`kite-algo-worker` SDK 0.9.0. It does not add a backend strategy service. The
+The MCP server is the Go program in [`mcp/go`](../mcp/go/README.md), served over authenticated HTTP. It does not add a backend strategy service. The
 worker remains authoritative for token scope, account access, execution risk,
 leases, persistence, and broker responses.
 
 ## Start-up
 
-Docker users can enable the optional `mcp` Compose profile and connect devices
-to `http://<server-LAN-IP>:18788/mcp`. Configure separate HTTP client and backend
-worker tokens, plus the server Host allowlist. Execution defaults to `read`;
-paper/live remain separate choices. See [Docker setup](../mcp/python/README.md)
-for exact environment settings, startup/stop commands and plaintext-HTTP caveats.
-No firewall or personal MCP-client settings are changed automatically.
-
-Build or install the package in its isolated environment:
-
-```sh
-python3 -m venv mcp/python/.venv
-mcp/python/.venv/bin/python -m pip install -e ./sdk/python -e ./mcp/python
-export KITE_MCP_API_URL=https://worker.example.invalid
-export KITE_MCP_WORKER_TOKEN='provided-out-of-band'
-export KITE_MCP_PROFILE=read
-export KITE_MCP_ALLOW_DATA_REFRESH=false
-mcp/python/.venv/bin/kite-algo-mcp
-```
+Enable the optional `mcp` Compose profile as shown in [`mcp/go/README.md`](../mcp/go/README.md). It listens on
+`http://127.0.0.1:18789/mcp` by default and needs separate HTTP client and backend worker tokens.
 
 Loopback `http://127.0.0.1`, `http://localhost`, and `http://[::1]` are
 allowed for local development; non-loopback backend URLs require HTTPS unless
@@ -97,13 +80,7 @@ The catalog covers capabilities rather than one tool per HTTP route:
   previews, explicit option runs, protection state/update, and simulation-only
   protection replay.
 
-The SDK endpoint disposition is machine-checked in
-`mcp/python/kite_algo_mcp/coverage.json`: every HTTP endpoint has exactly one
-`tool`, `internal`, or `deferred` record, and WebSocket/SSE streams remain
-internal/deferred because Level 1 has bounded snapshots and pages instead of
-endless MCP calls. CSV export remains internal; JSON fundamentals cover the
-research use case. The maintained comparison intentionally does not promise
-all OpenAlgo names or an empirically measured usage percentage.
+WebSocket and SSE streams are not exposed; tools return bounded snapshots and pages.
 
 | Surface | Level 1 disposition | Difference from a broad OpenAlgo-style surface |
 | --- | --- | --- |
@@ -131,31 +108,3 @@ Option workflows use typed expiry/underlying/selector fields, preview first,
 then explicit run entry/exit. Option protection replay evaluates supplied
 snapshots in memory and does not persist protection or orders; it is classified
 as a read/computation tool.
-
-## Packaging and exclusions
-
-The exact runtime resolution is recorded in `mcp/python/requirements.lock`.
-The adapter uses standalone `fastmcp==4.0.3` over official `mcp==2.1.1` in the
-isolated MCP environment; those dependencies are not installed in the backend
-`.venv`. The CLI keeps FastMCP's low-level server and official MCP message
-types, but uses native asyncio pipes for stdio: the released `mcp==2.1.1`
-`anyio.wrap_file` bridge did not drain subprocess pipes in this execution
-environment. An official `mcp.ClientSession` initialize/list-tools smoke test
-passes against both the editable and clean wheel installs, including listing
-and reading the two static resources. CI builds and installs wheels before
-running protocol tests. No live credentials or live
-submissions are used by package tests. Telegram alerts,
-dedicated screeners, schedulers, autonomous rebalancing, optimizers,
-backtests, smart/split-order executors, and service deployment remain outside
-this release.
-
-## Regression limitations
-
-The bounded full backend gate was run as specified. SDK, route-mount,
-discovery, depth, ingestion and MCP suites pass; the broad
-`tests/api/test_algo_worker_api.py` run reaches
-`test_worker_market_candles_current_falls_back_to_latest_cached_candle` and
-does not complete within 45 seconds (exit 124). The same test passes alone in
-1.86 seconds, so this is recorded as a broader existing TestClient/test-order
-environment hang rather than counted as a passing or skipped test. No backend
-service was recreated to work around it.

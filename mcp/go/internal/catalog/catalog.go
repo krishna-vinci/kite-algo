@@ -1,6 +1,5 @@
-// Package catalog embeds the reviewed MCP tool catalog exported from the
-// Python adapter. The exported file is the single source of truth; regenerate
-// with mcp/go/tools/export_catalog.py after changing catalog.py/contracts.py.
+// Package catalog embeds the reviewed MCP tool list. catalog.json is the single
+// source of truth: edit it directly (see mcp/go/README.md).
 package catalog
 
 import (
@@ -9,7 +8,7 @@ import (
 	"fmt"
 )
 
-// Spec mirrors kite_algo_mcp.catalog.ToolSpec plus its request schema.
+// Spec is one tool in catalog.json, including its request schema.
 type Spec struct {
 	Name           string          `json:"name"`
 	Group          string          `json:"group"`

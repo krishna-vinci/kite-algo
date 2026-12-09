@@ -183,9 +183,12 @@ async def get_worker_account_portfolio(request: Request, account_scope: Optional
     if not scope or not _token_allows_account_scope(token, scope):
         raise HTTPException(status_code=403, detail={"rejection_reason": "WORKER_ACCOUNT_SCOPE_NOT_ALLOWED"})
     from backend.broker_api.account.portfolio_snapshot import PortfolioSnapshotUnavailable, build_portfolio_snapshot
+    from backend.broker_api.mutual_funds.snapshot import mutual_fund_cache
     try:
         kite = await _load_live_kite_for_worker_account_scope(scope)
-        return await asyncio.to_thread(build_portfolio_snapshot, kite, scope)
+        snapshot = await asyncio.to_thread(build_portfolio_snapshot, kite, scope)
+        snapshot["mutual_funds"] = await asyncio.to_thread(mutual_fund_cache.read, kite, scope)
+        return snapshot
     except PortfolioSnapshotUnavailable as exc:
         raise HTTPException(status_code=503, detail={"rejection_reason": "PORTFOLIO_SNAPSHOT_UNAVAILABLE", "reason": str(exc)}) from exc
 

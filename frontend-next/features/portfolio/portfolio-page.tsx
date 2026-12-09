@@ -2,14 +2,16 @@
 
 import Link from "next/link";
 import { ArrowDownIcon, ArrowUpIcon } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { useState } from "react";
 
 import { Empty, Figure, Figures, LoadError, LoadingRows, PageHeader, Surface } from "@/components/shared/page";
 import { UrlTabs } from "@/components/shared/url-tabs";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { MutualFundsTab } from "@/features/portfolio/mutual-funds";
 import { orderState, productName, type OrderState } from "@/features/portfolio/order-text";
+import { StackedRow } from "@/features/portfolio/stacked-row";
 import { clockTime, gainClass, price, rupees, signedPercent, signedRupees, units } from "@/lib/format";
 import { usePortfolio } from "@/lib/owner/queries";
 import type { Portfolio, PortfolioHolding, PortfolioOrder, PortfolioPosition, StrategyShare } from "@/lib/owner/types";
@@ -158,28 +160,6 @@ function Holdings({ rows }: Readonly<{ rows: PortfolioHolding[] }>) {
   );
 }
 
-function StackedRow({
-  title,
-  note,
-  right,
-  rightNote,
-  below,
-}: Readonly<{ title: ReactNode; note: ReactNode; right: ReactNode; rightNote?: ReactNode; below?: ReactNode }>) {
-  return (
-    <li className="flex flex-wrap justify-between gap-x-6 gap-y-1 px-4 py-3">
-      <div className="min-w-0 flex-1 basis-48">
-        <p className="font-medium break-words">{title}</p>
-        <div className="text-muted-foreground">{note}</div>
-      </div>
-      <div className="text-right">
-        <div className="font-medium">{right}</div>
-        {rightNote ? <div className="text-muted-foreground">{rightNote}</div> : null}
-      </div>
-      {below ? <p className="w-full text-loss">{below}</p> : null}
-    </li>
-  );
-}
-
 function Positions({ rows }: Readonly<{ rows: PortfolioPosition[] }>) {
   if (rows.length === 0) {
     return (
@@ -279,10 +259,14 @@ function Orders({ rows }: Readonly<{ rows: PortfolioOrder[] }>) {
 }
 
 function Totals({ portfolio }: Readonly<{ portfolio: Portfolio }>) {
-  const value = portfolio.holdings.reduce((sum, row) => sum + row.value, 0);
-  const pnl = portfolio.holdings.reduce((sum, row) => sum + row.pnl, 0);
-  const today = portfolio.holdings.reduce((sum, row) => sum + row.day_change, 0);
-  const cost = value - pnl;
+  const { holdings, mutual_funds: funds } = portfolio;
+  const shares = holdings.reduce((sum, row) => sum + row.value, 0);
+  const inFunds = funds.holdings.reduce((sum, row) => sum + row.value, 0);
+  const invested = shares + inFunds;
+  const share = (part: number) => (invested > 0 ? `${Math.round((part / invested) * 100)}% of investments` : undefined);
+  const pnl = [...holdings, ...funds.holdings].reduce((sum, row) => sum + row.pnl, 0);
+  const today = holdings.reduce((sum, row) => sum + row.day_change, 0);
+  const cost = invested - pnl;
   return (
     <Figures>
       <Figure
@@ -290,18 +274,21 @@ function Totals({ portfolio }: Readonly<{ portfolio: Portfolio }>) {
         value={rupees(portfolio.funds.available, 0)}
         note={portfolio.funds.collateral > 0 ? `Plus ${rupees(portfolio.funds.collateral, 0)} pledged` : undefined}
       />
-      <Figure label="Shares you hold" value={rupees(value, 0)} note={`Cost ${rupees(cost, 0)}`} />
       <Figure
-        label="Total gain or loss"
+        label="Shares and ETFs"
+        value={rupees(shares, 0)}
+        note={`${signedRupees(Math.round(today))} today`}
+      />
+      <Figure
+        label="Mutual funds"
+        value={funds.available ? rupees(inFunds, 0) : "Not known"}
+        note={funds.available ? share(inFunds) : undefined}
+      />
+      <Figure
+        label={funds.available ? "Total gain or loss" : "Gain or loss on shares"}
         value={signedRupees(Math.round(pnl))}
         tone={gainClass(pnl)}
         note={cost > 0 ? signedPercent((pnl / cost) * 100) : undefined}
-      />
-      <Figure
-        label="Today"
-        value={signedRupees(Math.round(today))}
-        tone={gainClass(today)}
-        note={value - today > 0 ? signedPercent((today / (value - today)) * 100) : undefined}
       />
     </Figures>
   );
@@ -351,6 +338,13 @@ export function PortfolioPage() {
                 value: "holdings",
                 label: `Holdings (${portfolio.holdings.length})`,
                 content: <Holdings rows={portfolio.holdings} />,
+              },
+              {
+                value: "funds",
+                label: portfolio.mutual_funds.available
+                  ? `Mutual funds (${portfolio.mutual_funds.holdings.length})`
+                  : "Mutual funds",
+                content: <MutualFundsTab funds={portfolio.mutual_funds} />,
               },
               {
                 value: "positions",

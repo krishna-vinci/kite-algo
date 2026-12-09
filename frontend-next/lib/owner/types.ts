@@ -47,12 +47,55 @@ export type PortfolioOrder = {
   strategy: { strategy_id: string; name: string } | null;
 };
 
+export type FundHolding = {
+  tradingsymbol: string;
+  fund: string | null;
+  folio: string | null;
+  quantity: number;
+  average_price: number;
+  last_price: number;
+  value: number;
+  pnl: number;
+};
+
+export type FundSip = {
+  sip_id: string;
+  fund: string | null;
+  tradingsymbol: string;
+  status: string | null;
+  instalment_amount: number | null;
+  frequency: string | null;
+  next_instalment: string | null;
+};
+
+export type FundOrder = {
+  order_id: string;
+  fund: string | null;
+  tradingsymbol: string;
+  transaction_type: string | null;
+  status: string | null;
+  status_message: string | null;
+  amount: number | null;
+  quantity: number | null;
+};
+
+export type MutualFunds = {
+  /** False when Kite has not answered. The lists are then unknown, not empty. */
+  available: boolean;
+  stale: boolean;
+  as_of: string | null;
+  holdings: FundHolding[];
+  sips: FundSip[];
+  orders: FundOrder[];
+};
+
 export type Portfolio = {
   as_of: string;
   /** True when Kite did not answer and this is the last good copy. */
   stale: boolean;
   funds: { available: number; opening: number; collateral: number; used: number };
   holdings: PortfolioHolding[];
+  mutual_funds: MutualFunds;
   positions: PortfolioPosition[];
   orders: PortfolioOrder[];
 };

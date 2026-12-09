@@ -1,8 +1,8 @@
-"""Contract harness: run the same catalog-parity assertions against the Go adapter.
+"""Run the Go MCP and check that it serves the reviewed tool list.
 
 Set KITE_MCP_PARITY_BIN to a built Go binary (mcp/go/cmd/kite-algo-mcp) and
-these tests spawn it on a free port and assert tools/list parity with the
-Python adapter's exported golden catalog. Without the variable, they skip, so
+these tests spawn it on a free port and compare tools/list with the reviewed
+list of names. Without the variable, they skip, so
 normal CI runs of tests/mcp are unaffected.
 """
 from __future__ import annotations
@@ -76,7 +76,7 @@ def _list_tools(url: str) -> tuple[list[str], dict[str, dict]]:
     return asyncio.run(_collect())
 
 
-def test_go_adapter_tool_names_match_python_catalog(go_server_url):
+def test_go_adapter_tool_names_match_the_reviewed_list(go_server_url):
     names, _ = _list_tools(go_server_url)
     assert names == _golden_names(), "tools/list order or names diverge from the reviewed catalog"
 

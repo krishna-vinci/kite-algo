@@ -90,6 +90,16 @@ class FakeKite:
     def positions(self):
         return {"net": self._net, "day": []}
 
+    def mf_holdings(self):
+        return [{"tradingsymbol": "INF1", "fund": "Index Fund", "quantity": 10.5, "average_price": 100,
+                 "last_price": 110, "pnl": 0}]
+
+    def mf_sips(self):
+        return [{"sip_id": "S1", "instalment_amount": 1000, "status": "ACTIVE"}]
+
+    def mf_orders(self):
+        return []
+
     def profile(self):
         return {"meta": {"demat_consent": "ddpi"}}
 
@@ -123,6 +133,8 @@ def test_bought_today_belongs_to_the_strategy_and_the_old_holding_to_the_owner(s
     assert view["holdings"][0]["strategies"] == []
     # Spendable cash is Kite's live balance, never the opening "cash" figure.
     assert view["funds"]["available"] == 1000.5
+    fund = view["mutual_funds"]["holdings"][0]
+    assert (fund["value"], fund["pnl"]) == (1155.0, 105.0)
 
 
 def test_next_day_the_share_is_found_in_the_holding_even_when_kite_calls_it_bse(session_factory):

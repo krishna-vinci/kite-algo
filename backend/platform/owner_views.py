@@ -125,6 +125,7 @@ def _take(owners: List[Dict[str, Any]], quantity: int) -> List[Dict[str, Any]]:
 def build_portfolio(kite: Any, *, account_id: str, session_factory: Callable[[], Any]) -> Dict[str, Any]:
     """Funds, holdings, positions and today's orders, with who owns each row."""
     from backend.broker_api.account.portfolio_snapshot import build_portfolio_snapshot
+    from backend.broker_api.mutual_funds.snapshot import mutual_fund_cache
 
     snapshot = build_portfolio_snapshot(kite, account_id)
     orders = list(kite.orders() or [])
@@ -196,6 +197,7 @@ def build_portfolio(kite: Any, *, account_id: str, session_factory: Callable[[],
             "used": _number(dict(equity.get("utilised") or {}).get("debits")),
         },
         "holdings": sorted(holdings, key=lambda item: -item["value"]),
+        "mutual_funds": mutual_fund_cache.read(kite, account_id),
         "positions": positions,
         "orders": sorted(
             (
