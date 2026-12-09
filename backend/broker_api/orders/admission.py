@@ -67,20 +67,15 @@ def open_claims(db, *, account_id, exchange, tradingsymbol, product):
     """), dict(account_id=account_id, exchange=exchange, tradingsymbol=tradingsymbol, product=product)).mappings().all()
 
 
-def _strategy_cnc_order_open(db, coordinate, side, client_order_ref):
+def strategy_cnc_order_open(db, coordinate, strategy_id, side=None):
     return db.execute(text("""
         SELECT 1
-        FROM public.live_order_intents ours
-        JOIN public.strategy_run_bindings binding ON binding.strategy_run_id = ours.strategy_run_id
-            AND binding.account_id = ours.account_id AND binding.execution_environment = 'live'
-        JOIN public.kite_write_claims c ON c.account_id = ours.account_id
-            AND c.exchange IN ('NSE', 'BSE') AND c.tradingsymbol = :tradingsymbol
-            AND c.product = 'CNC' AND c.side = :side
+        FROM public.kite_write_claims c
         JOIN public.live_order_intents prior ON prior.account_id = c.account_id
             AND prior.client_order_ref = c.client_order_ref
         JOIN public.strategy_run_bindings owner ON owner.strategy_run_id = prior.strategy_run_id
             AND owner.account_id = prior.account_id AND owner.execution_environment = 'live'
-            AND owner.strategy_id = binding.strategy_id
+            AND owner.strategy_id = :strategy_id
         LEFT JOIN public.strategy_projection_state book ON book.account_id = owner.account_id
             AND book.strategy_id = owner.strategy_id AND book.execution_environment = 'live'
         LEFT JOIN public.order_state_projection broker ON broker.account_id = c.account_id
@@ -92,7 +87,9 @@ def _strategy_cnc_order_open(db, coordinate, side, client_order_ref):
               AND order_id IN (SELECT c.broker_order_id UNION ALL
                                SELECT o.broker_order_id FROM public.kite_write_claim_orders o WHERE o.claim_id = c.claim_id)
         ) fills
-        WHERE ours.account_id = :account_id AND ours.client_order_ref = :tag AND (
+        WHERE c.account_id = :account_id AND c.tradingsymbol = :tradingsymbol
+          AND c.exchange IN ('NSE', 'BSE') AND c.product = 'CNC'
+          AND (CAST(:side AS text) IS NULL OR c.side = :side) AND (
             c.state IN ('pending', 'unknown')
             OR (c.state IN ('placed', 'working') AND broker.order_id IS NULL
                 AND (c.autoslice OR fills.quantity < c.quantity))
@@ -101,7 +98,7 @@ def _strategy_cnc_order_open(db, coordinate, side, client_order_ref):
                      OR (fills.quantity > 0 AND COALESCE(book.last_rebuild_at, '-infinity') < fills.applied_at)))
         )
         LIMIT 1
-    """), {**coordinate, "side": side, "tag": client_order_ref}).first() is not None
+    """), {**coordinate, "side": side, "strategy_id": strategy_id}).first() is not None
 
 
 def lock_fill_evidence(db, account_id, *, shared=False):
@@ -133,9 +130,17 @@ def claim_write(db, *, account_id, exchange, tradingsymbol, product, side, quant
                 raise OrderNotSent(503, "LIVE_LANES_CLOSED")
         if product == "CNC" and exchange in ("NSE", "BSE"):
             # Either cash exchange can trade the same delivery holding.
-            db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
-                       {"key": f"cnc:{account_id}:{tradingsymbol}"})
-            if _strategy_cnc_order_open(db, coordinate, side, client_order_ref):
+            from backend.strategies.corporate_actions import check_send, lock_share
+
+            lock_share(db, account_id, tradingsymbol)
+            strategy = db.execute(text("""
+                SELECT b.strategy_id FROM public.live_order_intents i
+                JOIN public.strategy_run_bindings b ON b.account_id = i.account_id
+                    AND b.strategy_run_id = i.strategy_run_id AND b.execution_environment = 'live'
+                WHERE i.account_id = :account AND i.client_order_ref = :tag
+            """), {"account": account_id, "tag": client_order_ref}).scalar_one_or_none()
+            check_send(db, account_id, strategy, tradingsymbol)
+            if strategy and strategy_cnc_order_open(db, coordinate, strategy, side):
                 raise OrderNotSent(409, "An earlier order for this share is still open")
         db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": lock_key})
         existing_exit = purpose == "other" and priority == "reduction"

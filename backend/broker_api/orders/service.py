@@ -421,6 +421,14 @@ class OrdersService:
                 purpose == "other" and priority == "reduction"
                 and admission.is_strategy_mis_exit(getattr(req.product, "value", req.product), claim_source)
             )
+            strategy_cnc = attribution and req.product.value == "CNC" and req.exchange.value in ("NSE", "BSE")
+            if strategy_cnc:
+                existing_preflight = before_send
+
+                async def before_send():
+                    if existing_preflight:
+                        await existing_preflight()
+                    await asyncio.to_thread(self._check_cnc_action, account_id, kite, req, attribution.strategy_run_id)
 
             def guarded_send():
                 if send_guard is not None:
@@ -438,13 +446,28 @@ class OrdersService:
                         require_binding=claim_source == "hosted_adapter",
                         target_quantity=attribution.metadata.get("mis_target_quantity") if attribution else None,
                     )
+                if strategy_cnc:
+                    from backend.strategies.corporate_actions import check_send, lock_share, run_strategy
+
+                    # Keep case creation and confirmation out until the callback has handed the order to Kite.
+                    with SessionLocal() as db:
+                        try:
+                            symbol = req.tradingsymbol.upper()
+                            lock_share(db, account_id, symbol)
+                            strategy = run_strategy(db, account_id, attribution.strategy_run_id)
+                            check_send(db, account_id, strategy, symbol)
+                        except OrderNotSent:
+                            raise
+                        except Exception as exc:
+                            raise OrderNotSent(503, "KITE_WRITE_CLAIM_UNAVAILABLE") from exc
+                        return send_order()
                 return send_order()
 
             try:
                 broker_reply = await run_kite_write_action(
                     "place_order",
                     corr_id,
-                    guarded_send if strategy_mis_exit or send_guard is not None else send_order,
+                    guarded_send if strategy_cnc or strategy_mis_exit or send_guard is not None else send_order,
                     meta=log_ctx,
                     priority=priority,
                     deadline=claim_deadline,
@@ -555,6 +578,24 @@ class OrdersService:
                     logger.error("Failed to update idempotency state after exception", extra={**log_ctx, "error": str(redis_error)}, exc_info=True)
             logger.error("Failed to place order", extra={**log_ctx, "error": str(e)}, exc_info=True)
             raise HTTPException(status_code=500, detail=str(e))
+
+    @staticmethod
+    def _check_cnc_action(account, kite, req, run_id):
+        from backend.strategies.corporate_actions import check_send, observe_for_order, run_strategy
+
+        symbol = req.tradingsymbol.upper()
+        try:
+            with SessionLocal() as db:
+                strategy = run_strategy(db, account, run_id)
+                check_send(db, account, strategy, symbol)
+            if strategy:
+                observe_for_order(SessionLocal, account, kite, symbol)
+                with SessionLocal() as db:
+                    check_send(db, account, strategy, symbol)
+        except OrderNotSent:
+            raise
+        except Exception as exc:
+            raise OrderNotSent(503, "KITE_WRITE_CLAIM_UNAVAILABLE") from exc
 
     @staticmethod
     def _record_live_acceptance(attribution, order_id, params, basket_execution_id, basket_leg_index):

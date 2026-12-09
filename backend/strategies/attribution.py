@@ -1026,6 +1026,7 @@ class SqlAttributionStore:
         execution_environment: str,
         resolve_and_fold: Callable[[Any, Set[str]], Tuple[List[Dict[str, Any]], str]],
         on_before_commit: Optional[Callable[[], None]] = None,
+        db: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """The single supported publication path.
 
@@ -1039,8 +1040,11 @@ class SqlAttributionStore:
 
         There is deliberately no out-of-transaction snapshot path: publication
         outside this transaction is unsupported and fails closed.
+
+        If a caller supplies its transaction, this method commits or rolls it
+        back with the projection. The caller still owns closing the session.
         """
-        session = self.session_factory()
+        session = db if db is not None else self.session_factory()
         try:
             self._lock_projection(session, account_id, strategy_id, execution_environment)
             rebuilt_at = _utcnow()
@@ -1135,7 +1139,8 @@ class SqlAttributionStore:
             session.rollback()
             raise
         finally:
-            session.close()
+            if db is None:
+                session.close()
 
     @staticmethod
     def _lock_projection(

@@ -99,6 +99,11 @@ class FillFact:
     signed_quantity: int
     price: float
     effective_at: datetime
+    quantity_adjustment: bool = False
+
+
+def adjusted_average(quantity: int, average: float, delta: int) -> float:
+    return quantity * average / (quantity + delta)
 
 
 @dataclass(frozen=True)
@@ -137,7 +142,7 @@ def realized_pnl_for_session(
     """
     charges = charges_by_order or {}
     ordered = sorted(
-        fills, key=lambda fact: (fact.effective_at, fact.order_id, fact.instrument_token)
+        fills, key=lambda fact: (fact.effective_at, not fact.quantity_adjustment, fact.order_id, fact.instrument_token)
     )
 
     quantities: Dict[Tuple[int, str], int] = {}
@@ -155,6 +160,11 @@ def realized_pnl_for_session(
         in_session = session_date(fact.effective_at, tz=tz) == session_day
 
         if delta == 0:
+            continue
+        if fact.quantity_adjustment:
+            if quantity > 0:
+                averages[key] = adjusted_average(quantity, average, delta)
+                quantities[key] = quantity + delta
             continue
         if in_session:
             fill_count += 1
@@ -291,6 +301,7 @@ def _live_fills(
     account_id: str,
     bound_run_ids: set,
     owned_orders: Mapping[str, str],
+    strategy_id: Optional[str] = None,
 ) -> List[FillFact]:
     own_ids = [order_id for order_id, run_id in owned_orders.items() if run_id in bound_run_ids]
     if not own_ids:
@@ -326,7 +337,15 @@ def _live_fills(
             """
         ).bindparams(bindparam("owned_order_ids", value=list(own_ids), expanding=True))
     rows = session.execute(statement, params).fetchall()
-    return _fill_facts(rows)
+    facts = _fill_facts(rows)
+    if strategy_id is not None:
+        from backend.strategies.corporate_actions import adjustments
+
+        for row in adjustments(session, account_id, strategy_id):
+            change = row["detail"]
+            facts.append(FillFact(str(row["id"]), change["instrument_token"], "CNC", change["quantity_delta"],
+                                  0.0, datetime.fromisoformat(change["effective_at"]), quantity_adjustment=True))
+    return facts
 
 
 def _paper_fills(
@@ -429,11 +448,12 @@ def strategy_daily_realized_loss_inr(
                 account_id=str(account_id),
                 bound_run_ids=bound_run_ids,
                 owned_orders=owned_orders,
+                strategy_id=str(strategy_id),
             )
             charges = _live_charge_map(
                 session,
                 account_id=str(account_id),
-                order_ids=[fact.order_id for fact in facts],
+                order_ids=[fact.order_id for fact in facts if not fact.quantity_adjustment],
             )
         else:
             facts = _paper_fills(

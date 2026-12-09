@@ -1959,3 +1959,222 @@ async def test_flatten_and_hosted_claim_have_one_winner(context, monkeypatch, wi
         assert db.query(LivePlanSubmission).filter_by(plan_id=plan).one().state == (
             "releasing" if winner == "sender" else "rejected"
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("ratio", "strategy_units", "account_units"), [("10:1", 10, 20), ("2:1", 10, 10), ("3:2", 3, 4)])
+async def test_corporate_action_confirm_and_flatten(context, monkeypatch, delivery_catalog, ratio, strategy_units, account_units):
+    import asyncio
+
+    from backend.api.routers import platform
+    from backend.journaling.live_projector import LiveJournalProjector
+    from backend.journaling.repository import JournalRepository
+    from backend.platform.owner_views import strategy_fills, trade_results
+    from backend.strategies import corporate_actions, daily_loss
+    from tests.api.test_strategy_owner_actions_api import _client, _post_flatten
+
+    holding = {"quantity": account_units, "average_price": 100, "isin": "INE154A01025"}
+    strategy_id, book, executor, scope = await delivery_book(context, monkeypatch, strategy_units, holding)
+    monkeypatch.setenv("HOSTED_STRATEGY_ACCOUNT_SCOPES", ACCOUNT)
+    monkeypatch.setenv("APP_ALLOWED_ORIGINS", "http://test")
+    monkeypatch.setattr(context.kite, "trades", lambda: [], raising=False)
+    alert = Mock()
+    monkeypatch.setattr(corporate_actions, "alert_owner_nowait", alert)
+    with context.factory.begin() as db:
+        db.execute(text("DELETE FROM strategy_holding_observations"))
+        db.execute(text("DELETE FROM strategy_position_projection WHERE strategy_id != :strategy"),
+                   {"strategy": strategy_id})
+
+    before = context.clock() - timedelta(hours=23)
+    # The entry fill is already part of the holding before the event.
+    corporate_actions.observe_holdings(context.factory, ACCOUNT, [holding], [], before)
+    new, old = map(int, ratio.split(":"))
+    if ratio == "2:1":
+        holding.update(close_price=50, average_price=50)
+        corporate_actions.observe_holdings(context.factory, ACCOUNT, [holding], [], context.clock() - timedelta(minutes=1))
+        assert not alert.called
+    holding.update(quantity=account_units * new // old, average_price=100 * old / new,
+                   exchange="BSE", instrument_token=500875)
+    corporate_actions.observe_holdings(context.factory, ACCOUNT, [holding], [], context.clock())
+    corporate_actions.observe_holdings(context.factory, ACCOUNT, [holding], [], context.clock() + timedelta(seconds=1))
+    assert alert.call_count == 1
+    assert [row["net_quantity"] for row in await book.open_positions(**scope)] == [strategy_units]
+
+    base = "/api/platform/corporate-actions"
+    async with _client(context.factory, monkeypatch, username="executor-test", reduction_executor=executor,
+                       platform_session_factory=context.factory) as client:
+        client._transport.app.include_router(platform.router, prefix="/api")
+        cases = (await client.get(base)).json()["cases"]
+        case, = [case for case in cases if case["strategy_id"] == strategy_id]
+        assert case["before"]["quantity"] == account_units
+        assert case["after"]["quantity"] == holding["quantity"] and case["proposed_ratio"] == ratio
+        first = await _post_flatten(client, strategy_id)
+        assert first.json()["refusal"] == corporate_actions.REASON and not context.kite.sent
+        confirm = f"{base}/{case['id']}/confirm"
+        assert (await client.post(confirm, json={"ratio": ratio}, headers={"Origin": "https://other.example"})).status_code == 403
+        first, again = await asyncio.gather(*(
+            client.post(confirm, json={"ratio": ratio}, headers={"Origin": "http://test"}) for _ in range(2)
+        ))
+        assert first.status_code == 200, first.text
+        result = first.json()
+        assert result["new_quantity"] == strategy_units * new // old
+        assert result["discarded_fraction"] == ("1/2" if ratio == "3:2" else None)
+        assert again.json() == result
+        assert not [case for case in (await client.get(base)).json()["cases"] if case["strategy_id"] == strategy_id]
+
+        held = result["new_quantity"]
+        assert (await book.rebuild(**scope))["unchanged"]
+        assert [row["net_quantity"] for row in await book.open_positions(**scope)] == [held]
+        strategy = SimpleNamespace(id=strategy_id, default_account_scope=ACCOUNT, default_execution_mode="live")
+        stats = trade_results(strategy_fills(context.factory, strategy))
+        assert stats["fills"] == 1 and stats["realized_pnl"] == 0
+        assert stats["open"][(408065, "CNC")] == (held, round(strategy_units * 100 / held, 4))
+        assert daily_loss.strategy_daily_realized_loss_inr(**scope, session_factory=context.factory,
+                                                          now=context.clock()) == 0
+        if ratio == "10:1":
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setenv("DATABASE_URL", context.factory.kw["bind"].url.render_as_string(hide_password=False))
+                config = Config("backend/alembic.ini")
+                command.downgrade(config, "20261209_000063")
+                try:
+                    assert (await book.rebuild(**scope))["unchanged"]
+                finally:
+                    command.upgrade(config, "head")
+
+        repository = JournalRepository(context.factory)
+        journal = LiveJournalProjector(repository=repository)
+        journal.project()
+        order_ids, _ = book.store.resolve_owned_orders(account_id=ACCOUNT)
+        run_ids = book.store.bound_run_ids(**scope)
+        buy, = [order_id for order_id, run_id in order_ids.items() if run_id in run_ids]
+        fact = repository.find_v2_execution_fact_by_source(source_type="live_fill", source_fact_key=f"{ACCOUNT}:trade-{buy}")
+        episode = repository.get_episode_detail(str(fact.episode_id))
+        assert episode.status == "open" and episode.metadata["net_quantity_by_instrument"] == {"408065:CNC": held}
+
+        trade = context.kite.order_trades
+        monkeypatch.setattr(context.kite, "order_trades", lambda order_id: [
+            dict(fill, average_price=strategy_units * 100 / held) for fill in trade(order_id)
+        ])
+
+        closed = await _post_flatten(client, strategy_id)
+        assert closed.json()["status"] == "complete", closed.text
+        assert [(order["transaction_type"], order["quantity"]) for order in context.kite.sent] == [("SELL", held)]
+        assert holding["quantity"] - context.kite.sold == (account_units * new // old) - held
+        assert await book.open_positions(**scope) == []
+        journal.project()
+        episode = repository.get_episode_detail(str(fact.episode_id))
+        assert episode.status == "closed"
+        facts = repository.list_execution_facts_for_episode(str(episode.id))
+        assert [(f.side, f.quantity) for f in facts] == [("BUY", strategy_units), ("SELL", held)]
+        assert sum(f.gross_cash_flow for f in facts) == 0
+        assert daily_loss.strategy_daily_realized_loss_inr(**scope, session_factory=context.factory,
+                                                          now=context.clock()) == 0
+
+
+@pytest.mark.asyncio
+async def test_corporate_action_ignores_trades_settlement_pledge_and_relabelling(context, monkeypatch, delivery_catalog):
+    from backend.strategies import corporate_actions
+
+    holding = {"quantity": 0, "t1_quantity": 10, "average_price": 100, "isin": "INE154A01025"}
+    strategy_id, book, _, scope = await delivery_book(context, monkeypatch, 10, holding)
+    alert = Mock()
+    monkeypatch.setattr(corporate_actions, "alert_owner_nowait", alert)
+    with context.factory.begin() as db:
+        db.execute(text("DELETE FROM strategy_holding_observations"))
+    before = context.clock() - timedelta(hours=23)
+    observe = corporate_actions.observe_holdings
+    observe(context.factory, ACCOUNT, [holding], [], before)
+    holding.update(quantity=10, t1_quantity=0, collateral_quantity=5, exchange="BSE")
+    observe(context.factory, ACCOUNT, [holding], [], context.clock())
+    holding.update(quantity=20)  # A hand buy at market, no change in average.
+    observe(context.factory, ACCOUNT, [holding], [
+        {"trade_id": "manual", "tradingsymbol": "ITC", "product": "CNC",
+         "exchange": "BSE", "quantity": 10, "fill_timestamp": context.clock()},
+    ], context.clock() + timedelta(seconds=1))
+    holding.update(quantity=40, average_price=50)
+    with context.factory.begin() as db:
+        params = {"account": ACCOUNT, "id": uuid4().hex, "at": context.clock() + timedelta(seconds=1, microseconds=100),
+                  "run": book.store.bound_run_ids(**scope, db=db).pop()}
+        # Even a same-day strategy trade that makes the holding look split must be excluded.
+        db.execute(text("""
+            INSERT INTO order_trade_fills (account_id, trade_id, order_id, instrument_token, exchange,
+                tradingsymbol, product, transaction_type, quantity, price, fill_timestamp)
+            VALUES (:account, :id, :id, 408065, 'NSE', 'ITC', 'CNC', 'BUY', 20, 50, :at)
+        """), params)
+        db.execute(text("""
+            INSERT INTO worker_live_execution_links (strategy_run_id, account_id, broker_order_id, trade_id)
+            VALUES (:run, :account, :id, :id)
+        """), params)
+    observe(context.factory, ACCOUNT, [holding], [], context.clock() + timedelta(seconds=2))
+    assert not alert.called
+    assert not [case for case in corporate_actions.list_open(context.factory, "app:executor-test")
+                if case["strategy_id"] == strategy_id]
+
+
+@pytest.mark.asyncio
+async def test_corporate_action_detected_at_writer_can_be_dismissed(context, monkeypatch, delivery_catalog):
+    from backend.broker_api.orders.models import PlaceOrderRequest
+    from backend.broker_api.orders.writer import OrderNotSent
+    from backend.strategies import corporate_actions
+    from backend.strategies.proposals import ProposalStore, ProposalSubmission
+
+    holding = {"quantity": 10, "average_price": 100, "isin": "INE154A01025"}
+    strategy_id, _, executor, scope = await delivery_book(context, monkeypatch, 10, holding)
+    run_id = executor.binding_store.bound_run_ids(**scope).pop()
+    corporate_clock = datetime.now(timezone.utc)
+    monkeypatch.setattr(context.kite, "trades", lambda: [], raising=False)
+    monkeypatch.setattr(corporate_actions, "alert_owner_nowait", Mock())
+    with context.factory.begin() as db:
+        db.execute(text("DELETE FROM strategy_holding_observations"))
+    before = corporate_clock - timedelta(hours=23)
+    corporate_actions.observe_holdings(context.factory, ACCOUNT, [holding], [], before)
+    original_preflight = context.orders_service._check_cnc_action
+
+    def detect_after_claim(*args):
+        original_preflight(*args)
+        holding.update(quantity=20, average_price=50)
+        corporate_actions.observe_holdings(context.factory, ACCOUNT, [holding], [],
+                                          datetime.now(timezone.utc) + timedelta(microseconds=1))
+        case, = [case for case in corporate_actions.list_open(context.factory, "app:executor-test")
+                 if case["strategy_id"] == strategy_id]
+        from fastapi import HTTPException
+
+        with pytest.raises(HTTPException, match="open order"):
+            corporate_actions.resolve(context.factory, "app:executor-test", case["id"], "2:1")
+
+    monkeypatch.setattr(context.orders_service, "_check_cnc_action", detect_after_claim)
+
+    async def place(side):
+        return await context.orders_service.place_order(context.kite, PlaceOrderRequest(
+            exchange="NSE", tradingsymbol="ITC", product="CNC", transaction_type=side,
+            quantity=1, variety="regular", order_type="MARKET", attribution={
+                "strategy_run_id": run_id, "strategy_name": strategy_id, "strategy_family": "test",
+                "execution_mode": "live", "account_ref": ACCOUNT, "entry_surface": "test",
+                "client_order_ref": "ITC" + uuid4().hex[:10],
+            },
+        ), "corporate-action-writer")
+
+    with pytest.raises(OrderNotSent, match=corporate_actions.REASON):
+        await place("SELL")
+    monkeypatch.setattr(context.orders_service, "_check_cnc_action", original_preflight)
+    with pytest.raises(OrderNotSent, match=corporate_actions.REASON):
+        await place("BUY")
+    assert not context.kite.sent
+    proposals = ProposalStore(context.factory)
+    def propose(strategy, strategy_run, units):
+        return proposals.submit(ProposalSubmission(
+            strategy, ACCOUNT, f"split-target-{units}", "run_now", strategy_run, "single_instrument",
+            payload=dict(exchange="NSE", tradingsymbol="ITC", instrument_token=408065, product="CNC",
+                         target_quantity=units, reference_price=50),
+        ))
+
+    for units in (0, 11):
+        proposal = propose(strategy_id, run_id, units)
+        assert proposal["status"] == "refused" and proposal["refusal"]["rejection_reason"] == corporate_actions.REASON
+    other = bind_strategy(context)
+    assert propose(other.strategy_id, other.run_id, 1)["status"] == "validated"
+    case, = [case for case in corporate_actions.list_open(context.factory, "app:executor-test")
+             if case["strategy_id"] == strategy_id]
+    assert corporate_actions.resolve(context.factory, "app:executor-test", case["id"])["status"] == "dismissed"
+    await place("SELL")
+    assert [order["quantity"] for order in context.kite.sent] == [1]
