@@ -420,6 +420,16 @@ async def preview_conversion(
     ))
 
 
+@router.get("/{strategy_id}/owner-actions/conversion/unknown")
+def list_unknown_conversions(
+    strategy_id: str,
+    owner: str = Depends(require_strategy_owner),
+    repo: SqlAlchemyStrategyRepository = Depends(_repository),
+    service: PositionConversion = Depends(_conversion_service),
+):
+    return {"conversions": service.unknown(owner_action_scope(repo, owner, strategy_id, "live"))}
+
+
 @router.post("/{strategy_id}/owner-actions/conversion")
 async def convert_strategy_position(
     strategy_id: str,

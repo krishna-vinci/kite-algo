@@ -61,6 +61,20 @@ const REFUSALS: Record<string, string> = {
   SESSION_PRODUCT_INVALID: "This order type is not allowed at this time of day.",
   STAGED_CNC_SHORT_UNSUPPORTED: "Selling shares you do not hold is not supported. The strategy can only sell what it owns.",
 
+  // Keeping intraday shares overnight
+  CONVERSION_INSUFFICIENT_CASH: "There is not enough cash in Kite to keep these shares overnight.",
+  CONVERSION_STRATEGY_MONEY_LIMIT: "Keeping these shares would use more than the money you set for this strategy.",
+  CONVERSION_SQUAREOFF_DUE: "It is too close to the time intraday shares are sold. Nothing was changed.",
+  CONVERSION_EXIT_IN_FLIGHT: "An order for this share is still open. Wait for it to finish, then try again.",
+  CONVERSION_IN_PROGRESS: "Another change to keep shares overnight is still being checked. Try again in a minute.",
+  CONVERSION_QUANTITY_UNAVAILABLE: "The strategy does not have that many intraday shares in Kite.",
+  CONVERSION_MIS_POSITION_UNAVAILABLE: "The strategy does not hold this as intraday now.",
+  CONVERSION_MIS_NOT_TODAY: "Only shares bought today can be kept overnight this way.",
+  CONVERSION_SHORT_POSITION: "Shares that were sold first cannot be kept overnight.",
+  CONVERSION_EQUITY_REQUIRED: "Only shares and ETFs can be kept overnight this way.",
+  CONVERSION_KITE_REFUSED: "Kite refused. The shares are still intraday.",
+  CONVERSION_NOT_APPLIED: "Kite did not make the change. The shares are still intraday and their stop-loss applies.",
+
   // Selling and holdings
   CORPORATE_ACTION_SUSPECTED: "This share may have had a split or bonus. Answer the question on Home, then it can trade again.",
   CNC_NEGATIVE_IS_HOLDING_SALE: "The app left this alone because it looks like a sale of shares you hold. Check it in Kite.",

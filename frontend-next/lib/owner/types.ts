@@ -174,3 +174,20 @@ export type ShareChange = {
   /** New shares for old shares, such as "10:1". */
   proposed_ratio: string;
 };
+
+/** What keeping intraday shares overnight would take (`owner-actions/conversion`). */
+export type KeepPreview = {
+  quantity_available: number;
+  extra_cash_inr: number;
+  stop_quantity_remaining: number;
+  can_convert: boolean;
+  refusal_code: string | null;
+};
+
+export type KeepResult = KeepPreview & {
+  id: string;
+  status: "converted" | "refused" | "unknown" | "sending";
+  reason: string | null;
+  tradingsymbol: string;
+  quantity: number;
+};

@@ -73,8 +73,9 @@ export function hostedErrorMessage(error: unknown): string {
       if (typeof detail === "string") return plainCode(detail);
       if (detail && typeof detail === "object") {
         const record = detail as Record<string, unknown>;
-        const reason = record.rejection_reason;
         const message = record.message;
+        // Some routes name the refusal "code". Their own sentence, when there is one, is better than ours.
+        const reason = record.rejection_reason ?? (message ? undefined : record.code);
         if (typeof reason === "string") {
           const base = plainCode(reason);
           return typeof message === "string" && message && !CODE_LIKE.test(reason) ? `${base}. ${message}` : base;

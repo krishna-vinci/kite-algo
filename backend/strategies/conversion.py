@@ -608,6 +608,16 @@ class PositionConversion:
             )
             return self._publish(db, row, "converted")
 
+    def unknown(self, scope):
+        """Conversions whose outcome only the owner can settle."""
+        with self.factory() as db:
+            rows = db.execute(text("""
+                SELECT * FROM public.strategy_position_conversions
+                WHERE account_id = :account_id AND strategy_id = :strategy_id AND owner_id = :owner_id
+                  AND execution_environment = 'live' AND state = 'unknown' ORDER BY created_at
+            """), scope).mappings().all()
+        return [_view(row) for row in rows]
+
     def resolve(self, scope, conversion_id, resolution):
         """Record the owner's verified broker outcome without issuing a write to Kite."""
         if not resolution.evidence.strip():

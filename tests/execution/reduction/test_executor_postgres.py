@@ -2335,6 +2335,7 @@ async def test_position_conversion_outcomes(conversion_case, monkeypatch, scenar
     restarted.recover_pending(ACCOUNT)
     assert (await restarted.convert(case.scope, case.request()))["status"] == expected
     assert calls == 1
+    assert [row["id"] for row in restarted.unknown(case.scope)] == ([result["id"]] if expected == "unknown" else [])
     if expected == "unknown":
         assert alert_owner_nowait.call_count == 1
     if scenario == "lost_failure":

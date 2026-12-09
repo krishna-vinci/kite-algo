@@ -5,6 +5,7 @@ import Link from "next/link";
 import { Figure, Figures, LoadError, LoadingRows, Section, Surface } from "@/components/shared/page";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { productName } from "@/features/portfolio/order-text";
+import { KeepOvernight, UnknownKeeps } from "@/features/strategies/components/keep-overnight";
 import { useAdmissionPolicy } from "@/features/strategies/hooks/use-hosted-strategies-queries";
 import { runMessage, strategyResult } from "@/features/strategies/lib/overview";
 import {
@@ -78,6 +79,8 @@ export function StrategyOverviewTab({ strategy }: Readonly<{ strategy: StrategyO
         />
       </Figures>
 
+      {strategy.mode === "live" ? <UnknownKeeps strategyId={strategy.strategy_id} /> : null}
+
       {strategy.holding.length > 0 ? (
         <Section title="What it holds">
           <Surface>
@@ -102,6 +105,16 @@ export function StrategyOverviewTab({ strategy }: Readonly<{ strategy: StrategyO
                         <span className="block text-muted-foreground">{productName(row.product)}</span>
                         {row.problem ? (
                           <span className="block text-warn">Not matched to a known share ({row.problem})</span>
+                        ) : row.product === "MIS" && row.quantity > 0 && ["NSE", "BSE"].includes(row.exchange) ? (
+                          <span className="mt-1 block">
+                            <KeepOvernight
+                              key={row.quantity}
+                              strategyId={strategy.strategy_id}
+                              exchange={row.exchange}
+                              symbol={row.symbol}
+                              held={row.quantity}
+                            />
+                          </span>
                         ) : null}
                       </TableCell>
                       <TableCell className="text-right">{row.quantity.toLocaleString("en-IN")}</TableCell>
