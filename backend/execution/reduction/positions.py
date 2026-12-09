@@ -87,8 +87,8 @@ async def read_positions(kite: Any) -> dict[tuple[str, str, str], BrokerPosition
         raise PositionsUnavailable("positions payload is invalid") from exc
 
 
-async def read_holding(kite: Any, exchange: str, symbol: str, token: int) -> tuple[int, int]:
-    """Return unpledged delivery quantity and used quantity for one share.
+async def read_holding(kite: Any, exchange: str, symbol: str, token: int) -> tuple[int, int, int]:
+    """Return unpledged delivery quantity, used quantity and how much of today's sales Kite already took off.
 
     A demat holding has no exchange: Kite often labels an NSE purchase as BSE,
     with the BSE token. The exact row wins; otherwise the other exchange's row
@@ -108,16 +108,19 @@ async def read_holding(kite: Any, exchange: str, symbol: str, token: int) -> tup
             t1 = _integer_quantity(row.get("t1_quantity", 0), "t1_quantity")
             used = _integer_quantity(row.get("used_quantity", 0), "used_quantity")
             pledged = _integer_quantity(row.get("collateral_quantity", 0), "collateral_quantity")
-            if identity in holdings or identity[2] <= 0 or min(quantity, t1, used, pledged) < 0:
+            opening = _integer_quantity(row.get("opening_quantity", quantity + t1), "opening_quantity")
+            if identity in holdings or identity[2] <= 0 or min(quantity, t1, used, pledged, opening) < 0:
                 raise ValueError("duplicate or invalid holding row")
-            holdings[identity] = quantity + t1 - pledged, used
+            # Kite can lower ``quantity`` as soon as a holding is sold. What it already took off is not
+            # subtracted again (real rows, 9 Dec 2026: 11 opening, 1 sold -> quantity 9, t1 1, used 1).
+            holdings[identity] = quantity + t1 - pledged, used, max(0, opening - quantity - t1)
         if (exchange, symbol, token) in holdings:
             return holdings[exchange, symbol, token]
         other = {"NSE": "BSE", "BSE": "NSE"}.get(exchange)
         matches = [row for key, row in holdings.items() if key[:2] == (other, symbol)]
         if len(matches) > 1:
             raise ValueError("ambiguous holding")
-        return matches[0] if matches else (0, 0)
+        return matches[0] if matches else (0, 0, 0)
     except Exception as exc:
         raise HoldingsUnavailable("broker holdings are unavailable or invalid") from exc
 
@@ -132,7 +135,7 @@ async def cnc_sellable(
         raise PositionsUnavailable("position instrument token does not match")
     net = position.quantity if position is not None else 0
     try:
-        held, used = await read_holding(kite, exchange, symbol, token)
+        held, used, taken_off = await read_holding(kite, exchange, symbol, token)
     except HoldingsUnavailable:
         other_exchange = {"NSE": "BSE", "BSE": "NSE"}.get(exchange)
         other = positions.get((other_exchange, symbol, "CNC")) if other_exchange else None
@@ -144,6 +147,6 @@ async def cnc_sellable(
         ):
             return day_net
         raise
-    # Kite reports delivery sales in used quantity and/or negative day net.
-    # They can describe the same sales, so subtract only the larger debit.
-    return max(0, max(0, net) + held - max(used, -net))
+    # Kite reports delivery sales in used quantity and/or negative day net. They can describe the
+    # same sales, so the larger debit counts, less what Kite already took off the holding.
+    return max(0, max(0, net) + held - max(0, max(used, -net) - taken_off))

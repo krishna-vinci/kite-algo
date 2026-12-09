@@ -108,3 +108,26 @@ def test_broker_errors_are_wrapped_with_the_original_cause():
 
     assert raised.value.__cause__ is failure
 
+
+def test_a_holding_sold_today_is_not_counted_twice():
+    """Kite rows from 9 Dec 2026: 10 settled + 1 T1, one sold at 09:30."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from backend.execution.reduction.positions import BrokerPosition, cnc_sellable
+
+    row = dict(exchange="NSE", tradingsymbol="NIFTYBEES", instrument_token=2707457, t1_quantity=1, collateral_quantity=0)
+    sold = BrokerPosition(exchange="NSE", tradingsymbol="NIFTYBEES", product="CNC", instrument_token=2707457,
+                          quantity=-1, day_buy_quantity=0, day_sell_quantity=1)
+    positions = {("NSE", "NIFTYBEES", "CNC"): sold}
+
+    def sellable(**holding):
+        kite = SimpleNamespace(holdings=lambda: [dict(row, **holding)])
+        return asyncio.run(cnc_sellable(kite, "NSE", "NIFTYBEES", 2707457, positions))
+
+    # Kite already lowered the quantity.
+    assert sellable(quantity=9, used_quantity=1, opening_quantity=11) == 10
+    # Kite has not lowered it yet: the sale is still taken off once.
+    assert sellable(quantity=10, used_quantity=1, opening_quantity=11) == 10
+    # No opening quantity reported: the old rule.
+    assert sellable(quantity=10, used_quantity=1) == 10
