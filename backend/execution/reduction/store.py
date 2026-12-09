@@ -213,7 +213,7 @@ class ReductionStore:
             return dict(current), children
 
     def round_rejected(self, claim):
-        if claim["state"] == "rejected" or claim["receipt_kind"] == "partial":
+        if claim["state"] == "rejected":
             return True
         with self.session_factory() as db:
             return any(row["terminal_status"] == "REJECTED" for row in admission._children(db, claim["claim_id"]))
@@ -355,6 +355,12 @@ class ReductionStore:
                           AND status IN ('entry_submitting', 'entry_working', 'arming_exits', 'armed')
                     """), {"ids": bracket_ids, "account": op["account_id"]})
             return "allowed"
+
+    def coordinate_claimed(self, op):
+        """True when a platform order claim is open on the coordinate (it fences a close)."""
+        with self.session_factory() as db:
+            return bool(admission.open_claims(db, account_id=op["account_id"], exchange=op["exchange"],
+                                              tradingsymbol=op["tradingsymbol"], product=op["product"]))
 
     def order_accounted(self, op, order_id, expected=None):
         with self.session_factory() as db:

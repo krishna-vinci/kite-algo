@@ -1,6 +1,6 @@
 import { accountCloseRunning, killSwitchRunning } from "@/features/platform/hooks/use-safety-queries";
 import { safetyRefusal } from "@/features/platform/lib/safety";
-import type { AccountCloseStatus, KillSwitchStatus, SafetyPosition } from "@/lib/platform/types";
+import type { AccountCloseStatus, KillSwitchJob, KillSwitchStatus, SafetyPosition } from "@/lib/platform/types";
 
 const rowStates: Record<string, string> = {
   open: "Waiting to start",
@@ -19,6 +19,21 @@ const killLiveReasons: Record<string, string> = {
   day_changed: "This kill switch ended when the trading day changed.",
   market_closed: "An exchange was closed. Check the positions in Kite.",
   owner_action_required: "Your real-money positions or orders need your attention in Kite.",
+};
+
+const jobOutcomes: Record<string, string> = {
+  stopped: "Stopped",
+  stop_requested: "Stop requested, not yet confirmed",
+  already_stopping: "Already stopping",
+  failed: "Could not be stopped",
+  unreadable: "Could not be read",
+};
+
+const laneNames: Record<string, string> = {
+  cnc: "Delivery",
+  mis: "Intraday",
+  futures: "Futures",
+  options: "Options",
 };
 
 function positionKey(row: SafetyPosition) {
@@ -42,6 +57,47 @@ function RemainingPositions({ positions }: { positions: SafetyPosition[] }) {
             <PositionName position={row} /> · {row.quantity_left} left
           </li>
         ))}
+      </ul>
+    </div>
+  );
+}
+
+function StopEvidence({ killSwitch }: { killSwitch: KillSwitchStatus }) {
+  const jobs: KillSwitchJob[] = killSwitch.jobs ?? [];
+  const waiting = killSwitch.waiting_on_jobs ?? [];
+  const lanes = Object.entries(killSwitch.lanes_closed ?? {}).filter(([, open]) => !open).map(([lane]) => laneNames[lane] ?? lane);
+  if (!jobs.length && !waiting.length && !lanes.length) return null;
+
+  return (
+    <div className="space-y-1.5">
+      {lanes.length > 0 && <p>Real-money trading turned off for: {lanes.join(", ")}.</p>}
+      {waiting.length > 0 && (
+        <p className="font-semibold">
+          Waiting for {waiting.length} {waiting.length === 1 ? "strategy job" : "strategy jobs"} to stop before any position is closed.
+        </p>
+      )}
+      {jobs.length > 0 && (
+        <ul aria-label="Strategy stops" className="list-disc space-y-1 pl-5">
+          {jobs.map((job) => (
+            <li className="break-words" key={job.job_id ?? job.strategy_id}>
+              Strategy {job.strategy_id || "unknown"}: {jobOutcomes[job.outcome ?? ""] ?? "Unknown"}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+function LeftInKite({ gtt }: { gtt?: string }) {
+  return (
+    <div>
+      <p className="font-semibold">Not closed by this action. Check these in Kite:</p>
+      <ul className="mt-1 list-disc space-y-1 pl-5">
+        <li>Shares you hold (holdings) are not sold.</li>
+        <li>{gtt || "GTT orders stay active and can still trigger."}</li>
+        <li>Commodity and currency positions, and orders on other exchanges.</li>
+        <li>Sell orders on delivery shares you hold.</li>
       </ul>
     </div>
   );
@@ -92,9 +148,11 @@ export function SafetyProgress({
     <div className="space-y-3 rounded-lg border bg-background/40 p-2.5 text-sm sm:p-3">
       <h3 className="font-semibold">{killSwitch ? "Kill switch progress" : "Close account progress"}</h3>
       <p role="status" className="font-medium">
-        {running ? "In progress" : complete ? "Everything is closed" : "Needs attention"}
+        {running ? "In progress" : complete ? "Positions and orders in scope are closed" : "Needs attention"}
       </p>
+      {killSwitch && <StopEvidence killSwitch={killSwitch} />}
       {complete && !killSwitch && <p className="text-muted-foreground">The positions covered by this close are flat.</p>}
+      {complete && <LeftInKite gtt={operation?.gtt_warning} />}
       {!running && !complete && (
         <>
           <RemainingPositions positions={positions} />
@@ -118,7 +176,7 @@ export function SafetyProgress({
           {!running && paperClosed < paper.length ? " Check the remaining practice positions in Strategies." : ""}
         </p>
       )}
-      {operation?.gtt_warning && <p className="text-muted-foreground">{operation.gtt_warning}</p>}
+      {!complete && operation?.gtt_warning && <p className="text-muted-foreground">{operation.gtt_warning}</p>}
     </div>
   );
 }

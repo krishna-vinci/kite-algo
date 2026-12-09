@@ -120,7 +120,7 @@ async def test_account_close_drive_row_refusal_branches(case, expected, code):
           "actor": "owner", "reason": "close"}
     child = dict(op_id="rd_previous", state="working", accounting_complete=False, filled_qty=0)
     op_store = SimpleNamespace(session_factory=Mock(), order_cancel_scope=Mock(return_value="allowed"),
-                               order_accounted=Mock(return_value=True), result=Mock(return_value=SimpleNamespace(detail="ROW_FAILED")))
+                               coordinate_claimed=Mock(return_value=False), order_accounted=Mock(return_value=True), result=Mock(return_value=SimpleNamespace(detail="ROW_FAILED")))
     executor = SimpleNamespace(
         store=op_store, clock=lambda: now, _system_account=Mock(return_value=account),
         _orders=AsyncMock(return_value=[]), _observe=AsyncMock(), _sync=AsyncMock(), _history=AsyncMock(return_value=None),
@@ -136,6 +136,9 @@ async def test_account_close_drive_row_refusal_branches(case, expected, code):
     service._size_before_cancel = AsyncMock(return_value=Sizing("send", 1, "SELL", ""))
     order = dict(exchange="NSE", tradingsymbol="ITC", product="MIS", order_id="X", status="OPEN",
                  transaction_type="SELL", quantity=10, filled_quantity=0, order_type="SL")
+    if case in {"sub_lot", "foreign_order", "changed_before_cancel"}:
+        # Protective stops are kept until the close fills; these pin the cancel guards for other working orders.
+        order["order_type"] = "LIMIT"
     previous, stale = None, False
     if case == "account_changed":
         executor._system_account.return_value = "kite:OTHER"
@@ -328,3 +331,67 @@ async def test_account_close_drive_remaining_branches(case):
     else:
         expected = "HEDGE_PROTECTS_OPEN_SHORT" if case == "expired_known" else "UNKNOWN_HEDGE"
         assert held_codes["HEDGE"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("claimed,close_status,sequence", [
+    (False, "closed", ["close", "cancel"]), (False, "blocked", ["close"]),
+    (True, "closed", ["cancel", "close"]), (True, "blocked", ["cancel", "close"]),
+])
+async def test_account_close_keeps_an_unclaimed_stop_until_flat_and_cancels_a_claimed_one_first(
+    claimed, close_status, sequence,
+):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from backend.execution.reduction.account_close import AccountCloseService, _key, _order
+    from backend.execution.reduction.models import BrokerPosition
+    from backend.execution.reduction.sizing import Sizing
+
+    now = datetime(2026, 12, 7, 6, tzinfo=timezone.utc)
+    coord = ("NSE", "ITC", "MIS")
+    row = dict(exchange="NSE", tradingsymbol="ITC", product="MIS", quantity_at_start=10, phase=2, orders=[],
+               targets=[], instrument_token=101, retained_books={})
+    order = dict(exchange="NSE", tradingsymbol="ITC", product="MIS", order_id="STOP", status="TRIGGER PENDING",
+                 transaction_type="SELL", quantity=10, filled_quantity=0, order_type="SL")
+    row["orders"] = [_order(order)]
+    op = {"account_id": "kite:TEST", "operation_id": "ac_test", "progress": {}, "trading_day": now.date(),
+          "actor": "owner", "reason": "close"}
+    events = []
+    flat = False
+
+    async def reduce(*_):
+        nonlocal flat
+        events.append("close")
+        flat = close_status == "closed"
+        return SimpleNamespace(status=close_status, detail="BROKER_REJECTED")
+
+    async def cancel(*_):
+        events.append("cancel")
+
+    executor = SimpleNamespace(
+        store=SimpleNamespace(session_factory=Mock(), order_cancel_scope=Mock(return_value="allowed"),
+                              coordinate_claimed=Mock(return_value=claimed), order_accounted=Mock(return_value=True)),
+        clock=lambda: now, _system_account=Mock(return_value="kite:TEST"), _orders=AsyncMock(return_value=[order]),
+        _observe=AsyncMock(), _sync=AsyncMock(), _history=AsyncMock(return_value=None),
+        _assert_send_session=AsyncMock(), cancel_and_account=AsyncMock(side_effect=cancel),
+        _db=AsyncMock(return_value=SimpleNamespace(detail="BROKER_REJECTED")), reduce=AsyncMock(side_effect=reduce),
+        alert=Mock(),
+    )
+    service = AccountCloseService(executor)
+    service.store = SimpleNamespace(child=Mock(return_value=dict(accounting_complete=True, filled_qty=10 if flat else 0,
+                                                                 state=close_status)),
+                                    unsettled=Mock(return_value=False), save=Mock(), session_factory=Mock())
+    service.store.child.side_effect = lambda *_: (
+        dict(accounting_complete=True, filled_qty=10 if flat else 0, state=close_status) if events else None
+    )
+    service._positions = AsyncMock(side_effect=lambda *_: {} if flat else {
+        coord: BrokerPosition("NSE", "ITC", 101, "MIS", 10, 10, 0)})
+    service._size_before_cancel = AsyncMock(return_value=Sizing("send", 1, "SELL", ""))
+
+    state = await service._drive_row(op, row, object(), AsyncMock(), False, "", None)
+
+    assert events == sequence
+    assert state == ("closed" if close_status == "closed" else "blocked")
+    assert op["progress"][_key(row)]["protection_path"] == ("cancel_first" if claimed else "close_first")

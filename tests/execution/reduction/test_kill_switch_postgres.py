@@ -99,7 +99,7 @@ async def test_kill_switch_closes_manual_and_attributed_quantity(context, monkey
 
 
 @pytest.mark.asyncio
-async def test_kill_switch_closes_short_before_stock_and_hedge_despite_job_failure(context, monkeypatch):
+async def test_kill_switch_waits_for_proven_job_stops_before_closing_the_account(context, monkeypatch):
     from backend.api.services.kill_switch import KillSwitchService
 
     closer = account_close(context)
@@ -113,10 +113,12 @@ async def test_kill_switch_closes_short_before_stock_and_hedge_despite_job_failu
     monkeypatch.setattr(KillSwitchService, "_jobs_stopped", lambda _: False)
     response = await start(context, monkeypatch, closer)
     failure.assert_called_once()
-    assert response["status"] == "blocked" and response["account_close"]["complete"]
+    # An unreadable job ledger is not proof the jobs stopped, so nothing is sold.
+    assert response["status"] == "blocked" and response["account_close"] is None
     assert response["jobs"][0]["outcome"] == "unreadable"
-    assert [order["tradingsymbol"] for order in context.kite.sent] == ["SHORT", "ITC", "HEDGE"]
-    assert all(row["quantity"] == 0 for row in net.values())
+    assert response["waiting_on_jobs"][0]["state"] == "unreadable"
+    assert context.kite.sent == []
+    assert [row["quantity"] for row in net.values()] == [-2, 2, 1]
 
 
 @pytest.mark.asyncio

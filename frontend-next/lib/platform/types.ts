@@ -137,10 +137,20 @@ export type AccountCloseStatus = AccountCloseAccepted & {
   gtt_warning: string;
 };
 
+export type KillSwitchJob = {
+  strategy_id: string;
+  job_id?: string | null;
+  outcome?: string;
+  state?: string;
+};
+
 export type KillSwitchStatus = {
   operation_id: string;
   status: string;
   live_state?: string;
+  jobs?: KillSwitchJob[];
+  waiting_on_jobs?: KillSwitchJob[];
+  lanes_closed?: Record<string, boolean> | null;
   account_close: (Partial<AccountCloseStatus> & {
     error?: string;
     remaining?: {

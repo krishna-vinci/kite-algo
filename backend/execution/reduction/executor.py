@@ -36,6 +36,7 @@ _WORKING_STATUSES = {
     "OPEN", "OPEN PENDING", "VALIDATION PENDING", "PUT ORDER REQ RECEIVED",
     "MODIFY PENDING", "MODIFY VALIDATION PENDING", "CANCEL PENDING", "TRIGGER PENDING", "AMO REQ RECEIVED",
 }
+PROTECTIVE_ORDER_TYPES = frozenset({"SL", "SL-M"})
 _RETRY_DELAYS = (1, 2, 4)
 _TRANSIENT_READS = {
     "POSITIONS_UNAVAILABLE", "HOLDINGS_UNAVAILABLE", "ORDER_BOOK_UNAVAILABLE", "KITE_SESSION_UNAVAILABLE",
@@ -451,6 +452,10 @@ class ReductionExecutor:
             if scope in {"other_reduction", "working"}:
                 raise admission.CoordinateWorking()
             parent_orders = is_account_close(op["authority_kind"]) and (op.get("parent_id") or "").startswith("ac_")
+            if parent_orders and working and row.get("order_type") in PROTECTIVE_ORDER_TYPES:
+                # Account close keeps a protective stop until the close has filled,
+                # then cancels it itself; the stop never waits on a close that failed.
+                continue
             if not working or not cancel or scope != "allowed" or parent_orders:
                 raise ReductionBlocked("BROKER_ORDER_WORKING")
             allowed_orders.append(row)
@@ -469,7 +474,7 @@ class ReductionExecutor:
         return bool(allowed_orders)
 
     async def cancel_and_account(self, op, kite, row, note_protection):
-        protective = row.get("order_type") in {"SL", "SL-M"}
+        protective = row.get("order_type") in PROTECTIVE_ORDER_TYPES
         if protective:
             await note_protection("requested")
         await self._cancel(op, kite, row)
@@ -574,7 +579,10 @@ class ReductionExecutor:
             await self.sleep(1)
         version = await self._publish(op) if op["strategy_id"] else None
         await self._db(self.store.account_round, op["op_id"], op["rounds_used"], version)
-        if current["receipt_kind"] == "partial" or any(child["terminal_status"] == "REJECTED" for child in children):
+        # A partial autoslice receipt is accounted like any partial close: the loop
+        # sizes the remainder and sends the next round under the round cap. Only a
+        # slice Kite actually rejected stops the close.
+        if any(child["terminal_status"] == "REJECTED" for child in children):
             return current, "blocked", "BROKER_REJECTED"
         return current, None, None
 

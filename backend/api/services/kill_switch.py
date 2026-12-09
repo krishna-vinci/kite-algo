@@ -11,11 +11,12 @@ from functools import partial
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import or_, select
 
 from backend.api.services.owner_actions import (
     LIVE_UNRESOLVED_STATES,
     OwnerActionRefusal,
+    _job_stop_view,
     owner_action_scope,
 )
 from backend.execution.reduction.executor import ReductionBlocked
@@ -525,6 +526,34 @@ class KillSwitchService:
                 )
         return outcomes
 
+    def _unproven_jobs(
+        self, known: Mapping[Any, Mapping[str, Any]], outcomes: Sequence[Mapping[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """Jobs whose stop is not PROVEN, by the rule Flatten uses.
+
+        A launched job is unproven until the supervisor confirms process cleanup;
+        an unreadable ledger or a failed stop request is unproven too. Every job
+        stopped by this operation, plus any job active right now, is re-read.
+        """
+        waiting = [
+            {"strategy_id": str(row.get("strategy_id") or ""), "job_id": row.get("job_id"),
+             "state": str(row.get("outcome"))}
+            for row in outcomes if not row.get("job_id") or row.get("outcome") == "failed"
+        ]
+        ids = {str(row["job_id"]) for row in known.values() if row.get("job_id")}
+        try:
+            with self.session_factory() as db:
+                rows = db.execute(select(StrategyJob).where(
+                    or_(StrategyJob.id.in_(ids), StrategyJob.status.in_(ACTIVE_JOB_STATUSES))
+                )).scalars().all()
+                views = [(str(getattr(job, "strategy_id", "") or ""), _job_stop_view(job)) for job in rows]
+        except Exception as exc:  # noqa: BLE001 - an unreadable ledger is unproven
+            return [{"strategy_id": "", "job_id": None, "state": "unreadable", "error": type(exc).__name__}]
+        seen = {row["job_id"] for row in waiting}
+        waiting.extend({"strategy_id": strategy_id, "job_id": view["job_id"], "state": view["state"]}
+                       for strategy_id, view in views if not view["proven_stopped"] and view["job_id"] not in seen)
+        return waiting
+
     def _progress(self, target: Mapping[str, Any]) -> Dict[str, Any]:
         """One target's CURRENT progress from its own flatten operation."""
         base = {
@@ -653,6 +682,8 @@ class KillSwitchService:
         statuses = {live_state, *(row["status"] for row in paper)}
         if saved.get("paper_coverage_unknown"):
             statuses.add(STATUS_BLOCKED)
+        if saved.get("waiting_on_jobs"):
+            statuses.add(STATUS_IN_PROGRESS)
         if not saved.get("completed") and not self._jobs_stopped():
             statuses.add(STATUS_BLOCKED if any(row["outcome"] in {"failed", "unreadable"}
                                                for row in saved.get("jobs", [])) else STATUS_IN_PROGRESS)
@@ -667,7 +698,8 @@ class KillSwitchService:
         return {
             "operation_id": header["operation_id"], "status": status, "idempotent": idempotent,
             "actor_id": header.get("actor_id"), "reason": header.get("reason", ""), "created_at": header.get("created_at"),
-            "strategies": progress, "jobs": saved.get("jobs", []), "lanes_closed": saved.get("lanes_closed"),
+            "strategies": progress, "jobs": saved.get("jobs", []),
+            "waiting_on_jobs": saved.get("waiting_on_jobs", []), "lanes_closed": saved.get("lanes_closed"),
             "live_state": saved.get("live_state", "active"), "ended_by_owner": saved.get("ended_by_owner"),
             "account_close": account_status or None,
         }
@@ -885,8 +917,17 @@ class KillSwitchService:
         except Exception as exc:
             logger.exception("Kill switch could not stop jobs")
             outcomes = [{"strategy_id": "", "outcome": "unreadable", "error": type(exc).__name__}]
+        jobs = {key: row for key, row in jobs.items() if row.get("job_id")}
         jobs.update({row.get("job_id") or row["strategy_id"]: row for row in outcomes})
         await asyncio.to_thread(self.store.checkpoint, operation, {"jobs": list(jobs.values())})
+        # The live close must not start until every job is proven stopped. Until
+        # then the operation waits in this named state; the recovery loop retries.
+        waiting = await asyncio.to_thread(self._unproven_jobs, jobs, outcomes)
+        await asyncio.to_thread(self.store.checkpoint, operation, {"waiting_on_jobs": waiting})
+        if waiting:
+            close = await asyncio.to_thread(self._live_status, operation)
+            reports = await asyncio.to_thread(self._target_progress, operation, close)
+            return await asyncio.to_thread(self._snapshot, operation, reports, idempotent=idempotent, close=close)
 
         try:
             close = await self._close_account(operation, recovering)
@@ -939,7 +980,15 @@ class KillSwitchService:
             if target["execution_environment"] == "paper":
                 key = f"{target['strategy_id']}:{target['account_id']}"
                 if key in attempted:
-                    reports.append(await asyncio.to_thread(self._progress, target))
+                    seen = await asyncio.to_thread(self._progress, target)
+                    # A crash between the checkpoint and the Flatten leaves the key
+                    # attempted with no operation, or one still running: resume it.
+                    if seen["operation_id"] and seen["status"] != STATUS_IN_PROGRESS:
+                        reports.append(seen)
+                        continue
+                    if not self._same_day(operation) or await asyncio.to_thread(self.store.owner_override, operation):
+                        break
+                    reports.append(await self._run(target, owner, reason))
                     continue
                 if not self._same_day(operation) or await asyncio.to_thread(self.store.owner_override, operation):
                     break

@@ -449,3 +449,63 @@ async def test_kill_switch_closes_manual_account_even_without_strategy_targets(s
     assert response.status_code == 200
     assert close.await_count == 1
     assert response.json()["account_close"]["operation_id"] == "ac_fake"
+
+
+@pytest.mark.asyncio
+async def test_kill_switch_does_not_close_until_every_job_is_proven_stopped(session_factory, monkeypatch):
+    """A launched job is unproven until the supervisor confirms cleanup, as Flatten requires."""
+    from datetime import datetime, timezone
+    from unittest.mock import AsyncMock
+
+    account = _FlatAccount()
+    close = AsyncMock(wraps=account.start_internal)
+    account.start_internal = close
+    async with _client(session_factory, monkeypatch, account_close_service=account) as client:
+        strategy_id = await _create(client, name="ks-unproven")
+        job_id = _seed_job(session_factory, strategy_id=strategy_id, status="running",
+                           handoff_at=datetime.now(timezone.utc))
+        first = await client.post(KILL_URL, json={"confirm": CONFIRM})
+        assert first.status_code == 200, first.text
+        body = first.json()
+        assert close.await_count == 0
+        assert body["status"] != "complete"
+        assert [row["job_id"] for row in body["waiting_on_jobs"]] == [job_id]
+
+        # The supervisor confirms the process is gone; the next pass may close.
+        with session_factory() as session:
+            session.execute(text("UPDATE strategy_jobs SET status = 'stopped', "
+                                 "process_cleanup_state = 'confirmed' WHERE id = :id"), {"id": job_id})
+            session.commit()
+        second = await client.post(KILL_URL, json={"confirm": CONFIRM})
+        assert second.status_code == 200, second.text
+    assert close.await_count == 1
+    assert second.json()["waiting_on_jobs"] == []
+
+
+@pytest.mark.asyncio
+async def test_kill_switch_resumes_a_paper_book_after_a_crash_before_its_flatten(session_factory, monkeypatch):
+    """A key checkpointed as attempted with no Flatten operation is run again, not skipped."""
+    from backend.api.services.kill_switch import KillSwitchService
+
+    pipeline = _PerBookPipeline(session_factory)
+    async with _client(session_factory, monkeypatch) as client:
+        await _seed_paper_strategy_with_exposure(client, session_factory, "ks-crash")
+    _seed_catalog(session_factory)
+    state = dict(owner_action_reduction_plan_builder=_canned_reduction_builder(),
+                 owner_action_reduction_pipeline=pipeline)
+
+    async def crash(self, target, owner, reason):
+        raise RuntimeError("process died after the checkpoint")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(KillSwitchService, "_run", crash)
+        async with _client(session_factory, monkeypatch, **state) as client:
+            with pytest.raises(RuntimeError, match="process died"):
+                await client.post(KILL_URL, json={"confirm": CONFIRM})
+    assert pipeline.executed == []
+
+    async with _client(session_factory, monkeypatch, **state) as client:
+        response = await client.post(KILL_URL, json={"confirm": CONFIRM})
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "complete", response.json()
+    assert len(pipeline.executed) == 1

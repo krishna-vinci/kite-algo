@@ -156,6 +156,17 @@ class KillSwitchJobOutcome(BaseModel):
     error: Optional[str] = None
 
 
+class KillSwitchWaitingJob(BaseModel):
+    """A hosted job whose stop is not yet proven; the live close waits for it."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    strategy_id: str = ""
+    job_id: Optional[str] = None
+    state: str
+    error: Optional[str] = None
+
+
 class KillSwitchResponse(BaseModel):
     """The kill-switch operation: identity, per-strategy progress, jobs and lanes."""
 
@@ -169,6 +180,7 @@ class KillSwitchResponse(BaseModel):
     created_at: Optional[str] = None
     strategies: List[KillSwitchStrategyProgress] = Field(default_factory=list)
     jobs: List[KillSwitchJobOutcome] = Field(default_factory=list)
+    waiting_on_jobs: List[KillSwitchWaitingJob] = Field(default_factory=list)
     lanes_closed: Optional[Dict[str, bool]] = None
     account_close: Optional[Dict[str, Any]] = None
     live_state: str = "active"

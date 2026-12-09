@@ -16,7 +16,7 @@ from backend.platform.settings import LIVE_LANE_KEYS, update_live_settings
 from backend.strategies.market_session import IST
 
 from .account_close_store import AccountCloseStore, linked_owner_override
-from .executor import ReductionBlocked, _WORKING_STATUSES
+from .executor import PROTECTIVE_ORDER_TYPES, ReductionBlocked, _WORKING_STATUSES
 from .metadata import MetadataMissing, SUPPORTED_EXCHANGES
 from .models import ReductionAuthority, ReductionTarget
 from .ordering import attributable_quantities, next_reduction_attempt, phase_of
@@ -616,7 +616,7 @@ class AccountCloseService:
         await self._save(op, {marker: True})
         self.executor.alert(key=f"account-close:{op['operation_id']}:{_key(row)}:{key}",
                             title=f"Account close for {row['tradingsymbol']}",
-                            message=f"{row['tradingsymbol']}: {explanation} Quantity left is "
+                            message=f"{row['tradingsymbol']} ({row['exchange']} {row['product']}): {explanation} Quantity left is "
                                     f"{left if left is not None else 'unverified'}. Check orders and positions in Kite.")
 
     async def _size_before_cancel(self, local, kite, broker, side, cap):
@@ -755,49 +755,79 @@ class AccountCloseService:
                 progress.pop("needs_settlement", None)
                 reason = "ROW_FAILED" if needs_settlement else "PHASE_TIMED_OUT"
                 return await finish("closed" if not left else "blocked", "POSITION_FLAT" if not left else reason, left)
-            for order_id, approved_order in approved.items():
-                if order_id in progress["cancelled"]:
-                    continue
-                if _holding_order(approved_order, initial) and not left:
-                    progress["holding_orders"] = sorted(set(progress.get("holding_orders", [])) | {order_id})
-                    await save()
-                    continue
-                actual = observed.get(order_id) or await self.executor._history(local, kite, order_id)
-                if actual is None:
-                    return await finish("working", "COORDINATE_WORKING", left)
-                if actual["status"] in TERMINAL_ORDER_STATUSES:
-                    await self._account_cancelled(local, kite, actual, progress, note_protection)
-                else:
-                    if _order(actual) != approved_order:
-                        return await finish("blocked", "UNAPPROVED_ORDER", left)
-                    await check_session()
-                    left = broker_quantity(await self._positions(kite))
-                    if left:
-                        if not initial:
-                            return await finish("blocked", "POSITIONS_CHANGED", left)
-                        sizing = await self._size_before_cancel(local, kite, left, side, max(0, abs(initial) - used))
-                        if sizing.outcome != "send":
-                            return await finish("blocked", sizing.outcome.upper(), left)
-                    elif actual.get("transaction_type") not in {"BUY", "SELL"}:
-                        return await finish("blocked", "POSITIONS_CHANGED", left)
-                    elif _holding_order(actual, left):
+            async def cancel_approved(defer_protection):
+                # A protective stop stays while the position is open: the close goes
+                # first and the stop is cancelled only once the position is flat.
+                nonlocal left
+
+                async def guard():
+                    # Cancelling a stop on a flat position must still run after the
+                    # phase window; only the operation lock is required then.
+                    await (check_session() if defer_protection else verify_lock())
+
+                book = observed if defer_protection else {
+                    order["order_id"]: order for order in await self.executor._orders(kite)
+                    if _coordinate(order) == coordinate
+                }
+                for order_id, approved_order in approved.items():
+                    if order_id in progress["cancelled"]:
+                        continue
+                    if _holding_order(approved_order, initial) and not left:
                         progress["holding_orders"] = sorted(set(progress.get("holding_orders", [])) | {order_id})
                         await save()
                         continue
-                    fresh = {order["order_id"]: order for order in await self.executor._orders(kite)}.get(order_id)
-                    if fresh is None or _order(fresh) != approved_order:
+                    actual = book.get(order_id) or await self.executor._history(local, kite, order_id)
+                    if actual is None:
                         return await finish("working", "COORDINATE_WORKING", left)
-                    await check_session()
-                    scope = await asyncio.to_thread(self.executor.store.order_cancel_scope, local, actual,
-                                                    preparing_cancel=True)
-                    if scope != "allowed":
-                        return await finish("working", "COORDINATE_WORKING", left)
-                    progress["cancelling"] = order_id
+                    if actual["status"] in TERMINAL_ORDER_STATUSES:
+                        await self._account_cancelled(local, kite, actual, progress, note_protection)
+                    else:
+                        if _order(actual) != approved_order:
+                            return await finish("blocked", "UNAPPROVED_ORDER", left)
+                        await guard()
+                        left = broker_quantity(await self._positions(kite))
+                        if left and initial and defer_protection and actual.get("order_type") in PROTECTIVE_ORDER_TYPES:
+                            # An open platform claim fences the close, so such a stop is
+                            # cancelled first as before; an unclaimed stop stays until flat.
+                            if await asyncio.to_thread(self.executor.store.coordinate_claimed, local):
+                                progress["protection_path"] = "cancel_first"
+                            else:
+                                progress["protection_path"] = "close_first"
+                                progress["protection_deferred"] = sorted(
+                                    {*progress.get("protection_deferred", []), order_id})
+                                await save()
+                                continue
+                        if left:
+                            if not initial:
+                                return await finish("blocked", "POSITIONS_CHANGED", left)
+                            sizing = await self._size_before_cancel(local, kite, left, side, max(0, abs(initial) - used))
+                            if sizing.outcome != "send":
+                                return await finish("blocked", sizing.outcome.upper(), left)
+                        elif actual.get("transaction_type") not in {"BUY", "SELL"}:
+                            return await finish("blocked", "POSITIONS_CHANGED", left)
+                        elif _holding_order(actual, left):
+                            progress["holding_orders"] = sorted(set(progress.get("holding_orders", [])) | {order_id})
+                            await save()
+                            continue
+                        fresh = {order["order_id"]: order for order in await self.executor._orders(kite)}.get(order_id)
+                        if fresh is None or _order(fresh) != approved_order:
+                            return await finish("working", "COORDINATE_WORKING", left)
+                        await guard()
+                        scope = await asyncio.to_thread(self.executor.store.order_cancel_scope, local, actual,
+                                                        preparing_cancel=True)
+                        if scope != "allowed":
+                            return await finish("working", "COORDINATE_WORKING", left)
+                        progress["cancelling"] = order_id
+                        await save()
+                        await self.executor.cancel_and_account(local, kite, actual, note_protection)
+                    progress["cancelled"] = [*progress["cancelled"], order_id]
+                    progress.pop("cancelling", None)
                     await save()
-                    await self.executor.cancel_and_account(local, kite, actual, note_protection)
-                progress["cancelled"] = [*progress["cancelled"], order_id]
-                progress.pop("cancelling", None)
-                await save()
+                return None
+
+            early = await cancel_approved(True)
+            if early:
+                return early
 
             if not initial:
                 left = broker_quantity(await self._positions(kite))
@@ -813,6 +843,9 @@ class AccountCloseService:
                     continue
                 left = broker_quantity(await self._positions(kite))
                 if not left:
+                    early = await cancel_approved(False)
+                    if early:
+                        return early
                     return await finish("closed" if used else "noop", "POSITION_FLAT", 0)
                 if left * initial < 0:
                     return await finish("blocked", "POSITIONS_CHANGED", left)
@@ -846,6 +879,10 @@ class AccountCloseService:
                     left = broker_quantity(await self._positions(kite))
                     return await finish("exhausted" if result.status == "exhausted" else "blocked", result.detail, left)
             left = broker_quantity(await self._positions(kite))
+            if not left:
+                early = await cancel_approved(False)
+                if early:
+                    return early
             return await finish("blocked" if left else "closed", "POSITIONS_CHANGED" if left else "POSITION_FLAT", left)
         except CoordinateWorking:
             return await finish("working", "COORDINATE_WORKING", left)
@@ -862,7 +899,7 @@ class AccountCloseService:
 
     async def _account_cancelled(self, local, kite, order, progress, note_protection):
         if (progress.get("cancelling") == order["order_id"] and order["status"] == "CANCELLED"
-                and order.get("order_type") in {"SL", "SL-M"}):
+                and order.get("order_type") in PROTECTIVE_ORDER_TYPES):
             await note_protection("cancelled")
         await self.executor._observe(local, [order])
         await self.executor._sync(local, kite, [order["order_id"]])

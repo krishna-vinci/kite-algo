@@ -46,6 +46,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from backend.api.routers.strategies import require_strategy_owner
 from backend.api.schemas.platform import (
     KillSwitchJobOutcome,
+    KillSwitchWaitingJob,
     KillSwitchRequest,
     KillSwitchResponse,
     KillSwitchStrategyProgress,
@@ -502,6 +503,7 @@ def _kill_switch_body(result: Any) -> KillSwitchResponse:
             for row in (result.get("strategies") or [])
         ],
         jobs=[KillSwitchJobOutcome(**row) for row in (result.get("jobs") or [])],
+        waiting_on_jobs=[KillSwitchWaitingJob(**row) for row in (result.get("waiting_on_jobs") or [])],
         lanes_closed=result.get("lanes_closed"),
         account_close=result.get("account_close"),
         live_state=result.get("live_state", "active"),

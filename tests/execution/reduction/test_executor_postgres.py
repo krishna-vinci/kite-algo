@@ -250,6 +250,33 @@ async def test_broker_refusals(context, monkeypatch, reason):
 
 
 @pytest.mark.asyncio
+async def test_partial_autoslice_receipt_sends_the_remainder_next_round(context, monkeypatch):
+    from dataclasses import replace
+
+    kite = context.kite
+    kite.exchange = "NFO"
+    calls = []
+
+    def autoslice(route, *, url_args, params):
+        calls.append(params["quantity"])
+        if len(calls) == 1:
+            # One slice is accepted and filled; Kite refuses the other.
+            child = kite._send({**params, "quantity": 5}, "PARENT")
+            refused = {"error": {"code": 400, "error_type": "InputException", "message": "refused", "data": None}}
+            return {"order_id": "PARENT", "children": [{"order_id": child}, refused]}
+        child = kite._send(params, "PARENT-2")
+        return {"order_id": "PARENT-2", "children": [{"order_id": child}]}
+
+    monkeypatch.setattr(kite, "_post", autoslice, raising=False)
+    result = await make_executor(context).reduce(replace(context.target, exchange="NFO"), context.authority)
+
+    assert result.status == "closed", result
+    assert calls == [10, 5]
+    with context.factory() as db:
+        assert db.execute(text("SELECT rounds_used, filled_qty FROM reduction_operations")).one() == (2, 10)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("visible_at", [4, 100])
 async def test_lost_response_adopts_by_tag_only(context, monkeypatch, visible_at):
     kite = context.kite
@@ -906,7 +933,7 @@ async def test_account_close_persists_approved_stop_and_closes_lanes_before_canc
 
 
 @pytest.mark.asyncio
-async def test_account_close_leaves_stop_when_closed_and_alerts_if_send_fails_after_cancel(context, monkeypatch):
+async def test_account_close_keeps_stop_when_closed_or_when_the_close_is_rejected(context, monkeypatch):
     from kiteconnect.exceptions import InputException
 
     closer = account_close(context, market_session=lambda *_: {"open": False})
@@ -922,9 +949,10 @@ async def test_account_close_leaves_stop_when_closed_and_alerts_if_send_fails_af
     closer.executor.market_session = lambda *_: {"open": True}
     monkeypatch.setattr(kite, "place_order", Mock(side_effect=InputException("margin blocked", code=400)))
     result = await closer.start("owner", preview["confirm_token"], "Retry close")
-    assert not result["complete"] and kite.cancelled == ["STOP"]
-    assert any("stop-loss was cancelled and the position is open without it" in call.kwargs["message"].lower()
-               for call in context.alert.call_args_list)
+    assert not result["complete"] and result["rows"][0]["quantity_left"] == 10
+    # The close was tried first and rejected, so the stop was never cancelled.
+    assert kite.cancelled == []
+    assert not any("cancelled" in call.kwargs["message"].lower() for call in context.alert.call_args_list)
 
 
 @pytest.mark.asyncio
