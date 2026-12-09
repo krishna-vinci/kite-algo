@@ -3242,6 +3242,14 @@ def test_live_interval_mis_standing_protection(pg, live_env, mis_kite, fake_kite
     for module in (repository, scheduling, hosted_lifecycle, worker_shared):
         monkeypatch.setattr(module, "_utcnow", lambda: env.session().astimezone(timezone.utc))
     monkeypatch.setattr(hosted_attempt, "_now", lambda: env.session().astimezone(timezone.utc))
+    from backend.strategies import live_authority
+
+    real_derive = live_authority.derive_live_authority
+    monkeypatch.setattr(
+        live_authority, "derive_live_authority",
+        lambda factory, *, plan, now=None: real_derive(
+            factory, plan=plan, now=now or env.session().astimezone(timezone.utc)),
+    )
     monkeypatch.setattr(market_session, "_CALENDAR_DAYS", {})
     monkeypatch.setattr("backend.app.database.get_db_connection", pg["engine"].raw_connection)
     row = "SPECIAL,09:25,09:40" if early else "SPECIAL,18:00,18:40" if late else "REGULAR,09:15,15:30"
@@ -3297,6 +3305,7 @@ def test_live_interval_mis_standing_protection(pg, live_env, mis_kite, fake_kite
     )
     requests = ExecutionRequestService(
         env.factory, pipeline=PlanExecutionPipeline(env.factory, live_executor_factory=lambda: env.executor),
+        clock=lambda: env.session().astimezone(timezone.utc),
     )
     worker = env.app.state.algo_worker_repository
     request = SimpleNamespace(app=env.app, headers={})
