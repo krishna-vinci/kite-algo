@@ -319,10 +319,15 @@ def trade_results(fills: Iterable[daily_loss.FillFact]) -> Dict[str, Any]:
     average: Dict[tuple, float] = defaultdict(float)
     realized = 0.0
     count = 0
-    for fill in sorted(fills, key=lambda item: (item.effective_at, item.order_id)):
-        count += 1
+    for fill in sorted(fills, key=lambda item: (item.effective_at, not item.quantity_adjustment, item.order_id)):
         key = (fill.instrument_token, fill.product)
         held, delta = quantity[key], fill.signed_quantity
+        if fill.quantity_adjustment:
+            if held > 0:
+                average[key] = daily_loss.adjusted_average(held, average[key], delta)
+                quantity[key] = held + delta
+            continue
+        count += 1
         if held == 0 or (held > 0) == (delta > 0):
             total = abs(held) + abs(delta)
             average[key] = (abs(held) * average[key] + abs(delta) * fill.price) / total if total else 0.0
@@ -352,7 +357,9 @@ def strategy_fills(session_factory: Callable[[], Any], strategy: Any) -> List[da
         if environment != "live":
             return daily_loss._paper_fills(session, account_scope=account, bound_run_ids=runs)
         orders, _anomalies = store.resolve_owned_orders(account_id=account, db=session)
-        return daily_loss._live_fills(session, account_id=account, bound_run_ids=runs, owned_orders=orders)
+        return daily_loss._live_fills(
+            session, account_id=account, bound_run_ids=runs, owned_orders=orders, strategy_id=str(strategy.id)
+        )
 
 
 def _results_or_none(session_factory: Callable[[], Any], strategy: Any) -> Optional[Dict[str, Any]]:

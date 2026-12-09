@@ -9,6 +9,7 @@ from backend.broker_api.core.timestamps import IST
 from backend.journaling.repositories.shared import JournalBaseRepository
 from backend.journaling.v2.episodes import classify_position_effect
 from backend.strategies.attribution import SqlAttributionStore
+from backend.strategies.corporate_actions import adjustments
 
 
 class JournalEpisodeRepository(JournalBaseRepository):
@@ -85,12 +86,25 @@ class JournalEpisodeRepository(JournalBaseRepository):
                 key = (row["environment_id"], book, row["instrument_token"], row["product"], day)
                 books[key].append(row)
 
+            changes = defaultdict(list)
+            for action in adjustments(db):
+                change = action["detail"]
+                key = (action["account_id"], action["strategy_id"], change["instrument_token"], "CNC")
+                changes[key].append((datetime.fromisoformat(change["effective_at"]), change["quantity_delta"]))
             used_episodes = set()
             moved_episodes = {}
-            for (_, book, *_), fills in books.items():
+            for (_, book, token, product, _), fills in books.items():
+                key = (fills[0]["account"], book[1], token, product)
+                book_changes = changes.get(key, ()) if fills[0]["mode"] == "live" and book[0] == "strategy" else ()
+                pending = iter(sorted(book_changes))
+                change = next(pending, None)
                 quantity = 0
                 episode = []
                 for fill in fills:
+                    while change and change[0] <= fill["fill_timestamp"]:
+                        if quantity > 0:
+                            quantity += change[1]
+                        change = next(pending, None)
                     effect = classify_position_effect(
                         previous_qty=quantity, side=fill["side"], quantity=fill["quantity"]
                     )
@@ -101,7 +115,9 @@ class JournalEpisodeRepository(JournalBaseRepository):
                         episode = []
                 # The owner's own open holdings stay where they are: Kite shows those.
                 if episode and book[0] == "strategy":
-                    self._repair_episode(db, episode, used_episodes, moved_episodes)
+                    if quantity > 0 and change:
+                        quantity += change[1] + sum(delta for _, delta in pending)
+                    self._repair_episode(db, episode, used_episodes, moved_episodes, final_quantity=quantity)
 
             for old_id, new_id in moved_episodes.items():
                 db.execute(text("""
@@ -114,9 +130,11 @@ class JournalEpisodeRepository(JournalBaseRepository):
                 """), {"old_id": old_id, "new_id": new_id})
 
     @staticmethod
-    def _repair_episode(db, fills, used_episodes, moved_episodes) -> None:
+    def _repair_episode(db, fills, used_episodes, moved_episodes, *, final_quantity=None) -> None:
         opening = fills[0][0]
         last_fill, _, quantity = fills[-1]
+        if final_quantity is not None:
+            quantity = final_quantity
         opened_at = opening["fill_timestamp"]
         closed_at = last_fill["fill_timestamp"] if quantity == 0 else None
         status = "closed" if closed_at else "open"

@@ -68,7 +68,7 @@ plans.
 | mcp-go | `compose.mcp-go.yml:8-34` (profile `mcp`) | Go MCP adapter, 73 tools | 18789:8788 |
 
 - **Migrations.** `alembic upgrade head` runs before uvicorn (`compose.yml:123`, `Dockerfile:42`). The repository head
-  is `20261209_000063` (Kite fill timestamps), following `20261209_000062` (instrument catalog compaction).
+  is `20261209_000064` (delivery holding observations), following `20261209_000063` (Kite fill timestamps).
   Reading an admission policy leaves the stored limits and grant records intact.
   - **PARTIAL:** lifespan startup also executes `backend/schema.sql` (`backend/app/bootstrap.py:48-61,296`,
     `backend/app/database.py:26-33`). There are two schema paths.
@@ -671,6 +671,18 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   (`attribution_models.py:211-226`). It is **not per run** and carries **no P&L**.
 - **Account truth.** Account ingestion records trade facts. Manual residuals derive from unlinked
   fills and audited adjustments (`backend/strategies/account_truth.py`).
+- **Live CNC splits and bonuses.** Account ingestion and the order preflight compare Kite's settled and T1
+  share total with the saved reading. A clean increase with an inverse change in Kite's average cost and
+  insufficient trade evidence opens a case for each strategy holding the share. The case blocks new buy and
+  sell proposals and writer sends with `CORPORATE_ACTION_SUSPECTED`. The owner can list cases at
+  `GET /api/platform/corporate-actions` and POST `/{id}/confirm` with a `new:old` ratio or `/{id}/dismiss`.
+  Confirmation waits for open orders and replays a durable quantity adjustment. It rounds down to whole shares,
+  retains the full cost basis, and records the discarded fraction without booking cash. Daily loss and journal
+  episodes replay the adjustment alongside fills. The holdings close price has no exchange-adjusted comparison
+  or dated adjustment marker, so a price drop before the demat credit by itself cannot open a case
+  (`backend/strategies/corporate_actions.py`, `backend/broker_api/account/portfolio_snapshot.py`,
+  `backend/broker_api/orders/service.py`, `backend/strategies/daily_loss.py`,
+  `backend/journaling/repositories/episodes.py`).
 - **Execution attribution** preserves the run-provided strategy name and family when merging
   order metadata (`backend/algo_runtime/execution_attribution.py`).
 - **Per-run P&L** exists only for paper display (`paper_runtime/run_state.py`).

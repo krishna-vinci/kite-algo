@@ -37,6 +37,7 @@ from __future__ import annotations
 import os
 from datetime import datetime, timezone
 from typing import Any, Literal
+from uuid import UUID
 
 from pydantic import BaseModel
 
@@ -88,12 +89,18 @@ from backend.platform.status import (
     platform_account_scope,
     platform_status_view,
 )
+from backend.strategies import corporate_actions
 from backend.strategies.execution_requests import ExecutionRequestService
 from backend.strategies.live_settings import hosted_live_enabled
 
 router = APIRouter(tags=["Platform control plane (operator)"])
 
 __all__ = ["router"]
+
+
+class CorporateActionConfirmation(BaseModel):
+    ratio: str
+
 
 #: The cross-strategy approvals inbox. Deliberately a LITERAL path under
 #: ``/strategies``: it is registered before the hosted-strategy router (see
@@ -150,6 +157,37 @@ def get_live_settings(
 ):
     """The lane policy in force right now, and where it came from."""
     return _settings_response(session_factory=session_factory)
+
+
+@router.get("/platform/corporate-actions")
+def list_corporate_actions(
+    owner: str = Depends(require_strategy_owner),
+    session_factory: Any = Depends(_platform_db),
+):
+    return {"cases": corporate_actions.list_open(session_factory, owner)}
+
+
+@router.post("/platform/corporate-actions/{case_id}/confirm")
+def confirm_corporate_action(
+    request: Request,
+    case_id: UUID,
+    payload: CorporateActionConfirmation,
+    owner: str = Depends(require_strategy_owner),
+    session_factory: Any = Depends(_platform_db),
+):
+    enforce_same_origin(request)
+    return corporate_actions.resolve(session_factory, owner, case_id, payload.ratio)
+
+
+@router.post("/platform/corporate-actions/{case_id}/dismiss")
+def dismiss_corporate_action(
+    request: Request,
+    case_id: UUID,
+    owner: str = Depends(require_strategy_owner),
+    session_factory: Any = Depends(_platform_db),
+):
+    enforce_same_origin(request)
+    return corporate_actions.resolve(session_factory, owner, case_id)
 
 
 @router.put("/platform/live-settings", response_model=PlatformLiveSettingsResponse)

@@ -2329,6 +2329,7 @@ class LivePlanAdapter:
             opens_or_grows_exposure(remaining, current)
             or (side == "BUY" and remaining > target)
             or (side == "SELL" and remaining < target)
+            or (side == "SELL" and leg.get("product") == "CNC" and target == 0 and remaining != 0)
         ):
             action = "sell" if side == "SELL" else "buy"
             raise OrderNotSent(409, f"The strategy no longer owns enough units for this {action}")
@@ -2567,7 +2568,9 @@ class LivePlanAdapter:
                 if not_sent:
                     refusal["not_sent"] = True
                     refusal["message"] = exc.detail
-                    if immediate_mis:
+                    from .corporate_actions import REASON
+
+                    if immediate_mis or exc.detail == REASON:
                         refusal["refusal_code"] = exc.detail.get("code") if isinstance(exc.detail, dict) else exc.detail
                 self.barrier.record_work_event_once(
                     account_id=account_id,
