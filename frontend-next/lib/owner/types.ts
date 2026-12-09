@@ -130,6 +130,8 @@ export type StrategyOverview = {
     paused: boolean;
     kind: string;
     at_time: string;
+    window_end?: string | null;
+    interval_minutes?: number | null;
     next_run_at: string | null;
     last_occurrence: { due_at: string | null; status: string; skip_reason: string | null } | null;
   } | null;

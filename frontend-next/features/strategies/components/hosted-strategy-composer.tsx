@@ -69,6 +69,7 @@ import {
   TIMEZONES,
   WEEKDAYS,
 } from "@/features/strategies/components/hosted-schedule-panel";
+import { IntervalFields, intervalPayload, intervalProblem } from "@/features/strategies/components/interval-fields";
 import { hostedKeys } from "@/features/strategies/hooks/keys";
 import {
   useHostedOptions,
@@ -129,6 +130,8 @@ type RunStyle = "now" | "schedule" | "session";
 type ScheduleDraft = {
   scheduleKind: ScheduleKind;
   atTime: string;
+  windowEnd: string;
+  intervalMinutes: string;
   weekday: number;
   dayOfMonth: number;
   calendarDates: string;
@@ -138,6 +141,8 @@ type ScheduleDraft = {
 const DEFAULT_SCHEDULE_DRAFT: ScheduleDraft = {
   scheduleKind: "daily",
   atTime: "09:30",
+  windowEnd: "15:10",
+  intervalMinutes: "5",
   weekday: 1,
   dayOfMonth: 1,
   calendarDates: "",
@@ -472,6 +477,11 @@ export function HostedStrategyComposer() {
       if (!knownTimezone(scheduleDraft.timezone)) {
         return `"${scheduleDraft.timezone}" is not a timezone this browser knows.`;
       }
+      if (scheduleDraft.scheduleKind === "interval") {
+        const problem = intervalProblem(scheduleDraft);
+        if (problem) return problem;
+        if (jobKind !== "finite") return "A strategy that runs every few minutes must finish each run by itself.";
+      }
       if (
         scheduleDraft.scheduleKind === "calendar" &&
         scheduleDraft.calendarDates.split(",").map((entry) => entry.trim()).filter(Boolean).length === 0
@@ -794,6 +804,9 @@ export function HostedStrategyComposer() {
                   .filter(Boolean)
               : null,
           timezone: scheduleDraft.timezone,
+          ...(runStyle === "schedule" && scheduleDraft.scheduleKind === "interval"
+            ? { ...intervalPayload(scheduleDraft), timezone: "Asia/Kolkata" }
+            : {}),
           start_offset_min: runStyle === "session" ? 0 : null,
           stop_offset_min: runStyle === "session" ? 5 : null,
           enabled: true,
@@ -1187,20 +1200,29 @@ export function HostedStrategyComposer() {
                     <SelectItem value="weekly">Every week</SelectItem>
                     <SelectItem value="monthly">Every month</SelectItem>
                     <SelectItem value="calendar">On chosen dates</SelectItem>
+                    <SelectItem value="interval">Every few minutes</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
-              <div className="grid gap-1.5">
-                <Label htmlFor="composer-schedule-time">Time</Label>
-                <Input
-                  id="composer-schedule-time"
-                  type="time"
-                  value={scheduleDraft.atTime}
-                  onChange={(event) =>
-                    setScheduleDraft((current) => ({ ...current, atTime: event.target.value }))
-                  }
+              {scheduleDraft.scheduleKind === "interval" ? (
+                <IntervalFields
+                  idPrefix="composer-interval"
+                  draft={scheduleDraft}
+                  onChange={(change) => setScheduleDraft((current) => ({ ...current, ...change }))}
                 />
-              </div>
+              ) : (
+                <div className="grid gap-1.5">
+                  <Label htmlFor="composer-schedule-time">Time</Label>
+                  <Input
+                    id="composer-schedule-time"
+                    type="time"
+                    value={scheduleDraft.atTime}
+                    onChange={(event) =>
+                      setScheduleDraft((current) => ({ ...current, atTime: event.target.value }))
+                    }
+                  />
+                </div>
+              )}
               {scheduleDraft.scheduleKind === "weekly" ? (
                 <div className="grid gap-1.5">
                   <Label htmlFor="composer-schedule-weekday">Weekday</Label>

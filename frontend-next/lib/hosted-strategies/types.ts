@@ -460,7 +460,7 @@ export type ExecutionRequestDecisionResponse = {
 // Phase 4: schedules (operator create/edit/disable)
 // ---------------------------------------------------------------------------
 
-export type ScheduleKind = "daily" | "weekly" | "monthly" | "calendar" | "market_session";
+export type ScheduleKind = "daily" | "weekly" | "monthly" | "calendar" | "market_session" | "interval";
 
 export type HostedScheduleOccurrence = {
   occurrence_key: string;
@@ -487,7 +487,9 @@ export type HostedSchedule = {
   day_of_month: number | null;
   calendar_dates: string[];
   timezone: string;
+  /** Only on an `interval` schedule: the last time of day it may start. */
   window_end: string | null;
+  interval_minutes?: number | null;
   squareoff_at: string | null;
   /** Only on a `market_session` schedule: minutes after open it starts (default 0). */
   start_offset_min: number | null;
@@ -519,6 +521,7 @@ export type HostedSchedulePayload = {
   calendar_dates?: string[] | null;
   timezone: string;
   window_end?: string | null;
+  interval_minutes?: number | null;
   squareoff_at?: string | null;
   /** Only for `schedule_kind: "market_session"`; ignored otherwise. */
   start_offset_min?: number | null;

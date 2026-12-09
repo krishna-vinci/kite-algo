@@ -58,6 +58,8 @@ const SKIP_REASONS: Record<string, string> = {
 
 /** A market holiday is not a problem. Anything else that skipped a run is. */
 export function missedRun(strategy: StrategyOverview): string | null {
+  // The next run is minutes away, and the server alerts after three problems in a row.
+  if (strategy.schedule?.kind === "interval") return null;
   const last = strategy.schedule?.last_occurrence;
   if (!last?.due_at || !["skipped", "expired"].includes(last.status)) return null;
   const reason = last.skip_reason ?? "";

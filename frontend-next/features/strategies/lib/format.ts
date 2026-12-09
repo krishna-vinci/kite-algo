@@ -256,6 +256,7 @@ export const SCHEDULE_KIND_LABELS: Record<string, string> = {
   weekly: "Every week",
   monthly: "Every month",
   calendar: "On chosen dates",
+  interval: "Every few minutes",
   market_session: "All day, while the market is open",
 };
 
@@ -281,6 +282,8 @@ export function scheduleCadenceLabel(schedule: {
   timezone: string;
   start_offset_min?: number | null;
   stop_offset_min?: number | null;
+  window_end?: string | null;
+  interval_minutes?: number | null;
 }): string {
   const zone = schedule.timezone === "Asia/Kolkata" ? "" : ` ${schedule.timezone}`;
   const time = `${schedule.at_time}${zone}`;
@@ -298,6 +301,10 @@ export function scheduleCadenceLabel(schedule: {
       );
       const more = dates.length > shown.length ? ` and ${dates.length - shown.length} more days` : "";
       return dates.length > 0 ? `On ${shown.join(", ")}${more} at ${time}` : `On chosen dates at ${time}`;
+    }
+    case "interval": {
+      const minutes = schedule.interval_minutes ?? 1;
+      return `Every ${minutes === 1 ? "minute" : `${minutes} minutes`} from ${schedule.at_time} to ${schedule.window_end} on market days`;
     }
     case "market_session": {
       const start = schedule.start_offset_min ?? 0;

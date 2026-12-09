@@ -41,6 +41,7 @@ import {
   schedulePolicyCopy,
 } from "@/features/strategies/lib/format";
 import { HostedParamInputs, useHostedParamValues } from "@/features/strategies/components/hosted-params-editor";
+import { IntervalFields, intervalPayload, intervalProblem } from "@/features/strategies/components/interval-fields";
 import { environmentLabel, supportedExecutionModes } from "@/features/strategies/lib/modes";
 import { clockTime, dayAndTime, dayName, sentenceCase } from "@/lib/format";
 import { useNow } from "@/lib/owner/queries";
@@ -49,6 +50,7 @@ import type {
   HostedStrategy,
   HostedStrategyOptions,
   HostedVersion,
+  ScheduleKind,
 } from "@/lib/hosted-strategies/types";
 
 /** Reused by the composer's inline "On a schedule" run style. */
@@ -66,8 +68,10 @@ type ScheduleForm = {
   versionId: string;
   environment: string;
   jobKind: string;
-  scheduleKind: "daily" | "weekly" | "monthly" | "calendar" | "market_session";
+  scheduleKind: ScheduleKind;
   atTime: string;
+  windowEnd: string;
+  intervalMinutes: string;
   weekday: number;
   dayOfMonth: number;
   calendarDates: string;
@@ -87,6 +91,8 @@ function formFromSchedule(
     jobKind: schedule?.job_kind ?? "finite",
     scheduleKind: (schedule?.schedule_kind as ScheduleForm["scheduleKind"]) ?? "daily",
     atTime: schedule?.at_time ?? "09:30",
+    windowEnd: schedule?.window_end ?? "15:10",
+    intervalMinutes: String(schedule?.interval_minutes ?? 5),
     weekday: schedule?.weekday ?? 1,
     dayOfMonth: schedule?.day_of_month ?? 1,
     calendarDates: (schedule?.calendar_dates ?? []).join(", "),
@@ -182,6 +188,12 @@ export function HostedSchedulePanel({
       toast.error(`"${form.timezone}" is not a timezone this browser knows.`);
       return;
     }
+    const interval = form.scheduleKind === "interval";
+    const problem = interval ? intervalProblem(form) : null;
+    if (problem) {
+      toast.error(problem);
+      return;
+    }
     if (!paramValues.valid) {
       toast.error(Object.values(paramValues.errors)[0] ?? "Check the settings.");
       return;
@@ -190,7 +202,7 @@ export function HostedSchedulePanel({
       await saveSchedule.mutateAsync({
         version_id: selectedVersion.version_id,
         execution_mode: form.environment,
-        job_kind: form.jobKind,
+        job_kind: interval ? "finite" : form.jobKind,
         params: paramValues.value,
         schedule_kind: form.scheduleKind,
         at_time: form.atTime,
@@ -203,7 +215,8 @@ export function HostedSchedulePanel({
                 .map((entry) => entry.trim())
                 .filter(Boolean)
             : null,
-        timezone: form.timezone,
+        timezone: interval ? "Asia/Kolkata" : form.timezone,
+        ...(interval ? intervalPayload(form) : {}),
         start_offset_min: form.scheduleKind === "market_session" ? form.startOffsetMin : null,
         stop_offset_min: form.scheduleKind === "market_session" ? form.stopOffsetMin : null,
         enabled: form.enabled,
@@ -360,7 +373,7 @@ export function HostedSchedulePanel({
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  {(["daily", "weekly", "monthly", "calendar", "market_session"] as const).map((kind) => (
+                  {(["daily", "weekly", "monthly", "calendar", "interval", "market_session"] as const).map((kind) => (
                     <SelectItem key={kind} value={kind}>
                       {scheduleKindLabel(kind)}
                     </SelectItem>
@@ -368,7 +381,14 @@ export function HostedSchedulePanel({
                 </SelectContent>
               </Select>
             </div>
-            {form.scheduleKind !== "market_session" ? (
+            {form.scheduleKind === "interval" ? (
+              <IntervalFields
+                idPrefix="schedule-interval"
+                draft={form}
+                onChange={(change) => setForm((current) => ({ ...current, ...change }))}
+              />
+            ) : null}
+            {form.scheduleKind !== "market_session" && form.scheduleKind !== "interval" ? (
               <div className="grid gap-1.5">
                 <Label htmlFor="schedule-time">Time (24-hour, like 09:30)</Label>
                 <Input

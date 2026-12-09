@@ -107,3 +107,21 @@ it("merges today's runs and orders, newest first", () => {
   expect(title).toBe("Today");
   expect(items.map((item) => item.text)).toEqual(["Bought 3 NIFTYBEES at ₹297.33", "Done: holding 0"]);
 });
+
+test("a strategy that repeats itself every few minutes is listed once", () => {
+  const run = { ...strategyOverview().last_run!, strategy_name: "Every 5 minutes" };
+  const at = (minutes: number) => new Date(Date.parse(run.started_at as string) - minutes * 60_000).toISOString();
+  const { items } = buildActivity({
+    overview: {
+      strategies: [],
+      recent_runs: [
+        { ...run, job_id: "older", started_at: at(10) },
+        { ...run, job_id: "newest", started_at: at(0) },
+        { ...run, job_id: "middle", started_at: at(5) },
+      ],
+    },
+    portfolio: undefined,
+    now: NOW,
+  });
+  expect(items.map((item) => item.key)).toEqual(["newest"]);
+});

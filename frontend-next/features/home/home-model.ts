@@ -127,8 +127,15 @@ export function buildActivity({
   portfolio: Portfolio | undefined;
   now: Date;
 }): { title: string; items: ActivityItem[] } {
-  const runs: ActivityItem[] = (overview?.recent_runs ?? [])
+  // A strategy that runs every few minutes and says the same thing is shown once, at its latest time.
+  const said = new Set<string>();
+  const runs: ActivityItem[] = [...(overview?.recent_runs ?? [])]
     .filter((run) => run.started_at)
+    .sort((a, b) => Date.parse(b.started_at as string) - Date.parse(a.started_at as string))
+    .filter((run) => {
+      const key = JSON.stringify([run.strategy_id, isSameDay(run.started_at, now), runCrashed(run), runMessage(run.last_line)]);
+      return said.has(key) ? false : Boolean(said.add(key));
+    })
     .map((run) => {
       const message = runMessage(run.last_line);
       const problem = runCrashed(run);
