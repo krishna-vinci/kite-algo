@@ -36,7 +36,6 @@ from backend.strategies.attribution_models import (
     StrategyPlanExecutionEvent,
     StrategyPlanOptionRun,
     StrategyPositionProjection,
-    StrategyProposal,
     StrategyProjectionState,
     StrategyRunBinding,
 )
@@ -574,23 +573,15 @@ class OwnedWorkSnapshotService:
     ) -> List[StrategyPlan]:
         if not run_ids:
             return []
-        proposal_ids = [
-            str(value)
-            for value in session.execute(
-                select(StrategyProposal.proposal_id).where(
-                    StrategyProposal.strategy_id == strategy_id,
-                    StrategyProposal.account_id == account_id,
-                    StrategyProposal.strategy_run_id.in_(run_ids),
-                )
-            )
-            .scalars()
-            .all()
-        ]
-        if not proposal_ids:
-            return []
+        # A refused proposal keeps its row with no plan; only real plans pend.
         return list(
             session.execute(
-                select(StrategyPlan).where(StrategyPlan.proposal_id.in_(proposal_ids))
+                select(StrategyPlan).where(
+                    StrategyPlan.strategy_id == strategy_id,
+                    StrategyPlan.account_id == account_id,
+                    StrategyPlan.strategy_run_id.in_(run_ids),
+                    StrategyPlan.plan_id.is_not(None),
+                )
             )
             .scalars()
             .all()

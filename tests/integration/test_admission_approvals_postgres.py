@@ -204,6 +204,31 @@ def seed_world(sf, *, allocation=10000.0):
 def seed_plan(sf, plan_id, *, plan_hash="h" * 64, strategy_id="stg-A"):
     _exec(
         sf,
+        "INSERT INTO public.strategy_plans "
+        "(plan_id, proposal_id, strategy_id, account_id, evaluation_id, evaluation_kind, "
+        " strategy_run_id, target_kind, payload, payload_sha256, proposal_status, "
+        " plan_kind, plan_hash, logical_plan, resolved_plan, pinned_catalog_generation) "
+        "VALUES (:pid, gen_random_uuid(), :sid, 'kite:A', :eid, 'run_now', 'run-1', "
+        " 'single_instrument', '{}'::jsonb, 'sha', 'validated', "
+        " 'single_instrument', :hash, '{}'::jsonb, :resolved, :gen)",
+        {
+            "pid": plan_id,
+            "eid": f"eval-{plan_id}",
+            "sid": strategy_id,
+            "hash": plan_hash,
+            "resolved": '{"legs": [{"instrument_id": "a0000000-0000-0000-0000-000000000001", '
+                        '"product": "CNC", "tradingsymbol": "RELIANCE", "broker_exchange": "NSE", '
+                        '"broker_symbol": "RELIANCE", "signed_quantity": 10, '
+                        '"reference_price": 100.0}]}',
+            "gen": G1,
+        },
+    )
+
+
+def seed_plan_before_merge(sf, plan_id, *, strategy_id="stg-A"):
+    """The plan in its pre-000068 shape: a proposal row and a separate plan row."""
+    _exec(
+        sf,
         "INSERT INTO public.strategy_proposals "
         "(proposal_id, strategy_id, account_id, evaluation_id, evaluation_kind, strategy_run_id, "
         " target_kind, payload, payload_sha256, status) "
@@ -217,19 +242,8 @@ def seed_plan(sf, plan_id, *, plan_hash="h" * 64, strategy_id="stg-A"):
         "(plan_id, proposal_id, strategy_id, account_id, plan_kind, plan_hash, logical_plan, "
         " resolved_plan, pinned_catalog_generation) "
         "VALUES (:pid, (SELECT proposal_id FROM public.strategy_proposals WHERE evaluation_id=:eid), "
-        " :sid, 'kite:A', 'single_instrument', :hash, '{}'::jsonb, "
-        " :resolved, :gen)",
-        {
-            "pid": plan_id,
-            "eid": f"eval-{plan_id}",
-            "sid": strategy_id,
-            "hash": plan_hash,
-            "resolved": '{"legs": [{"instrument_id": "a0000000-0000-0000-0000-000000000001", '
-                        '"product": "CNC", "tradingsymbol": "RELIANCE", "broker_exchange": "NSE", '
-                        '"broker_symbol": "RELIANCE", "signed_quantity": 10, '
-                        '"reference_price": 100.0}]}',
-            "gen": G1,
-        },
+        " :sid, 'kite:A', 'single_instrument', :hash, '{}'::jsonb, '{\"legs\": []}'::jsonb, :gen)",
+        {"pid": plan_id, "eid": f"eval-{plan_id}", "sid": strategy_id, "hash": "h" * 64, "gen": G1},
     )
 
 
@@ -277,15 +291,6 @@ def seed_option_plan(
     The generation reservation is read from the IMMUTABLE frozen block, so the
     constraint is proved at the approval boundary without needing the run row.
     """
-    _exec(
-        sf,
-        "INSERT INTO public.strategy_proposals "
-        "(proposal_id, strategy_id, account_id, evaluation_id, evaluation_kind, strategy_run_id, "
-        " target_kind, payload, payload_sha256, status) "
-        "VALUES (gen_random_uuid(), 'stg-A', 'kite:A', :eid, 'run_now', 'run-1', "
-        " 'option_structure', '{}'::jsonb, 'sha', 'validated')",
-        {"eid": f"eval-{plan_id}"},
-    )
     resolved = (
         '{"target_kind": "option_structure", "option_run": {"phase": "adjust", '
         f'"option_run_id": "{option_run_id}", "based_on_generation": {int(generation)}'
@@ -294,10 +299,12 @@ def seed_option_plan(
     _exec(
         sf,
         "INSERT INTO public.strategy_plans "
-        "(plan_id, proposal_id, strategy_id, account_id, plan_kind, plan_hash, logical_plan, "
-        " resolved_plan, pinned_catalog_generation) "
-        "VALUES (:pid, (SELECT proposal_id FROM public.strategy_proposals WHERE evaluation_id=:eid), "
-        " 'stg-A', 'kite:A', 'option_structure', :hash, '{}'::jsonb, :resolved, :gen)",
+        "(plan_id, proposal_id, strategy_id, account_id, evaluation_id, evaluation_kind, "
+        " strategy_run_id, target_kind, payload, payload_sha256, proposal_status, "
+        " plan_kind, plan_hash, logical_plan, resolved_plan, pinned_catalog_generation) "
+        "VALUES (:pid, gen_random_uuid(), 'stg-A', 'kite:A', :eid, 'run_now', 'run-1', "
+        " 'option_structure', '{}'::jsonb, 'sha', 'validated', "
+        " 'option_structure', :hash, '{}'::jsonb, :resolved, :gen)",
         {
             "pid": plan_id,
             "eid": f"eval-{plan_id}",
@@ -481,8 +488,19 @@ class TestMigration(_PgTestCase):
         sf = self.make_db("20261209_000066")
         db_url = _url_for(self._created[-1])
         seed_world(sf)
-        seed_plan(sf, PLAN_A)
-        reservation = claim(ReservationLedger(session_factory=sf), PLAN_A)
+        seed_plan_before_merge(sf, PLAN_A)
+        # The ledger reads the merged plan shape, so the pre-merge database gets
+        # its reservation by direct insert.
+        reservation = {"reservation_id": "f0000000-0000-0000-0000-000000000001"}
+        _exec(
+            sf,
+            "INSERT INTO public.strategy_reservations "
+            "(reservation_id, plan_id, strategy_id, account_id, evaluation_id, "
+            " execution_environment, status, reserved_notional_inr, valid_until) "
+            "VALUES (:rid, :plan, 'stg-A', 'kite:A', :eid, 'live', 'active', 1000, "
+            " NOW() + INTERVAL '1 hour')",
+            {"rid": reservation["reservation_id"], "plan": PLAN_A, "eid": f"eval-{PLAN_A}"},
+        )
         for approval_id, status in (
             ("e0000000-0000-0000-0000-000000000001", "superseded"),
             ("e0000000-0000-0000-0000-000000000002", "active"),

@@ -241,23 +241,16 @@ def seed_request(sf, *, grant, strategy_id=STRATEGY_ID, run_id="run-exec", statu
     plan_id = str(uuid.uuid4())
     _exec(
         sf,
-        "INSERT INTO public.strategy_proposals "
-        "(proposal_id, strategy_id, account_id, evaluation_id, evaluation_kind, "
-        " strategy_run_id, target_kind, payload, payload_sha256, status) "
-        "VALUES (gen_random_uuid(), :sid, :account, :eid, 'run_now', :run, "
-        " :kind, '{}'::jsonb, 'sha', 'validated')",
-        {"sid": strategy_id, "account": ACCOUNT, "eid": f"eval-{plan_id}", "run": run_id, "kind": plan_kind},
-    )
-    _exec(
-        sf,
         "INSERT INTO public.strategy_plans "
-        "(plan_id, proposal_id, strategy_id, account_id, plan_kind, plan_hash, logical_plan, "
-        " resolved_plan, pinned_catalog_generation, pinned_universe_revision_id, pinned_member_hash) "
-        "VALUES (:pid, (SELECT proposal_id FROM public.strategy_proposals WHERE evaluation_id=:eid), "
-        " :sid, :account, :kind, :hash, '{}'::jsonb, '{}'::jsonb, "
+        "(plan_id, proposal_id, strategy_id, account_id, evaluation_id, evaluation_kind, "
+        " strategy_run_id, target_kind, payload, payload_sha256, proposal_status, "
+        " plan_kind, plan_hash, logical_plan, resolved_plan, pinned_catalog_generation, "
+        " pinned_universe_revision_id, pinned_member_hash) "
+        "VALUES (:pid, gen_random_uuid(), :sid, :account, :eid, 'run_now', :run, "
+        " :kind, '{}'::jsonb, 'sha', 'validated', :kind, :hash, '{}'::jsonb, '{}'::jsonb, "
         " (SELECT id FROM public.instrument_catalog_generations LIMIT 1), :universe, :members)",
         {"pid": plan_id, "eid": f"eval-{plan_id}", "sid": strategy_id, "account": ACCOUNT,
-         "hash": "h" * 64, "kind": plan_kind,
+         "run": run_id, "hash": "h" * 64, "kind": plan_kind,
          "universe": "revision" if plan_kind == "target_weights" else None,
          "members": "members" if plan_kind == "target_weights" else None},
     )
@@ -742,30 +735,16 @@ def seed_frozen_plan(sf, *, run_id="run-exec", strategy_id=STRATEGY_ID, account=
     plan_id = str(uuid.uuid4())
     _exec(
         sf,
-        "INSERT INTO public.strategy_proposals "
-        "(proposal_id, strategy_id, account_id, evaluation_id, evaluation_kind, "
-        " strategy_run_id, target_kind, payload, payload_sha256, status) "
-        "VALUES (:pid, :sid, :account, :eid, 'run_now', :run, 'single_instrument', "
-        " '{}'::jsonb, 'sha', 'validated')",
-        {
-            "pid": str(uuid.uuid4()),
-            "sid": strategy_id,
-            "account": account,
-            "eid": f"eval-{plan_id}",
-            "run": run_id,
-        },
-    )
-    _exec(
-        sf,
         "INSERT INTO public.strategy_plans "
-        "(plan_id, proposal_id, strategy_id, account_id, plan_kind, plan_hash, logical_plan, "
-        " resolved_plan, pinned_catalog_generation) "
-        "VALUES (:pid, (SELECT proposal_id FROM public.strategy_proposals "
-        " WHERE evaluation_id = :eid), :sid, :account, 'single_instrument', :hash, "
+        "(plan_id, proposal_id, strategy_id, account_id, evaluation_id, evaluation_kind, "
+        " strategy_run_id, target_kind, payload, payload_sha256, proposal_status, "
+        " plan_kind, plan_hash, logical_plan, resolved_plan, pinned_catalog_generation) "
+        "VALUES (:pid, gen_random_uuid(), :sid, :account, :eid, 'run_now', :run, "
+        " 'single_instrument', '{}'::jsonb, 'sha', 'validated', 'single_instrument', :hash, "
         " '{}'::jsonb, '{}'::jsonb, "
         " (SELECT id FROM public.instrument_catalog_generations LIMIT 1))",
         {"pid": plan_id, "eid": f"eval-{plan_id}", "sid": strategy_id,
-         "account": account, "hash": "h" * 64},
+         "account": account, "hash": "h" * 64, "run": run_id},
     )
     return plan_id
 

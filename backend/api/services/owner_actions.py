@@ -699,6 +699,8 @@ class OwnerActionsService:
                 ).where(
                     StrategyPlan.strategy_id == str(scope["strategy_id"]),
                     StrategyPlan.account_id == str(scope["account_id"]),
+                    # A refused proposal keeps its row but is not a plan.
+                    StrategyPlan.plan_id.is_not(None),
                 )
             ).all()
         return [

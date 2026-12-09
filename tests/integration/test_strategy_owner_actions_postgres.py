@@ -247,32 +247,22 @@ class _Env:
         with self.factory() as session:
             session.execute(
                 text(
-                    "INSERT INTO strategy_proposals (proposal_id, strategy_id, account_id, "
-                    " evaluation_id, evaluation_kind, strategy_run_id, target_kind, payload, "
-                    " payload_sha256, status) VALUES (:pid, :sid, :account, :eval, 'run_now', "
-                    " :run, 'option_structure', '{}', :sha, 'validated')"
-                ),
-                {
-                    "pid": proposal_id,
-                    "sid": self.strategy_id,
-                    "account": ACCOUNT,
-                    "eval": f"eval-{plan_id}",
-                    "run": self.run_id,
-                    "sha": f"sha-{plan_id}",
-                },
-            )
-            session.execute(
-                text(
                     "INSERT INTO strategy_plans (plan_id, proposal_id, strategy_id, account_id, "
-                    " plan_kind, plan_hash, logical_plan, resolved_plan, pinned_catalog_generation) "
-                    "VALUES (:pid, :prop, :sid, :account, 'option_structure', :hash, '{}', "
-                    " :resolved, :gen)"
+                    " evaluation_id, evaluation_kind, strategy_run_id, target_kind, payload, "
+                    " payload_sha256, proposal_status, plan_kind, plan_hash, logical_plan, "
+                    " resolved_plan, pinned_catalog_generation) "
+                    "VALUES (:pid, :prop, :sid, :account, :eval, 'run_now', :run, "
+                    " 'option_structure', '{}', :sha, 'validated', 'option_structure', :hash, "
+                    " '{}', :resolved, :gen)"
                 ),
                 {
                     "pid": plan_id,
                     "prop": proposal_id,
                     "sid": self.strategy_id,
                     "account": ACCOUNT,
+                    "eval": f"eval-{plan_id}",
+                    "run": self.run_id,
+                    "sha": f"sha-{plan_id}",
                     "hash": f"hash-{plan_id}",
                     "resolved": json.dumps(resolved),
                     "gen": G1,
@@ -551,32 +541,22 @@ def _seed_generic_plan(factory, *, strategy_id: str, signed_quantity: int) -> st
     with factory() as session:
         session.execute(
             text(
-                "INSERT INTO strategy_proposals (proposal_id, strategy_id, account_id, "
-                " evaluation_id, evaluation_kind, strategy_run_id, target_kind, payload, "
-                " payload_sha256, status) VALUES (:pid, :sid, :account, :eval, 'run_now', "
-                " :run, 'single_instrument', '{}', :sha, 'validated')"
-            ),
-            {
-                "pid": proposal_id,
-                "sid": strategy_id,
-                "account": ACCOUNT,
-                "eval": f"eval-{plan_id}",
-                "run": f"run-{plan_id[:8]}",
-                "sha": f"sha-{plan_id}",
-            },
-        )
-        session.execute(
-            text(
                 "INSERT INTO strategy_plans (plan_id, proposal_id, strategy_id, account_id, "
-                " plan_kind, plan_hash, logical_plan, resolved_plan, pinned_catalog_generation) "
-                "VALUES (:pid, :prop, :sid, :account, 'single_instrument', :hash, '{}', "
-                " :resolved, :gen)"
+                " evaluation_id, evaluation_kind, strategy_run_id, target_kind, payload, "
+                " payload_sha256, proposal_status, plan_kind, plan_hash, logical_plan, "
+                " resolved_plan, pinned_catalog_generation) "
+                "VALUES (:pid, :prop, :sid, :account, :eval, 'run_now', :run, "
+                " 'single_instrument', '{}', :sha, 'validated', 'single_instrument', :hash, "
+                " '{}', :resolved, :gen)"
             ),
             {
                 "pid": plan_id,
                 "prop": proposal_id,
                 "sid": strategy_id,
                 "account": ACCOUNT,
+                "eval": f"eval-{plan_id}",
+                "run": f"run-{plan_id[:8]}",
+                "sha": f"sha-{plan_id}",
                 "hash": f"hash-{plan_id}",
                 "resolved": json.dumps(resolved),
                 "gen": G1,

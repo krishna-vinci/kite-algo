@@ -2792,8 +2792,13 @@ CREATE TRIGGER trg_strategy_attribution_adjustment_lines_immutable
 -- Proposal envelopes, frozen plans and the proposal journal (G5 / R3 §6, §7)
 -- ---------------------------------------------------------------------------
 
-CREATE TABLE IF NOT EXISTS public.strategy_proposals (
+-- One record per evaluation: the proposal envelope and, once it validates, its frozen
+-- plan. ``proposal_id`` is the record's identity (audit); ``plan_id`` is the execution
+-- and foreign-key handle and is NULL for a refused proposal, so every query that lists
+-- plans to execute filters ``plan_id IS NOT NULL``.
+CREATE TABLE IF NOT EXISTS public.strategy_plans (
     proposal_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    plan_id UUID,
     strategy_id TEXT NOT NULL,
     account_id TEXT NOT NULL,
     evaluation_id TEXT NOT NULL,
@@ -2803,52 +2808,47 @@ CREATE TABLE IF NOT EXISTS public.strategy_proposals (
     target_kind TEXT NOT NULL,
     payload JSONB NOT NULL,
     payload_sha256 TEXT NOT NULL,
-    status TEXT NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    -- One evaluation identity creates at most one envelope; a continuous job may
-    -- hold many evaluations, so nothing limits evaluations per job.
-    CONSTRAINT uq_proposals_strategy_evaluation UNIQUE (strategy_id, evaluation_id),
-    CONSTRAINT ck_proposals_evaluation_kind
-        CHECK (evaluation_kind IN ('scheduled_occurrence', 'session_occurrence', 'run_now')),
-    CONSTRAINT ck_proposals_target_kind
-        CHECK (target_kind IN ('single_instrument', 'target_weights', 'intent_bundle',
-                               'target_futures', 'option_structure')),
-    CONSTRAINT ck_proposals_status CHECK (status IN ('received', 'validated', 'refused')),
-    -- A scheduled occurrence always names the job that produced it.
-    CONSTRAINT ck_proposals_scheduled_requires_job
-        CHECK (evaluation_kind NOT IN ('scheduled_occurrence', 'session_occurrence') OR job_id IS NOT NULL),
-    CONSTRAINT fk_proposals_strategy_canonical
-        FOREIGN KEY (strategy_id, account_id)
-        REFERENCES public.strategies (id, account_scope) ON DELETE RESTRICT
-);
-CREATE INDEX IF NOT EXISTS idx_proposals_strategy
-    ON public.strategy_proposals (strategy_id, created_at);
-
-CREATE TABLE IF NOT EXISTS public.strategy_plans (
-    plan_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    proposal_id UUID NOT NULL,
-    strategy_id TEXT NOT NULL,
-    account_id TEXT NOT NULL,
-    plan_kind TEXT NOT NULL,
-    plan_hash TEXT NOT NULL,
-    logical_plan JSONB NOT NULL,
-    resolved_plan JSONB NOT NULL,
+    proposal_status TEXT NOT NULL,
+    plan_kind TEXT,
+    plan_hash TEXT,
+    logical_plan JSONB,
+    resolved_plan JSONB,
     pinned_universe_revision_id TEXT,
     pinned_member_hash TEXT,
-    pinned_catalog_generation UUID NOT NULL,
+    pinned_catalog_generation UUID,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    -- Exactly one frozen plan per proposal envelope.
-    CONSTRAINT uq_plans_proposal UNIQUE (proposal_id),
+    CONSTRAINT uq_plans_plan_id UNIQUE (plan_id),
+    -- One evaluation identity creates at most one record; a continuous job may
+    -- hold many evaluations, so nothing limits evaluations per job.
+    CONSTRAINT uq_plans_strategy_evaluation UNIQUE (strategy_id, evaluation_id),
+    CONSTRAINT ck_plans_evaluation_kind
+        CHECK (evaluation_kind IN ('scheduled_occurrence', 'session_occurrence', 'run_now')),
+    CONSTRAINT ck_plans_target_kind
+        CHECK (target_kind IN ('single_instrument', 'target_weights', 'intent_bundle',
+                               'target_futures', 'option_structure')),
+    CONSTRAINT ck_plans_proposal_status
+        CHECK (proposal_status IN ('received', 'validated', 'refused')),
+    -- A scheduled occurrence always names the job that produced it.
+    CONSTRAINT ck_plans_scheduled_requires_job
+        CHECK (evaluation_kind NOT IN ('scheduled_occurrence', 'session_occurrence') OR job_id IS NOT NULL),
     CONSTRAINT ck_plans_plan_kind
-        CHECK (plan_kind IN ('single_instrument', 'target_weights', 'intent_bundle',
-                             'target_futures', 'option_structure')),
+        CHECK (plan_kind IS NULL OR plan_kind IN ('single_instrument', 'target_weights', 'intent_bundle',
+                                                  'target_futures', 'option_structure')),
     -- A full-snapshot plan cannot honour "omission means target zero" without
     -- both its revision and its member hash.
     CONSTRAINT ck_plans_target_weights_scope
-        CHECK (plan_kind <> 'target_weights'
+        CHECK (plan_kind IS NULL OR plan_kind <> 'target_weights'
                OR (pinned_universe_revision_id IS NOT NULL AND pinned_member_hash IS NOT NULL)),
-    CONSTRAINT fk_plans_proposal FOREIGN KEY (proposal_id)
-        REFERENCES public.strategy_proposals (proposal_id) ON DELETE RESTRICT,
+    -- A validated record carries a complete frozen plan of the kind that was asked
+    -- for; a refused or received one carries none of it.
+    CONSTRAINT ck_plans_validated_shape CHECK (
+        (proposal_status = 'validated' AND plan_id IS NOT NULL AND plan_kind IS NOT NULL
+            AND plan_kind = target_kind AND plan_hash IS NOT NULL AND logical_plan IS NOT NULL
+            AND resolved_plan IS NOT NULL AND pinned_catalog_generation IS NOT NULL)
+        OR (proposal_status <> 'validated' AND plan_id IS NULL AND plan_kind IS NULL
+            AND plan_hash IS NULL AND logical_plan IS NULL AND resolved_plan IS NULL
+            AND pinned_universe_revision_id IS NULL AND pinned_member_hash IS NULL
+            AND pinned_catalog_generation IS NULL)),
     -- A plan can never point at a generation that does not exist.
     CONSTRAINT fk_plans_pinned_generation FOREIGN KEY (pinned_catalog_generation)
         REFERENCES public.instrument_catalog_generations (id) ON DELETE RESTRICT,
@@ -2858,6 +2858,8 @@ CREATE TABLE IF NOT EXISTS public.strategy_plans (
 );
 CREATE INDEX IF NOT EXISTS idx_plans_strategy
     ON public.strategy_plans (strategy_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_plans_run
+    ON public.strategy_plans (strategy_id, account_id, strategy_run_id);
 
 -- The durable edge from a frozen option-structure plan to its option run. The
 -- option-run id (``option_run_states.strategy_run_id``) is a DIFFERENT identity
@@ -3059,19 +3061,8 @@ CREATE TABLE IF NOT EXISTS public.strategy_proposal_journal (
 CREATE INDEX IF NOT EXISTS idx_proposal_journal_strategy
     ON public.strategy_proposal_journal (strategy_id, created_at);
 
--- Insert-only enforcement: envelopes, plans and the journal are immutable facts.
+-- Insert-only enforcement: plan records and the journal are immutable facts.
 -- A correction is a NEW journal event; a refused evaluation is terminal.
-CREATE OR REPLACE FUNCTION forbid_strategy_proposal_mutation() RETURNS trigger AS $$
-BEGIN
-    RAISE EXCEPTION 'strategy_proposals are immutable (insert-only)';
-END;
-$$ LANGUAGE plpgsql;
-
-DROP TRIGGER IF EXISTS trg_strategy_proposals_immutable ON public.strategy_proposals;
-CREATE TRIGGER trg_strategy_proposals_immutable
-    BEFORE UPDATE OR DELETE ON public.strategy_proposals
-    FOR EACH ROW EXECUTE FUNCTION forbid_strategy_proposal_mutation();
-
 CREATE OR REPLACE FUNCTION forbid_strategy_plan_mutation() RETURNS trigger AS $$
 BEGIN
     RAISE EXCEPTION 'strategy_plans are immutable (insert-only)';

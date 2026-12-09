@@ -278,12 +278,9 @@ def pin_session_factory():
             CREATE TABLE public.strategy_jobs (
                 id TEXT PRIMARY KEY, status TEXT NOT NULL
             );
-            CREATE TABLE public.strategy_proposals (
-                proposal_id TEXT PRIMARY KEY, job_id TEXT
-            );
             CREATE TABLE public.strategy_plans (
-                plan_id TEXT PRIMARY KEY, proposal_id TEXT NOT NULL,
-                plan_kind TEXT NOT NULL, resolved_plan TEXT NOT NULL,
+                proposal_id TEXT PRIMARY KEY, plan_id TEXT UNIQUE, job_id TEXT,
+                plan_kind TEXT, resolved_plan TEXT,
                 created_at TIMESTAMP NOT NULL
             );
             """
@@ -344,15 +341,9 @@ def test_required_underlyings_pins_recent_option_plan_for_running_job(
         )
         session.execute(
             text(
-                "INSERT INTO public.strategy_proposals (proposal_id, job_id) "
-                "VALUES ('proposal-1', 'job-1')"
-            )
-        )
-        session.execute(
-            text(
                 "INSERT INTO public.strategy_plans "
-                "(plan_id, proposal_id, plan_kind, resolved_plan, created_at) "
-                "VALUES ('plan-1', 'proposal-1', 'option_structure', :plan, :created_at)"
+                "(plan_id, proposal_id, job_id, plan_kind, resolved_plan, created_at) "
+                "VALUES ('plan-1', 'proposal-1', 'job-1', 'option_structure', :plan, :created_at)"
             ),
             {
                 "plan": json.dumps({"underlying": "BANKNIFTY"}),

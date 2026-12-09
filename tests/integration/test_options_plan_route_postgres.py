@@ -285,32 +285,22 @@ class _Env:
         with self.factory() as session:
             session.execute(
                 text(
-                    "INSERT INTO strategy_proposals (proposal_id, strategy_id, account_id, "
-                    " evaluation_id, evaluation_kind, strategy_run_id, target_kind, payload, "
-                    " payload_sha256, status) VALUES (:pid, :sid, :account, :eval, 'run_now', "
-                    " :run, 'option_structure', '{}', :sha, 'validated')"
-                ),
-                {
-                    "pid": proposal_id,
-                    "sid": self.strategy_id,
-                    "account": ACCOUNT,
-                    "eval": f"eval-{plan_id}",
-                    "run": run_id,
-                    "sha": f"sha-{plan_id}",
-                },
-            )
-            session.execute(
-                text(
                     "INSERT INTO strategy_plans (plan_id, proposal_id, strategy_id, account_id, "
-                    " plan_kind, plan_hash, logical_plan, resolved_plan, pinned_catalog_generation) "
-                    "VALUES (:pid, :prop, :sid, :account, 'option_structure', :hash, '{}', "
-                    " :resolved, :gen)"
+                    " evaluation_id, evaluation_kind, strategy_run_id, target_kind, payload, "
+                    " payload_sha256, proposal_status, plan_kind, plan_hash, logical_plan, "
+                    " resolved_plan, pinned_catalog_generation) "
+                    "VALUES (:pid, :prop, :sid, :account, :eval, 'run_now', :run, "
+                    " 'option_structure', '{}', :sha, 'validated', 'option_structure', :hash, "
+                    " '{}', :resolved, :gen)"
                 ),
                 {
                     "pid": plan_id,
                     "prop": proposal_id,
                     "sid": self.strategy_id,
                     "account": ACCOUNT,
+                    "eval": f"eval-{plan_id}",
+                    "run": run_id,
+                    "sha": f"sha-{plan_id}",
                     "hash": f"hash-{plan_id}",
                     "resolved": json.dumps(resolved),
                     "gen": G1,
@@ -336,9 +326,8 @@ class _Env:
                         "SELECT p.plan_id, p.proposal_id, p.strategy_id, p.account_id, p.plan_kind, "
                         " p.plan_hash, p.logical_plan, p.resolved_plan, p.pinned_catalog_generation, "
                         " p.pinned_universe_revision_id, p.pinned_member_hash, "
-                        " prop.strategy_run_id AS strategy_run_id "
-                        "FROM strategy_plans p JOIN strategy_proposals prop "
-                        " ON prop.proposal_id = p.proposal_id WHERE p.plan_id = :p"
+                        " p.strategy_run_id AS strategy_run_id "
+                        "FROM strategy_plans p WHERE p.plan_id = :p"
                     ),
                     {"p": plan_id},
                 )

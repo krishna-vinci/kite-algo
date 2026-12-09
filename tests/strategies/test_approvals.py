@@ -87,7 +87,6 @@ class ApprovalTestCase(unittest.TestCase):
             StrategyPlan,
             StrategyPositionProjection,
             StrategyProjectionState,
-            StrategyProposal,
             StrategyReservation,
             StrategyReservationEvent,
         )
@@ -96,7 +95,6 @@ class ApprovalTestCase(unittest.TestCase):
             self.engine,
             tables=[
                 Strategy.__table__,
-                StrategyProposal.__table__,
                 StrategyPlan.__table__,
                 StrategyAdmissionPolicy.__table__,
                 StrategyReservation.__table__,
@@ -165,20 +163,13 @@ class ApprovalTestCase(unittest.TestCase):
         with self.factory() as session:
             session.execute(
                 text(
-                    "INSERT OR IGNORE INTO strategy_proposals "
-                    "(proposal_id, strategy_id, account_id, evaluation_id, evaluation_kind, "
-                    " strategy_run_id, target_kind, payload, payload_sha256, status) "
-                    "VALUES (:pid, 'stg-A', 'kite:A', :pid, 'run_now', 'run-1', "
-                    " 'single_instrument', '{}', 'sha', 'validated')"
-                ),
-                {"pid": f"prop-{plan_id}"},
-            )
-            session.execute(
-                text(
                     "INSERT OR IGNORE INTO strategy_plans "
-                    "(plan_id, proposal_id, strategy_id, account_id, plan_kind, plan_hash, "
-                    " logical_plan, resolved_plan, pinned_catalog_generation) "
-                    "VALUES (:pid, :prop, 'stg-A', 'kite:A', 'single_instrument', :hash, '{}', "
+                    "(plan_id, proposal_id, strategy_id, account_id, evaluation_id, "
+                    " evaluation_kind, strategy_run_id, target_kind, payload, payload_sha256, "
+                    " proposal_status, plan_kind, plan_hash, logical_plan, resolved_plan, "
+                    " pinned_catalog_generation) "
+                    "VALUES (:pid, :prop, 'stg-A', 'kite:A', :prop, 'run_now', 'run-1', "
+                    " 'single_instrument', '{}', 'sha', 'validated', 'single_instrument', :hash, '{}', "
                     " '{\"legs\": [{\"product\": \"CNC\", \"tradingsymbol\": \"RELIANCE\", "
                     " \"broker_exchange\": \"NSE\", \"broker_symbol\": \"RELIANCE\"}]}', :gen)"
                 ),

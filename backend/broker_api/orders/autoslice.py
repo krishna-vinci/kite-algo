@@ -46,10 +46,9 @@ def bound_run_for_plan(session_factory, plan_id: str) -> Optional[str]:
         row = session.execute(
             text(
                 """
-                SELECT sp.strategy_run_id
+                SELECT pl.strategy_run_id
                 FROM public.strategy_plans pl
-                JOIN public.strategy_proposals sp ON sp.proposal_id = pl.proposal_id
-                JOIN public.strategy_run_bindings b ON b.strategy_run_id = sp.strategy_run_id
+                JOIN public.strategy_run_bindings b ON b.strategy_run_id = pl.strategy_run_id
                 WHERE pl.plan_id = :plan_id
                   AND b.execution_environment = 'live'
                 """

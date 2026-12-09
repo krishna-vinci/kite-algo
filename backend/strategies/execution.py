@@ -50,7 +50,6 @@ from backend.strategies.attribution_models import (
     StrategyAdmissionPolicy,
     effective_allocation,
     StrategyPositionProjection,
-    StrategyProposal,
     StrategyRunBinding,
 )
 from backend.strategies.financing import opens_or_grows_exposure, weight_target_quantity

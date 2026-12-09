@@ -219,8 +219,7 @@ class LiveRepairService:
                            t.expires_at AS expires_at,
                            j.desired_state AS desired_state
                     FROM public.strategy_plans pl
-                    LEFT JOIN public.strategy_proposals sp ON sp.proposal_id = pl.proposal_id
-                    LEFT JOIN public.algo_worker_runs r ON r.strategy_run_id = sp.strategy_run_id
+                    LEFT JOIN public.algo_worker_runs r ON r.strategy_run_id = pl.strategy_run_id
                     LEFT JOIN public.algo_worker_tokens t ON t.token_id = r.token_id
                     LEFT JOIN public.strategy_jobs j ON j.run_id = r.strategy_run_id
                     WHERE pl.plan_id = :plan_id

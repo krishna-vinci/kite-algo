@@ -725,22 +725,15 @@ class TestPartialFills(_PgTestCase):
         for plan_id, proposal_id in ((str(uuid.uuid4()), str(uuid.uuid4())),):
             _exec(
                 sf,
-                "INSERT INTO public.strategy_proposals "
-                "(proposal_id, strategy_id, account_id, evaluation_id, evaluation_kind, "
-                " strategy_run_id, target_kind, payload, payload_sha256, status) "
-                "VALUES (:pid, 'stg-A', 'kite:A', :eid, 'run_now', 'run-1', 'target_weights', "
-                " '{}'::jsonb, 'sha', 'validated')",
-                {"pid": proposal_id, "eid": f"eval-{plan_id}"},
-            )
-            _exec(
-                sf,
                 "INSERT INTO public.strategy_plans "
-                "(plan_id, proposal_id, strategy_id, account_id, plan_kind, plan_hash, "
-                " logical_plan, resolved_plan, pinned_catalog_generation, "
+                "(plan_id, proposal_id, strategy_id, account_id, evaluation_id, evaluation_kind, "
+                " strategy_run_id, target_kind, payload, payload_sha256, proposal_status, "
+                " plan_kind, plan_hash, logical_plan, resolved_plan, pinned_catalog_generation, "
                 " pinned_universe_revision_id, pinned_member_hash) "
-                "VALUES (:lid, :pid, 'stg-A', 'kite:A', 'target_weights', 'h', '{}'::jsonb, "
+                "VALUES (:lid, :pid, 'stg-A', 'kite:A', :eid, 'run_now', 'run-1', 'target_weights', "
+                " '{}'::jsonb, 'sha', 'validated', 'target_weights', 'h', '{}'::jsonb, "
                 " '{}'::jsonb, :gen, 'rev-1', 'mh-1')",
-                {"lid": plan_id, "pid": proposal_id, "gen": G1},
+                {"lid": plan_id, "pid": proposal_id, "eid": f"eval-{plan_id}", "gen": G1},
             )
         ledger = ReservationLedger(session_factory=sf)
         reservation = ledger.claim(
@@ -843,22 +836,15 @@ class TestPartialFills(_PgTestCase):
         proposal_id = str(uuid.uuid4())
         _exec(
             sf,
-            "INSERT INTO public.strategy_proposals "
-            "(proposal_id, strategy_id, account_id, evaluation_id, evaluation_kind, "
-            " strategy_run_id, target_kind, payload, payload_sha256, status) "
-            "VALUES (:pid, 'stg-A', 'kite:A', :eid, 'run_now', 'run-1', 'target_weights', "
-            " '{}'::jsonb, 'sha', 'validated')",
-            {"pid": proposal_id, "eid": f"eval-{plan_id}"},
-        )
-        _exec(
-            sf,
             "INSERT INTO public.strategy_plans "
-            "(plan_id, proposal_id, strategy_id, account_id, plan_kind, plan_hash, "
-            " logical_plan, resolved_plan, pinned_catalog_generation, "
+            "(plan_id, proposal_id, strategy_id, account_id, evaluation_id, evaluation_kind, "
+            " strategy_run_id, target_kind, payload, payload_sha256, proposal_status, "
+            " plan_kind, plan_hash, logical_plan, resolved_plan, pinned_catalog_generation, "
             " pinned_universe_revision_id, pinned_member_hash) "
-            "VALUES (:lid, :pid, 'stg-A', 'kite:A', 'target_weights', 'h', '{}'::jsonb, "
+            "VALUES (:lid, :pid, 'stg-A', 'kite:A', :eid, 'run_now', 'run-1', 'target_weights', "
+            " '{}'::jsonb, 'sha', 'validated', 'target_weights', 'h', '{}'::jsonb, "
             " '{}'::jsonb, :gen, 'rev-1', 'mh-1')",
-            {"lid": plan_id, "pid": proposal_id, "gen": G1},
+            {"lid": plan_id, "pid": proposal_id, "eid": f"eval-{plan_id}", "gen": G1},
         )
         _exec(
             sf,

@@ -612,7 +612,6 @@ class _ProposalApiHarness(_OwnerApiHarness):
         from backend.strategies.attribution_models import (
             Strategy,
             StrategyPlan,
-            StrategyProposal,
             StrategyProposalJournal,
         )
 
@@ -620,7 +619,6 @@ class _ProposalApiHarness(_OwnerApiHarness):
             self.engine,
             tables=[
                 Strategy.__table__,
-                StrategyProposal.__table__,
                 StrategyPlan.__table__,
                 StrategyProposalJournal.__table__,
             ],
@@ -1496,7 +1494,7 @@ class WorkerProposalSubmissionTests(_ProposalApiHarness):
 
         # A refused submission writes no envelope.
         with self.factory() as session:
-            count = session.execute(text("SELECT COUNT(*) FROM strategy_proposals")).scalar()
+            count = session.execute(text("SELECT COUNT(*) FROM strategy_plans")).scalar()
         self.assertEqual(count, 1)
 
     async def test_worker_submission_rejects_unscoped_action_and_payload_drift(self):

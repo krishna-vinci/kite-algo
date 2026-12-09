@@ -448,7 +448,7 @@ def test_upgrade_from_prior_head_creates_the_trail_and_widens_the_vocabulary(pri
             )
 
         assert "intent_bundle" in (_constraint("ck_plans_plan_kind") or "")
-        assert "intent_bundle" in (_constraint("ck_proposals_target_kind") or "")
+        assert "intent_bundle" in (_constraint("ck_plans_target_kind") or "")
         assert (
             _scalar(sf, "SELECT COUNT(*) FROM public.strategy_plan_execution_events") == 0
         )

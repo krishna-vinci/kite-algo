@@ -1530,7 +1530,7 @@ async def test_owner_live_flatten_itc_mis_through_route(context, monkeypatch, sc
     assert [(order["transaction_type"], order["quantity"]) for order in context.kite.sent] == [("SELL", 1)]
     async_quote_reader.assert_not_awaited()
     with context.factory() as db:
-        for table in ("strategy_plans", "strategy_proposals", "strategy_reservations"):
+        for table in ("strategy_plans", "strategy_reservations"):
             assert db.execute(text(f"SELECT count(*) FROM {table} WHERE strategy_id=:strategy"),
                               {"strategy": target.strategy_id}).scalar_one() == 0
         assert db.execute(
@@ -1923,15 +1923,13 @@ async def test_flatten_and_hosted_claim_have_one_winner(context, monkeypatch, wi
     with context.factory.begin() as db:
         db.execute(text("INSERT INTO instrument_catalog_generations (id, status) VALUES (:generation, 'published')"), args)
         db.execute(text("""
-            INSERT INTO strategy_proposals (proposal_id, strategy_id, account_id, evaluation_id, evaluation_kind,
-                                            strategy_run_id, job_id, target_kind, payload, payload_sha256, status)
-            VALUES (:proposal, :strategy, :account, 'sched:race:2026-12-09', 'scheduled_occurrence',
-                    :run, 'race-job', 'single_instrument', '{}', 'test', 'validated')
-        """), args)
-        db.execute(text("""
-            INSERT INTO strategy_plans (plan_id, proposal_id, strategy_id, account_id, plan_kind, plan_hash,
+            INSERT INTO strategy_plans (plan_id, proposal_id, strategy_id, account_id, evaluation_id,
+                                        evaluation_kind, strategy_run_id, job_id, target_kind, payload,
+                                        payload_sha256, proposal_status, plan_kind, plan_hash,
                                         logical_plan, resolved_plan, pinned_catalog_generation)
-            VALUES (:plan, :proposal, :strategy, :account, 'single_instrument', 'test', '{}', '{}', :generation)
+            VALUES (:plan, :proposal, :strategy, :account, 'sched:race:2026-12-09', 'scheduled_occurrence',
+                    :run, 'race-job', 'single_instrument', '{}', 'test', 'validated', 'single_instrument',
+                    'test', '{}', '{}', :generation)
         """), args)
     submissions = LiveSubmissionStore(session_factory=context.factory)
     ref = f"{plan}:1"

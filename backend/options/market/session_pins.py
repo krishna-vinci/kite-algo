@@ -99,11 +99,10 @@ def required_underlyings(session_factory: Any) -> dict[str, set[str]]:
                     """
                     SELECT p.resolved_plan
                     FROM public.strategy_jobs j
-                    JOIN public.strategy_proposals q
-                      ON q.job_id = j.id
                     JOIN public.strategy_plans p
-                      ON p.proposal_id = q.proposal_id
+                      ON p.job_id = j.id
                     WHERE j.status IN ('queued', 'starting', 'running')
+                      AND p.plan_id IS NOT NULL
                       AND p.plan_kind = 'option_structure'
                       AND p.created_at >= :cutoff
                     """

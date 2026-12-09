@@ -258,15 +258,12 @@ def seed_hosted_submission(sf):
         sf,
         """
         INSERT INTO instrument_catalog_generations (id, status) VALUES (:plan, 'published');
-        INSERT INTO strategy_proposals (
-            proposal_id, strategy_id, account_id, evaluation_id, evaluation_kind,
-            strategy_run_id, target_kind, payload, payload_sha256, status
-        ) VALUES (:plan, :sid, :account, 'eval', 'run_now', 'run-1',
-                  'single_instrument', '{}', 'sha', 'validated');
         INSERT INTO strategy_plans (
-            plan_id, proposal_id, strategy_id, account_id, plan_kind, plan_hash,
-            logical_plan, resolved_plan, pinned_catalog_generation
-        ) VALUES (:plan, :plan, :sid, :account, 'single_instrument', 'hash',
+            plan_id, proposal_id, strategy_id, account_id, evaluation_id, evaluation_kind,
+            strategy_run_id, target_kind, payload, payload_sha256, proposal_status,
+            plan_kind, plan_hash, logical_plan, resolved_plan, pinned_catalog_generation
+        ) VALUES (:plan, :plan, :sid, :account, 'eval', 'run_now', 'run-1',
+                  'single_instrument', '{}', 'sha', 'validated', 'single_instrument', 'hash',
                   '{}', '{}', :plan);
         INSERT INTO public.live_plan_submissions (
             submission_id, plan_id, step_no, step_ref, strategy_id, account_id,

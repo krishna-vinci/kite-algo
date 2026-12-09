@@ -116,20 +116,13 @@ class TickCertificationTestCase(unittest.TestCase):
         with self.factory() as session:
             session.execute(
                 text(
-                    "INSERT OR IGNORE INTO strategy_proposals "
-                    "(proposal_id, strategy_id, account_id, evaluation_id, evaluation_kind, "
-                    " strategy_run_id, target_kind, payload, payload_sha256, status) "
-                    "VALUES ('prop-1', 'stg-B', 'kite:paper', 'eval-1', 'run_now', 'run-1', "
-                    " 'target_weights', '{}', 'sha', 'validated')"
-                )
-            )
-            session.execute(
-                text(
                     "INSERT OR IGNORE INTO strategy_plans "
-                    "(plan_id, proposal_id, strategy_id, account_id, plan_kind, plan_hash, "
-                    " logical_plan, resolved_plan, pinned_catalog_generation, "
+                    "(plan_id, proposal_id, strategy_id, account_id, evaluation_id, evaluation_kind, "
+                    " strategy_run_id, target_kind, payload, payload_sha256, proposal_status, "
+                    " plan_kind, plan_hash, logical_plan, resolved_plan, pinned_catalog_generation, "
                     " pinned_universe_revision_id, pinned_member_hash) "
-                    "VALUES (:lid, 'prop-1', 'stg-B', 'kite:paper', 'target_weights', 'h', '{}', "
+                    "VALUES (:lid, 'prop-1', 'stg-B', 'kite:paper', 'eval-1', 'run_now', 'run-1', "
+                    " 'target_weights', '{}', 'sha', 'validated', 'target_weights', 'h', '{}', "
                     " '{}', '11111111-1111-1111-1111-111111111111', 'rev-1', 'mh-1')"
                 ),
                 {"lid": plan_id},

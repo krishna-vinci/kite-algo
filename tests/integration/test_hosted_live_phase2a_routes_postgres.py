@@ -2707,7 +2707,7 @@ def _insert_pre_send_fence_row(
 def _seed_orphan_repair_step(env, attempt) -> str:
     """A frozen plan + repair_required claim whose bound run row does not exist.
 
-    The schema admits it (``strategy_proposals.strategy_run_id`` has no foreign
+    The schema admits it (``strategy_plans.strategy_run_id`` has no foreign
     key, because the envelope is written before the run in some flows), and it is
     exactly the "incomplete evidence" shape the disposition must refuse.
     """
@@ -2726,27 +2726,13 @@ def _seed_orphan_repair_step(env, attempt) -> str:
         ).scalar()
         session.execute(
             text(
-                "INSERT INTO public.strategy_proposals (proposal_id, strategy_id, "
-                " account_id, evaluation_id, evaluation_kind, strategy_run_id, "
-                " target_kind, payload, payload_sha256, status) "
-                "VALUES (:pid, :sid, :account, :eval, 'run_now', :run, "
-                " 'single_instrument', CAST(:payload AS jsonb), 'sha', 'validated')"
-            ),
-            {
-                "pid": proposal_id,
-                "sid": attempt["strategy_id"],
-                "account": env.account_scope,
-                "eval": f"orphan-{uuid.uuid4().hex[:8]}",
-                "run": f"run_missing_{uuid.uuid4().hex[:8]}",
-                "payload": _json.dumps({"orphan": True}),
-            },
-        )
-        session.execute(
-            text(
                 "INSERT INTO public.strategy_plans (plan_id, proposal_id, strategy_id, "
-                " account_id, plan_kind, plan_hash, logical_plan, resolved_plan, "
-                " pinned_catalog_generation) "
-                "VALUES (:plan, :pid, :sid, :account, 'single_instrument', 'sha', "
+                " account_id, evaluation_id, evaluation_kind, strategy_run_id, "
+                " target_kind, payload, payload_sha256, proposal_status, plan_kind, "
+                " plan_hash, logical_plan, resolved_plan, pinned_catalog_generation) "
+                "VALUES (:plan, :pid, :sid, :account, :eval, 'run_now', :run, "
+                " 'single_instrument', CAST(:payload AS jsonb), 'sha', 'validated', "
+                " 'single_instrument', 'sha', "
                 " CAST(:logical AS jsonb), CAST(:resolved AS jsonb), :gen)"
             ),
             {
@@ -2754,6 +2740,9 @@ def _seed_orphan_repair_step(env, attempt) -> str:
                 "pid": proposal_id,
                 "sid": attempt["strategy_id"],
                 "account": env.account_scope,
+                "eval": f"orphan-{uuid.uuid4().hex[:8]}",
+                "run": f"run_missing_{uuid.uuid4().hex[:8]}",
+                "payload": _json.dumps({"orphan": True}),
                 "logical": _json.dumps({"target_kind": "single_instrument"}),
                 "resolved": _json.dumps({"target_kind": "single_instrument", "legs": []}),
                 "gen": generation,

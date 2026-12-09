@@ -3947,34 +3947,23 @@ def scenario_recovery(session_factory) -> Dict[str, Any]:
             )
             session.execute(
                 text(
-                    "INSERT INTO strategy_proposals ("
-                    " proposal_id, strategy_id, account_id, evaluation_id, evaluation_kind,"
-                    " strategy_run_id, target_kind, payload, payload_sha256, status, created_at)"
-                    " VALUES (:prop, :sid, :account, :eval_id, 'run_now', :run,"
-                    "         'single_instrument', '{}'::jsonb, :hash, 'validated', NOW())"
-                ),
-                {
-                    "prop": proposal_id,
-                    "sid": strategy_id,
-                    "account": ACCOUNT_SCOPE,
-                    "eval_id": f"recovery-{name}-{suffix}",
-                    "run": run_id,
-                    "hash": "p" * 64,
-                },
-            )
-            session.execute(
-                text(
                     "INSERT INTO strategy_plans ("
-                    " plan_id, proposal_id, strategy_id, account_id, plan_kind, plan_hash,"
-                    " logical_plan, resolved_plan, pinned_catalog_generation)"
-                    " VALUES (:plan, :prop, :sid, :account, 'single_instrument', :hash,"
-                    "         '{}'::jsonb, '{}'::jsonb, :gen)"
+                    " plan_id, proposal_id, strategy_id, account_id, evaluation_id,"
+                    " evaluation_kind, strategy_run_id, target_kind, payload, payload_sha256,"
+                    " proposal_status, plan_kind, plan_hash, logical_plan, resolved_plan,"
+                    " pinned_catalog_generation, created_at)"
+                    " VALUES (:plan, :prop, :sid, :account, :eval_id, 'run_now', :run,"
+                    "         'single_instrument', '{}'::jsonb, :phash, 'validated',"
+                    "         'single_instrument', :hash, '{}'::jsonb, '{}'::jsonb, :gen, NOW())"
                 ),
                 {
                     "plan": plan_id,
                     "prop": proposal_id,
                     "sid": strategy_id,
                     "account": ACCOUNT_SCOPE,
+                    "eval_id": f"recovery-{name}-{suffix}",
+                    "run": run_id,
+                    "phash": "p" * 64,
                     "hash": "h" * 64,
                     "gen": STORAGE["generation"],
                 },

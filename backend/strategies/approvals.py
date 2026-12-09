@@ -698,7 +698,7 @@ class ApprovalService:
             return {}
         from sqlalchemy import or_
 
-        from backend.strategies.attribution_models import StrategyPlan, StrategyProposal
+        from backend.strategies.attribution_models import StrategyPlan
         from backend.strategies.models import (
             HostedStrategyVersion,
             StrategyJob,
@@ -718,15 +718,11 @@ class ApprovalService:
                         StrategyJob.version_id == HostedStrategyVersion.id,
                     )
                     .join(
-                        StrategyProposal,
-                        or_(
-                            StrategyProposal.job_id == StrategyJob.id,
-                            StrategyProposal.strategy_run_id == StrategyJob.run_id,
-                        ),
-                    )
-                    .join(
                         StrategyPlan,
-                        StrategyPlan.proposal_id == StrategyProposal.proposal_id,
+                        or_(
+                            StrategyPlan.job_id == StrategyJob.id,
+                            StrategyPlan.strategy_run_id == StrategyJob.run_id,
+                        ),
                     )
                     .where(StrategyPlan.plan_id == plan_id)
                     .order_by(StrategyJob.created_at.desc())

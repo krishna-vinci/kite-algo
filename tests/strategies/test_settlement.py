@@ -821,23 +821,17 @@ class AssessmentTestCase(SettlementTestCase):
         with self.factory() as session:
             session.execute(
                 text(
-                    "INSERT OR IGNORE INTO strategy_proposals "
-                    "(proposal_id, strategy_id, account_id, evaluation_id, evaluation_kind, "
-                    " strategy_run_id, target_kind, payload, payload_sha256, status) "
-                    "VALUES (:pid, :strategy, :account, :eid, 'run_now', 'run-1', "
-                    " 'single_instrument', '{}', 'sha', 'validated')"
-                ),
-                {"pid": proposal_id, "strategy": strategy, "account": account, "eid": f"eval-{plan_id}"},
-            )
-            session.execute(
-                text(
                     "INSERT OR IGNORE INTO strategy_plans "
-                    "(plan_id, proposal_id, strategy_id, account_id, plan_kind, plan_hash, "
-                    " logical_plan, resolved_plan, pinned_catalog_generation) "
-                    "VALUES (:plan_id, :pid, :strategy, :account, 'single_instrument', 'h', "
+                    "(plan_id, proposal_id, strategy_id, account_id, evaluation_id, "
+                    " evaluation_kind, strategy_run_id, target_kind, payload, payload_sha256, "
+                    " proposal_status, plan_kind, plan_hash, logical_plan, resolved_plan, "
+                    " pinned_catalog_generation) "
+                    "VALUES (:plan_id, :pid, :strategy, :account, :eid, 'run_now', 'run-1', "
+                    " 'single_instrument', '{}', 'sha', 'validated', 'single_instrument', 'h', "
                     " '{}', '{}', '11111111-1111-1111-1111-111111111111')"
                 ),
-                {"plan_id": plan_id, "pid": proposal_id, "strategy": strategy, "account": account},
+                {"plan_id": plan_id, "pid": proposal_id, "strategy": strategy, "account": account,
+                 "eid": f"eval-{plan_id}"},
             )
             session.commit()
 

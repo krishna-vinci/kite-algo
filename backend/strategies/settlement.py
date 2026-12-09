@@ -1643,6 +1643,8 @@ def axis_terminal_domain_state(
             select(StrategyPlan).where(
                 StrategyPlan.strategy_id == strategy_id,
                 StrategyPlan.account_id == account_id,
+                # A refused proposal keeps its row but is not a plan.
+                StrategyPlan.plan_id.is_not(None),
             )
         ).scalars().all()
         reservation_rows = db.execute(

@@ -44,7 +44,6 @@ from backend.strategies import models  # noqa: F401,E402  (table registration)
 from backend.strategies.attribution_models import (  # noqa: E402
     StrategyPlan,
     StrategyPlanOptionRun,
-    StrategyProposal,
 )
 from backend.strategies.models import HostedExecutionRequest  # noqa: E402
 from backend.workflows.repository import Base  # noqa: E402
@@ -235,7 +234,8 @@ def _seed_plan(
     session = session_factory()
     try:
         session.add(
-            StrategyProposal(
+            StrategyPlan(
+                plan_id=plan_id,
                 proposal_id=f"prop-{plan_id}",
                 strategy_id=strategy_id,
                 account_id=ACCOUNT,
@@ -245,15 +245,7 @@ def _seed_plan(
                 target_kind="option_structure",
                 payload={},
                 payload_sha256="payload-sha",
-                status="validated",
-            )
-        )
-        session.add(
-            StrategyPlan(
-                plan_id=plan_id,
-                proposal_id=f"prop-{plan_id}",
-                strategy_id=strategy_id,
-                account_id=ACCOUNT,
+                proposal_status="validated",
                 plan_kind="option_structure",
                 plan_hash=f"hash-{plan_id}",
                 logical_plan={},
@@ -917,7 +909,8 @@ async def test_refusals_are_option_structure_only_newest_first_and_capped(
         session = session_factory()
         try:
             session.add(
-                StrategyProposal(
+                StrategyPlan(
+                    plan_id="plan-fut",
                     proposal_id="prop-fut",
                     strategy_id=strategy_id,
                     account_id=ACCOUNT,
@@ -927,15 +920,7 @@ async def test_refusals_are_option_structure_only_newest_first_and_capped(
                     target_kind="target_futures",
                     payload={},
                     payload_sha256="fut-sha",
-                    status="validated",
-                )
-            )
-            session.add(
-                StrategyPlan(
-                    plan_id="plan-fut",
-                    proposal_id="prop-fut",
-                    strategy_id=strategy_id,
-                    account_id=ACCOUNT,
+                    proposal_status="validated",
                     plan_kind="target_futures",
                     plan_hash="fut-hash",
                     logical_plan={},

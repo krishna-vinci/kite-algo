@@ -206,7 +206,6 @@ class ExecutionTestCase(unittest.TestCase):
             StrategyPlan,
             StrategyPlanExecutionEvent,
             StrategyPositionProjection,
-            StrategyProposal,
             StrategyReservation,
             StrategyReservationEvent,
             StrategyRoll,
@@ -220,7 +219,6 @@ class ExecutionTestCase(unittest.TestCase):
             tables=[
                 Strategy.__table__,
                 StrategyRunBinding.__table__,
-                StrategyProposal.__table__,
                 StrategyPlan.__table__,
                 StrategyPlanExecutionEvent.__table__,
                 StrategyPositionProjection.__table__,
@@ -409,27 +407,13 @@ class ExecutionTestCase(unittest.TestCase):
         with self.factory() as session:
             session.execute(
                 text(
-                    "INSERT INTO strategy_proposals "
-                    "(proposal_id, strategy_id, account_id, evaluation_id, evaluation_kind, "
-                    " strategy_run_id, target_kind, payload, payload_sha256, status) "
-                    "VALUES (:pid, :sid, :account, :eval, 'run_now', :run, :kind, '{}', 'sha', 'validated')"
-                ),
-                {
-                    "pid": proposal_id,
-                    "sid": sid,
-                    "account": account,
-                    "eval": evaluation_id or f"eval-{plan_id}",
-                    "run": run_id,
-                    "kind": plan_kind,
-                },
-            )
-            session.execute(
-                text(
                     "INSERT INTO strategy_plans "
-                    "(plan_id, proposal_id, strategy_id, account_id, plan_kind, plan_hash, "
-                    " logical_plan, resolved_plan, pinned_catalog_generation, "
-                    " pinned_universe_revision_id, pinned_member_hash) "
-                    "VALUES (:pid, :prop, :sid, :account, :kind, 'h', '{}', :resolved, :gen, "
+                    "(plan_id, proposal_id, strategy_id, account_id, evaluation_id, "
+                    " evaluation_kind, strategy_run_id, target_kind, payload, payload_sha256, "
+                    " proposal_status, plan_kind, plan_hash, logical_plan, resolved_plan, "
+                    " pinned_catalog_generation, pinned_universe_revision_id, pinned_member_hash) "
+                    "VALUES (:pid, :prop, :sid, :account, :eval, 'run_now', :run, :kind, '{}', "
+                    " 'sha', 'validated', :kind, 'h', '{}', :resolved, :gen, "
                     + ("'univ-1', 'm-hash-1')" if plan_kind == "target_weights" else "NULL, NULL)")
                 ),
                 {
@@ -437,6 +421,8 @@ class ExecutionTestCase(unittest.TestCase):
                     "prop": proposal_id,
                     "sid": sid,
                     "account": account,
+                    "eval": evaluation_id or f"eval-{plan_id}",
+                    "run": run_id,
                     "kind": plan_kind,
                     "resolved": _resolved_json(resolved),
                     "gen": G1,
@@ -675,7 +661,7 @@ class ExecutionEventSchemaTests(ExecutionTestCase):
         )
         with self.factory() as session:
             target_kind = session.execute(
-                text("SELECT target_kind FROM strategy_proposals WHERE proposal_id = 'prop-plan-bundle'")
+                text("SELECT target_kind FROM strategy_plans WHERE proposal_id = 'prop-plan-bundle'")
             ).scalar()
             plan_kind = session.execute(
                 text("SELECT plan_kind FROM strategy_plans WHERE plan_id = 'plan-bundle'")
@@ -1057,9 +1043,12 @@ class ExecutorPreconditionTests(ExecutorTestCase, unittest.IsolatedAsyncioTestCa
 
     async def test_a_plan_whose_envelope_is_not_validated_is_refused(self):
         with self.factory() as session:
+            # The schema no longer lets a record be refused AND carry a plan, so
+            # the check is bypassed to prove the executor still refuses by name.
+            session.execute(text("PRAGMA ignore_check_constraints = ON"))
             session.execute(
                 text(
-                    "UPDATE strategy_proposals SET status = 'refused' "
+                    "UPDATE strategy_plans SET proposal_status = 'refused' "
                     "WHERE proposal_id = 'prop-plan-1'"
                 )
             )

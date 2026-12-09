@@ -341,8 +341,8 @@ def proposals_for(session_factory, strategy_id: str) -> List[Dict[str, Any]]:
     with session_factory() as session:
         rows = session.execute(
             text(
-                "SELECT p.proposal_id, p.status, p.target_kind, l.plan_id "
-                "FROM strategy_proposals p LEFT JOIN strategy_plans l ON l.proposal_id = p.proposal_id "
+                "SELECT p.proposal_id, p.proposal_status, p.target_kind, p.plan_id "
+                "FROM strategy_plans p "
                 "WHERE p.strategy_id = :sid ORDER BY p.created_at"
             ),
             {"sid": strategy_id},
@@ -519,8 +519,8 @@ def collect_evidence(session_factory, strategy_id: str, account: str) -> Dict[st
             dict(row)
             for row in session.execute(
                 text(
-                    "SELECT proposal_id, status, target_kind, evaluation_id, created_at "
-                    "FROM strategy_proposals WHERE strategy_id = :sid ORDER BY created_at"
+                    "SELECT proposal_id, proposal_status AS status, target_kind, evaluation_id, created_at "
+                    "FROM strategy_plans WHERE strategy_id = :sid ORDER BY created_at"
                 ),
                 {"sid": strategy_id},
             ).mappings()
@@ -530,7 +530,8 @@ def collect_evidence(session_factory, strategy_id: str, account: str) -> Dict[st
             for row in session.execute(
                 text(
                     "SELECT l.plan_id, l.plan_kind, l.resolved_plan -> 'legs' AS legs "
-                    "FROM strategy_plans l WHERE l.strategy_id = :sid ORDER BY l.created_at"
+                    "FROM strategy_plans l WHERE l.strategy_id = :sid AND l.plan_id IS NOT NULL "
+                    "ORDER BY l.created_at"
                 ),
                 {"sid": strategy_id},
             ).mappings()

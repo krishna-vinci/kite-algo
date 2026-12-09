@@ -494,8 +494,12 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 
 ### 5.1 Proposals (`backend/strategies/proposals.py`)
 
-- **Identity.** `UNIQUE(strategy_id, evaluation_id)` (`attribution_models.py:477`). Evaluation kinds are
-  `scheduled_occurrence` and `run_now`.
+- **Identity.** `UNIQUE(strategy_id, evaluation_id)` on `strategy_plans` (`attribution_models.py`). Evaluation kinds
+  are `scheduled_occurrence` and `run_now`.
+- **One record.** A proposal and its frozen plan are one `strategy_plans` row (migration `20261210_000068`).
+  `proposal_id` is the primary key (audit identity); `plan_id` is the execution and foreign-key handle. A refused
+  proposal keeps its row with every plan column NULL, so any query that lists plans to execute or settle filters
+  `plan_id IS NOT NULL`. There is no `strategy_proposals` table.
 - **Idempotency.** The same payload hash is an idempotent retry. A different payload for the same id is refused
   with `PROPOSAL_EVALUATION_CONFLICT` (`:459-492`).
 - **Capital basis.** `target_weights` freezes `capital_basis_inr` from the admission policy's `allocation_inr`

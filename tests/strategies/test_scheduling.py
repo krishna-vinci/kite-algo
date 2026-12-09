@@ -63,7 +63,6 @@ class SchedulingTestCase(unittest.TestCase):
             LivePlanSubmission,
             Strategy,
             StrategyPlan,
-            StrategyProposal,
             StrategyReservation,
             StrategyScheduleOccurrence,
         )
@@ -75,7 +74,6 @@ class SchedulingTestCase(unittest.TestCase):
                 HostedExecutionRequest.__table__,
                 LivePlanSubmission.__table__,
                 Strategy.__table__,
-                StrategyProposal.__table__,
                 StrategyPlan.__table__,
                 StrategyReservation.__table__,
                 StrategyScheduleOccurrence.__table__,
@@ -217,31 +215,31 @@ class SchedulingTestCase(unittest.TestCase):
                 {"id": f"occ-{evaluation_id}", "sid": "hs-sch-1",
                  "key": f"sch-1:{evaluation_id}", "due": due_at, "eval": evaluation_id},
             )
+            # One record: a validated proposal always carries its plan.
+            validated = proposal_status == "validated"
             session.execute(
                 text(
-                    "INSERT INTO strategy_proposals "
-                    "(proposal_id, strategy_id, account_id, evaluation_id, evaluation_kind, "
-                    " strategy_run_id, target_kind, payload, payload_sha256, status, job_id) "
-                    "VALUES (:pid, :sid, :acct, :eval, 'scheduled_occurrence', 'run-1', "
-                    " 'target_weights', '{}', 'sha', :status, :job)"
+                    "INSERT INTO strategy_plans "
+                    "(plan_id, proposal_id, strategy_id, account_id, evaluation_id, "
+                    " evaluation_kind, strategy_run_id, target_kind, payload, payload_sha256, "
+                    " proposal_status, job_id, plan_kind, plan_hash, logical_plan, "
+                    " resolved_plan, pinned_catalog_generation, "
+                    " pinned_universe_revision_id, pinned_member_hash) "
+                    "VALUES (:lid, :pid, :sid, :acct, :eval, 'scheduled_occurrence', 'run-1', "
+                    " 'target_weights', '{}', 'sha', :status, :job, "
+                    + (
+                        "'target_weights', 'h', '{}', '{}', "
+                        "'11111111-1111-1111-1111-111111111111', 'rev-1', 'mh-1')"
+                        if validated
+                        else "NULL, NULL, NULL, NULL, NULL, NULL, NULL)"
+                    )
                 ),
-                {"pid": f"prop-{evaluation_id}", "sid": "hs-sch-1", "acct": "kite:paper",
+                {"lid": f"plan-{evaluation_id}" if validated else None,
+                 "pid": f"prop-{evaluation_id}", "sid": "hs-sch-1", "acct": "kite:paper",
                  "eval": evaluation_id, "status": proposal_status,
                  "job": f"job-{evaluation_id}"},
             )
             if reservation_status is not None:
-                session.execute(
-                    text(
-                        "INSERT INTO strategy_plans "
-                        "(plan_id, proposal_id, strategy_id, account_id, plan_kind, plan_hash, "
-                        " logical_plan, resolved_plan, pinned_catalog_generation, "
-                        " pinned_universe_revision_id, pinned_member_hash) "
-                        "VALUES (:lid, :pid, :sid, :acct, 'target_weights', 'h', '{}', '{}', "
-                        " '11111111-1111-1111-1111-111111111111', 'rev-1', 'mh-1')"
-                    ),
-                    {"lid": f"plan-{evaluation_id}", "pid": f"prop-{evaluation_id}",
-                     "sid": "hs-sch-1", "acct": "kite:paper"},
-                )
                 session.execute(
                     text(
                         "INSERT INTO strategy_reservations "

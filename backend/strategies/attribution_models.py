@@ -450,18 +450,32 @@ class StrategyAttributionAdjustmentLine(Base):
     )
 
 
-class StrategyProposal(Base):
-    """The durable envelope of one market decision (R3 §6).
+class StrategyPlan(Base):
+    """One evaluation's decision: the proposal envelope and, once it validates, its frozen plan.
 
     ``UNIQUE (strategy_id, evaluation_id)`` is the whole cardinality contract:
-    one evaluation identity creates at most one envelope, whose payload is stored
+    one evaluation identity creates at most one record, whose payload is stored
     verbatim beside its ``payload_sha256`` so "same evaluation, different
-    decision" stays decidable after the fact. Trigger-immutable.
+    decision" stays decidable after the fact. ``proposal_id`` is the record's
+    identity (the audit handle); ``plan_id`` is the execution and foreign-key
+    handle every other table uses. A refused proposal keeps its row with every
+    plan column NULL, so every query that lists plans to execute must filter
+    ``plan_id IS NOT NULL``. Trigger-immutable.
+
+    Resolution happens once, against ``pinned_catalog_generation``. Invalidation
+    is derived at read time (a newer generation that re-maps a pinned instrument
+    or retires its record), never stored, so a plan is never rewritten when the
+    catalog moves - and an unrelated generation change leaves it valid.
+
+    ``pinned_catalog_generation`` is ``Text`` here per the portability precedent
+    (the migration and ``schema.sql`` keep the native ``UUID`` and the FK: a plan
+    can never point at a generation that does not exist).
     """
 
-    __tablename__ = "strategy_proposals"
+    __tablename__ = "strategy_plans"
 
     proposal_id = Column(Text, primary_key=True)
+    plan_id = Column(Text, nullable=True)
     strategy_id = Column(Text, nullable=False)
     account_id = Column(Text, nullable=False)
     evaluation_id = Column(Text, nullable=False)
@@ -471,78 +485,59 @@ class StrategyProposal(Base):
     target_kind = Column(Text, nullable=False)
     payload = Column(JSON, nullable=False)
     payload_sha256 = Column(Text, nullable=False)
-    status = Column(Text, nullable=False)
+    proposal_status = Column(Text, nullable=False)
+    plan_kind = Column(Text, nullable=True)
+    plan_hash = Column(Text, nullable=True)
+    logical_plan = Column(JSON, nullable=True)
+    resolved_plan = Column(JSON, nullable=True)
+    pinned_universe_revision_id = Column(Text, nullable=True)
+    pinned_member_hash = Column(Text, nullable=True)
+    pinned_catalog_generation = Column(Text, nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
     __table_args__ = (
-        UniqueConstraint("strategy_id", "evaluation_id", name="uq_proposals_strategy_evaluation"),
+        UniqueConstraint("plan_id", name="uq_plans_plan_id"),
+        UniqueConstraint("strategy_id", "evaluation_id", name="uq_plans_strategy_evaluation"),
         CheckConstraint(
             "evaluation_kind IN ('scheduled_occurrence', 'session_occurrence', 'run_now')",
-            name="ck_proposals_evaluation_kind",
+            name="ck_plans_evaluation_kind",
         ),
         CheckConstraint(
-            # Every kind the compiler registry ships. ``target_futures`` and
-            # ``option_structure`` were missing, so a valid futures or
-            # option-structure submission could not be stored at all.
+            # Every kind the compiler registry ships.
             "target_kind IN ('single_instrument', 'target_weights', 'intent_bundle', "
             "'target_futures', 'option_structure')",
-            name="ck_proposals_target_kind",
+            name="ck_plans_target_kind",
         ),
-        CheckConstraint("status IN ('received', 'validated', 'refused')", name="ck_proposals_status"),
+        CheckConstraint(
+            "proposal_status IN ('received', 'validated', 'refused')",
+            name="ck_plans_proposal_status",
+        ),
         CheckConstraint(
             "(evaluation_kind NOT IN ('scheduled_occurrence', 'session_occurrence') "
             "OR job_id IS NOT NULL)",
-            name="ck_proposals_scheduled_requires_job",
+            name="ck_plans_scheduled_requires_job",
         ),
-        ForeignKeyConstraint(
-            ["strategy_id", "account_id"],
-            ["strategies.id", "strategies.account_scope"],
-            name="fk_proposals_strategy_canonical",
-            ondelete="RESTRICT",
-        ),
-        Index("idx_proposals_strategy", "strategy_id", "created_at"),
-    )
-
-
-class StrategyPlan(Base):
-    """The immutable resolved artifact: logical + resolved + the pin (R3 §7).
-
-    Resolution happens once, against ``pinned_catalog_generation``. Invalidation
-    is derived at read time (a newer generation that re-maps a pinned instrument
-    or retires its record), never stored, so a plan is never rewritten when the
-    catalog moves — and an unrelated generation change leaves it valid.
-
-    ``pinned_catalog_generation`` is ``Text`` here per the portability precedent
-    (the migration and ``schema.sql`` keep the native ``UUID`` and the FK: a plan
-    can never point at a generation that does not exist).
-    """
-
-    __tablename__ = "strategy_plans"
-
-    plan_id = Column(Text, primary_key=True)
-    proposal_id = Column(Text, nullable=False)
-    strategy_id = Column(Text, nullable=False)
-    account_id = Column(Text, nullable=False)
-    plan_kind = Column(Text, nullable=False)
-    plan_hash = Column(Text, nullable=False)
-    logical_plan = Column(JSON, nullable=False)
-    resolved_plan = Column(JSON, nullable=False)
-    pinned_universe_revision_id = Column(Text, nullable=True)
-    pinned_member_hash = Column(Text, nullable=True)
-    pinned_catalog_generation = Column(Text, nullable=False)
-    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
-
-    __table_args__ = (
-        UniqueConstraint("proposal_id", name="uq_plans_proposal"),
         CheckConstraint(
-            "plan_kind IN ('single_instrument', 'target_weights', 'intent_bundle', "
-            "'target_futures', 'option_structure')",
+            "plan_kind IS NULL OR plan_kind IN ('single_instrument', 'target_weights', "
+            "'intent_bundle', 'target_futures', 'option_structure')",
             name="ck_plans_plan_kind",
         ),
         CheckConstraint(
-            "plan_kind <> 'target_weights' OR "
+            "plan_kind IS NULL OR plan_kind <> 'target_weights' OR "
             "(pinned_universe_revision_id IS NOT NULL AND pinned_member_hash IS NOT NULL)",
             name="ck_plans_target_weights_scope",
+        ),
+        # A validated record carries a complete frozen plan of the kind that was
+        # asked for; a refused or received one carries none of it.
+        CheckConstraint(
+            "(proposal_status = 'validated' AND plan_id IS NOT NULL AND plan_kind IS NOT NULL "
+            "AND plan_kind = target_kind AND plan_hash IS NOT NULL AND logical_plan IS NOT NULL "
+            "AND resolved_plan IS NOT NULL AND pinned_catalog_generation IS NOT NULL) "
+            "OR (proposal_status <> 'validated' AND plan_id IS NULL AND plan_kind IS NULL "
+            "AND plan_hash IS NULL AND logical_plan IS NULL AND resolved_plan IS NULL "
+            "AND pinned_universe_revision_id IS NULL AND pinned_member_hash IS NULL "
+            "AND pinned_catalog_generation IS NULL)",
+            name="ck_plans_validated_shape",
         ),
         ForeignKeyConstraint(
             ["strategy_id", "account_id"],
@@ -550,19 +545,11 @@ class StrategyPlan(Base):
             name="fk_plans_strategy_canonical",
             ondelete="RESTRICT",
         ),
-        # Declared because ``strategy_proposals`` IS in this metadata: it orders
-        # the unit of work so the envelope is written before the plan that
-        # references it. The FK to ``instrument_catalog_generations`` stays
-        # undeclared for the same reason the platform FKs do — that table has no
-        # ORM model here, so the database (migration and schema.sql) is the
-        # enforcement point.
-        ForeignKeyConstraint(
-            ["proposal_id"],
-            ["strategy_proposals.proposal_id"],
-            name="fk_plans_proposal",
-            ondelete="RESTRICT",
-        ),
+        # The FK to ``instrument_catalog_generations`` stays undeclared: that
+        # table has no ORM model here, so the database (migration and
+        # schema.sql) is the enforcement point.
         Index("idx_plans_strategy", "strategy_id", "created_at"),
+        Index("idx_plans_run", "strategy_id", "account_id", "strategy_run_id"),
     )
 
 

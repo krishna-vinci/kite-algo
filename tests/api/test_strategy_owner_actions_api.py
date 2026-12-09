@@ -51,7 +51,6 @@ from backend.strategies.attribution_models import (  # noqa: E402
     StrategyPlan,
     StrategyPlanExecutionEvent,
     StrategyPlanOptionRun,
-    StrategyProposal,
 )
 from backend.strategies.models import HostedExecutionRequest  # noqa: E402
 from tests.support.approval_holder import seed_approval_holder  # noqa: E402
@@ -459,7 +458,8 @@ def _seed_plan(
     session = session_factory()
     try:
         session.add(
-            StrategyProposal(
+            StrategyPlan(
+                plan_id=plan_id,
                 proposal_id=f"prop-{plan_id}",
                 strategy_id=strategy_id,
                 account_id=str(account),
@@ -469,19 +469,7 @@ def _seed_plan(
                 target_kind=plan_kind,
                 payload={},
                 payload_sha256="payload-sha",
-                status="validated",
-            )
-        )
-        # The envelope must be durable before the plan that references it: the FK
-        # is enforced (PRAGMA foreign_keys=ON), and SQLAlchemy orders inserts by
-        # mapper relationship, not by schema constraint.
-        session.flush()
-        session.add(
-            StrategyPlan(
-                plan_id=plan_id,
-                proposal_id=f"prop-{plan_id}",
-                strategy_id=strategy_id,
-                account_id=str(account),
+                proposal_status="validated",
                 plan_kind=plan_kind,
                 plan_hash=f"hash-{plan_id}",
                 logical_plan={},

@@ -480,7 +480,7 @@ def _proposals_for(harness, child: Child) -> int:
         return int(
             session.execute(
                 text(
-                    "SELECT COUNT(*) FROM strategy_proposals WHERE strategy_run_id = :run"
+                    "SELECT COUNT(*) FROM strategy_plans WHERE strategy_run_id = :run"
                 ),
                 {"run": child.run_id},
             ).scalar()

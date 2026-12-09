@@ -104,6 +104,21 @@ def _upgrade(db_url: str, revision: str = "head") -> None:
             os.environ["DATABASE_URL"] = original
 
 
+def _downgrade(db_url: str, revision: str) -> None:
+    original = os.environ.get("DATABASE_URL")
+    os.environ["DATABASE_URL"] = db_url
+    cfg = Config("backend/alembic.ini")
+    cfg.set_main_option("sqlalchemy.url", db_url)
+    cfg.set_main_option("script_location", "backend/alembic")
+    try:
+        command.downgrade(cfg, revision)
+    finally:
+        if original is None:
+            os.environ.pop("DATABASE_URL", None)
+        else:
+            os.environ["DATABASE_URL"] = original
+
+
 class _PgTestCase(unittest.TestCase):
     """Per-test disposable database, dropped on the way out."""
 
@@ -242,7 +257,7 @@ def submission(**overrides) -> ProposalSubmission:
 class TestMigration(_PgTestCase):
     def test_migration_head_and_shape(self):
         sf = self.make_db()
-        assert _scalar(sf, "SELECT version_num FROM alembic_version") >= "20260917_000027"
+        assert _scalar(sf, "SELECT version_num FROM alembic_version") >= "20261210_000068"
         tables = {
             row[0]
             for row in _rows(
@@ -251,19 +266,20 @@ class TestMigration(_PgTestCase):
                 "('strategy_proposals','strategy_plans','strategy_proposal_journal')",
             )
         }
-        assert len(tables) == 3
+        # Proposals and plans are one record: the old table is gone.
+        assert tables == {"strategy_plans", "strategy_proposal_journal"}
         constraints = {
             row[0]
             for row in _rows(
                 sf,
                 "SELECT conname FROM pg_constraint WHERE conname IN "
-                "('uq_proposals_strategy_evaluation','uq_plans_proposal','ck_proposals_status',"
-                "'ck_proposals_scheduled_requires_job','ck_plans_target_weights_scope',"
-                "'strategy_proposals_strategy_id_account_id_fkey',"
+                "('uq_plans_strategy_evaluation','uq_plans_plan_id','ck_plans_proposal_status',"
+                "'ck_plans_scheduled_requires_job','ck_plans_target_weights_scope',"
+                "'ck_plans_validated_shape','strategy_plans_pkey',"
                 "'strategy_plans_pinned_catalog_generation_fkey')",
             )
         }
-        assert len(constraints) == 7
+        assert len(constraints) == 8
         triggers = {
             row[0]
             for row in _rows(
@@ -273,7 +289,7 @@ class TestMigration(_PgTestCase):
                 "'trg_strategy_proposal_journal_immutable')",
             )
         }
-        assert len(triggers) == 3
+        assert triggers == {"trg_strategy_plans_immutable", "trg_strategy_proposal_journal_immutable"}
 
     def test_upgrade_from_prior_head_is_additive(self):
         sf = self.make_db("20260917_000026")
@@ -287,7 +303,7 @@ class TestMigration(_PgTestCase):
         assert _scalar(sf, "SELECT version_num FROM alembic_version") >= "20260917_000027"
         # Pre-existing data survives; the three new tables start empty.
         assert _scalar(sf, "SELECT name FROM public.strategies WHERE id='stg-g1'") == "G1 strategy"
-        for table in ("strategy_proposals", "strategy_plans", "strategy_proposal_journal"):
+        for table in ("strategy_plans", "strategy_proposal_journal"):
             assert _scalar(sf, f"SELECT COUNT(*) FROM public.{table}") == 0
 
 
@@ -307,12 +323,11 @@ class TestImmutability(_PgTestCase):
             strategy_id="stg-A", evaluation_id="eval-1"
         )
 
-    def test_insert_only_triggers_on_all_three_tables(self):
+    def test_insert_only_triggers_on_both_tables(self):
         sf = self.make_db()
         self._seed_plan(sf)
         for statement in (
-            "UPDATE public.strategy_proposals SET status = 'refused'",
-            "DELETE FROM public.strategy_proposals",
+            "UPDATE public.strategy_plans SET proposal_status = 'refused'",
             "UPDATE public.strategy_plans SET plan_hash = 'x'",
             "DELETE FROM public.strategy_plans",
             "UPDATE public.strategy_proposal_journal SET event = 'conflict'",
@@ -335,30 +350,18 @@ class TestImmutability(_PgTestCase):
             ProposalStore(session_factory=sf).submit(
                 submission(strategy_id="stg-A", account_id="kite:OTHER")
             )
-        assert _scalar(sf, "SELECT COUNT(*) FROM public.strategy_proposals") == 0
+        assert _scalar(sf, "SELECT COUNT(*) FROM public.strategy_plans") == 0
 
         # The raw insert is refused the same way, so nothing can route around the
         # store and write a drifting envelope.
         with pytest.raises(Exception):
             _exec(
                 sf,
-                "INSERT INTO public.strategy_proposals "
+                "INSERT INTO public.strategy_plans "
                 "(proposal_id, strategy_id, account_id, evaluation_id, evaluation_kind, "
-                " strategy_run_id, target_kind, payload, payload_sha256, status) "
+                " strategy_run_id, target_kind, payload, payload_sha256, proposal_status) "
                 "VALUES (gen_random_uuid(), 'stg-A', 'kite:OTHER', 'eval-x', 'run_now', 'run-x', "
                 " 'single_instrument', '{}'::jsonb, 'sha', 'received')",
-            )
-
-        # A plan cannot outlive its envelope's account agreement either.
-        with pytest.raises(Exception):
-            _exec(
-                sf,
-                "INSERT INTO public.strategy_plans "
-                "(plan_id, proposal_id, strategy_id, account_id, plan_kind, plan_hash, "
-                " logical_plan, resolved_plan, pinned_catalog_generation) "
-                "VALUES (gen_random_uuid(), gen_random_uuid(), 'stg-A', 'kite:OTHER', "
-                " 'single_instrument', 'h', '{}'::jsonb, '{}'::jsonb, :gen)",
-                {"gen": G1},
             )
 
     def test_scheduled_occurrence_without_job_is_refused_by_check(self):
@@ -368,9 +371,9 @@ class TestImmutability(_PgTestCase):
         with pytest.raises(Exception):
             _exec(
                 sf,
-                "INSERT INTO public.strategy_proposals "
+                "INSERT INTO public.strategy_plans "
                 "(proposal_id, strategy_id, account_id, evaluation_id, evaluation_kind, "
-                " strategy_run_id, target_kind, payload, payload_sha256, status) "
+                " strategy_run_id, target_kind, payload, payload_sha256, proposal_status) "
                 "VALUES (gen_random_uuid(), 'stg-A', 'kite:A', 'eval-s', 'scheduled_occurrence', "
                 " 'run-1', 'single_instrument', '{}'::jsonb, 'sha', 'received')",
             )
@@ -419,7 +422,6 @@ class TestConcurrency(_PgTestCase):
         }
         # Both callers converge on ONE envelope, and never a duplicate.
         assert len(proposal_ids) == 1, outcomes
-        assert _scalar(sf, "SELECT COUNT(*) FROM public.strategy_proposals") == 1
         assert _scalar(sf, "SELECT COUNT(*) FROM public.strategy_plans") == 1
         idempotent_flags = sorted(
             item[1]["idempotent"] for item in outcomes if item[0] == "ok"
@@ -468,7 +470,7 @@ class TestConcurrency(_PgTestCase):
         assert not errors, errors
         # One wins, the other is a conflict — never a second envelope.
         assert sorted(item[0] for item in outcomes) == ["conflict", "ok"], outcomes
-        assert _scalar(sf, "SELECT COUNT(*) FROM public.strategy_proposals") == 1
+        assert _scalar(sf, "SELECT COUNT(*) FROM public.strategy_plans") == 1
         assert _scalar(
             sf,
             "SELECT COUNT(*) FROM public.strategy_proposal_journal WHERE event='conflict'",
@@ -878,7 +880,119 @@ class TestJournal(_PgTestCase):
             )
         # One continuous job, three evaluations, three envelopes — and nothing in
         # the contract caps evaluations per job.
-        assert _scalar(sf, "SELECT COUNT(*) FROM public.strategy_proposals") == 3
+        assert _scalar(sf, "SELECT COUNT(*) FROM public.strategy_plans") == 3
         assert _scalar(
             sf, "SELECT COUNT(DISTINCT proposal_id) FROM public.strategy_proposal_journal"
         ) == 3
+
+
+# ---------------------------------------------------------------------------
+# 7. proposals and plans are one record (migration 20261210_000068)
+# ---------------------------------------------------------------------------
+
+
+class TestProposalsMergedIntoPlans(_PgTestCase):
+    VALIDATED = "c0000000-0000-0000-0000-000000000001"
+    REFUSED = "c0000000-0000-0000-0000-000000000002"
+    PLAN = "d0000000-0000-0000-0000-000000000001"
+
+    def _fk_count(self, sf):
+        return _scalar(
+            sf,
+            "SELECT COUNT(*) FROM pg_constraint "
+            "WHERE contype = 'f' AND confrelid = 'public.strategy_plans'::regclass",
+        )
+
+    def _seed_old_shape(self, sf):
+        seed_generation(sf, G1, T1)
+        seed_strategy(sf)
+        for proposal_id, evaluation_id, status in (
+            (self.VALIDATED, "eval-ok", "validated"),
+            (self.REFUSED, "eval-no", "refused"),
+        ):
+            _exec(
+                sf,
+                "INSERT INTO public.strategy_proposals "
+                "(proposal_id, strategy_id, account_id, evaluation_id, evaluation_kind, "
+                " strategy_run_id, target_kind, payload, payload_sha256, status) "
+                "VALUES (:pid, 'stg-A', 'kite:A', :eid, 'run_now', 'run-1', "
+                " 'single_instrument', '{\"a\": 1}'::jsonb, 'sha', :status)",
+                {"pid": proposal_id, "eid": evaluation_id, "status": status},
+            )
+        _exec(
+            sf,
+            "INSERT INTO public.strategy_plans "
+            "(plan_id, proposal_id, strategy_id, account_id, plan_kind, plan_hash, "
+            " logical_plan, resolved_plan, pinned_catalog_generation) "
+            "VALUES (:plan, :pid, 'stg-A', 'kite:A', 'single_instrument', 'hash', "
+            " '{}'::jsonb, '{\"legs\": []}'::jsonb, :gen)",
+            {"plan": self.PLAN, "pid": self.VALIDATED, "gen": G1},
+        )
+
+    def test_round_trip_keeps_the_plan_and_the_refused_proposal(self):
+        sf = self.make_db("20261210_000067")
+        db_url = _url_for(self._created[-1])
+        self._seed_old_shape(sf)
+        old_fks = self._fk_count(sf)
+        assert old_fks >= 1
+
+        _upgrade(db_url, "head")
+        assert _scalar(sf, "SELECT to_regclass('public.strategy_proposals')") is None
+        assert self._fk_count(sf) == old_fks
+        rows = {
+            str(row[0]): row[1:]
+            for row in _rows(
+                sf,
+                "SELECT proposal_id, plan_id::text, proposal_status, plan_hash, evaluation_id "
+                "FROM public.strategy_plans",
+            )
+        }
+        assert rows[self.VALIDATED] == (self.PLAN, "validated", "hash", "eval-ok")
+        assert rows[self.REFUSED] == (None, "refused", None, "eval-no")
+        # The plan id stays the foreign-key handle; a refusal can never be referenced.
+        with pytest.raises(Exception):
+            _exec(sf, "UPDATE public.strategy_plans SET plan_hash = 'x'")
+        # A validated record without a complete plan is refused by the database.
+        with pytest.raises(Exception):
+            _exec(
+                sf,
+                "INSERT INTO public.strategy_plans "
+                "(proposal_id, strategy_id, account_id, evaluation_id, evaluation_kind, "
+                " strategy_run_id, target_kind, payload, payload_sha256, proposal_status) "
+                "VALUES (gen_random_uuid(), 'stg-A', 'kite:A', 'eval-bad', 'run_now', 'run-1', "
+                " 'single_instrument', '{}'::jsonb, 'sha', 'validated')",
+            )
+
+        _downgrade(db_url, "20261210_000067")
+        assert self._fk_count(sf) == old_fks
+        statuses = {
+            str(row[0]): row[1]
+            for row in _rows(sf, "SELECT proposal_id, status FROM public.strategy_proposals")
+        }
+        assert statuses == {self.VALIDATED: "validated", self.REFUSED: "refused"}
+        assert [str(row[0]) for row in _rows(sf, "SELECT plan_id FROM public.strategy_plans")] == [
+            self.PLAN
+        ]
+        with pytest.raises(Exception):
+            _exec(sf, "DELETE FROM public.strategy_proposals")
+
+        _upgrade(db_url, "head")
+        assert _scalar(sf, "SELECT COUNT(*) FROM public.strategy_plans") == 2
+        assert _scalar(
+            sf, "SELECT COUNT(*) FROM public.strategy_plans WHERE plan_id IS NULL"
+        ) == 1
+
+    def test_store_keeps_a_refusal_as_a_row_without_a_plan(self):
+        sf = self.make_db()
+        seed_generation(sf, G1, T1)
+        seed_strategy(sf)
+        result = ProposalStore(session_factory=sf).submit(submission())
+        assert result["status"] == "refused" and result["plan"] is None
+        assert _scalar(
+            sf,
+            "SELECT proposal_status || ':' || COALESCE(plan_id::text, 'none') "
+            "FROM public.strategy_plans",
+        ) == "refused:none"
+        store = ProposalStore(session_factory=sf)
+        assert store.plan_for_proposal(result["proposal_id"]) is None
+        assert store.get_proposal(result["proposal_id"])["status"] == "refused"

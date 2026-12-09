@@ -120,7 +120,6 @@ class ProposalTestCase(unittest.TestCase):
             Strategy,
             StrategyAdmissionPolicy,
             StrategyPlan,
-            StrategyProposal,
             StrategyProposalJournal,
         )
         from backend.workflows.repository import Base as _Base
@@ -129,7 +128,6 @@ class ProposalTestCase(unittest.TestCase):
             self.engine,
             tables=[
                 Strategy.__table__,
-                StrategyProposal.__table__,
                 StrategyPlan.__table__,
                 StrategyProposalJournal.__table__,
                 # A weights plan freezes its capital basis from the recorded
@@ -736,9 +734,9 @@ class ProposalStoreTests(ProposalTestCase):
         # The envelope is not re-inserted and the plan is not re-created.
         with self.factory() as session:
             envelopes = session.execute(
-                text("SELECT COUNT(*) FROM strategy_proposals")
+                text("SELECT COUNT(*) FROM strategy_plans")
             ).scalar()
-            plans = session.execute(text("SELECT COUNT(*) FROM strategy_plans")).scalar()
+            plans = session.execute(text("SELECT COUNT(plan_id) FROM strategy_plans")).scalar()
         self.assertEqual((envelopes, plans), (1, 1))
         self.assertEqual(second["plan"]["plan_id"], first["plan"]["plan_id"])
         self.assertEqual([event for event, _ in self._journal()], ["received", "plan_created", "idempotent_retry"])
@@ -764,7 +762,7 @@ class ProposalStoreTests(ProposalTestCase):
 
         # The original envelope is untouched, and nothing new was created.
         with self.factory() as session:
-            count = session.execute(text("SELECT COUNT(*) FROM strategy_proposals")).scalar()
+            count = session.execute(text("SELECT COUNT(*) FROM strategy_plans")).scalar()
         self.assertEqual(count, 1)
         events = [event for event, _ in self._journal()]
         self.assertIn("conflict", events)
@@ -787,7 +785,7 @@ class ProposalStoreTests(ProposalTestCase):
         ]
         self.assertEqual(len({item["proposal_id"] for item in created}), 3)
         with self.factory() as session:
-            count = session.execute(text("SELECT COUNT(*) FROM strategy_proposals")).scalar()
+            count = session.execute(text("SELECT COUNT(*) FROM strategy_plans")).scalar()
         self.assertEqual(count, 3)
         # Nothing in the contract limits evaluations per job — that is what makes
         # a continuous intraday strategy possible.
@@ -842,14 +840,18 @@ class ProposalStoreTests(ProposalTestCase):
             [event for event, _ in self._journal()], ["received", "plan_created"]
         )
 
-        # Exactly one plan per proposal: the UNIQUE constraint refuses a second.
+        # Exactly one record per proposal: the primary key refuses a second.
         with self.assertRaises(Exception):
             with self.factory() as session:
                 session.execute(
                     text(
                         "INSERT INTO strategy_plans (plan_id, proposal_id, strategy_id, account_id, "
-                        " plan_kind, plan_hash, logical_plan, resolved_plan, pinned_catalog_generation) "
-                        "VALUES ('dup', :pid, 'stg-A', 'kite:A', 'single_instrument', 'h', '{}', '{}', :gen)"
+                        " evaluation_id, evaluation_kind, strategy_run_id, target_kind, payload, "
+                        " payload_sha256, proposal_status, plan_kind, plan_hash, logical_plan, "
+                        " resolved_plan, pinned_catalog_generation) "
+                        "VALUES ('dup', :pid, 'stg-A', 'kite:A', 'eval-dup', 'run_now', 'run-1', "
+                        " 'single_instrument', '{}', 'sha', 'validated', 'single_instrument', 'h', "
+                        " '{}', '{}', :gen)"
                     ),
                     {"pid": plan["proposal_id"], "gen": G2},
                 )
@@ -894,8 +896,8 @@ class ProposalStoreTests(ProposalTestCase):
         result = store.submit(self._submission())
         self.assertEqual(result["status"], "refused")
         with self.factory() as session:
-            plans = session.execute(text("SELECT COUNT(*) FROM strategy_plans")).scalar()
-            status = session.execute(text("SELECT status FROM strategy_proposals")).scalar()
+            plans = session.execute(text("SELECT COUNT(plan_id) FROM strategy_plans")).scalar()
+            status = session.execute(text("SELECT proposal_status FROM strategy_plans")).scalar()
         # A failed compile leaves the refusal and NO plan.
         self.assertEqual((plans, status), (0, "refused"))
         self.assertEqual(
@@ -1221,7 +1223,7 @@ class TargetWeightsPlanTests(ProposalTestCase):
 
         with self.factory() as session:
             return list(
-                session.execute(text("SELECT plan_id FROM strategy_plans")).scalars().all()
+                session.execute(text("SELECT plan_id FROM strategy_plans WHERE plan_id IS NOT NULL")).scalars().all()
             )
 
     def test_the_platform_freezes_the_capital_basis_when_it_matches(self):

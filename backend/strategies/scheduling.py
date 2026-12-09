@@ -524,7 +524,6 @@ class ScheduleScheduler:
         from backend.strategies.attribution_models import (
             LivePlanSubmission,
             StrategyPlan,
-            StrategyProposal,
             StrategyReservation,
         )
         from backend.strategies.live_states import LIVE_UNRESOLVED_STATES
@@ -534,7 +533,7 @@ class ScheduleScheduler:
             with self.session_factory() as session:
                 rows = session.execute(
                     select(
-                        StrategyProposal.status,
+                        StrategyPlan.proposal_status,
                         StrategyReservation.status,
                         StrategyJob.status,
                         StrategyJob.reconciled_at,
@@ -548,15 +547,14 @@ class ScheduleScheduler:
                     )
                     .select_from(StrategyScheduleOccurrence)
                     .outerjoin(
-                        StrategyProposal,
+                        StrategyPlan,
                         and_(
-                            StrategyProposal.evaluation_id
+                            StrategyPlan.evaluation_id
                             == StrategyScheduleOccurrence.evaluation_id,
-                            StrategyProposal.strategy_id == str(strategy_id),
-                            StrategyProposal.account_id == str(account_scope),
+                            StrategyPlan.strategy_id == str(strategy_id),
+                            StrategyPlan.account_id == str(account_scope),
                         ),
                     )
-                    .outerjoin(StrategyPlan, StrategyPlan.proposal_id == StrategyProposal.proposal_id)
                     .outerjoin(StrategyReservation, StrategyReservation.plan_id == StrategyPlan.plan_id)
                     .outerjoin(HostedExecutionRequest, HostedExecutionRequest.plan_id == StrategyPlan.plan_id)
                     .outerjoin(

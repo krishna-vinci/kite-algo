@@ -295,23 +295,15 @@ def _seed_plan(factory, strategy_id):
         )
         session.execute(
             text(
-                "INSERT INTO strategy_proposals "
-                "(proposal_id, strategy_id, account_id, evaluation_id, evaluation_kind, "
-                " strategy_run_id, target_kind, payload, payload_sha256, status) "
-                "VALUES (CAST(:p AS uuid), :s, :a, :p, 'run_now', 'run-1', "
-                " 'intent_bundle', '{}', 'sha', 'validated') "
-                "ON CONFLICT (proposal_id) DO NOTHING"
-            ),
-            {"p": PLAN_ID, "s": str(strategy_id), "a": ACCOUNT},
-        )
-        session.execute(
-            text(
                 "INSERT INTO strategy_plans "
-                "(plan_id, proposal_id, strategy_id, account_id, plan_kind, plan_hash, "
-                " logical_plan, resolved_plan, pinned_catalog_generation) "
-                "VALUES (CAST(:p AS uuid), CAST(:p AS uuid), :s, :a, 'intent_bundle', "
+                "(plan_id, proposal_id, strategy_id, account_id, evaluation_id, "
+                " evaluation_kind, strategy_run_id, target_kind, payload, payload_sha256, "
+                " proposal_status, plan_kind, plan_hash, logical_plan, resolved_plan, "
+                " pinned_catalog_generation) "
+                "VALUES (CAST(:p AS uuid), CAST(:p AS uuid), :s, :a, :p, 'run_now', 'run-1', "
+                " 'intent_bundle', '{}', 'sha', 'validated', 'intent_bundle', "
                 " 'hash', '{}', '{}', CAST(:g AS uuid)) "
-                "ON CONFLICT (plan_id) DO NOTHING"
+                "ON CONFLICT (proposal_id) DO NOTHING"
             ),
             {"p": PLAN_ID, "s": str(strategy_id), "a": ACCOUNT, "g": GENERATION_ID},
         )
@@ -443,30 +435,19 @@ def _hold_option_structure(
         )
         session.execute(
             text(
-                "INSERT INTO strategy_proposals "
-                "(proposal_id, strategy_id, account_id, evaluation_id, evaluation_kind, "
-                " strategy_run_id, target_kind, payload, payload_sha256, status) "
-                "VALUES (CAST(:p AS uuid), :s, :a, :p, 'run_now', :run, 'option_structure', "
-                " '{}', 'sha', 'validated')"
-            ),
-            {
-                "p": proposal_id,
-                "s": str(strategy_id),
-                "a": ACCOUNT,
-                "run": run_id,
-            },
-        )
-        session.execute(
-            text(
                 "INSERT INTO strategy_plans "
-                "(plan_id, proposal_id, strategy_id, account_id, plan_kind, plan_hash, "
-                " logical_plan, resolved_plan, pinned_catalog_generation) "
-                "VALUES (CAST(:p AS uuid), CAST(:prop AS uuid), :s, :a, 'option_structure', "
+                "(plan_id, proposal_id, strategy_id, account_id, evaluation_id, "
+                " evaluation_kind, strategy_run_id, target_kind, payload, payload_sha256, "
+                " proposal_status, plan_kind, plan_hash, logical_plan, resolved_plan, "
+                " pinned_catalog_generation) "
+                "VALUES (CAST(:p AS uuid), CAST(:prop AS uuid), :s, :a, :prop, 'run_now', :run, "
+                " 'option_structure', '{}', 'sha', 'validated', 'option_structure', "
                 " 'hash', '{}', CAST(:resolved AS jsonb), CAST(:gen AS uuid))"
             ),
             {
                 "p": plan_id,
                 "prop": proposal_id,
+                "run": run_id,
                 "s": str(strategy_id),
                 "a": ACCOUNT,
                 "gen": GENERATION_ID,

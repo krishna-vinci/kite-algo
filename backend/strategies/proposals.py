@@ -39,7 +39,6 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from backend.strategies.attribution_models import (
     StrategyPlan,
-    StrategyProposal,
     StrategyProposalJournal,
 )
 from backend.strategies.compiler import (
@@ -58,7 +57,7 @@ from backend.options.market.freshness import (
     option_chain_freeze_evidence,
 )
 
-#: Evaluation kinds a client may assert (mirrors ``ck_proposals_evaluation_kind``).
+#: Evaluation kinds a client may assert (mirrors ``ck_plans_evaluation_kind``).
 EVALUATION_KINDS = ("scheduled_occurrence", "session_occurrence", "run_now")
 
 
@@ -128,16 +127,16 @@ class ProposalStore:
     def get_proposal(self, proposal_id: str) -> Optional[Dict[str, Any]]:
         with self.session_factory() as session:
             row = session.execute(
-                select(StrategyProposal).where(StrategyProposal.proposal_id == str(proposal_id))
+                select(StrategyPlan).where(StrategyPlan.proposal_id == str(proposal_id))
             ).scalar_one_or_none()
             return self._proposal_view(row) if row is not None else None
 
     def find_by_evaluation(self, *, strategy_id: str, evaluation_id: str) -> Optional[Dict[str, Any]]:
         with self.session_factory() as session:
             row = session.execute(
-                select(StrategyProposal).where(
-                    StrategyProposal.strategy_id == str(strategy_id),
-                    StrategyProposal.evaluation_id == str(evaluation_id),
+                select(StrategyPlan).where(
+                    StrategyPlan.strategy_id == str(strategy_id),
+                    StrategyPlan.evaluation_id == str(evaluation_id),
                 )
             ).scalar_one_or_none()
             return self._proposal_view(row) if row is not None else None
@@ -145,7 +144,10 @@ class ProposalStore:
     def plan_for_proposal(self, proposal_id: str) -> Optional[Dict[str, Any]]:
         with self.session_factory() as session:
             row = session.execute(
-                select(StrategyPlan).where(StrategyPlan.proposal_id == str(proposal_id))
+                select(StrategyPlan).where(
+                    StrategyPlan.proposal_id == str(proposal_id),
+                    StrategyPlan.plan_id.is_not(None),
+                )
             ).scalar_one_or_none()
             return self._plan_view(row) if row is not None else None
 
@@ -160,9 +162,9 @@ class ProposalStore:
     def list_proposals(self, *, strategy_id: str, limit: int = 50) -> list:
         with self.session_factory() as session:
             rows = session.execute(
-                select(StrategyProposal)
-                .where(StrategyProposal.strategy_id == str(strategy_id))
-                .order_by(StrategyProposal.created_at.desc())
+                select(StrategyPlan)
+                .where(StrategyPlan.strategy_id == str(strategy_id))
+                .order_by(StrategyPlan.created_at.desc())
                 .limit(int(limit))
             ).scalars().all()
             return [self._proposal_view(row) for row in rows]
@@ -187,7 +189,7 @@ class ProposalStore:
             ]
 
     @staticmethod
-    def _proposal_view(row: StrategyProposal) -> Dict[str, Any]:
+    def _proposal_view(row: StrategyPlan) -> Dict[str, Any]:
         return {
             "proposal_id": str(row.proposal_id),
             "strategy_id": str(row.strategy_id),
@@ -199,7 +201,7 @@ class ProposalStore:
             "target_kind": str(row.target_kind),
             "payload": dict(row.payload or {}),
             "payload_sha256": str(row.payload_sha256),
-            "status": str(row.status),
+            "status": str(row.proposal_status),
         }
 
     @staticmethod
@@ -330,7 +332,7 @@ class ProposalStore:
         if submission.evaluation_kind in ("scheduled_occurrence", "session_occurrence") and (
             not submission.job_id
         ):
-            # Mirrors ck_proposals_scheduled_requires_job: a scheduled or
+            # Mirrors ck_plans_scheduled_requires_job: a scheduled or
             # session occurrence always names the job that produced it.
             raise ProposalStoreError("a scheduled occurrence requires job_id")
 
@@ -561,20 +563,21 @@ class ProposalStore:
                             refusal = ValidationRefusal(REASON, {"tradingsymbol": symbol, "case_id": str(case)})
                             break
             status = "refused" if refusal is not None else "validated"
-            session.add(
-                StrategyProposal(
-                    proposal_id=proposal_id,
-                    strategy_id=submission.strategy_id,
-                    account_id=submission.account_id,
-                    evaluation_id=submission.evaluation_id,
-                    evaluation_kind=submission.evaluation_kind,
-                    job_id=submission.job_id,
-                    strategy_run_id=submission.strategy_run_id,
-                    target_kind=submission.target_kind,
-                    payload=dict(submission.payload),
-                    payload_sha256=digest,
-                    status=status,
-                )
+            # One record carries the decision and, when it validated, its frozen
+            # plan: both land in ONE insert, so a plan can never exist without
+            # its envelope and a refusal keeps its row with the plan columns NULL.
+            row = StrategyPlan(
+                proposal_id=proposal_id,
+                strategy_id=submission.strategy_id,
+                account_id=submission.account_id,
+                evaluation_id=submission.evaluation_id,
+                evaluation_kind=submission.evaluation_kind,
+                job_id=submission.job_id,
+                strategy_run_id=submission.strategy_run_id,
+                target_kind=submission.target_kind,
+                payload=dict(submission.payload),
+                payload_sha256=digest,
+                proposal_status=status,
             )
             session.add(
                 StrategyProposalJournal(
@@ -589,12 +592,8 @@ class ProposalStore:
             )
 
             plan_view: Optional[Dict[str, Any]] = None
-            # The envelope must reach the database before the plan that
-            # references it. Flushing here makes that ordering explicit rather
-            # than depending on the unit of work's table sort — still ONE
-            # transaction, so a later failure still leaves no plan behind.
-            session.flush()
             if refusal is not None:
+                session.add(row)
                 session.add(
                     StrategyProposalJournal(
                         id=str(uuid.uuid4()),
@@ -617,21 +616,15 @@ class ProposalStore:
                     logical=compiled.logical, resolved=compiled.resolved, pin=pin
                 )
                 plan_id = str(uuid.uuid4())
-                session.add(
-                    StrategyPlan(
-                        plan_id=plan_id,
-                        proposal_id=proposal_id,
-                        strategy_id=submission.strategy_id,
-                        account_id=submission.account_id,
-                        plan_kind=compiled.target_kind,
-                        plan_hash=plan_hash,
-                        logical_plan=dict(compiled.logical),
-                        resolved_plan=dict(compiled.resolved),
-                        pinned_universe_revision_id=compiled.universe_revision_id,
-                        pinned_member_hash=compiled.member_hash,
-                        pinned_catalog_generation=str(compiled.resolved["catalog_generation"]),
-                    )
-                )
+                row.plan_id = plan_id
+                row.plan_kind = compiled.target_kind
+                row.plan_hash = plan_hash
+                row.logical_plan = dict(compiled.logical)
+                row.resolved_plan = dict(compiled.resolved)
+                row.pinned_universe_revision_id = compiled.universe_revision_id
+                row.pinned_member_hash = compiled.member_hash
+                row.pinned_catalog_generation = str(compiled.resolved["catalog_generation"])
+                session.add(row)
                 session.add(
                     StrategyProposalJournal(
                         id=str(uuid.uuid4()),

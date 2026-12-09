@@ -157,26 +157,13 @@ class _Env:
         with factory() as session:
             session.execute(
                 text(
-                    "INSERT INTO strategy_proposals (proposal_id, strategy_id, account_id, "
-                    " evaluation_id, evaluation_kind, strategy_run_id, target_kind, payload, "
-                    " payload_sha256, status) VALUES (:pid, :sid, :account, :eval, 'run_now', "
-                    " :run, :kind, '{}', 'sha', 'validated')"
-                ),
-                {
-                    "pid": self.proposal_id,
-                    "sid": self.strategy_id,
-                    "account": self.account_id,
-                    "eval": f"eval-{self.plan_id}",
-                    "run": run_id,
-                    "kind": plan_kind,
-                },
-            )
-            session.execute(
-                text(
                     "INSERT INTO strategy_plans (plan_id, proposal_id, strategy_id, account_id, "
-                    " plan_kind, plan_hash, logical_plan, resolved_plan, pinned_catalog_generation, "
+                    " evaluation_id, evaluation_kind, strategy_run_id, target_kind, payload, "
+                    " payload_sha256, proposal_status, plan_kind, plan_hash, logical_plan, "
+                    " resolved_plan, pinned_catalog_generation, "
                     " pinned_universe_revision_id, pinned_member_hash) "
-                    "VALUES (:pid, :prop, :sid, :account, :kind, 'plan-hash-1', '{}', :resolved, "
+                    "VALUES (:pid, :prop, :sid, :account, :eval, 'run_now', :run, :kind, '{}', "
+                    " 'sha', 'validated', :kind, 'plan-hash-1', '{}', :resolved, "
                     " :gen, NULL, NULL)"
                 ),
                 {
@@ -184,6 +171,8 @@ class _Env:
                     "prop": self.proposal_id,
                     "sid": self.strategy_id,
                     "account": self.account_id,
+                    "eval": f"eval-{self.plan_id}",
+                    "run": run_id,
                     "kind": plan_kind,
                     "resolved": json.dumps(self.resolved),
                     "gen": G1,
@@ -278,33 +267,22 @@ class _Env:
         with self.factory() as session:
             session.execute(
                 _text(
-                    "INSERT INTO strategy_proposals (proposal_id, strategy_id, account_id, "
-                    " evaluation_id, evaluation_kind, strategy_run_id, target_kind, payload, "
-                    " payload_sha256, status) VALUES (:pid, :sid, :account, :eval, 'run_now', "
-                    " :run, :kind, '{}', 'sha', 'validated')"
-                ),
-                {
-                    "pid": proposal_id,
-                    "sid": self.strategy_id,
-                    "account": self.account_id,
-                    "eval": f"eval-{plan_id}",
-                    "run": self.run_id,
-                    "kind": "single_instrument",
-                },
-            )
-            session.execute(
-                _text(
                     "INSERT INTO strategy_plans (plan_id, proposal_id, strategy_id, account_id, "
-                    " plan_kind, plan_hash, logical_plan, resolved_plan, pinned_catalog_generation, "
+                    " evaluation_id, evaluation_kind, strategy_run_id, target_kind, payload, "
+                    " payload_sha256, proposal_status, plan_kind, plan_hash, logical_plan, "
+                    " resolved_plan, pinned_catalog_generation, "
                     " pinned_universe_revision_id, pinned_member_hash) "
-                    "VALUES (:pid, :prop, :sid, :account, 'single_instrument', 'plan-hash-2', "
-                    " '{}', :resolved, :gen, NULL, NULL)"
+                    "VALUES (:pid, :prop, :sid, :account, :eval, 'run_now', :run, "
+                    " 'single_instrument', '{}', 'sha', 'validated', 'single_instrument', "
+                    " 'plan-hash-2', '{}', :resolved, :gen, NULL, NULL)"
                 ),
                 {
                     "pid": plan_id,
                     "prop": proposal_id,
                     "sid": self.strategy_id,
                     "account": self.account_id,
+                    "eval": f"eval-{plan_id}",
+                    "run": self.run_id,
                     "resolved": _json.dumps(
                         {"target_kind": "single_instrument", "legs": [self.leg]}
                     ),

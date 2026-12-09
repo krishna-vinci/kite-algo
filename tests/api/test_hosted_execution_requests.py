@@ -52,7 +52,6 @@ from backend.strategies.attribution_models import (  # noqa: E402
     StrategyPlanOptionRun,
     StrategyPositionProjection,
     StrategyProjectionState,
-    StrategyProposal,
     StrategyRunBinding,
 )
 from backend.strategies.execution import ExecutionRefusal  # noqa: E402
@@ -343,7 +342,8 @@ def _plan(
     ]
     with factory() as session:
         session.add(
-            StrategyProposal(
+            StrategyPlan(
+                plan_id=plan_id,
                 proposal_id=proposal_id,
                 strategy_id=str(strategy.id),
                 account_id=str(account),
@@ -354,16 +354,7 @@ def _plan(
                 target_kind="single_instrument",
                 payload={"legs": legs},
                 payload_sha256="p" * 64,
-                status="validated",
-            )
-        )
-        session.flush()
-        session.add(
-            StrategyPlan(
-                plan_id=plan_id,
-                proposal_id=proposal_id,
-                strategy_id=str(strategy.id),
-                account_id=str(account),
+                proposal_status="validated",
                 plan_kind="single_instrument",
                 plan_hash=plan_hash,
                 logical_plan={"legs": legs},
@@ -445,7 +436,8 @@ def _option_plan(
     }
     with factory() as session:
         session.add(
-            StrategyProposal(
+            StrategyPlan(
+                plan_id=plan_id,
                 proposal_id=proposal_id,
                 strategy_id=str(strategy.id),
                 account_id=str(account),
@@ -456,16 +448,7 @@ def _option_plan(
                 target_kind="option_structure",
                 payload={"legs": legs, "phase": "entry"},
                 payload_sha256="o" * 64,
-                status="validated",
-            )
-        )
-        session.flush()
-        session.add(
-            StrategyPlan(
-                plan_id=plan_id,
-                proposal_id=proposal_id,
-                strategy_id=str(strategy.id),
-                account_id=str(account),
+                proposal_status="validated",
                 plan_kind="option_structure",
                 plan_hash="h" * 64,
                 logical_plan={"legs": legs},
@@ -514,7 +497,8 @@ def _option_adjust_plan(
         resolved["protection_policy"] = protection_policy
     with factory() as session:
         session.add(
-            StrategyProposal(
+            StrategyPlan(
+                plan_id=plan_id,
                 proposal_id=proposal_id,
                 strategy_id=str(strategy.id),
                 account_id=str(account),
@@ -525,16 +509,7 @@ def _option_adjust_plan(
                 target_kind="option_structure",
                 payload={"legs": legs, "phase": "adjust"},
                 payload_sha256="a" * 64,
-                status="validated",
-            )
-        )
-        session.flush()
-        session.add(
-            StrategyPlan(
-                plan_id=plan_id,
-                proposal_id=proposal_id,
-                strategy_id=str(strategy.id),
-                account_id=str(account),
+                proposal_status="validated",
                 plan_kind="option_structure",
                 plan_hash="h" * 64,
                 logical_plan={"legs": legs},
@@ -3163,7 +3138,11 @@ def _weights_ledger_counts(world):
         plans = session.execute(
             select(func.count())
             .select_from(StrategyPlan)
-            .where(StrategyPlan.strategy_id == str(world["strategy"].id))
+            .where(
+                StrategyPlan.strategy_id == str(world["strategy"].id),
+                # A refusal keeps its proposal row but never a plan.
+                StrategyPlan.plan_id.is_not(None),
+            )
         ).scalar()
         reservations = session.execute(
             select(func.count())
