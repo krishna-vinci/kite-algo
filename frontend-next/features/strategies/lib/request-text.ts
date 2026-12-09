@@ -52,6 +52,7 @@ const REFUSALS: Record<string, string> = {
   LIVE_QUOTE_STALE: "The latest price was too old to trade on. Try again when prices are flowing.",
   LIVE_QUOTE_MISMATCH: "The price did not match the share being traded, so nothing was placed. Run the strategy again.",
   POSITION_VALUATION_UNAVAILABLE: "The app could not value your holdings just now. Try again in a minute.",
+  OPTION_PROTECTION_RULE_INVALID: "The strategy's stop-loss or target is written in a way the app cannot follow, so nothing was placed.",
   INSTRUMENT_UNRESOLVED: "The app could not find this share or contract. Check the symbol in the strategy.",
   INSTRUMENT_METADATA_MISSING: "The app does not know this share well enough to trade it. Close it in Kite.",
   EXCHANGE_NOT_SUPPORTED: "This exchange is not supported here. Close the position in Kite.",
@@ -61,6 +62,7 @@ const REFUSALS: Record<string, string> = {
   STAGED_CNC_SHORT_UNSUPPORTED: "Selling shares you do not hold is not supported. The strategy can only sell what it owns.",
 
   // Selling and holdings
+  CORPORATE_ACTION_SUSPECTED: "This share may have had a split or bonus. Answer the question on Home, then it can trade again.",
   CNC_NEGATIVE_IS_HOLDING_SALE: "The app left this alone because it looks like a sale of shares you hold. Check it in Kite.",
   NO_POSITION: "There is nothing to sell here.",
   POSITION_FLAT: "There is nothing left to sell here.",

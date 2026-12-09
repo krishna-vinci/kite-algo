@@ -14,13 +14,18 @@ import { StrategyRow, StrategyRowsHeader } from "@/features/strategies/component
 import { scheduleIsOn, strategyStatus } from "@/features/strategies/lib/overview";
 import { clockTime, dayName, gainClass, rupees, sentenceCase, signedPercent, signedRupees } from "@/lib/format";
 import { portfolioPrices } from "@/lib/owner/prices";
-import { useNow, usePortfolio, useStrategiesOverview } from "@/lib/owner/queries";
+import { useNow, usePortfolio, useShareChanges, useStrategiesOverview } from "@/lib/owner/queries";
 import type { Portfolio, StrategiesOverview } from "@/lib/owner/types";
 import { cn } from "@/lib/utils";
 
+import { ShareChanges } from "./share-changes";
+
 function TextLink({ href, children }: Readonly<{ href: string; children: ReactNode }>) {
   return (
-    <Link href={href} className="text-sm font-medium text-muted-foreground hover:text-foreground hover:underline hover:underline-offset-4">
+    <Link
+      href={href}
+      className="text-sm font-medium text-muted-foreground hover:text-foreground hover:underline hover:underline-offset-4"
+    >
       {children}
     </Link>
   );
@@ -67,7 +72,11 @@ function Money({ portfolio, loading }: Readonly<{ portfolio: Portfolio | undefin
   );
 }
 
-function StrategiesOn({ overview, portfolio, now }: Readonly<{ overview: StrategiesOverview; portfolio: Portfolio | undefined; now: Date }>) {
+function StrategiesOn({
+  overview,
+  portfolio,
+  now,
+}: Readonly<{ overview: StrategiesOverview; portfolio: Portfolio | undefined; now: Date }>) {
   const prices = portfolioPrices(portfolio);
   const on = overview.strategies
     .filter((row) => scheduleIsOn(row) || row.holding.length > 0 || strategyStatus(row, now).kind === "running")
@@ -110,6 +119,7 @@ export function HomePage() {
   const overview = useStrategiesOverview();
   const readiness = useSafetyReadiness();
   const claims = useWriteClaims();
+  const changes = useShareChanges().data?.cases ?? [];
 
   const checks = readinessChecks(readiness.data);
   const needs = buildNeeds({
@@ -121,7 +131,7 @@ export function HomePage() {
   const headline = homeHeadline({
     readiness: readiness.data,
     readinessFailed: readiness.isError,
-    needs: needs.length,
+    needs: needs.length + changes.length,
     overview: overview.data,
     now,
   });
@@ -138,26 +148,32 @@ export function HomePage() {
         <p className="mt-1 max-w-2xl text-muted-foreground">{headline.detail}</p>
       </header>
 
-      {needs.length > 0 ? (
+      {needs.length + changes.length > 0 ? (
         <Section title="Needs you">
-          <Surface className="border-warn/35">
-            <ul className="divide-y">
-              {needs.map((need) => (
-                <li key={need.key} className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2 px-4 py-3">
-                  <p className="flex min-w-0 flex-1 basis-64 items-start gap-2.5">
-                    <CircleAlert className="mt-0.5 size-4 shrink-0 text-warn" aria-hidden />
-                    <span className="min-w-0 break-words">
-                      {need.name ? <span className="font-medium">{need.name}: </span> : null}
-                      {need.text}
-                    </span>
-                  </p>
-                  <Button asChild size="sm" variant="outline">
-                    <Link href={need.href}>{need.action}</Link>
-                  </Button>
-                </li>
-              ))}
-            </ul>
-          </Surface>
+          <ShareChanges
+            changes={changes}
+            names={new Map((overview.data?.strategies ?? []).map((row) => [row.strategy_id, row.name]))}
+          />
+          {needs.length > 0 ? (
+            <Surface className={cn("border-warn/35", changes.length > 0 && "mt-3")}>
+              <ul className="divide-y">
+                {needs.map((need) => (
+                  <li key={need.key} className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2 px-4 py-3">
+                    <p className="flex min-w-0 flex-1 basis-64 items-start gap-2.5">
+                      <CircleAlert className="mt-0.5 size-4 shrink-0 text-warn" aria-hidden />
+                      <span className="min-w-0 break-words">
+                        {need.name ? <span className="font-medium">{need.name}: </span> : null}
+                        {need.text}
+                      </span>
+                    </p>
+                    <Button asChild size="sm" variant="outline">
+                      <Link href={need.href}>{need.action}</Link>
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            </Surface>
+          ) : null}
         </Section>
       ) : null}
 
@@ -185,10 +201,7 @@ export function HomePage() {
       </Section>
 
       <div className="grid gap-x-10 gap-y-8 lg:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)]">
-        <Section
-          title={activity.title}
-          action={<TextLink href="/portfolio?tab=orders">Today&apos;s orders</TextLink>}
-        >
+        <Section title={activity.title} action={<TextLink href="/portfolio?tab=orders">Today&apos;s orders</TextLink>}>
           {overview.isLoading || portfolio.isLoading ? (
             <LoadingRows className="px-0" />
           ) : activity.items.length === 0 ? (
@@ -204,7 +217,10 @@ export function HomePage() {
                     <p className={cn("break-words", item.problem && "text-loss")}>{item.text}</p>
                     <p className="mt-0.5 flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
                       {item.href ? (
-                        <Link href={item.href} className="hover:text-foreground hover:underline hover:underline-offset-4">
+                        <Link
+                          href={item.href}
+                          className="hover:text-foreground hover:underline hover:underline-offset-4"
+                        >
                           {item.by}
                         </Link>
                       ) : (
@@ -248,7 +264,9 @@ export function HomePage() {
             <Section title="System checks">
               {checks.length === 0 ? (
                 <p className="text-muted-foreground">
-                  {readiness.isLoading ? "Checking" : "The app could not check itself. Buying stays blocked until it can."}
+                  {readiness.isLoading
+                    ? "Checking"
+                    : "The app could not check itself. Buying stays blocked until it can."}
                 </p>
               ) : (
                 <ul className="divide-y border-y">
@@ -256,7 +274,9 @@ export function HomePage() {
                     <li key={check.key} className="flex items-center gap-2.5 py-2" title={check.detail}>
                       {CHECK_ICON[check.state]}
                       <span className="min-w-0 flex-1">{check.label}</span>
-                      <span className={cn("text-right", check.state === "problem" ? "text-loss" : "text-muted-foreground")}>
+                      <span
+                        className={cn("text-right", check.state === "problem" ? "text-loss" : "text-muted-foreground")}
+                      >
                         {check.text}
                       </span>
                     </li>

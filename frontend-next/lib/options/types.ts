@@ -72,3 +72,38 @@ export type StartOptionSessionsResponse = {
   status: string;
   watchlist: string[];
 };
+
+/** `POST /api/options/ready-made/preview` (`backend/options/strategy/ready_made.py`). */
+export type ReadyMadeParams = {
+  structure: string;
+  underlying: OptionUnderlying;
+  expiry: string;
+  distance_strikes?: number;
+  wing_width?: number;
+  lots: number;
+  stop_inr?: number;
+  target_inr?: number;
+};
+
+export type ReadyMadePreview = {
+  expiry: string;
+  spot: number;
+  updated_at: string;
+  legs: {
+    symbol: string;
+    strike: number;
+    option_type: "CE" | "PE";
+    side: "BUY" | "SELL";
+    quantity: number;
+    price: number;
+  }[];
+  net_premium: { type: "credit" | "debit" | "even"; amount_inr: number };
+  net_greeks: { delta: number; gamma: number; theta: number; vega: number };
+  /** Null when there is no limit. */
+  max_loss_inr: number | null;
+  max_profit_inr: number | null;
+  breakevens: number[];
+  rules: { key: string; label: string; threshold: number }[];
+  warnings: string[];
+  risk_policy: Record<string, unknown>;
+};

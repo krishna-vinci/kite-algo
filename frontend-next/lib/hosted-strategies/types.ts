@@ -218,6 +218,8 @@ export type CreateHostedVersionPayload = {
   source: string;
   parameters_schema?: Record<string, unknown>;
   capabilities?: { data?: boolean; trade?: boolean; notify?: boolean };
+  /** What an options version may hold. The server refuses options without it. */
+  risk_policy?: Record<string, unknown>;
 };
 
 export type RunNowPayload = {
