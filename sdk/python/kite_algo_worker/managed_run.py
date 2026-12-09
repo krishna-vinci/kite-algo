@@ -243,6 +243,13 @@ class ManagedRun:
         """
         return self.client.get_owned_work(self.run_id)
 
+    def convert_position(self, exchange: str, tradingsymbol: str, quantity: int, *, idempotency_key: str) -> JsonDict:
+        """Keep owned MIS shares overnight as CNC."""
+        return self.client.convert_position(
+            self.run_id, exchange, tradingsymbol, quantity,
+            idempotency_key=idempotency_key, session_nonce=self.session_nonce,
+        )
+
     def submit_and_request_execution(
         self, payload: Mapping[str, Any], *, idempotency_key: str
     ) -> JsonDict:

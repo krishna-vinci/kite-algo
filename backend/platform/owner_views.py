@@ -314,15 +314,18 @@ def _job_view(job: Any, lines: Mapping[str, str]) -> Dict[str, Any]:
     }
 
 
-def trade_results(fills: Iterable[daily_loss.FillFact]) -> Dict[str, Any]:
+def trade_results(fills: Iterable[daily_loss.FillFact], *, rounded=True) -> Dict[str, Any]:
     """Average-cost result over a strategy's own fills, before charges."""
     quantity: Dict[tuple, int] = defaultdict(int)
     average: Dict[tuple, float] = defaultdict(float)
     realized = 0.0
     count = 0
-    for fill in sorted(fills, key=lambda item: (item.effective_at, not item.quantity_adjustment, item.order_id)):
+    for fill in sorted(fills, key=lambda item: (item.effective_at, not (item.quantity_adjustment or item.conversion), item.order_id)):
         key = (fill.instrument_token, fill.product)
         held, delta = quantity[key], fill.signed_quantity
+        if fill.conversion:
+            quantity[key], average[key] = daily_loss.conversion_cost(held, average[key], fill)
+            continue
         if fill.quantity_adjustment:
             if held > 0:
                 average[key] = daily_loss.adjusted_average(held, average[key], delta)
@@ -341,7 +344,7 @@ def trade_results(fills: Iterable[daily_loss.FillFact]) -> Dict[str, Any]:
     return {
         "fills": count,
         "realized_pnl": round(realized, 2),
-        "open": {key: (held, round(average[key], 4)) for key, held in quantity.items() if held},
+        "open": {key: (held, round(average[key], 4) if rounded else average[key]) for key, held in quantity.items() if held},
     }
 
 
@@ -356,7 +359,7 @@ def strategy_fills(session_factory: Callable[[], Any], strategy: Any) -> List[da
         if not runs:
             return []
         if environment != "live":
-            return daily_loss._paper_fills(session, account_scope=account, bound_run_ids=runs)
+            return daily_loss._paper_fills(session, account_scope=account, bound_run_ids=runs, strategy_id=str(strategy.id))
         orders, _anomalies = store.resolve_owned_orders(account_id=account, db=session)
         return daily_loss._live_fills(
             session, account_id=account, bound_run_ids=runs, owned_orders=orders, strategy_id=str(strategy.id)
@@ -548,7 +551,7 @@ def strategies_overview(
 
 def strategy_trades(session_factory: Callable[[], Any], strategy: Any) -> List[Dict[str, Any]]:
     """The strategy's own fills, newest first."""
-    fills = strategy_fills(session_factory, strategy)
+    fills = [fill for fill in strategy_fills(session_factory, strategy) if not fill.conversion]
     symbols: Dict[int, tuple] = {}
     if fills:
         with session_factory() as session:

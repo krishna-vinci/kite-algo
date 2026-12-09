@@ -41,7 +41,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Set, Tuple
 
-from sqlalchemy import bindparam, delete, select, text
+from sqlalchemy import bindparam, case, delete, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from backend.shared.serialization import _json_dumps, _row_mapping
@@ -387,21 +387,28 @@ class SqlAttributionStore:
             session.close()
 
     def iter_adjustment_facts(
-        self, *, account_id: str, strategy_id: str, db: Optional[Any] = None
+        self, *, account_id: str, strategy_id: str, execution_environment: str = "live", db: Optional[Any] = None
     ) -> List[TradeFact]:
-        """Adjustment lines as fold facts for one strategy's **live** book.
+        """Adjustment lines as fold facts for one strategy book.
 
         Stable source identity ``adjustment:<adjustment_id>:<line_no>`` is what
         makes double application across rebuilds structurally impossible: every
-        full recompute folds each line exactly once. Lines are live-book facts in
-        V1, which is why the environment is assigned rather than stored.
+        full recompute folds each line exactly once. Earlier owner corrections
+        belong to the live book. Product conversions carry their environment.
         """
         owns_db = db is None
         session = db or self.session_factory()
         try:
             rows = session.execute(
                 select(StrategyAttributionAdjustmentLine)
+                .join(StrategyAttributionAdjustment,
+                      StrategyAttributionAdjustment.adjustment_id == StrategyAttributionAdjustmentLine.adjustment_id)
                 .where(
+                    case(
+                        (StrategyAttributionAdjustment.reason_code == "MIS_TO_CNC_CONVERSION",
+                         StrategyAttributionAdjustment.evidence["environment"].as_string()),
+                        else_="live",
+                    ) == execution_environment,
                     StrategyAttributionAdjustmentLine.account_id == account_id,
                     StrategyAttributionAdjustmentLine.strategy_id == strategy_id,
                 )
@@ -419,7 +426,7 @@ class SqlAttributionStore:
             TradeFact(
                 source_key=f"adjustment:{row.adjustment_id}:{row.line_no}",
                 strategy_run_id=f"adjustment:{row.adjustment_id}",
-                execution_environment="live",
+                execution_environment=execution_environment,
                 instrument_token=int(row.instrument_token),
                 exchange=str(row.exchange),
                 tradingsymbol=str(row.tradingsymbol),
@@ -1263,13 +1270,6 @@ class StrategyAttributionService:
                     bound_run_ids=bound_run_ids,
                     db=db,
                 )
-                # Append-only owner reclassifications enter the live book as
-                # immutable facts with stable source identity, so every rebuild
-                # folds each line exactly once (D-3). They are not runs, so they
-                # are deliberately not subject to the bound-run filter.
-                facts = list(facts) + self.store.iter_adjustment_facts(
-                    account_id=account_id, strategy_id=strategy_id, db=db
-                )
             else:
                 # Paper and dry_run share the paper-shaped sources but are never
                 # mixed: the binding filter keeps the books apart, and a dry-run
@@ -1283,6 +1283,11 @@ class StrategyAttributionService:
                 )
                 if execution_environment == "dry_run":
                     facts = [replace(fact, execution_environment="dry_run") for fact in facts]
+
+            if execution_environment in ("live", "paper"):
+                facts = list(facts) + self.store.iter_adjustment_facts(
+                    account_id=account_id, strategy_id=strategy_id, execution_environment=execution_environment, db=db,
+                )
 
             captured["folded_facts"] = len(facts)
             if order_ids is not None and not any(fact.order_id in order_ids for fact in facts):

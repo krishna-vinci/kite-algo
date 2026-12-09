@@ -128,11 +128,16 @@ def claim_write(db, *, account_id, exchange, tradingsymbol, product, side, quant
                 raise OrderNotSent(503, "LIVE_LANES_CLOSED") from exc
             if not lanes_open:
                 raise OrderNotSent(503, "LIVE_LANES_CLOSED")
-        if product == "CNC" and exchange in ("NSE", "BSE"):
-            # Either cash exchange can trade the same delivery holding.
-            from backend.strategies.corporate_actions import check_send, lock_share
+        if product in ("MIS", "CNC") and exchange in ("NSE", "BSE"):
+            from backend.strategies.conversion import pending
+            from backend.strategies.corporate_actions import lock_share
 
             lock_share(db, account_id, tradingsymbol)
+            if pending(db, account_id, symbol=tradingsymbol):
+                raise OrderNotSent(409, "CONVERSION_IN_PROGRESS")
+        if product == "CNC" and exchange in ("NSE", "BSE"):
+            from backend.strategies.corporate_actions import check_send
+
             strategy = db.execute(text("""
                 SELECT b.strategy_id FROM public.live_order_intents i
                 JOIN public.strategy_run_bindings b ON b.account_id = i.account_id

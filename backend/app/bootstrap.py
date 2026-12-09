@@ -462,7 +462,10 @@ async def _order_runtime_worker(app: FastAPI, writer_changed: asyncio.Event) -> 
                     dispatcher = getattr(app.state, "hosted_execution_dispatcher", None)
                     if dispatcher is not None:
                         dispatcher.notify_work_ready()
-                if have_account and now - last_reconcile >= reconcile_seconds:
+                if have_account and (took_writer or now - last_reconcile >= reconcile_seconds):
+                    from backend.strategies.conversion import PositionConversion
+
+                    await asyncio.to_thread(PositionConversion(SessionLocal, kite=kite_client).recover_pending, account_id)
                     await realtime_positions_service.reconcile_account_positions(
                         kite_client, account_id, corr_id="periodic_reconcile",
                     )

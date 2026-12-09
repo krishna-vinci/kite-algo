@@ -1563,7 +1563,9 @@ async def _unused_exit() -> Dict[str, Any]:
 
 
 async def load_worker_run_pnl_for_protection(request: Any, run: Dict[str, Any]) -> Dict[str, Any]:
-    if _interval_mis_run(run):
+    if _interval_mis_run(run) or (
+        (run.get("runtime_state") or {}).get("mis_conversion") and not run.get("protection_owner")
+    ):
         from backend.api.services.interval_protection import load_interval_pnl
 
         return await load_interval_pnl(request, run)
@@ -1577,6 +1579,18 @@ async def submit_worker_protection_exit(request: Any, run: Dict[str, Any], state
         from backend.api.services.interval_protection import submit_interval_exit
 
         return await submit_interval_exit(request, run, state)
+    if not run.get("protection_owner"):
+        from backend.api.services.interval_protection import submit_interval_exit
+        from backend.strategies.conversion import protection_state
+
+        repo = getattr(request.app.state, "algo_worker_repository", None)
+        factory = getattr(repo, "session_factory", None)
+        if factory is not None:
+            conversion = await asyncio.to_thread(protection_state, factory, run["strategy_run_id"])
+            if conversion == "pending":
+                return {"status": "deferred", "reason": "CONVERSION_IN_PROGRESS"}
+            if conversion == "converted":
+                return await submit_interval_exit(request, run, state)
     from backend.api.services.control_plane import exit_control_strategy
     from backend.strategies import journal_bridge
 

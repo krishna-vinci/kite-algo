@@ -327,6 +327,7 @@ class AccountTruthStore:
         and has no adjustments reports ``0`` (present, so callers can see it is
         clean rather than merely unknown).
         """
+        from backend.strategies.conversion import REASON as CONVERSION
         from backend.strategies.corporate_actions import CONFIRMED
         from backend.strategies.attribution_models import StrategyAttributionAdjustment
 
@@ -357,7 +358,7 @@ class AccountTruthStore:
                     StrategyAttributionAdjustment.adjustment_id == StrategyAttributionAdjustmentLine.adjustment_id,
                 ).where(
                     StrategyAttributionAdjustmentLine.account_id == account_id,
-                    StrategyAttributionAdjustment.reason_code != CONFIRMED,
+                    StrategyAttributionAdjustment.reason_code.notin_((CONFIRMED, CONVERSION)),
                 )
             ).all()
         finally:

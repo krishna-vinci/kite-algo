@@ -100,6 +100,26 @@ class FillFact:
     price: float
     effective_at: datetime
     quantity_adjustment: bool = False
+    conversion: bool = False
+
+
+def conversion_cost(quantity: int, average: float, fact: FillFact) -> tuple[int, float]:
+    remaining = quantity + fact.signed_quantity
+    if fact.signed_quantity < 0:
+        return remaining, average if remaining else 0.0
+    return remaining, (quantity * average + fact.signed_quantity * fact.price) / remaining
+
+
+def conversion_facts(db, account, strategy, environment):
+    from backend.strategies.conversion import conversions
+
+    return [
+        FillFact(
+            row["adjustment_id"], row["instrument_token"], row["product"], row["quantity_delta"],
+            row["average_cost"], row["effective_at"], conversion=True,
+        )
+        for row in conversions(db, account=account, strategy=strategy, environment=environment)
+    ]
 
 
 def adjusted_average(quantity: int, average: float, delta: int) -> float:
@@ -142,7 +162,7 @@ def realized_pnl_for_session(
     """
     charges = charges_by_order or {}
     ordered = sorted(
-        fills, key=lambda fact: (fact.effective_at, not fact.quantity_adjustment, fact.order_id, fact.instrument_token)
+        fills, key=lambda fact: (fact.effective_at, not (fact.quantity_adjustment or fact.conversion), fact.order_id, fact.instrument_token)
     )
 
     quantities: Dict[Tuple[int, str], int] = {}
@@ -160,6 +180,9 @@ def realized_pnl_for_session(
         in_session = session_date(fact.effective_at, tz=tz) == session_day
 
         if delta == 0:
+            continue
+        if fact.conversion:
+            quantities[key], averages[key] = conversion_cost(quantity, average, fact)
             continue
         if fact.quantity_adjustment:
             if quantity > 0:
@@ -305,7 +328,7 @@ def _live_fills(
 ) -> List[FillFact]:
     own_ids = [order_id for order_id, run_id in owned_orders.items() if run_id in bound_run_ids]
     if not own_ids:
-        return []
+        return conversion_facts(session, account_id, strategy_id, "live") if strategy_id else []
     if session.bind.dialect.name == "postgresql":
         predicate = "otf.order_id = ANY(:owned_order_ids)"
         params: Dict[str, Any] = {"account_id": account_id, "owned_order_ids": list(own_ids)}
@@ -341,6 +364,8 @@ def _live_fills(
     if strategy_id is not None:
         from backend.strategies.corporate_actions import adjustments
 
+        facts.extend(conversion_facts(session, account_id, strategy_id, "live"))
+
         for row in adjustments(session, account_id, strategy_id):
             change = row["detail"]
             facts.append(FillFact(str(row["id"]), change["instrument_token"], "CNC", change["quantity_delta"],
@@ -353,6 +378,7 @@ def _paper_fills(
     *,
     account_scope: str,
     bound_run_ids: set,
+    strategy_id: Optional[str] = None,
 ) -> List[FillFact]:
     rows = session.execute(
         text(
@@ -386,6 +412,8 @@ def _paper_fills(
         fact = _fill_fact(values)
         if fact is not None:
             facts.append(fact)
+    if strategy_id is not None:
+        facts.extend(conversion_facts(session, account_scope, strategy_id, "paper"))
     return facts
 
 
@@ -453,18 +481,19 @@ def strategy_daily_realized_loss_inr(
             charges = _live_charge_map(
                 session,
                 account_id=str(account_id),
-                order_ids=[fact.order_id for fact in facts if not fact.quantity_adjustment],
+                order_ids=[fact.order_id for fact in facts if not fact.quantity_adjustment and not fact.conversion],
             )
         else:
             facts = _paper_fills(
                 session,
                 account_scope=str(account_id),
                 bound_run_ids=bound_run_ids,
+                strategy_id=str(strategy_id),
             )
             charges = _paper_charge_map(
                 session,
                 account_scope=str(account_id),
-                order_ids=[fact.order_id for fact in facts],
+                order_ids=[fact.order_id for fact in facts if not fact.conversion],
             )
     except Exception:  # noqa: BLE001 - an unreadable source is unreadable evidence
         logger.warning(

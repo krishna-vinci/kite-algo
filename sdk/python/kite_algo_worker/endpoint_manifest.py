@@ -99,6 +99,7 @@ WORKER_HTTP_ENDPOINTS = (
     # proposals and frozen plans (G5)
     _e("POST", "/worker/proposals", "submit_proposal", mutates=True),
     _e("POST", "/worker/executions", "request_execution", mutates=True),
+    _e("POST", "/worker/runs/{strategy_run_id}/conversion", "convert_position", mutates=True),
     _e("GET", "/worker/executions", "list_execution_requests"),
     _e("GET", "/worker/executions/{request_id}", "get_execution_request"),
     _e("GET", "/worker/runs/{strategy_run_id}/positions", "get_owned_work"),

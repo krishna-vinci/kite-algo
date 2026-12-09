@@ -402,6 +402,25 @@ class KiteAlgoWorkerClient:
             headers=session_headers(session_nonce),
         )
 
+    def convert_position(
+        self,
+        strategy_run_id: str,
+        exchange: str,
+        tradingsymbol: str,
+        quantity: int,
+        *,
+        idempotency_key: str,
+        session_nonce: Optional[str] = None,
+    ) -> JsonDict:
+        """Keep owned MIS shares overnight as CNC under the run's standing grant."""
+        return self._request(
+            "POST",
+            f"/worker/runs/{strategy_run_id}/conversion",
+            json={"exchange": exchange, "tradingsymbol": tradingsymbol, "quantity": quantity,
+                  "idempotency_key": require_idempotency_key(idempotency_key)},
+            headers=session_headers(session_nonce),
+        )
+
     def list_execution_requests(self, strategy_run_id: str, *, limit: int = 50) -> JsonDict:
         """This run's execution requests, newest first."""
         return self._request(

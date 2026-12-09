@@ -118,6 +118,8 @@ class PaperTradingService:
             int(instrument["instrument_token"]),
             request["product"],
         )
+        if not await asyncio.to_thread(self._conversion_exit_allowed, account_scope, request, attribution, existing_position):
+            return await self._reject_order(account_scope, request, attribution, reason="The strategy's share quantity changed")
         market_snapshot = await self._market_snapshot(
             int(instrument["instrument_token"]),
             exchange=request["exchange"],
@@ -1304,6 +1306,8 @@ class PaperTradingService:
         staged_events: List[Tuple[str, Dict[str, Any]]],
     ) -> Tuple[Dict[str, Any], PaperAccount]:
         existing_position = uow.get_position(account_scope, int(instrument["instrument_token"]), request["product"])
+        if not self._conversion_exit_allowed(account_scope, request, attribution, existing_position, uow=uow):
+            return self._build_rejected_result(account_scope, request, attribution, reason="The strategy's share quantity changed"), account
         reference_price = self._reference_price(request=request, instrument=instrument, market_snapshot=market_snapshot)
         if reference_price <= 0:
             return self._build_rejected_result(account_scope, request, attribution, reason="No reference price available for paper execution"), account
@@ -1503,7 +1507,10 @@ class PaperTradingService:
             "position": new_position.model_dump(mode="json"),
         }, account
 
-    def _apply_account_delta_uow(self, uow: Any, account: PaperAccount, *, reserve_delta: Decimal, reserve_entry: str) -> PaperAccount:
+    def _apply_account_delta_uow(
+        self, uow: Any, account: PaperAccount, *, reserve_delta: Decimal, reserve_entry: str,
+        reference_type: str = "order",
+    ) -> PaperAccount:
         if reserve_delta == 0:
             return account
         new_account = account.model_copy(
@@ -1520,7 +1527,7 @@ class PaperTradingService:
                 entry_type=FundLedgerEntryType.RESERVE if reserve_delta > 0 else FundLedgerEntryType.RELEASE,
                 amount=abs(reserve_delta),
                 balance_after=new_account.available_funds,
-                reference_type="order",
+                reference_type=reference_type,
                 reference_id=reserve_entry,
                 notes="paper_margin_adjustment",
             )
@@ -1671,6 +1678,53 @@ class PaperTradingService:
             uow.upsert_position_lot(updated)
             remaining -= consumed
 
+    def _conversion_exit_allowed(self, account, request, attribution, position, *, uow=None):
+        if (
+            request["transaction_type"] != "SELL" or request["product"] not in ("MIS", "CNC")
+            or not (attribution.get("reduces_long") or attribution.get("exit_for"))
+        ):
+            return True
+        from sqlalchemy import text
+
+        from backend.paper_runtime.repository import PaperRepositoryUnitOfWork
+        from backend.strategies.attribution import SqlAttributionStore
+
+        factory = self.repository.session_factory
+
+        def check(unit):
+            db = unit.db
+            if db.get_bind().dialect.name != "postgresql":
+                return True
+            run = self._strategy_identity(attribution)
+            store = SqlAttributionStore(factory)
+            scope = store.run_binding(strategy_run_id=run, db=db, strict=True)
+            if scope is None or scope["account_id"] != account or scope["execution_environment"] != "paper":
+                return True
+            strategy = scope["strategy_id"]
+            changed = db.scalar(text("""
+                SELECT EXISTS (SELECT 1 FROM public.strategy_position_conversions
+                    WHERE account_id = :account AND strategy_id = :strategy AND execution_environment = 'paper'
+                      AND tradingsymbol = :symbol AND exchange = :exchange AND state = 'converted')
+            """), dict(account=account, strategy=strategy, symbol=request["tradingsymbol"], exchange=request["exchange"]))
+            if not changed:
+                return True
+            if position is None or position.net_quantity < request["quantity"]:
+                return False
+            runs = {run} if attribution.get("exit_for") else store.bound_run_ids(
+                account_id=account, strategy_id=strategy, execution_environment="paper", db=db,
+            )
+            lots = unit.list_open_position_lots(account, instrument_token=position.instrument_token, product=request["product"])
+            if sum(lot.remaining_quantity for lot in lots if self._strategy_identity(lot.metadata) in runs) < request["quantity"]:
+                return False
+            if not attribution.get("exit_for"):
+                attribution["exit_for"] = strategy
+            return True
+
+        if uow is not None:
+            return check(uow)
+        with factory() as db:
+            return check(PaperRepositoryUnitOfWork(repository=self.repository, db=db))
+
     def _ordered_lots_for_consumption(
         self,
         lots: List[PaperPositionLotAttribution],
@@ -1685,7 +1739,7 @@ class PaperTradingService:
         others: List[PaperPositionLotAttribution] = []
         for lot in lots:
             metadata = dict(lot.metadata or {})
-            if self._strategy_identity(metadata) == normalized_preferred:
+            if self._strategy_identity(metadata) == normalized_preferred or metadata.get("strategy_id") == normalized_preferred:
                 preferred.append(lot)
             else:
                 others.append(lot)

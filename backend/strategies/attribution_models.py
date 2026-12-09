@@ -413,8 +413,8 @@ class StrategyAttributionAdjustmentLine(Base):
     correction is a new opposite-sign line referencing the original in
     ``evidence``.
 
-    Lines are **live-book facts in V1** — there is deliberately no
-    ``execution_environment`` column, and the fold assigns ``'live'``.
+    Legacy lines belong to the live book. MIS-to-CNC conversions move
+    quantities between products and store the environment in the header.
     """
 
     __tablename__ = "strategy_attribution_adjustment_lines"

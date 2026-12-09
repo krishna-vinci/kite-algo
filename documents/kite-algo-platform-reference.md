@@ -292,8 +292,9 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     order-event reads. `tests/broker_api/test_orders_routes.py` checks which routes are on.
   - The control-plane reconcile route delegates to the realtime position handler
     (`backend/api/routers/control.py`, `backend/broker_api/orders/routes.py`).
-  - The **write** routes stay **unregistered by owner decision**: place, modify, cancel, basket, convert, GTT writes,
-    process-now, ws enable/disable and postback. Hosted trading goes through the governed pipeline.
+  - Raw broker write routes stay unregistered: place, modify, cancel, basket, position conversion, GTT writes,
+    process-now, ws enable/disable and postback. Hosted trading uses the governed pipeline. Strategy positions
+    can use the scoped MIS-to-CNC conversion described below.
 - **Order updates** arrive over the websocket through `market:order_updates`. Live orders flow internally through
   the worker routes (`backend/api/routers/worker_execution.py`), the bracket executor and MCP.
 
@@ -1132,3 +1133,31 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
 - `examples/hosted_platform/nifty_trend.py` is the reference one-instrument delivery strategy. Its final-date
   exit needs no index history. `examples/hosted_platform/nifty500_momentum.py` fits whole shares within
   remaining cash and keeps the equal-weight target.
+
+## Strategy MIS-to-CNC conversion
+
+- The owner can preview at `GET /api/strategies/{id}/owner-actions/conversion` and submit at the same path with
+  `POST` and an idempotency key (`backend/api/routers/strategy_owner_actions.py:407-435`). The worker SDK's
+  `convert_position` uses `POST /api/algo-workers/worker/runs/{id}/conversion` and requires a current autonomous
+  grant for the active hosted attempt (`backend/api/routers/worker_executions.py:201-223`,
+  `backend/strategies/conversion.py:251-286`). Both paths accept whole long NSE/BSE equity shares bought today
+  as MIS. The service checks the exchange session, square-off cutoff, split cases, strategy allocation and
+  additional account cash. The cash preview uses the difference between Kite's CNC and MIS margin quotes.
+  Paper uses its own margin and funds ledger (`backend/strategies/conversion.py:175-187,309-458,545-607`).
+- The Kite writer persists the attempt and its baseline before the conversion call. An outstanding conversion
+  fences platform writes for the affected share. A lost reply is recoverable on the same IST day when the MIS
+  source is exclusively attributed, the MIS and CNC quantities moved in opposite directions by exactly the
+  requested amount, and the broker trade book cannot explain the change. Ambiguous outcomes alert the owner.
+  The owner can record a verified broker outcome via
+  `POST /api/strategies/{id}/owner-actions/conversion/{conversion_id}/resolve`. This releases the fence without
+  another Kite write (`backend/strategies/conversion.py:472-543,609-633,683-718`,
+  `backend/api/routers/strategy_owner_actions.py:439-449`, `backend/broker_api/orders/admission.py:131-145`,
+  `backend/app/bootstrap.py:465-472`).
+- One append-only adjustment moves the units and their average cost between the strategy's MIS and CNC books.
+  The adjustment and projection publish atomically. The daily loss and journal replay the transfer without
+  recording a fill, and the original journal episode stays open while any converted position remains.
+  The intraday stop and square-off cover only the remaining MIS units. The CNC units use the normal delivery
+  sell path, including T+1 holdings (`backend/strategies/conversion.py:645-681`,
+  `backend/strategies/attribution.py:389-435`, `backend/strategies/daily_loss.py:105-123,162-186`,
+  `backend/journaling/repositories/episodes.py:75-154`, `backend/api/services/protection_runtime.py:1565-1594`,
+  `backend/execution/reduction/positions.py:125-152`).

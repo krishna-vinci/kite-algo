@@ -3147,6 +3147,8 @@ class PaperPlanExecutor:
             "execution_mode": PAPER_ENVIRONMENT,
             "source": "hosted_plan_execution",
         }
+        if side == "SELL" and not leg.get("_increases_exposure") and leg.get("product") in ("MIS", "CNC"):
+            attribution["reduces_long"] = True
         order_payload = {
             "exchange": str(leg.get("broker_exchange") or leg.get("exchange") or ""),
             "tradingsymbol": str(leg.get("broker_symbol") or leg.get("tradingsymbol") or ""),

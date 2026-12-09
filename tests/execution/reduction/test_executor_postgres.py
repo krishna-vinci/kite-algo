@@ -2178,3 +2178,503 @@ async def test_corporate_action_detected_at_writer_can_be_dismissed(context, mon
     assert corporate_actions.resolve(context.factory, "app:executor-test", case["id"])["status"] == "dismissed"
     await place("SELL")
     assert [order["quantity"] for order in context.kite.sent] == [1]
+
+
+@pytest.fixture
+def conversion_case(context, monkeypatch, delivery_catalog):
+    from backend.strategies import conversion
+
+    context.clock.now = datetime.now(timezone.utc).replace(hour=5, minute=0, second=0, microsecond=0)
+    monkeypatch.setattr(conversion, "_now", context.clock)
+    monkeypatch.setattr(conversion.market_session, "verified_session_window",
+                        lambda *_: conversion.market_session.session_window("NSE"))
+    monkeypatch.setattr(conversion, "alert_owner_nowait", Mock())
+    monkeypatch.setattr("backend.platform.trading_readiness.entry_gate", AsyncMock(return_value=(True, {})))
+    monkeypatch.setenv("HOSTED_LIVE_LANES", "mis,cnc")
+    monkeypatch.setenv("HOSTED_LIVE_ENABLED", "true")
+    target = bind_strategy(context)
+    scope = dict(account_id=ACCOUNT, strategy_id=target.strategy_id, owner_id="app:executor-test",
+                 execution_environment="live")
+    order_id = "conversion-buy-" + uuid4().hex
+    with context.factory.begin() as db:
+        db.execute(text("DELETE FROM public.strategy_position_conversions"))
+        db.execute(text("DELETE FROM public.strategy_position_projection"))
+        db.execute(text("""
+            UPDATE public.strategy_corporate_action_events SET status = 'resolved'
+            WHERE account_id = :account_id AND status IN ('detected', 'escalated')
+        """), scope)
+        db.execute(text("""
+            INSERT INTO strategy_admission_policies (strategy_id, account_id, allocation_inr, updated_by)
+            VALUES (:strategy_id, :account_id, 1000, :owner_id)
+        """), scope)
+        db.execute(text("""
+            INSERT INTO order_trade_fills (account_id, trade_id, order_id, instrument_token, exchange,
+                tradingsymbol, product, transaction_type, quantity, price, fill_timestamp, applied_to_position)
+            VALUES (:account_id, :order, :order, 408065, 'NSE', 'ITC', 'MIS', 'BUY', 10, 100, :at, true)
+        """), {**scope, "order": order_id, "at": context.clock() - timedelta(minutes=10)})
+        db.execute(text("""
+            INSERT INTO worker_live_execution_links (strategy_run_id, account_id, broker_order_id, trade_id)
+            VALUES (:run, :account_id, :order, :order)
+        """), {**scope, "run": target.run_id, "order": order_id})
+    kite = context.kite
+    kite.cnc = 0
+    kite.cash = 10000
+    kite.conversions = []
+    kite.trade_rows = [dict(order_id=order_id, trade_id=order_id, quantity=10, transaction_type="BUY",
+                            exchange="NSE", tradingsymbol="ITC", product="MIS")]
+    identity = dict(exchange="NSE", tradingsymbol="ITC", instrument_token=408065, last_price=100.0)
+
+    def positions():
+        rows = [dict(identity, product=product, quantity=qty, day_buy_quantity=max(0, qty), day_sell_quantity=0)
+                for product, qty in (("MIS", kite.qty), ("CNC", kite.cnc)) if qty]
+        return {"day": rows, "net": rows}
+
+    def apply(**params):
+        assert params == dict(exchange="NSE", tradingsymbol="ITC", transaction_type="BUY", position_type="day",
+                              quantity=params["quantity"], old_product="MIS", new_product="CNC")
+        with context.factory() as db:
+            assert db.scalar(text("SELECT state FROM public.strategy_position_conversions WHERE state = 'sending'")) == "sending"
+        kite.conversions.append(params)
+        kite.qty -= params["quantity"]
+        kite.cnc += params["quantity"]
+        return True
+
+    monkeypatch.setattr(kite, "positions", positions)
+    monkeypatch.setattr(kite, "trades", lambda: kite.trade_rows, raising=False)
+    monkeypatch.setattr(kite, "order_margins", lambda orders: [
+        {"total": order["quantity"] * (100 if order["product"] == "CNC" else 20)} for order in orders
+    ], raising=False)
+    monkeypatch.setattr(kite, "margins", lambda: {"equity": {"available": {"live_balance": kite.cash}}}, raising=False)
+    monkeypatch.setattr(kite, "convert_position", apply, raising=False)
+    return SimpleNamespace(
+        service=conversion.PositionConversion(context.factory, kite=kite), scope=scope, kite=kite,
+        target=target, context=context,
+        request=lambda quantity=10, key="once": conversion.ConversionRequest(
+            exchange="NSE", tradingsymbol="ITC", quantity=quantity, idempotency_key=key,
+        ),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("quantity", [4, 10])
+async def test_position_conversion_partial_and_full(conversion_case, quantity):
+    import asyncio
+
+    from backend.platform.owner_views import strategy_fills, strategy_trades, trade_results
+    from backend.strategies.daily_loss import realized_pnl_for_session, session_date
+
+    case = conversion_case
+    # The owner's own units stay in their original products.
+    case.kite.qty += 5
+    case.kite.cnc += 9
+    case.kite.trade_rows.append(dict(case.kite.trade_rows[0], order_id="manual", trade_id="manual", quantity=5))
+    request = case.request(quantity)
+    preview = await case.service.preview(case.scope, request)
+    assert preview["quantity_available"] == 10 and preview["extra_cash_inr"] == quantity * 80
+    first, duplicate = await asyncio.gather(*(case.service.convert(case.scope, request) for _ in range(2)))
+    assert first["id"] == duplicate["id"]
+    first = await case.service.convert(case.scope, request)
+    assert first["status"] == "converted" and first["stop_quantity_remaining"] == 10 - quantity
+    assert "intraday stop" in first["message"]
+    assert len(case.kite.conversions) == 1 and (case.kite.qty, case.kite.cnc) == (15 - quantity, 9 + quantity)
+
+    strategy = SimpleNamespace(id=case.scope["strategy_id"], default_account_scope=ACCOUNT, default_execution_mode="live")
+    factory = case.context.factory
+    book_scope = {key: value for key, value in case.scope.items() if key != "owner_id"}
+    assert case.service.attribution.publish_now(**book_scope)["unchanged"]
+    assert {p["product"]: p["net_quantity"] for p in
+            case.service.store.open_positions_for_run(strategy_run_id=case.target.run_id)["legs"]
+            } == ({"MIS": 10 - quantity, "CNC": quantity} if quantity < 10 else {"CNC": 10})
+    fills = strategy_fills(factory, strategy)
+    result = trade_results(fills)
+    assert result["fills"] == 1 and result["realized_pnl"] == 0
+    assert result["open"][(408065, "CNC")] == (quantity, 100)
+    assert len(strategy_trades(factory, strategy)) == 1
+    pnl = realized_pnl_for_session(fills, session_day=session_date(case.context.clock()))
+    assert pnl.fill_count == 1 and pnl.gross_pnl_inr == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["lost_success", "lost_failure", "refused", "low_cash", "different_trades", "manual_shares"])
+async def test_position_conversion_outcomes(conversion_case, monkeypatch, scenario):
+    from kiteconnect.exceptions import InputException
+
+    from backend.broker_api.orders.writer import OrderNotSent
+    from backend.strategies.conversion import ConversionResolution, PositionConversion, alert_owner_nowait
+
+    case = conversion_case
+    apply = case.kite.convert_position
+    calls = 0
+
+    def reply(**params):
+        nonlocal calls
+        calls += 1
+        if scenario == "refused":
+            raise InputException("Kite refused", code=400)
+        if scenario != "lost_failure":
+            apply(**params)
+        if scenario == "different_trades":
+            case.kite.trade_rows.append(dict(case.kite.trade_rows[0], trade_id="new"))
+        raise TimeoutError("Kite response lost")
+
+    monkeypatch.setattr(case.kite, "convert_position", reply)
+    if scenario == "low_cash":
+        case.kite.cash = 799
+        with pytest.raises(OrderNotSent) as exc:
+            await case.service.convert(case.scope, case.request())
+        assert exc.value.detail["code"] == "CONVERSION_INSUFFICIENT_CASH"
+        assert calls == 0
+        return
+    if scenario == "manual_shares":
+        case.kite.qty += 8
+    expected = {"lost_success": "converted", "refused": "refused"}.get(scenario, "unknown")
+    result = await case.service.convert(case.scope, case.request())
+    assert result["status"] == expected
+    restarted = PositionConversion(case.context.factory, kite=case.kite)
+    restarted.recover_pending(ACCOUNT)
+    assert (await restarted.convert(case.scope, case.request()))["status"] == expected
+    assert calls == 1
+    if expected == "unknown":
+        assert alert_owner_nowait.call_count == 1
+    if scenario == "lost_failure":
+        result = restarted.resolve(case.scope, result["id"], ConversionResolution(
+            converted=False, evidence="Kite support confirmed no position conversion."
+        ))
+        assert result["status"] == "refused" and calls == 1
+
+
+@pytest.mark.asyncio
+async def test_position_conversion_fences_stop_flatten_and_strategy_sell(conversion_case, monkeypatch):
+    import asyncio
+    from threading import Event
+
+    from backend.api.services.flatten_reduction import close_book
+    from backend.api.services.interval_protection import submit_interval_exit
+    from backend.broker_api.orders import admission
+    from backend.broker_api.orders.writer import OrderNotSent
+    from backend.strategies.mis_squareoff import check_live_exit_size
+
+    case = conversion_case
+    context = case.context
+    entered, release = Event(), Event()
+    apply = case.kite.convert_position
+
+    def pause(**params):
+        entered.set()
+        if not release.wait(5):
+            raise TimeoutError("Test conversion wait expired")
+        return apply(**params)
+
+    monkeypatch.setattr(case.kite, "convert_position", pause)
+    book = case.service.attribution
+    executor = make_executor(context, attribution_service=book)
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
+        algo_worker_repository=SimpleNamespace(session_factory=context.factory), reduction_executor=executor,
+    )))
+    run = {"strategy_run_id": case.target.run_id}
+    stop = {"exit_claim_id": uuid4().hex, "triggered_rule": "position_stoploss"}
+    convert = asyncio.create_task(case.service.convert(case.scope, case.request(4)))
+    try:
+        assert await asyncio.to_thread(entered.wait, 4)
+        assert (await submit_interval_exit(request, run, stop))["status"] == "deferred"
+        detail = await close_book(SimpleNamespace(session_factory=context.factory, reduction_executor=executor),
+                                  case.scope, dict(exchange="NSE", tradingsymbol="ITC", product="MIS",
+                                                   net_quantity=10, instrument_id="ITC"), "flatten", "owner", {})
+        assert detail[:2] == ("blocked", "CONVERSION_IN_PROGRESS")
+        with pytest.raises(OrderNotSent, match="CONVERSION_IN_PROGRESS"), context.factory.begin() as db:
+            admission.claim_write(db, account_id=ACCOUNT, exchange="NSE", tradingsymbol="ITC", product="MIS",
+                                  side="SELL", quantity=10, purpose="other", priority="reduction",
+                                  client_order_ref="STRATEGY-SELL", source="hosted_adapter")
+        assert not case.kite.sent
+    finally:
+        release.set()
+    assert (await convert)["status"] == "converted"
+    with pytest.raises(OrderNotSent, match="LIVE_MIS_EXIT_SIZE_CHANGED"):
+        check_live_exit_size(context.factory, account_id=ACCOUNT, run_id=case.target.run_id, exchange="NSE",
+                             symbol="ITC", signed_quantity=-10, require_binding=True)
+    check_live_exit_size(context.factory, account_id=ACCOUNT, run_id=case.target.run_id, exchange="NSE",
+                         symbol="ITC", signed_quantity=-6, require_binding=True)
+
+
+@pytest.mark.asyncio
+async def test_position_conversion_refuses_working_squareoff_and_cutoff(conversion_case):
+    from backend.broker_api.orders import admission
+    from backend.broker_api.orders.writer import OrderNotSent
+
+    case = conversion_case
+    with case.context.factory.begin() as db:
+        claim = admission.claim_write(db, account_id=ACCOUNT, exchange="NSE", tradingsymbol="ITC", product="MIS",
+                                      side="SELL", quantity=10, purpose="other", priority="reduction",
+                                      client_order_ref="SQUAREOFF", source="worker_exit")
+    with pytest.raises(OrderNotSent, match="CONVERSION_EXIT_IN_FLIGHT"):
+        await case.service.convert(case.scope, case.request())
+    with case.context.factory.begin() as db:
+        admission.mark_claim(db, claim, state="not_sent")
+    case.context.clock.now = case.context.clock().replace(hour=9, minute=49, second=59)
+    with pytest.raises(OrderNotSent, match="CONVERSION_SQUAREOFF_DUE"):
+        await case.service.convert(case.scope, case.request())
+    assert not case.kite.conversions
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("acknowledged", [False, True])
+async def test_position_conversion_resumes_after_restart(conversion_case, monkeypatch, acknowledged):
+    from backend.strategies.conversion import PositionConversion
+
+    case = conversion_case
+    if acknowledged:
+        # A persisted acknowledgement is sufficient even with other MIS owners.
+        case.kite.qty += 8
+    else:
+        apply = case.kite.convert_position
+
+        def lose_reply(**params):
+            apply(**params)
+            raise TimeoutError("Kite response lost")
+
+        monkeypatch.setattr(case.kite, "convert_position", lose_reply)
+    checkpoint = "_finish" if acknowledged else "_recover"
+    monkeypatch.setattr(case.service, checkpoint, Mock(side_effect=OSError("process stopped before publication")))
+    with pytest.raises(OSError, match="stopped before publication"):
+        await case.service.convert(case.scope, case.request())
+    restarted = PositionConversion(case.context.factory, kite=case.kite)
+    restarted.recover_pending(ACCOUNT)
+    assert (await restarted.convert(case.scope, case.request()))["status"] == "converted"
+    assert len(case.kite.conversions) == 1
+
+
+@pytest.mark.asyncio
+async def test_position_conversion_paper_preserves_funds_and_lots(conversion_case, monkeypatch):
+    from decimal import Decimal
+
+    from backend.paper_runtime.repository import SqlAlchemyPaperRepository
+    from backend.paper_runtime.service import PaperTradingService
+    from backend.platform.owner_views import strategy_fills, trade_results
+    from backend.strategies.conversion import PositionConversion
+
+    case = conversion_case
+    factory = case.context.factory
+    run_id = uuid4().hex
+    with factory.begin() as db:
+        db.execute(text("DELETE FROM public.paper_accounts"))
+        db.execute(text("""
+            INSERT INTO algo_worker_runs (strategy_run_id, token_id, template_id, account_scope, execution_mode)
+            VALUES (:run, 'test-token', 'test', :account_id, 'paper')
+        """), {**case.scope, "run": run_id})
+        db.execute(text("""
+            INSERT INTO strategy_run_bindings (
+                strategy_run_id, strategy_id, owner_id, account_id, execution_environment, bound_by, binding_source
+            ) VALUES (:run, :strategy_id, :owner_id, :account_id, 'paper', :owner_id, 'audited_mapping')
+        """), {**case.scope, "run": run_id})
+    instrument = dict(instrument_token=408065, exchange="NSE", tradingsymbol="ITC", instrument_type="EQ", lot_size=1)
+    paper = PaperTradingService(
+        repository=SqlAlchemyPaperRepository(factory),
+        instruments_repository=SimpleNamespace(get_instrument_by_exchange_symbol=lambda *_: instrument),
+        default_starting_balance=2000,
+    )
+    monkeypatch.setattr(paper, "_market_snapshot", AsyncMock(return_value={"last_price": 100}))
+    monkeypatch.setattr("backend.paper_runtime.service.publish_event", AsyncMock())
+    monkeypatch.setattr("backend.paper_runtime.service._utcnow", case.context.clock)
+    scope = {**case.scope, "execution_environment": "paper"}
+    service = PositionConversion(factory, paper=paper)
+
+    async def place(side, product, qty, **attrs):
+        return await paper.place_order(account_scope=ACCOUNT, order_payload={
+            "exchange": "NSE", "tradingsymbol": "ITC", "transaction_type": side, "product": product,
+            "order_type": "MARKET", "quantity": qty,
+        }, attribution={"strategy_run_id": run_id, "strategy_id": scope["strategy_id"], **attrs})
+
+    assert (await place("BUY", "MIS", 10))["status"] == "filled"
+    before = await paper.ensure_account(ACCOUNT)
+    case.context.clock.now += timedelta(seconds=1)
+    result = await service.convert(scope, case.request(4))
+    assert result["status"] == "converted" and result["extra_cash_inr"] == 320
+    assert (await service.convert(scope, case.request(4))) == result
+    account = await paper.ensure_account(ACCOUNT)
+    assert (account.available_funds, account.blocked_funds, account.realized_pnl) == (
+        before.available_funds - 320, before.blocked_funds + 320, before.realized_pnl,
+    )
+    lots = paper.repository.list_open_position_lots(ACCOUNT)
+    assert {lot.product: (lot.remaining_quantity, lot.entry_price) for lot in lots} == {
+        "MIS": (6, Decimal("100")), "CNC": (4, Decimal("100")),
+    }
+    case.context.clock.now += timedelta(days=1)
+    assert (await place("SELL", "MIS", 10, reduces_long=True))["status"] == "rejected"
+    assert (await place("SELL", "CNC", 4, reduces_long=True))["status"] == "filled"
+    strategy = SimpleNamespace(id=scope["strategy_id"], default_account_scope=ACCOUNT, default_execution_mode="paper")
+    assert trade_results(strategy_fills(factory, strategy)) == {
+        "fills": 2, "realized_pnl": 0, "open": {(408065, "MIS"): (6, 100)},
+    }
+    assert not case.kite.conversions
+
+
+@pytest.mark.asyncio
+async def test_position_conversion_sells_next_day_t1_and_closes_original_journal(conversion_case, monkeypatch):
+    from dataclasses import replace
+
+    from backend.broker_api.orders.worker_execution_links import WorkerExecutionLinksStore
+    from backend.journaling.live_projector import LiveJournalProjector
+    from backend.journaling.repository import JournalRepository
+    from backend.platform.owner_views import strategy_fills, trade_results
+    from backend.strategies.account_truth import AccountTruthStore
+
+    case = conversion_case
+    context = case.context
+    factory = context.factory
+    kite = case.kite
+    buy = kite.trade_rows[0]
+    with factory.begin() as db:
+        db.execute(text("""
+            INSERT INTO live_order_intents (intent_id, client_order_ref, account_id, strategy_run_id, strategy_family,
+                                            strategy_name, entry_surface, broker_order_id)
+            VALUES (:id, :id, :account, :run, 'single_instrument', 'conversion test', 'hosted', :id)
+        """), dict(id=buy["order_id"], account=ACCOUNT, run=case.target.run_id))
+    truth = AccountTruthStore(factory)
+    truth.ingest_trades(account_id=ACCOUNT, trades=[dict(buy, instrument_token=408065, average_price=100)])
+    assert (await case.service.convert(case.scope, case.request()))["status"] == "converted"
+    journal = JournalRepository(factory)
+    projector = LiveJournalProjector(repository=journal)
+    projector.project()
+    entry = journal.find_v2_execution_fact_by_source(source_type="live_fill", source_fact_key=f"{ACCOUNT}:{buy['trade_id']}")
+    assert entry is not None
+    episode = journal.get_episode_detail(str(entry.episode_id))
+    assert episode.status == "open"
+    assert episode.metadata["net_quantity_by_instrument"] == {"408065:CNC": 10}
+    assert [fact.quantity for fact in journal.list_execution_facts_for_episode(str(episode.id))] == [10]
+    assert all(qty == 0 for qty in truth.manual_residual_by_coordinate(account_id=ACCOUNT).values())
+
+    context.clock.now += timedelta(days=1)
+    kite.orders_by_id.clear()
+    kite.qty = 10
+    holding = dict(exchange="BSE", tradingsymbol="ITC", instrument_token=500875, quantity=8, t1_quantity=10)
+
+    def overnight_positions():
+        return {"net": [dict(exchange="NSE", tradingsymbol="ITC", instrument_token=408065, product="CNC",
+                             quantity=-kite.sold, day_sell_quantity=kite.sold, day_buy_quantity=0)] if kite.sold else []}
+
+    monkeypatch.setattr(kite, "positions", overnight_positions)
+    monkeypatch.setattr(kite, "holdings", lambda: [holding], raising=False)
+    links = WorkerExecutionLinksStore(factory)
+    monkeypatch.setattr(service, "worker_execution_links_store", links)
+    context.runtime.execution_links_store = links
+    monkeypatch.setattr(service, "get_redis", lambda: SimpleNamespace(
+        set=AsyncMock(return_value=True), eval=AsyncMock(return_value=1),
+    ))
+    executor = make_executor(context, attribution_service=case.service.attribution)
+    result = await executor.reduce(replace(case.target, product="CNC"), replace(context.authority, kind="owner_flatten"))
+    assert result.status == "closed", result
+    assert [(order["product"], order["quantity"]) for order in kite.sent] == [("CNC", 10)]
+    assert holding["t1_quantity"] + holding["quantity"] - kite.sold == 8
+    strategy = SimpleNamespace(id=case.scope["strategy_id"], default_account_scope=ACCOUNT, default_execution_mode="live")
+    assert trade_results(strategy_fills(factory, strategy)) == {"open": {}, "fills": 2, "realized_pnl": 0}
+    projector.project()
+    episode = journal.get_episode_detail(str(entry.episode_id))
+    assert episode.status == "closed"
+    assert [(fact.side, fact.quantity) for fact in journal.list_execution_facts_for_episode(str(episode.id))] == [
+        ("BUY", 10), ("SELL", 10),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_position_conversion_owner_route_requires_same_origin(conversion_case, monkeypatch):
+    from tests.api.test_strategy_owner_actions_api import _client
+
+    case = conversion_case
+    monkeypatch.setenv("HOSTED_STRATEGY_ACCOUNT_SCOPES", ACCOUNT)
+    monkeypatch.setenv("APP_ALLOWED_ORIGINS", "http://test")
+    monkeypatch.setattr("backend.api.routers.worker_shared._load_live_kite_for_account", lambda _: case.kite)
+    path = f"/api/strategies/{case.scope['strategy_id']}/owner-actions/conversion"
+    payload = case.request(4).model_dump()
+    async with _client(case.context.factory, monkeypatch, username="executor-test") as client:
+        view = await client.get(path, params={"exchange": "NSE", "tradingsymbol": "ITC", "quantity": 4})
+        assert view.status_code == 200 and view.json()["stop_quantity_remaining"] == 6
+        denied = await client.post(path, json=payload, headers={"Origin": "https://foreign.example"})
+        assert denied.status_code == 403 and not case.kite.conversions
+        converted = await client.post(path, json=payload, headers={"Origin": "http://test"})
+        assert converted.status_code == 200 and converted.json()["status"] == "converted", converted.text
+
+
+@pytest.mark.asyncio
+async def test_position_conversion_strategy_needs_current_autonomous_grant(conversion_case, monkeypatch):
+    from backend.broker_api.orders.writer import OrderNotSent
+    from backend.strategies.execution_authorization import ExecutionAuthorizationService
+    from backend.strategies.repository import SqlAlchemyStrategyRepository
+
+    case = conversion_case
+    factory = case.context.factory
+    repo = SqlAlchemyStrategyRepository(factory)
+    strategy, owner = case.scope["strategy_id"], case.scope["owner_id"]
+    version = repo.create_version(
+        strategy_id=strategy, source="pass", source_sha256="a" * 64, parameters_schema={"type": "object"},
+        capabilities_snapshot={"capabilities": {"trade": True}}, created_by=owner,
+    )
+    job = repo.create_job(strategy_id=strategy, version_id=version.id, owner_id=owner, job_kind="finite", execution_mode="live")
+    with factory.begin() as db:
+        db.execute(text("""
+            UPDATE strategy_jobs SET status = 'running', lease_until = :lease, run_id = :run, token_id = 'test-token'
+            WHERE id = :id
+        """), {"id": job.id, "lease": case.context.clock() + timedelta(hours=1), "run": case.target.run_id})
+    job = repo.get_job(owner, job.id)
+    with pytest.raises(OrderNotSent, match="AUTHORIZATION_MODE_NOT_AUTONOMOUS"):
+        await case.service.convert(case.scope, case.request(), job=job)
+    auth = ExecutionAuthorizationService(factory)
+    auth.set_mode(owner, strategy, "autonomous", actor=owner)
+    with pytest.raises(OrderNotSent, match="GRANT_REQUIRED"):
+        await case.service.convert(case.scope, case.request(), job=job)
+    monkeypatch.setenv("HOSTED_LIVE_ENABLED", "true")
+    auth.issue_grant(owner, strategy, actor=owner, idempotency_key="grant", version_id=version.id,
+                     execution_environment="live")
+    assert (await case.service.convert(case.scope, case.request(), job=job))["status"] == "converted"
+    assert len(case.kite.conversions) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("scenario", "reason"), [
+    ("short", "CONVERSION_SHORT_POSITION"),
+    ("derivative", "CONVERSION_EQUITY_REQUIRED"),
+    ("direction", "CONVERSION_DIRECTION_UNSUPPORTED"),
+    ("market_closed", "MARKET_CLOSED"),
+    ("split", "CORPORATE_ACTION_SUSPECTED"),
+    ("strategy_limit", "CONVERSION_STRATEGY_MONEY_LIMIT"),
+])
+async def test_position_conversion_named_refusals(conversion_case, scenario, reason):
+    from backend.broker_api.orders.writer import OrderNotSent
+
+    case = conversion_case
+    request = case.request()
+    if scenario == "short":
+        with case.context.factory.begin() as db:
+            db.execute(text("UPDATE order_trade_fills SET transaction_type = 'SELL'"))
+    elif scenario == "derivative":
+        request = request.model_copy(update={"exchange": "NFO"})
+    elif scenario == "direction":
+        request = request.model_copy(update={"old_product": "CNC", "new_product": "MIS"})
+    elif scenario == "market_closed":
+        case.context.clock.now = case.context.clock().replace(hour=10, minute=1)
+    elif scenario == "split":
+        with case.context.factory.begin() as db:
+            db.execute(text("""
+                INSERT INTO strategy_corporate_action_events
+                    (account_id, instrument_token, exchange, tradingsymbol, product, action_kind)
+                VALUES (:account, 408065, 'NSE', 'ITC', 'CNC', 'unclassified')
+            """), {"account": ACCOUNT})
+    elif scenario == "strategy_limit":
+        with case.context.factory.begin() as db:
+            db.execute(text("UPDATE strategy_admission_policies SET allocation_inr = 999 WHERE strategy_id = :strategy"),
+                       {"strategy": case.scope["strategy_id"]})
+    with pytest.raises(OrderNotSent, match=reason):
+        await case.service.convert(case.scope, request)
+    assert not case.kite.conversions
+
+
+def test_position_conversion_migration_round_trip(factory, monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", factory.kw["bind"].url.render_as_string(hide_password=False))
+    config = Config("backend/alembic.ini")
+    command.downgrade(config, "20261209_000065")
+    try:
+        with factory() as db:
+            assert db.scalar(text("SELECT to_regclass('public.strategy_position_conversions')")) is None
+    finally:
+        command.upgrade(config, "20261209_000066")
+    with factory() as db:
+        assert db.scalar(text("SELECT to_regclass('public.strategy_position_conversions')")) == "strategy_position_conversions"

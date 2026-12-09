@@ -90,10 +90,13 @@ async def load_interval_pnl(request, run):
 
 def _orders_pending(factory, scope, *, check_live_work=True):
     from backend.strategies.continuation import interval_paper_work_pending
+    from backend.strategies.conversion import pending
     from backend.strategies.settlement import ExecutionBarrier, enumerate_inflight_work
 
     with factory() as db:
         ExecutionBarrier(factory).lock_book(db, **scope)
+        if scope["execution_environment"] == "live" and pending(db, scope["account_id"], strategy=scope["strategy_id"]):
+            return True
         if db.execute(text("""
             SELECT 1 FROM public.hosted_execution_requests
             WHERE strategy_id = :strategy_id AND account_id = :account_id

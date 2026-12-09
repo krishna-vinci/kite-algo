@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import datetime
+import json
 
 from sqlalchemy import text
 
@@ -9,6 +10,7 @@ from backend.broker_api.core.timestamps import IST
 from backend.journaling.repositories.shared import JournalBaseRepository
 from backend.journaling.v2.episodes import classify_position_effect
 from backend.strategies.attribution import SqlAttributionStore
+from backend.strategies.conversion import conversions
 from backend.strategies.corporate_actions import adjustments
 
 
@@ -73,6 +75,13 @@ class JournalEpisodeRepository(JournalBaseRepository):
                     FROM public.strategy_run_bindings
                 """))
             }
+            transfers = defaultdict(list)
+            transferred_days = defaultdict(set)
+            for change in conversions(db):
+                key = (change["environment"], change["account_id"], change["strategy_id"], change["instrument_token"])
+                at = change["effective_at"]
+                transferred_days[key].add(at.astimezone(IST).date())
+                transfers[key].append((at, change["product"], change["quantity_delta"], True))
             books = defaultdict(list)
             for row in rows:
                 account, mode = row["account"], row["mode"]
@@ -83,41 +92,57 @@ class JournalEpisodeRepository(JournalBaseRepository):
                 book = ("strategy", strategy) if strategy else ("run", row["context_id"])
                 # Intraday positions never carry over, so each day is its own trade.
                 day = row["fill_timestamp"].astimezone(IST).date() if row["product"] == "MIS" else None
-                key = (row["environment_id"], book, row["instrument_token"], row["product"], day)
+                share = (mode, account, strategy, row["instrument_token"])
+                product = row["product"]
+                if share in transfers and (product == "CNC" or day in transferred_days[share]):
+                    product, day = "conversion", None
+                key = (row["environment_id"], book, row["instrument_token"], product, day)
                 books[key].append(row)
 
             changes = defaultdict(list)
             for action in adjustments(db):
                 change = action["detail"]
                 key = (action["account_id"], action["strategy_id"], change["instrument_token"], "CNC")
-                changes[key].append((datetime.fromisoformat(change["effective_at"]), change["quantity_delta"]))
+                changes[key].append((datetime.fromisoformat(change["effective_at"]), "CNC", change["quantity_delta"], False))
             used_episodes = set()
             moved_episodes = {}
             for (_, book, token, product, _), fills in books.items():
-                key = (fills[0]["account"], book[1], token, product)
-                book_changes = changes.get(key, ()) if fills[0]["mode"] == "live" and book[0] == "strategy" else ()
+                account, mode = fills[0]["account"], fills[0]["mode"]
+                key = (account, book[1], token, "CNC")
+                book_changes = []
+                if book[0] == "strategy":
+                    if mode == "live" and product in ("CNC", "conversion"):
+                        book_changes.extend(changes.get(key, ()))
+                    if product == "conversion":
+                        book_changes.extend(transfers[(mode, account, book[1], token)])
                 pending = iter(sorted(book_changes))
                 change = next(pending, None)
-                quantity = 0
+                quantities = defaultdict(int)
                 episode = []
                 for fill in fills:
                     while change and change[0] <= fill["fill_timestamp"]:
-                        if quantity > 0:
-                            quantity += change[1]
+                        _, changed_product, delta, transfer = change
+                        if transfer or quantities[changed_product] > 0:
+                            quantities[changed_product] += delta
                         change = next(pending, None)
-                    effect = classify_position_effect(
-                        previous_qty=quantity, side=fill["side"], quantity=fill["quantity"]
-                    )
+                    fill_product = fill["product"]
+                    quantity = quantities[fill_product]
+                    effect = classify_position_effect(previous_qty=quantity, side=fill["side"], quantity=fill["quantity"])
                     quantity += fill["quantity"] if fill["side"] == "BUY" else -fill["quantity"]
+                    quantities[fill_product] = quantity
                     episode.append((fill, effect, quantity))
-                    if quantity == 0:
+                    if not any(quantities.values()):
                         self._repair_episode(db, episode, used_episodes, moved_episodes)
+                        quantities.clear()
                         episode = []
-                # The owner's own open holdings stay where they are: Kite shows those.
                 if episode and book[0] == "strategy":
-                    if quantity > 0 and change:
-                        quantity += change[1] + sum(delta for _, delta in pending)
-                    self._repair_episode(db, episode, used_episodes, moved_episodes, final_quantity=quantity)
+                    while change:
+                        _, changed_product, delta, transfer = change
+                        if transfer or quantities[changed_product] > 0:
+                            quantities[changed_product] += delta
+                        change = next(pending, None)
+                    positions = {f"{token}:{p}": qty for p, qty in quantities.items() if qty}
+                    self._repair_episode(db, episode, used_episodes, moved_episodes, positions=positions)
 
             for old_id, new_id in moved_episodes.items():
                 db.execute(text("""
@@ -130,18 +155,16 @@ class JournalEpisodeRepository(JournalBaseRepository):
                 """), {"old_id": old_id, "new_id": new_id})
 
     @staticmethod
-    def _repair_episode(db, fills, used_episodes, moved_episodes, *, final_quantity=None) -> None:
+    def _repair_episode(db, fills, used_episodes, moved_episodes, *, positions=None) -> None:
         opening = fills[0][0]
         last_fill, _, quantity = fills[-1]
-        if final_quantity is not None:
-            quantity = final_quantity
-        opened_at = opening["fill_timestamp"]
-        closed_at = last_fill["fill_timestamp"] if quantity == 0 else None
-        status = "closed" if closed_at else "open"
-        if status == "open" and opening["product"] == "MIS" and opened_at.astimezone(IST).date() < datetime.now(IST).date():
-            status = "cancelled"  # squared off outside the app; its exit is unknown
         instrument = f"{opening['instrument_token']}:{opening['product']}"
-        position_map = {instrument: quantity}
+        position_map = positions or {instrument: quantity}
+        opened_at = opening["fill_timestamp"]
+        closed_at = last_fill["fill_timestamp"] if not any(position_map.values()) else None
+        status = "closed" if closed_at else "open"
+        if status == "open" and all(key.endswith(":MIS") for key in position_map) and opened_at.astimezone(IST).date() < datetime.now(IST).date():
+            status = "cancelled"  # squared off outside the app; its exit is unknown
         candidates = {fill["episode_id"] for fill, _, _ in fills} - used_episodes - {None}
         eligible = set(db.execute(text("""
             SELECT episode_id FROM public.journal_execution_facts
@@ -155,8 +178,7 @@ class JournalEpisodeRepository(JournalBaseRepository):
         )
         params = {
             "environment": opening["environment_id"], "context": opening["context_id"],
-            "opened": opened_at, "closed": closed_at, "status": status, "instrument": instrument,
-            "quantity": quantity,
+            "opened": opened_at, "closed": closed_at, "status": status, "positions": json.dumps(position_map),
         }
         if existing is None:
             episode_id = db.execute(text("""
@@ -164,8 +186,7 @@ class JournalEpisodeRepository(JournalBaseRepository):
                     (environment_id, execution_context_id, episode_seq, status, opened_at, closed_at, metadata_json)
                 SELECT :environment, :context, COALESCE(MAX(episode_seq), 0) + 1,
                        :status, :opened, :closed,
-                       jsonb_build_object('net_quantity_by_instrument', jsonb_build_object(
-                           CAST(:instrument AS text), CAST(:quantity AS integer)))
+                       jsonb_build_object('net_quantity_by_instrument', CAST(:positions AS jsonb))
                 FROM public.journal_episodes WHERE execution_context_id = :context
                 RETURNING id
             """), params).scalar_one()
@@ -178,8 +199,7 @@ class JournalEpisodeRepository(JournalBaseRepository):
                     UPDATE public.journal_episodes
                     SET status = :status, opened_at = :opened, closed_at = :closed,
                         metadata_json = (metadata_json - 'close_reason') ||
-                            jsonb_build_object('net_quantity_by_instrument', jsonb_build_object(
-                                CAST(:instrument AS text), CAST(:quantity AS integer))),
+                            jsonb_build_object('net_quantity_by_instrument', CAST(:positions AS jsonb)),
                         updated_at = NOW()
                     WHERE id = :episode
                 """), {**params, "episode": episode_id})

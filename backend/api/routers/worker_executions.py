@@ -24,6 +24,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 
 from backend.api.routers.worker_shared import (
     _assert_run_access,
+    _load_live_kite_for_account,
     _require_action,
     _repo,
     require_active_worker_run_session,
@@ -44,6 +45,7 @@ from backend.api.services.hosted_attempt import (
     enforce_hosted_attempt_authority,
     hosted_job_for_run,
 )
+from backend.strategies.conversion import ConversionRequest, PositionConversion
 from backend.strategies.execution_requests import (
     ExecutionRequestError,
     ExecutionRequestService,
@@ -192,6 +194,30 @@ async def request_execution(
         **_request_response(
             result["request"], idempotent=bool(result.get("idempotent"))
         )
+    )
+
+
+@router.post("/worker/runs/{strategy_run_id}/conversion")
+async def convert_owned_position(request: Request, strategy_run_id: str, payload: ConversionRequest):
+    token = await require_worker_token(request)
+    _require_action(token, REQUEST_ACTION)
+    run = await _repo(request).get_run(strategy_run_id)
+    if run is None:
+        raise HTTPException(404, "Strategy run not found")
+    _assert_run_access(token, run)
+    await enforce_hosted_attempt_authority(request, token, run)
+    await require_active_worker_run_session(request, run)
+    job = await hosted_job_for_run(request, run)
+    if job is None:
+        raise HTTPException(403, {"code": "HOSTED_EXECUTION_UNSUPPORTED"})
+    service = PositionConversion(
+        _strategies_session_factory(request), kite_loader=_load_live_kite_for_account,
+        paper=getattr(request.app.state, "paper_runtime_service", None),
+    )
+    return await service.convert(
+        dict(account_id=job.account_scope, strategy_id=job.strategy_id, owner_id=job.owner_id,
+             execution_environment=job.execution_mode),
+        payload, job=job,
     )
 
 

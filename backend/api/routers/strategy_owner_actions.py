@@ -1,6 +1,6 @@
 """Owner actions for one hosted strategy (B2.6b S1 and S2).
 
-Five routes, three of them mutations:
+Owner actions include:
 
 * ``GET  /api/strategies/{strategy_id}/owner-actions/pending-work`` - the
   strategy's own pending ENTRY work, with a stable ``evidence_digest`` and a
@@ -25,6 +25,7 @@ module is the HTTP mapping and nothing else.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any, Optional
 
@@ -64,6 +65,7 @@ from backend.api.services.option_run_repair import (
     run_owner_exit,
 )
 from backend.options.execution.repair import OptionRunRepairRefusal
+from backend.strategies.conversion import ConversionPreview, ConversionRequest, ConversionResolution, PositionConversion
 from backend.strategies.repository import SqlAlchemyStrategyRepository
 
 router = APIRouter(prefix="/strategies", tags=["Hosted strategies (operator)"])
@@ -392,6 +394,60 @@ async def flatten_strategy(
     except OwnerActionRefusal as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.as_detail()) from exc
     return _flatten_body(result)
+
+
+def _conversion_service(request: Request, session_factory: Any = Depends(_owner_actions_db)):
+    from backend.api.routers.worker_shared import _load_live_kite_for_account
+
+    return PositionConversion(session_factory, kite_loader=_load_live_kite_for_account,
+                              paper=getattr(request.app.state, "paper_runtime_service", None))
+
+
+@router.get("/{strategy_id}/owner-actions/conversion")
+async def preview_conversion(
+    strategy_id: str,
+    exchange: str,
+    tradingsymbol: str = Query(min_length=1),
+    quantity: Optional[int] = Query(default=None),
+    environment: Optional[str] = Query(default=None),
+    owner: str = Depends(require_strategy_owner),
+    repo: SqlAlchemyStrategyRepository = Depends(_repository),
+    service: PositionConversion = Depends(_conversion_service),
+):
+    scope = owner_action_scope(repo, owner, strategy_id, environment)
+    return await service.preview(scope, ConversionPreview(
+        exchange=exchange, tradingsymbol=tradingsymbol, quantity=quantity,
+    ))
+
+
+@router.post("/{strategy_id}/owner-actions/conversion")
+async def convert_strategy_position(
+    strategy_id: str,
+    request: Request,
+    payload: ConversionRequest,
+    environment: Optional[str] = Query(default=None),
+    owner: str = Depends(require_strategy_owner),
+    repo: SqlAlchemyStrategyRepository = Depends(_repository),
+    service: PositionConversion = Depends(_conversion_service),
+):
+    enforce_same_origin(request)
+    scope = owner_action_scope(repo, owner, strategy_id, environment)
+    return await service.convert(scope, payload)
+
+
+@router.post("/{strategy_id}/owner-actions/conversion/{conversion_id}/resolve")
+async def resolve_strategy_conversion(
+    strategy_id: str,
+    conversion_id: str,
+    request: Request,
+    payload: ConversionResolution,
+    owner: str = Depends(require_strategy_owner),
+    repo: SqlAlchemyStrategyRepository = Depends(_repository),
+    service: PositionConversion = Depends(_conversion_service),
+):
+    enforce_same_origin(request)
+    scope = owner_action_scope(repo, owner, strategy_id, "live")
+    return await asyncio.to_thread(service.resolve, scope, conversion_id, payload)
 
 
 @router.get("/{strategy_id}/owner-actions/flatten", response_model=FlattenResponse)

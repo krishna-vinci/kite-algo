@@ -122,7 +122,15 @@ def _traded_quantity(db, account, symbol, before, trades):
             if not trade.get("trade_id") or type(trade.get("quantity")) is not int or trade["quantity"] <= 0:
                 return None
             sizes[str(trade["trade_id"])] = trade["quantity"]
-    return sum(sizes.values())
+    converted = db.scalar(text("""
+        SELECT COALESCE(SUM(l.quantity_delta), 0)
+        FROM public.strategy_attribution_adjustment_lines l
+        JOIN public.strategy_attribution_adjustments a USING (adjustment_id)
+        WHERE a.reason_code = 'MIS_TO_CNC_CONVERSION' AND a.evidence ->> 'environment' = 'live'
+          AND l.account_id = :account AND l.tradingsymbol = :symbol AND l.product = 'CNC'
+          AND l.effective_at >= :oldest
+    """), dict(account=account, symbol=symbol, oldest=oldest))
+    return sum(sizes.values()) + converted
 
 
 def _proposal_ratio(before, after):
@@ -146,6 +154,8 @@ def _log(db, event, action, detail, owner=None):
 
 def observe_holdings(session_factory, account, holdings, trades, now, *, symbol=None):
     """Compare valid holding reads, scoped to shares with a live strategy book."""
+    from backend.strategies.conversion import pending
+
     if holdings is None or not isinstance(trades, list):
         return
     with session_factory() as db:
@@ -159,6 +169,8 @@ def observe_holdings(session_factory, account, holdings, trades, now, *, symbol=
         alerts = []
         with session_factory.begin() as db:
             lock_share(db, account, share)
+            if pending(db, account, symbol=share):
+                continue
             params = dict(account=account, symbol=share, at=now)
             previous = db.execute(text("""
                 SELECT * FROM public.strategy_holding_observations
@@ -302,6 +314,7 @@ def resolve(session_factory, owner, case_id, ratio=None):
 
 def _confirm(db, store, service, row, ratio, ratio_text, owner):
     from backend.broker_api.orders.admission import lock_fill_evidence, strategy_cnc_order_open
+    from backend.strategies.conversion import pending
     from backend.strategies.attribution import PositionKey, TradeFact
     from backend.strategies.attribution_models import StrategyAttributionAdjustment, StrategyAttributionAdjustmentLine
 
@@ -309,6 +322,8 @@ def _confirm(db, store, service, row, ratio, ratio_text, owner):
     account, strategy, symbol = row["account_id"], evidence["strategy_id"], row["tradingsymbol"]
     if evidence["before"]["quantity"] * ratio.numerator // ratio.denominator != evidence["after"]["quantity"]:
         raise HTTPException(409, "The ratio does not account for the shares observed in Kite.")
+    if pending(db, account, symbol=symbol):
+        raise HTTPException(409, "Wait for the MIS to CNC conversion to settle.")
     store._lock_projection(db, account, strategy, "live")
     lock_fill_evidence(db, account)
     if strategy_cnc_order_open(db, dict(account_id=account, tradingsymbol=symbol), strategy):
@@ -341,7 +356,7 @@ def _confirm(db, store, service, row, ratio, ratio_text, owner):
         SELECT 1 FROM public.strategy_attribution_adjustment_lines al
         JOIN public.strategy_attribution_adjustments a USING (adjustment_id)
         WHERE al.account_id = :account AND al.strategy_id = :strategy AND al.tradingsymbol = :symbol
-          AND al.product = 'CNC' AND a.reason_code != :confirmed LIMIT 1
+          AND al.product = 'CNC' AND a.reason_code NOT IN (:confirmed, 'MIS_TO_CNC_CONVERSION') LIMIT 1
     """), dict(account=account, strategy=strategy, symbol=symbol, confirmed=CONFIRMED)).first():
         raise HTTPException(409, "This holding has earlier ownership corrections and needs review.")
 
