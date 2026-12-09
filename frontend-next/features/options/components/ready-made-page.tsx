@@ -10,7 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { STRUCTURES, startOnPractice, usesDistance, usesWings, type Started } from "@/features/options/lib/ready-made";
+import { DEFAULT_STRUCTURE, STRUCTURES, isNakedShort, startOnPractice, usesDistance, usesWings, type Started } from "@/features/options/lib/ready-made";
 import { useHostedOptions } from "@/features/strategies/hooks/use-hosted-strategies-queries";
 import { hostedErrorMessage } from "@/features/strategies/lib/format";
 import { OPTIONS_READY_MADE } from "@/features/strategies/lib/examples";
@@ -39,7 +39,7 @@ type Draft = {
 };
 
 const FIRST: Draft = {
-  structure: "iron_condor",
+  structure: DEFAULT_STRUCTURE,
   underlying: "NIFTY",
   expiry: "nearest",
   distance: "4",
@@ -234,6 +234,12 @@ export function ReadyMadePage() {
               </button>
             ))}
           </div>
+          {isNakedShort(draft.structure) ? (
+            <p role="alert" className="rounded-lg border border-loss/50 px-4 py-3 text-loss">
+              Nothing caps the loss on this trade. A sharp move can lose far more than you receive. Pick a hedged trade
+              such as the iron condor unless you want that risk.
+            </p>
+          ) : null}
           <div className="grid gap-4 sm:grid-cols-2">
             <div className="grid gap-1.5">
               <Label htmlFor="ready-underlying">Index</Label>
@@ -302,8 +308,8 @@ export function ReadyMadePage() {
               {busy ? "Starting" : "Start on practice"}
             </Button>
             <p className="text-muted-foreground">
-              One trade per expiry. It runs each market day at {OPTIONS_READY_MADE.atTime} and closes the day before
-              expiry if the stop-loss or target has not closed it.
+              One trade per expiry. It runs each market day at {OPTIONS_READY_MADE.atTime} and closes one trading day
+              before expiry if the stop-loss or target has not closed it.
             </p>
             {failure ? (
               <p role="alert" className="text-loss">

@@ -17,7 +17,8 @@
     "lots": {"type": "integer", "minimum": 1, "default": 1},
     "stop_inr": {"type": "number", "minimum": 0.01, "description": "Maximum MTM loss in rupees to trigger an exit. Defaults from the quoted premium."},
     "target_inr": {"type": "number", "minimum": 0.01, "description": "MTM profit in rupees to trigger an exit."},
-    "exit_days_before_expiry": {"type": "integer", "minimum": 0, "default": 1, "description": "Close on a scheduled evaluation within this many calendar days of expiry."}
+    "exit_days_before_expiry": {"type": "integer", "minimum": 0, "default": 1, "description": "Close on a scheduled evaluation within this many exchange trading days of expiry."},
+    "notify_channels": {"type": "array", "items": {"type": "string"}, "description": "Notification channels told when a run needs the owner."}
   },
   "allOf": [
     {"not": {"required": ["distance_strikes", "delta"]}},

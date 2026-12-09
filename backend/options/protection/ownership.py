@@ -60,6 +60,8 @@ POLICY_VERSION_KEYS = (
     "expiry",
     "expiry_policy",
     "rules",
+    # The plan's frozen stop/target rules live nested here, not under ``rules``.
+    "protection_policy",
     "precedence",
     "stale_exit_policy",
     "operations",

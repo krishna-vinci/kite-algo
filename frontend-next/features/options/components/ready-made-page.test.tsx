@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { readDraft } from "@/features/options/components/ready-made-page";
-import { startOnPractice, type Started } from "@/features/options/lib/ready-made";
+import { DEFAULT_STRUCTURE, isNakedShort, startOnPractice, type Started } from "@/features/options/lib/ready-made";
 import * as api from "@/lib/hosted-strategies/api";
 import type { ReadyMadePreview } from "@/lib/options/types";
 
@@ -28,6 +28,12 @@ describe("ready-made options", () => {
     });
     expect(readDraft({ ...draft, distance: "0" })).toHaveProperty("problem");
     expect(readDraft({ ...draft, stop: "-5" })).toHaveProperty("problem");
+  });
+
+  it("defaults to a hedged trade and flags the unhedged shorts", () => {
+    expect(isNakedShort(DEFAULT_STRUCTURE)).toBe(false);
+    expect(["short_straddle", "short_strangle"].every(isNakedShort)).toBe(true);
+    expect(isNakedShort("long_straddle")).toBe(false);
   });
 
   it("starts on paper with the previewed risk permission, and a retry does not create a second strategy", async () => {

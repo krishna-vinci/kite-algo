@@ -90,6 +90,38 @@ def test_stale_paper_run_without_backend_protection_is_exited():
     assert repo.updated_statuses[-1] == ("run-paper", "closed")
 
 
+def test_stale_paper_run_with_an_open_option_structure_uses_the_staged_exit():
+    repo = FakeRecoveryRepo(
+        run={
+            "strategy_run_id": "run-paper",
+            "execution_mode": "paper",
+            "status": "open",
+            "worker_session_nonce": "nonce-1",
+            "worker_session_claimed_at": dt("2026-05-06T09:00:00Z"),
+            "last_heartbeat_at": dt("2026-05-06T09:01:00Z"),
+            "runtime_state": {},
+        }
+    )
+    paper_exit = AsyncMock(return_value={"status": "closed"})
+    structure = AsyncMock(return_value={"submitted": True, "complete": True})
+    service = WorkerRuntimeRecoveryService(
+        repo=repo,
+        now_fn=lambda: dt("2026-05-06T09:10:00Z"),
+        stale_action_seconds=180,
+        claimed_without_heartbeat_seconds=120,
+        paper_exit_submitter=paper_exit,
+        live_flatness_loader=AsyncMock(),
+        structure_exit_submitter=structure,
+    )
+
+    result = asyncio.run(service.recover_stale_runs_once())
+
+    assert result["closed"] == 1
+    structure.assert_called_once()
+    paper_exit.assert_not_called()
+    assert repo.updated_statuses[-1] == ("run-paper", "closed")
+
+
 def test_exiting_live_run_closes_when_flatness_is_proven():
     repo = FakeRecoveryRepo(
         run={

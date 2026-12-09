@@ -166,13 +166,10 @@ class ExpiryWatchService:
             and not watch_state.get("cutoff_submitted")
             and is_past_cutoff_ist(now, cutoff=self.cutoff_time)
         ):
-            await self._emit_cutoff_escalation(run, expiry=expiry)
-            # Claimed BEFORE the submit call: a crash mid-submit must not retry
-            # forever, and the underlying staged-exit protocol is itself the
-            # thing that resumes an incomplete stage - not this loop re-firing.
-            watch_state["cutoff_submitted"] = True
-            watch_state["cutoff_claimed_at"] = now.isoformat()
-            changed = True
+            if not watch_state.get("cutoff_notified"):
+                await self._emit_cutoff_escalation(run, expiry=expiry)
+                watch_state["cutoff_notified"] = True
+                changed = True
             submit_state = {
                 "status": "triggered",
                 "triggered_rule": "expiry_cutoff",
@@ -185,6 +182,19 @@ class ExpiryWatchService:
                     result = {"submitted": False, "reason": "error", "error": str(exc)}
             else:
                 result = {"submitted": False, "reason": "not_wired"}
+            # The claim is set only once the staged exit has a durable stage (or the
+            # structure is already flat). Otherwise the next tick retries, and the
+            # owner is told once after the first failure.
+            durable = bool(result.get("submitted")) and bool(
+                result.get("stage_digest") or result.get("complete")
+            )
+            if durable:
+                watch_state["cutoff_submitted"] = True
+                watch_state["cutoff_claimed_at"] = now.isoformat()
+            elif not watch_state.get("cutoff_failure_alerted"):
+                watch_state["cutoff_failure_alerted"] = True
+                await self._alert_cutoff_failure(run, reason=str(result.get("reason") or "no_stage"))
+            changed = True
             watch_state["cutoff_exit_result"] = {
                 "submitted": bool(result.get("submitted")),
                 "reason": str(result.get("reason") or ""),
@@ -230,6 +240,23 @@ class ExpiryWatchService:
                 )
             except Exception:  # noqa: BLE001 - notification failure never blocks the watch
                 pass
+
+    async def _alert_cutoff_failure(self, run: Dict[str, Any], *, reason: str) -> None:
+        strategy_run_id = str(run.get("strategy_run_id") or "")
+        if self.notify_option_run is None:
+            return
+        try:
+            await self.notify_option_run(
+                run=run,
+                text=(
+                    f"Option structure {strategy_run_id} could not start its expiry exit ({reason}). "
+                    "It will retry every tick; exit it by hand if this persists."
+                ),
+                subject="Option expiry exit needs attention",
+                idempotency_key=f"expiry-cutoff-failed:{strategy_run_id}",
+            )
+        except Exception:  # noqa: BLE001
+            pass
 
     async def _emit_cutoff_escalation(self, run: Dict[str, Any], *, expiry: Any) -> None:
         strategy_run_id = str(run.get("strategy_run_id") or "")

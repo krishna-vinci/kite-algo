@@ -1024,3 +1024,54 @@ def test_ready_made_uses_occurrence_and_makes_one_decision(held_days):
             assert payload["option_run_id"] == "held"
             assert [(leg["side"], leg["ratio"]) for leg in payload["legs"]] == [("BUY", 2)]
     assert len(previews) == int(held_days in (None, "stopped"))
+
+
+def _ready_made_script():
+    path = DYNAMIC_EXAMPLE.with_name("options_ready_made.py")
+    spec = importlib.util.spec_from_file_location("options_ready_made", path)
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    return script
+
+
+def test_ready_made_counts_trading_days_not_calendar_days():
+    from types import SimpleNamespace
+
+    script = _ready_made_script()
+    friday, monday = date(2026, 12, 4), date(2026, 12, 7)
+    no_calendar = SimpleNamespace(client=SimpleNamespace())
+    assert script.trading_days_to(no_calendar, friday, monday) == 1  # weekend skipped
+    holiday = SimpleNamespace(client=SimpleNamespace(get_market_calendar=lambda *_: {
+        "sessions": [{"session_date": "2026-12-07", "session_type": "HOLIDAY"}],
+    }))
+    assert script.trading_days_to(holiday, friday, date(2026, 12, 8)) == 1  # the Monday holiday is skipped
+
+
+def test_ready_made_closes_held_legs_of_a_partial_run_instead_of_returning():
+    from types import SimpleNamespace
+
+    script = _ready_made_script()
+    today = datetime.now(script.IST).date()
+    legs = [
+        {"expiry_key": (today + timedelta(days=30)).isoformat(), "exchange": "NFO", "tradingsymbol": sym,
+         "lot_size": 10, "quantity": 10, "transaction_type": side}
+        for sym, side in (("NIFTY100CE", "SELL"), ("NIFTY200CE", "BUY"))
+    ]
+    run = _Run(
+        statuses=["executed"],
+        owned_work={
+            "coverage": "known", "pending": [], "positions": [{"tradingsymbol": "NIFTY200CE", "net_quantity": 10}],
+            "option_runs_coverage": {"coverage": "known"},
+            "option_runs": [{"option_id": "x", "option_run_id": "held", "status": "partial_entry",
+                             "underlying": "NIFTY", "product": "NRML", "legs": legs}],
+        },
+        submitted={"execution_request": {"request_id": "request"}},
+    )
+    ctx = _Ctx(SimpleNamespace(resolve_ticker=lambda ref: {"instrument": {
+        "instrument_token": 1, "tradingsymbol": ref.split(":")[1]}}), run)
+    ctx.execution_mode = "paper"
+    ctx.occurrence = {}
+    assert script.main(ctx) == 0
+    payload = run.last_payload["payload"]
+    assert payload["phase"] == "exit"
+    assert [(leg["tradingsymbol"], leg["side"]) for leg in payload["legs"]] == [("NIFTY200CE", "SELL")]

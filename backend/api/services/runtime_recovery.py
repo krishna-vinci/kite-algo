@@ -178,6 +178,7 @@ class WorkerRuntimeRecoveryService:
         live_flatness_loader: Callable[[Dict[str, Any]], Awaitable[Dict[str, Any]]],
         active_basket_loader: Optional[Callable[[str], bool]] = None,
         live_exit_retry: Optional[Callable[[Dict[str, Any]], Awaitable[Dict[str, Any]]]] = None,
+        structure_exit_submitter: Optional[Callable[[Dict[str, Any]], Awaitable[Optional[Dict[str, Any]]]]] = None,
     ) -> None:
         self.repo = repo
         self.now_fn = now_fn
@@ -187,6 +188,7 @@ class WorkerRuntimeRecoveryService:
         self.live_flatness_loader = live_flatness_loader
         self.active_basket_loader = active_basket_loader
         self.live_exit_retry = live_exit_retry
+        self.structure_exit_submitter = structure_exit_submitter
 
     async def recover_stale_runs_once(self) -> Dict[str, int]:
         rows = await self.repo.list_stale_recovery_runs()
@@ -227,6 +229,45 @@ class WorkerRuntimeRecoveryService:
                     continue
 
                 if mode == "paper":
+                    # An open option structure exits through the staged structure exit
+                    # (shorts first), never as a raw close of every position.
+                    structure = (
+                        await self.structure_exit_submitter(run)
+                        if self.structure_exit_submitter is not None
+                        else None
+                    )
+                    if structure is not None:
+                        if structure.get("submitted") and structure.get("complete"):
+                            await self.repo.update_run_status(
+                                strategy_run_id,
+                                "closed",
+                                state_patch=_runtime_recovery_patch(
+                                    run,
+                                    recovery_status="closed",
+                                    reason="paper_stale_structure_exit_closed",
+                                    details={"structure_exit": structure},
+                                ),
+                            )
+                            result["closed"] += 1
+                        else:
+                            # The staged exit resumes on the next pass; the run stays open meanwhile.
+                            blocked = not structure.get("submitted")
+                            await self.repo.update_run_runtime_state(
+                                strategy_run_id,
+                                _runtime_recovery_patch(
+                                    run,
+                                    recovery_status="stalled",
+                                    action_required=blocked,
+                                    reason=(
+                                        "paper_stale_structure_exit_blocked"
+                                        if blocked
+                                        else "paper_stale_structure_exit_in_progress"
+                                    ),
+                                    details={"structure_exit": structure},
+                                ),
+                            )
+                            result["action_required"] += int(blocked)
+                        continue
                     exit_result = await self.paper_exit_submitter(run)
                     status = str((exit_result or {}).get("status") or "").lower()
                     if status in {"success", "closed", "noop"}:
@@ -380,6 +421,24 @@ def build_worker_runtime_recovery_service(app: Any, *, stale_action_seconds: int
             strategy_id=str(run.get("strategy_run_id") or ""),
         )
 
+    async def _structure_exit_submitter(run: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        from backend.api.services.protection_runtime import submit_worker_protection_structure_exit
+
+        strategy_run_id = str(run.get("strategy_run_id") or "")
+        owners = await repo.list_protection_owners()
+        owner = next((row for row in owners if str(row.get("strategy_run_id") or "") == strategy_run_id), None)
+        if owner is None:
+            return None
+        return await submit_worker_protection_structure_exit(
+            request,
+            dict(owner),
+            {
+                "status": "triggered",
+                "triggered_rule": "worker_stale",
+                "exit_idempotency_key": f"worker-stale:{strategy_run_id}",
+            },
+        )
+
     async def _live_flatness_loader(run: Dict[str, Any]) -> Dict[str, Any]:
         return await load_live_run_flatness(request, run)
 
@@ -402,4 +461,5 @@ def build_worker_runtime_recovery_service(app: Any, *, stale_action_seconds: int
         live_flatness_loader=_live_flatness_loader,
         active_basket_loader=basket_execution_store.has_active_basket_execution,
         live_exit_retry=_live_exit_retry,
+        structure_exit_submitter=_structure_exit_submitter,
     )

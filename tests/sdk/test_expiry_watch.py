@@ -26,6 +26,11 @@ def _owner_run(*, expiry="2026-09-26", expiry_policy="exit_before_cutoff", runti
     }
 
 
+async def _async_true(sink, kw):
+    sink.append(kw)
+    return True
+
+
 class _Repo:
     def __init__(self, runs):
         self.runs = list(runs)
@@ -88,6 +93,28 @@ class ExpiryWarningTests(unittest.IsolatedAsyncioTestCase):
         result_again = await service.evaluate_once()
         self.assertEqual(result_again["escalated"], 0)
         self.assertEqual(len(submissions), 1)
+
+    async def test_cutoff_without_a_durable_stage_retries_and_alerts_once(self):
+        repo = _Repo([_owner_run(expiry="2026-09-26", expiry_policy="exit_before_cutoff")])
+        results = [{"submitted": False, "reason": "paper_runtime_unavailable"}, {"submitted": True, "stage_digest": "d1"}]
+        notified = []
+
+        async def submitter(run, state):
+            return results.pop(0)
+
+        service = ExpiryWatchService(
+            repo=repo,
+            notify_option_run=lambda **kw: _async_true(notified, kw),
+            structure_exit_submitter=submitter,
+            now_fn=lambda: NOW_ON_EXPIRY_DAY_AFTER_CUTOFF,
+        )
+        await service.evaluate_once()
+        self.assertFalse(repo.runs[0]["runtime_state"]["expiry_watch_state"].get("cutoff_submitted"))
+        await service.evaluate_once()  # retried, now durable
+        self.assertTrue(repo.runs[0]["runtime_state"]["expiry_watch_state"]["cutoff_submitted"])
+        subjects = [item["subject"] for item in notified]
+        self.assertEqual(subjects.count("Option expiry exit needs attention"), 1)
+        self.assertEqual(subjects.count("Option expiry cutoff reached"), 1)
 
     async def test_before_cutoff_time_does_not_escalate_yet(self):
         repo = _Repo([_owner_run(expiry="2026-09-26", expiry_policy="exit_before_cutoff")])

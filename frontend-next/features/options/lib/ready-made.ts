@@ -24,6 +24,10 @@ export const STRUCTURES = [
   { id: "short_strangle", name: "Short strangle", view: "Price stays in a wide range. Loss is not limited." },
 ] as const;
 
+/** The hedged starting choice; the unhedged shorts below it are never the default. */
+export const DEFAULT_STRUCTURE = "iron_condor";
+export const isNakedShort = (structure: string) => structure.startsWith("short_");
+
 export const usesDistance = (structure: string) => !structure.endsWith("straddle");
 export const usesWings = (structure: string) => structure === "iron_condor" || structure.endsWith("_spread");
 

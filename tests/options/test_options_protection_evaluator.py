@@ -435,3 +435,16 @@ def test_zero_entry_premium_preserves_absolute_premium_and_mtm():
     assert metrics["strategy_mtm"] == -225
     assert "combined_premium_change_pct" not in metrics
     assert errors["combined_premium_change_pct"] == "entry combined premium was zero"
+
+
+def test_policy_version_changes_when_the_frozen_rules_change():
+    from backend.options.protection.ownership import option_protection_policy_version
+
+    def policy(threshold):
+        return {
+            "structure_digest": "d",
+            "protection_policy": {"naked": False, "rules": [{"key": "stop_loss", "threshold": threshold}]},
+        }
+
+    assert option_protection_policy_version(policy(-1000)) != option_protection_policy_version(policy(-2000))
+    assert option_protection_policy_version(policy(-1000)) == option_protection_policy_version(policy(-1000))
