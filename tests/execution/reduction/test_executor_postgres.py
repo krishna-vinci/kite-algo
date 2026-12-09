@@ -119,7 +119,8 @@ def context(factory, monkeypatch, started_kite_writer):
     with factory.begin() as db:
         for table in ("reduction_operation_orders", "reduction_operations", "kite_write_claim_orders",
                       "kite_write_claims", "live_order_intents", "canonical_order_events",
-                      "order_trade_fills", "order_state_projection", "kite_sessions"):
+                      "order_trade_fills", "order_state_projection", "kite_sessions",
+                      "account_close_operations", "platform_live_settings"):
             db.execute(text(f"DELETE FROM {table}"))
         db.execute(text("INSERT INTO kite_sessions (session_id, access_token, broker_user_id) "
                         "VALUES ('system', 'executor-fake', 'EXECUTOR')"))

@@ -1583,7 +1583,7 @@ async def submit_worker_protection_exit(request: Any, run: Dict[str, Any], state
         from backend.api.services.interval_protection import submit_interval_exit
         from backend.strategies.conversion import protection_state
 
-        repo = getattr(request.app.state, "algo_worker_repository", None)
+        repo = getattr(getattr(getattr(request, "app", None), "state", None), "algo_worker_repository", None)
         factory = getattr(repo, "session_factory", None)
         if factory is not None:
             conversion = await asyncio.to_thread(protection_state, factory, run["strategy_run_id"])

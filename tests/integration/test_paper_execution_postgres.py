@@ -1127,8 +1127,12 @@ def interval_schedule(disposable_db, monkeypatch):
     sf = disposable_db
     opening = datetime(2026, 12, 9, 9, 20, tzinfo=market_session.IST)
     clock = [opening - timedelta(minutes=1)]
-    for module in (repository, scheduling, hosted_lifecycle):
+    from backend.api.routers import worker_shared
+    from backend.api.services import hosted_attempt
+
+    for module in (repository, scheduling, hosted_lifecycle, worker_shared):
         monkeypatch.setattr(module, "_utcnow", lambda: clock[0].astimezone(timezone.utc))
+    monkeypatch.setattr(hosted_attempt, "_now", lambda: clock[0].astimezone(timezone.utc))
     monkeypatch.setattr(market_session, "_CALENDAR_DAYS", {})
     monkeypatch.setattr("backend.app.database.get_db_connection", sf.kw["bind"].raw_connection)
     alerts = []

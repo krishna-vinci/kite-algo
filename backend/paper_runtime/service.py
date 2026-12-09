@@ -1689,7 +1689,9 @@ class PaperTradingService:
         from backend.paper_runtime.repository import PaperRepositoryUnitOfWork
         from backend.strategies.attribution import SqlAttributionStore
 
-        factory = self.repository.session_factory
+        factory = getattr(self.repository, "session_factory", None)
+        if factory is None:  # a repository without a database holds no conversions
+            return True
 
         def check(unit):
             db = unit.db

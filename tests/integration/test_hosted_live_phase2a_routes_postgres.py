@@ -3534,8 +3534,12 @@ def test_live_interval_mis_standing_protection(pg, live_env, mis_kite, fake_kite
     start = env.session().replace(hour=18 if late else 9, minute=25 if early else 20, second=0, microsecond=0)
     env.lease_until = max(env.lease_until, start + timedelta(hours=7))
     env.session.now = start - timedelta(minutes=1)
-    for module in (repository, scheduling, hosted_lifecycle):
+    from backend.api.routers import worker_shared
+    from backend.api.services import hosted_attempt
+
+    for module in (repository, scheduling, hosted_lifecycle, worker_shared):
         monkeypatch.setattr(module, "_utcnow", lambda: env.session().astimezone(timezone.utc))
+    monkeypatch.setattr(hosted_attempt, "_now", lambda: env.session().astimezone(timezone.utc))
     monkeypatch.setattr(market_session, "_CALENDAR_DAYS", {})
     monkeypatch.setattr("backend.app.database.get_db_connection", pg["engine"].raw_connection)
     row = "SPECIAL,09:25,09:40" if early else "SPECIAL,18:00,18:40" if late else "REGULAR,09:15,15:30"
