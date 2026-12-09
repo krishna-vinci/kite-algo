@@ -1378,6 +1378,7 @@ class StrategyScheduleOccurrence(Base):
             ondelete="CASCADE",
         ),
         Index("idx_schedule_occurrences_status", "status", "due_at"),
+        Index("idx_schedule_occurrences_schedule_due", "schedule_id", "due_at"),
     )
 
 

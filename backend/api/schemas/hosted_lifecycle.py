@@ -80,6 +80,7 @@ class ChildLaunchConfigResponse(BaseModel):
     stale_exit_policy: str
     version_id: Optional[str] = None
     source_sha256: Optional[str] = None
+    slot_expires_at: Optional[str] = None
 
 
 class JobStateResponse(BaseModel):

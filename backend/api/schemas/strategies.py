@@ -526,7 +526,7 @@ class HostedScheduleRequest(BaseModel):
     execution_mode: Literal["paper", "dry_run", "live"]
     job_kind: str = Field(default="finite", max_length=32)
     params: Dict[str, Any] = Field(default_factory=dict)
-    schedule_kind: Literal["daily", "weekly", "monthly", "calendar", "market_session"]
+    schedule_kind: Literal["daily", "weekly", "monthly", "calendar", "market_session", "interval"]
     at_time: Optional[str] = Field(default=None, max_length=5)
     weekday: Optional[int] = Field(default=None, ge=0, le=6)
     day_of_month: Optional[int] = Field(default=None, ge=1, le=31)
@@ -536,7 +536,8 @@ class HostedScheduleRequest(BaseModel):
     squareoff_at: Optional[str] = Field(default=None, max_length=5)
     start_offset_min: Optional[int] = Field(default=None, ge=0, lt=1440)
     stop_offset_min: Optional[int] = Field(default=None, ge=0, lt=1440)
-    #: Market-session kind only: the exchange whose session clock the job runs
+    interval_minutes: Optional[int] = Field(default=None, strict=True, ge=1, le=2_147_483_647)
+    #: Market-session and interval kinds: the exchange whose clock the job runs
     #: on. Defaults to the NSE equity hours.
     exchange: Optional[str] = Field(default=None, max_length=16)
     enabled: bool = True
@@ -580,7 +581,8 @@ class HostedScheduleResponse(BaseModel):
     squareoff_at: Optional[str] = None
     start_offset_min: Optional[int] = None
     stop_offset_min: Optional[int] = None
-    #: The exchange a market-session schedule's clock belongs to (NSE default).
+    interval_minutes: Optional[int] = None
+    #: The exchange a market-session or interval schedule belongs to (NSE default).
     exchange: Optional[str] = None
     enabled: bool
     #: The stored manual pause, if one was set outside this surface.

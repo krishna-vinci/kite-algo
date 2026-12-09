@@ -58,7 +58,8 @@ logger = logging.getLogger(__name__)
 #: There is no other driver for ``hosted_strategy_schedules`` — the pre-existing
 #: worker-job runner drains *queued jobs*, not schedules — so a kind this runtime
 #: skips is a kind that never runs at all.
-SCHEDULE_KINDS = ("daily", "weekly", "monthly", "calendar", "market_session")
+INTERVAL = "interval"
+SCHEDULE_KINDS = ("daily", "weekly", "monthly", "calendar", "market_session", INTERVAL)
 
 #: How far back a daily/weekly schedule looks for occurrences that were due
 #: during an outage. Bounded so a long outage still yields every occurrence the
@@ -72,6 +73,8 @@ DEFAULT_MISFIRE_GRACE_SECONDS = 3600
 #: (never fired early, never silently skipped). Reported verbatim by the
 #: operator schedule view so the UI cannot invent a "skip" policy.
 OVERLAP_POLICY = "defer_until_resolved"
+INTERVAL_OVERLAP_POLICY = "skip"
+INTERVAL_ALERT_STREAK = 3
 
 #: Occurrence statuses that mean "this occurrence is done with".
 SETTLED_OCCURRENCE_STATUSES = ("fired", "skipped", "expired")
@@ -174,6 +177,34 @@ class Occurrence:
     opens_at: Optional[datetime] = None
     closes_at: Optional[datetime] = None
     stop_at: Optional[datetime] = None
+    slot_expires_at: Optional[datetime] = None
+
+
+def interval_slots(
+    schedule: Mapping[str, Any], day: date,
+    session_reader: Callable = market_session.verified_session_window,
+) -> List[Occurrence]:
+    """Configured wall-clock slots intersected with the verified exchange session."""
+    session = session_reader(_session_exchange(schedule.get("exchange")), day)
+    if session is None:
+        return []
+    start = datetime.combine(day, _parse_hhmm(schedule["at_time"]), market_session.IST)
+    end = datetime.combine(day, _parse_hhmm(schedule["window_end"]), market_session.IST)
+    opens, closes = (datetime.combine(day, edge, market_session.IST) for edge in session)
+    step = timedelta(minutes=schedule["interval_minutes"])
+    # Keep the configured cadence aligned to at_time, even when the market opens late.
+    due = start + max(0, -((start - opens) // step)) * step
+    slots = []
+    while due <= end and due < closes:
+        key = f"{schedule['id']}:{due:%Y-%m-%dT%H:%M}"
+        slots.append(Occurrence(
+            occurrence_key=key,
+            evaluation_id=f"sched:{key}",
+            due_at=_as_utc(due),
+            slot_expires_at=_as_utc(min(due + step, end + timedelta(minutes=1), closes)),
+        ))
+        due += step
+    return slots
 
 
 class ScheduleRefusal(Exception):
@@ -217,6 +248,7 @@ class ScheduleScheduler:
         job_submitter: Optional[Callable[[Any, Occurrence, Mapping[str, Any]], bool]] = None,
         proposal_submitter: Optional[Callable[[Any, Occurrence, Mapping[str, Any]], bool]] = None,
         trading_day_reader: Optional[Callable[[str, date], bool]] = None,
+        interval_session_reader: Callable = market_session.verified_session_window,
     ) -> None:
         if session_factory is None:
             # The hosted-strategy tables live on the app database (the same
@@ -234,6 +266,8 @@ class ScheduleScheduler:
         # The imported calendar, read through the shared market-session helper.
         # ``None`` uses that helper's own audited read; a test passes a predicate.
         self._trading_day_reader = trading_day_reader
+        self._interval_session_reader = interval_session_reader
+        self.has_interval_schedules = False
 
     # -- schedule reads -----------------------------------------------------
 
@@ -267,6 +301,9 @@ class ScheduleScheduler:
                 "execution_mode": str(row.execution_mode),
                 "schedule_kind": str(row.schedule_kind),
                 "at_time": str(row.at_time),
+                "window_end": row.window_end,
+                "interval_minutes": row.interval_minutes,
+                "updated_at": _as_utc(row.updated_at),
                 "timezone": str(row.timezone),
                 "day_of_month": row.day_of_month,
                 "weekday": row.weekday,
@@ -284,7 +321,7 @@ class ScheduleScheduler:
                 # NSE equity clock stays the default so an edited schedule never
                 # silently moves to another venue's hours.
                 "exchange": _session_exchange(row.exchange)
-                if row.schedule_kind == "market_session"
+                if row.schedule_kind in ("market_session", INTERVAL)
                 else None,
                 "session_job_duration_s": (
                     market_session.session_job_duration_s(_session_exchange(row.exchange))
@@ -574,9 +611,16 @@ class ScheduleScheduler:
         errors: List[Dict[str, str]] = []
         stopped_session_jobs: List[str] = []
 
-        for schedule in self.enabled_schedules():
+        schedules = self.enabled_schedules()
+        self.has_interval_schedules = any(schedule["schedule_kind"] == INTERVAL for schedule in schedules)
+        for schedule in schedules:
             try:
-                result = self._tick_schedule(schedule, moment=moment, grace=grace)
+                if schedule["schedule_kind"] == INTERVAL:
+                    result = self._tick_interval(schedule, moment)
+                    self._alert_interval(schedule, moment)
+                else:
+                    result = self._tick_schedule(schedule, moment=moment, grace=grace)
+                    self._alert_missed(schedule, result["skipped"] + result["expired"], moment)
             except Exception as exc:  # noqa: BLE001 - one bad schedule must not stop the rest
                 errors.append({"schedule_id": str(schedule.get("id") or ""), "error": repr(exc)})
                 continue
@@ -584,7 +628,6 @@ class ScheduleScheduler:
             skipped.extend(result["skipped"])
             expired.extend(result["expired"])
             deferred.extend(result["deferred"])
-            self._alert_missed(schedule, result["skipped"] + result["expired"], moment)
 
         try:
             stopped_session_jobs = self._stop_due_session_jobs(moment)
@@ -599,6 +642,81 @@ class ScheduleScheduler:
             "stopped_session_jobs": stopped_session_jobs,
             "errors": errors,
         }
+
+    def _tick_interval(self, schedule: Mapping[str, Any], moment: datetime) -> Dict[str, List[str]]:
+        result: Dict[str, List[str]] = {key: [] for key in ("fired", "skipped", "expired", "deferred")}
+        day = moment.astimezone(market_session.IST).date()
+        # Expire queued interval jobs even at close, before testing for overlap.
+        repository = getattr(self._submitter, "repository", None)
+        if repository is not None:
+            repository.expire_interval_jobs(schedule["strategy_id"], moment)
+            from backend.strategies.execution_requests import ExecutionRequestService
+
+            ExecutionRequestService(self.session_factory).expire_interval_requests(schedule["strategy_id"], moment)
+        slots = interval_slots(schedule, day, self._interval_session_reader)
+        updated_at = schedule["updated_at"]
+        due = [slot for slot in slots if updated_at <= slot.due_at <= moment]
+        if not due:
+            return result
+        table = StrategyScheduleOccurrence
+        with self.session_factory() as session:
+            rows = {
+                key: (str(row_id), status)
+                for key, row_id, status in session.execute(
+                    select(table.occurrence_key, table.id, table.status)
+                    .where(table.schedule_id == schedule["id"], table.due_at.between(due[0].due_at, moment))
+                )
+            }
+            missed = []
+            abandoned = []
+            for slot in due:
+                if moment < slot.slot_expires_at:
+                    break
+                row = rows.get(slot.occurrence_key)
+                if row is None:
+                    missed.append(dict(
+                        id=str(uuid.uuid4()), schedule_id=schedule["id"], strategy_id=schedule["strategy_id"],
+                        occurrence_key=slot.occurrence_key, due_at=slot.due_at, evaluation_id=slot.evaluation_id,
+                        status="skipped", skip_reason="slot_missed",
+                    ))
+                elif row[1] == "pending":
+                    abandoned.append(row[0])
+            if missed:
+                if session.get_bind().dialect.name == "sqlite":
+                    from sqlalchemy.dialects.sqlite import insert
+                else:
+                    from sqlalchemy.dialects.postgresql import insert
+                written = session.execute(
+                    insert(table).values(missed).on_conflict_do_nothing(
+                        index_elements=[table.schedule_id, table.occurrence_key]
+                    ).returning(table.occurrence_key)
+                ).scalars().all()
+                result["skipped"].extend(written)
+            if abandoned:
+                # A pending decision can no longer commit its job after this CAS.
+                expired = session.execute(
+                    update(table).where(table.id.in_(abandoned), table.status == "pending")
+                    .values(status="expired", skip_reason="slot_missed", fired_at=None)
+                    .returning(table.occurrence_key)
+                ).scalars().all()
+                result["expired"].extend(expired)
+            if missed or abandoned:
+                session.commit()
+
+        slot = due[-1]
+        if moment >= slot.slot_expires_at:
+            return result
+        row = rows.get(slot.occurrence_key)
+        if row is not None and row[1] != "pending":
+            return result
+        occurrence_id = row[0] if row else self.materialize(schedule, slot)
+        if occurrence_id is not None:
+            outcome = self._tick_occurrence(
+                schedule, slot, occurrence_id=occurrence_id, resumed=row is not None,
+                moment=moment, grace=0,
+            )
+            result[outcome].append(slot.occurrence_key)
+        return result
 
     def _alert_missed(self, schedule: Mapping[str, Any], keys: List[str], moment: datetime) -> None:
         """Tell the owner about a real-money run that did not start today."""
@@ -620,6 +738,66 @@ class ScheduleScheduler:
                 message="A real-money strategy missed its run today. Open Strategies in the app to see why.",
                 tags=["warning"],
             )
+
+    def _alert_interval(self, schedule: Mapping[str, Any], moment: datetime) -> None:
+        from backend.strategies.models import HostedStrategySchedule, StrategyJob
+
+        local = moment.astimezone(market_session.IST)
+        start = max(schedule["updated_at"], _as_utc(local.replace(hour=0, minute=0, second=0, microsecond=0)))
+        occurrence = StrategyScheduleOccurrence
+        day = (
+            occurrence.schedule_id == schedule["id"], occurrence.due_at >= start,
+            occurrence.due_at <= moment,
+        )
+        with self.session_factory() as session:
+            rows = session.execute(
+                select(occurrence, StrategyJob.status, StrategyJob.completion_state,
+                       StrategyJob.exit_code, StrategyJob.last_error)
+                .outerjoin(StrategyJob, StrategyJob.occurrence_key == occurrence.occurrence_key)
+                .where(*day).order_by(occurrence.due_at.desc()).limit(INTERVAL_ALERT_STREAK + 1)
+            ).all()
+            streak = []
+            for index, (row, status, completion, exit_code, error) in enumerate(rows):
+                cause = None
+                if row.status in ("skipped", "expired") and row.skip_reason != "schedule_changed":
+                    cause = row.skip_reason
+                elif error == "interval_slot_missed":
+                    cause = "slot_missed"
+                elif completion == "timeout" or (completion == "exited" and exit_code != 0):
+                    cause = "run_failed"
+                elif completion is None and (error or status in ("failed", "hung", "recovery_required")):
+                    cause = "run_failed"
+                elif index == 0 and (row.status == "pending" or status in ("queued", "starting", "running")):
+                    # A new undecided slot should not hide an already completed streak.
+                    continue
+                if cause is None:
+                    break
+                streak.append((row, cause))
+            if len(streak) < INTERVAL_ALERT_STREAK:
+                return
+            row, cause = streak[0]
+            # Persist the alert claim before sending. A restart or a second
+            # scheduler cannot send the same cause twice on the exchange date.
+            session.execute(select(HostedStrategySchedule.id).where(
+                HostedStrategySchedule.id == schedule["id"]
+            ).with_for_update()).scalar_one()
+            already_sent = session.execute(select(occurrence.id).where(
+                occurrence.schedule_id == schedule["id"],
+                occurrence.due_at >= _as_utc(local.replace(hour=0, minute=0, second=0, microsecond=0)),
+                occurrence.due_at <= moment,
+                occurrence.detail["interval_alert"].as_string() == cause,
+            ).limit(1)).first()
+            if already_sent:
+                return
+            session.refresh(row)
+            row.detail = {**(row.detail or {}), "interval_alert": cause}
+            session.commit()
+        alert_owner_nowait(
+            key=f"interval:{schedule['id']}:{local.date()}:{cause}",
+            title="Repeated scheduled runs missed or failed",
+            message=f"Strategy {schedule['strategy_id']} had at least {INTERVAL_ALERT_STREAK} consecutive missed or failed slots. Latest cause: {cause}.",
+            tags=["warning"],
+        )
 
     def _stop_due_session_jobs(self, moment: datetime) -> List[str]:
         """Ask every expired session job to stop through the operator path.
@@ -819,6 +997,11 @@ class ScheduleScheduler:
             )
             return "skipped" if settled else self._settled_outcome(occurrence_id)
 
+        if occurrence.slot_expires_at is not None:
+            # Interval launches use the strategy lock and continuation barrier
+            # in create_job, without scanning the schedule's whole history.
+            return self._fire(schedule, occurrence, occurrence_id, claim=claim)
+
         lateness = (moment - occurrence.due_at).total_seconds()
         if lateness > grace:
             # Never after the grace: the decision it would have made is no longer
@@ -951,12 +1134,7 @@ class ScheduleScheduler:
             )
             return "skipped" if settled else self._settled_outcome(occurrence_id)
         except ScheduleDeferred as deferred:
-            return self._defer(
-                occurrence_id,
-                error=str(deferred) or "deferred",
-                release_claim=True,
-                claim=claim,
-            )
+            return self._overlap(occurrence, occurrence_id, claim, deferred)
         except Exception as exc:  # noqa: BLE001 - unknown state is retried, never guessed
             return self._defer(
                 occurrence_id, error=repr(exc), release_claim=True, claim=claim
@@ -1023,20 +1201,16 @@ class ScheduleScheduler:
             )
             return "skipped" if settled else self._settled_outcome(occurrence_id)
         except ScheduleDeferred as deferred:
-            return self._defer(
-                occurrence_id,
-                error=str(deferred) or "deferred",
-                release_claim=True,
-                claim=claim,
-            )
+            return self._overlap(occurrence, occurrence_id, claim, deferred)
         except Exception as exc:  # noqa: BLE001 - unknown state is retried, never guessed
             return self._defer(
                 occurrence_id, error=repr(exc), release_claim=True, claim=claim
             )
         if outcome in ("created", "replayed"):
-            self._note_launch_detail(
-                occurrence_id, occurrence, recovered=(outcome == "replayed")
-            )
+            if occurrence.slot_expires_at is None:
+                self._note_launch_detail(
+                    occurrence_id, occurrence, recovered=(outcome == "replayed")
+                )
             return "fired"
         if outcome == "stale":
             # Our claim was taken over while we were launching: the transaction
@@ -1048,6 +1222,15 @@ class ScheduleScheduler:
             release_claim=True,
             claim=claim,
         )
+
+    def _overlap(self, occurrence: Occurrence, occurrence_id: str, claim: Any, error: Exception) -> str:
+        if occurrence.slot_expires_at is None:
+            return self._defer(occurrence_id, error=str(error), release_claim=True, claim=claim)
+        settled = self._settle(
+            occurrence_id, status="skipped", claim=claim, skip_reason="overlap_skipped",
+            detail={"reason": str(error)},
+        )
+        return "skipped" if settled else self._settled_outcome(occurrence_id)
 
     def _note_launch_detail(
         self, occurrence_id: str, occurrence: Occurrence, *, recovered: bool = False
@@ -1341,11 +1524,20 @@ def next_occurrence(schedule: Mapping[str, Any], *, now: datetime) -> Optional[O
     the operator's "next run" question walks the same rules forward. Both read
     the same kind/timezone/clock fields and derive the same occurrence key, so a
     displayed next run cannot disagree with the row the scheduler materialises.
-    Pure and bounded: it never touches the database and returns ``None`` rather
-    than raising when no future occurrence exists (e.g. a calendar schedule
-    whose dates have all passed).
+    Interval schedules also read the imported exchange session.
     """
     kind = str(schedule.get("schedule_kind") or "")
+    if kind == INTERVAL:
+        day = now.astimezone(market_session.IST).date()
+        for offset in range(market_session.NEXT_OPEN_LOOKAHEAD_DAYS):
+            try:
+                slots = interval_slots(schedule, day + timedelta(days=offset))
+            except Exception:  # An uncovered or unreadable day has no verified slots.
+                return None
+            for slot in slots:
+                if slot.due_at > now:
+                    return slot
+        return None
     zone = _local_timezone(str(schedule.get("timezone") or "Asia/Kolkata"))
     at_time = _parse_hhmm(str(schedule.get("at_time") or "09:30"))
     moment = now.astimezone(zone)
@@ -1477,6 +1669,9 @@ def pinned_launch_identity(
         )
     else:
         identity["evaluation_kind"] = "scheduled_occurrence"
+    if occurrence.slot_expires_at is not None:
+        identity["slot_expires_at"] = occurrence.slot_expires_at.isoformat()
+        identity["schedule_updated_at"] = schedule["updated_at"].isoformat()
     return identity
 
 
@@ -1562,7 +1757,9 @@ class HostedJobSubmitter:
             return None
         return matches_pinned_launch(existing, schedule, occurrence)
 
-    def finish_predecessor_continuation(self, *, owner_id: str, strategy_id: str) -> Optional[Dict[str, Any]]:
+    def finish_predecessor_continuation(
+        self, *, owner_id: str, strategy_id: str, record_blocked: bool = True,
+    ) -> Optional[Dict[str, Any]]:
         """Best-effort automatic continuation for a blocked predecessor.
 
         The scheduled-job path shares the Run now path's rule: an eligible
@@ -1581,6 +1778,7 @@ class HostedJobSubmitter:
                 strategy_id=str(strategy_id),
                 completion_state=COMPLETION_UNKNOWN,
                 actor_id="host:scheduler",
+                record_blocked=record_blocked,
             )
         except Exception:  # noqa: BLE001 - never break the tick on a continuation attempt
             logger.exception(
@@ -1645,7 +1843,9 @@ class HostedJobSubmitter:
         # proof first, so a healthy finite evaluation hands its held book to the
         # next scheduled evaluation (including after a host restart) instead of
         # deferring forever behind an unreconciled block.
-        self.finish_predecessor_continuation(owner_id=owner_id, strategy_id=strategy_id)
+        continuation = self.finish_predecessor_continuation(
+            owner_id=owner_id, strategy_id=strategy_id, record_blocked=occurrence.slot_expires_at is None,
+        )
         try:
             return self.repository.create_job(
                 strategy_id=strategy_id,
@@ -1661,9 +1861,14 @@ class HostedJobSubmitter:
                 params=dict(schedule.get("params_snapshot") or {}),
                 occurrence_key=occurrence.occurrence_key,
                 identity=pinned_launch_identity(schedule, occurrence),
+                **({"schedule_updated_at": schedule["updated_at"]} if occurrence.slot_expires_at else {}),
                 session=session,
             )
+        except repository_module.StrategyScheduleChanged as exc:
+            raise ScheduleRefusal({"reason": str(exc)}, reason_code="schedule_changed") from exc
         except repository_module.StrategyFenceError as exc:
+            if occurrence.slot_expires_at and (continuation or {}).get("attempted") and not continuation.get("continued"):
+                raise ScheduleDeferred(str(continuation["reason_code"])) from exc
             raise ScheduleDeferred(str(exc)) from exc
         except repository_module.StrategyConflict as exc:
             existing = self.repository.get_job_by_occurrence_key(occurrence.occurrence_key)

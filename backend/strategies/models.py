@@ -153,6 +153,7 @@ class HostedStrategySchedule(Base):
     #: close when the platform asks its one session-long job to stop.
     start_offset_min = Column(Integer, nullable=True)
     stop_offset_min = Column(Integer, nullable=True)
+    interval_minutes = Column(Integer, nullable=True)
     #: Market-session kind: the exchange whose session clock the job runs on
     #: (NSE by default, MCX for the commodity session).
     exchange = Column(Text, nullable=True)
@@ -192,7 +193,7 @@ class HostedStrategySchedule(Base):
             name="ck_hosted_strategy_schedules_job_kind",
         ),
         CheckConstraint(
-            "schedule_kind IN ('daily', 'weekly', 'monthly', 'calendar', 'market_session')",
+            "schedule_kind IN ('daily', 'weekly', 'monthly', 'calendar', 'market_session', 'interval')",
             name="ck_hosted_strategy_schedules_kind",
         ),
         CheckConstraint(
@@ -218,8 +219,14 @@ class HostedStrategySchedule(Base):
             name="ck_hosted_strategy_schedules_exchange",
         ),
         CheckConstraint(
-            "schedule_kind = 'market_session' OR exchange IS NULL",
+            "schedule_kind IN ('market_session', 'interval') OR exchange IS NULL",
             name="ck_hosted_strategy_schedules_non_session_exchange",
+        ),
+        CheckConstraint(
+            "(schedule_kind <> 'interval' AND interval_minutes IS NULL) OR "
+            "(schedule_kind = 'interval' AND interval_minutes IS NOT NULL AND interval_minutes >= 1 "
+            "AND job_kind = 'finite' AND window_end IS NOT NULL AND window_end >= at_time)",
+            name="ck_hosted_strategy_schedules_interval",
         ),
         CheckConstraint(
             "day_of_month IS NULL OR (day_of_month >= 1 AND day_of_month <= 31)",

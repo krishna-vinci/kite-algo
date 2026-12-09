@@ -315,6 +315,18 @@ def test_spawn_refused_when_authority_not_live(tmp_path):
     assert result["status"] == "authority_lost"
 
 
+def test_interval_slot_that_expires_during_prepare_never_spawns(tmp_path):
+    api = FakeApi()
+    prepare = api.prepare
+    api.prepare = lambda *args, **kwargs: {
+        **prepare(*args, **kwargs), "slot_expires_at": datetime.now(timezone.utc).isoformat(),
+    }
+    sup = _supervisor(tmp_path, api)
+    assert sup.run_once()["status"] == "interval_slot_missed"
+    assert any(name == "process_cleanup" and call["state"] == "confirmed" for name, call in api.calls)
+    assert all(name != "release" for name, _ in api.calls)
+
+
 def test_child_base_url_is_a_host_root_for_the_sdk(tmp_path):
     """The SDK adds ``/api/algo-workers`` itself, so the child must not receive
     the lifecycle URL verbatim (that doubles the prefix) and an explicit

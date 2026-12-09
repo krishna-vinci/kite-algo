@@ -743,10 +743,16 @@ class SqlAlchemyAlgoWorkerRepository:
                     SELECT
                         r.*,
                         t.name AS worker_name,
-                        t.last_heartbeat_at AS token_last_heartbeat_at,
+                        CASE WHEN j.completion_state = 'exited' AND j.exit_code = 0
+                                  AND j.process_cleanup_state = 'confirmed' AND r.worker_session_nonce IS NULL
+                                  AND j.identity_json ->> 'slot_expires_at' IS NOT NULL
+                             THEN NULL ELSE t.last_heartbeat_at END AS token_last_heartbeat_at,
                         t.heartbeat_json
                     FROM public.algo_worker_runs r
                     LEFT JOIN public.algo_worker_tokens t ON t.token_id = r.token_id
+                    LEFT JOIN public.strategy_jobs j
+                      ON j.id = r.runtime_state_json -> 'hosted' ->> 'job_id'
+                     AND j.run_id = r.strategy_run_id
                     WHERE r.status IN ('open', 'exiting')
                       AND COALESCE((r.runtime_state_json -> 'backend_protection' ->> 'enabled')::BOOLEAN, FALSE) = TRUE
                     ORDER BY COALESCE(r.updated_at, r.created_at) ASC

@@ -536,6 +536,7 @@ async def _strategy_schedule_loop(app: FastAPI):
     interval = max(5.0, float(os.getenv("STRATEGY_SCHEDULE_INTERVAL_SECONDS", "60")))
 
     while True:
+        delay = interval
         try:
             scheduler = getattr(app.state, "strategy_scheduler", None)
             if scheduler is None:
@@ -549,6 +550,8 @@ async def _strategy_schedule_loop(app: FastAPI):
                     "strategy_scheduler", "healthy", detail="Strategy scheduler started"
                 )
             result = await asyncio.to_thread(scheduler.tick)
+            if getattr(scheduler, "has_interval_schedules", False):
+                delay = min(interval, 15.0)
             heartbeat(
                 "strategy_scheduler",
                 detail="Evaluated scheduled portfolio occurrences",
@@ -558,7 +561,7 @@ async def _strategy_schedule_loop(app: FastAPI):
                     "expired": len(result.get("expired") or []),
                     "deferred": len(result.get("deferred") or []),
                     "errors": len(result.get("errors") or []),
-                    "interval_seconds": interval,
+                    "interval_seconds": delay,
                 },
             )
         except asyncio.CancelledError:
@@ -569,7 +572,7 @@ async def _strategy_schedule_loop(app: FastAPI):
         except Exception as exc:
             logging.warning("Strategy scheduler loop failed: %s", exc, exc_info=True)
             set_component_status("strategy_scheduler", "degraded", detail=str(exc))
-        await asyncio.sleep(interval)
+        await asyncio.sleep(delay)
 
 
 def _strategies_session_factory(app: FastAPI):

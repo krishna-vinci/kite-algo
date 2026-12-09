@@ -1111,3 +1111,286 @@ def test_gold_mcx_selector_entry_then_the_roll_flow_moves_to_the_next_month(
         )
         == 3
     )
+
+
+@pytest.fixture()
+def interval_schedule(disposable_db, monkeypatch):
+    from backend.api.repositories.algo_worker_repo import SqlAlchemyAlgoWorkerRepository
+    from backend.api.services import hosted_lifecycle
+    from backend.broker_api.market.exchange_calendar import CSV_SCHEMA_VERSION, import_calendar_csv
+    from backend.journaling.repository import JournalRepository
+    from backend.journaling.service import JournalService
+    from backend.strategies import market_session, repository, scheduling, service
+    from fastapi import FastAPI
+    from tests.support.hosted_fakes import make_request
+
+    sf = disposable_db
+    opening = datetime(2026, 12, 9, 9, 20, tzinfo=market_session.IST)
+    clock = [opening - timedelta(minutes=1)]
+    for module in (repository, scheduling, hosted_lifecycle):
+        monkeypatch.setattr(module, "_utcnow", lambda: clock[0].astimezone(timezone.utc))
+    monkeypatch.setattr(market_session, "_CALENDAR_DAYS", {})
+    monkeypatch.setattr("backend.app.database.get_db_connection", sf.kw["bind"].raw_connection)
+    alerts = []
+    monkeypatch.setattr(scheduling, "alert_owner_nowait", lambda **kwargs: alerts.append(kwargs["key"]))
+    conn = sf.kw["bind"].raw_connection()
+    try:
+        import_calendar_csv(
+            conn, "session_date,session_type,opens_at,closes_at,verified\n"
+            "2026-12-09,REGULAR,09:15,15:30,true\n2026-12-10,HOLIDAY,,,true\n"
+            "2026-12-11,SPECIAL,09:25,09:40,true\n2026-12-12,SPECIAL,09:20,09:31,true\n",
+            exchange="NSE", segment="CM", source_reference="controlled test sessions",
+            official_source_document_sha256="a" * 64, parser_version=CSV_SCHEMA_VERSION, actor=OWNER,
+            reason="interval test", apply=True,
+        )
+    finally:
+        conn.close()
+    repo = repository.SqlAlchemyStrategyRepository(sf)
+    strategy = repo.create_strategy(
+        owner_id=OWNER, name="Interval", description=None, execution_mode="paper", job_kind="finite",
+        account_scope=ACCOUNT, max_duration_s=3600, progress_deadline_s=60, stale_exit_policy="none",
+    )
+    version = repo.create_version(
+        strategy_id=strategy.id, source="def main(ctx):\n    pass\n", source_sha256="a" * 64,
+        parameters_schema={}, capabilities_snapshot=service.build_capabilities_snapshot(trade=True),
+        created_by=OWNER,
+    )
+    schedule = repo.save_schedule(
+        strategy_id=strategy.id, version_id=version.id, owner_id=OWNER, job_kind="finite",
+        execution_mode="paper", schedule_kind="interval", at_time="09:20", window_end="15:10",
+        interval_minutes=5,
+    )
+    app = FastAPI()
+    worker = SqlAlchemyAlgoWorkerRepository(session_factory=sf)
+    app.state.algo_worker_repository = worker
+    app.state.strategies_session_factory = sf
+    app.state.journal_service = JournalService(JournalRepository(session_factory=sf))
+    request = make_request(app)
+    scheduler = scheduling.ScheduleScheduler(sf, job_submitter=scheduling.HostedJobSubmitter(sf))
+
+    def tick(moment, *, restart=False):
+        nonlocal scheduler
+        clock[0] = moment
+        if restart:
+            scheduler = scheduling.ScheduleScheduler(sf, job_submitter=scheduling.HostedJobSubmitter(sf))
+        outcome = scheduler.tick(now=moment)
+        assert outcome["errors"] == []
+        return outcome
+
+    def claim(job):
+        return repo.claim_job(job.id, lease_owner="test-supervisor", expected_lease_epoch=0,
+                              expected_attempt=1, lease_until=clock[0] + timedelta(hours=1))
+
+    def prepare(job):
+        assert claim(job) is not None
+        return run(hosted_lifecycle.prepare_launch(
+            request, strategy_repo=repo, worker_repo=worker, job_id=job.id,
+            lease_owner="test-supervisor", lease_epoch=1, attempt=1,
+        ))
+
+    def release(job, exit_code=0):
+        assert repo.report_process_cleanup(job.id, state="confirmed", actor="test-supervisor", expected_attempt=1)
+        return run(hosted_lifecycle.release(
+            strategy_repo=repo, worker_repo=worker, job_id=job.id, lease_owner="test-supervisor",
+            lease_epoch=1, attempt=1, completion="exited", exit_code=exit_code, session_factory=sf,
+        ))
+
+    return opening, tick, claim, prepare, release, repo.get_job_by_occurrence_key, repo, schedule, alerts
+
+
+def test_interval_full_day_and_duplicate_tick(interval_schedule, disposable_db):
+    opening, tick, _, prepare, release, job, repo, schedule, _ = interval_schedule
+    keys = []
+    for number in range(71):
+        moment = opening + timedelta(minutes=5 * number)
+        (key,) = tick(moment)["fired"]
+        keys.append(key)
+        assert tick(moment + timedelta(seconds=5))["fired"] == []
+        queued = job(key)
+        prepare(queued)
+        closed = release(queued)
+        assert closed["replacement_blocked"] is False, closed
+    assert len(set(keys)) == 71
+    assert job(keys[0]).identity_json["evaluation_id"] == f"sched:{schedule.id}:2026-12-09T09:20"
+    assert job(keys[-1]).identity_json["evaluation_id"] == f"sched:{schedule.id}:2026-12-09T15:10"
+    assert tick(opening.replace(hour=15, minute=11))["fired"] == []
+    assert _scalar(disposable_db, "SELECT COUNT(*) FROM public.strategy_jobs") == 71
+    assert len(repo.list_schedule_occurrences(schedule.id, limit=100)) == 71
+
+
+def test_interval_overlap_restart_failure_and_missed_alert(interval_schedule):
+    opening, tick, claim, prepare, release, job, repo, schedule, alerts = interval_schedule
+    (first,) = tick(opening)["fired"]
+    queued = job(first)
+    prepare(queued)
+    for number in (1, 2, 3):
+        assert len(tick(opening + timedelta(minutes=number * 5))["skipped"]) == 1
+    assert [row["skip_reason"] for row in repo.list_schedule_occurrences(schedule.id, limit=3)] == ["overlap_skipped"] * 3
+    assert len(alerts) == 1
+    assert not release(queued, exit_code=7)["replacement_blocked"]
+    resumed = tick(opening + timedelta(minutes=35), restart=True)
+    assert len(resumed["fired"]) == 1 and len(resumed["skipped"]) == 3
+    assert len(alerts) == 2
+    old = job(resumed["fired"][0])
+    after_expiry = tick(opening + timedelta(minutes=40))
+    assert len(after_expiry["fired"]) == 1
+    assert claim(old) is None
+    successor = job(after_expiry["fired"][0])
+    prepare(successor)
+    assert not release(successor)["replacement_blocked"]
+    assert len(alerts) == 2
+
+
+def test_interval_verified_calendar_and_daily_identity(interval_schedule):
+    from backend.api.routers.strategies import _schedule_mapping
+    from backend.strategies.scheduling import ScheduleScheduler, next_occurrence
+
+    start, tick, _, _, _, job, repo, schedule, _ = interval_schedule
+    holiday = start + timedelta(days=1)
+    assert tick(holiday)["fired"] == []
+    following = next_occurrence(_schedule_mapping(schedule), now=holiday)
+    assert following.due_at == start + timedelta(days=2, minutes=5)
+    early_close = start + timedelta(days=2, minutes=20)
+    result = tick(early_close)
+    assert result["fired"] == [] and len(result["skipped"]) == 3
+    assert next_occurrence(_schedule_mapping(schedule), now=early_close).due_at == start + timedelta(days=3)
+    (key,) = tick(start + timedelta(days=3))["fired"]
+    assert repo.stop_queued_job(job(key).id, owner_id=OWNER, expected_attempt=1, actor=OWNER)
+
+    repo.save_schedule(
+        strategy_id=schedule.strategy_id, version_id=schedule.version_id, owner_id=OWNER,
+        job_kind="finite", execution_mode="paper", schedule_kind="daily", at_time="09:30",
+    )
+    due = ScheduleScheduler.due_occurrences(_schedule_mapping(repo.get_schedule(schedule.strategy_id)), now=start + timedelta(minutes=10))
+    assert due[-1].evaluation_id == f"sched:{schedule.id}:2026-12-09"
+    assert tick(start + timedelta(minutes=10))["fired"] == [due[-1].occurrence_key]
+    assert job(due[-1].occurrence_key).identity_json["evaluation_id"] == due[-1].evaluation_id
+
+
+@pytest.mark.parametrize("partial", [False, True], ids=["settled", "pending-fill"])
+def test_interval_buys_and_sells_through_paper_requests(interval_schedule, disposable_db, paper_env, monkeypatch, partial):
+    from backend.api.routers.worker_proposals import _require_bound_evaluation
+    from backend.api.schemas.proposals import ProposalSubmitRequest
+    from backend.strategies.execution_requests import ExecutionRequestService
+    from backend.strategies.plan_pipeline import PlanExecutionPipeline
+    from fastapi import HTTPException
+
+    start, tick, _, prepare, release, job, repo, schedule, _ = interval_schedule
+    sf = disposable_db
+    generation, _ = seed_catalog(sf)
+    admission = AdmissionService(sf, market_session_provider=lambda *_: {"open": True})
+    admission.upsert_policy(strategy_id=schedule.strategy_id, account_id=ACCOUNT, allocation_inr=10000, updated_by=OWNER)
+    pipeline = PlanExecutionPipeline(
+        sf, admission_service=admission,
+        paper_executor_factory=lambda: build_executor(sf, _paper_service(sf)),
+    )
+    requests = ExecutionRequestService(sf, pipeline=pipeline)
+    store = ProposalStore(session_factory=sf)
+    attribution = StrategyAttributionService(SqlAttributionStore(session_factory=sf))
+    if partial:
+        monkeypatch.setenv("PAPER_PARTIAL_FILL_RATIO", "0.5")
+    for index, target in enumerate((2,) if partial else (1, 0, 1)):
+        moment = start + timedelta(minutes=index * 5)
+        (key,) = tick(moment)["fired"]
+        queued = job(key)
+        launch = prepare(queued)
+        current = repo.get_job_by_id(queued.id)
+        payload = ProposalSubmitRequest(
+            evaluation_id=current.identity_json["evaluation_id"], evaluation_kind="scheduled_occurrence",
+            strategy_run_id=launch["run_id"], strategy_id=current.strategy_id, account_scope=ACCOUNT,
+            target_kind="single_instrument",
+            payload=dict(catalog_generation=generation, instrument_token=TOKEN, exchange="NSE",
+                         tradingsymbol="RELIANCE", product="MIS", target_quantity=target, reference_price=PRICE),
+        )
+        _require_bound_evaluation(payload, current)
+        with pytest.raises(HTTPException, match="EVALUATION_IDENTITY_MISMATCH"):
+            _require_bound_evaluation(payload.model_copy(update={"evaluation_id": f"sched:{schedule.id}:2026-12-09"}), current)
+        submission = ProposalSubmission(
+            strategy_id=current.strategy_id, account_id=ACCOUNT, evaluation_id=payload.evaluation_id,
+            evaluation_kind=payload.evaluation_kind, job_id=current.id, strategy_run_id=launch["run_id"],
+            target_kind=payload.target_kind, payload=payload.payload,
+        )
+        proposed = store.submit(submission)
+        assert proposed["status"] == "validated", proposed
+        assert store.submit(submission)["idempotent"]
+        plan_id = proposed["plan"]["plan_id"]
+        requested = requests.create_for_job(job=current, plan_id=plan_id, idempotency_key="one-decision", now=moment)["request"]
+        if index == 2:
+            assert release(current)["replacement_blocked"]
+            assert len(tick(moment + timedelta(minutes=5))["fired"]) == 1
+            assert requests.get(requested["request_id"])["refusal_code"] == "HOSTED_INTERVAL_SLOT_EXPIRED"
+            break
+        assert requests.approve(
+            requested["request_id"], owner_id=OWNER, strategy_id=schedule.strategy_id, actor=OWNER, now=moment,
+        )["approved"]
+        (claimed,) = requests.claim_next(now=moment, paper_only=True)
+        result = run(requests.dispatch(claimed["request_id"], claim_id=claimed["dispatch_claim_id"], now=moment))
+        if partial:
+            assert [step["event"] for step in result["execution_detail"]["result"]["steps"]] == ["partially_filled"]
+        else:
+            assert result["status"] == "executed", (result["refusal_code"], result["refusal_detail"])
+        attribution.publish_now(account_id=ACCOUNT, strategy_id=schedule.strategy_id, execution_environment="paper")
+        positions = run(attribution.open_positions(
+            account_id=ACCOUNT, strategy_id=schedule.strategy_id, execution_environment="paper",
+        ))
+        assert sum(position["net_quantity"] for position in positions) == (1 if partial else target)
+        closed = release(current)
+        if partial:
+            assert closed["replacement_blocked"]
+            assert len(tick(moment + timedelta(minutes=5))["skipped"]) == 1
+            return
+        assert not closed["replacement_blocked"], closed
+
+    assert sorted(_rows(sf, "SELECT transaction_type, quantity FROM public.paper_trades")) == [("buy", 1), ("sell", 1)]
+
+
+def test_clean_interval_completion_does_not_look_like_a_stale_worker(interval_schedule, disposable_db):
+    from backend.api.repositories.algo_worker_repo import SqlAlchemyAlgoWorkerRepository
+    from backend.api.services.protection_runtime import _heartbeat_age
+
+    start, tick, _, prepare, release, job, _, schedule, _ = interval_schedule
+    sf = disposable_db
+    _exec(sf, "UPDATE hosted_strategies SET stale_exit_policy='exit_on_worker_stale' WHERE id=:id",
+          {"id": schedule.strategy_id})
+    (key,) = tick(start)["fired"]
+    queued = job(key)
+    launch = prepare(queued)
+    worker = SqlAlchemyAlgoWorkerRepository(session_factory=sf)
+    params = {"run": launch["run_id"], "at": start - timedelta(minutes=5)}
+    _exec(sf, "UPDATE algo_worker_tokens SET last_heartbeat_at=:at WHERE token_id="
+              "(SELECT token_id FROM algo_worker_runs WHERE strategy_run_id=:run)", params)
+    _exec(sf, "UPDATE algo_worker_runs SET last_heartbeat_at=:at WHERE strategy_run_id=:run", params)
+    assert _heartbeat_age(run(worker.get_run(launch["run_id"]))["last_heartbeat_at"], start) == 300
+
+    # Supply the same held generic book the continuation must refuse. The
+    # protection query must still find its run, without reusing the token clock.
+    _, instrument = seed_catalog(sf)
+    attribution = StrategyAttributionService(SqlAttributionStore(session_factory=sf))
+    attribution.publish_now(account_id=ACCOUNT, strategy_id=schedule.strategy_id, execution_environment="paper")
+    _exec(sf, """
+        INSERT INTO strategy_position_projection
+          (account_id, strategy_id, execution_environment, identity_kind, identity_key,
+           canonical_instrument_id, instrument_token, exchange, tradingsymbol, product, net_quantity, projection_version)
+        VALUES (:account, :strategy, 'paper', 'canonical', :instrument,
+                CAST(:instrument AS uuid), :token, 'NSE', 'RELIANCE', 'MIS', 1, 1)
+    """, {"account": ACCOUNT, "strategy": schedule.strategy_id, "instrument": instrument, "token": TOKEN})
+    released = release(queued)
+    assert released["replacement_blocked"]
+    assert released["continuation"]["reason_code"] == "CONTINUATION_PROTECTION_OWNERSHIP_UNSUPPORTED"
+    (protected,) = run(worker.list_protection_enabled_runs())
+    assert protected["strategy_run_id"] == launch["run_id"]
+    assert _heartbeat_age(protected["last_heartbeat_at"], start + timedelta(minutes=5)) is None
+
+
+def test_interval_downgrade_preserves_history_and_disables_schedule(interval_schedule, disposable_db, monkeypatch):
+    start, tick, _, _, _, _, _, schedule, _ = interval_schedule
+    assert len(tick(start)["fired"]) == 1
+    url = disposable_db.kw["bind"].url.render_as_string(hide_password=False)
+    monkeypatch.setenv("DATABASE_URL", url)
+    command.downgrade(Config("backend/alembic.ini"), "20261209_000063")
+    assert _rows(
+        disposable_db, "SELECT schedule_kind, enabled FROM hosted_strategy_schedules WHERE id=:id",
+        {"id": schedule.id},
+    ) == [("daily", False)]
+    assert _scalar(disposable_db, "SELECT status FROM strategy_jobs") == "stopped"
+    assert _scalar(disposable_db, "SELECT COUNT(*) FROM strategy_schedule_occurrences") == 1

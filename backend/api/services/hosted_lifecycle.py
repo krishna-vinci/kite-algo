@@ -420,6 +420,18 @@ async def prepare_launch(
     if job.token_id is not None:
         raise HostedLifecycleError(409, "HOSTED_PREPARE_INCOMPLETE")
 
+    slot_expires_at = (job.identity_json or {}).get("slot_expires_at")
+    if slot_expires_at and _utcnow() >= datetime.fromisoformat(slot_expires_at):
+        await asyncio.to_thread(
+            strategy_repo.record_failure, job_id, lease_owner=lease_owner,
+            expected_lease_epoch=lease_epoch, expected_attempt=attempt, reason="interval_slot_missed",
+        )
+        await asyncio.to_thread(
+            strategy_repo.mark_stopped, job_id, lease_owner=lease_owner,
+            expected_lease_epoch=lease_epoch, expected_attempt=attempt,
+        )
+        raise HostedLifecycleError(409, "HOSTED_INTERVAL_SLOT_EXPIRED")
+
     # Capabilities are parsed from the pinned snapshot BEFORE anything is
     # minted or reserved. An ambiguous/marker-only legacy snapshot fails closed
     # (no trading rights are inferred).
@@ -735,6 +747,7 @@ async def prepare_launch(
         "stale_exit_policy": stale_exit_policy,
         "version_id": version.id,
         "source_sha256": version.source_sha256,
+        "slot_expires_at": slot_expires_at,
     }
 
 
@@ -908,7 +921,10 @@ async def release(
         )
         if not fenced:
             raise HostedLifecycleError(409, "HOSTED_RELEASE_REFUSED")
-        if job.execution_mode == "live" and (completion == "timeout" or (completion == "exited" and exit_code != 0)):
+        if (
+            job.execution_mode == "live" and not (job.identity_json or {}).get("slot_expires_at")
+            and (completion == "timeout" or (completion == "exited" and exit_code != 0))
+        ):
             strategy = await asyncio.to_thread(strategy_repo.get_strategy, job.owner_id, job.strategy_id)
             alert_owner_nowait(
                 key=f"run-failed:{job_id}",

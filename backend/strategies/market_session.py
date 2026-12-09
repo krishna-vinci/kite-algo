@@ -156,6 +156,18 @@ def session_job_duration_s(exchange: Any) -> int:
     return int(minutes * 60) + SESSION_JOB_GRACE_SECONDS
 
 
+def verified_session_window(exchange: str, day: date) -> Optional[tuple[time, time]]:
+    """Imported hours for an interval schedule, including special sessions."""
+    source = MCX_CALENDAR_SOURCE if exchange == "MCX" else CALENDAR_SOURCE
+    rows = _calendar_days(source, day)
+    if len(rows) != 1:
+        raise RuntimeError("CALENDAR_DAY_NOT_COVERED")
+    row = rows[0]
+    if row["session_type"] not in ("REGULAR", "SPECIAL"):
+        return None
+    return time.fromisoformat(row["opens_at"]), time.fromisoformat(row["closes_at"])
+
+
 def day_state(
     exchange: Any,
     day: date,

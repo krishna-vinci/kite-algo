@@ -516,7 +516,9 @@ class ExecutionRequestService:
                 session=session,
             )
             reduction = self._mis_reduction(plan) if environment == "live" else {}
-            if structure_refusal is not None:
+            if self._interval_request_expired(job, moment):
+                decision.update(status="refused", refusal_code="HOSTED_INTERVAL_SLOT_EXPIRED")
+            elif structure_refusal is not None:
                 decision.update(
                     {
                         "status": "refused",
@@ -1957,6 +1959,8 @@ class ExecutionRequestService:
         ).scalar_one_or_none()
         if job is None:
             return "HOSTED_ATTEMPT_UNKNOWN"
+        if row.status in ("awaiting_approval", "queued") and self._interval_request_expired(job, moment):
+            return "HOSTED_INTERVAL_SLOT_EXPIRED"
         if (
             str(job.desired_state or "") != "started"
             or job.stop_requested_at is not None
@@ -2007,6 +2011,42 @@ class ExecutionRequestService:
         if row.attempt is not None and int(job.attempt or 0) != int(row.attempt):
             return "HOSTED_ATTEMPT_REPLACED"
         return None
+
+    @staticmethod
+    def _interval_request_expired(job: StrategyJob, moment: datetime) -> bool:
+        expiry = (job.identity_json or {}).get("slot_expires_at")
+        return expiry is not None and moment >= datetime.fromisoformat(expiry)
+
+    def expire_interval_requests(self, strategy_id: str, moment: datetime) -> None:
+        """Retire decisions that have never been claimed for dispatch."""
+        with self.session_factory() as session:
+            candidates = session.execute(
+                select(HostedExecutionRequest.request_id)
+                .join(StrategyJob, StrategyJob.id == HostedExecutionRequest.job_id)
+                .where(
+                    HostedExecutionRequest.strategy_id == strategy_id,
+                    HostedExecutionRequest.status.in_((*DISPATCHABLE_STATUSES, "awaiting_approval")),
+                    HostedExecutionRequest.dispatch_claim_id.is_(None),
+                    HostedExecutionRequest.reservation_id.is_(None),
+                    StrategyJob.identity_json["slot_expires_at"].as_string() <= moment.astimezone(timezone.utc).isoformat(),
+                )
+            ).scalars().all()
+            if not candidates:
+                return
+            if self.authorization.lock_strategy(session, strategy_id) is None:
+                return
+            rows = session.execute(
+                select(HostedExecutionRequest).where(
+                    HostedExecutionRequest.request_id.in_(candidates),
+                    HostedExecutionRequest.status.in_((*DISPATCHABLE_STATUSES, "awaiting_approval")),
+                    HostedExecutionRequest.dispatch_claim_id.is_(None),
+                    HostedExecutionRequest.reservation_id.is_(None),
+                ).with_for_update()
+            ).scalars().all()
+            for row in rows:
+                if not (row.execution_detail or {}).get("retry_proven_unsent"):
+                    self._refuse_claim(session, row, "HOSTED_INTERVAL_SLOT_EXPIRED", {}, moment)
+            session.commit()
 
     @staticmethod
     def _clean_exit_job(job: StrategyJob) -> bool:

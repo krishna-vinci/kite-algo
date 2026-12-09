@@ -2346,7 +2346,13 @@ CREATE TABLE IF NOT EXISTS public.hosted_strategy_schedules (
     progress_deadline_s INTEGER NOT NULL,
     schedule_kind TEXT NOT NULL,
     at_time TEXT NOT NULL,
+    interval_minutes INTEGER,
+    start_offset_min INTEGER,
+    stop_offset_min INTEGER,
+    exchange TEXT,
     weekday INTEGER,
+    day_of_month INTEGER,
+    calendar_dates JSONB,
     timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata',
     window_end TEXT,
     squareoff_at TEXT,
@@ -2363,7 +2369,15 @@ CREATE TABLE IF NOT EXISTS public.hosted_strategy_schedules (
         REFERENCES public.hosted_strategy_versions (id, strategy_id) ON DELETE RESTRICT,
     CONSTRAINT ck_hosted_strategy_schedules_execution_mode CHECK (execution_mode IN ('paper', 'dry_run', 'live')),
     CONSTRAINT ck_hosted_strategy_schedules_job_kind CHECK (job_kind IN ('continuous', 'finite')),
-    CONSTRAINT ck_hosted_strategy_schedules_kind CHECK (schedule_kind IN ('daily', 'weekly')),
+    CONSTRAINT ck_hosted_strategy_schedules_kind
+        CHECK (schedule_kind IN ('daily', 'weekly', 'monthly', 'calendar', 'market_session', 'interval')),
+    CONSTRAINT ck_hosted_strategy_schedules_exchange CHECK (exchange IS NULL OR exchange IN ('NSE', 'BSE', 'NFO', 'BFO', 'MCX')),
+    CONSTRAINT ck_hosted_strategy_schedules_non_session_exchange
+        CHECK (schedule_kind IN ('market_session', 'interval') OR exchange IS NULL),
+    CONSTRAINT ck_hosted_strategy_schedules_interval
+        CHECK ((schedule_kind <> 'interval' AND interval_minutes IS NULL) OR
+            (schedule_kind = 'interval' AND interval_minutes IS NOT NULL AND interval_minutes >= 1
+            AND job_kind = 'finite' AND window_end IS NOT NULL AND window_end >= at_time)),
     CONSTRAINT ck_hosted_strategy_schedules_weekday CHECK (weekday IS NULL OR (weekday >= 0 AND weekday <= 6)),
     CONSTRAINT ck_hosted_strategy_schedules_weekly_weekday CHECK (schedule_kind <> 'weekly' OR weekday IS NOT NULL),
     CONSTRAINT ck_hosted_strategy_schedules_max_duration CHECK (max_duration_s > 0),
@@ -3475,6 +3489,8 @@ CREATE TABLE IF NOT EXISTS public.strategy_schedule_occurrences (
 );
 CREATE INDEX IF NOT EXISTS idx_schedule_occurrences_status
     ON public.strategy_schedule_occurrences (status, due_at);
+CREATE INDEX IF NOT EXISTS idx_schedule_occurrences_schedule_due
+    ON public.strategy_schedule_occurrences (schedule_id, due_at);
 
 -- Additive to the runtime: an order with no progress row behaves exactly as it
 -- did when every paper fill was instant and full.

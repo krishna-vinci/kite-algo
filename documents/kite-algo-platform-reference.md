@@ -322,7 +322,8 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   - Effective policy = min(declared, operator, platform ceiling).
   - The operator policy is applied to **option** plans only (`admission.py:494`).
   - **PARTIAL:** there is no UI to author it; it is API only.
-- **`hosted_strategy_schedules`** (`:133-215`): one per strategy. Kinds are daily, weekly, monthly and calendar.
+- **`hosted_strategy_schedules`** (`backend/strategies/models.py`): one per strategy. Kinds are daily, weekly,
+  monthly, calendar, market session and interval.
 - **`strategy_jobs`** (`:218-335`):
   - Lease, epoch and attempt fencing.
   - Status: queued, starting, running, fencing, recovery_required, stopped, failed or hung.
@@ -407,7 +408,8 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   - A scheduled job answers one evaluation. The server records a generic `run_now` submission under the
     job's scheduled occurrence. A different explicit occurrence or session is refused. Identical retries replay
     the original decision, and a different target conflicts (`backend/api/routers/worker_proposals.py`).
-  - **No test or example runs a periodic market-hours loop.**
+  - An interval schedule starts a separate finite job for each due slot. The child uses the same
+    `ctx.occurrence` API as a daily schedule.
 - **Execution is tied to the originating attempt.** The dispatcher rechecks the same run, token, epoch and attempt.
   A live attempt also needs a live lease. A finished attempt may dispatch an already-valid request only if the
   supervisor recorded a clean exit, confirmed cleanup and reconciliation cleared the attempt. Crashes, hangs, stops,
@@ -417,7 +419,8 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 
 - **Kinds: EXISTS.** daily, weekly, monthly and calendar, each with one `at_time` (`:59,128-133,246-338`). Misfire
   grace is 3600 s and overlap is deferred (`:64-70,109-116`).
-- **At most one run per strategy per day.** There is one schedule per strategy, and occurrences are keyed by date.
+- **Legacy schedules have at most one run per day.** There is one schedule per strategy, and these occurrences
+  are keyed by date.
   A validated proposal without a request clears the predecessor check once the job ends. A refused or rejected
   request without a reservation also clears it. Before deferring for a recovery-required job, the scheduler
   tries automatic continuation and checks the predecessor again. Unknown or in-flight sends keep it deferred
@@ -432,11 +435,23 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   The schedule carries an optional `exchange` (default `NSE`, `MCX` allowed; column
   `hosted_strategy_schedules.exchange`, migration `20260927_000055`), and a session occurrence is skipped on its OWN
   exchange's weekend/holiday rather than on the NSE calendar's.
+- **`interval` kind.** A finite job every `interval_minutes` (at least 1), using `at_time` and `window_end`
+  in Asia/Kolkata. The configured cadence stays aligned to `at_time`, with an inclusive final clock minute.
+  Slots must fall inside the verified exchange session, including special days and early closes. Uncovered days
+  produce no slots. The authenticated schedule route reports the next eligible slot and the latest recorded outcome.
+  Live order admission still applies its own exchange-day and session-window checks.
+- Each interval evaluation is `sched:<schedule_id>:<YYYY-MM-DD>T<HH:MM>`. Daily evaluation IDs stay date-only.
+  Jobs and proposals use the existing full-key uniqueness constraints. After downtime only the current slot can
+  start, and missed slots from the current exchange date are recorded. The scheduler expires unstarted jobs
+  and unclaimed requests at the slot boundary. Active jobs and unsettled work skip the next slot. An owner Stop
+  pauses the interval schedule that launched the job. Three consecutive failures or misses trigger an alert,
+  with a durable limit of one alert per cause per schedule per exchange date.
+- A confirmed clean interval completion clears the worker heartbeat used for stale exits. Option structures keep
+  their existing durable protection ownership. Generic protected held books still require the existing explicit
+  reconciliation path, and interval scheduling does not supply a new automatic market-close exit for them.
 - **MISSING:**
-  - intraday or interval schedules
-  - market-hours gating of a schedule's own `at_time` (a schedule set to 03:00 IST still fires)
-  - use of `window_end` / `squareoff_at` (stored but never read; `service.py:507-508`)
-  - setting a manual pause (`manual_paused_at` is only ever set to None; `repository.py:1941,1976`)
+  - market-hours gating of legacy explicit `at_time` schedules (a schedule set to 03:00 IST still fires)
+  - use of schedule-level `squareoff_at`
 
 ### 4.5 SDK available to strategy code (`sdk/python/kite_algo_worker`)
 

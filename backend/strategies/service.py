@@ -91,7 +91,7 @@ ALLOWED_STALE_EXIT_POLICIES = ("none", "exit_on_worker_stale")
 #: ``monthly`` a day of month, ``calendar`` explicit ISO dates; ``daily`` is a
 #: plain clock time. ``session_close`` was deliberately deferred (ambiguous
 #: completion window), so it is still absent.
-ALLOWED_SCHEDULE_KINDS = ("daily", "weekly", "monthly", "calendar", "market_session")
+ALLOWED_SCHEDULE_KINDS = ("daily", "weekly", "monthly", "calendar", "market_session", "interval")
 
 #: Actions a CHILD run token may hold. ``heartbeat`` is absent on purpose.
 #: ``runs:progress`` is the child-authenticated liveness/progress marker.
@@ -440,6 +440,7 @@ def validate_schedule(
     squareoff_at: Optional[str] = None,
     start_offset_min: Optional[int] = None,
     stop_offset_min: Optional[int] = None,
+    interval_minutes: Optional[int] = None,
     exchange: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Validate the bounded schedule shape for every supported kind.
@@ -481,9 +482,9 @@ def validate_schedule(
     elif session_start_offset is not None or session_stop_offset is not None:
         raise StrategyValidationError("offsets belong only to a market-session schedule")
 
-    if exchange is not None and schedule_kind != "market_session":
-        raise StrategyValidationError("exchange belongs only to a market-session schedule")
-    if schedule_kind == "market_session":
+    if exchange is not None and schedule_kind not in ("market_session", "interval"):
+        raise StrategyValidationError("exchange belongs only to a market-session or interval schedule")
+    if schedule_kind in ("market_session", "interval"):
         # The exchange picks the session clock, so an unknown one is refused
         # rather than silently falling back to the NSE hours it did not ask for.
         session_exchange = str(exchange or "").strip().upper() or "NSE"
@@ -494,6 +495,18 @@ def validate_schedule(
             )
     else:
         session_exchange = None
+
+    end = _validate_clock("window_end", window_end)
+    tz = str(timezone or "").strip() or "Asia/Kolkata"
+    if schedule_kind == "interval":
+        if type(interval_minutes) is not int or not 1 <= interval_minutes <= 2_147_483_647:
+            raise StrategyValidationError("interval_minutes must be a positive integer")
+        if end is None or end < at:
+            raise StrategyValidationError("window_end must be at or after at_time")
+        if tz != "Asia/Kolkata":
+            raise StrategyValidationError("interval schedules use Asia/Kolkata exchange time")
+    elif interval_minutes is not None:
+        raise StrategyValidationError("interval_minutes belongs only to an interval schedule")
 
     if schedule_kind == "daily":
         if weekday is not None or day_of_month is not None or calendar_dates is not None:
@@ -525,9 +538,9 @@ def validate_schedule(
             raise StrategyValidationError("a monthly schedule takes no weekday/calendar dates")
         weekday = None
         calendar_dates = None
-    elif schedule_kind == "market_session":
+    elif schedule_kind in ("market_session", "interval"):
         if weekday is not None or day_of_month is not None or calendar_dates is not None:
-            raise StrategyValidationError("a market-session schedule takes no weekday/day_of_month/dates")
+            raise StrategyValidationError(f"a {schedule_kind} schedule takes no weekday/day_of_month/dates")
         weekday = None
         day_of_month = None
         calendar_dates = None
@@ -543,7 +556,6 @@ def validate_schedule(
         day_of_month = None
         calendar_dates = dates
 
-    tz = str(timezone or "").strip() or "Asia/Kolkata"
     return {
         "schedule_kind": schedule_kind,
         "at_time": at,
@@ -551,10 +563,11 @@ def validate_schedule(
         "day_of_month": day_of_month,
         "calendar_dates": calendar_dates,
         "timezone": tz,
-        "window_end": _validate_clock("window_end", window_end),
+        "window_end": end,
         "squareoff_at": _validate_clock("squareoff_at", squareoff_at),
         "start_offset_min": session_start_offset,
         "stop_offset_min": session_stop_offset,
+        "interval_minutes": interval_minutes,
         "exchange": session_exchange,
     }
 

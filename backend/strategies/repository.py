@@ -74,6 +74,10 @@ class StrategyFenceError(Exception):
     """A fenced transition was refused (stale authority or unreconciled recovery)."""
 
 
+class StrategyScheduleChanged(StrategyFenceError):
+    """The interval launch no longer matches an enabled schedule."""
+
+
 class StrategyNotFound(Exception):
     """The strategy does not exist for this owner."""
 
@@ -487,6 +491,7 @@ class SqlAlchemyStrategyRepository:
         attempt: int = 1,
         desired_state: str = "started",
         session: Optional[Session] = None,
+        schedule_updated_at: Optional[datetime] = None,
     ) -> StrategyJob:
         """Create a queued job, enforcing identity, snapshots and the block.
 
@@ -590,6 +595,29 @@ class SqlAlchemyStrategyRepository:
                 )
 
             params_snapshot = service.validate_parameters(version.parameters_schema, params)
+            if schedule_updated_at is not None:
+                self._check_interval_schedule(session, strategy, identity or {}, schedule_updated_at)
+                if service.parse_capability_snapshot(version.capabilities_snapshot or {}).get("trade"):
+                    from backend.strategies.continuation import ContinuationCollector, interval_paper_work_pending
+                    from backend.strategies.settlement import ExecutionBarrier, enumerate_inflight_work
+
+                    coordinates = dict(
+                        account_id=str(strategy.default_account_scope), strategy_id=strategy_id,
+                        execution_environment=execution_mode,
+                    )
+                    ExecutionBarrier(self.session_factory).lock_book(session, **coordinates)
+                    if enumerate_inflight_work(db=session, **coordinates) or (
+                        execution_mode == "paper" and interval_paper_work_pending(
+                            session, account_id=coordinates["account_id"], strategy_id=strategy_id,
+                        )
+                    ):
+                        raise StrategyFenceError("strategy orders or book are still settling")
+                    options = ContinuationCollector(session_factory=self.session_factory).option_run_work(
+                        account_id=coordinates["account_id"], strategy_id=strategy_id,
+                        environment=execution_mode, session=session,
+                    )
+                    if options["state"] not in ("held", "none"):
+                        raise StrategyFenceError(options["reason"] or "strategy option orders are still settling")
             policy_snapshot = service.build_policy_snapshot(
                 stale_exit_policy=strategy.stale_exit_policy,
                 max_duration_s=(
@@ -768,6 +796,17 @@ class SqlAlchemyStrategyRepository:
                     updated_at=_utcnow(),
                 )
             )
+            if result.rowcount and completion_state == "exited" and exit_code == 0 and _dialect_name(session) == "postgresql":
+                # Run protection can outlive the scheduled child. A confirmed,
+                # clean interval exit has no heartbeat to become stale.
+                session.execute(text("""
+                    UPDATE public.algo_worker_runs r SET last_heartbeat_at = NULL
+                    FROM public.strategy_jobs j
+                    WHERE j.id = :job_id AND j.run_id = r.strategy_run_id
+                      AND j.identity_json ->> 'slot_expires_at' IS NOT NULL
+                      AND j.process_cleanup_state = 'confirmed' AND r.worker_session_nonce IS NULL
+                      AND r.last_heartbeat_at IS NOT NULL
+                """), {"job_id": job_id})
             session.commit()
             return bool(result.rowcount)
         except Exception:
@@ -1199,6 +1238,11 @@ class SqlAlchemyStrategyRepository:
         """
         session = self._session()
         try:
+            job = session.get(StrategyJob, job_id)
+            if job is not None and (job.identity_json or {}).get("slot_expires_at"):
+                strategy = self._lock_strategy(session, str(job.strategy_id), str(job.owner_id))
+                if strategy is None or strategy.status != "active" or not self._interval_job_current(session, strategy, job):
+                    return False
             result = session.execute(
                 update(StrategyJob)
                 .where(
@@ -1398,6 +1442,18 @@ class SqlAlchemyStrategyRepository:
             if strategy.status != "active":
                 session.rollback()
                 raise StrategyDisabled("strategy is disabled")
+
+            queued = session.get(StrategyJob, job_id)
+            if queued is not None and queued.status == "queued" and not self._interval_job_current(session, strategy, queued):
+                expired = _utcnow() >= datetime.fromisoformat(queued.identity_json["slot_expires_at"])
+                queued.status = "stopped"
+                queued.last_error = "interval_slot_missed" if expired else "interval_schedule_changed"
+                queued.updated_at = _utcnow()
+                self._expire_interval_occurrences(
+                    session, [queued.occurrence_key], "slot_missed" if expired else "schedule_changed"
+                )
+                session.commit()
+                return None
 
             result = session.execute(
                 update(StrategyJob)
@@ -1660,6 +1716,68 @@ class SqlAlchemyStrategyRepository:
 
     # -- schedules (stored only; not exposed by this slice) -----------------
 
+    @staticmethod
+    def _check_interval_schedule(session: Session, strategy: HostedStrategy, identity: Dict[str, Any], updated_at: datetime) -> None:
+        # Schedule edits and pauses take the same strategy lock as launch/claim.
+        schedule = session.get(HostedStrategySchedule, str(identity.get("schedule_id") or ""))
+        if (
+            schedule is None or schedule.strategy_id != strategy.id or schedule.schedule_kind != "interval"
+            or not schedule.enabled or schedule.manual_paused_at is not None
+            or schedule.updated_at.replace(tzinfo=schedule.updated_at.tzinfo or timezone.utc) != updated_at
+            or schedule.account_scope != strategy.default_account_scope
+        ):
+            raise StrategyScheduleChanged("schedule was edited, paused or disabled")
+
+    def _interval_job_current(self, session: Session, strategy: HostedStrategy, job: StrategyJob) -> bool:
+        identity = job.identity_json or {}
+        expiry = identity.get("slot_expires_at")
+        if expiry is None:
+            return True
+        if _utcnow() >= datetime.fromisoformat(expiry):
+            return False
+        try:
+            self._check_interval_schedule(session, strategy, identity, datetime.fromisoformat(identity["schedule_updated_at"]))
+        except StrategyScheduleChanged:
+            return False
+        return True
+
+    def expire_interval_jobs(self, strategy_id: str, moment: datetime) -> None:
+        """Discard an unclaimed slot before the next slot competes with it."""
+        with self._session() as session:
+            keys = session.execute(
+                update(StrategyJob).where(
+                    StrategyJob.strategy_id == strategy_id,
+                    StrategyJob.status == "queued",
+                    StrategyJob.identity_json["slot_expires_at"].as_string() <= moment.astimezone(timezone.utc).isoformat(),
+                ).values(status="stopped", last_error="interval_slot_missed", updated_at=moment)
+                .returning(StrategyJob.occurrence_key)
+            ).scalars().all()
+            if keys:
+                self._expire_interval_occurrences(session, keys, "slot_missed")
+                session.commit()
+
+    @staticmethod
+    def _expire_interval_occurrences(session: Session, keys: List[str], reason: str) -> None:
+        # No worker was handed off, so the recorded queued launch missed its slot.
+        session.execute(update(StrategyScheduleOccurrence).where(
+            StrategyScheduleOccurrence.occurrence_key.in_(keys),
+            StrategyScheduleOccurrence.status == "fired",
+        ).values(status="expired", skip_reason=reason))
+
+    def pause_interval_for_job(self, owner_id: str, job: StrategyJob) -> None:
+        identity = job.identity_json or {}
+        if not identity.get("slot_expires_at"):
+            return
+        with self._session() as session:
+            self._lock_strategy(session, str(job.strategy_id), owner_id)
+            session.execute(update(HostedStrategySchedule).where(
+                HostedStrategySchedule.id == identity["schedule_id"],
+                HostedStrategySchedule.owner_id == owner_id,
+                HostedStrategySchedule.schedule_kind == "interval",
+                HostedStrategySchedule.updated_at == datetime.fromisoformat(identity["schedule_updated_at"]),
+            ).values(manual_paused_at=_utcnow(), updated_at=_utcnow()))
+            session.commit()
+
     def create_schedule(
         self,
         *,
@@ -1679,6 +1797,7 @@ class SqlAlchemyStrategyRepository:
         squareoff_at: Optional[str] = None,
         start_offset_min: Optional[int] = None,
         stop_offset_min: Optional[int] = None,
+        interval_minutes: Optional[int] = None,
         exchange: Optional[str] = None,
         enabled: bool = True,
     ) -> HostedStrategySchedule:
@@ -1701,8 +1820,11 @@ class SqlAlchemyStrategyRepository:
             squareoff_at=squareoff_at,
             start_offset_min=start_offset_min,
             stop_offset_min=stop_offset_min,
+            interval_minutes=interval_minutes,
             exchange=exchange,
         )
+        if schedule_kind == "interval" and job_kind != "finite":
+            raise service.StrategyValidationError("interval schedules require a finite job")
         if job_kind not in service.ALLOWED_JOB_KINDS:
             raise service.StrategyValidationError("unsupported job_kind")
         if execution_mode not in service.ALLOWED_EXECUTION_MODES:
@@ -1761,6 +1883,7 @@ class SqlAlchemyStrategyRepository:
                 squareoff_at=schedule["squareoff_at"],
                 start_offset_min=schedule["start_offset_min"],
                 stop_offset_min=schedule["stop_offset_min"],
+                interval_minutes=schedule["interval_minutes"],
                 exchange=schedule["exchange"],
                 enabled=bool(enabled),
             )
@@ -1806,6 +1929,7 @@ class SqlAlchemyStrategyRepository:
         squareoff_at: Optional[str] = None,
         start_offset_min: Optional[int] = None,
         stop_offset_min: Optional[int] = None,
+        interval_minutes: Optional[int] = None,
         exchange: Optional[str] = None,
         enabled: bool = True,
     ) -> "HostedStrategySchedule":
@@ -1830,8 +1954,11 @@ class SqlAlchemyStrategyRepository:
             squareoff_at=squareoff_at,
             start_offset_min=start_offset_min,
             stop_offset_min=stop_offset_min,
+            interval_minutes=interval_minutes,
             exchange=exchange,
         )
+        if schedule_kind == "interval" and job_kind != "finite":
+            raise service.StrategyValidationError("interval schedules require a finite job")
         if job_kind not in service.ALLOWED_JOB_KINDS:
             raise service.StrategyValidationError("unsupported job_kind")
         if execution_mode not in service.ALLOWED_EXECUTION_MODES:
@@ -1898,6 +2025,7 @@ class SqlAlchemyStrategyRepository:
             row.squareoff_at = schedule["squareoff_at"]
             row.start_offset_min = schedule["start_offset_min"]
             row.stop_offset_min = schedule["stop_offset_min"]
+            row.interval_minutes = schedule["interval_minutes"]
             row.exchange = schedule["exchange"]
             row.enabled = bool(enabled)
             if row.enabled:

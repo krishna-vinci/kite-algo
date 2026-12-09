@@ -297,14 +297,11 @@ class OccurrenceComputationTests(SchedulingTestCase):
         self.assertEqual(first[0].evaluation_id, "sched:sch-1:2026-10-10")
 
     def test_every_documented_kind_is_driven(self):
-        # ``ck_hosted_strategy_schedules_kind`` allows exactly these four, and
-        # nothing else in the codebase reads hosted_strategy_schedules: a kind
-        # this runtime skips is a kind that never runs.
         from backend.strategies import scheduling as scheduling_module
 
         self.assertEqual(
             set(scheduling_module.SCHEDULE_KINDS),
-            {"daily", "weekly", "monthly", "calendar", "market_session"},
+            {"daily", "weekly", "monthly", "calendar", "market_session", "interval"},
         )
         self.schedule(kind="monthly", day_of_month=1)
         self.assertIn("sch-1", {row["id"] for row in self.scheduler.enabled_schedules()})

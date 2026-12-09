@@ -601,6 +601,8 @@ def _schedule_mapping(row: Any) -> Dict[str, Any]:
         "strategy_id": str(row.strategy_id),
         "schedule_kind": str(row.schedule_kind),
         "at_time": str(row.at_time),
+        "window_end": row.window_end,
+        "interval_minutes": row.interval_minutes,
         "start_offset_min": row.start_offset_min,
         "stop_offset_min": row.stop_offset_min,
         "exchange": row.exchange,
@@ -619,6 +621,8 @@ def _schedule_out(row: Any, *, repo: SqlAlchemyStrategyRepository) -> HostedSche
     so nothing here re-implements scheduling policy.
     """
     from backend.strategies.scheduling import (
+        INTERVAL,
+        INTERVAL_OVERLAP_POLICY,
         OVERLAP_POLICY,
         misfire_grace_seconds,
         next_occurrence,
@@ -626,9 +630,10 @@ def _schedule_out(row: Any, *, repo: SqlAlchemyStrategyRepository) -> HostedSche
 
     version = repo.get_version_by_id(str(row.strategy_id), str(row.version_id))
     occurrences = repo.list_schedule_occurrences(str(row.id), limit=1)
-    following = next_occurrence(
-        _schedule_mapping(row), now=datetime.now(timezone.utc)
-    )
+    interval = row.schedule_kind == INTERVAL
+    following = None
+    if not interval or (row.enabled and row.manual_paused_at is None):
+        following = next_occurrence(_schedule_mapping(row), now=datetime.now(timezone.utc))
     return HostedScheduleResponse(
         schedule_id=str(row.id),
         strategy_id=str(row.strategy_id),
@@ -648,13 +653,14 @@ def _schedule_out(row: Any, *, repo: SqlAlchemyStrategyRepository) -> HostedSche
         squareoff_at=row.squareoff_at,
         start_offset_min=row.start_offset_min,
         stop_offset_min=row.stop_offset_min,
+        interval_minutes=row.interval_minutes,
         exchange=row.exchange,
         enabled=bool(row.enabled),
         manually_paused=row.manual_paused_at is not None,
         max_duration_s=int(row.max_duration_s),
         progress_deadline_s=int(row.progress_deadline_s),
-        misfire_grace_seconds=int(misfire_grace_seconds()),
-        overlap_policy=OVERLAP_POLICY,
+        misfire_grace_seconds=0 if interval else int(misfire_grace_seconds()),
+        overlap_policy=INTERVAL_OVERLAP_POLICY if interval else OVERLAP_POLICY,
         next_occurrence_at=following.due_at.isoformat() if following is not None else None,
         next_occurrence_key=following.occurrence_key if following is not None else None,
         last_occurrence=(
@@ -756,6 +762,7 @@ async def put_hosted_schedule(
             squareoff_at=payload.squareoff_at,
             start_offset_min=payload.start_offset_min,
             stop_offset_min=payload.stop_offset_min,
+            interval_minutes=payload.interval_minutes,
             exchange=payload.exchange,
             enabled=payload.enabled,
         )
@@ -3113,6 +3120,9 @@ async def stop_job(
             status_code=409,
             detail={"rejection_reason": "STALE_LEASE_EPOCH", "current_lease_epoch": int(job.lease_epoch)},
         )
+
+    if (job.identity_json or {}).get("slot_expires_at"):
+        repo.pause_interval_for_job(owner, job)
 
     idempotent = False
     if job.status == "queued":

@@ -9,7 +9,7 @@ a schedule cannot silently resume a disabled strategy.
 from __future__ import annotations
 
 import os
-from datetime import datetime, timezone
+from datetime import datetime, time, timezone
 
 import pytest
 
@@ -413,3 +413,28 @@ async def test_last_occurrence_reports_the_schedulers_own_row(session_factory, m
 
         rows = (await client.get(f"{BASE}/{sid}/schedule/occurrences")).json()
         assert [row["status"] for row in rows] == ["skipped"]
+
+
+@pytest.mark.asyncio
+async def test_interval_schedule_round_trips_and_pauses(session_factory, monkeypatch):
+    from backend.strategies import scheduling
+
+    monkeypatch.setattr(scheduling.market_session, "_calendar_days", lambda *_: [
+        {"session_type": "REGULAR", "opens_at": time(9, 15).isoformat(), "closes_at": time(15, 30).isoformat()},
+    ])
+    async with _client(session_factory, monkeypatch) as client:
+        strategy, version = await _strategy_with_version(client)
+        url = f"{BASE}/{strategy['strategy_id']}/schedule"
+        body = _schedule_body(version["version_id"], schedule_kind="interval", at_time="09:20",
+                              window_end="15:10", interval_minutes=1)
+        response = await client.put(url, json=body)
+        assert response.status_code == 200, response.text
+        saved = response.json()
+        assert (saved["interval_minutes"], saved["window_end"], saved["exchange"]) == (1, "15:10", "NSE")
+        assert saved["overlap_policy"] == "skip"
+        assert saved["next_occurrence_key"].startswith(saved["schedule_id"])
+        for invalid in ({"interval_minutes": 0}, {"job_kind": "continuous"}, {"window_end": "09:19"}):
+            assert (await client.put(url, json={**body, **invalid})).status_code == 422
+        disabled = await client.post(f"{url}/enabled", json={"enabled": False})
+        assert disabled.status_code == 200
+        assert disabled.json()["next_occurrence_at"] is None

@@ -1000,6 +1000,12 @@ class HostedSupervisor:
         record.source_sha256 = launch.get("source_sha256")
         record.phase = "prepared"
         self._persist(record)
+        expiry = launch.get("slot_expires_at")
+
+        def fence_before_spawn(reason: str) -> Dict[str, Any]:
+            if expiry:
+                self._report_process_cleanup(job_id, epoch, attempt, "confirmed")
+            return self._fail_closed(job_id, epoch, attempt, reason=reason)
 
         # Source: authorized fetch, hash verification, supervisor-owned write.
         try:
@@ -1007,7 +1013,7 @@ class HostedSupervisor:
                 job_id, lease_owner=self.config.lease_owner, lease_epoch=epoch, attempt=attempt
             )
         except (SupervisorApiError, SupervisorTransportError) as exc:
-            report = self._fail_closed(job_id, epoch, attempt, reason="source_fetch_failed")
+            report = fence_before_spawn("source_fetch_failed")
             record.phase = "cleanup_required" if report["cleanup_required"] else "failed_closed"
             record.error = getattr(exc, "reason", str(exc))
             self._persist(record)
@@ -1021,7 +1027,7 @@ class HostedSupervisor:
                 str(launch.get("source_sha256") or ""),
             )
         except ValueError as exc:
-            report = self._fail_closed(job_id, epoch, attempt, reason="source_hash_mismatch")
+            report = fence_before_spawn("source_hash_mismatch")
             record.phase = "cleanup_required" if report["cleanup_required"] else "failed_closed"
             record.error = str(exc)
             self._persist(record)
@@ -1031,7 +1037,7 @@ class HostedSupervisor:
         # status, desired state, lease epoch/attempt and lease expiry.
         authority = self._authority_check(job_id, epoch, attempt)
         if not authority["ok"]:
-            report = self._fail_closed(job_id, epoch, attempt, reason=authority["reason"] or "authority_lost")
+            report = fence_before_spawn(authority["reason"] or "authority_lost")
             record.phase = "cleanup_required" if report["cleanup_required"] else "authority_lost"
             record.error = authority["reason"]
             self._persist(record)
@@ -1039,14 +1045,11 @@ class HostedSupervisor:
 
         scratch = self._scratch_path(job_id)
         log_path = self._log_path(job_id)
-        # A fresh attempt ships its own log from byte zero; the offset is what
-        # makes live and final shipments idempotent for this attempt.
-        self._set_log_offset(job_id, 0)
         env = self._child_env(launch, scratch)
         try:
             self._prepare_scratch(scratch)
         except Exception as exc:
-            report = self._fail_closed(job_id, epoch, attempt, reason="scratch_prepare_failed")
+            report = fence_before_spawn("scratch_prepare_failed")
             record.phase = "cleanup_required" if report["cleanup_required"] else "failed_closed"
             record.error = str(exc)
             self._persist(record)
@@ -1057,6 +1060,12 @@ class HostedSupervisor:
         record.phase = "spawning"
         record.log_ref = str(log_path)
         self._persist(record)
+
+        if expiry and self._wall_clock() >= datetime.fromisoformat(expiry):
+            report = fence_before_spawn("interval_slot_missed")
+            record.phase = "cleanup_required" if report["cleanup_required"] else "failed_closed"
+            self._persist(record)
+            return {"status": "interval_slot_missed", "job_id": job_id, **report}
 
         try:
             handle = self._spawn(
@@ -1076,6 +1085,7 @@ class HostedSupervisor:
             return {"status": "spawn_failed", "job_id": job_id, **report}
 
         with self._state_lock:
+            self._log_offsets[job_id] = 0
             self._active[job_id] = handle
         started = self._monotonic()
         outcome = "supervisor_exception"
@@ -1126,6 +1136,9 @@ class HostedSupervisor:
             job_id, epoch, attempt, "confirmed" if cleanup_confirmed else "unresolved"
         )
         result["logs_shipped"] = self._ship_logs_final(job_id, epoch, attempt)
+        if expiry:
+            with self._state_lock:
+                self._log_offsets.pop(job_id, None)
 
         process_unresolved = stop_result in {"group_unresolved", "stop_failed"}
         if outcome in {"exited", "stop_requested"} and not process_unresolved:

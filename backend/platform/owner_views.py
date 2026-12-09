@@ -306,6 +306,7 @@ def _job_view(job: Any, lines: Mapping[str, str]) -> Dict[str, Any]:
         "status": str(job.status),
         "execution_mode": str(job.execution_mode),
         "scheduled": bool(job.occurrence_key) and not str(job.occurrence_key).startswith("manual:"),
+        "occurrence_key": job.occurrence_key,
         "replacement_blocked": bool(job.recovery_required_at and not job.reconciled_at),
         "started_at": _iso(job.created_at),
         "finished_at": _iso(job.completion_at),
@@ -464,7 +465,10 @@ def strategies_overview(
         held = {(int(row.instrument_token), str(row.product)): int(row.net_quantity) for row in holding}
         opened = (results or {}).get("open", {})
         paired = results is not None and {key: value[0] for key, value in opened.items()} == held
-        following = next_run(schedule) if schedule is not None and schedule.enabled else None
+        following = (
+            next_run(schedule) if schedule is not None and schedule.enabled
+            and (schedule.schedule_kind != "interval" or schedule.manual_paused_at is None) else None
+        )
         views.append(
             {
                 "strategy_id": sid,
@@ -494,10 +498,14 @@ def strategies_overview(
                         "paused": schedule.manual_paused_at is not None,
                         "kind": str(schedule.schedule_kind),
                         "at_time": str(schedule.at_time),
+                        "window_end": schedule.window_end,
+                        "interval_minutes": schedule.interval_minutes,
+                        "exchange": schedule.exchange,
                         "next_run_at": _iso(following),
                         "last_occurrence": (
                             {
                                 "due_at": _iso(missed.due_at),
+                                "occurrence_key": missed.occurrence_key,
                                 "status": str(missed.status),
                                 "skip_reason": missed.skip_reason,
                             }

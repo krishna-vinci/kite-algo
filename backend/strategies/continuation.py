@@ -169,6 +169,18 @@ def _as_aware(value: Any) -> Optional[datetime]:
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
 
 
+def interval_paper_work_pending(session: Any, *, account_id: str, strategy_id: str) -> bool:
+    """Paper remainders can exist even when a pure reduction held no reservation."""
+    return session.execute(text("""
+        SELECT 1 FROM public.paper_orders o
+        JOIN public.strategy_run_bindings b ON b.strategy_run_id = o.metadata_json ->> 'strategy_run_id'
+        WHERE o.account_scope = :account_id AND b.account_id = :account_id
+          AND b.strategy_id = :strategy_id AND b.execution_environment = 'paper'
+          AND o.status IN ('pending', 'open', 'partially_filled')
+        LIMIT 1
+    """), {"account_id": account_id, "strategy_id": strategy_id}).first() is not None
+
+
 @dataclass
 class ContinuationEvidence:
     """The pinned identity and the observed axes continuation decides on.
@@ -202,6 +214,7 @@ class ContinuationEvidence:
     #: ``None`` (unobserved) and any non-zero/signalled value are not.
     exit_code: Optional[int] = None
     trade_capable: bool = True
+    interval: bool = False
     process_cleanup_state: Optional[str] = None
     authority_state: str = "uncertain"  # revoked | active | uncertain
     work_state: str = "unknown"  # none | settled | outstanding | unknown
@@ -295,6 +308,7 @@ def continuation_digest(evidence: ContinuationEvidence) -> str:
         "completion_state": evidence.completion_state,
         "exit_code": evidence.exit_code,
         "trade_capable": evidence.trade_capable,
+        "interval": evidence.interval,
         "process_cleanup_state": evidence.process_cleanup_state,
         "authority_state": evidence.authority_state,
         "work_state": evidence.work_state,
@@ -459,7 +473,7 @@ def assess_continuation(evidence: ContinuationEvidence) -> ContinuationAssessmen
 
     # 4. A data-only attempt holds no book; the ordinary reconciliation path
     #    (or the unlaunched release path) decides those.
-    if not evidence.trade_capable:
+    if not evidence.trade_capable and not evidence.interval:
         return blocked(CONTINUATION_NOT_TRADE_CAPABLE)
 
     # 5. Nothing that could not be read may be assumed clean.
@@ -563,12 +577,12 @@ def assess_continuation(evidence: ContinuationEvidence) -> ContinuationAssessmen
                 "a held option structure keeps its protection owner across the "
                 f"handover ({len(owners)} owner row(s), same policy)"
             )
-        elif not evidence.option_runs:
+        elif not evidence.option_runs and not (evidence.interval and evidence.exposure_state == "flat"):
             # A protected book with NO option structure at all: the generic,
             # non-option stale-exit case, whose scope is unchanged (design
             # decision 4). Its protection has no owner row to hand over.
             return blocked(CONTINUATION_PROTECTION_OWNERSHIP_UNSUPPORTED)
-        else:
+        elif evidence.option_runs:
             # The strategy's options lane exists and holds nothing: every
             # structure it owns is FINISHED, and a terminal run releases its
             # owner row (S1). There is no standing protection to hand over, so
@@ -861,7 +875,7 @@ class ContinuationCollector:
             return "held"
         return "outstanding"
 
-    def _option_run_work(
+    def option_run_work(
         self,
         *,
         account_id: str,
@@ -1002,6 +1016,7 @@ class ContinuationCollector:
         strategy_id = str(getattr(job, "strategy_id", "") or "")
         environment = str(getattr(job, "execution_mode", "") or "")
         run_id = getattr(job, "run_id", None)
+        interval = bool((getattr(job, "identity_json", None) or {}).get("slot_expires_at"))
 
         caps: Dict[str, Any] = {}
         try:
@@ -1083,7 +1098,9 @@ class ContinuationCollector:
                 if isinstance(recorded, Mapping):
                     protection_owner_record = dict(recorded)
                 protection = dict(runtime_state.get("backend_protection_state") or {})
-                protection_state = "active" if protection.get("exit_submitted") else "settled"
+                protection_state = "active" if (
+                    protection.get("exit_submitted") or (interval and protection.get("exit_claim_id"))
+                ) else "settled"
                 recovery = dict(runtime_state.get("runtime_recovery") or {})
                 recovery_action_required = bool(recovery.get("action_required"))
             elif getattr(job, "handoff_at", None) is None:
@@ -1131,7 +1148,7 @@ class ContinuationCollector:
                 "reason": "option_run_read_failed",
             }
             try:
-                option_work = self._option_run_work(
+                option_work = self.option_run_work(
                     account_id=account_id,
                     strategy_id=strategy_id,
                     environment=environment,
@@ -1152,15 +1169,19 @@ class ContinuationCollector:
                 option_work.get("detail") or []
             )
 
-            # pending commitments (evidence only; the barrier owns quiescence)
+            # Active reservations can belong to a decision that submitted no
+            # work. A renewed reservation or one needing action is different.
             pending = session.execute(
-                select(StrategyReservation.reservation_id).where(
+                select(StrategyReservation.status).where(
                     StrategyReservation.account_id == account_id,
                     StrategyReservation.strategy_id == strategy_id,
                     StrategyReservation.execution_environment == environment,
                     StrategyReservation.status.in_(("active", "renewed", "action_required")),
                 )
-            ).all()
+            ).scalars().all()
+            paper_pending = interval and environment == "paper" and interval_paper_work_pending(
+                session, account_id=account_id, strategy_id=strategy_id,
+            )
         finally:
             session.close()
 
@@ -1183,7 +1204,9 @@ class ContinuationCollector:
                 )
             finally:
                 probe.close()
-            work_state = "outstanding" if inflight else "settled"
+            work_state = "outstanding" if (
+                inflight or paper_pending or (interval and any(status != "active" for status in pending))
+            ) else "settled"
             if inflight:
                 notes.append(
                     "inflight="
@@ -1223,6 +1246,7 @@ class ContinuationCollector:
             completion_state=completion_state,
             exit_code=getattr(job, "exit_code", None),
             trade_capable=trade_capable,
+            interval=interval,
             process_cleanup_state=getattr(job, "process_cleanup_state", None),
             authority_state=authority_state,
             work_state=work_state,
@@ -1370,6 +1394,7 @@ class ContinuationService:
         strategy_id: str,
         completion_state: str = COMPLETION_UNKNOWN,
         actor_id: str = "host:automatic_continuation",
+        record_blocked: bool = True,
     ) -> Dict[str, Any]:
         job = self._repository.get_blocking_job(str(owner_id), str(strategy_id))
         if job is None:
@@ -1391,12 +1416,30 @@ class ContinuationService:
 
         evidence = self._collector.collect(job, completion_state=completion_state)
         assessment = assess_continuation(evidence)
+        if evidence.interval and (
+            (evidence.book_state == "not_published" and assessment.reason_code in (
+                CONTINUATION_BOOK_NOT_PUBLISHED, CONTINUATION_PROTECTION_OWNERSHIP_UNSUPPORTED,
+            )) or (
+                evidence.execution_environment == "paper" and evidence.work_state in _SETTLED_WORK
+                and evidence.quiescence_state == "unverified" and evidence.barrier_version
+            )
+        ):
+            # A finished paper order can change the book after the child exits.
+            # Publish through the same fold before handing it to the next slot.
+            from backend.strategies.attribution import SqlAttributionStore, StrategyAttributionService
+
+            StrategyAttributionService(SqlAttributionStore(session_factory=self._session_factory)).publish_now(
+                account_id=evidence.account_id, strategy_id=evidence.strategy_id,
+                execution_environment=evidence.execution_environment,
+            )
+            evidence = self._collector.collect(job, completion_state=completion_state)
+            assessment = assess_continuation(evidence)
         audit_id: Optional[str] = None
 
         if not assessment.allowed:
             # Only a shape that genuinely looked like a finished finite
             # evaluation is audited; an ineligible shape writes nothing.
-            if assessment.reason_code not in (
+            if record_blocked and assessment.reason_code not in (
                 CONTINUATION_NOT_BLOCKED,
                 CONTINUATION_NOT_FINITE,
             ):
@@ -1427,7 +1470,7 @@ class ContinuationService:
                 notes=notes,
                 proof=proof,
             )
-            audit_id = self._record_blocked(job, refused, actor_id)
+            audit_id = self._record_blocked(job, refused, actor_id) if record_blocked else None
             return {
                 "attempted": True,
                 "continued": False,
@@ -1459,7 +1502,7 @@ class ContinuationService:
                 notes=list(reassessed.notes),
                 proof=dict(reassessed.proof),
             )
-            audit_id = self._record_blocked(job, changed, actor_id)
+            audit_id = self._record_blocked(job, changed, actor_id) if record_blocked else None
             return {
                 "attempted": True,
                 "continued": False,
@@ -1513,7 +1556,7 @@ class ContinuationService:
                 notes=list(reassessed.notes),
                 proof=dict(reassessed.proof),
             )
-            audit_id = self._record_blocked(job, lost, actor_id)
+            audit_id = self._record_blocked(job, lost, actor_id) if record_blocked else None
             return {
                 "attempted": True,
                 "continued": False,
