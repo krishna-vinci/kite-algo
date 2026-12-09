@@ -9,7 +9,6 @@ from backend.broker_api.core.timestamps import IST
 from backend.journaling.repositories.shared import JournalBaseRepository
 from backend.journaling.v2.episodes import classify_position_effect
 from backend.strategies.attribution import SqlAttributionStore
-from backend.strategies.corporate_actions import adjustments
 
 
 class JournalEpisodeRepository(JournalBaseRepository):
@@ -25,6 +24,9 @@ class JournalEpisodeRepository(JournalBaseRepository):
 
     def repair_fill_episodes(self) -> None:
         """Fold projected fills by the same book ownership used by the owner view."""
+        # Imported here: the order package loads the journal while it starts.
+        from backend.strategies import corporate_actions
+
         with self.unit_of_work() as db:
             db.execute(text("SELECT pg_advisory_xact_lock(hashtext('journal_fill_episodes'))"))
             rows = db.execute(text("""
@@ -87,7 +89,7 @@ class JournalEpisodeRepository(JournalBaseRepository):
                 books[key].append(row)
 
             changes = defaultdict(list)
-            for action in adjustments(db):
+            for action in corporate_actions.adjustments(db):
                 change = action["detail"]
                 key = (action["account_id"], action["strategy_id"], change["instrument_token"], "CNC")
                 changes[key].append((datetime.fromisoformat(change["effective_at"]), change["quantity_delta"]))
