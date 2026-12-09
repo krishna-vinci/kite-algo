@@ -13,18 +13,18 @@ from backend.options.protection.runtime import evaluate_option_protection_state
 
 def test_evaluate_option_rules_returns_first_matching_rule_by_precedence():
     rule = evaluate_option_rules(
-        metrics={"combined_premium_points": 310, "basket_mtm_rupees": -1200},
+        metrics={"combined_premium": 310, "strategy_mtm": -1200},
         rules=[
             {
                 "key": "target",
-                "metric": "combined_premium_points",
+                "metric": "combined_premium",
                 "operator": "lte",
                 "threshold": 200,
                 "role": "profit_target",
             },
             {
                 "key": "stop",
-                "metric": "basket_mtm_rupees",
+                "metric": "strategy_mtm",
                 "operator": "lte",
                 "threshold": -1000,
                 "role": "hard_stop",
@@ -414,3 +414,24 @@ def test_structure_market_exits_always_carry_market_protection():
 
     assert orders[0]["order_type"] == "MARKET"
     assert orders[0]["market_protection"] == -1
+
+
+def test_zero_entry_premium_preserves_absolute_premium_and_mtm():
+    now = datetime(2026, 4, 25, 12, 0, tzinfo=timezone.utc)
+    state = _option_run()
+    state.legs[1]["price"] = 100.0
+
+    async def spot_token(_underlying, _exchange):
+        return 1
+
+    async def tick(token):
+        return {"last_price": {1: 22_000, 101: 104, 102: 101}[token], "received_at": now}
+
+    metrics, errors = asyncio.run(derive_live_option_protection_metrics(
+        state, index_token_resolver=spot_token, index_tick_loader=tick, option_tick_loader=tick, now=now,
+    ))
+
+    assert metrics["combined_premium"] == 3
+    assert metrics["strategy_mtm"] == -225
+    assert "combined_premium_change_pct" not in metrics
+    assert errors["combined_premium_change_pct"] == "entry combined premium was zero"

@@ -35,6 +35,7 @@ classifications. Risk-reducing exits are permitted within the broker net.
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Sequence, Set, Tuple
@@ -326,6 +327,9 @@ class AccountTruthStore:
         and has no adjustments reports ``0`` (present, so callers can see it is
         clean rather than merely unknown).
         """
+        from backend.strategies.corporate_actions import CONFIRMED
+        from backend.strategies.attribution_models import StrategyAttributionAdjustment
+
         owns_db = db is None
         session = db or self.session_factory()
         try:
@@ -348,7 +352,13 @@ class AccountTruthStore:
                     StrategyAttributionAdjustmentLine.tradingsymbol,
                     StrategyAttributionAdjustmentLine.product,
                     StrategyAttributionAdjustmentLine.quantity_delta,
-                ).where(StrategyAttributionAdjustmentLine.account_id == account_id)
+                ).join(
+                    StrategyAttributionAdjustment,
+                    StrategyAttributionAdjustment.adjustment_id == StrategyAttributionAdjustmentLine.adjustment_id,
+                ).where(
+                    StrategyAttributionAdjustmentLine.account_id == account_id,
+                    StrategyAttributionAdjustment.reason_code != CONFIRMED,
+                )
             ).all()
         finally:
             if owns_db:
@@ -492,8 +502,14 @@ class AccountTruthService:
     async def ingest_account(self, account_id: str) -> Dict[str, Any]:
         """Run one ingest cycle for one account, never raising to the caller."""
         generation = await self._run_async(self.store.begin_ingest, account_id=account_id)
+        holding_observation = None
         try:
-            trades = await self._trades(account_id)
+            if self._trades_provider is None:
+                trades, holding_observation = await self._run_async(
+                    _default_account_observation, account_id, self.store.session_factory
+                )
+            else:
+                trades = await self._trades(account_id)
         except Exception as exc:  # noqa: BLE001 - isolation is the point
             await self._run_async(
                 self.store.fail_ingest, account_id=account_id, generation=generation
@@ -514,6 +530,16 @@ class AccountTruthService:
             await self._run_async(
                 self.store.complete_ingest, account_id=account_id, generation=generation
             )
+            if holding_observation is not None:
+                from backend.strategies.corporate_actions import observe_holdings
+
+                holdings, observed_at = holding_observation
+                try:
+                    await self._run_async(
+                        observe_holdings, self.store.session_factory, account_id, holdings, trades, observed_at
+                    )
+                except Exception:
+                    logging.exception("Could not check delivery holdings for splits or bonuses")
             return {
                 "account_id": account_id,
                 "generation": generation,
@@ -539,8 +565,6 @@ class AccountTruthService:
         return results
 
     async def _trades(self, account_id: str) -> Sequence[Dict[str, Any]]:
-        if self._trades_provider is None:
-            return await self._run_async(_default_trades_provider, account_id)
         provided = self._trades_provider(account_id)
         if asyncio.iscoroutine(provided):
             provided = await provided
@@ -639,7 +663,7 @@ def _owner_channels(repository: Any, owner_id: str) -> list:
     return names
 
 
-def _default_trades_provider(account_id: str) -> Sequence[Dict[str, Any]]:
+def _default_account_observation(account_id: str, session_factory):
     """Read the account's broker-wide trade book.
 
     ``kite.trades()`` is the account-wide trade book, which is exactly the truth
@@ -649,11 +673,16 @@ def _default_trades_provider(account_id: str) -> Sequence[Dict[str, Any]]:
     """
     from backend.api.routers.worker_shared import _load_live_kite_for_account
     from backend.broker_api.orders import OrdersService
+    from backend.strategies.corporate_actions import read_holdings, watches_holdings
 
     kite = _load_live_kite_for_account(account_id)
+    holdings = None
+    if watches_holdings(session_factory, account_id):
+        observed_at = _utcnow()
+        holdings = (read_holdings(kite), observed_at)
     service = OrdersService()
     trades = service.trades(kite, f"account-truth-ingest-{account_id}")
-    return [trade.model_dump(mode="json") for trade in trades]
+    return [trade.model_dump(mode="json") for trade in trades], holdings
 
 
 def _optional_float(value: Any) -> Optional[float]:

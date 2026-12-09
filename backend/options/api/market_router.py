@@ -8,7 +8,9 @@ from pydantic import BaseModel, Field
 from backend.broker_api.instruments.instruments_repository import InstrumentsRepository
 from backend.broker_api.options.options_sessions import OptionsSessionManager
 from backend.app.database import SessionLocal
+from backend.options.market.freshness import OPTION_CHAIN_UNAVAILABLE
 from backend.options.market.service import OptionsMarketService
+from backend.options.strategy.ready_made import READY_MADE_STRUCTURES, ReadyMadeRequest, build_ready_made
 
 router = APIRouter(prefix="/api/options", tags=["Options"])
 
@@ -71,6 +73,31 @@ async def start_option_sessions(
         replace=payload.replace,
     )
     return {"status": "ok", "watchlist": manager.get_watchlist()}
+
+
+@router.get("/ready-made/structures")
+async def list_ready_made_structures():
+    return {"structures": READY_MADE_STRUCTURES}
+
+
+@router.post("/ready-made/preview")
+async def preview_ready_made(
+    payload: ReadyMadeRequest,
+    request: Request,
+):
+    return await ready_made_preview(request, payload)
+
+
+async def ready_made_preview(request: Request, payload: ReadyMadeRequest):
+    try:
+        manager = get_options_session_manager(request)
+    except HTTPException as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": OPTION_CHAIN_UNAVAILABLE, "message": "Option market runtime is unavailable."},
+        ) from exc
+    await ensure_option_session(manager, payload.underlying)
+    return build_ready_made(OptionsMarketService(manager), payload)
 
 
 @router.get("/underlyings/{underlying}/session")

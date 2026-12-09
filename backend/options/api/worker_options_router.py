@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
+from pydantic import ValidationError
 
 from backend.api.routers.worker_protection import (
     observe_worker_option_protection_timeline_state,
@@ -26,7 +28,7 @@ from backend.options.api.execution_router import (
     preview_option_run_entry,
     preview_option_run_exit,
 )
-from backend.options.api.market_router import ensure_option_session, get_options_session_manager
+from backend.options.api.market_router import ensure_option_session, get_options_session_manager, ready_made_preview
 from backend.options.api.protection_router import (
     get_option_run_protection_state,
     replay_option_run_protection,
@@ -42,6 +44,7 @@ from backend.options.execution.store import OptionRunStore, get_option_run_store
 from backend.options.market.service import OptionsMarketService
 from backend.options.protection.models import OptionProtectionConfigUpdateRequest, OptionProtectionReplayRequest
 from backend.options.strategy import StrategyProtectionPreferences, compile_option_strategy_preview
+from backend.options.strategy.ready_made import ReadyMadeRequest
 
 router = APIRouter(prefix="/api/algo-workers/worker/options", tags=["Algo Workers"])
 
@@ -262,6 +265,12 @@ async def preview_worker_option_strategy(
     _token=Depends(require_worker_token),
 ):
     await _hosted_read_guard(request, _token)
+    if "structure" in payload:
+        try:
+            ready_made = ReadyMadeRequest.model_validate(payload)
+        except ValidationError as exc:
+            raise RequestValidationError(exc.errors(), body=payload) from exc
+        return await ready_made_preview(request, ready_made)
     try:
         preview = compile_option_strategy_preview(
             underlying=str(payload.get("underlying") or "").upper(),

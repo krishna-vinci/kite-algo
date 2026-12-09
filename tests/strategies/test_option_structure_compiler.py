@@ -543,6 +543,18 @@ class AdjustPhaseFreezeTests(OptionStructureTestCase):
             self.compile(self._adjust_payload(protection_policy={"naked": "yes"}))
         self.assertEqual(ctx.exception.reason_code, "PAYLOAD_INVALID")
 
+    def test_an_unsupported_rule_is_refused_instead_of_dropped(self):
+        from backend.strategies.compiler.base import ValidationRefusal
+
+        rules = [
+            {"metric": "strategy_mtm", "operator": "lte", "threshold": -500},
+            {"metric": "made_up_metric", "operator": "gte", "threshold": 1000},
+        ]
+        with self.assertRaises(ValidationRefusal) as ctx:
+            self.compile(self._adjust_payload(protection_policy={"rules": rules}))
+        self.assertEqual(ctx.exception.reason_code, "OPTION_PROTECTION_RULE_INVALID")
+        self.assertIn("made_up_metric", ctx.exception.detail["message"])
+
     def test_a_non_object_policy_is_refused(self):
         from backend.strategies.compiler.base import ValidationRefusal
 

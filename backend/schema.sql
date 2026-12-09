@@ -3530,6 +3530,14 @@ CREATE TABLE IF NOT EXISTS public.strategy_corporate_action_events (
 CREATE INDEX IF NOT EXISTS idx_corporate_action_account
     ON public.strategy_corporate_action_events (account_id, detected_at);
 
+CREATE TABLE IF NOT EXISTS public.strategy_holding_observations (
+    account_id TEXT NOT NULL,
+    tradingsymbol TEXT NOT NULL,
+    observed_at TIMESTAMPTZ NOT NULL,
+    baseline JSONB NOT NULL,
+    PRIMARY KEY (account_id, tradingsymbol)
+);
+
 CREATE TABLE IF NOT EXISTS public.strategy_corporate_action_event_log (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     event_id UUID NOT NULL,

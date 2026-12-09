@@ -100,8 +100,16 @@ async def _account_ingest_loop(app: FastAPI):
     )
 
     def _accounts() -> list:
+        from backend.broker_api.orders.admission import system_account
+        from backend.strategies.corporate_actions import watches_holdings
+
         raw = str(os.getenv("ACCOUNT_INGEST_ACCOUNT_SCOPES", "") or "")
-        return [item.strip() for item in raw.split(",") if item.strip()]
+        accounts = [item.strip() for item in raw.split(",") if item.strip()]
+        with store.session_factory() as db:
+            account = system_account(db)
+        if account and account not in accounts and watches_holdings(store.session_factory, account):
+            accounts.append(account)
+        return accounts
 
     store = getattr(app.state, "account_truth_store", None)
     if store is None:

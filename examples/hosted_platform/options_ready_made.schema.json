@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Ready-made options",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["structure"],
+  "properties": {
+    "structure": {
+      "type": "string",
+      "enum": ["long_straddle", "short_straddle", "long_strangle", "short_strangle", "iron_condor", "bull_call_spread", "bear_put_spread", "buy_call", "buy_put"]
+    },
+    "underlying": {"type": "string", "minLength": 1, "default": "NIFTY"},
+    "expiry": {"type": "string", "minLength": 1, "default": "nearest", "description": "Use nearest, current_week, next_week, current_month, next_month, or YYYY-MM-DD."},
+    "distance_strikes": {"type": "integer", "minimum": 0, "description": "Number of strikes away from ATM. Straddles use ATM. Use this or delta."},
+    "delta": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1, "description": "Absolute delta of the selected contract. Use this or strike distance."},
+    "wing_width": {"type": "integer", "minimum": 1, "default": 2, "description": "Number of strikes farther out for each condor or spread wing."},
+    "lots": {"type": "integer", "minimum": 1, "default": 1},
+    "stop_inr": {"type": "number", "minimum": 0.01, "description": "Maximum MTM loss in rupees to trigger an exit. Defaults from the quoted premium."},
+    "target_inr": {"type": "number", "minimum": 0.01, "description": "MTM profit in rupees to trigger an exit."},
+    "exit_days_before_expiry": {"type": "integer", "minimum": 0, "default": 1, "description": "Close on a scheduled evaluation within this many calendar days of expiry."}
+  },
+  "allOf": [
+    {"not": {"required": ["distance_strikes", "delta"]}},
+    {
+      "if": {"properties": {"structure": {"enum": ["long_straddle", "short_straddle"]}}},
+      "then": {"not": {"required": ["delta"]}, "properties": {"distance_strikes": {"const": 0}}}
+    }
+  ]
+}

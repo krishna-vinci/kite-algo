@@ -10,6 +10,8 @@ import type {
   OptionChain,
   OptionExpiries,
   OptionSession,
+  ReadyMadeParams,
+  ReadyMadePreview,
   StartOptionSessionsPayload,
   StartOptionSessionsResponse,
 } from "@/lib/options/types";
@@ -58,4 +60,8 @@ export async function fetchOptionMaxPain(underlying: string, expiry: string): Pr
   return apiFetch<OptionAnalyticValue>(
     `${BASE}/underlyings/${encodeURIComponent(underlying)}/analytics/max-pain?${params.toString()}`,
   );
+}
+
+export async function previewReadyMade(params: ReadyMadeParams, signal?: AbortSignal): Promise<ReadyMadePreview> {
+  return apiFetch<ReadyMadePreview>(`${BASE}/ready-made/preview`, { method: "POST", json: params, signal });
 }

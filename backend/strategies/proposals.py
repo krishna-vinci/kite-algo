@@ -533,7 +533,6 @@ class ProposalStore:
         refusal: Optional[ValidationRefusal],
     ) -> Dict[str, Any]:
         proposal_id = str(uuid.uuid4())
-        status = "refused" if refusal is not None else "validated"
         # Journal rows written in one transaction must stay ordered: `created_at`
         # is the only ordering evidence the schema carries, and a whole
         # transaction can land inside one second (SQLite's CURRENT_TIMESTAMP has
@@ -550,6 +549,18 @@ class ProposalStore:
 
         session = self.session_factory()
         try:
+            if refusal is None and submission.account_id.startswith("kite:"):
+                from backend.strategies.corporate_actions import CASH_EXCHANGES, REASON, open_case, run_strategy
+
+                for leg in compiled.resolved.get("legs", ()):
+                    exchange = leg.get("broker_exchange") or leg.get("exchange")
+                    if leg.get("product") == "CNC" and exchange in CASH_EXCHANGES:
+                        symbol = leg.get("broker_symbol") or leg.get("tradingsymbol")
+                        case = open_case(session, submission.account_id, submission.strategy_id, symbol)
+                        if case and run_strategy(session, submission.account_id, submission.strategy_run_id) == submission.strategy_id:
+                            refusal = ValidationRefusal(REASON, {"tradingsymbol": symbol, "case_id": str(case)})
+                            break
+            status = "refused" if refusal is not None else "validated"
             session.add(
                 StrategyProposal(
                     proposal_id=proposal_id,

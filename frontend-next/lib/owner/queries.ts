@@ -3,11 +3,12 @@
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 
-import { fetchPortfolio, fetchStrategiesOverview, fetchStrategyTrades } from "@/lib/owner/api";
+import { fetchPortfolio, fetchShareChanges, fetchStrategiesOverview, fetchStrategyTrades } from "@/lib/owner/api";
 import { pollEvery } from "@/lib/owner/market";
 
 export const ownerKeys = {
   portfolio: ["owner", "portfolio"] as const,
+  shareChanges: ["owner", "share-changes"] as const,
   strategies: ["owner", "strategies"] as const,
   trades: (strategyId: string) => ["owner", "strategies", strategyId, "trades"] as const,
 };
@@ -19,6 +20,14 @@ export function usePortfolio() {
     refetchInterval: pollEvery(15_000, 300_000),
     refetchOnWindowFocus: true,
     staleTime: 10_000,
+  });
+}
+
+export function useShareChanges() {
+  return useQuery({
+    queryKey: ownerKeys.shareChanges,
+    queryFn: ({ signal }) => fetchShareChanges(signal),
+    refetchInterval: pollEvery(60_000, 300_000),
   });
 }
 

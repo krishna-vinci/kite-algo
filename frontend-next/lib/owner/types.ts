@@ -161,3 +161,14 @@ export type StrategyTrade = {
   quantity: number;
   price: number;
 };
+
+/** A holding that grew without a trade: probably a split or bonus (`/api/platform/corporate-actions`). */
+export type ShareChange = {
+  id: string;
+  strategy_id: string;
+  tradingsymbol: string;
+  before: { quantity: number; average_price: number };
+  after: { quantity: number; average_price: number };
+  /** New shares for old shares, such as "10:1". */
+  proposed_ratio: string;
+};

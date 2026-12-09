@@ -1387,10 +1387,180 @@ def test_interval_downgrade_preserves_history_and_disables_schedule(interval_sch
     assert len(tick(start)["fired"]) == 1
     url = disposable_db.kw["bind"].url.render_as_string(hide_password=False)
     monkeypatch.setenv("DATABASE_URL", url)
-    command.downgrade(Config("backend/alembic.ini"), "20261209_000063")
+    command.downgrade(Config("backend/alembic.ini"), "20261209_000064")
     assert _rows(
         disposable_db, "SELECT schedule_kind, enabled FROM hosted_strategy_schedules WHERE id=:id",
         {"id": schedule.id},
     ) == [("daily", False)]
     assert _scalar(disposable_db, "SELECT status FROM strategy_jobs") == "stopped"
     assert _scalar(disposable_db, "SELECT COUNT(*) FROM strategy_schedule_occurrences") == 1
+
+
+@pytest.mark.parametrize(("structure", "mark_move", "trigger"), [
+    ("iron_condor", 1, "stop_loss"),
+    ("short_straddle", 9, "stop_loss"),
+    ("iron_condor", -1, "profit_target"),
+])
+def test_ready_made_protection_closes_paper_shorts_first(disposable_db, paper_env, monkeypatch, structure, mark_move, trigger):
+    from types import SimpleNamespace
+
+    from backend.api.repositories.algo_worker_repo import SqlAlchemyAlgoWorkerRepository
+    from backend.api.services.protection_runtime import WorkerProtectionRuntime, submit_worker_protection_structure_exit
+    from backend.options.execution.durable_store import DurableOptionRunStore
+    from backend.options.market.service import OptionsMarketService
+    from backend.options.strategy.ready_made import ReadyMadeRequest, build_ready_made
+    from backend.strategies.models import HostedStrategy, HostedStrategyVersion, StrategyJob
+    from tests.support.ready_made_chain import ReadyMadeChain
+
+    sf = disposable_db
+    chain = ReadyMadeChain()
+    market = OptionsMarketService(chain)
+    seed_strategy(sf)
+    seed_run_binding(sf)
+    generation = str(uuid.uuid4())
+    _exec(sf, "INSERT INTO public.instrument_catalog_generations (id, status, published_at) "
+              "VALUES (:gen, 'published', NOW())", {"gen": generation})
+    for symbol, (token, strike, kind) in chain.symbols.items():
+        params = {
+            "iid": str(uuid.uuid4()), "symbol": symbol, "key": f"NFO:{symbol}",
+            "gen": generation, "kind": kind, "strike": strike, "token": token,
+            "expiry": chain.expiry,
+        }
+        _exec(sf, """
+            INSERT INTO public.instrument_catalog_records
+                (instrument_id, identity_key, public_key, exchange, tradingsymbol, instrument_type,
+                 underlying, strike, expiry, lot_size, lifecycle_status, current_generation_id)
+            VALUES (:iid, :key, :key, 'NFO', :symbol, :kind, 'NIFTY', :strike, :expiry, 10, 'active', :gen)
+        """, params)
+        _exec(sf, """
+            INSERT INTO public.instrument_broker_mappings
+                (instrument_id, broker, broker_exchange, broker_symbol, broker_token, valid_from_generation, is_current)
+            VALUES (:iid, 'kite', 'NFO', :symbol, :token, :gen, true)
+        """, params)
+
+    preview = build_ready_made(market, ReadyMadeRequest(
+        structure=structure, wing_width=1, lots=2, target_inr=35 if trigger == "profit_target" else None,
+    ))
+    with sf.begin() as session:
+        session.add(HostedStrategy(
+            id=STRATEGY, owner_id=OWNER, name="Ready-made options", template_id=f"hosted:{STRATEGY}",
+            default_account_scope=ACCOUNT, max_duration_s=180, progress_deadline_s=60, stale_exit_policy="none",
+        ))
+        session.flush()
+        session.add(HostedStrategyVersion(
+            id="options-version", strategy_id=STRATEGY, version=1, source="def main(ctx): pass",
+            source_sha256="options-source", risk_policy=preview["risk_policy"], created_by=OWNER,
+        ))
+        session.flush()
+        session.add(StrategyJob(
+            id="options-job", strategy_id=STRATEGY, version_id="options-version", owner_id=OWNER,
+            account_scope=ACCOUNT, job_kind="finite", execution_mode="paper", status="running",
+            run_id=RUN_ID, max_duration_s=180, progress_deadline_s=60,
+        ))
+    store = ProposalStore(session_factory=sf, option_market_reader=lambda: market)
+    proposed = store.submit(ProposalSubmission(
+        strategy_id=STRATEGY, account_id=ACCOUNT, evaluation_id="eval-1", evaluation_kind="run_now",
+        strategy_run_id=RUN_ID, target_kind="option_structure", payload=preview["payload"],
+    ))
+    assert proposed["plan"], proposed
+    plan = proposed["plan"]
+    actual_rules = plan["resolved_plan"]["protection_policy"]["rules"]
+    assert actual_rules == preview["rules"]
+    assert [(leg["tradingsymbol"], leg["quantity"]) for leg in plan["resolved_plan"]["legs"]] == [
+        (leg["symbol"], leg["quantity"]) for leg in preview["legs"]
+    ]
+    admit_and_reserve(sf, plan, allocation=1_000_000)
+
+    for leg in preview["legs"]:
+        if leg["side"] == "SELL":
+            chain.prices[chain.symbols[leg["symbol"]][0]] += 0.5
+    paper = _paper_service(sf, catalog=chain, starting_balance="1000000")
+    paper.market_data_runtime = chain
+    result = run(build_executor(sf, paper).execute(plan, actor=OWNER))
+    assert result["status"] == "filled", result
+    _exec(sf, "UPDATE public.algo_worker_runs SET status = 'closed' WHERE strategy_run_id = :run",
+          {"run": RUN_ID})
+
+    if structure == "short_straddle":
+        place_paper = paper.place_order
+
+        async def lose_receipt(**kwargs):
+            await place_paper(**kwargs)
+            raise TimeoutError("Paper receipt lost after fill")
+
+        monkeypatch.setattr(paper, "place_order", lose_receipt)
+
+    option_run_id = _scalar(sf, "SELECT option_run_id FROM public.strategy_plan_option_runs")
+    option_runs = DurableOptionRunStore(session_factory=sf)
+    assert option_runs.get_run(option_run_id).status == "entered"
+    repo = SqlAlchemyAlgoWorkerRepository(session_factory=sf)
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
+        algo_worker_repository=repo, paper_runtime_service=paper,
+    )))
+
+    async def token_for_leg(_exchange, symbol):
+        return chain.symbols[symbol][0]
+
+    async def spot_token(_underlying, _exchange):
+        return 1
+
+    async def unexpected(*args, **kwargs):
+        pytest.fail("Protection must use the paper structure exit and never the broker or whole-book exit")
+
+    async def ignore_event(*args):
+        pass
+
+    def no_broker(*args):
+        pytest.fail("Paper protection must never obtain a live broker session")
+
+    monkeypatch.setattr("backend.api.routers.worker_shared._load_live_kite_for_account", no_broker)
+    monkeypatch.setattr("backend.api.services.protection_runtime.publish_event", ignore_event)
+    runtime = WorkerProtectionRuntime(
+        repo=repo, pnl_loader=unexpected, exit_submitter=unexpected,
+        structure_exit_submitter=lambda worker, state: submit_worker_protection_structure_exit(request, worker, state),
+        option_run_store=option_runs, index_tick_loader=chain.get_tick, option_tick_loader=chain.get_tick,
+        index_token_resolver=spot_token, option_token_resolver=token_for_leg, now_fn=lambda: chain.now,
+    )
+
+    def exit_orders():
+        return _rows(sf, """
+            SELECT tradingsymbol, transaction_type, quantity, status
+              FROM public.paper_orders
+             WHERE account_scope = :account AND metadata_json->>'source' = 'backend_protection'
+             ORDER BY placed_at, order_id
+        """, {"account": ACCOUNT})
+
+    assert run(runtime.evaluate_once()) == {"evaluated": 1, "triggered": 0, "errors": 0}
+    assert not exit_orders()
+    for leg in preview["legs"]:
+        if leg["side"] == "SELL":
+            token = chain.symbols[leg["symbol"]][0]
+            chain.prices[token] += mark_move
+    chain.now += timedelta(seconds=3)
+    output = run(runtime.evaluate_once())
+    assert output == {"evaluated": 1, "triggered": 1, "errors": 0}, run(repo.get_run(RUN_ID))["runtime_state"]
+    worker = run(repo.get_run(RUN_ID))
+    protection = worker["runtime_state"]["backend_protection_state"]
+    assert protection["triggered_rule"] == f"option:{trigger}"
+    assert protection["details"]["option_metrics"]["strategy_mtm"] == -40 * mark_move
+    if structure == "short_straddle":
+        assert len(protection["structure_exit"]["order_ids"]) == 2
+    shorts = [leg["symbol"] for leg in preview["legs"] if leg["side"] == "SELL"]
+    hedges = [leg["symbol"] for leg in preview["legs"] if leg["side"] == "BUY"]
+    assert sorted(exit_orders()) == sorted((symbol, "buy", 20, "filled") for symbol in shorts)
+
+    for _ in range(4):
+        chain.now += timedelta(seconds=3)
+        assert run(runtime.evaluate_once())["errors"] == 0
+    orders = exit_orders()
+    assert {row[0] for row in orders[:len(shorts)]} == set(shorts)
+    assert sorted(orders[len(shorts):]) == sorted((symbol, "sell", 20, "filled") for symbol in hedges)
+    assert len(orders) == len(preview["legs"])
+    assert option_runs.get_run(option_run_id).status == "exited"
+    assert run(paper.list_positions(ACCOUNT, only_open=True)) == []
+
+    attribution = StrategyAttributionService(SqlAttributionStore(session_factory=sf))
+    run(attribution.publish(account_id=ACCOUNT, strategy_id=STRATEGY, execution_environment="paper"))
+    assert run(attribution.open_positions(account_id=ACCOUNT, strategy_id=STRATEGY, execution_environment="paper")) == []
+    assert run(runtime.evaluate_once()) == {"evaluated": 0, "triggered": 0, "errors": 0}
+    assert exit_orders() == orders

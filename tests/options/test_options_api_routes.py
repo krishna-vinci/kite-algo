@@ -375,3 +375,74 @@ def test_worker_option_enter_requires_session_nonce_when_claimed():
 
     assert response.status_code == 409
     assert response.json()["detail"]["rejection_reason"] == "WORKER_SESSION_REQUIRED"
+
+
+def test_ready_made_preview_requires_session_and_prices_exact_rules(monkeypatch):
+    from backend.app import middleware
+    from tests.support.ready_made_chain import ReadyMadeChain
+
+    manager = ReadyMadeChain()
+    local_app = FastAPI()
+    middleware.setup_middleware(local_app)
+    local_app.include_router(options_market_router)
+    local_app.include_router(worker_options_router)
+    local_app.dependency_overrides[require_worker_token] = lambda: _FakeAlgoWorkerRepo().token
+    local_app.state.options_session_manager = manager
+    client = TestClient(local_app)
+    path = "/api/options/ready-made/preview"
+    params = {"structure": "iron_condor", "delta": 0.4, "wing_width": 1, "lots": 2, "target_inr": 40}
+    assert client.post(path, json=params).status_code == 401
+
+    monkeypatch.setattr(middleware, "get_optional_app_user", lambda _request: {"id": "owner"})
+    assert len(client.get("/api/options/ready-made/structures").json()["structures"]) == 9
+    response = client.post(path, json=params)
+    assert response.status_code == 200, response.json()
+    preview = response.json()
+    assert [(leg["strike"], leg["side"], leg["role"], leg["quantity"]) for leg in preview["legs"]] == [
+        (105, "SELL", "short", 20), (95, "SELL", "short", 20),
+        (110, "BUY", "hedge", 20), (90, "BUY", "hedge", 20),
+    ]
+    assert preview["net_premium"] == {"type": "credit", "amount_inr": 80, "points": 4}
+    assert preview["max_loss_inr"] == 20
+    assert preview["max_profit_inr"] == 80
+    assert preview["breakevens"] == [91, 109]
+    assert abs(preview["net_greeks"]["delta"]) < 1e-8
+    assert preview["net_greeks"]["vega"] == 0
+    assert [rule["threshold"] for rule in preview["rules"]] == [-10, 40]
+    assert preview["payload"]["protection_policy"]["rules"] == preview["rules"]
+    assert preview["risk_policy"]["allowed_structure_families"] == ["iron_condor"]
+    assert [leg["selection"]["strike"] for leg in preview["payload"]["legs"]] == [105, 95, 110, 90]
+    worker = client.post("/api/algo-workers/worker/options/strategies/preview", json=params)
+    assert worker.status_code == 200, worker.json()
+    assert worker.json() == preview
+
+    debit = client.post(path, json={"structure": "buy_call", "lots": 2}).json()
+    assert debit["net_premium"] == {"type": "debit", "amount_inr": 160, "points": -8}
+    assert debit["max_loss_inr"] == 160
+    assert debit["max_profit_inr"] is None
+    assert debit["breakevens"] == [108]
+    assert debit["net_greeks"]["delta"] == 10
+
+
+def test_ready_made_refuses_stale_and_missing_quotes():
+    from datetime import timedelta
+
+    from tests.support.ready_made_chain import ReadyMadeChain
+
+    manager = ReadyMadeChain()
+    local_app = FastAPI()
+    local_app.include_router(options_market_router)
+    local_app.state.options_session_manager = manager
+    client = TestClient(local_app)
+    path = "/api/options/ready-made/preview"
+    params = {"structure": "short_straddle"}
+    old = (manager.now - timedelta(seconds=11)).isoformat()
+    manager.rows[3]["ce"]["updated_at"] = old
+    reply = client.post(path, json=params)
+    assert reply.status_code == 503
+    assert reply.json()["detail"]["code"] == "OPTION_CHAIN_SNAPSHOT_STALE"
+
+    manager.rows[3]["ce"]["ltp"] = None
+    reply = client.post(path, json=params)
+    assert reply.status_code == 503
+    assert reply.json()["detail"]["code"] == "OPTION_CHAIN_SNAPSHOT_UNAVAILABLE"

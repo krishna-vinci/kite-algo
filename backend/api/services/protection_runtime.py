@@ -17,7 +17,6 @@ from backend.options.protection.live_metrics import (
     derive_live_option_protection_metrics,
     open_option_positions,
 )
-from backend.options.protection.models import SUPPORTED_PROTECTION_METRIC_KEYS
 from backend.options.protection.runtime import (
     evaluate_option_protection_state,
     normalize_protection_config as normalize_option_protection_config,
@@ -243,17 +242,10 @@ class WorkerProtectionRuntime:
             if isinstance(nested, dict):
                 policies.append(nested)
             policies.append(policy)
-        option_metrics = {
-            "index_ltp",
-            "combined_premium",
-            "combined_premium_change_pct",
-            "strategy_mtm",
-            "open_quantity",
-        }
         for source in policies:
             rules = source.get("rules")
             if isinstance(rules, list) and any(
-                isinstance(rule, dict) and str(rule.get("metric") or "") in option_metrics
+                isinstance(rule, dict) and "metric" in rule
                 for rule in rules
             ):
                 return True
@@ -705,6 +697,14 @@ class WorkerProtectionRuntime:
             return None
         if state.get("exit_submitted"):
             return False
+        is_paper = str(run.get("execution_mode") or "").lower() == "paper"
+        if is_paper and option_run.metadata.get("execution_environment") == "paper":
+            from backend.options.protection.paper_exit import price_paper_option_trades
+
+            option_run = await asyncio.to_thread(
+                price_paper_option_trades, self.repo.session_factory, option_run,
+                account_id=str(run["account_scope"]),
+            )
         metrics, metric_errors = await derive_live_option_protection_metrics(
             option_run,
             index_token_resolver=self._index_token_resolver(),
@@ -750,7 +750,8 @@ class WorkerProtectionRuntime:
             metric_errors,
             now=now,
         )
-        if not has_open_quantity:
+        paper_exit = option_run.metadata.get("paper_protection_exit") if is_paper else None
+        if not is_paper and not has_open_quantity:
             return False
         if self._exit_in_progress(state):
             # An exit is never abandoned mid-way, even if the verdict clears.
@@ -767,7 +768,9 @@ class WorkerProtectionRuntime:
                 owner,
                 structure,
             )
-        if not verdict.get("triggered"):
+        if not has_open_quantity and not paper_exit:
+            return False
+        if not verdict.get("triggered") and not paper_exit:
             return False
 
         rule = dict(verdict.get("matched_rule") or {})
@@ -775,7 +778,7 @@ class WorkerProtectionRuntime:
             **state,
             "status": "triggered",
             "action": "exit_strategy",
-            "triggered_rule": f"option:{rule.get('key') or rule.get('metric') or 'unknown'}",
+            "triggered_rule": paper_exit or f"option:{rule.get('key') or rule.get('metric') or 'unknown'}",
             "details": {
                 "option_rule": rule,
                 "option_metrics": dict(verdict.get("metrics") or {}),
@@ -1020,7 +1023,6 @@ class WorkerProtectionRuntime:
 
         rules: list[dict[str, Any]] = []
         precedence: list[str] = []
-        option_metrics = SUPPORTED_PROTECTION_METRIC_KEYS
         for source in sources:
             raw_rules = source.get("rules") if isinstance(source, dict) else None
             if not isinstance(raw_rules, list):
@@ -1028,7 +1030,7 @@ class WorkerProtectionRuntime:
             relevant = [
                 rule
                 for rule in raw_rules
-                if isinstance(rule, dict) and str(rule.get("metric") or "") in option_metrics
+                if isinstance(rule, dict) and "metric" in rule
             ]
             if not relevant:
                 continue
@@ -1668,10 +1670,9 @@ async def submit_worker_protection_structure_exit(
     (``backend.options.protection.staged_exit``): it resolves the durable option
     run bound to this worker run, reads the run's OWN confirmed fills, and lets the
     existing ``build_structure_exit_orders`` rule decide which bounded actions are
-    permitted now. This function is only the broker boundary it needs, and it
-    builds that boundary the way the control plane does for any platform-initiated
-    exit: the account's own broker session and a SERVER-SIDE attribution, so a
-    risk-REDUCING action stays available after the child's credential is gone.
+    permitted now. The order boundary uses paper orders or the account's own
+    broker session and server-side attribution, so a risk-reducing action stays
+    available after the child's credential is gone.
 
     Nothing here reads the child's token, and nothing here can INCREASE exposure:
     every order is a close of a leg the run's own evidence says it holds.
@@ -1693,6 +1694,22 @@ async def submit_worker_protection_structure_exit(
         "session_factory",
         None,
     ) or SessionLocal
+
+    if str(run.get("execution_mode") or "").lower() == "paper":
+        from backend.api.services.option_run_repair import paper_structure_exit_boundary
+        from backend.options.protection.paper_exit import PaperProtectionExit
+
+        paper_service = getattr(request.app.state, "paper_runtime_service", None)
+        if paper_service is None:
+            return {"submitted": False, "complete": False, "reason": "paper_runtime_unavailable"}
+        staged = PaperProtectionExit(
+            session_factory=session_factory,
+            place_orders=paper_structure_exit_boundary(
+                paper_service, entry_surface="hosted_option_protection",
+                source="backend_protection", strategy_name="option_structure_protection",
+            ),
+        )
+        return await staged.submit(worker_run=run, trigger=state)
 
     async def place_orders(
         *,

@@ -963,3 +963,64 @@ def test_outstanding_work_skips_proposing_in_an_evaluation(dynamic):
     assert result == 0
     assert not hasattr(run, "last_payload")
     assert any("outstanding work" in text for text in ctx.said)
+
+
+@pytest.mark.parametrize("held_days", [None, 4, 1, "stopped"])
+def test_ready_made_uses_occurrence_and_makes_one_decision(held_days):
+    from types import SimpleNamespace
+
+    path = DYNAMIC_EXAMPLE.with_name("options_ready_made.py")
+    spec = importlib.util.spec_from_file_location("options_ready_made", path)
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    today = datetime.now(script.IST).date()
+    positions = []
+    option_runs = []
+    if held_days == "stopped":
+        option_runs.append({"status": "exited", "expiry": (today + timedelta(days=7)).isoformat()})
+    elif held_days is not None:
+        held_expiry = (today + timedelta(days=held_days)).isoformat()
+        positions.append({"net_quantity": -20})
+        option_runs.append({
+            "option_run_id": "held", "status": "entered", "underlying": "NIFTY", "product": "NRML",
+            "legs": [{
+                "expiry_key": held_expiry, "exchange": "NFO", "tradingsymbol": "NIFTY100CE",
+                "lot_size": 10, "quantity": 20, "transaction_type": "SELL",
+            }],
+        })
+
+    run = _Run(
+        statuses=["executed"],
+        owned_work={
+            "coverage": "known", "pending": [], "positions": positions,
+            "option_runs_coverage": {"coverage": "known"}, "option_runs": option_runs,
+        },
+        submitted={"execution_request": {"request_id": "request"}},
+    )
+    entry = {"legs": [{"selection": {"option_type": "CE", "strike": 100}}]}
+    previews = []
+
+    def preview(params):
+        previews.append(params)
+        return {"expiry": (today + timedelta(days=7)).isoformat(), "payload": entry}
+
+    ctx = _Ctx(SimpleNamespace(
+        options=SimpleNamespace(preview_strategy=preview),
+        resolve_ticker=lambda _: {"instrument": {"instrument_token": 1, "tradingsymbol": "NIFTY100CE"}},
+    ), run, params={"structure": "short_straddle"})
+    ctx.execution_mode = "paper"
+    ctx.occurrence = {"evaluation_id": "server-occurrence", "evaluation_kind": "scheduled_occurrence"}
+    assert script.main(ctx) == 0
+    if held_days in (4, "stopped"):
+        assert not hasattr(run, "last_payload")
+    else:
+        assert run.last_payload["evaluation_id"] == "server-occurrence"
+        assert run.last_payload["evaluation_kind"] == "scheduled_occurrence"
+        if held_days is None:
+            assert run.last_payload["payload"] == entry
+        else:
+            payload = run.last_payload["payload"]
+            assert payload["phase"] == "exit"
+            assert payload["option_run_id"] == "held"
+            assert [(leg["side"], leg["ratio"]) for leg in payload["legs"]] == [("BUY", 2)]
+    assert len(previews) == int(held_days in (None, "stopped"))

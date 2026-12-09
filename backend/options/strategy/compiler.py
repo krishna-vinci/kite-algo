@@ -42,12 +42,15 @@ def compile_option_strategy_preview(
     normalized_legs = [leg if isinstance(leg, SelectedOptionLeg) else SelectedOptionLeg.model_validate(leg) for leg in legs]
     prefs = protection_preferences or StrategyProtectionPreferences()
 
-    entry_points = round(sum(leg.ltp * max(leg.lots, 1) for leg in normalized_legs), 2)
+    # Match live_metrics: shorts contribute positively, longs negatively.
+    # Divide by the smallest leg quantity so adding lots does not move a rule.
+    unit_scale = min((leg.effective_quantity for leg in normalized_legs), default=1)
     net_entry_rupees = round(
         sum((leg.ltp * leg.effective_quantity) * (1 if leg.transaction_type == "SELL" else -1) for leg in normalized_legs),
         2,
     )
     entry_cost_rupees = abs(net_entry_rupees)
+    entry_points = round(net_entry_rupees / unit_scale, 6)
     combined_entry_type = "credit" if net_entry_rupees >= 0 else "debit"
 
     inferred_structure, family, bias, description, confidence, reason = _infer_strategy_shape(
@@ -57,7 +60,7 @@ def compile_option_strategy_preview(
     )
 
     primary_metric = _primary_metric_for_family(family)
-    emergency_metric = MetricKind.INDEX_PRICE if family == StrategyFamily.NEUTRAL_SHORT_PREMIUM else None
+    emergency_metric = MetricKind.INDEX_LTP if family == StrategyFamily.NEUTRAL_SHORT_PREMIUM else None
 
     inputs: Dict[str, RuleInputDescriptor] = {}
     rules: List[NormalizedRule] = []
@@ -70,7 +73,7 @@ def compile_option_strategy_preview(
         family=family,
     )
 
-    combined_target_default, combined_stop_default = _default_combined_premium_values(family, entry_points)
+    combined_target_default, combined_stop_default = _default_combined_premium_values(family, abs(entry_points))
     mtm_target_default, mtm_stop_default = _default_mtm_values(family, entry_cost_rupees)
 
     def register_input(
@@ -157,7 +160,7 @@ def compile_option_strategy_preview(
             rules.append(
                 NormalizedRule(
                     key="directional-index-lower",
-                    metric=MetricKind.INDEX_PRICE,
+                    metric=MetricKind.INDEX_LTP,
                     role=RuleRole.HARD_STOP if bias == "bullish" else RuleRole.PROFIT_TARGET,
                     label=lower_label,
                     operator="lte",
@@ -170,7 +173,7 @@ def compile_option_strategy_preview(
             rules.append(
                 NormalizedRule(
                     key="directional-index-upper",
-                    metric=MetricKind.INDEX_PRICE,
+                    metric=MetricKind.INDEX_LTP,
                     role=RuleRole.PROFIT_TARGET if bias == "bullish" else RuleRole.HARD_STOP,
                     label=upper_label,
                     operator="gte",
@@ -183,7 +186,7 @@ def compile_option_strategy_preview(
             rules.append(
                 NormalizedRule(
                     key="directional-mtm-stop",
-                    metric=MetricKind.BASKET_MTM_RUPEES,
+                    metric=MetricKind.STRATEGY_MTM,
                     role=RuleRole.HARD_STOP,
                     label="basket MTM stoploss",
                     operator="lte",
@@ -195,7 +198,7 @@ def compile_option_strategy_preview(
             rules.append(
                 NormalizedRule(
                     key="directional-mtm-target",
-                    metric=MetricKind.BASKET_MTM_RUPEES,
+                    metric=MetricKind.STRATEGY_MTM,
                     role=RuleRole.PROFIT_TARGET,
                     label="basket MTM target",
                     operator="gte",
@@ -271,17 +274,20 @@ def compile_option_strategy_preview(
             help_text="Optional rupee-denominated basket profit target.",
         )
         if lower_value is not None:
-            rules.append(_rule("neutral-lower-emergency", MetricKind.INDEX_PRICE, RuleRole.EMERGENCY_GUARD, "index lower emergency", "lte", lower_value, True, inputs["index_lower_boundary"].source))
+            rules.append(_rule("neutral-lower-emergency", MetricKind.INDEX_LTP, RuleRole.EMERGENCY_GUARD, "index lower emergency", "lte", lower_value, True, inputs["index_lower_boundary"].source))
         if upper_value is not None:
-            rules.append(_rule("neutral-upper-emergency", MetricKind.INDEX_PRICE, RuleRole.EMERGENCY_GUARD, "index upper emergency", "gte", upper_value, True, inputs["index_upper_boundary"].source))
+            rules.append(_rule("neutral-upper-emergency", MetricKind.INDEX_LTP, RuleRole.EMERGENCY_GUARD, "index upper emergency", "gte", upper_value, True, inputs["index_upper_boundary"].source))
         if combined_target_value is not None:
-            rules.append(_rule("neutral-combined-target", MetricKind.COMBINED_PREMIUM_POINTS, RuleRole.PROFIT_TARGET, "combined premium target", "lte", max(entry_points - combined_target_value, 0), True, inputs["combined_premium_target"].source))
+            threshold = entry_points - abs(combined_target_value)
+            if entry_points > 0:
+                threshold = max(threshold, 0)
+            rules.append(_rule("neutral-combined-target", MetricKind.COMBINED_PREMIUM, RuleRole.PROFIT_TARGET, "combined premium target", "lte", threshold, True, inputs["combined_premium_target"].source))
         if combined_stop_value is not None:
-            rules.append(_rule("neutral-combined-stop", MetricKind.COMBINED_PREMIUM_POINTS, RuleRole.HARD_STOP, "combined premium stoploss", "gte", entry_points + abs(float(combined_stop_value)), False, inputs["combined_premium_stoploss"].source))
+            rules.append(_rule("neutral-combined-stop", MetricKind.COMBINED_PREMIUM, RuleRole.HARD_STOP, "combined premium stoploss", "gte", entry_points + abs(float(combined_stop_value)), False, inputs["combined_premium_stoploss"].source))
         if mtm_stop_value is not None:
-            rules.append(_rule("neutral-mtm-stop", MetricKind.BASKET_MTM_RUPEES, RuleRole.HARD_STOP, "basket MTM stoploss", "lte", -abs(float(mtm_stop_value)), False, inputs["basket_mtm_stoploss"].source))
+            rules.append(_rule("neutral-mtm-stop", MetricKind.STRATEGY_MTM, RuleRole.HARD_STOP, "basket MTM stoploss", "lte", -abs(float(mtm_stop_value)), False, inputs["basket_mtm_stoploss"].source))
         if mtm_target_value is not None:
-            rules.append(_rule("neutral-mtm-target", MetricKind.BASKET_MTM_RUPEES, RuleRole.PROFIT_TARGET, "basket MTM target", "gte", float(mtm_target_value), False, inputs["basket_mtm_target"].source))
+            rules.append(_rule("neutral-mtm-target", MetricKind.STRATEGY_MTM, RuleRole.PROFIT_TARGET, "basket MTM target", "gte", float(mtm_target_value), False, inputs["basket_mtm_target"].source))
     elif family == StrategyFamily.LONG_VOL:
         combined_target_value = register_input(
             "combined_premium_target",
@@ -328,13 +334,13 @@ def compile_option_strategy_preview(
             help_text="Optional rupee-denominated profit target.",
         )
         if combined_target_value is not None:
-            rules.append(_rule("long-vol-combined-target", MetricKind.COMBINED_PREMIUM_POINTS, RuleRole.PROFIT_TARGET, "combined premium target", "gte", entry_points + abs(float(combined_target_value)), True, inputs["combined_premium_target"].source))
+            rules.append(_rule("long-vol-combined-target", MetricKind.COMBINED_PREMIUM, RuleRole.PROFIT_TARGET, "combined premium target", "lte", entry_points - abs(combined_target_value), True, inputs["combined_premium_target"].source))
         if combined_stop_value is not None:
-            rules.append(_rule("long-vol-combined-stop", MetricKind.COMBINED_PREMIUM_POINTS, RuleRole.HARD_STOP, "combined premium stoploss", "lte", max(entry_points - abs(float(combined_stop_value)), 0), True, inputs["combined_premium_stoploss"].source))
+            rules.append(_rule("long-vol-combined-stop", MetricKind.COMBINED_PREMIUM, RuleRole.HARD_STOP, "combined premium stoploss", "gte", min(entry_points + abs(combined_stop_value), 0), True, inputs["combined_premium_stoploss"].source))
         if mtm_stop_value is not None:
-            rules.append(_rule("long-vol-mtm-stop", MetricKind.BASKET_MTM_RUPEES, RuleRole.HARD_STOP, "basket MTM stoploss", "lte", -abs(float(mtm_stop_value)), False, inputs["basket_mtm_stoploss"].source))
+            rules.append(_rule("long-vol-mtm-stop", MetricKind.STRATEGY_MTM, RuleRole.HARD_STOP, "basket MTM stoploss", "lte", -abs(float(mtm_stop_value)), False, inputs["basket_mtm_stoploss"].source))
         if mtm_target_value is not None:
-            rules.append(_rule("long-vol-mtm-target", MetricKind.BASKET_MTM_RUPEES, RuleRole.PROFIT_TARGET, "basket MTM target", "gte", float(mtm_target_value), False, inputs["basket_mtm_target"].source))
+            rules.append(_rule("long-vol-mtm-target", MetricKind.STRATEGY_MTM, RuleRole.PROFIT_TARGET, "basket MTM target", "gte", float(mtm_target_value), False, inputs["basket_mtm_target"].source))
     else:
         lower_value = register_input(
             "index_lower_boundary",
@@ -381,13 +387,13 @@ def compile_option_strategy_preview(
             help_text="Primary rupee-denominated profit target for structure-managed strategies.",
         )
         if lower_value is not None:
-            rules.append(_rule("structure-lower-emergency", MetricKind.INDEX_PRICE, RuleRole.EMERGENCY_GUARD, "index lower emergency", "lte", lower_value, False, inputs["index_lower_boundary"].source))
+            rules.append(_rule("structure-lower-emergency", MetricKind.INDEX_LTP, RuleRole.EMERGENCY_GUARD, "index lower emergency", "lte", lower_value, False, inputs["index_lower_boundary"].source))
         if upper_value is not None:
-            rules.append(_rule("structure-upper-emergency", MetricKind.INDEX_PRICE, RuleRole.EMERGENCY_GUARD, "index upper emergency", "gte", upper_value, False, inputs["index_upper_boundary"].source))
+            rules.append(_rule("structure-upper-emergency", MetricKind.INDEX_LTP, RuleRole.EMERGENCY_GUARD, "index upper emergency", "gte", upper_value, False, inputs["index_upper_boundary"].source))
         if mtm_stop_value is not None:
-            rules.append(_rule("structure-mtm-stop", MetricKind.BASKET_MTM_RUPEES, RuleRole.HARD_STOP, "basket MTM stoploss", "lte", -abs(float(mtm_stop_value)), True, inputs["basket_mtm_stoploss"].source))
+            rules.append(_rule("structure-mtm-stop", MetricKind.STRATEGY_MTM, RuleRole.HARD_STOP, "basket MTM stoploss", "lte", -abs(float(mtm_stop_value)), True, inputs["basket_mtm_stoploss"].source))
         if mtm_target_value is not None:
-            rules.append(_rule("structure-mtm-target", MetricKind.BASKET_MTM_RUPEES, RuleRole.PROFIT_TARGET, "basket MTM target", "gte", float(mtm_target_value), True, inputs["basket_mtm_target"].source))
+            rules.append(_rule("structure-mtm-target", MetricKind.STRATEGY_MTM, RuleRole.PROFIT_TARGET, "basket MTM target", "gte", float(mtm_target_value), True, inputs["basket_mtm_target"].source))
         warnings.append("Backend marked this structure as MTM-led because raw combined premium can be misleading for mixed long/short baskets.")
 
     if current_spot is None:
@@ -479,10 +485,10 @@ def _infer_strategy_shape(*, template_id: Optional[str], strategy_type: str, leg
 
 def _primary_metric_for_family(family: StrategyFamily) -> MetricKind:
     if family == StrategyFamily.DIRECTIONAL:
-        return MetricKind.INDEX_PRICE
+        return MetricKind.INDEX_LTP
     if family == StrategyFamily.PREMIUM_MANAGED_STRUCTURE:
-        return MetricKind.BASKET_MTM_RUPEES
-    return MetricKind.COMBINED_PREMIUM_POINTS
+        return MetricKind.STRATEGY_MTM
+    return MetricKind.COMBINED_PREMIUM
 
 
 def _default_index_boundaries(*, underlying: str, current_spot: Optional[float], bias: str, family: StrategyFamily) -> Tuple[Optional[float], Optional[float]]:

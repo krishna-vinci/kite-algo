@@ -1281,9 +1281,10 @@ class StagedStructureExit:
             }
             self._record_stage(str(run.strategy_run_id), resolution_record)
             run = self._runs().get_run(str(run.strategy_run_id))
-            if unresolved.get("source") == "owner_reduction_executor":
-                self.reconcile_own_fills(run)
-                run = self._runs().get_run(str(run.strategy_run_id))
+            # Recovered receipts can already have fills. Fold them before
+            # sizing another stage against the run's remaining position.
+            self.reconcile_own_fills(run)
+            run = self._runs().get_run(str(run.strategy_run_id))
         # 3. Derive the bounded actions for the current evidence.
         orders, detail = self.plan_exit(run)
         records = self.stage_records(run)

@@ -1,6 +1,7 @@
 "use client";
 
 import dynamic from "next/dynamic";
+import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 
 import { Empty, Figure, Figures, LoadError, LoadingRows, PageHeader, Section, Surface } from "@/components/shared/page";
@@ -230,6 +231,9 @@ export function OptionsChainPage() {
         description={open ? "Live prices. Nothing here places an order." : "Market closed. These are the last prices. Nothing here places an order."}
         actions={
           <>
+            <Button asChild>
+              <Link href="/options/ready-made">Ready-made trades</Link>
+            </Button>
             <Select value={underlying} onValueChange={(value) => setUnderlying(value as OptionUnderlying)}>
               <SelectTrigger className="w-40" aria-label="Index or share">
                 <SelectValue />

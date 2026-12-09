@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from backend.execution.reduction.models import ReductionAuthority, ReductionTarget
 from backend.execution.reduction.ordering import next_reduction_attempt
 from backend.execution.reduction.recovery import lock_operation
+from backend.strategies.corporate_actions import CASH_EXCHANGES, REASON, open_case
 
 LIVE_FLATTEN_TASKS = {}
 LIVE_FLATTEN_WAIT_SECONDS = 10
@@ -39,6 +40,7 @@ def _message(code, product, short):
     if code == "HEDGE_PROTECTS_OPEN_SHORT":
         return f"Close the short {short} first." if short else "Close the related short option first."
     return {
+        REASON: "Review the possible share split or bonus before selling this holding.",
         "MARKET_CLOSED": "The exchange is closed. Try Flatten again when it opens.",
         "HOLDINGS_UNAVAILABLE": "Kite holdings could not be read or validated. Try Flatten again when holdings are available.",
         "POSITION_FLAT": "The strategy book and broker position are flat.",
@@ -59,6 +61,13 @@ async def close_book(service, scope, book, operation_id, actor, prior_item):
         code = "FLATTEN_REDUCTION_EXECUTOR_UNAVAILABLE"
         return "blocked", code, {**detail, "reason": _message(code, book["product"], None)}
     exchange, symbol, product = coordinate(book)
+    if product == "CNC" and exchange in CASH_EXCHANGES:
+        def has_open_case():
+            with service.session_factory() as db:
+                return open_case(db, scope["account_id"], scope["strategy_id"], symbol)
+
+        if await asyncio.to_thread(has_open_case):
+            return "blocked", REASON, {**detail, "reason": _message(REASON, product, None)}
     ops = await asyncio.to_thread(executor.store.owner_attempts, operation_id, "owner_flatten")
     options = [dict(op, attempt=int(op["operation_id"].rsplit(":", 1)[-1])) for op in ops
                if coordinate(op) == (exchange, symbol, product)]
