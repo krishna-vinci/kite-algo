@@ -3411,7 +3411,7 @@ CREATE TRIGGER trg_strategy_plan_execution_events_immutable
 ALTER TABLE public.hosted_strategy_schedules DROP CONSTRAINT IF EXISTS ck_hosted_strategy_schedules_kind;
 ALTER TABLE public.hosted_strategy_schedules
     ADD CONSTRAINT ck_hosted_strategy_schedules_kind
-    CHECK (schedule_kind IN ('daily', 'weekly', 'monthly', 'calendar'));
+    CHECK (schedule_kind IN ('daily', 'weekly', 'monthly', 'calendar', 'market_session', 'interval'));
 ALTER TABLE public.hosted_strategy_schedules ADD COLUMN IF NOT EXISTS day_of_month INTEGER;
 ALTER TABLE public.hosted_strategy_schedules ADD COLUMN IF NOT EXISTS calendar_dates JSONB;
 ALTER TABLE public.hosted_strategy_schedules DROP CONSTRAINT IF EXISTS ck_hosted_strategy_schedules_day_of_month;
@@ -3434,7 +3434,7 @@ ALTER TABLE public.hosted_strategy_schedules ADD COLUMN IF NOT EXISTS stop_offse
 ALTER TABLE public.hosted_strategy_schedules DROP CONSTRAINT IF EXISTS ck_hosted_strategy_schedules_kind;
 ALTER TABLE public.hosted_strategy_schedules
     ADD CONSTRAINT ck_hosted_strategy_schedules_kind
-    CHECK (schedule_kind IN ('daily', 'weekly', 'monthly', 'calendar', 'market_session'));
+    CHECK (schedule_kind IN ('daily', 'weekly', 'monthly', 'calendar', 'market_session', 'interval'));
 ALTER TABLE public.hosted_strategy_schedules DROP CONSTRAINT IF EXISTS ck_hosted_strategy_schedules_start_offset;
 ALTER TABLE public.hosted_strategy_schedules
     ADD CONSTRAINT ck_hosted_strategy_schedules_start_offset
@@ -3465,7 +3465,7 @@ ALTER TABLE public.hosted_strategy_schedules
 ALTER TABLE public.hosted_strategy_schedules DROP CONSTRAINT IF EXISTS ck_hosted_strategy_schedules_non_session_exchange;
 ALTER TABLE public.hosted_strategy_schedules
     ADD CONSTRAINT ck_hosted_strategy_schedules_non_session_exchange
-    CHECK (schedule_kind = 'market_session' OR exchange IS NULL);
+    CHECK (schedule_kind IN ('market_session', 'interval') OR exchange IS NULL);
 
 CREATE TABLE IF NOT EXISTS public.strategy_schedule_occurrences (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
