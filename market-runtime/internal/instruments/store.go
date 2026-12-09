@@ -6,24 +6,23 @@ import (
 	"fmt"
 	"log"
 	"strings"
-	"sync"
 
 	_ "github.com/lib/pq"
 )
 
-// stringPool interns repeated strings to reduce memory.
-// Exchange values ("NFO", "NSE", ...) and instrument types ("CE", "PE", ...)
-// appear tens of thousands of times — interning deduplicates their backing storage.
-var stringPool sync.Map
+// interner shares the backing storage of values repeated across one load
+// ("NFO", "NSE", the generation id). It lives only for that load, so values
+// from older catalog generations can be freed after a reload.
+type interner map[string]string
 
-func intern(s string) string {
+func (pool interner) intern(s string) string {
 	if s == "" {
 		return ""
 	}
-	if v, ok := stringPool.Load(s); ok {
-		return v.(string)
+	if v, ok := pool[s]; ok {
+		return v
 	}
-	stringPool.Store(s, s)
+	pool[s] = s
 	return s
 }
 
@@ -90,7 +89,7 @@ func loadFromDB(ctx context.Context, db *sql.DB) (*Store, error) {
 		       COALESCE(broker, '') AS broker, catalog_generation::text,
 		       COALESCE(lifecycle_status, '') AS lifecycle_status
 		FROM public.instrument_catalog_published_v
-		WHERE broker = 'kite'
+		WHERE broker = 'kite' AND COALESCE(lifecycle_status, '') <> 'expired'
 	`)
 	if err != nil {
 		db.Close()
@@ -100,6 +99,7 @@ func loadFromDB(ctx context.Context, db *sql.DB) (*Store, error) {
 
 	byToken := make(map[uint32]*InstrumentMeta)
 	bySymbol := make(map[string]*InstrumentMeta)
+	pool := interner{}
 	var generation string
 	for rows.Next() {
 		var m InstrumentMeta
@@ -109,11 +109,15 @@ func loadFromDB(ctx context.Context, db *sql.DB) (*Store, error) {
 			db.Close()
 			return nil, fmt.Errorf("scan published instrument: %w", err)
 		}
-		m.Exchange = intern(strings.ToUpper(m.Exchange))
-		m.Tradingsymbol = intern(m.Tradingsymbol)
-		m.Segment = intern(strings.ToUpper(m.Segment))
-		m.Broker = intern(strings.ToLower(m.Broker))
-		m.Generation = intern(m.Generation)
+		m.Exchange = pool.intern(strings.ToUpper(m.Exchange))
+		m.Segment = pool.intern(strings.ToUpper(m.Segment))
+		m.Broker = pool.intern(strings.ToLower(m.Broker))
+		m.Generation = pool.intern(m.Generation)
+		m.InstrumentType = pool.intern(m.InstrumentType)
+		m.OptionType = pool.intern(m.OptionType)
+		m.Expiry = pool.intern(m.Expiry)
+		m.Underlying = pool.intern(m.Underlying)
+		m.LifecycleStatus = pool.intern(m.LifecycleStatus)
 		if generation == "" {
 			generation = m.Generation
 		} else if generation != m.Generation {
