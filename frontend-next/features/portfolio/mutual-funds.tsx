@@ -11,6 +11,10 @@ const calendarDate = (value: string) =>
     timeZone: "Asia/Kolkata",
   });
 
+/** Kite can report an instalment date that has already passed; that is not useful to show. */
+const upcoming = (value: string | null) =>
+  Boolean(value) && (value as string).slice(0, 10) >= new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+
 export function MutualFundsTab({ funds }: Readonly<{ funds: MutualFunds }>) {
   if (!funds.available) {
     return (
@@ -66,7 +70,7 @@ export function MutualFundsTab({ funds }: Readonly<{ funds: MutualFunds }>) {
                 <StackedRow
                   key={row.sip_id}
                   title={row.fund ?? row.tradingsymbol}
-                  note={[plainWord(row.frequency), row.next_instalment ? `next on ${calendarDate(row.next_instalment)}` : ""]
+                  note={[plainWord(row.frequency), upcoming(row.next_instalment) ? `next on ${calendarDate(row.next_instalment as string)}` : ""]
                     .filter(Boolean)
                     .join(", ")}
                   right={rupees(row.instalment_amount, 0)}

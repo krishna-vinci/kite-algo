@@ -16,10 +16,19 @@ describe("MutualFundsTab", () => {
   it("shows a SIP with its amount and next date", () => {
     const sip = {
       sip_id: "1", tradingsymbol: "INF1", fund: "Index Fund", status: "ACTIVE",
-      instalment_amount: 1000, frequency: "monthly", next_instalment: "2027-01-05",
+      instalment_amount: 1000, frequency: "monthly", next_instalment: "2099-01-05",
     };
     render(<MutualFundsTab funds={{ ...none, sips: [sip] }} />);
     expect(screen.getByText("₹1,000")).toBeInTheDocument();
-    expect(screen.getByText("Monthly, next on 5 Jan 2027")).toBeInTheDocument();
+    expect(screen.getByText("Monthly, next on 5 Jan 2099")).toBeInTheDocument();
+  });
+
+  it("does not show an instalment date that has passed", () => {
+    const sip = {
+      sip_id: "2", tradingsymbol: "INF2", fund: "Old", status: "ACTIVE",
+      instalment_amount: 2000, frequency: "monthly", next_instalment: "2020-02-06",
+    };
+    render(<MutualFundsTab funds={{ ...none, sips: [sip] }} />);
+    expect(screen.getByText("Monthly")).toBeInTheDocument();
   });
 });
