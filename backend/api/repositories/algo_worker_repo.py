@@ -743,6 +743,9 @@ class SqlAlchemyAlgoWorkerRepository:
                     SELECT
                         r.*,
                         t.name AS worker_name,
+                        (j.handoff_at IS NOT NULL AND j.identity_json ->> 'slot_expires_at' IS NOT NULL
+                         AND j.capabilities_snapshot -> 'capabilities' ->> 'trade' = 'true'
+                         AND j.execution_mode IN ('paper', 'live')) AS interval_protection,
                         CASE WHEN j.completion_state = 'exited' AND j.exit_code = 0
                                   AND j.process_cleanup_state = 'confirmed' AND r.worker_session_nonce IS NULL
                                   AND j.identity_json ->> 'slot_expires_at' IS NOT NULL
@@ -754,12 +757,24 @@ class SqlAlchemyAlgoWorkerRepository:
                       ON j.id = r.runtime_state_json -> 'hosted' ->> 'job_id'
                      AND j.run_id = r.strategy_run_id
                     WHERE r.status IN ('open', 'exiting')
-                      AND COALESCE((r.runtime_state_json -> 'backend_protection' ->> 'enabled')::BOOLEAN, FALSE) = TRUE
+                      AND (
+                        (j.handoff_at IS NOT NULL AND j.identity_json ->> 'slot_expires_at' IS NOT NULL
+                         AND j.capabilities_snapshot -> 'capabilities' ->> 'trade' = 'true'
+                         AND j.execution_mode IN ('paper', 'live'))
+                        OR ((j.handoff_at IS NOT NULL OR r.runtime_state_json -> 'hosted' ->> 'slot_expires_at' IS NULL)
+                            AND COALESCE((r.runtime_state_json -> 'backend_protection' ->> 'enabled')::BOOLEAN, FALSE))
+                      )
                     ORDER BY COALESCE(r.updated_at, r.created_at) ASC
                     """
                 )
             ).fetchall()
-            return [self._run_view_with_worker(row) for row in rows]
+            result = []
+            for row in rows:
+                run = self._run_view_with_worker(row)
+                if row._mapping["interval_protection"]:
+                    run["runtime_state"]["interval_protection"] = True
+                result.append(run)
+            return result
         finally:
             db.close()
 
@@ -1083,6 +1098,13 @@ class SqlAlchemyAlgoWorkerRepository:
     ) -> Optional[Dict[str, Any]]:
         db = self.session_factory()
         try:
+            interval_scope = None
+            if protection_state.get("interval_exit") and protection_state.get("exit_claim_id"):
+                from backend.strategies.interval_protection import fence_jobs, lock_strategy, worker_still_stale
+
+                interval_scope = lock_strategy(db, strategy_run_id)
+                if interval_scope is None:
+                    return None
             row = db.execute(
                 text(
                     """
@@ -1101,6 +1123,10 @@ class SqlAlchemyAlgoWorkerRepository:
             run_payload = self._run_view(row)
             runtime_state = dict(run_payload.get("runtime_state") or {})
             current_state = dict(runtime_state.get("backend_protection_state") or {})
+            if (interval_scope or runtime_state.get("interval_protection") or runtime_state.get("interval_protection_released")) and (
+                run_payload["status"] not in ("open", "exiting")
+            ):
+                return None
 
             if expected_generation is not None and _to_int(current_state.get("generation"), default=0) != _to_int(expected_generation, default=0):
                 db.rollback()
@@ -1112,15 +1138,28 @@ class SqlAlchemyAlgoWorkerRepository:
                 db.rollback()
                 return None
 
+            if (interval_scope and not current_state.get("exit_claim_id")
+                    and protection_state.get("triggered_rule") == "worker_stale"
+                    and not worker_still_stale(interval_scope, run_payload, protection_state)):
+                return None
             if protection is not None:
                 runtime_state["backend_protection"] = dict(protection)
+            if runtime_state.get("interval_protection"):
+                from backend.strategies.interval_protection import preserve_extrema
+
+                protection_state = preserve_extrema(current_state, protection_state)
             runtime_state["backend_protection_state"] = dict(protection_state)
+            if interval_scope and not current_state.get("exit_claim_id"):
+                fence_jobs(db, interval_scope)
+            interval_closed = bool(interval_scope and protection_state.get("exit_submitted"))
 
             updated = db.execute(
                 text(
                     """
                     UPDATE public.algo_worker_runs
                     SET runtime_state_json = CAST(:runtime_state_json AS JSONB),
+                        status = CASE WHEN :interval_closed THEN 'closed' ELSE status END,
+                        closed_at = CASE WHEN :interval_closed THEN NOW() ELSE closed_at END,
                         updated_at = NOW()
                     WHERE strategy_run_id = :strategy_run_id
                     RETURNING *
@@ -1129,6 +1168,7 @@ class SqlAlchemyAlgoWorkerRepository:
                 {
                     "strategy_run_id": strategy_run_id,
                     "runtime_state_json": _json_dumps(runtime_state),
+                    "interval_closed": interval_closed,
                 },
             ).fetchone()
             if updated is None:

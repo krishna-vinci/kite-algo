@@ -47,6 +47,7 @@ from backend.strategies.attribution_models import (
     StrategyReconciliationState,
     StrategyReservation,
 )
+from backend.strategies.execution_snapshot import FINISHED_OPTION_RUN_STATES
 from backend.strategies.settlement import ExecutionBarrier
 
 __all__ = [
@@ -144,7 +145,6 @@ _TERMINAL_REQUEST_STATUSES = ("executed", "refused", "rejected", "dispatch_unres
 
 #: Option-run statuses that mean the structure is FINISHED. Everything else -
 #: including a status outside the durable vocabulary - is work.
-_OPTION_RUN_FINISHED = frozenset({"exited", "settled"})
 
 #: The only option-run status that holds a structure cleanly.
 _OPTION_RUN_HELD = "entered"
@@ -215,6 +215,7 @@ class ContinuationEvidence:
     exit_code: Optional[int] = None
     trade_capable: bool = True
     interval: bool = False
+    interval_mis: bool = False
     process_cleanup_state: Optional[str] = None
     authority_state: str = "uncertain"  # revoked | active | uncertain
     work_state: str = "unknown"  # none | settled | outstanding | unknown
@@ -309,6 +310,7 @@ def continuation_digest(evidence: ContinuationEvidence) -> str:
         "exit_code": evidence.exit_code,
         "trade_capable": evidence.trade_capable,
         "interval": evidence.interval,
+        "interval_mis": evidence.interval_mis,
         "process_cleanup_state": evidence.process_cleanup_state,
         "authority_state": evidence.authority_state,
         "work_state": evidence.work_state,
@@ -577,6 +579,8 @@ def assess_continuation(evidence: ContinuationEvidence) -> ContinuationAssessmen
                 "a held option structure keeps its protection owner across the "
                 f"handover ({len(owners)} owner row(s), same policy)"
             )
+        elif evidence.interval_mis:
+            notes.append("the interval's MIS protection remains on the predecessor until handoff")
         elif not evidence.option_runs and not (evidence.interval and evidence.exposure_state == "flat"):
             # A protected book with NO option structure at all: the generic,
             # non-option stale-exit case, whose scope is unchanged (design
@@ -695,8 +699,9 @@ class ContinuationCollector:
                 state = {}
         return {"status": str(row[0] or ""), "runtime_state": dict(state or {})}
 
+    @staticmethod
     def _book_state(
-        self, session: Any, *, account_id: str, strategy_id: str, environment: str
+        session: Any, *, account_id: str, strategy_id: str, environment: str
     ) -> Dict[str, Any]:
         """Completeness of the attributed book, and its open legs.
 
@@ -727,6 +732,7 @@ class ContinuationCollector:
             select(
                 StrategyPositionProjection.net_quantity,
                 StrategyPositionProjection.identity_kind,
+                StrategyPositionProjection.product,
             ).where(
                 StrategyPositionProjection.account_id == account_id,
                 StrategyPositionProjection.strategy_id == strategy_id,
@@ -736,7 +742,8 @@ class ContinuationCollector:
         open_legs = 0
         exposure = "flat"
         unresolved = 0
-        for quantity, identity_kind in rows:
+        mis = False
+        for quantity, identity_kind, product in rows:
             try:
                 net = int(quantity or 0)
             except (TypeError, ValueError):
@@ -748,11 +755,13 @@ class ContinuationCollector:
             if net != 0:
                 open_legs += 1
                 exposure = "open"
+                mis = mis or product == "MIS"
         detail: Dict[str, Any] = {
             "book_state": "published",
             "projection_version": int(state.projection_version or 0),
             "legs": open_legs,
             "exposure_state": exposure,
+            "mis": mis,
             "unresolved_identity": unresolved,
         }
         if unresolved:
@@ -862,7 +871,7 @@ class ContinuationCollector:
         status = str(row.get("status") or "").strip().lower()
         if bool(row.get("protective_exit_unresolved")):
             return "outstanding"
-        if status in _OPTION_RUN_FINISHED:
+        if status in FINISHED_OPTION_RUN_STATES:
             return "finished"
         if status == _OPTION_RUN_ADJUSTING:
             # An adjust mutates the structure's own leg generation: the run is
@@ -1072,6 +1081,7 @@ class ContinuationCollector:
             protection_enabled = False
             protection_owner_record: Dict[str, Any] = {}
             option_protection: Optional[Mapping[str, Any]] = None
+            runtime_state: Dict[str, Any] = {}
             recovery_action_required = False
             run_status: Optional[str] = None
             try:
@@ -1098,9 +1108,14 @@ class ContinuationCollector:
                 if isinstance(recorded, Mapping):
                     protection_owner_record = dict(recorded)
                 protection = dict(runtime_state.get("backend_protection_state") or {})
-                protection_state = "active" if (
-                    protection.get("exit_submitted") or (interval and protection.get("exit_claim_id"))
-                ) else "settled"
+                if interval and trade_capable and getattr(job, "handoff_at", None) and environment in ("paper", "live"):
+                    from backend.strategies.interval_protection import has_exit
+
+                    protection_state = "active" if run_status != "closed" and has_exit(protection) else "settled"
+                else:
+                    protection_state = "active" if protection.get("exit_submitted") or (
+                        interval and protection.get("exit_claim_id")
+                    ) else "settled"
                 recovery = dict(runtime_state.get("runtime_recovery") or {})
                 recovery_action_required = bool(recovery.get("action_required"))
             elif getattr(job, "handoff_at", None) is None:
@@ -1120,6 +1135,10 @@ class ContinuationCollector:
             exposure_state = str(book.get("exposure_state") or "unknown")
             if book.get("book_state") != "published":
                 exposure_state = "unknown"
+            interval_mis = (interval and trade_capable and bool(getattr(job, "handoff_at", None))
+                            and environment in ("paper", "live") and bool(book.get("mis")))
+            if interval_mis and run_status == "closed":
+                protection_state = "unknown"
 
             # divergence / approval
             divergence_state = "unknown"
@@ -1247,6 +1266,7 @@ class ContinuationCollector:
             exit_code=getattr(job, "exit_code", None),
             trade_capable=trade_capable,
             interval=interval,
+            interval_mis=interval_mis,
             process_cleanup_state=getattr(job, "process_cleanup_state", None),
             authority_state=authority_state,
             work_state=work_state,
@@ -1518,11 +1538,11 @@ class ContinuationService:
         evidence_json = recheck.to_dict()
         evidence_json["continuation_proof"] = reassessed.proof
         evidence_json["source"] = "host_automatic_continuation"
-        # Protection ownership: an attempt WITH a standing protection policy never
-        # reaches here (it is refused by name above), so nothing standing is lost
-        # by closing this run. Closing it is required, not optional: a run left
-        # open would keep being treated as a protection owner forever.
-        close_run = bool(recheck.run_id)
+        # A held interval MIS book keeps this run in the protection loop until
+        # the next handoff. Option structures have their own owner rows.
+        close_run = bool(recheck.run_id) and not (
+            recheck.interval_mis and recheck.option_work_state != "held"
+        )
         audit = self._repository.reconcile_with_audit(
             str(job.id),
             owner_id=str(job.owner_id),

@@ -438,16 +438,16 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   in Asia/Kolkata. The configured cadence stays aligned to `at_time`, with an inclusive final clock minute.
   Slots must fall inside the verified exchange session, including special days and early closes. Uncovered days
   produce no slots. The authenticated schedule route reports the next eligible slot and the latest recorded outcome.
-  Live order admission still applies its own exchange-day and session-window checks.
+  Live order admission uses the imported opening and closing times, including verified weekend sessions.
 - Each interval evaluation is `sched:<schedule_id>:<YYYY-MM-DD>T<HH:MM>`. Daily evaluation IDs stay date-only.
   Jobs and proposals use the existing full-key uniqueness constraints. After downtime only the current slot can
   start, and missed slots from the current exchange date are recorded. The scheduler expires unstarted jobs
   and unclaimed requests at the slot boundary. Active jobs and unsettled work skip the next slot. An owner Stop
   pauses the interval schedule that launched the job. Three consecutive failures or misses trigger an alert,
   with a durable limit of one alert per cause per schedule per exchange date.
-- A confirmed clean interval completion clears the worker heartbeat used for stale exits. Option structures keep
-  their existing durable protection ownership. Generic protected held books still require the existing explicit
-  reconciliation path, and interval scheduling does not supply a new automatic market-close exit for them.
+- A confirmed clean interval completion clears the worker heartbeat used for stale exits. A held non-option MIS
+  position keeps its server-side protection between slots, including after the final slot or a failed slot.
+  Option structures keep their own durable protection ownership.
 - **MISSING:**
   - market-hours gating of legacy explicit `at_time` schedules (a schedule set to 03:00 IST still fires)
   - use of schedule-level `squareoff_at`
@@ -837,6 +837,16 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     claim even if its triggering metric has cleared; metric-only writes are limited to once per 5 s per run.
   - The `worker_protection` heartbeat records `last_breach_to_submit_ms`, measured from the scheduling tick through
     a successful exit submission.
+- **Standing protection for interval MIS.** The predecessor stays in the protection loop until the successor's
+  credential handoff commits. That transaction retires the predecessor and transfers the stop rules and trailing
+  extrema. A slot can replace the price rules with `ctx.run.update_backend_protection(...)`. The server owns stale-worker
+  and market-close exits. Flat books retire their standing rules.
+  - A stop claim takes the same strategy lock as scheduled dispatch. It fences the worker and waits for any already
+    dispatched order to settle. It then reduces the current attributed MIS quantity through the paper plan executor
+    or live reduction executor. The durable claim survives a finance-app restart.
+  - The MIS square-off lead time is applied to the verified session close, including early closes. Live interval MIS
+    entries use that same cutoff. Clean worker completion removes the stale heartbeat while leaving the square-off
+    clock and price protection active.
 - **Option rule vocabulary: EXISTS for paper and live owner runs.**
   - Rules use `index_ltp` in index points, signed `combined_premium` in points per minimum-quantity unit,
     `combined_premium_change_pct`, `strategy_mtm` in total rupees from actual fills, `open_quantity`, `net_delta`

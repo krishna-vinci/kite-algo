@@ -548,6 +548,7 @@ async def prepare_launch(
             "session_date": bound.get("session_date"),
             "opens_at": bound.get("opens_at"),
             "closes_at": bound.get("closes_at"),
+            "slot_expires_at": bound.get("slot_expires_at"),
         }
     }
     protection = _protection_runtime_state(stale_exit_policy, job.progress_deadline_s)

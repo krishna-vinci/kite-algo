@@ -3484,3 +3484,236 @@ def test_single_order_restarts_and_go_updates(pg, live_env, mis_kite, monkeypatc
             assert [args[0] for args, _ in publish.call_args_list] == ["orders.events"] * (3 + partial_before_reply)
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("scenario", [
+    "hold-through-three", "later-sell", "partial-sell", "trailing", "race",
+    "squareoff", "failed-squareoff", "early-close", "late-special-session",
+])
+def test_live_interval_mis_standing_protection(pg, live_env, mis_kite, fake_kite_writer, monkeypatch, scenario):
+    from contextlib import aclosing
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from sqlalchemy import text
+
+    from backend.algo_runtime.intent_bridge import KiteOrdersIntentHandler
+    from backend.api.routers import worker_protection
+    from backend.api.services import hosted_lifecycle, protection_runtime
+    from backend.broker_api.market.exchange_calendar import CSV_SCHEMA_VERSION, import_calendar_csv
+    from backend.broker_api.orders.service import OrdersService
+    from backend.execution.reduction.executor import ReductionExecutor
+    from backend.strategies import market_session, repository, scheduling, service
+    from backend.strategies.attribution import SqlAttributionStore, StrategyAttributionService
+    from backend.strategies.execution_requests import ExecutionRequestService
+    from backend.strategies.plan_pipeline import PlanExecutionPipeline
+    from tests.support.hosted_fakes import make_request
+    from tests.support.market_session_stub import REAL_SESSION_STATE
+
+    env = _Env(pg, live_env, broker=KiteOrdersIntentHandler(session_factory=pg["factory"]))
+    env.app.include_router(worker_protection.router, prefix="/api")
+    _seed_catalog(env.factory)
+    book = StrategyAttributionService(SqlAttributionStore(env.factory))
+    marks = SimpleNamespace(instrument_token=INFY_TOKEN, product="MIS", last_price=1500)
+    env.app.state.algo_worker_realtime_positions_service = SimpleNamespace(
+        get_positions=AsyncMock(return_value={INFY: marks}),
+    )
+    env.app.state.reduction_executor = ReductionExecutor(
+        session_factory=env.factory, kite_for_account=lambda _: mis_kite, orders_service=OrdersService(),
+        attribution_service=book, order_runtime=mis_kite.ingestion, positions_service=mis_kite.cache,
+        clock=env.session, market_session=REAL_SESSION_STATE, alert=Mock(),
+    )
+    monkeypatch.setattr(market_session, "session_state", lambda exchange, _now=None: REAL_SESSION_STATE(exchange, env.session()))
+    monkeypatch.setattr(protection_runtime, "publish_event", AsyncMock())
+    monkeypatch.setattr(protection_runtime, "alert_owner_nowait", Mock())
+    monkeypatch.setattr(worker_protection, "publish_event", AsyncMock())
+    monkeypatch.setattr(scheduling, "alert_owner_nowait", Mock())
+
+    early = scenario == "early-close"
+    late = scenario == "late-special-session"
+    start = env.session().replace(hour=18 if late else 9, minute=25 if early else 20, second=0, microsecond=0)
+    env.lease_until = max(env.lease_until, start + timedelta(hours=7))
+    env.session.now = start - timedelta(minutes=1)
+    for module in (repository, scheduling, hosted_lifecycle):
+        monkeypatch.setattr(module, "_utcnow", lambda: env.session().astimezone(timezone.utc))
+    monkeypatch.setattr(market_session, "_CALENDAR_DAYS", {})
+    monkeypatch.setattr("backend.app.database.get_db_connection", pg["engine"].raw_connection)
+    row = "SPECIAL,09:25,09:40" if early else "SPECIAL,18:00,18:40" if late else "REGULAR,09:15,15:30"
+    conn = pg["engine"].raw_connection()
+    try:
+        import_calendar_csv(
+            conn, f"session_date,session_type,opens_at,closes_at,verified\n{start.date()},{row},true\n",
+            exchange="NSE", segment="CM", source_reference="Controlled test session",
+            official_source_document_sha256="a" * 64, parser_version=CSV_SCHEMA_VERSION,
+            actor="app:admin", reason="interval test", apply=True,
+        )
+    finally:
+        conn.close()
+
+    def positions():
+        sides = (sum(t["quantity"] for trades in mis_kite.trades.values() for t in trades
+                     if t["transaction_type"] == side) for side in ("BUY", "SELL"))
+        buys, sells = sides
+        return {"net": [{"exchange": "NSE", "tradingsymbol": INFY, "product": "MIS",
+                         "instrument_token": INFY_TOKEN, "quantity": buys - sells,
+                         "day_buy_quantity": buys, "day_sell_quantity": sells}]}
+
+    original_place = mis_kite.place_order
+    automatic_exit = False
+
+    def place(**params):
+        order_id = original_place(**params)
+        if automatic_exit:
+            assert params["transaction_type"] == "SELL" and 0 < params["quantity"] <= positions()["net"][0]["quantity"]
+            mis_kite.fill(order_id, params["quantity"])
+        return order_id
+
+    monkeypatch.setattr(mis_kite, "positions", positions, raising=False)
+    monkeypatch.setattr(mis_kite, "place_order", place)
+    monkeypatch.setattr(mis_kite, "order_history", lambda order_id: [mis_kite.placed[order_id]], raising=False)
+    with env.factory.begin() as db:
+        db.execute(text("INSERT INTO account_ingest_state (account_id, last_complete_ingest_at) VALUES (:a, NOW())"),
+                   {"a": env.account_scope})
+    repo = repository.SqlAlchemyStrategyRepository(env.factory)
+    strategy = repo.create_strategy(
+        owner_id="app:admin", name="Standing MIS", description=None, execution_mode="live", job_kind="finite",
+        account_scope=env.account_scope, max_duration_s=3600, progress_deadline_s=60, stale_exit_policy="none",
+    )
+    sid = strategy.id
+    version = repo.create_version(
+        strategy_id=sid, source="print('interval')", source_sha256="a" * 64, parameters_schema={},
+        capabilities_snapshot=service.build_capabilities_snapshot(trade=True, data=True), created_by="app:admin",
+    )
+    schedule = repo.save_schedule(
+        strategy_id=sid, version_id=version.id, owner_id="app:admin", job_kind="finite",
+        execution_mode="live", schedule_kind="interval", at_time="18:20" if late else "09:20",
+        window_end="18:20" if late else "15:10", interval_minutes=5,
+    )
+    requests = ExecutionRequestService(
+        env.factory, pipeline=PlanExecutionPipeline(env.factory, live_executor_factory=lambda: env.executor),
+    )
+    worker = env.app.state.algo_worker_repository
+    request = SimpleNamespace(app=env.app, headers={})
+
+    def evaluator():
+        return protection_runtime.WorkerProtectionRuntime(
+            worker,
+            lambda run: protection_runtime.load_worker_run_pnl_for_protection(request, run),
+            lambda run, state: protection_runtime.submit_worker_protection_exit(request, run, state),
+            now_fn=env.session, squareoff_schedule={"NSE:MIS": "15:20"},
+        )
+
+    async def launch(offset):
+        env.session.now = start + timedelta(minutes=offset)
+        scheduler = scheduling.ScheduleScheduler(env.factory, job_submitter=scheduling.HostedJobSubmitter(env.factory))
+        tick = scheduler.tick(now=env.session())
+        assert len(tick["fired"]) == 1, scheduler.occurrences_for_schedule(schedule_id=schedule.id, limit=1)
+        queued = repo.get_job_by_occurrence_key(tick["fired"][0])
+        assert repo.claim_job(queued.id, lease_owner="test", expected_lease_epoch=0, expected_attempt=1,
+                              lease_until=env.lease_until)
+        prepared = await hosted_lifecycle.prepare_launch(
+            make_request(env.app), strategy_repo=repo, worker_repo=worker, job_id=queued.id,
+            lease_owner="test", lease_epoch=1, attempt=1,
+        )
+        return repo.get_job_by_id(queued.id), {
+            "strategy_id": sid, "run_id": prepared["run_id"],
+            "child_headers": {"Authorization": f"Bearer {prepared['worker_token']}",
+                              "X-Worker-Session-Nonce": prepared["session_nonce"]},
+        }
+
+    async def release(current, exit_code=0):
+        assert repo.report_process_cleanup(current.id, state="confirmed", actor="test", expected_attempt=1)
+        result = await hosted_lifecycle.release(
+            strategy_repo=repo, worker_repo=worker, job_id=current.id, lease_owner="test",
+            lease_epoch=1, attempt=1, completion="exited", exit_code=exit_code, session_factory=env.factory,
+        )
+        assert not result["replacement_blocked"], result
+
+    async def plan(client, current, attempt, target):
+        response = await _submit_proposal(client, attempt, {
+            "evaluation_kind": "scheduled_occurrence", "evaluation_id": current.identity_json["evaluation_id"],
+            "target_kind": "single_instrument", "payload": {
+                "instrument_token": INFY_TOKEN, "exchange": "NSE", "tradingsymbol": INFY,
+                "product": "MIS", "target_quantity": target, "reference_price": 1500,
+            },
+        }, account_scope=env.account_scope)
+        assert response.status_code < 400, response.text
+        return response.json()["plan"]["plan_id"]
+
+    async def run():
+        nonlocal automatic_exit
+        async with fake_kite_writer() as writer, aclosing(await _operator_client(env.app)) as client:
+            writer._interval = 0
+            policy = await client.put(f"/api/strategies/{sid}/admission-policy", json={"allocation_inr": 5000000})
+            assert policy.status_code < 400, policy.text
+            current, attempt = await launch(0)
+            rule = "trailing_stoploss_pct" if scenario == "trailing" else "stoploss_pct"
+            patched = await client.patch(
+                f"/api/algo-workers/worker/runs/{current.run_id}/protection", headers=attempt["child_headers"],
+                json={"backend_protection": {"enabled": True, "positions": [{
+                    "instrument_token": INFY_TOKEN, "product": "MIS", "side": "BUY",
+                    "entry_price": 1500, "quantity": 5, rule: 5,
+                }]}},
+            )
+            assert patched.status_code < 400, patched.text
+            entered, _ = await _execute(client, sid, await plan(client, current, attempt, 5))
+            assert entered.status_code == 200, entered.text
+            assert (await _mis_fill(mis_kite, env, "MIS-1", 5))["filled"] == 1
+            assert _attributed(env.factory, sid, env.account_scope) == 5
+            if scenario == "trailing":
+                marks.last_price = 1650
+            monitor = evaluator()
+            assert (await monitor.evaluate_once())["errors"] == 0
+            await release(current)
+
+            if scenario in ("hold-through-three", "trailing"):
+                for offset in (5, 10):
+                    current, _ = await launch(offset)
+                    if scenario == "trailing":
+                        row = await worker.get_run(current.run_id)
+                        state = row["runtime_state"]["backend_protection_state"]
+                        assert state["position_states"][f"token:{INFY_TOKEN}:MIS"]["best_price"] == 1650
+                    await release(current)
+            elif scenario in ("later-sell", "partial-sell", "race"):
+                current, attempt = await launch(5)
+                created = await _request_mis_exit(
+                    client, attempt, await plan(client, current, attempt, 3 if scenario == "partial-sell" else 0),
+                )
+                assert created["status"] == "queued", created
+                claimed, = requests.claim_next()
+                outcome = await requests.dispatch(claimed["request_id"], claim_id=claimed["dispatch_claim_id"])
+                assert outcome["status"] == "executed", outcome
+                if scenario == "race":
+                    marks.last_price = 1320
+                    assert await monitor.evaluate_once() == {"evaluated": 1, "triggered": 0, "errors": 0}
+                    assert len(mis_kite.placed) == 2
+                assert (await _mis_fill(mis_kite, env, "MIS-2", 2 if scenario == "partial-sell" else 5))["filled"] == 1
+                if scenario == "race":
+                    monitor = evaluator()
+                    assert (await monitor.evaluate_once())["triggered"] == 1
+                await release(current)
+            elif scenario == "failed-squareoff":
+                current, _ = await launch(5)
+                await release(current, exit_code=7)
+            elif scenario == "squareoff":
+                current, _ = await launch(350)
+                await release(current)
+
+            automatic_exit = True
+            monitor = evaluator()
+            if scenario in ("squareoff", "failed-squareoff", "early-close", "late-special-session"):
+                env.session.now = start.replace(hour=start.hour if early or late else 15, minute=30 if early or late else 20)
+                env.app.state.algo_worker_realtime_positions_service.get_positions.side_effect = RuntimeError("No quote")
+            else:
+                marks.last_price = 1560 if scenario == "trailing" else 1320
+            outcome = await monitor.evaluate_once()
+            assert outcome["errors"] == 0, outcome
+            assert outcome["triggered"] == (0 if scenario in ("later-sell", "race") else 1), outcome
+            assert (await monitor.evaluate_once())["triggered"] == 0
+            assert _attributed(env.factory, sid, env.account_scope) == 0
+            assert positions()["net"][0]["quantity"] == 0
+            assert [(o["transaction_type"], o["quantity"]) for o in mis_kite.placed.values()] == (
+                [("BUY", 5), ("SELL", 2), ("SELL", 3)] if scenario == "partial-sell" else [("BUY", 5), ("SELL", 5)]
+            )
+
+    asyncio.run(run())

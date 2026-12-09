@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from sqlalchemy import select
@@ -75,6 +75,31 @@ def scheduled_time_for(exchange: str, product: str = "MIS") -> Optional[str]:
     """The square-off time for one exchange/product, or ``None`` if unscheduled."""
     key = f"{str(exchange or '').upper()}:{str(product or '').upper()}"
     return squareoff_schedule().get(key)
+
+
+def interval_squareoff_schedule(exchanges, now, schedule):
+    """Apply each configured square-off lead time to the actual session close."""
+    from backend.strategies import market_session
+
+    day = now.astimezone(market_session.IST).date()
+    due = {"default": None}
+    for exchange in set(exchanges):
+        key = f"{exchange}:MIS"
+        try:
+            window = market_session.verified_session_window(exchange, day)
+        except (RuntimeError, ValueError):
+            continue
+        if window is None:
+            continue
+        opens, closes = (datetime.combine(day, edge, market_session.IST) for edge in window)
+        regular_close = market_session.session_window(exchange, day)[1]
+        configured = (schedule or {}).get(key)
+        lead = timedelta(minutes=5)
+        if configured:
+            regular_squareoff = datetime.combine(day, time.fromisoformat(str(configured)), market_session.IST)
+            lead = max(timedelta(minutes=1), datetime.combine(day, regular_close, market_session.IST) - regular_squareoff)
+        due[key] = max(opens, closes - lead)
+    return due
 
 
 def attributed_exit_size(*, attributed_quantity: int, requested_quantity: int) -> int:

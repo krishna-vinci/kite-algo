@@ -25,6 +25,7 @@ from backend.api.services.hosted_attempt import (
     assert_hosted_discretionary_mutation_allowed,
     assert_hosted_owner_policy_keys_untouched,
     assert_hosted_risk_update_within_mandate,
+    hosted_job_for_run,
     enforce_hosted_attempt_authority,
     enforce_hosted_read_authority,
 )
@@ -1246,19 +1247,19 @@ async def patch_worker_run_protection(request: Request, strategy_run_id: str, pa
     _assert_run_access(token, run)
     await enforce_hosted_attempt_authority(request, token, run)
     await require_active_worker_run_session(request, run)
-    # Phase 2: backend protection can disable or relax the platform's exit/stale
-    # protection, so for a hosted child it is a discretionary risk-surface
-    # mutation and goes through the governed request contract (or is refused by
-    # name). The platform's own protection runtime and stale-exit policy are
-    # unaffected: they never travel through a child token.
-    assert_hosted_discretionary_mutation_allowed(run, operation="protection:patch")
+    # Hosted interval jobs may replace the MIS price rules. The server's
+    # operational rules still come from the stored job policy.
+    runtime_state = dict(run.get("runtime_state") or {})
+    job = await hosted_job_for_run(request, run) if runtime_state.get("interval_protection") else None
+    interval = job is not None and bool((job.identity_json or {}).get("slot_expires_at"))
+    if not interval:
+        assert_hosted_discretionary_mutation_allowed(run, operation="protection:patch")
     assert_hosted_owner_policy_keys_untouched(
         run, payload.backend_protection, operation="protection:patch"
     )
     if run.get("status") in {"closed", "failed"}:
         raise HTTPException(status_code=409, detail="Closed strategy runs cannot be protection-edited")
 
-    runtime_state = dict(run.get("runtime_state") or {})
     previous_state = dict(runtime_state.get("backend_protection_state") or {})
     if previous_state.get("exit_submitted"):
         raise HTTPException(status_code=409, detail="Backend protection cannot be reset after a terminal protection exit")
@@ -1275,6 +1276,14 @@ async def patch_worker_run_protection(request: Request, strategy_run_id: str, pa
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if interval:
+        if (not protection.get("enabled") or protection.get("structure")
+                or not (protection.get("positions") or protection.get("basket"))
+                or any(position.get("product") != "MIS" for position in protection.get("positions", []))):
+            raise HTTPException(status_code=422, detail="Interval protection updates must protect the strategy's MIS positions")
+        # Only the price rules are editable by the slot. The server still
+        # owns the stale-worker policy and the exchange square-off clock.
+        protection["operations"] = (runtime_state.get("backend_protection") or {}).get("operations", {})
     next_generation = _to_int(previous_state.get("generation"), default=0) + 1
     protection = _next_backend_protection_for_patch(protection, runtime_state)
     runtime_state["backend_protection"] = protection
@@ -1283,9 +1292,9 @@ async def patch_worker_run_protection(request: Request, strategy_run_id: str, pa
         generation=next_generation,
         reason=payload.reason,
     )
-    if not payload.reset_trailing:
+    if interval or not payload.reset_trailing:
         next_state = _preserve_backend_trailing_state(next_state, previous_state)
-    next_state["reset_trailing"] = payload.reset_trailing
+    next_state["reset_trailing"] = payload.reset_trailing and not interval
     reset_event = _protection_reset_timeline_event(
         strategy_run_id=strategy_run_id,
         previous_state=previous_state,
@@ -1295,6 +1304,10 @@ async def patch_worker_run_protection(request: Request, strategy_run_id: str, pa
     previous_generation = _to_int(previous_state.get("generation"), default=0)
     if hasattr(_repo(request), "update_run_backend_protection_with_owner_policy"):
         def owner_policy_writer(db: Any) -> Optional[str]:
+            if interval:
+                if _worker_run_has_option_runs(db, strategy_run_id):
+                    raise HTTPException(status_code=409, detail="Use the option structure's protection policy")
+                return None
             return _sync_protection_owner_policy(
                 strategy_run_id, protection, db=db
             )
@@ -1314,6 +1327,8 @@ async def patch_worker_run_protection(request: Request, strategy_run_id: str, pa
             )
         except OptionProtectionOwnerRefusal as exc:
             _raise_owner_sync_failure(exc)
+        except HTTPException:
+            raise
         except Exception as exc:
             _raise_owner_sync_failure(exc)
         if result is None:

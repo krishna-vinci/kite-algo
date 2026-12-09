@@ -392,6 +392,14 @@ class OptionRunDiscoveryTests(_PgTestCase):
         assert len(snapshot["option_runs"]) == OPTION_RUN_LIMIT
         assert snapshot["coverage"] == "unknown"
 
+        _exec(sf, "UPDATE option_run_states SET status = 'exited' WHERE strategy_run_id <> 'opt-050'", {})
+        snapshot = _snapshot(sf, strategy_id=sid)
+        assert snapshot["option_runs_coverage"]["coverage"] == "known"
+        assert not snapshot["option_runs_coverage"]["truncated"]
+        assert len(snapshot["option_runs"]) == OPTION_RUN_LIMIT
+        assert any(row["option_run_id"] == "opt-050" and row["status"] == "entered"
+                   for row in snapshot["option_runs"])
+
     def test_a_run_whose_legs_contradict_the_frozen_edge_is_unknown(self):
         """A reachable run row whose legs are NOT the frozen legs of the bound
         plan is a mis-scoped read, not evidence about this strategy's book."""

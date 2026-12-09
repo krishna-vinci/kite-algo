@@ -597,6 +597,16 @@ class SqlAlchemyStrategyRepository:
             params_snapshot = service.validate_parameters(version.parameters_schema, params)
             if schedule_updated_at is not None:
                 self._check_interval_schedule(session, strategy, identity or {}, schedule_updated_at)
+                from backend.strategies import interval_protection
+
+                protection_owner = interval_protection.owner(
+                    session, strategy_id=strategy_id, owner_id=owner_id,
+                    account_scope=strategy.default_account_scope, execution_mode=execution_mode,
+                )
+                if protection_owner and interval_protection.has_exit(
+                    protection_owner["runtime_state_json"].get("backend_protection_state") or {}
+                ):
+                    raise StrategyFenceError("strategy protection exit is in flight")
                 if service.parse_capability_snapshot(version.capabilities_snapshot or {}).get("trade"):
                     from backend.strategies.continuation import ContinuationCollector, interval_paper_work_pending
                     from backend.strategies.settlement import ExecutionBarrier, enumerate_inflight_work
@@ -951,6 +961,18 @@ class SqlAlchemyStrategyRepository:
                     session.rollback()
                     return None
 
+            if outcome == "continuation" and expected_run_id and evidence.get("interval"):
+                from backend.strategies.interval_protection import has_exit
+
+                current = session.execute(text("""
+                    SELECT status, runtime_state_json FROM public.algo_worker_runs
+                    WHERE strategy_run_id = :run_id FOR UPDATE
+                """), {"run_id": expected_run_id}).mappings().first()
+                if current and current["status"] != "closed" and has_exit(
+                    current["runtime_state_json"].get("backend_protection_state") or {}
+                ):
+                    session.rollback()
+                    return None
 
             result = session.execute(
                 update(StrategyJob)
@@ -1258,6 +1280,14 @@ class SqlAlchemyStrategyRepository:
                     updated_at=_utcnow(),
                 )
             )
+            if (result.rowcount and job.execution_mode in ("paper", "live")
+                    and (job.identity_json or {}).get("slot_expires_at")
+                    and service.parse_capability_snapshot(job.capabilities_snapshot).get("trade")):
+                from backend.strategies.interval_protection import handoff
+
+                if not handoff(session, job, run_id):
+                    session.rollback()
+                    return False
             session.commit()
             return bool(result.rowcount)
         except Exception:

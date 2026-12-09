@@ -1928,16 +1928,34 @@ class LivePlanAdapter:
         from .live_sequence import LANE_OPTION_STRUCTURE, RULE_IMMEDIATE
 
         mis_entry = next((spec for spec in specs if mis_clock and spec.quantity and spec.increases_exposure), None)
+        check_mis_cutoff = None
 
-        def check_mis_cutoff() -> None:
+        if mis_entry is not None:
             from .mis_policy import entry_cutoff
 
             exchange = mis_entry.broker_exchange or mis_entry.exchange
-            cutoff = entry_cutoff(exchange, mis_clock())
-            if cutoff:
-                raise OrderNotSent(409, {"code": "MIS_ENTRY_CUTOFF_PASSED", "exchange": exchange, "cutoff": cutoff})
+            job_id = evaluation_authority.get("job_id")
 
-        if mis_entry is not None:
+            def interval_cutoff():
+                from .mis_squareoff import interval_squareoff_schedule, squareoff_schedule
+                from .models import StrategyJob
+
+                if not job_id:
+                    return None
+                with self.session_factory() as db:
+                    job = db.get(StrategyJob, job_id)
+                    if job is None or not (job.identity_json or {}).get("slot_expires_at"):
+                        return None
+                return interval_squareoff_schedule([exchange], mis_clock(), squareoff_schedule()).get(f"{exchange}:MIS")
+
+            due = await asyncio.to_thread(interval_cutoff)
+
+            def check_mis_cutoff() -> None:
+                now = mis_clock()
+                cutoff = entry_cutoff(exchange, now) if due is None else (due.strftime("%H:%M") if now >= due else None)
+                if cutoff:
+                    raise OrderNotSent(409, {"code": "MIS_ENTRY_CUTOFF_PASSED", "exchange": exchange, "cutoff": cutoff})
+
             try:
                 check_mis_cutoff()
             except OrderNotSent as exc:

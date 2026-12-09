@@ -415,6 +415,7 @@ def evaluate_backend_protection(
     heartbeat_age_sec: Optional[int],
     now: datetime,
     squareoff_schedule: Any,
+    keep_price_extrema: bool = False,
 ) -> Dict[str, Any]:
     current_state = dict(state or {})
     generation = current_state.get("generation")
@@ -488,11 +489,18 @@ def evaluate_backend_protection(
         if pct is None:
             errors.append(f"protected position {protected.primary_key} has no usable price")
             continue
-        pstate = dict(position_states.get(protected.primary_key) or {})
+        state_key = next(iter(_position_aliases(actual)), protected.primary_key) if keep_price_extrema else protected.primary_key
+        pstate = dict(position_states.get(state_key) or {})
         best_pct = max(_to_float(pstate.get("best_pnl_pct"), default=pct), pct)
+        if keep_price_extrema:
+            mark = _to_float(actual.get("last_price"))
+            best = _to_float(pstate.get("best_price"), default=mark) if pstate.get("side") == protected.side else mark
+            best = max(best, mark) if protected.side == "BUY" else min(best, mark)
+            best_pct = _position_pnl_pct({**actual, "last_price": best})
+            pstate.update(best_price=best, side=protected.side)
         pstate["best_pnl_pct"] = best_pct
         pstate["current_pnl_pct"] = pct
-        position_states[protected.primary_key] = pstate
+        position_states[state_key] = pstate
         if protected.stoploss_pct is not None and pct <= (-1.0 * abs(protected.stoploss_pct)):
             return _trigger(
                 "position_stoploss",

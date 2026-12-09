@@ -92,8 +92,9 @@ PENDING_REQUEST_STATUSES = (
     "dispatch_unresolved",
 )
 
-#: How many option runs one snapshot reports before it declares truncation.
+#: Limit on option runs that could still own work.
 OPTION_RUN_LIMIT = 50
+FINISHED_OPTION_RUN_STATES = frozenset({"exited", "settled"})
 
 
 def _leg_forms(leg: Mapping[str, Any]) -> tuple:
@@ -736,8 +737,6 @@ class OwnedWorkSnapshotService:
             return [], coverage
 
         option_run_ids = sorted(by_option_run)
-        truncated = len(option_run_ids) > OPTION_RUN_LIMIT
-        option_run_ids = option_run_ids[:OPTION_RUN_LIMIT]
         try:
             placeholders = ", ".join(f":id{index}" for index in range(len(option_run_ids)))
             params = {f"id{index}": value for index, value in enumerate(option_run_ids)}
@@ -745,9 +744,9 @@ class OwnedWorkSnapshotService:
                 session.execute(
                     text(
                         f"""
-                        SELECT strategy_run_id, strategy_name, product, status,
+                        SELECT strategy_run_id, product, status,
                                legs, completed_legs, failed_legs, pending_legs,
-                               orders, trades, metadata, updated_at
+                               orders, metadata
                         FROM public.option_run_states
                         WHERE strategy_run_id IN ({placeholders})
                         """
@@ -850,9 +849,18 @@ class OwnedWorkSnapshotService:
                 }
             )
 
-        # A TRUNCATED read is not a complete one: the hidden runs may include the
-        # only open position, so coverage stays unknown and the caller must refuse
-        # to guess rather than treat the returned set as everything it owns.
+        # Finished structures only use spare report space. Missing and
+        # mis-scoped rows above still make the read incomplete.
+        active, finished = [], []
+        for row in rows:
+            if row["status"].strip().lower() in FINISHED_OPTION_RUN_STATES and not row["protective_exit_unresolved"]:
+                finished.append(row)
+            else:
+                active.append(row)
+        truncated = len(active) > OPTION_RUN_LIMIT
+        if len(rows) > OPTION_RUN_LIMIT:
+            visible = {row["option_run_id"] for row in (active + finished)[:OPTION_RUN_LIMIT]}
+            rows = [row for row in rows if row["option_run_id"] in visible]
         incomplete = missing_state or mismatch or identity_mismatch or truncated
         coverage = {
             "coverage": "unknown" if incomplete else "known",

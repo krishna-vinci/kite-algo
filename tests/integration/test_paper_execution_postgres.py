@@ -1362,8 +1362,8 @@ def test_clean_interval_completion_does_not_look_like_a_stale_worker(interval_sc
     _exec(sf, "UPDATE algo_worker_runs SET last_heartbeat_at=:at WHERE strategy_run_id=:run", params)
     assert _heartbeat_age(run(worker.get_run(launch["run_id"]))["last_heartbeat_at"], start) == 300
 
-    # Supply the same held generic book the continuation must refuse. The
-    # protection query must still find its run, without reusing the token clock.
+    # A held generic book keeps the predecessor protecting it, without
+    # reusing the child's token clock.
     _, instrument = seed_catalog(sf)
     attribution = StrategyAttributionService(SqlAttributionStore(session_factory=sf))
     attribution.publish_now(account_id=ACCOUNT, strategy_id=schedule.strategy_id, execution_environment="paper")
@@ -1375,8 +1375,7 @@ def test_clean_interval_completion_does_not_look_like_a_stale_worker(interval_sc
                 CAST(:instrument AS uuid), :token, 'NSE', 'RELIANCE', 'MIS', 1, 1)
     """, {"account": ACCOUNT, "strategy": schedule.strategy_id, "instrument": instrument, "token": TOKEN})
     released = release(queued)
-    assert released["replacement_blocked"]
-    assert released["continuation"]["reason_code"] == "CONTINUATION_PROTECTION_OWNERSHIP_UNSUPPORTED"
+    assert not released["replacement_blocked"], released
     (protected,) = run(worker.list_protection_enabled_runs())
     assert protected["strategy_run_id"] == launch["run_id"]
     assert _heartbeat_age(protected["last_heartbeat_at"], start + timedelta(minutes=5)) is None
@@ -1564,3 +1563,207 @@ def test_ready_made_protection_closes_paper_shorts_first(disposable_db, paper_en
     assert run(attribution.open_positions(account_id=ACCOUNT, strategy_id=STRATEGY, execution_environment="paper")) == []
     assert run(runtime.evaluate_once()) == {"evaluated": 0, "triggered": 0, "errors": 0}
     assert exit_orders() == orders
+
+
+@pytest.mark.parametrize("scenario", [
+    "hold-through-three", "later-sell", "partial-sell", "trailing", "race", "stop-before-dispatch",
+    "squareoff", "failed-squareoff", "early-close", "worker-died", "add-and-replace",
+])
+def test_interval_mis_standing_protection(interval_schedule, disposable_db, paper_env, monkeypatch, scenario):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from backend.api.repositories.algo_worker_repo import SqlAlchemyAlgoWorkerRepository
+    from backend.api.routers import worker_protection
+    from backend.api.schemas.worker import WorkerProtectionPatchRequest
+    from backend.api.services import protection_runtime
+    from backend.strategies.execution_requests import ExecutionRequestService
+    from backend.strategies.plan_pipeline import PlanExecutionPipeline
+    from fastapi import FastAPI
+    from starlette.requests import Request
+
+    start, tick, _, prepare, release, job, repo, schedule, _ = interval_schedule
+    sf = disposable_db
+    generation, _ = seed_catalog(sf)
+    paper = _paper_service(sf)
+    worker = SqlAlchemyAlgoWorkerRepository(session_factory=sf)
+    app = FastAPI()
+    app.state.algo_worker_repository = worker
+    app.state.strategies_session_factory = sf
+    app.state.paper_runtime_service = paper
+    runtime_request = SimpleNamespace(app=app, headers={})
+    monkeypatch.setattr(worker_protection, "publish_event", AsyncMock())
+    monkeypatch.setattr(protection_runtime, "publish_event", AsyncMock())
+    monkeypatch.setattr(protection_runtime, "alert_owner_nowait", lambda **_: None)
+    if scenario in ("worker-died", "hold-through-three"):
+        _exec(sf, "UPDATE hosted_strategies SET stale_exit_policy='exit_on_worker_stale' WHERE id=:id",
+              {"id": schedule.strategy_id})
+    if scenario == "early-close":
+        start += timedelta(days=2, minutes=5)
+
+    admission = AdmissionService(sf, market_session_provider=lambda *_: {"open": True})
+    admission.upsert_policy(strategy_id=schedule.strategy_id, account_id=ACCOUNT, allocation_inr=15000, updated_by=OWNER)
+    pipeline = PlanExecutionPipeline(sf, admission_service=admission, paper_executor_factory=lambda: build_executor(sf, paper))
+    requests = ExecutionRequestService(sf, pipeline=pipeline)
+    store = ProposalStore(session_factory=sf)
+    clock = [start]
+
+    def runtime():
+        return protection_runtime.WorkerProtectionRuntime(
+            worker,
+            lambda row: protection_runtime.load_worker_run_pnl_for_protection(runtime_request, row),
+            lambda row, state: protection_runtime.submit_worker_protection_exit(runtime_request, row, state),
+            now_fn=lambda: clock[0], squareoff_schedule={"NSE:MIS": "15:20"},
+        )
+
+    def launch(offset):
+        clock[0] = start + timedelta(minutes=offset)
+        (key,) = tick(clock[0])["fired"]
+        queued = job(key)
+        config = prepare(queued)
+        active = repo.get_job_by_id(queued.id)
+        _exec(sf, "UPDATE algo_worker_runs SET last_heartbeat_at=:at WHERE strategy_run_id=:run",
+              {"at": clock[0], "run": active.run_id})
+        return active, config
+
+    def set_stop(config, **rules):
+        request = Request({"type": "http", "app": app, "headers": [
+            (b"authorization", ("Bearer " + config["worker_token"]).encode()),
+            (b"x-worker-session-nonce", config["session_nonce"].encode()),
+        ]})
+        payload = WorkerProtectionPatchRequest(backend_protection={
+            "enabled": True,
+            "positions": [{"instrument_token": TOKEN, "product": "MIS", "side": "BUY",
+                           "entry_price": PRICE, "quantity": 1, **rules}],
+        })
+        return run(worker_protection.patch_worker_run_protection(request, config["run_id"], payload))
+
+    def claim_trade(current, target, *, claim=True):
+        plan = store.submit(ProposalSubmission(
+            strategy_id=schedule.strategy_id, account_id=ACCOUNT, strategy_run_id=current.run_id,
+            evaluation_id=current.identity_json["evaluation_id"], evaluation_kind="scheduled_occurrence",
+            job_id=current.id, target_kind="single_instrument",
+            payload={"catalog_generation": generation, "instrument_token": TOKEN, "exchange": "NSE",
+                     "tradingsymbol": "RELIANCE", "product": "MIS", "target_quantity": target, "reference_price": PRICE},
+        ))
+        assert plan["status"] == "validated", plan
+        created = requests.create_for_job(job=current, plan_id=plan["plan"]["plan_id"],
+                                          idempotency_key="mis-decision", now=clock[0])["request"]
+        assert requests.approve(created["request_id"], owner_id=OWNER, strategy_id=schedule.strategy_id,
+                                actor=OWNER, now=clock[0])["approved"]
+        if claim:
+            (claimed,) = requests.claim_next(now=clock[0], paper_only=True)
+            return claimed
+        return created
+
+    async def dispatch(claimed):
+        return await requests.dispatch(claimed["request_id"], claim_id=claimed["dispatch_claim_id"], now=clock[0])
+
+    first, config = launch(0)
+    set_stop(config, **({"trailing_stoploss_pct": 5} if scenario == "trailing" else {"stoploss_pct": 5}))
+    quantity = 2 if scenario == "partial-sell" else 1
+    assert run(dispatch(claim_trade(first, quantity)))["status"] == "executed"
+    evaluator = runtime()
+    if scenario == "trailing":
+        paper.market_data_runtime.last_price = PRICE * 1.1
+    assert run(evaluator.evaluate_once()) == {"evaluated": 1, "triggered": 0, "errors": 0}
+    if scenario == "worker-died":
+        clock[0] += timedelta(minutes=1)
+        _exec(sf, "UPDATE algo_worker_runs SET last_heartbeat_at=:at WHERE strategy_run_id=:run",
+              {"at": clock[0] - timedelta(minutes=3), "run": first.run_id})
+    else:
+        assert not release(first)["replacement_blocked"]
+
+    if scenario in ("hold-through-three", "trailing"):
+        for offset in (5, 10):
+            current, config = launch(offset)
+            current_run = run(worker.get_run(current.run_id))
+            assert current_run["runtime_state"]["backend_protection"]["positions"][0]["instrument_token"] == TOKEN
+            if scenario == "trailing":
+                state = current_run["runtime_state"]["backend_protection_state"]
+                assert state["position_states"][f"token:{TOKEN}:MIS"]["best_price"] == pytest.approx(PRICE * 1.1)
+                set_stop(config, trailing_stoploss_pct=5)
+            assert not release(current)["replacement_blocked"]
+        evaluator = runtime()
+        clock[0] += timedelta(minutes=2)
+        assert run(evaluator.evaluate_once())["triggered"] == 0
+        clock[0] += timedelta(minutes=1)
+    elif scenario == "add-and-replace":
+        current, config = launch(5)
+        set_stop(config, stoploss_pct=8)
+        assert run(dispatch(claim_trade(current, 2)))["status"] == "executed"
+        assert not release(current)["replacement_blocked"]
+        current, _ = launch(10)
+        current_run = run(worker.get_run(current.run_id))
+        assert current_run["runtime_state"]["backend_protection"]["positions"][0]["stoploss_pct"] == 8
+        paper.market_data_runtime.last_price = PRICE * 0.94
+        assert run(evaluator.evaluate_once())["triggered"] == 0
+        assert not release(current)["replacement_blocked"]
+    elif scenario in ("later-sell", "partial-sell", "race"):
+        current, _ = launch(5)
+        claimed = claim_trade(current, 1 if scenario == "partial-sell" else 0)
+        if scenario == "race":
+            import asyncio
+
+            async def compete():
+                original = paper.place_order
+                sending, proceed = asyncio.Event(), asyncio.Event()
+
+                async def pause_sell(**kwargs):
+                    sending.set()
+                    await proceed.wait()
+                    return await original(**kwargs)
+
+                monkeypatch.setattr(paper, "place_order", pause_sell)
+                selling = asyncio.create_task(dispatch(claimed))
+                await asyncio.wait_for(sending.wait(), 3)
+                paper.market_data_runtime.last_price = PRICE * 0.9
+                try:
+                    outcome = await evaluator.evaluate_once()
+                    assert (outcome["triggered"], outcome["errors"]) == (0, 0)
+                finally:
+                    proceed.set()
+                    assert (await selling)["status"] == "executed"
+                assert (await evaluator.evaluate_once())["triggered"] == 1
+
+            run(compete())
+        else:
+            assert run(dispatch(claimed))["status"] == "executed"
+        assert not release(current)["replacement_blocked"]
+        if scenario == "later-sell":
+            assert run(worker.get_run(current.run_id))["status"] == "closed"
+            current, _ = launch(10)
+            assert not run(worker.get_run(current.run_id))["runtime_state"].get("backend_protection")
+            assert not release(current)["replacement_blocked"]
+    elif scenario == "stop-before-dispatch":
+        current, _ = launch(5)
+        created = claim_trade(current, 0, claim=False)
+        paper.market_data_runtime.last_price = PRICE * 0.9
+        assert run(evaluator.evaluate_once())["triggered"] == 1
+        assert requests.claim_next(now=clock[0], paper_only=True) == []
+        assert _scalar(sf, "SELECT status FROM hosted_execution_requests WHERE request_id=:id",
+                       {"id": created["request_id"]}) == "refused"
+    elif scenario == "failed-squareoff":
+        current, _ = launch(5)
+        assert not release(current, exit_code=7)["replacement_blocked"]
+    elif scenario == "squareoff":
+        current, _ = launch(350)
+        assert not release(current)["replacement_blocked"]
+
+    if scenario in ("squareoff", "failed-squareoff"):
+        clock[0] = start.replace(hour=15, minute=20)
+        evaluator = runtime()
+    elif scenario == "early-close":
+        clock[0] = start.replace(hour=9, minute=30)
+    elif scenario == "trailing":
+        paper.market_data_runtime.last_price = PRICE * 1.04
+    elif scenario != "worker-died":
+        paper.market_data_runtime.last_price = PRICE * 0.9
+    outcome = run(evaluator.evaluate_once())
+    assert outcome["errors"] == 0, outcome
+    assert outcome["triggered"] == (0 if scenario in ("later-sell", "race", "stop-before-dispatch") else 1), outcome
+    assert run(evaluator.evaluate_once())["triggered"] == 0
+    assert not run(paper.list_positions(ACCOUNT, only_open=True))
+    trades = _rows(sf, "SELECT transaction_type, quantity FROM paper_trades")
+    assert sum(qty if side == "buy" else -qty for side, qty in trades) == 0
+    assert len(trades) == (3 if scenario in ("partial-sell", "add-and-replace") else 2)

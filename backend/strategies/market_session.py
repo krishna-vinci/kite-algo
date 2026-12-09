@@ -234,12 +234,35 @@ def session_state(
 
     mcx_row = _mcx_row(today, mcx_day_reader) if key == "MCX" else None
     verified = mcx_row is not None
-    state = day_state(
-        key,
-        today,
-        trading_day_reader=reader,
-        mcx_day_reader=(lambda _d: mcx_row) if key == "MCX" else None,
-    )
+    imported_window = None
+    mcx_special = _mcx_special_window(mcx_row)
+    use_imported_hours = key in CALENDAR_BACKED_EXCHANGES and trading_day_reader is None
+    if use_imported_hours:
+        # Use the same verified clocks as scheduling for order admission. A
+        # calendar-backed Saturday may have a published special session.
+        try:
+            imported_window = verified_session_window(key, today)
+        except Exception:  # An unreadable calendar is closed.
+            state = "weekend" if today.weekday() >= 5 else "calendar_unavailable"
+        else:
+            state = "trading" if imported_window is not None else "holiday"
+    elif mcx_special is not None:
+        state = "trading"
+        imported_window = mcx_special
+    else:
+        state = day_state(
+            key,
+            today,
+            trading_day_reader=reader,
+            mcx_day_reader=(lambda _d: mcx_row) if key == "MCX" else None,
+        )
+
+    def next_open():
+        return _next_open_iso(
+            key, today, reader=reader, now_local=local, mcx_day_reader=mcx_day_reader,
+            use_imported_hours=use_imported_hours,
+        )
+
     if state in ("weekend", "holiday", "calendar_unavailable"):
         return _with_notes(
             key,
@@ -248,22 +271,12 @@ def session_state(
                 "open": False,
                 "reason": state,
                 "session_date": today.isoformat(),
-                "next_open": _next_open_iso(
-                    key,
-                    today,
-                    reader=reader,
-                    now_local=local,
-                    mcx_day_reader=mcx_day_reader,
-                ),
+                "next_open": None if state == "calendar_unavailable" else next_open(),
             },
             verified=verified,
         )
 
-    opens_at, closes_at = session_window(key, today)
-    if mcx_row is not None and str(mcx_row.get("session_type") or "").upper() == "SPECIAL":
-        if mcx_row.get("opens_at") and mcx_row.get("closes_at"):
-            opens_at = time.fromisoformat(str(mcx_row["opens_at"])[:5])
-            closes_at = time.fromisoformat(str(mcx_row["closes_at"])[:5])
+    opens_at, closes_at = imported_window or session_window(key, today)
     clock = local.time().replace(tzinfo=None)
     if clock < opens_at:
         return _with_notes(
@@ -273,13 +286,7 @@ def session_state(
                 "open": False,
                 "reason": "before_open",
                 "session_date": today.isoformat(),
-                "next_open": _next_open_iso(
-                    key,
-                    today,
-                    reader=reader,
-                    now_local=local,
-                    mcx_day_reader=mcx_day_reader,
-                ),
+                "next_open": next_open(),
             },
             verified=verified,
         )
@@ -291,13 +298,7 @@ def session_state(
                 "open": False,
                 "reason": "after_close",
                 "session_date": today.isoformat(),
-                "next_open": _next_open_iso(
-                    key,
-                    today,
-                    reader=reader,
-                    now_local=local,
-                    mcx_day_reader=mcx_day_reader,
-                ),
+                "next_open": next_open(),
             },
             verified=verified,
         )
@@ -341,21 +342,42 @@ def _next_open_iso(
     reader: TradingDayReader,
     now_local: datetime,
     mcx_day_reader: Optional[McxDayReader] = None,
+    use_imported_hours: bool = False,
 ) -> Optional[str]:
     """The ISO instant of the next opening bell at or after ``start_day``."""
     day = start_day
     opens_at = session_window(exchange)[0]
     for _ in range(NEXT_OPEN_LOOKAHEAD_DAYS):
-        state = day_state(
-            exchange, day, trading_day_reader=reader, mcx_day_reader=mcx_day_reader
-        )
-        if state == "calendar_unavailable":
-            return None
-        if state in ("trading", "not_gated"):
-            opening = datetime.combine(day, opens_at, tzinfo=IST)
+        if use_imported_hours:
+            try:
+                window = verified_session_window(exchange, day)
+            except Exception:
+                if day.weekday() < 5:
+                    return None
+                window = None
+            opening_time = window[0] if window else None
+        else:
+            row = _mcx_row(day, mcx_day_reader) if exchange == "MCX" else None
+            mcx_special = _mcx_special_window(row)
+            if mcx_special is not None:
+                opening_time = mcx_special[0]
+            else:
+                state = day_state(exchange, day, trading_day_reader=reader,
+                                  mcx_day_reader=(lambda _day: row) if exchange == "MCX" else None)
+                if state == "calendar_unavailable":
+                    return None
+                opening_time = opens_at if state in ("trading", "not_gated") else None
+        if opening_time is not None:
+            opening = datetime.combine(day, opening_time, tzinfo=IST)
             if opening > now_local:
                 return opening.isoformat()
         day += timedelta(days=1)
+    return None
+
+
+def _mcx_special_window(row):
+    if row and str(row.get("session_type") or "").upper() == "SPECIAL" and row.get("opens_at") and row.get("closes_at"):
+        return time.fromisoformat(str(row["opens_at"])), time.fromisoformat(str(row["closes_at"]))
     return None
 
 

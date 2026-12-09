@@ -58,6 +58,19 @@ def run_key(run: Mapping[str, Any]) -> str:
     return str(run.get("strategy_run_id") or "")
 
 
+def _interval_mis_run(run):
+    runtime = run.get("runtime_state") or {}
+    state = runtime.get("backend_protection_state") or {}
+    return (runtime.get("interval_protection") and not run.get("protection_owner")
+            and not (runtime.get("backend_protection") or {}).get("structure")
+            and (state.get("interval_exit") or not (state.get("exit_claim_id") or state.get("exit_submitted"))))
+
+
+def _price_extrema(state):
+    return {key: (leg.get("side"), leg.get("best_price"))
+            for key, leg in (state.get("position_states") or {}).items()}
+
+
 class WorkerProtectionRuntime:
     def __init__(
         self,
@@ -333,6 +346,8 @@ class WorkerProtectionRuntime:
 
     async def _evaluate_run(self, run: Dict[str, Any]) -> bool:
         runtime_state = dict(run.get("runtime_state") or {})
+        if _interval_mis_run(run):
+            return await self._evaluate_interval_mis(run, runtime_state)
         config = validate_backend_protection_payload(runtime_state.get("backend_protection"), live=str(run.get("execution_mode") or "").lower() == "live")
         state = dict(runtime_state.get("backend_protection_state") or {})
         self._last_evaluated_states[run_key(run)] = dict(state)
@@ -644,6 +659,67 @@ class WorkerProtectionRuntime:
         if persisted_non_trigger is not None:
             await self._publish_timeline_rows(persisted_non_trigger.get("timeline_events") or [])
         return did_trigger
+
+    async def _evaluate_interval_mis(self, run, runtime_state):
+        from backend.strategies.mis_squareoff import interval_squareoff_schedule
+
+        state = dict(runtime_state.get("backend_protection_state") or {})
+        self._last_evaluated_states[run_key(run)] = state
+        now = self.now_fn()
+        if not state.get("exit_claim_id"):
+            positions = (await self.pnl_loader(run)).get("legs") or []
+            if not positions:
+                return False
+            raw = dict(runtime_state.get("backend_protection") or {})
+            operations = {**(raw.get("operations") or {}), "mis_squareoff_buffer_sec": 0}
+            config = validate_backend_protection_payload({**raw, "enabled": True, "operations": operations})
+            next_state = evaluate_backend_protection(
+                config, state=state, positions=positions, now=now,
+                keep_price_extrema=True,
+                heartbeat_age_sec=_heartbeat_age(run.get("last_heartbeat_at") or run.get("worker_session_claimed_at"), now),
+                squareoff_schedule=await asyncio.to_thread(
+                    interval_squareoff_schedule, [leg["exchange"] for leg in positions], now, self.squareoff_schedule,
+                ),
+            )
+            if next_state.get("status") != "triggered":
+                await self._persist_state(
+                    run, runtime_state, state, next_state, expected_generation=state.get("generation") or 0,
+                    expected_exit_claim_id="", expected_triggered_rule=state.get("triggered_rule") or "",
+                )
+                return False
+            claim_id = str(uuid.uuid4())
+            claimed = {
+                **next_state, "interval_exit": True, "exit_claim_id": claim_id,
+                "exit_claimed_at": now.isoformat(), "exit_idempotency_key": claim_id,
+            }
+            persisted = await self._persist_state(
+                run, runtime_state, state, claimed, expected_generation=state.get("generation") or 0,
+                expected_exit_claim_id="", expected_triggered_rule=state.get("triggered_rule") or "",
+            )
+            if persisted is None:
+                return False
+            await self._publish_timeline_rows(persisted.get("timeline_events") or [])
+            state = claimed
+            alert_owner_nowait(
+                key=f"protection-trigger:{run_key(run)}:{state.get('generation')}",
+                title="Protection triggered",
+                message=f"An MIS exit was claimed for {state['triggered_rule']}.",
+                tags=["warning"],
+            )
+
+        # The persistent claim fences new slots. Retrying the same claim is
+        # safe through the paper plan trail or the live reduction operation.
+        result = await self.exit_submitter(run, state)
+        if result.get("status") != "closed":
+            return False
+        closed = await self._persist_state(
+            run, runtime_state, state, {**state, "exit_submitted": True, "exit_result": result},
+            expected_exit_claim_id=state["exit_claim_id"],
+        )
+        self._last_evaluated_states.pop(run_key(run), None)
+        if closed is not None:
+            await self._publish_timeline_rows(closed.get("timeline_events") or [])
+        return closed is not None
 
     async def _reconcile_unresolved_exit(
         self, run: Dict[str, Any], state: Dict[str, Any]
@@ -1235,6 +1311,11 @@ class WorkerProtectionRuntime:
         last_persist = self._last_persist.get(strategy_run_id)
         if (
             not timeline_events
+            and not (
+                runtime_state.get("interval_protection")
+                and (_price_extrema(previous_protection_state) != _price_extrema(protection_state)
+                     or previous_protection_state.get("best_basket_pnl_pct") != protection_state.get("best_basket_pnl_pct"))
+            )
             and last_persist is not None
             and significant == last_persist[1]
             and (now - last_persist[0]).total_seconds()
@@ -1482,12 +1563,20 @@ async def _unused_exit() -> Dict[str, Any]:
 
 
 async def load_worker_run_pnl_for_protection(request: Any, run: Dict[str, Any]) -> Dict[str, Any]:
+    if _interval_mis_run(run):
+        from backend.api.services.interval_protection import load_interval_pnl
+
+        return await load_interval_pnl(request, run)
     from backend.api.routers.worker_protection import _build_worker_run_pnl_snapshot
 
     return await _build_worker_run_pnl_snapshot(request, run)
 
 
 async def submit_worker_protection_exit(request: Any, run: Dict[str, Any], state: Dict[str, Any]) -> Dict[str, Any]:
+    if state.get("interval_exit"):
+        from backend.api.services.interval_protection import submit_interval_exit
+
+        return await submit_interval_exit(request, run, state)
     from backend.api.services.control_plane import exit_control_strategy
     from backend.strategies import journal_bridge
 

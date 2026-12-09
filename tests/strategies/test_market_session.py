@@ -55,6 +55,20 @@ def test_a_weekend_is_closed_without_reading_the_calendar():
     assert state["reason"] == "weekend"
 
 
+def test_admission_uses_verified_special_hours_on_saturday(monkeypatch):
+    def calendar(_source, day):
+        if day != date(2026, 10, 10):
+            raise CalendarUnavailable("CALENDAR_UNAVAILABLE")
+        return [{"session_type": "SPECIAL", "opens_at": "10:15", "closes_at": "11:30"}]
+
+    monkeypatch.setattr(market_session_module, "_calendar_days", calendar)
+    before = session_state("NSE", _utc(2026, 10, 10, 4, 30))
+    assert before["reason"] == "before_open"
+    assert before["next_open"] == "2026-10-10T10:15:00+05:30"
+    assert session_state("NSE", _utc(2026, 10, 10, 4, 45))["open"]
+    assert session_state("NSE", _utc(2026, 10, 10, 6, 0))["reason"] == "after_close"
+
+
 def test_a_holiday_is_closed_before_the_open():
     def reader(_exchange, day):
         return day != date(2026, 10, 14)
