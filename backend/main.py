@@ -13,6 +13,7 @@ from backend.app.database import SessionLocal
 from backend.app.middleware import setup_middleware
 
 from backend.api.routers import ALL_ROUTERS
+from backend.broker_api.mutual_funds.kite_mutual_funds import router as kite_mutual_funds_router
 from backend.options.api.market_router import router as options_market_router
 
 load_dotenv()  # Load environment variables from .env file
@@ -70,6 +71,7 @@ setup_middleware(app)
 for router, prefix in ALL_ROUTERS:
     app.include_router(router, prefix=prefix)
 
+app.include_router(kite_mutual_funds_router, prefix="/api")
 app.include_router(options_market_router)
 
 logger = logging.getLogger(__name__)
