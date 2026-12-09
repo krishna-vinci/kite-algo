@@ -63,6 +63,9 @@ services:
       MARKET_RUNTIME_HTTP_ADDR: :8780
       MARKET_RUNTIME_HTTP_URL: http://market-runtime:8780
       MARKET_RUNTIME_ENABLED: "true"
+      # A soft heap limit and a quicker collector keep memory near the live catalog size.
+      GOMEMLIMIT: 160MiB
+      GOGC: "50"
     ports:
       - "127.0.0.1:18780:8780"
     depends_on:
