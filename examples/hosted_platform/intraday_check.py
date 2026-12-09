@@ -46,9 +46,12 @@ def main(ctx):
         return 0
 
     coordinate = f"NSE:{symbol}"
-    instrument = dict(ctx.client.resolve_ticker(coordinate).get("instrument") or {})
-    rows = (ctx.client.get_quotes([coordinate], mode="quote") or {}).get("quotes") or []
-    price = next((row.get("last_price") or row.get("ltp") for row in rows), None)
+    resolved = ctx.client.resolve_ticker(coordinate)
+    instrument = dict(resolved.get("instrument") or resolved)
+    quotes = ctx.client.get_quotes([coordinate], mode="quote") or {}
+    rows = quotes.get("quotes") or quotes.get("data") or []
+    price = next((row.get("last_price") or row.get("ltp") for row in rows
+                  if str(row.get("tradingsymbol") or row.get("symbol") or "").split(":")[-1].upper() == symbol), None)
     if str(instrument.get("tradingsymbol") or "").upper() != symbol or not price:
         say("no order: the instrument or its price is unavailable")
         return 0
