@@ -595,10 +595,13 @@ def capacity_held(
             select(StrategyPlan.plan_id, StrategyPlan.resolved_plan)
             .where(StrategyPlan.plan_id.in_(candidates))
         )
+        # Cash-equity buys, delivery or intraday, publish their fills before the
+        # reservation is consumed. Without this, an intraday holding was charged
+        # twice until the next publication (live, 9 Dec 2026).
         cnc_plans = {
             plan_id: resolved for plan_id, resolved in plans
             if (resolved or {}).get("legs")
-            and all(leg.get("product") == "CNC" for leg in resolved["legs"])
+            and all(leg.get("product") in ("CNC", "MIS") for leg in resolved["legs"])
         }
         if cnc_plans:
             fills = _published_reservation_fills(

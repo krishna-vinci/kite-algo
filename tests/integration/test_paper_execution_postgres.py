@@ -678,8 +678,9 @@ def test_settled_assessment_goes_stale_when_new_work_appears(disposable_db, pape
     assert latest["stale"] is True
 
 
+@pytest.mark.parametrize("product", ["CNC", "MIS"])
 @pytest.mark.parametrize("first_fill", [10, 5], ids=["settled", "partial"])
-def test_invested_cnc_intent_bundle_can_rebalance(disposable_db, paper_env, monkeypatch, first_fill):
+def test_invested_cnc_intent_bundle_can_rebalance(disposable_db, paper_env, monkeypatch, first_fill, product):
     from backend.strategies.plan_pipeline import PlanExecutionPipeline
 
     sf = disposable_db
@@ -697,7 +698,7 @@ def test_invested_cnc_intent_bundle_can_rebalance(disposable_db, paper_env, monk
             sf, evaluation_id=str(uuid.uuid4()), target_kind="intent_bundle",
             legs=[{
                 "instrument_token": TOKEN, "exchange": "NSE", "tradingsymbol": "RELIANCE",
-                "product": "CNC", "target_quantity": quantity, "reference_price": PRICE,
+                "product": product, "target_quantity": quantity, "reference_price": PRICE,
             }],
         )
         return result["plan"]
