@@ -2097,7 +2097,8 @@ async def test_cnc_sell_checks_kite_at_handoff(
     with factory() as db:
         claim = db.execute(text("SELECT state FROM kite_write_claims WHERE account_id = :account"),
                            {"account": fixture.account_id}).scalar_one()
-    assert read_holdings.call_count == 1
+    # A sell that passes the ownership check is also checked for a split or bonus.
+    assert read_holdings.call_count == (2 if sent else 1)
     executor._quote_reader.assert_not_called()
     margin.assert_not_called()
     if sent:

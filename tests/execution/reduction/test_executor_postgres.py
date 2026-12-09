@@ -2295,12 +2295,13 @@ async def test_position_conversion_partial_and_full(conversion_case, quantity):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", ["lost_success", "lost_failure", "refused", "low_cash", "different_trades", "manual_shares"])
+@pytest.mark.parametrize("scenario", ["lost_success", "lost_failure", "not_applied", "refused", "low_cash", "different_trades", "manual_shares"])
 async def test_position_conversion_outcomes(conversion_case, monkeypatch, scenario):
     from kiteconnect.exceptions import InputException
 
     from backend.broker_api.orders.writer import OrderNotSent
     from backend.strategies.conversion import ConversionResolution, PositionConversion, alert_owner_nowait
+    from backend.strategies.conversion import pending as conversion_pending
 
     case = conversion_case
     apply = case.kite.convert_position
@@ -2311,7 +2312,7 @@ async def test_position_conversion_outcomes(conversion_case, monkeypatch, scenar
         calls += 1
         if scenario == "refused":
             raise InputException("Kite refused", code=400)
-        if scenario != "lost_failure":
+        if scenario not in ("lost_failure", "not_applied"):
             apply(**params)
         if scenario == "different_trades":
             case.kite.trade_rows.append(dict(case.kite.trade_rows[0], trade_id="new"))
@@ -2341,6 +2342,14 @@ async def test_position_conversion_outcomes(conversion_case, monkeypatch, scenar
             converted=False, evidence="Kite support confirmed no position conversion."
         ))
         assert result["status"] == "refused" and calls == 1
+    if scenario == "not_applied":
+        # Unchanged positions after the wait free the shares, so their stop works again.
+        monkeypatch.setattr("backend.strategies.conversion.NOT_APPLIED_AFTER", timedelta(0))
+        restarted.recover_pending(ACCOUNT)
+        result = await restarted.convert(case.scope, case.request())
+        assert (result["status"], result["reason"], calls) == ("refused", "CONVERSION_NOT_APPLIED", 1)
+        with case.context.factory() as db:
+            assert not conversion_pending(db, ACCOUNT)
 
 
 @pytest.mark.asyncio
