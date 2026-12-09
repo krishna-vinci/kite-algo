@@ -108,7 +108,7 @@ it("merges today's runs and orders, newest first", () => {
   expect(items.map((item) => item.text)).toEqual(["Bought 3 NIFTYBEES at ₹297.33", "Done: holding 0"]);
 });
 
-test("a strategy that repeats itself every few minutes is listed once", () => {
+it("a strategy that repeats itself every few minutes is listed once", () => {
   const run = { ...strategyOverview().last_run!, strategy_name: "Every 5 minutes" };
   const at = (minutes: number) => new Date(Date.parse(run.started_at as string) - minutes * 60_000).toISOString();
   const { items } = buildActivity({
