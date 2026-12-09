@@ -2045,11 +2045,10 @@ class ExecutorBundleTests(ExecutorTestCase, unittest.IsolatedAsyncioTestCase):
 class ExecutorDerivativeLaneTests(ExecutorTestCase, unittest.IsolatedAsyncioTestCase):
     """The futures and option-structure lanes reach the PRODUCTION executor.
 
-    ``PaperPlanExecutor.execute`` is what the owner's HTTP route
-    (``POST /strategies/{id}/plans/{plan_id}/execute``) runs, so a walkthrough
-    here is the production dispatch path rather than a helper call: the plan is
-    the frozen artifact P3 persists and the executor is the engine the route
-    builds.
+    ``PaperPlanExecutor.execute`` is what the governed request dispatcher runs,
+    so a walkthrough here is the production execution path rather than a helper
+    call: the plan is the frozen artifact P3 persists and the executor is the
+    engine the dispatcher builds.
     """
 
     async def test_a_target_futures_plan_executes_on_the_pinned_lot(self):

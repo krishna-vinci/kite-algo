@@ -189,11 +189,11 @@ def _flatten_option_exit_runner(
 
 
 def _reduction_pipeline(request: Request, session_factory: Any) -> Any:
-    """The governed execute route's own paper pipeline (``admit`` / ``execute``).
+    """The governed request dispatcher's own pipeline (``admit`` / ``execute``).
 
-    Flatten closes a non-option book through the SAME pipeline the operator
-    ``/plans/{plan_id}/execute`` route uses - one admission decision and one
-    executor, not a liquidation lane invented here.
+    Flatten closes a non-option book through the SAME pipeline the execution
+    request dispatcher uses - one admission decision and one executor, not a
+    liquidation lane invented here.
     """
     injected = getattr(_app_state(request), "owner_action_reduction_pipeline", None)
     if injected is not None:

@@ -1,10 +1,10 @@
-"""Options entry -> exit through the PRODUCTION HTTP route on PostgreSQL.
+"""Options entry -> exit through the governed execution-request path on PostgreSQL.
 
-The whole point of this suite: the option-run edge is proved on the real route
-(``POST /api/strategies/{id}/plans/{plan_id}/execute``) with the REAL durable
-option store and the REAL paper repository, so "component tests are green" is not
-standing in for the production path. It also covers partial-then-full exit
-gating and the once-ever replay rule.
+The whole point of this suite: the option-run edge is proved through the request
+create + owner decision + dispatcher path with the REAL durable option store and
+the REAL paper repository, so "component tests are green" is not standing in for
+the production path. It also covers partial-then-full exit gating and the
+once-ever replay rule.
 
 Disposable database on the local test server (port 15433) only.
 """
@@ -14,11 +14,16 @@ from __future__ import annotations
 import json
 import os
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from unittest.mock import patch
 
 import pytest
+
+from tests.support.execution_requests import (
+    execute_plan_request_for_app,
+    execution_service_for_app,
+)
 
 PG_ADMIN = os.environ.get("RECONCILIATION_PG_ADMIN") or os.environ.get(
     "ACCEPTANCE_ADMIN_DSN", "postgresql://postgres:testonly@127.0.0.1:15433/postgres"
@@ -177,6 +182,54 @@ class _Env:
                 {"run": self.run_id, "account": ACCOUNT},
             )
             session.commit()
+        version = repo.create_version(
+            strategy_id=self.strategy_id,
+            source="inline",
+            source_sha256="b" * 64,
+            parameters_schema={"type": "object"},
+            capabilities_snapshot={
+                "schema_version": 2,
+                "capabilities": {"trade": True, "notify": False, "data": True},
+            },
+            created_by=OWNER,
+        )
+        job = repo.create_job(
+            strategy_id=self.strategy_id,
+            version_id=version.id,
+            owner_id=OWNER,
+            job_kind="finite",
+            execution_mode="paper",
+            params={},
+        )
+        repo.claim_job(
+            job.id,
+            lease_owner="options-test",
+            expected_lease_epoch=0,
+            expected_attempt=1,
+            lease_until=datetime.now(timezone.utc) + timedelta(hours=1),
+        )
+        repo.reserve_child_token(
+            job.id,
+            lease_owner="options-test",
+            expected_lease_epoch=1,
+            expected_attempt=1,
+            token_id="tok-entry",
+        )
+        repo.record_child_run(
+            job.id,
+            lease_owner="options-test",
+            expected_lease_epoch=1,
+            expected_attempt=1,
+            token_id="tok-entry",
+            run_id=self.run_id,
+        )
+        repo.mark_running_and_handoff(
+            job.id,
+            lease_owner="options-test",
+            expected_lease_epoch=1,
+            expected_attempt=1,
+            run_id=self.run_id,
+        )
         SqlAttributionStore(session_factory=factory).bind_run(
             strategy_run_id=self.run_id,
             strategy_id=self.strategy_id,
@@ -194,8 +247,6 @@ class _Env:
         )
         # The entry increases exposure, so the production path requires an
         # admission policy and an ACTIVE paper reservation for that exact plan.
-        from datetime import timedelta
-
         from backend.strategies.admission import AdmissionService
         from backend.strategies.reservations import ClaimRequest, ReservationLedger
 
@@ -370,11 +421,14 @@ def _rows(factory, sql, params=None):
 
 
 async def _execute(client, strategy_id: str, plan_id: str):
-    return await client.post(f"/api/strategies/{strategy_id}/plans/{plan_id}/execute")
+    app = client._transport.app
+    return await execute_plan_request_for_app(
+        app, app.state.strategies_session_factory, plan_id
+    )
 
 
 @pytest.mark.asyncio
-async def test_options_entry_then_exit_through_the_production_route(pg, monkeypatch):
+async def test_options_entry_then_exit_through_execution_requests(pg, monkeypatch):
     factory = pg["factory"]
     env = _Env(factory)
     client = _client(factory, monkeypatch)
@@ -438,9 +492,17 @@ async def test_options_entry_then_exit_through_the_production_route(pg, monkeypa
     assert trail_ids == run_ids
 
     # Replay: the same plan executes once, ever, and creates no second run.
-    replay = await _execute(client, env.strategy_id, env.entry_plan_id)
-    assert replay.status_code == 409
-    assert replay.json()["detail"]["rejection_reason"] == "PLAN_ALREADY_EXECUTED"
+    # The request path now refuses the option ENTRY at admission because its run
+    # has already advanced, so this once-ever assertion calls the underlying
+    # execution service directly to preserve the refusal it is testing.
+    from backend.strategies.plan_pipeline import PipelineRefusal
+
+    service = execution_service_for_app(
+        client._transport.app, client._transport.app.state.strategies_session_factory
+    )
+    with pytest.raises(PipelineRefusal) as replay_refusal:
+        await service.pipeline.execute(env.plan_view(env.entry_plan_id), actor=OWNER)
+    assert replay_refusal.value.reason_code == "PLAN_ALREADY_EXECUTED"
     binds = _rows(
         factory,
         "SELECT COUNT(*) AS n FROM public.strategy_plan_option_runs WHERE strategy_id = :sid",

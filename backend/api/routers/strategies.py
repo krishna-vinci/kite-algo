@@ -37,7 +37,6 @@ from pydantic import ValidationError
 from backend.strategies.proposals import plan_invalidation_state
 from backend.api.schemas.proposals import (
     ExecutionEventRow,
-    ExecutionResponse,
     ExecutionTrailResponse,
     PlanResponse,
     ProposalJournalRow,
@@ -54,9 +53,6 @@ from backend.api.schemas.strategies import (
     AdjustmentCreateRequest,
     AdjustmentLineResponse,
     AdjustmentResponse,
-    ApprovalListResponse,
-    ApprovalRequestModel,
-    ApprovalResponse,
     AuthorizationModeRequest,
     AuthorizationModeResponse,
     AuthorizationStatusResponse,
@@ -68,8 +64,6 @@ from backend.api.schemas.strategies import (
     ExecutionRequestDecisionResponse,
     ExecutionRequestListResponse,
     ExecutionRequestRow,
-    ReservationListResponse,
-    ReservationResponse,
     OptionSettlementEvidenceRow,
     OptionSettlementResponse,
     OptionRunRepairActionRequest,
@@ -940,7 +934,7 @@ def _proposal_store(request: Request, session_factory: Any):
 
 
 # ---------------------------------------------------------------------------
-# Admission, reservations and approvals (G9+G10+G6) — owner surfaces
+# Admission preview and the shared pipeline's collaborator wiring
 # ---------------------------------------------------------------------------
 
 
@@ -1084,8 +1078,8 @@ async def preview_admission(
 ):
     """Preview the admission verdict. **A preview is not a reservation.**
 
-    Nothing is written: the owner sees exactly what admission would decide, and
-    the capacity claim only happens through ``/reserve``.
+    Nothing is written: the owner sees exactly what admission would decide. The
+    capacity claim happens only when the request dispatcher runs the plan.
     """
     enforce_same_origin(request)
     plan = _plan_or_404(_proposal_store(request, session_factory), owner=owner, repo=repo,
@@ -1094,48 +1088,16 @@ async def preview_admission(
     # binding: a request parameter can no longer name a different environment.
     # An explicit disagreeing value is refused rather than ignored.
     environment = _derived_environment(
-        session_factory, plan, requested=execution_environment, surface="plan_reserve",
+        session_factory, plan, requested=execution_environment, surface="plan_admission",
         plan_id=plan_id,
     )
     # A preview is still a decision: an option ENTRY the strategy's own durable
-    # work blocks refuses BY NAME here (409), exactly as it would at reserve.
+    # work blocks refuses BY NAME here (409), exactly as it would at dispatch.
     try:
         return AdmissionVerdictResponse(**_plan_pipeline(request, session_factory).admit(
             plan, environment=environment
         ))
     except PipelineRefusal as exc:
-        raise HTTPException(status_code=409, detail=exc.as_detail()) from exc
-
-
-@router.post("/{strategy_id}/plans/{plan_id}/reserve", response_model=ReservationResponse)
-async def reserve_plan(
-    strategy_id: str,
-    plan_id: str,
-    request: Request,
-    execution_environment: Optional[str] = None,
-    owner: str = Depends(require_strategy_owner),
-    repo: SqlAlchemyStrategyRepository = Depends(_repository),
-    session_factory: Any = Depends(_strategies_db),
-):
-    """Admit and claim capacity in one transaction; first claim wins."""
-    from backend.strategies.reservations import ReservationError
-
-    enforce_same_origin(request)
-    plan = _plan_or_404(_proposal_store(request, session_factory), owner=owner, repo=repo,
-                        strategy_id=strategy_id, plan_id=plan_id)
-    environment = _derived_environment(
-        session_factory, plan, requested=execution_environment, surface="plan_reserve",
-        plan_id=plan_id,
-    )
-    try:
-        return ReservationResponse(
-            **_plan_pipeline(request, session_factory).reserve(
-                plan, environment=environment, actor=owner
-            )
-        )
-    except PipelineRefusal as exc:
-        raise HTTPException(status_code=409, detail=exc.as_detail()) from exc
-    except ReservationError as exc:
         raise HTTPException(status_code=409, detail=exc.as_detail()) from exc
 
 
@@ -1654,104 +1616,6 @@ async def list_squareoffs(
     )
 
 
-@router.get("/{strategy_id}/reservations", response_model=ReservationListResponse)
-async def list_reservations(
-    strategy_id: str,
-    owner: str = Depends(require_strategy_owner),
-    repo: SqlAlchemyStrategyRepository = Depends(_repository),
-    session_factory: Any = Depends(_strategies_db),
-):
-    _owned_strategy(repo, owner, strategy_id)
-    rows = _reservation_ledger(session_factory).list_for_strategy(strategy_id=strategy_id)
-    return ReservationListResponse(reservations=[ReservationResponse(**row) for row in rows])
-
-
-@router.post("/{strategy_id}/plans/{plan_id}/approval", response_model=ApprovalResponse)
-async def approve_plan(
-    strategy_id: str,
-    plan_id: str,
-    request: Request,
-    payload: ApprovalRequestModel,
-    execution_environment: Optional[str] = None,
-    owner: str = Depends(require_strategy_owner),
-    repo: SqlAlchemyStrategyRepository = Depends(_repository),
-    session_factory: Any = Depends(_strategies_db),
-):
-    """Record the owner's authorisation, bound to every structural pin."""
-    from backend.strategies.approvals import ApprovalError
-
-    enforce_same_origin(request)
-    plan = _plan_or_404(_proposal_store(request, session_factory), owner=owner, repo=repo,
-                        strategy_id=strategy_id, plan_id=plan_id)
-    environment = _derived_environment(
-        session_factory,
-        plan,
-        requested=execution_environment,
-        surface="plan_approval",
-        plan_id=plan_id,
-    )
-    try:
-        approval = _plan_pipeline(request, session_factory).approve(
-            plan,
-            actor=owner,
-            reservation_id=payload.reservation_id,
-            environment=environment,
-            actor_kind="manual",
-            validity_seconds=payload.validity_seconds,
-        )
-    except ApprovalError as exc:
-        status = 403 if exc.reason_code == "APPROVAL_ACTOR_NOT_OWNER" else 409
-        raise HTTPException(status_code=status, detail=exc.as_detail()) from exc
-    except PipelineRefusal as exc:
-        raise HTTPException(status_code=409, detail=exc.as_detail()) from exc
-    if approval is None:
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "rejection_reason": "APPROVAL_NOT_REQUIRED",
-                "plan_id": plan_id,
-                "environment": environment,
-                "message": (
-                    "paper and dry-run plans are exempt from the low-level approval row; "
-                    "an approval-based paper request waits for its owner decision instead"
-                ),
-            },
-        )
-    return ApprovalResponse(
-        **approval,
-        structural_validity=_approval_service(session_factory).structural_validity(plan, approval),
-    )
-
-
-@router.post("/{strategy_id}/plans/{plan_id}/approval/revoke", response_model=ApprovalResponse)
-async def revoke_plan_approval(
-    strategy_id: str,
-    plan_id: str,
-    request: Request,
-    owner: str = Depends(require_strategy_owner),
-    repo: SqlAlchemyStrategyRepository = Depends(_repository),
-    session_factory: Any = Depends(_strategies_db),
-):
-    """Revoke the plan's active approval. Owner-only, and terminal."""
-    from backend.strategies.approvals import ApprovalError
-
-    enforce_same_origin(request)
-    plan = _plan_or_404(_proposal_store(request, session_factory), owner=owner, repo=repo,
-                        strategy_id=strategy_id, plan_id=plan_id)
-    service = _approval_service(session_factory)
-    active = service.active_for_plan(plan_id)
-    if active is None:
-        raise HTTPException(status_code=404, detail="No active approval for this plan")
-    try:
-        revoked = service.revoke(active["approval_id"], actor_id=owner)
-    except ApprovalError as exc:
-        status = 403 if exc.reason_code == "APPROVAL_ACTOR_NOT_OWNER" else 409
-        raise HTTPException(status_code=status, detail=exc.as_detail()) from exc
-    return ApprovalResponse(
-        **revoked, structural_validity=service.structural_validity(plan, revoked)
-    )
-
-
 # ---------------------------------------------------------------------------
 # Governed execution authorization (Phase 2)
 #
@@ -2025,35 +1889,6 @@ async def reject_execution_request(
     )
 
 
-@router.get("/{strategy_id}/approvals", response_model=ApprovalListResponse)
-async def list_approvals(
-    strategy_id: str,
-    request: Request,
-    owner: str = Depends(require_strategy_owner),
-    repo: SqlAlchemyStrategyRepository = Depends(_repository),
-    session_factory: Any = Depends(_strategies_db),
-):
-    """Approval history with **derived** structural validity per row.
-
-    Approvals are never rewritten, so what changed is the answer to "does this
-    still hold" — computed on read against the current pins.
-    """
-    _owned_strategy(repo, owner, strategy_id)
-    service = _approval_service(session_factory)
-    store = _proposal_store(request, session_factory)
-    rows = service.list_for_strategy(strategy_id=strategy_id)
-    out = []
-    for row in rows:
-        plan = store.get_plan(str(row["plan_id"]))
-        validity = (
-            service.structural_validity(plan, row)
-            if plan is not None
-            else {"valid": False, "mismatched_pins": ["PLAN_NOT_FOUND"], "detail": {}}
-        )
-        out.append(ApprovalResponse(**row, structural_validity=validity))
-    return ApprovalListResponse(approvals=out)
-
-
 @router.get("/{strategy_id}/proposals", response_model=ProposalListResponse)
 async def list_strategy_proposals(
     strategy_id: str,
@@ -2221,11 +2056,10 @@ def _derived_environment(
 ) -> str:
     """The environment for this plan, derived; an explicit disagreement is refused.
 
-    Phase 2 closed a real weakness here: ``/reserve`` used to take its
-    environment from a query parameter, so a paper plan could be reserved in the
-    ``live`` environment. Now the persisted binding decides, the deployment gate
-    is applied to the DERIVED environment, and a caller that explicitly names a
-    different one gets ``PLAN_ENVIRONMENT_MISMATCH`` instead of a silent switch.
+    The admission preview may name an environment for compatibility, but the
+    persisted binding decides. The deployment gate is applied to the DERIVED
+    environment, and a caller that explicitly names a different one gets
+    ``PLAN_ENVIRONMENT_MISMATCH`` instead of a silent switch.
     """
     environment = _plan_environment(session_factory, plan)
     if environment not in ("paper", "dry_run", "live"):
@@ -2254,33 +2088,6 @@ def _derived_environment(
         )
     _refuse_live_when_disabled(environment, surface=surface, plan_id=str(plan_id))
     return environment
-
-
-@router.post("/{strategy_id}/plans/{plan_id}/execute", response_model=ExecutionResponse)
-async def execute_plan(
-    strategy_id: str,
-    plan_id: str,
-    request: Request,
-    owner: str = Depends(require_strategy_owner),
-    repo: SqlAlchemyStrategyRepository = Depends(_repository),
-    session_factory: Any = Depends(_strategies_db),
-):
-    """Execute one admitted paper plan through the paper runtime.
-
-    Paper accounts only, ever: the executor refuses anything else by name
-    (``PAPER_ONLY_EXECUTION``), and live enablement is a separate authorization
-    that does not exist yet. Execution CONSUMES the reservation on fills and
-    releases it ``terminal_unfilled`` on rejections; every transition — every
-    refusal included — lands in the append-only execution trail.
-    """
-    enforce_same_origin(request)
-    plan = _plan_or_404(_proposal_store(request, session_factory), owner=owner, repo=repo,
-                        strategy_id=strategy_id, plan_id=plan_id)
-    try:
-        result = await _plan_pipeline(request, session_factory).execute(plan, actor=owner)
-    except PipelineRefusal as exc:
-        raise HTTPException(status_code=409, detail=exc.as_detail()) from exc
-    return ExecutionResponse(**result)
 
 
 @router.post(

@@ -29,7 +29,7 @@ evidence JSON under `examples/hosted_acceptance/evidence/`.
 | child credential | minted by the real supervisor lifecycle (`prepare_launch`) - no manufactured token |
 | child process | `backend.strategies.supervisor.HostedSupervisor` spawning `python -m kite_algo_worker.hosted examples/hosted_acceptance/simple_entry_exit.py` with a minimal environment |
 | entry/exit decisions | the child's proposals over HTTP (`/api/algo-workers/worker/proposals`) |
-| admission / reservation / execution | the production routes (`/plans/{id}/reserve`, `/plans/{id}/execute`) |
+| admission / reservation / execution | `ExecutionRequestService` create + owner decision + `HostedExecutionDispatcher.poll_once()` |
 | attribution | the production on-demand publication (`POST /strategies/{id}/positions/rebuild?environment=paper`) |
 | market data | **simulated** at the market-data boundary (`SyntheticQuotes`, one deterministic price) |
 | instrument catalog rows | seeded fixture rows in the disposable database (metadata only) |

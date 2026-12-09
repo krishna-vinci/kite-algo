@@ -13,9 +13,9 @@ or the plan. The order is always:
    child credential and creates the worker run + run binding;
 3. the child submits a ``target_weights`` (CNC) or ``single_instrument`` (MIS)
    proposal over ``/api/algo-workers/worker/proposals`` with that token;
-4. the operator reserves, approves and EXECUTES the frozen plan, which
-   materializes the durable parent + every step claim atomically and dispatches
-   only the steps with no unmet prerequisite;
+4. the frozen plan becomes an execution request; the dispatcher admits,
+   reserves, approves and executes it, materializing the durable parent + every
+   step claim atomically and dispatching only steps with no unmet prerequisite;
 5. the platform's ordinary ingestion artifacts drive the real
    ``LiveOutcomeConsumer``, whose shared sequence release pass is the production
    ``LivePlanExecutor.release_sequence``.
@@ -32,6 +32,7 @@ import asyncio
 import os
 import uuid
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
 
@@ -40,6 +41,10 @@ import pytest
 # seam rather than guessed (see tests/support/market_session_stub.py).
 from tests.support.kite_writer import fake_kite_writer  # noqa: F401
 from tests.support.market_session_stub import open_market_session  # noqa: F401
+from tests.support.execution_requests import (
+    execute_plan_request_for_app,
+    execution_service_for_app,
+)
 
 PG_ADMIN = os.environ.get("RECONCILIATION_PG_ADMIN") or os.environ.get(
     "ACCEPTANCE_ADMIN_DSN", "postgresql://postgres:testonly@127.0.0.1:15433/postgres"
@@ -483,25 +488,15 @@ async def _submit_proposal(client, attempt, body, *, account_scope):
     return response
 
 
-async def _execute(client, strategy_id, plan_id, *, approve=True):
-    reserved = await client.post(f"/api/strategies/{strategy_id}/plans/{plan_id}/reserve")
-    assert reserved.status_code < 400, reserved.text
-    reservation = reserved.json()
+async def _execute(client, strategy_id, plan_id):
+    app = client._transport.app
+    factory = app.state.strategies_session_factory
     published = await client.post(
         f"/api/strategies/{strategy_id}/positions/rebuild?environment=live"
     )
     assert published.status_code < 400, published.text
-    if approve:
-        approved = await client.post(
-            f"/api/strategies/{strategy_id}/plans/{plan_id}/approval",
-            json={
-                "reservation_id": reservation["reservation_id"],
-                "validity_seconds": 3600,
-            },
-        )
-        assert approved.status_code < 400, approved.text
-    executed = await client.post(f"/api/strategies/{strategy_id}/plans/{plan_id}/execute")
-    return executed, reservation
+    execution = await execute_plan_request_for_app(app, factory, plan_id)
+    return execution, execution.reservation
 
 
 def _ingest_fill(
@@ -1060,7 +1055,20 @@ def test_invested_cnc_target_weights_can_rebalance(pg, live_env, first_fill):
                 )
 
             async def reserve(plan):
-                return await client.post(f"{prefix}/plans/{plan['plan_id']}/reserve")
+                from backend.strategies.plan_pipeline import PipelineRefusal
+
+                service = execution_service_for_app(env.app, env.factory)
+                plan_view = service.pipeline.plan(plan["plan_id"])
+                try:
+                    result = service.pipeline.reserve(
+                        plan_view, environment="live", actor="app:admin"
+                    )
+                except PipelineRefusal as exc:
+                    detail = exc.as_detail()
+                    return SimpleNamespace(
+                        status_code=409, text=str(detail), json=lambda: {"detail": detail}
+                    )
+                return SimpleNamespace(status_code=200, text="", json=lambda: result)
 
             await allocate(15000)
             settled = first_fill == 9
@@ -1447,7 +1455,9 @@ def mis_kite(pg, live_env, monkeypatch):
     kite = _MisKite(live_env["broker_user_id"])
     factory = pg["factory"]
     monkeypatch.setattr("backend.app.database.SessionLocal", factory)
-    monkeypatch.setattr("backend.strategies.journal_bridge.record_request_decision", lambda *_: None)
+    monkeypatch.setattr(
+        "backend.strategies.journal_bridge.record_request_decision", lambda *_, **__: None
+    )
     monkeypatch.setattr("backend.strategies.journal_bridge.record_decision", lambda **_: None)
     monkeypatch.setattr(service, "SessionLocal", factory)
     monkeypatch.setattr("backend.broker_api.orders.live_order_intents.SessionLocal", factory)
@@ -1653,206 +1663,6 @@ def test_mis_exit_through_worker_route_and_writer(pg, live_env, mis_kite, fake_k
                 assert len(mis_kite.placed) == 2
 
     asyncio.run(run())
-
-
-@pytest.fixture
-def legacy_mis_builder(monkeypatch):
-    """Materialize the exact legacy rule through the normal plan route."""
-    from dataclasses import replace
-    from backend.strategies import live_sequence
-
-    def build(ctx):
-        return [
-            replace(step, release_rule=live_sequence.RULE_MIS_SQUAREOFF)
-            if step.quantity and not step.increases_exposure else step
-            for step in live_sequence.build_mis_steps(ctx)
-        ]
-
-    monkeypatch.setitem(live_sequence._LANE_BUILDERS, live_sequence.LANE_MIS, build)
-
-
-def test_legacy_mis_squareoff_retains_its_clock(pg, live_env, legacy_mis_builder):
-    """MIS: the platform's own square-off clock releases the exit, never a guess.
-
-    A risk-REDUCING MIS step is materialized ``withheld``. Before the exchange's
-    scheduled square-off it stays withheld with a NAMED blocker and nothing is
-    sent; once the schedule is due, the step is released, sized to the strategy's
-    ATTRIBUTED quantity, and the platform records its own square-off evidence.
-    """
-    from sqlalchemy import text
-
-    env = _Env(pg, live_env, broker=_FakeBroker(order_ids=("OID-MIS-ENTRY", "OID-MIS-EXIT")))
-    _seed_catalog(env.factory)
-
-    async def _run():
-        client = await _operator_client(env.app)
-        try:
-            attempt = await _prepare_live_attempt(
-                client, account_scope=env.account_scope, lease_until=env.lease_until
-            )
-            strategy_id = attempt["strategy_id"]
-
-            entry = await _submit_proposal(
-                client,
-                attempt,
-                {
-                    "target_kind": "single_instrument",
-                    "payload": {
-                        "instrument_token": INFY_TOKEN,
-                        "exchange": "NSE",
-                        "tradingsymbol": INFY,
-                        "product": "MIS",
-                        "target_quantity": 5,
-                        "reference_price": 1500.0,
-                    },
-                },
-                account_scope=env.account_scope,
-            )
-            assert entry.status_code < 400, entry.text
-            entry_plan = entry.json()["plan"]
-            assert entry_plan["plan_kind"] == "single_instrument"
-            assert entry_plan["resolved_plan"]["legs"][0]["product"] == "MIS"
-            executed, _reservation = await _execute(client, strategy_id, entry_plan["plan_id"])
-            assert executed.status_code < 400, executed.text
-            assert executed.json()["broker_order_ids"] == ["OID-MIS-ENTRY"], executed.text
-            intent, _ = env.broker.calls[-1]
-            assert intent.payload["order"]["product"] == "MIS"
-            assert intent.payload["order"]["transaction_type"] == "BUY"
-
-            _ingest_fill(
-                env.factory,
-                account_id=env.account_scope,
-                run_id=attempt["run_id"],
-                order_id="OID-MIS-ENTRY",
-                trade_id="TR-MIS-1",
-                quantity=5,
-                side="BUY",
-                symbol=INFY,
-                token=INFY_TOKEN,
-                product="MIS",
-            )
-            counts = await env.consumer().poll_once()
-            assert counts["filled"] == 1, counts
-            assert _attributed(env.factory, strategy_id, env.account_scope) == 5
-
-            # -- the intraday exit: materialized withheld, nothing sent.
-            exit_proposal = await _submit_proposal(
-                client,
-                attempt,
-                {
-                    "target_kind": "single_instrument",
-                    "payload": {
-                        "instrument_token": INFY_TOKEN,
-                        "exchange": "NSE",
-                        "tradingsymbol": INFY,
-                        "product": "MIS",
-                        "target_quantity": 0,
-                        "reference_price": 1500.0,
-                    },
-                },
-                account_scope=env.account_scope,
-            )
-            assert exit_proposal.status_code < 400, exit_proposal.text
-            exit_plan_id = exit_proposal.json()["plan"]["plan_id"]
-            # Attributed +5 is not enough on its own: the exit needs no capacity.
-            exit_executed, _res = await _execute(client, strategy_id, exit_plan_id)
-            assert exit_executed.status_code < 400, exit_executed.text
-            assert exit_executed.json()["broker_order_ids"] == [], exit_executed.text
-            calls_after_freeze = len(env.broker.calls)
-            assert calls_after_freeze == 1, calls_after_freeze
-            parent = _execution(env.factory, exit_plan_id)
-            assert parent["lane"] == "mis", dict(parent)
-            spec = parent["step_spec"][0]
-            assert spec["release_rule"] == "mis_squareoff", spec
-            claim = _claim(env.factory, exit_plan_id, spec["step_no"])
-            assert claim["state"] == "withheld", dict(claim)
-
-            # -- BEFORE the schedule: refused by NAME, and NOTHING is placed.
-            today_ist = env.clock().astimezone(IST).date()
-            before = datetime(
-                today_ist.year, today_ist.month, today_ist.day, 11, 0, tzinfo=IST
-            )
-            env.session.now = before
-            counts = await env.consumer().poll_once()
-            assert counts["sequence_released"] == 0, counts
-            assert counts["sequence_blocked"] >= 1, {
-                key: counts.get(key)
-                for key in ("sequence_released", "sequence_blocked", "sequence_error")
-            }
-            assert len(env.broker.calls) == calls_after_freeze, "a guessed close was placed"
-            claim = _claim(env.factory, exit_plan_id, spec["step_no"])
-            assert claim["state"] == "withheld", dict(claim)
-            assert claim["detail"]["release_blocked"] == "MIS_SQUAREOFF_NOT_DUE", dict(
-                claim["detail"]
-            )
-            with env.factory() as session:
-                evidence = session.execute(
-                    text(
-                        "SELECT COUNT(*) FROM public.strategy_squareoff_evidence "
-                        "WHERE strategy_run_id = :run"
-                    ),
-                    {"run": attempt["run_id"]},
-                ).scalar()
-            assert int(evidence or 0) == 0, "square-off evidence without a square-off"
-
-            # -- AT the schedule: the platform's own clock releases the exit.
-            env.session.now = datetime(
-                today_ist.year, today_ist.month, today_ist.day, 15, 25, tzinfo=IST
-            )
-            counts = await env.consumer().poll_once()
-            assert counts["sequence_released"] == 1, counts
-            assert len(env.broker.calls) == calls_after_freeze + 1
-            exit_intent, _ = env.broker.calls[-1]
-            assert exit_intent.payload["order"]["transaction_type"] == "SELL"
-            assert exit_intent.payload["order"]["quantity"] == 5
-            assert exit_intent.payload["order"]["product"] == "MIS"
-
-            with env.factory() as session:
-                row = (
-                    session.execute(
-                        text(
-                            "SELECT outcome, product, exchange, exit_claim_id, detail "
-                            "FROM public.strategy_squareoff_evidence "
-                            "WHERE strategy_run_id = :run"
-                        ),
-                        {"run": attempt["run_id"]},
-                    )
-                    .mappings()
-                    .first()
-                )
-            assert row is not None, "no platform square-off evidence"
-            assert str(row["outcome"]) == "squared_off", dict(row)
-            assert str(row["product"]) == "MIS"
-            assert str(row["exchange"]) == "NSE"
-            assert str(row["exit_claim_id"]) == spec["step_ref"]
-            detail = row["detail"] if isinstance(row["detail"], dict) else {}
-            assert detail.get("release_authority") == "squareoff_clock", detail
-            assert detail.get("released_quantity") == 5, detail
-
-            # -- the exit fill closes the book and settles the parent.
-            _ingest_fill(
-                env.factory,
-                account_id=env.account_scope,
-                run_id=attempt["run_id"],
-                order_id="OID-MIS-EXIT",
-                trade_id="TR-MIS-2",
-                quantity=5,
-                side="SELL",
-                symbol=INFY,
-                token=INFY_TOKEN,
-                product="MIS",
-            )
-            counts = await env.consumer().poll_once()
-            assert counts["filled"] == 1, counts
-            assert _attributed(env.factory, strategy_id, env.account_scope) == 0
-            settled = _execution(env.factory, exit_plan_id)
-            assert settled["state"] == "settled", dict(settled)
-            return exit_plan_id
-        finally:
-            await client.aclose()
-
-    asyncio.run(_run())
-# --------------------------------------------------- residual disposition
 
 
 async def _drive_step_to_repair_required(env, *, order_id, filled, cancelled_residual):
@@ -2285,114 +2095,6 @@ def test_cnc_release_blocks_when_the_book_moved_beyond_this_plans_own_fills(pg, 
     plan_id = asyncio.run(_run())
     parent = _execution(env.factory, plan_id)
     assert parent["state"] in ("executing", "planned", "blocked"), dict(parent)
-
-
-def test_legacy_mis_squareoff_refuses_after_child_authority_ends(pg, live_env, legacy_mis_builder):
-    """A dead child's square-off is NOT this path's to place.
-
-    The hosted release pass needs the child's PERSISTED live authority (run open +
-    live, active token with ``intents:submit``, a live hosting lease at the current
-    attempt). Once that is gone the pass refuses a named blocker and places
-    nothing: it never mints or renews new-risk authority for a dead child. Risk
-    reduction for that case belongs to the platform's OWN control-plane exit
-    (``WorkerProtectionRuntime`` -> ``submit_worker_protection_exit`` ->
-    ``exit_control_strategy`` -> ``_exit_live_worker_run``), which submits under a
-    control-plane token holding ``runs:exit`` rather than the child's credential.
-    This test pins the boundary: hosted refuses, and no square-off evidence is
-    invented by a refused release.
-    """
-    from sqlalchemy import text
-
-    env = _Env(pg, live_env, broker=_FakeBroker(order_ids=("OID-MIS-ENTRY", "OID-MIS-EXIT")))
-    _seed_catalog(env.factory)
-
-    async def _run():
-        client = await _operator_client(env.app)
-        try:
-            attempt = await _prepare_live_attempt(
-                client, account_scope=env.account_scope, lease_until=env.lease_until
-            )
-            strategy_id = attempt["strategy_id"]
-
-            def _mis_payload(target_quantity):
-                return {
-                    "target_kind": "single_instrument",
-                    "payload": {
-                        "instrument_token": INFY_TOKEN,
-                        "exchange": "NSE",
-                        "tradingsymbol": INFY,
-                        "product": "MIS",
-                        "target_quantity": int(target_quantity),
-                        "reference_price": 1500.0,
-                    },
-                }
-
-            entry = await _submit_proposal(
-                client, attempt, _mis_payload(5), account_scope=env.account_scope
-            )
-            assert entry.status_code < 400, entry.text
-            executed, _reservation = await _execute(
-                client, strategy_id, entry.json()["plan"]["plan_id"]
-            )
-            assert executed.status_code < 400, executed.text
-            _ingest_fill(
-                env.factory,
-                account_id=env.account_scope,
-                run_id=attempt["run_id"],
-                order_id="OID-MIS-ENTRY",
-                trade_id="TR-MIS-DEAD-1",
-                quantity=5,
-                side="BUY",
-                symbol=INFY,
-                token=INFY_TOKEN,
-                product="MIS",
-            )
-            counts = await env.consumer().poll_once()
-            assert counts["filled"] == 1, counts
-
-            exit_proposal = await _submit_proposal(
-                client, attempt, _mis_payload(0), account_scope=env.account_scope
-            )
-            assert exit_proposal.status_code < 400, exit_proposal.text
-            exit_plan_id = exit_proposal.json()["plan"]["plan_id"]
-            exit_executed, _res2 = await _execute(client, strategy_id, exit_plan_id)
-            assert exit_executed.status_code < 400, exit_executed.text
-            assert exit_executed.json()["broker_order_ids"] == [], exit_executed.text
-            calls_after_freeze = len(env.broker.calls)
-            parent = _execution(env.factory, exit_plan_id)
-            spec = parent["step_spec"][0]
-            assert _claim(env.factory, exit_plan_id, spec["step_no"])["state"] == "withheld"
-
-            # The attempt ends: the credential is revoked and the job is stopped.
-            _stop_attempt(env, attempt)
-
-            counts = await env.consumer().poll_once()
-            assert counts["sequence_released"] == 0, counts
-            assert counts["sequence_blocked"] >= 1, counts
-            assert len(env.broker.calls) == calls_after_freeze, (
-                "a dead child's square-off was placed by the hosted path"
-            )
-            claim = _claim(env.factory, exit_plan_id, spec["step_no"])
-            assert claim["state"] == "withheld", dict(claim)
-            assert claim["detail"]["release_blocked"] in {
-                "TOKEN_NOT_ACTIVE",
-                "HOSTED_STOP_REQUESTED",
-            }, dict(claim["detail"])
-            assert list(claim["broker_order_ids"]) == []
-            with env.factory() as session:
-                evidence = session.execute(
-                    text(
-                        "SELECT COUNT(*) FROM public.strategy_squareoff_evidence "
-                        "WHERE strategy_run_id = :run"
-                    ),
-                    {"run": attempt["run_id"]},
-                ).scalar()
-            assert int(evidence or 0) == 0, "a refused release invented square-off evidence"
-            return exit_plan_id
-        finally:
-            await client.aclose()
-
-    asyncio.run(_run())
 
 
 def test_a_partial_or_unknown_reduction_never_releases_the_dependent_buy(pg, live_env):

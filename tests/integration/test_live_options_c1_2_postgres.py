@@ -16,6 +16,7 @@ import pytest
 # calendar, so the market session is supplied as EVIDENCE through the production
 # seam rather than guessed (see tests/support/market_session_stub.py).
 from tests.support.market_session_stub import open_market_session  # noqa: F401
+from tests.support.execution_requests import execute_plan_request_for_app
 
 from tests.integration.test_hosted_live_phase2b_routes_postgres import (
     _FakeOptionsManager,
@@ -1496,21 +1497,13 @@ async def test_a_superseded_live_owner_blocks_an_increase_by_name(pg, live_env, 
         assert grow.status_code < 400, grow.text
         grow_plan = grow.json()["plan"]
         assert grow_plan is not None, grow.text
-        reserved = await client.post(
-            f"/api/strategies/{attempt['strategy_id']}/plans/{grow_plan['plan_id']}/reserve"
-        )
-        assert reserved.status_code < 400, reserved.text
         published = await client.post(
             f"/api/strategies/{attempt['strategy_id']}/positions/rebuild?environment=live"
         )
         assert published.status_code < 400, published.text
-        approved = await client.post(
-            f"/api/strategies/{attempt['strategy_id']}/plans/{grow_plan['plan_id']}/approval",
-            json={"reservation_id": reserved.json()["reservation_id"], "validity_seconds": 3600},
-        )
-        assert approved.status_code < 400, approved.text
-        executed = await client.post(
-            f"/api/strategies/{attempt['strategy_id']}/plans/{grow_plan['plan_id']}/execute"
+        app = client._transport.app
+        executed = await execute_plan_request_for_app(
+            app, pg["factory"], grow_plan["plan_id"]
         )
         assert executed.status_code == 409, executed.text
         assert executed.json()["detail"]["rejection_reason"] == (
@@ -1575,8 +1568,9 @@ async def test_an_unresolved_protective_stage_blocks_a_live_adjust(
         )
         assert grow.status_code < 400, grow.text
         grow_plan = grow.json()["plan"]
-        refused = await client.post(
-            f"/api/strategies/{attempt['strategy_id']}/plans/{grow_plan['plan_id']}/reserve"
+        app = client._transport.app
+        refused = await execute_plan_request_for_app(
+            app, pg["factory"], grow_plan["plan_id"]
         )
         assert refused.status_code == 409, refused.text
         assert refused.json()["detail"]["rejection_reason"] == (
@@ -1708,8 +1702,9 @@ async def test_margin_limit_enforces_required_margin_inr_on_live_option_entry(pg
         )
         assert proposed.status_code < 400, proposed.text
         over_plan = proposed.json()["plan"]
-        reserved = await client.post(
-            f"/api/strategies/{attempt['strategy_id']}/plans/{over_plan['plan_id']}/reserve"
+        app = client._transport.app
+        reserved = await execute_plan_request_for_app(
+            app, pg["factory"], over_plan["plan_id"]
         )
         assert reserved.status_code >= 400, reserved.text
         assert reserved.json()["detail"]["rejection_reason"] == "ADMISSION_REFUSED"
@@ -2072,8 +2067,9 @@ async def test_live_adjust_with_a_stale_generation_is_refused_at_admission(
         )
         assert proposed.status_code < 400, proposed.text
         plan = proposed.json()["plan"]
-        reserved = await client.post(
-            f"/api/strategies/{attempt['strategy_id']}/plans/{plan['plan_id']}/reserve"
+        app = client._transport.app
+        reserved = await execute_plan_request_for_app(
+            app, pg["factory"], plan["plan_id"]
         )
         assert reserved.status_code == 409, reserved.text
         assert reserved.json()["detail"]["rejection_reason"] == (
@@ -2127,8 +2123,9 @@ async def test_live_adjust_owner_unknown_blocks_increases_but_admits_reductions(
         )
         assert grow.status_code < 400, grow.text
         grow_plan = grow.json()["plan"]
-        refused = await client.post(
-            f"/api/strategies/{attempt['strategy_id']}/plans/{grow_plan['plan_id']}/reserve"
+        app = client._transport.app
+        refused = await execute_plan_request_for_app(
+            app, pg["factory"], grow_plan["plan_id"]
         )
         assert refused.status_code == 409, refused.text
         assert refused.json()["detail"]["rejection_reason"] == (

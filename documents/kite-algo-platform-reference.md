@@ -346,7 +346,8 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   - versions: `:2642-2684`
   - jobs, run now, stop, logs and reconciliation: `:2776-3296`
   - schedule: `:716-833`
-  - admission, reservation, approval and execute: `:1131-2445`
+  - admission preview and plan-step surfaces; reservation, approval and
+    execution happen inside the execution-request dispatcher
   - authorization and grants: `:1873-1993`
   - execution requests, approve and reject: `:2009-2088`
   - option runs, settlement, repair and rolls: `:1259-1693`
@@ -607,12 +608,18 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     source hash, policy hash and the option run and generation.
   - Any mismatch is refused by name. Valid for 900 s.
   - **Not pinned to price.** Price is bounded only at live release.
+  - Production approvals are written by request dispatch. The hand-operated
+    plan reserve/approval/revoke/execute and approval/reservation-history routes
+    were removed; admission preview and plan execution-trail reads remain.
 - **Authorization** (`execution_authorization.py:1-18,831-992`):
   - `autonomous` mode plus an active grant means requests queue without a click.
   - Refusals: `GRANT_*`, and `AUTHORIZATION_MODE_NOT_AUTONOMOUS`.
   - A live grant is refused while `HOSTED_LIVE_ENABLED` is off.
 - **Requests and dispatcher** (`execution_requests.py`, `execution_dispatcher.py`):
   - Requests are idempotent per (owner, plan, key).
+  - Dispatch performs admission, reservation, approval and execution in one
+    shared pipeline; a scheduled MIS square-off is a pure reduction and carries
+    no owner approval or reservation.
   - A valid queued request can survive a clean, reconciled child exit when every authority pin still matches.
   - The dispatcher's claims time out after 900 s.
   - An unproven claim becomes `dispatch_unresolved` and is never replayed.

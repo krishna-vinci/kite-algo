@@ -27,6 +27,10 @@ import pytest
 # calendar, so the market session is supplied as EVIDENCE through the production
 # seam rather than guessed (see tests/support/market_session_stub.py).
 from tests.support.market_session_stub import open_market_session  # noqa: F401
+from tests.support.execution_requests import (
+    execute_plan_request_for_app,
+    execution_service_for_app,
+)
 
 PG_ADMIN = os.environ.get("RECONCILIATION_PG_ADMIN") or os.environ.get(
     "ACCEPTANCE_ADMIN_DSN", "postgresql://postgres:testonly@127.0.0.1:15433/postgres"
@@ -488,20 +492,14 @@ async def _submit_proposal(client, attempt, body, *, account_scope):
 
 
 async def _execute(client, strategy_id, plan_id):
-    reserved = await client.post(f"/api/strategies/{strategy_id}/plans/{plan_id}/reserve")
-    assert reserved.status_code < 400, reserved.text
-    reservation = reserved.json()
+    app = client._transport.app
+    factory = app.state.strategies_session_factory
     published = await client.post(
         f"/api/strategies/{strategy_id}/positions/rebuild?environment=live"
     )
     assert published.status_code < 400, published.text
-    approved = await client.post(
-        f"/api/strategies/{strategy_id}/plans/{plan_id}/approval",
-        json={"reservation_id": reservation["reservation_id"], "validity_seconds": 3600},
-    )
-    assert approved.status_code < 400, approved.text
-    executed = await client.post(f"/api/strategies/{strategy_id}/plans/{plan_id}/execute")
-    return executed, reservation
+    execution = await execute_plan_request_for_app(app, factory, plan_id)
+    return execution, execution.reservation
 
 
 def _ingest_fill(
@@ -1059,10 +1057,9 @@ async def _releasing_plan(client, env, attempt):
     # The plan carries a real LIVE reservation, exactly as a materialized plan
     # does: the disposition's per-leg capacity rule is what these scenarios are
     # about, so the reservation must exist for the assertion to mean anything.
-    reserved = await client.post(
-        f"/api/strategies/{attempt['strategy_id']}/plans/{plan_id}/reserve"
-    )
-    assert reserved.status_code < 400, reserved.text
+    service = execution_service_for_app(env.app, env.factory)
+    plan = service.pipeline.plan(plan_id)
+    service.pipeline.reserve(plan, environment="live", actor="app:admin")
     with env.factory() as session:
         session.execute(
             text(

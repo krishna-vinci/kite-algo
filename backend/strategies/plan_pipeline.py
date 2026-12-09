@@ -2,9 +2,9 @@
 
 Before Phase 2 this logic lived in the operator router: admission, reservation,
 approval and execution each had a route that re-implemented its own share of the
-sequence (and the reservation route accepted a caller-supplied environment). A
-governed execution request must take exactly the same path the operator does, so
-the sequence is extracted here and the router becomes a thin caller.
+sequence (and the reservation route accepted a caller-supplied environment). The
+sequence now lives here; the execution-request dispatcher is the production
+caller, and Flatten reuses the same pipeline through the owner-action surface.
 
 Two invariants are the reason this module exists rather than a second copy:
 
@@ -12,9 +12,8 @@ Two invariants are the reason this module exists rather than a second copy:
   strategy_run_bindings`` decides paper/live/dry-run. There is no parameter, in
   this module or in any caller, that can switch it.
 * **Nothing here decides *whether* to authorise.** Admission, reservation and
-  approval are the same services the operator routes already used; the caller
-  (an operator click or the dispatcher acting on a recorded decision) supplies
-  the actor, and the recorded evidence travels with it.
+  approval are the same services the request dispatcher and owner actions use;
+  the caller supplies the actor, and the recorded evidence travels with it.
 """
 
 from __future__ import annotations
@@ -367,7 +366,7 @@ class PlanExecutionPipeline:
 
     Every collaborator is injectable so the pipeline can be exercised against a
     real service with a fake broker boundary; the defaults are the production
-    services the operator router already used.
+    services the request dispatcher and owner actions already use.
     """
 
     def __init__(

@@ -342,6 +342,7 @@ from backend.strategies.attribution import SqlAttributionStore  # noqa: E402
 import backend.strategies.attribution_models  # noqa: E402,F401  registers the attribution tables
 import backend.strategies.models  # noqa: E402,F401  registers hosted tables (strategy_jobs)
 from backend.workflows.repository import Base  # noqa: E402
+from tests.support.execution_requests import execute_plan_request_for_app  # noqa: E402
 
 BASE = "/api/strategies"
 
@@ -735,6 +736,7 @@ class _ProposalApiHarness(_OwnerApiHarness):
         app.state.attribution_store = self.store
         app.state.algo_worker_repository = repo
         app.state.proposal_store = _proposal_store(self.factory)
+        self.app = app
         self._wire_extra_state(app)
         from datetime import datetime, timezone
 
@@ -1659,44 +1661,16 @@ class AdmissionOwnerApiTests(_ProposalApiHarness):
         finally:
             self._stop_patches()
 
-    async def test_reserve_is_idempotent_and_paper_approval_is_exempt(self):
-        sid, plan_id = await self._submitted()
-        repo, _ = self._worker_repo()
-        client = self._proposal_client(repo=repo)
-        try:
-            await client.put(f"{BASE}/{sid}/admission-policy", json={"allocation_inr": 100000.0})
-            reserved = await client.post(f"{BASE}/{sid}/plans/{plan_id}/reserve")
-            self.assertEqual(reserved.status_code, 200, reserved.text)
-            reservation = reserved.json()
-            self.assertEqual(reservation["status"], "active")
-
-            # One plan claims capacity once: a second reserve is idempotent.
-            again = await client.post(f"{BASE}/{sid}/plans/{plan_id}/reserve")
-            self.assertEqual(again.json()["reservation_id"], reservation["reservation_id"])
-
-            listed = await client.get(f"{BASE}/{sid}/reservations")
-            self.assertEqual(len(listed.json()["reservations"]), 1)
-
-            approval = await client.post(
-                f"{BASE}/{sid}/plans/{plan_id}/approval",
-                json={"reservation_id": reservation["reservation_id"], "validity_seconds": 600},
-            )
-            self.assertEqual(approval.status_code, 409, approval.text)
-            self.assertEqual(approval.json()["detail"]["rejection_reason"], "APPROVAL_NOT_REQUIRED")
-
-            history = await client.get(f"{BASE}/{sid}/approvals")
-            self.assertEqual(history.json()["approvals"], [])
-        finally:
-            self._stop_patches()
-
-    async def test_reserve_refuses_a_plan_that_exceeds_its_allocation(self):
+    async def test_execution_request_refuses_a_plan_that_exceeds_its_allocation(self):
         sid, plan_id = await self._submitted()
         repo, _ = self._worker_repo()
         client = self._proposal_client(repo=repo)
         try:
             # A tiny allocation that the plan cannot fit inside.
             await client.put(f"{BASE}/{sid}/admission-policy", json={"allocation_inr": 1.0})
-            refused = await client.post(f"{BASE}/{sid}/plans/{plan_id}/reserve")
+            refused = await execute_plan_request_for_app(
+                self.app, self.factory, plan_id
+            )
             self.assertEqual(refused.status_code, 409)
             detail = refused.json()["detail"]
             self.assertEqual(detail["rejection_reason"], "ADMISSION_REFUSED")
@@ -1711,25 +1685,20 @@ class AdmissionOwnerApiTests(_ProposalApiHarness):
         # A worker token cannot reach the owner surface at all.
         client = self._proposal_client(repo=repo, username=None)
         try:
-            for path in (
-                f"{BASE}/{sid}/plans/{plan_id}/admission",
-                f"{BASE}/{sid}/plans/{plan_id}/reserve",
-            ):
-                response = await client.post(
-                    path, headers={"Authorization": f"Bearer {raw_token}"},
-                    json={"reservation_id": "x"},
-                )
-                self.assertEqual(response.status_code, 401, path)
+            path = f"{BASE}/{sid}/plans/{plan_id}/admission"
+            response = await client.post(
+                path, headers={"Authorization": f"Bearer {raw_token}"},
+                json={"reservation_id": "x"},
+            )
+            self.assertEqual(response.status_code, 401, path)
         finally:
             self._stop_patches()
 
         # A different app user gets a non-disclosing 404 from the owner check.
         client = self._proposal_client(repo=repo, username="someone-else")
         try:
-            response = await client.post(f"{BASE}/{sid}/plans/{plan_id}/reserve")
+            response = await client.post(f"{BASE}/{sid}/plans/{plan_id}/admission")
             self.assertEqual(response.status_code, 404)
-            listed = await client.get(f"{BASE}/{sid}/reservations")
-            self.assertEqual(listed.status_code, 404)
         finally:
             self._stop_patches()
 
@@ -1743,12 +1712,9 @@ class AdmissionOwnerApiTests(_ProposalApiHarness):
         try:
             # The harness authorizes kite:paper; deny everything for this call.
             with _patch.dict("os.environ", {"HOSTED_STRATEGY_ACCOUNT_SCOPES": "kite:elsewhere"}):
-                for path in (
-                    f"{BASE}/{sid}/plans/{plan_id}/admission",
-                    f"{BASE}/{sid}/plans/{plan_id}/reserve",
-                ):
-                    response = await client.post(path)
-                    self.assertEqual(response.status_code, 403, path)
+                path = f"{BASE}/{sid}/plans/{plan_id}/admission"
+                response = await client.post(path)
+                self.assertEqual(response.status_code, 403, path)
         finally:
             self._stop_patches()
 
@@ -2385,15 +2351,15 @@ class SettlementApiTests(_OwnerApiHarness):
 
 
 # ---------------------------------------------------------------------------
-# Phase 6 (Project 6): owner execute + execution-trail surfaces (D-7)
+# Phase 6 (Project 6): governed execution requests + execution-trail reads (D-7)
 # ---------------------------------------------------------------------------
 
 
 class ExecutionOwnerApiTests(_ProposalApiHarness):
-    """POST .../plans/{plan_id}/execute and GET .../plans/{plan_id}/executions.
+    """Execution requests plus GET .../plans/{plan_id}/executions.
 
-    Paper-only by construction (the executor refuses anything else by name),
-    owner + account-authorized, worker-proof, and the trail is read-only.
+    The request dispatcher performs admission, reservation, approval and
+    execution; the trail read stays owner + account-authorized and worker-proof.
     """
 
     async def asyncSetUp(self):
@@ -2483,7 +2449,7 @@ class ExecutionOwnerApiTests(_ProposalApiHarness):
         )
 
     async def _admitted_plan(self, *, environment="paper"):
-        """A validated plan, a policy, and an active reservation on the account."""
+        """A validated plan and the policy its request will admit against."""
         client = self._client()
         try:
             sid = (await self._create(client))["strategy_id"]
@@ -2504,21 +2470,17 @@ class ExecutionOwnerApiTests(_ProposalApiHarness):
                 f"{BASE}/{sid}/admission-policy", json={"allocation_inr": 100000.0}
             )
             self.assertEqual(policy.status_code, 200, policy.text)
-            reserved = await client.post(
-                f"{BASE}/{sid}/plans/{plan_id}/reserve?execution_environment={environment}"
-            )
-            self.assertEqual(reserved.status_code, 200, reserved.text)
+            self.assertEqual(environment, "paper")
         finally:
             self._stop_patches()
         return repo, sid, plan_id
 
-    async def test_a_target_weights_plan_executes_through_the_public_routes(self):
-        """A pinned-universe weights plan executes over HTTP, independently.
+    async def test_a_target_weights_plan_executes_through_an_execution_request(self):
+        """A pinned-universe weights plan executes through a governed request.
 
         The weights lane does not depend on the options binding: its own frozen
         plan (pinned universe + frozen capital basis) is submitted through the
-        proposal route, admitted, reserved, and executed through the same
-        owner-triggered route every other lane uses.
+        proposal route, then admitted, reserved and executed by the dispatcher.
         """
         import json as _json
 
@@ -2577,12 +2539,9 @@ class ExecutionOwnerApiTests(_ProposalApiHarness):
             self.assertEqual(submitted.status_code, 201, submitted.text)
             plan_id = submitted.json()["plan"]["plan_id"]
 
-            reserved = await client.post(
-                f"{BASE}/{sid}/plans/{plan_id}/reserve?execution_environment=paper"
+            executed = await execute_plan_request_for_app(
+                self.app, self.factory, plan_id
             )
-            self.assertEqual(reserved.status_code, 200, reserved.text)
-
-            executed = await client.post(f"{BASE}/{sid}/plans/{plan_id}/execute")
             self.assertEqual(executed.status_code, 200, executed.text)
             body = executed.json()
             self.assertEqual(body["status"], "filled", body)
@@ -2598,8 +2557,8 @@ class ExecutionOwnerApiTests(_ProposalApiHarness):
         finally:
             self._stop_patches()
 
-    async def test_a_target_futures_plan_executes_through_the_public_routes(self):
-        """The whole chain through HTTP: proposal route -> compiler -> execute route.
+    async def test_a_target_futures_plan_executes_through_an_execution_request(self):
+        """The whole chain: proposal route -> compiler -> execution request.
 
         ``target_futures`` used to be unstorable (the plan CHECK allowed three
         kinds), so a valid futures submission failed as a raw integrity error.
@@ -2659,12 +2618,9 @@ class ExecutionOwnerApiTests(_ProposalApiHarness):
                 f"{BASE}/{sid}/admission-policy", json={"allocation_inr": 100000.0}
             )
             self.assertEqual(policy.status_code, 200, policy.text)
-            reserved = await client.post(
-                f"{BASE}/{sid}/plans/{plan_id}/reserve?execution_environment=paper"
+            executed = await execute_plan_request_for_app(
+                self.app, self.factory, plan_id
             )
-            self.assertEqual(reserved.status_code, 200, reserved.text)
-
-            executed = await client.post(f"{BASE}/{sid}/plans/{plan_id}/execute")
             self.assertEqual(executed.status_code, 200, executed.text)
             body = executed.json()
             self.assertEqual(body["status"], "filled", body)
@@ -2685,7 +2641,9 @@ class ExecutionOwnerApiTests(_ProposalApiHarness):
         repo, sid, plan_id = await self._admitted_plan(environment="paper")
         client = self._proposal_client(repo=repo)
         try:
-            executed = await client.post(f"{BASE}/{sid}/plans/{plan_id}/execute")
+            executed = await execute_plan_request_for_app(
+                self.app, self.factory, plan_id
+            )
             self.assertEqual(executed.status_code, 200, executed.text)
             body = executed.json()
             self.assertEqual(body["plan_id"], plan_id)
@@ -2703,12 +2661,20 @@ class ExecutionOwnerApiTests(_ProposalApiHarness):
             self.assertEqual(events[1]["paper_order_id"], step["paper_order_id"])
             self.assertEqual(events[1]["filled_quantity"], 10)
 
-            # The fill CONSUMED the reservation (D-4), visible on the owner surface.
-            listed = await client.get(f"{BASE}/{sid}/reservations")
-            self.assertEqual(listed.json()["reservations"][0]["status"], "consumed")
+            # The fill CONSUMED the reservation (D-4).
+            with self.factory() as session:
+                reserved = session.execute(
+                    text(
+                        "SELECT status FROM strategy_reservations WHERE plan_id = :plan_id"
+                    ),
+                    {"plan_id": plan_id},
+                ).scalar_one()
+            self.assertEqual(reserved, "consumed")
 
             # A plan executes once, ever.
-            again = await client.post(f"{BASE}/{sid}/plans/{plan_id}/execute")
+            again = await execute_plan_request_for_app(
+                self.app, self.factory, plan_id
+            )
             self.assertEqual(again.status_code, 409, again.text)
             self.assertEqual(
                 again.json()["detail"]["rejection_reason"], "PLAN_ALREADY_EXECUTED"
@@ -2716,72 +2682,22 @@ class ExecutionOwnerApiTests(_ProposalApiHarness):
         finally:
             self._stop_patches()
 
-    async def test_execute_without_a_reservation_is_a_named_409(self):
-        client = self._client()
-        try:
-            sid = (await self._create(client))["strategy_id"]
-        finally:
-            self._stop_patches()
-        await self._bind_run(sid, run_id="run-bound")
-        repo, raw_token = self._worker_repo()
-        client = self._proposal_client(repo=repo)
-        try:
-            submitted = await client.post(
-                PROPOSALS_BASE,
-                json=self._payload(strategy_id=sid),
-                headers={"Authorization": f"Bearer {raw_token}"},
-            )
-            self.assertEqual(submitted.status_code, 201, submitted.text)
-            plan_id = submitted.json()["plan"]["plan_id"]
-
-            refused = await client.post(f"{BASE}/{sid}/plans/{plan_id}/execute")
-            self.assertEqual(refused.status_code, 409, refused.text)
-            self.assertEqual(
-                refused.json()["detail"]["rejection_reason"], "RESERVATION_REQUIRED"
-            )
-            # The named refusal is itself an event in the trail.
-            trail = await client.get(f"{BASE}/{sid}/plans/{plan_id}/executions")
-            self.assertEqual(
-                [row["refusal_reason"] for row in trail.json()["events"]],
-                ["RESERVATION_REQUIRED"],
-            )
-        finally:
-            self._stop_patches()
-
-    async def test_a_paper_plan_cannot_reserve_capacity_in_live(self):
-        repo, sid, plan_id = await self._admitted_plan()
-        client = self._proposal_client(repo=repo)
-        try:
-            refused = await client.post(f"{BASE}/{sid}/plans/{plan_id}/reserve?execution_environment=live")
-            self.assertEqual(refused.status_code, 409, refused.text)
-            detail = refused.json()["detail"]
-            self.assertEqual(detail["rejection_reason"], "PLAN_ENVIRONMENT_MISMATCH")
-            self.assertEqual(detail["bound_environment"], "paper")
-            self.assertEqual(detail["requested_environment"], "live")
-        finally:
-            self._stop_patches()
-
-    async def test_execute_and_trail_are_worker_proof_and_cross_owner_404(self):
+    async def test_execution_trail_is_worker_proof_and_cross_owner_404(self):
         repo, sid, plan_id = await self._admitted_plan(environment="paper")
         _, raw_token = self._worker_repo()
 
         client = self._proposal_client(repo=repo, username=None)
         try:
-            for method, path in (
-                ("post", f"{BASE}/{sid}/plans/{plan_id}/execute"),
-                ("get", f"{BASE}/{sid}/plans/{plan_id}/executions"),
-            ):
-                response = await getattr(client, method)(
-                    path, headers={"Authorization": f"Bearer {raw_token}"}
-                )
-                self.assertEqual(response.status_code, 401, path)
+            response = await client.get(
+                f"{BASE}/{sid}/plans/{plan_id}/executions",
+                headers={"Authorization": f"Bearer {raw_token}"},
+            )
+            self.assertEqual(response.status_code, 401)
         finally:
             self._stop_patches()
 
         client = self._proposal_client(repo=repo, username="someone-else")
         try:
-            foreign_execute = await client.post(f"{BASE}/{sid}/plans/{plan_id}/execute")
-            self.assertEqual(foreign_execute.status_code, 404)
             foreign_trail = await client.get(f"{BASE}/{sid}/plans/{plan_id}/executions")
             self.assertEqual(foreign_trail.status_code, 404)
         finally:
@@ -2899,17 +2815,5 @@ class ExecutionOwnerApiTests(_ProposalApiHarness):
         try:
             response = await client.get(f"{BASE}/{sid}/plans/no-such-plan/executions")
             self.assertEqual(response.status_code, 404)
-        finally:
-            self._stop_patches()
-
-    async def test_execute_enforces_same_origin(self):
-        repo, sid, plan_id = await self._admitted_plan(environment="paper")
-        client = self._proposal_client(repo=repo)
-        try:
-            response = await client.post(
-                f"{BASE}/{sid}/plans/{plan_id}/execute",
-                headers={"Origin": "http://evil.example"},
-            )
-            self.assertEqual(response.status_code, 403)
         finally:
             self._stop_patches()

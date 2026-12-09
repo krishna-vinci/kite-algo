@@ -38,6 +38,7 @@ import pytest
 # calendar, so the market session is supplied as EVIDENCE through the production
 # seam rather than guessed (see tests/support/market_session_stub.py).
 from tests.support.market_session_stub import open_market_session  # noqa: F401
+from tests.support.execution_requests import execution_service_for_app
 
 from tests.integration.test_hosted_live_phase2a_routes_postgres import (
     APP_ADMIN_PASSWORD,
@@ -634,11 +635,11 @@ def test_a_confirmed_fill_cannot_be_outrun_by_a_pre_lock_funds_read(pg, live_env
             )
             assert c_response.status_code < 400, c_response.text
             c_plan = c_response.json()["plan"]["plan_id"]
-            c_reserved = await client.post(
-                f"/api/strategies/{c_attempt['strategy_id']}/plans/{c_plan}/reserve"
+            service = execution_service_for_app(env.app, env.factory)
+            pipeline_plan = service.pipeline.plan(c_plan)
+            c_reservation = service.pipeline.reserve(
+                pipeline_plan, environment="live", actor="app:admin"
             )
-            assert c_reserved.status_code < 400, c_reserved.text
-            c_reservation = c_reserved.json()
             assert float(c_reservation["reserved_notional_inr"]) == requirement, c_reservation
 
             # -- strategy B: materialized and funded by its own confirmed reduction,

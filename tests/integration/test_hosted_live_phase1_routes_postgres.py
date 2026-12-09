@@ -13,8 +13,9 @@ plan: they are produced by the platform's own routes, in this order:
 3. the child submits its ``single_instrument`` proposal over
    ``/api/algo-workers/worker/proposals`` with that token, producing the frozen,
    run-bound plan;
-4. the operator reserves, approves and EXECUTES that plan over the public route,
-   which dispatches through the live executor to the FAKE BROKER BOUNDARY only;
+4. the plan becomes an execution request; the dispatcher admits, reserves,
+   approves and executes it through the live executor to the FAKE BROKER
+   BOUNDARY only;
 5. the platform's ordinary ingestion artifacts (``live_order_intents``,
    ``order_trade_fills``, ``order_state_projection``) drive the real
    ``LiveOutcomeConsumer``: attributed +10, then a reducing exit to 0;
@@ -42,6 +43,7 @@ import pytest
 # calendar, so the market session is supplied as EVIDENCE through the production
 # seam rather than guessed (see tests/support/market_session_stub.py).
 from tests.support.market_session_stub import open_market_session  # noqa: F401
+from tests.support.execution_requests import execute_plan_request_for_app
 
 PG_ADMIN = os.environ.get("RECONCILIATION_PG_ADMIN") or os.environ.get(
     "ACCEPTANCE_ADMIN_DSN", "postgresql://postgres:testonly@127.0.0.1:15433/postgres"
@@ -540,12 +542,6 @@ def test_hosted_live_acceptance_through_public_routes(pg, live_env):
             assert listed.status_code == 200, listed.text
             assert any(row["proposal_id"] == proposal.json()["proposal_id"] for row in listed.json()["journal"])
 
-            # ---------------------------------------- entry through the route
-            reserved = await _post(client, f"/api/strategies/{strategy_id}/plans/{entry_plan_id}/reserve")
-            assert reserved.status_code < 400, reserved.text
-            reservation = reserved.json()
-            assert reservation["execution_environment"] == "live", reservation
-
             # The live book must be PUBLISHED before the approval pins it: a
             # never-published book is unknown, not flat, so the executor refuses
             # to size a step against it. The publication is the production
@@ -556,21 +552,11 @@ def test_hosted_live_acceptance_through_public_routes(pg, live_env):
             assert published.status_code < 400, published.text
             assert published.json()["projection_version"] >= 1, published.text
 
-            approved = await _post(
-                client,
-                f"/api/strategies/{strategy_id}/plans/{entry_plan_id}/approval",
-                json_body={
-                    "reservation_id": reservation["reservation_id"],
-                    "validity_seconds": 900,
-                },
-            )
-            assert approved.status_code < 400, approved.text
-
-            entry = await _post(
-                client, f"/api/strategies/{strategy_id}/plans/{entry_plan_id}/execute"
-            )
+            # ---------------------------------------- entry through a request
+            entry = await execute_plan_request_for_app(app, factory, entry_plan_id)
             assert entry.status_code < 400, entry.text
             assert entry.json()["broker_order_ids"] == ["OID-ACC-ENTRY"], entry.text
+            assert entry.reservation["execution_environment"] == "live", entry.reservation
 
             # ----------------------------- ordinary ingestion + real consumer
             _ingest_fill(
@@ -613,22 +599,7 @@ def test_hosted_live_acceptance_through_public_routes(pg, live_env):
             assert exit_proposal.status_code < 400, exit_proposal.text
             exit_plan_id = str(exit_proposal.json()["plan"]["plan_id"])
 
-            exit_reserved = await _post(
-                client, f"/api/strategies/{strategy_id}/plans/{exit_plan_id}/reserve"
-            )
-            assert exit_reserved.status_code < 400, exit_reserved.text
-            exit_approved = await _post(
-                client,
-                f"/api/strategies/{strategy_id}/plans/{exit_plan_id}/approval",
-                json_body={
-                    "reservation_id": exit_reserved.json()["reservation_id"],
-                    "validity_seconds": 900,
-                },
-            )
-            assert exit_approved.status_code < 400, exit_approved.text
-            exit_result = await _post(
-                client, f"/api/strategies/{strategy_id}/plans/{exit_plan_id}/execute"
-            )
+            exit_result = await execute_plan_request_for_app(app, factory, exit_plan_id)
             assert exit_result.status_code < 400, exit_result.text
             assert exit_result.json()["broker_order_ids"] == ["OID-ACC-EXIT"], exit_result.text
             intent, _context = broker.calls[-1]

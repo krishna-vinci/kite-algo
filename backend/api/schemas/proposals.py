@@ -106,42 +106,6 @@ class ProposalListResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-class ExecutionStepOut(BaseModel):
-    """One derived step outcome as the executor returned it."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    step_no: int
-    event: str
-    paper_order_id: Optional[str] = None
-    #: Broker order ids bound to this step by the live submission claim (empty
-    #: for paper steps, which carry ``paper_order_id``).
-    broker_order_ids: List[str] = Field(default_factory=list)
-    filled_quantity: Optional[int] = None
-    refusal_reason: Optional[str] = None
-    #: The step's DURABLE state (live only). ``withheld`` means the step was
-    #: materialized as in-flight work and is waiting for its prerequisites to
-    #: fill: nothing has been sent for it, and only the sequence pass may release
-    #: it. ``depends_on`` names those prerequisite step numbers.
-    state: Optional[str] = None
-    withheld: bool = False
-    depends_on: List[int] = Field(default_factory=list)
-    detail: Dict[str, Any] = Field(default_factory=dict)
-
-
-class ExecutionResponse(BaseModel):
-    """The result of one owner-triggered paper execution."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    plan_id: str
-    status: str
-    steps: List[ExecutionStepOut] = Field(default_factory=list)
-    reservation_id: Optional[str] = None
-    paper_order_ids: List[str] = Field(default_factory=list)
-    broker_order_ids: List[str] = Field(default_factory=list)
-
-
 class ExecutionEventRow(BaseModel):
     """One append-only trail row (D-3): a fact, never a state."""
 

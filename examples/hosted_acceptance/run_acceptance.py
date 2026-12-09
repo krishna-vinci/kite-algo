@@ -14,8 +14,9 @@ What this runs (all against a DISPOSABLE database and a loopback API):
 4. the real supervisor (``backend.strategies.supervisor``) claiming that job,
    preparing the launch (a real child credential), spawning the real child
    (``python -m kite_algo_worker.hosted <example>``) with a minimal environment;
-5. the child submitting entry and reducing-exit proposals over HTTP; the operator
-   performing reserve + execute through the production routes between them;
+5. the child submitting entry and reducing-exit proposals over HTTP; each plan
+   becoming an execution request that the real dispatcher reserves, approves and
+   executes between them;
 6. verification of attributed fills, the execution trail, the reservation, the
    job/attempt and the supervisor's process-cleanup evidence.
 
@@ -26,6 +27,7 @@ is contacted, no notification is sent and no live gate is opened.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
 import socket
@@ -36,6 +38,7 @@ import time
 import traceback
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
 REPO = Path(__file__).resolve().parents[2]
@@ -361,13 +364,58 @@ def wait_for_plan(session_factory, strategy_id: str, *, count: int, deadline_s: 
     )
 
 
-def execute_plan(operator: Operator, strategy_id: str, plan_id: str) -> Dict[str, Any]:
-    operator.post(
-        f"/api/strategies/{strategy_id}/plans/{plan_id}/reserve?execution_environment=paper"
+def execute_plan(
+    app, session_factory, strategy_id: str, plan_id: str
+) -> Dict[str, Any]:
+    from backend.api.routers import strategies as strategies_router
+    from backend.strategies.execution_dispatcher import HostedExecutionDispatcher
+    from backend.strategies.execution_requests import ExecutionRequestService
+    from backend.strategies.repository import SqlAlchemyStrategyRepository
+
+    pipeline = strategies_router._plan_pipeline(
+        SimpleNamespace(app=app, headers={}), session_factory
     )
-    trail = operator.post(f"/api/strategies/{strategy_id}/plans/{plan_id}/execute")
-    step("operator_execute", plan_id=plan_id, status=trail.get("status"), steps=trail.get("steps"))
-    return trail
+    service = ExecutionRequestService(session_factory, pipeline=pipeline)
+    plan = service.pipeline.plan(plan_id)
+    binding = service.pipeline.binding(plan)
+    run_id = str(binding.get("strategy_run_id") or "")
+    job = SqlAlchemyStrategyRepository(session_factory).get_job_by_run_id(run_id)
+    if job is None:
+        raise RuntimeError(f"run {run_id} has no strategy job")
+    created = service.create_for_job(
+        job=job,
+        plan_id=plan_id,
+        idempotency_key=f"acceptance-{uuid.uuid4().hex}",
+    )
+    request = created["request"]
+    if request["status"] == "awaiting_approval":
+        request = service.approve(
+            str(request["request_id"]),
+            owner_id=str(request["owner_id"]),
+            strategy_id=str(request["strategy_id"]),
+            actor=str(request["owner_id"]),
+        )["request"]
+    dispatcher = HostedExecutionDispatcher(
+        session_factory, service=service, owns_writer=lambda: False
+    )
+    counts = asyncio.run(dispatcher.poll_once())
+    row = service.get(str(request["request_id"])) or request
+    result = dict(dict(row.get("execution_detail") or {}).get("result") or {})
+    if not result:
+        result = {
+            "plan_id": plan_id,
+            "status": row.get("status"),
+            "refusal_code": row.get("refusal_code"),
+        }
+    step(
+        "operator_execute",
+        request_id=row.get("request_id"),
+        dispatcher=counts,
+        plan_id=plan_id,
+        status=result.get("status"),
+        steps=result.get("steps"),
+    )
+    return result
 
 
 # ---------------------------------------------------------------- child + supervisor
@@ -771,7 +819,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         first = wait_for_plan(session_factory, strategy_id, count=1, deadline_s=args.timeout)
         step("entry_plan_frozen", plan_id=first["plan_id"])
-        entry_trail = execute_plan(operator, strategy_id, first["plan_id"])
+        entry_trail = execute_plan(
+            app, session_factory, strategy_id, first["plan_id"]
+        )
         # Attribution is published on demand: the operator publishes the entry fill
         # before the reducing plan is executed, so the exit's target is computed
         # against the position that actually exists.
@@ -785,7 +835,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         second = wait_for_plan(session_factory, strategy_id, count=2, deadline_s=args.timeout)
         step("exit_plan_frozen", plan_id=second["plan_id"])
-        exit_trail = execute_plan(operator, strategy_id, second["plan_id"])
+        exit_trail = execute_plan(
+            app, session_factory, strategy_id, second["plan_id"]
+        )
         publish_positions(operator, strategy_id)
         step(
             "final_position_attributed",

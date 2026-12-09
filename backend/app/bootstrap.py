@@ -157,7 +157,7 @@ async def start_live_outcome_consumer(app: FastAPI) -> Optional[asyncio.Task]:
 def ensure_governed_execution_state(app: FastAPI) -> None:
     """Wire the shared plan pipeline into app state (idempotent).
 
-    The operator routes and the background dispatcher must take the SAME path
+    The execution-request dispatcher and owner actions must take the SAME path
     from a frozen plan to an execution, so the pipeline is built once here from
     the app's session factory and executors. Injected state wins, so a test can
     supply SQLite-backed collaborators.
@@ -900,7 +900,7 @@ async def _app_lifespan(app: FastAPI):
 
         # Governed hosted execution (Phase 2): the bounded dispatcher turns an
         # owner approval or a matching autonomous grant into work through the
-        # SAME shared pipeline the operator routes use. The paper/live executors
+        # SAME shared pipeline owner actions use. The paper/live executors
         # are constructed lazily and read the app-state services, so a
         # deployment without a paper runtime refuses paper execution by name.
         ensure_governed_execution_state(app)
