@@ -140,6 +140,7 @@ class KiteWriter:
         self._db_lock = asyncio.Lock()
         self._wake = asyncio.Event()
         self._recheck = asyncio.Event()
+        self._failed_attempts = 0
         self._executor = ThreadPoolExecutor(max_workers=_MAX_IN_FLIGHT, thread_name_prefix="kite-writer")
         self._report_ownership()
         self._tasks = (asyncio.create_task(self._monitor(connect)), asyncio.create_task(self._dispatch()))
@@ -251,8 +252,14 @@ class KiteWriter:
                         await self._connection.fetchval("SELECT 1")
                         if self._clock() - self._last_saved >= 60:
                             await self._save_budget(self._connection)
-                except Exception:
-                    logger.exception("Kite writer could not establish or verify ownership")
+                    self._failed_attempts = 0
+                except Exception as exc:
+                    # A first failure is usually the database still starting; the retry follows shortly.
+                    self._failed_attempts += 1
+                    if self._failed_attempts == 1 and self._connection is None:
+                        logger.info("Kite writer could not reach the database yet (%r); retrying", exc)
+                    else:
+                        logger.exception("Kite writer could not establish or verify ownership")
                     await self._disconnect()
 
             self._report_ownership()

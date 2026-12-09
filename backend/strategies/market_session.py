@@ -426,14 +426,21 @@ def _default_mcx_day_reader(day: date) -> Optional[Dict[str, Any]]:
     return dict(sessions[0]) if len(sessions) == 1 else None
 
 
+_mcx_warned_on: Optional[date] = None
+
+
 def _mcx_row(day: date, reader: Optional[McxDayReader]) -> Optional[Mapping[str, Any]]:
     """Read one MCX day; a failed read is 'not imported', never 'closed'."""
     try:
         return (reader or _default_mcx_day_reader)(day)
     except Exception as exc:  # noqa: BLE001 - MCX degrades to the unverified clock
-        logger.warning(
-            "mcx_calendar_unavailable", extra={"day": day.isoformat(), "error": repr(exc)}
-        )
+        global _mcx_warned_on
+        today = datetime.now(IST).date()
+        if _mcx_warned_on != today:  # the MCX calendar is optional: log once a day
+            _mcx_warned_on = today
+            logger.warning(
+                "mcx_calendar_unavailable", extra={"day": day.isoformat(), "error": repr(exc)}
+            )
         return None
 
 

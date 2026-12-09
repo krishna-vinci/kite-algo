@@ -124,6 +124,28 @@ async def _schedule_daily_token_refresh() -> None:
             set_component_status("daily_token_scheduler", "degraded", detail=str(e))
             await asyncio.sleep(30)
 
+async def _alert_calendar_ending(today) -> None:
+    """One owner alert a day while the imported NSE calendar has 20 days or fewer left."""
+    from backend.platform.trading_readiness import (
+        CALENDAR_WARN_DAYS,
+        calendar_days_left,
+        read_nse_calendar_end,
+    )
+
+    try:
+        end = await asyncio.to_thread(read_nse_calendar_end)
+    except Exception:
+        logging.warning("[SCHED] Could not read the NSE calendar end", exc_info=True)
+        return
+    left = calendar_days_left(end, today)
+    if left is not None and left <= CALENDAR_WARN_DAYS:
+        alert_owner_nowait(
+            key=f"calendar:ends:{today.isoformat()}",
+            title="Trading calendar is running out",
+            message=f"The NSE calendar ends on {end.isoformat()}. The app adds next year when NSE publishes it.",
+        )
+
+
 async def _schedule_exchange_calendar_refresh(
     *,
     now_fn=None,
@@ -178,6 +200,7 @@ async def _schedule_exchange_calendar_refresh(
             set_component_status("calendar_refresh_scheduler", "running", detail=f"Refreshing official NSE calendar for {years}")
             result = await _refresh(years)
             status = str((result or {}).get("status") or "success")
+            await _alert_calendar_ending(current.date())
             if status == "failure":
                 set_component_status(
                     "calendar_refresh_scheduler",

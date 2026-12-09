@@ -39,7 +39,7 @@ async def publish_event(channel: str, payload: Dict):
     try:
         redis_client = get_redis()
         await redis_client.publish(channel, _json_dumps(payload))
-        logger.info(
+        logger.debug(
             f"[ALERTS-PUB] Published event to channel '{channel}': {payload.get('type')}"
         )
     except RedisConnectionError:

@@ -53,6 +53,28 @@ async def test_reduction_gets_next_slot_without_exceeding_nine_per_second():
 
 
 @pytest.mark.asyncio
+async def test_first_failed_connect_is_info_and_the_retry_takes_the_lock(caplog):
+    db, clock = Database(), Clock()
+    calls = []
+
+    async def connect():
+        calls.append(1)
+        if len(calls) == 1:
+            raise OSError("database is starting")
+        return await db.connect()
+
+    writer = KiteWriter(clock=clock, sleep=clock.sleep, retry_seconds=0.01)
+    with caplog.at_level("INFO", logger="backend.broker_api.orders.writer"):
+        writer.start(connect)
+        try:
+            await until(writer.owns_writer_lock)
+        finally:
+            await writer.stop()
+    assert not [record for record in caplog.records if record.levelname == "ERROR"]
+    assert any("could not reach the database yet" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.asyncio
 async def test_non_owner_refuses_then_takes_over_and_lost_connection_fences_send():
     db, clock = Database(), Clock()
     first = make_writer(db, clock)

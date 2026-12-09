@@ -12,16 +12,27 @@ const CHECKS: Record<string, CheckCopy> = {
   redis: { label: "App services", ok: "Running", problem: "An app service is down" },
   heartbeats: { label: "Background jobs", ok: "Running", problem: "A background job has stopped" },
   backups: { label: "Backup", ok: "Done in the last day", problem: "No backup in the last day" },
+  calendar: { label: "Trading calendar", ok: "Covers the year", problem: "The trading calendar has ended" },
 };
 
 export type CheckView = {
   key: string;
   label: string;
   text: string;
-  state: "ok" | "resting" | "problem";
+  state: "ok" | "resting" | "warn" | "problem";
   blocksBuying: boolean;
   detail: string;
 };
+
+/** A warn state is a heads-up, not a failure. */
+function warnText(key: string, detail: string): string {
+  if (key === "calendar") {
+    const end = detail.match(/\d{4}-\d{2}-\d{2}/)?.[0];
+    const when = end ? new Date(`${end}T00:00:00`).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" }) : "soon";
+    return `Trading calendar ends on ${when}. The app adds next year when NSE publishes it.`;
+  }
+  return detail;
+}
 
 export function readinessChecks(readiness: TradingReadiness | undefined): CheckView[] {
   const checks = readiness?.checks ?? {};
@@ -31,11 +42,12 @@ export function readinessChecks(readiness: TradingReadiness | undefined): CheckV
     .sort(([a], [b]) => rank(a) - rank(b))
     .map(([key, check]) => {
       const copy = CHECKS[key] ?? { label: key.replaceAll("_", " "), ok: "Working", problem: check.detail };
-      const state = check.status === "ok" ? "ok" : check.status === "skipped" ? "resting" : "problem";
+      const state =
+        check.status === "ok" ? "ok" : check.status === "skipped" ? "resting" : check.status === "warn" ? "warn" : "problem";
       return {
         key,
         label: copy.label,
-        text: state === "ok" ? copy.ok : state === "resting" ? "Market closed" : copy.problem,
+        text: state === "ok" ? copy.ok : state === "resting" ? "Market closed" : state === "warn" ? warnText(key, check.detail) : copy.problem,
         state,
         blocksBuying: check.gates_entries,
         detail: check.detail,

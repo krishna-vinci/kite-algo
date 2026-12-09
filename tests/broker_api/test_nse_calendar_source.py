@@ -488,3 +488,18 @@ def test_scheduler_cancellation_stops_cleanly():
 
     asyncio.run(main())
     assert get_components()["calendar_refresh_scheduler"]["status"] == "stopped"
+
+
+def test_scheduler_alerts_the_owner_once_a_day_while_the_calendar_is_ending(monkeypatch):
+    from backend.app import schedulers
+    from backend.platform import trading_readiness
+
+    alerts = []
+    monkeypatch.setattr(trading_readiness, "read_nse_calendar_end", lambda: date(2026, 12, 31))
+    monkeypatch.setattr(schedulers, "alert_owner_nowait", lambda **kwargs: alerts.append(kwargs))
+    asyncio.run(schedulers._alert_calendar_ending(date(2026, 12, 11)))
+    asyncio.run(schedulers._alert_calendar_ending(date(2026, 12, 10)))
+    monkeypatch.setattr(trading_readiness, "read_nse_calendar_end", lambda: date(2027, 12, 31))
+    asyncio.run(schedulers._alert_calendar_ending(date(2026, 12, 12)))
+
+    assert [alert["key"] for alert in alerts] == ["calendar:ends:2026-12-11"]

@@ -52,6 +52,16 @@ describe("Needs you", () => {
     const [need] = buildNeeds({ strategies: [], checks, unresolvedOrders: 0, now: NOW });
     expect(need.text).toBe("Kite login has expired. Nothing can be bought or sold until the app logs in again.");
   });
+
+  it("shows a calendar warning as a heads-up, not a need", () => {
+    const checks = readinessChecks({
+      entry_open: true,
+      checks: { calendar: { status: "warn", age_s: null, detail: "NSE trading calendar ends on 2026-12-31", gates_entries: false } },
+    });
+    expect(checks[0].state).toBe("warn");
+    expect(checks[0].text).toBe("Trading calendar ends on 31 Dec 2026. The app adds next year when NSE publishes it.");
+    expect(buildNeeds({ strategies: [], checks, unresolvedOrders: 0, now: NOW })).toEqual([]);
+  });
 });
 
 describe("headline", () => {

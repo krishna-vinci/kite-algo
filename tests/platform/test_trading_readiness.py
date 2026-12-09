@@ -1,7 +1,7 @@
 import asyncio
 from contextlib import nullcontext
 from dataclasses import replace
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -42,6 +42,7 @@ def readers():
             "last_heartbeat": ago(180).isoformat(), "meta": {"interval_seconds": 60},
         }}),
         oldest_unresolved=AsyncMock(return_value=ago(600)),
+        calendar_end=AsyncMock(return_value=date(2027, 12, 31)),
     )
 
 
@@ -53,7 +54,7 @@ async def test_all_checks_are_ok_at_their_freshness_limits(readers):
     assert result.entry_open
     assert not result.failing
     assert {name: check.status for name, check in result.checks.items()} == dict.fromkeys(
-        ("redis", "broker", "ingest", "ticks", "unknown_outcomes", "backups", "heartbeats", "stuck_work"),
+        ("redis", "broker", "ingest", "ticks", "unknown_outcomes", "backups", "heartbeats", "stuck_work", "calendar"),
         "ok",
     )
 
@@ -131,6 +132,21 @@ async def test_advisory_checks_degrade_without_closing_entries(readers):
     readers.backup_last_success.return_value = ago(26 * 3600 + 1)
     result = await readiness.evaluate(now=NOW, readers=readers)
     assert result.checks["backups"].status == "degraded"
+
+
+@pytest.mark.parametrize(
+    "end, status", [(date(2026, 12, 28), "ok"), (date(2026, 12, 27), "warn"),
+                    (date(2026, 12, 7), "warn"), (date(2026, 12, 6), "down"), (None, "down")],
+)
+@pytest.mark.asyncio
+async def test_calendar_warns_inside_twenty_days_and_never_gates(readers, end, status):
+    readers.calendar_end.return_value = end
+
+    result = await readiness.evaluate(now=NOW, readers=readers)
+
+    assert result.checks["calendar"].status == status
+    assert not result.checks["calendar"].gates_entries
+    assert result.entry_open
 
 
 @pytest.mark.asyncio

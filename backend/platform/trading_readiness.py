@@ -7,7 +7,7 @@ import logging
 import os
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from time import monotonic
 from typing import Any
@@ -30,6 +30,7 @@ BROKER_PROBE_INTERVAL_S = 300.0
 REFRESH_INTERVAL_S = 10.0
 MAX_GATE_AGE_S = 120.0
 BACKUP_MARKER = Path("/backup-status/LAST_SUCCESS")
+CALENDAR_WARN_DAYS = 20
 
 
 @dataclass(frozen=True)
@@ -133,6 +134,23 @@ def _read_backup_last_success() -> datetime | None:
     return datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
 
 
+def read_nse_calendar_end() -> date | None:
+    """Last session date of the imported NSE calendar, or None when nothing is imported."""
+    from backend.app.database import get_db_connection
+    from backend.broker_api.market.exchange_calendar import get_calendar_status
+
+    conn = get_db_connection()
+    try:
+        end = get_calendar_status(conn, "NSE", "CM")["coverage_end"]
+    finally:
+        conn.close()
+    return date.fromisoformat(end) if end else None
+
+
+def calendar_days_left(end: date | None, today: date) -> int | None:
+    return None if end is None else (end - today).days
+
+
 def _read_oldest_unresolved() -> datetime | None:
     from backend.api.services.owner_actions import LIVE_UNRESOLVED_STATES
     from backend.broker_api.orders.admission import OPEN_CLAIMS
@@ -171,6 +189,9 @@ class Readers:
     )
     system_user_id: Callable[[], Awaitable[str | None]] = (
         lambda: asyncio.to_thread(_read_system_user_id)
+    )
+    calendar_end: Callable[[], Awaitable[date | None]] = (
+        lambda: asyncio.to_thread(read_nse_calendar_end)
     )
     nse_session: Callable[[datetime], Awaitable[Mapping[str, Any]]] = (
         lambda now: asyncio.to_thread(session_state, "NSE", now)
@@ -278,6 +299,18 @@ async def _stuck_work(now: datetime, readers: Readers) -> tuple[str, float | Non
     return "ok", age, "No live work or Kite write claim has been open for more than 10 minutes"
 
 
+async def _calendar(now: datetime, readers: Readers) -> tuple[str, float | None, str]:
+    end = await readers.calendar_end()
+    left = calendar_days_left(end, now.astimezone(IST).date())
+    if left is None:
+        return "down", None, "No NSE trading calendar is imported"
+    if left < 0:
+        return "down", None, f"NSE trading calendar ended on {end.isoformat()}"
+    if left <= CALENDAR_WARN_DAYS:
+        return "warn", None, f"NSE trading calendar ends on {end.isoformat()}"
+    return "ok", None, f"NSE trading calendar runs to {end.isoformat()}"
+
+
 async def evaluate(*, now: datetime | None = None, readers: Readers | None = None) -> Readiness:
     checked_at = now or datetime.now(timezone.utc)
     inputs = readers or Readers()
@@ -299,6 +332,7 @@ async def evaluate(*, now: datetime | None = None, readers: Readers | None = Non
         run_check(_backups, False),
         run_check(_heartbeats, False),
         run_check(_stuck_work, False),
+        run_check(_calendar, False),
     )
     failing = [
         check.name for check in results if check.gates_entries and check.status not in ("ok", "skipped")

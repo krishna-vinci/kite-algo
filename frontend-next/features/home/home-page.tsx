@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { CircleAlert, CircleCheck, CircleX, Moon } from "lucide-react";
+import { CircleAlert, CircleCheck, CircleX, Moon, TriangleAlert } from "lucide-react";
 import type { ReactNode } from "react";
 
 import { ModeChip } from "@/components/shared/mode-chip";
@@ -110,6 +110,7 @@ function StrategiesOn({
 const CHECK_ICON = {
   ok: <CircleCheck className="size-4 text-gain" aria-hidden />,
   resting: <Moon className="size-4 text-dim" aria-hidden />,
+  warn: <TriangleAlert className="size-4 text-dim" aria-hidden />,
   problem: <CircleX className="size-4 text-loss" aria-hidden />,
 };
 
