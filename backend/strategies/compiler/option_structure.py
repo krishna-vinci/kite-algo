@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
+from backend.options.protection.runtime import normalize_protection_config
 from backend.strategies.compiler.base import (
     PinnedCatalogRead,
     ResolvedPlan,
@@ -172,6 +173,11 @@ class OptionStructureCompiler(TargetCompiler):
                         "message": "protection_policy.naked must be a boolean",
                     },
                 )
+        if protection_policy is not None and "rules" in protection_policy:
+            try:
+                normalize_protection_config(protection_policy)
+            except ValueError as exc:
+                raise ValidationRefusal("OPTION_PROTECTION_RULE_INVALID", {"message": str(exc)}) from exc
         max_loss = _as_optional_object(payload.get("max_loss"), field="max_loss")
 
         resolved_legs: List[Dict[str, Any]] = []
@@ -515,7 +521,12 @@ class OptionStructureCompiler(TargetCompiler):
             "option_type": option_type,
             "moneyness": str(selection.get("moneyness") or "ATM").upper(),
         }
-        if delta_target is not None:
+        if selection.get("strike") is not None:
+            strike = _as_optional_float(selection.get("strike"))
+            if strike is None or not 0 < strike < float("inf") or delta_target is not None:
+                raise ValidationRefusal("SELECTION_POLICY_UNRESOLVABLE", {"leg_index": index})
+            resolver_kwargs["strike"] = strike
+        elif delta_target is not None:
             # A delta target names the contract by its Greek, not by strike
             # distance, so the offset the moneyness/offset pair would otherwise
             # carry is not sent -- the resolver picks one or the other.

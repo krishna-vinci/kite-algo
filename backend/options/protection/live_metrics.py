@@ -82,11 +82,12 @@ async def derive_live_option_protection_metrics(
             errors[f"option_ltp:{symbol}"] = "option LTP is missing or older than 10 seconds"
             continue
         option_ltps[symbol] = ltp
-        entry_price = float(position["entry_price"])
+        entry_price = position["entry_price"]
         exposure_sign = float(position["exposure_sign"])
         quantity = float(position["quantity"])
         premium_inputs.append((quantity, exposure_sign, ltp))
-        mtm -= quantity * exposure_sign * (ltp - entry_price)
+        if entry_price is not None:
+            mtm -= quantity * exposure_sign * (ltp - entry_price)
 
     entry_premium = _entry_combined_premium(run, positions)
     metrics: dict[str, Any] = {"open_quantity": sum(int(item["quantity"]) for item in positions)}
@@ -106,15 +107,20 @@ async def derive_live_option_protection_metrics(
             for position, (quantity, exposure_sign, _ltp) in zip(positions, premium_inputs)
         )
         metrics["combined_premium"] = round(float(current_premium), 6)
-        metrics["combined_premium_change_pct"] = round(
-            100.0 * (float(current_premium) - float(entry_premium)) / abs(float(entry_premium)),
-            6,
-        )
+        if entry_premium:
+            metrics["combined_premium_change_pct"] = round(
+                100.0 * (float(current_premium) - float(entry_premium)) / abs(float(entry_premium)),
+                6,
+            )
+        else:
+            errors["combined_premium_change_pct"] = "entry combined premium was zero"
     else:
         errors["combined_premium"] = "open legs or confirmed entry fill prices are incomplete"
         errors["combined_premium_change_pct"] = errors["combined_premium"]
 
-    if positions and len(option_ltps) == len(positions):
+    if positions and any(item["entry_price"] is None for item in positions):
+        errors["strategy_mtm"] = "one or more open option entry fill prices are unavailable"
+    elif positions and len(option_ltps) == len(positions):
         metrics["strategy_mtm"] = round(float(mtm), 6)
     elif positions:
         errors["strategy_mtm"] = "one or more open option LTPs are missing or stale"
@@ -291,8 +297,6 @@ def _open_positions(run: "OptionRunState") -> list[dict[str, Any]]:
             # inconsistent ledger as unreadable rather than inventing a position.
             continue
         entry_price = _entry_vwap(run, leg_id, entry_side, leg)
-        if entry_price is None:
-            continue
         positions.append(
             {
                 "leg_id": leg_id,

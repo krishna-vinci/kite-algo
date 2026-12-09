@@ -48,8 +48,7 @@ plans.
 - **Weak or missing today:**
   - **Intraday cadence.** Schedules fire at most once a day. A run-now loop that makes many decisions is allowed
     by the code, but no test proves it.
-  - Option index, premium and MTM stops use fresh live snapshots; position Greeks remain unavailable.
-  - **No position Greeks.**
+  - Option index, premium, MTM and configured Greek stops depend on fresh market observations.
   - No local freeze-quantity data. Supported derivative reductions use Kite autoslice.
   - **No real live order has been placed yet.** Everything live has been proven with a fake broker only.
 
@@ -468,6 +467,7 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 | `nifty500_momentum.py` | A momentum portfolio with a breadth gate; calendar-aware |
 | `options_index_setup_adjustment.py` | An index setup plus premiums and Greeks, with one bounded adjustment |
 | `options_dynamic_straddle.py` | A straddle with wings: entry, delta-threshold resize, days-to-expiry roll, exit. **One decision per run.** |
+| `options_ready_made.py` | One paper entry or expiry close per evaluation. The server chooses strikes and enforces the attached stop and optional target. |
 | `run_phase5_acceptance.py` | The acceptance harness (real API, supervisor child, disposable Postgres). Evidence is in `evidence/` (an audit record; never delete). |
 | `simple_entry_exit.py` | Entry and exit in one job, kept alive with a keep-alive loop |
 
@@ -732,20 +732,27 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 - **Expiry selectors: EXISTS.** `nearest`, `current_week`, `next_week`, `current_month` (the last expiry of the
   month), `next_month` (the last expiry of the following month) or an explicit date
   (`backend/options/market/expiry_selectors.py`). SENSEX/BANKEX selector legs resolve on BFO.
-- **Relative strikes (ATM ± N, ITMn/OTMn, `delta_target`): PARTIAL.**
+- **Relative strikes (ATM ± N, ITMn/OTMn, `delta_target`): EXISTS.**
   - They are resolved by `resolve_selection` (`backend/options/market/service.py:115-240`,
     `selection.py:16-223`), exposed to workers at `.../selection/resolve`, and wrapped by the SDK helpers
     `resolve_offset_leg`, `resolve_delta_leg` and `resolve_spread` (`sdk/.../options/resolvers.py:97-157`).
-  - **A strategy resolves first and then proposes concrete legs.** A `selection` leg inside a proposal is refused
-    with `SELECTION_POLICY_UNRESOLVABLE`, because production injects no `chain_resolver` (`proposals.py:241-243`,
-    `option_structure.py:499-508`).
-  - The examples use a point offset from spot in strategy code.
+  - Proposals may use `selection` legs. The production chain resolver selects a contract and the compiler resolves
+    its identity from the pinned catalog. Ready-made entries use exact-strike selections so a later ATM move cannot
+    change the geometry whose premium set the stop (`backend/strategies/proposals.py:244-279`,
+    `backend/strategies/compiler/chain_resolver.py:77-122`, `option_structure.py:485-574`).
   - **Lot size.** When a leg omits `lot_size`, the resolver uses the contract's lot size from the chain snapshot.
     If none is available it refuses with `OPTION_SELECTION_LOT_SIZE_UNAVAILABLE`. Fixed in Phase 0 (`391adf0`); it
     used to default to 1.
-- **Legacy structure templates.** `backend/options/strategy/compiler.py` defines nine templates for preview only
-  (`POST /api/algo-workers/worker/options/strategies/preview`): buy_call, sell_put, bull and bear spreads, short and long
-  straddle/strangle, iron condor. It also sets default index and premium rule boundaries.
+- **Ready-made paper structures.** `GET /api/options/ready-made/structures` lists choices.
+  `POST /api/options/ready-made/preview` returns fresh contracts, premium, Greeks, expiry payoff, warnings,
+  the exact stop and optional target, `payload` for a governed `option_structure` proposal and `risk_policy`
+  for the hosted version. The worker options preview accepts the same parameters for the hosted example.
+  The owner creates the version with trade and data capabilities. Naked shorts carry a stop, and admission
+  still applies the owner and platform risk policy (`backend/options/api/market_router.py:78-100`,
+  `backend/options/api/worker_options_router.py:261-285`, `backend/options/strategy/ready_made.py:108`,
+  `backend/strategies/admission.py:389-665`).
+- **Selected-leg templates.** `backend/options/strategy/compiler.py` also accepts caller-selected legs on the worker
+  preview route and emits rules in the enforced vocabulary, including index boundaries and premium or MTM rules.
 - **Option runs** (`backend/options/execution/`):
   - `OptionRunState` and the status lifecycle, including `adjusting` and `settled` (`models.py:12-142`,
     `lifecycle.py`).
@@ -773,8 +780,9 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   - **PARTIAL:** `transfer()` has no production caller.
 - **Repair** (`repair.py`) covers partial entry, partial exit, cleanup and a finished adjust. An ambiguous run
   escalates.
-- **Position Greeks: MISSING.** `strategy_option_runs.py:719-727` returns `available=False` explicitly. Only the
-  example sums delta, on the worker side.
+- **Position Greeks: EXISTS.** The option-run route aggregates fresh per-contract Greeks with signed open quantities
+  and reports an unavailable value when the run or a leg's market evidence is missing
+  (`backend/api/routers/strategy_option_runs.py:731-787`).
 - **UI.** The options panel is part of the strategy detail page. `/options` has a chain viewer and a payoff chart; it
   places no orders.
 
@@ -790,7 +798,6 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     - basket: SL %, target %, trailing activate/drawdown
     - `worker_stale` exit
     - MIS square-off (NSE 15:20, NFO 15:25 by default; `background.py:20-35`)
-  - **All rules are a percentage of average price.** There are no rupee, underlying or Greek rules.
   - Live prices come from `realtime_positions_service` (`worker_protection.py:427-483`).
   - A durable claim precedes any submit. Structures exit through `StagedStructureExit`; others exit the whole book
     (`protection_runtime.py:58-313,633-784`).
@@ -803,9 +810,11 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     claim even if its triggering metric has cleared; metric-only writes are limited to once per 5 s per run.
   - The `worker_protection` heartbeat records `last_breach_to_submit_ms`, measured from the scheduling tick through
     a successful exit submission.
-- **Option rule vocabulary: EXISTS for live owner runs.**
-  - The metrics are `index_ltp`, `combined_premium`, `combined_premium_change_pct`, `strategy_mtm` and
-    `open_quantity` (`backend/options/protection/models.py:24-30`).
+- **Option rule vocabulary: EXISTS for paper and live owner runs.**
+  - Rules use `index_ltp` in index points, signed `combined_premium` in points per minimum-quantity unit,
+    `combined_premium_change_pct`, `strategy_mtm` in total rupees from actual fills, `open_quantity`, `net_delta`
+    and `net_vega`. Credit is positive, debit is negative and a profitable mark gives positive MTM
+    (`backend/options/protection/models.py:24-33`, `backend/options/protection/live_metrics.py:20-141`).
   - Event-driven protection derives the run's index, option-premium, MTM, open-quantity and configured Greeks
     from fresh ticks/fills, then replaces the entire durable snapshot. Each metric records observation time and
     availability; missing/stale live values are never backfilled from older metadata and cannot trigger an exit
@@ -814,8 +823,9 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     `OPTIONS_PROTECTION_TRIGGERED`) and submits the run's short-first staged exit. Confirmed fills and terminal order
     states are read in account-scoped batches; cancelled/rejected unfilled remainders receive a new fenced attempt,
     while hedges remain held until every short is proven closed (`staged_exit.py`).
-  - **The only underlying stop today is strategy code** that reads spot and proposes an exit, and that dies with the
-    worker.
+  - Paper owner protection reads account-scoped paper order receipts and actual fill prices, claims the option run's
+    exit transition, and releases ownership after confirmed flat. It can act after the hosted worker closes
+    (`backend/options/protection/paper_exit.py:14`, `backend/api/services/protection_runtime.py:127-158,679-850`).
 - **Owner policy with generic position rules: fixed** in Phase 0 (`2502123`). It was confirmed by
   `test_generic_owner_rules_do_not_block_a_resize`: metric-less rules made every resize-up or roll acquire
   "unreadable". `_option_protection_block` now skips metric-less rules; an unsupported option metric still fails
@@ -967,7 +977,7 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
 | Equity signal, delivery | `single_instrument` CNC / cnc | EXISTS | EXISTS (fake broker only), one leg | **Needs intraday.** Only a run-now loop, not proven | Position % rules |
 | Intraday equity | `single_instrument` MIS / mis | EXISTS | EXISTS (fake broker only), one leg | Needs intraday (same gap) | % rules plus MIS square-off |
 | Futures (NFO, MCX) | `target_futures` / futures | EXISTS | EXISTS (fake broker only), one leg, `near`/`next`/`far` contract selector, roll state machine | `market_session` schedules cover the 09:00-23:30 MCX window (23:55 outside US DST); holidays honoured once imported, else `not_verified_holiday` | % rules; freeze refused only if declared |
-| Options | `option_structure` / options | EXISTS | EXISTS (fake broker only): hedge gate, LIMIT, roll, repair | Needs intraday (same gap) | % plus fresh index, premium and MTM rules; staged exit; no position Greeks |
+| Options | `option_structure` / options | EXISTS, including ready-made entries | EXISTS (fake broker only): hedge gate, LIMIT, roll, repair | Needs intraday (same gap) | Fresh index, premium, MTM and configured Greek rules; staged exit |
 | Order bundle | `intent_bundle` | EXISTS | MISSING | — | — |
 
 ## 12. Known gaps, ranked by production risk

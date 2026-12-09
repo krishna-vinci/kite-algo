@@ -41,6 +41,9 @@ class OptionProtectionRuleModel(BaseModel):
     operator: str
     threshold: float
     action: Literal["exit"] = "exit"
+    label: str | None = None
+    required: bool | None = None
+    source: str | None = None
 
 
 class OptionProtectionConfigModel(BaseModel):

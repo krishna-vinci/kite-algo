@@ -86,3 +86,126 @@ export const NIFTY_TREND: StrategyExample = {
   progressDeadline: "300",
   atTime: "09:30",
 };
+
+export const OPTIONS_READY_MADE: StrategyExample = {
+  "id": "options_ready_made",
+  "name": "Ready-made options",
+  "title": "Ready-made options, paper",
+  "summary": "Selects strikes from the current chain, with an app-enforced stop and optional target.",
+  "source": "\"\"\"Run once per evaluation on paper. Enter one structure per expiry and close it near expiry.\"\"\"\n\nimport time\nfrom datetime import date, datetime, timedelta, timezone\n\nIST = timezone(timedelta(hours=5, minutes=30))\nCLOSED = {\"exited\", \"settled\"}\nFINISHED = {\"executed\", \"refused\", \"rejected\", \"dispatch_unresolved\"}\n\n\ndef say(message):\n    print(f\"[options-ready-made] {message}\", flush=True)\n\n\ndef expiry_for(run):\n    expiries = {leg[\"expiry_key\"] for leg in run[\"legs\"]}\n    expiry, = expiries\n    return date.fromisoformat(expiry)\n\n\ndef closing_payload(ctx, run, expiry):\n    legs = []\n    for leg in run[\"legs\"]:\n        exchange, symbol = leg[\"exchange\"], leg[\"tradingsymbol\"]\n        resolved = ctx.client.resolve_ticker(f\"{exchange}:{symbol}\")\n        instrument = resolved.get(\"instrument\") or resolved\n        quantity, remainder = divmod(int(leg[\"quantity\"]), int(leg[\"lot_size\"]))\n        if remainder or not quantity or instrument.get(\"tradingsymbol\") != symbol:\n            raise ValueError(f\"Cannot size the close for {symbol}\")\n        legs.append({\n            \"exchange\": exchange,\n            \"tradingsymbol\": symbol,\n            \"instrument_token\": int(instrument[\"instrument_token\"]),\n            \"side\": \"BUY\" if leg[\"transaction_type\"] == \"SELL\" else \"SELL\",\n            \"ratio\": quantity,\n        })\n    return {\n        \"phase\": \"exit\",\n        \"option_run_id\": run[\"option_run_id\"],\n        \"underlying\": run[\"underlying\"],\n        \"expiry\": expiry.isoformat(),\n        \"product\": run[\"product\"],\n        \"legs\": legs,\n    }\n\n\ndef main(ctx):\n    if ctx.execution_mode != \"paper\":\n        say(\"Start this example in paper mode.\")\n        return 1\n    identity = ctx.run.attribution()\n    if not identity.get(\"attributed\"):\n        say(\"This run has no strategy binding.\")\n        return 1\n\n    params = dict(ctx.params or {})\n    exit_days = int(params.pop(\"exit_days_before_expiry\", 1))\n    today = datetime.now(IST).date()\n    work = ctx.run.owned_work()\n    if (work.get(\"option_runs_coverage\") or {}).get(\"coverage\") != \"known\" or work.get(\"pending\"):\n        say(\"The strategy's option book is unreadable or has pending work.\")\n        return 1\n\n    active = [row for row in work.get(\"option_runs\") or [] if row.get(\"status\") not in CLOSED]\n    if active:\n        if len(active) != 1 or active[0].get(\"status\") != \"entered\":\n            say(\"The option run has unsettled work.\")\n            return 0\n        held = active[0]\n        expiry = expiry_for(held)\n        if (expiry - today).days > exit_days:\n            say(f\"Holding the protected structure through the next evaluation. Expiry {expiry}.\")\n            return 0\n        payload = closing_payload(ctx, held, expiry)\n    else:\n        if work.get(\"coverage\") != \"known\" or any(\n            row.get(\"net_quantity\") for row in work.get(\"positions\") or []\n        ):\n            say(\"The strategy's positions must be known and flat before entry.\")\n            return 1\n        preview = ctx.client.options.preview_strategy(params)\n        if (date.fromisoformat(preview[\"expiry\"]) - today).days <= exit_days:\n            say(\"The chosen expiry is already within the exit window.\")\n            return 0\n        if any(row.get(\"expiry\") == preview[\"expiry\"] for row in work.get(\"option_runs\") or []):\n            say(f\"Already traded expiry {preview['expiry']}. Waiting for the next one.\")\n            return 0\n        payload = preview[\"payload\"]\n\n    occurrence = ctx.occurrence or {}\n    evaluation_id = occurrence.get(\"evaluation_id\") or f\"options-ready-made-{ctx.run_id}\"\n    submitted = ctx.run.submit_and_request_execution(\n        {\n            \"evaluation_id\": evaluation_id,\n            \"evaluation_kind\": occurrence.get(\"evaluation_kind\") or \"run_now\",\n            \"strategy_id\": identity[\"strategy_id\"],\n            \"strategy_run_id\": ctx.run_id,\n            \"account_scope\": identity[\"account_id\"],\n            \"target_kind\": \"option_structure\",\n            \"payload\": payload,\n        },\n        idempotency_key=evaluation_id,\n    )\n    request_id = (submitted.get(\"execution_request\") or {}).get(\"request_id\")\n    if not request_id:\n        say(f\"Plan refused: {submitted.get('refusal') or submitted}\")\n        return 1\n\n    deadline = time.monotonic() + 120\n    while time.monotonic() < deadline:\n        outcome = ctx.run.execution_request(request_id)\n        status = outcome.get(\"status\")\n        if status in FINISHED:\n            say(f\"Request {request_id}: {status}. {outcome.get('refusal_code') or ''}\")\n            return 0 if status == \"executed\" else 1\n        ctx.progress(f\"Waiting for paper request {request_id}\")\n        time.sleep(2)\n    say(f\"Request {request_id} still needs checking.\")\n    return 2\n",
+  "schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "Ready-made options",
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "structure"
+    ],
+    "properties": {
+      "structure": {
+        "type": "string",
+        "enum": [
+          "long_straddle",
+          "short_straddle",
+          "long_strangle",
+          "short_strangle",
+          "iron_condor",
+          "bull_call_spread",
+          "bear_put_spread",
+          "buy_call",
+          "buy_put"
+        ]
+      },
+      "underlying": {
+        "type": "string",
+        "minLength": 1,
+        "default": "NIFTY"
+      },
+      "expiry": {
+        "type": "string",
+        "minLength": 1,
+        "default": "nearest",
+        "description": "Use nearest, current_week, next_week, current_month, next_month, or YYYY-MM-DD."
+      },
+      "distance_strikes": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "Number of strikes away from ATM. Straddles use ATM. Use this or delta."
+      },
+      "delta": {
+        "type": "number",
+        "exclusiveMinimum": 0,
+        "exclusiveMaximum": 1,
+        "description": "Absolute delta of the selected contract. Use this or strike distance."
+      },
+      "wing_width": {
+        "type": "integer",
+        "minimum": 1,
+        "default": 2,
+        "description": "Number of strikes farther out for each condor or spread wing."
+      },
+      "lots": {
+        "type": "integer",
+        "minimum": 1,
+        "default": 1
+      },
+      "stop_inr": {
+        "type": "number",
+        "minimum": 0.01,
+        "description": "Maximum MTM loss in rupees to trigger an exit. Defaults from the quoted premium."
+      },
+      "target_inr": {
+        "type": "number",
+        "minimum": 0.01,
+        "description": "MTM profit in rupees to trigger an exit."
+      },
+      "exit_days_before_expiry": {
+        "type": "integer",
+        "minimum": 0,
+        "default": 1,
+        "description": "Close on a scheduled evaluation within this many calendar days of expiry."
+      }
+    },
+    "allOf": [
+      {
+        "not": {
+          "required": [
+            "distance_strikes",
+            "delta"
+          ]
+        }
+      },
+      {
+        "if": {
+          "properties": {
+            "structure": {
+              "enum": [
+                "long_straddle",
+                "short_straddle"
+              ]
+            }
+          }
+        },
+        "then": {
+          "not": {
+            "required": [
+              "delta"
+            ]
+          },
+          "properties": {
+            "distance_strikes": {
+              "const": 0
+            }
+          }
+        }
+      }
+    ]
+  },
+  "params": {
+    "structure": "iron_condor"
+  },
+  "jobKind": "finite",
+  "maxDuration": "180",
+  "progressDeadline": "60",
+  "atTime": "10:00"
+};

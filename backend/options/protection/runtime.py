@@ -3,6 +3,7 @@ from __future__ import annotations
 from backend.broker_api.instruments.instruments_repository import options_exchange_for_symbol
 
 from copy import deepcopy
+from math import isfinite
 from typing import Any
 
 from backend.options.execution.models import OptionRunState
@@ -44,6 +45,11 @@ def normalize_protection_config(protection: Any) -> dict[str, Any]:
             threshold = float(threshold_value)
         except (TypeError, ValueError) as exc:
             raise ValueError(f"Protection rule at index {index} has invalid threshold") from exc
+        if not isfinite(threshold):
+            raise ValueError(f"Protection rule at index {index} has invalid threshold")
+        action = raw.get("action") or "exit"
+        if action != "exit":
+            raise ValueError(f"Unsupported option protection action: {action}")
 
         normalized_rules.append(
             {
@@ -52,7 +58,7 @@ def normalize_protection_config(protection: Any) -> dict[str, Any]:
                 "operator": operator,
                 "threshold": threshold,
                 "role": raw.get("role") or "exit",
-                "action": raw.get("action") or "exit",
+                "action": action,
             }
         )
 

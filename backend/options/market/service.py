@@ -8,6 +8,7 @@ from fastapi import HTTPException
 
 from .analytics import compute_bounded_max_pain, compute_put_call_ratio
 from .expiry_selectors import ExpirySelectorError, resolve_expiry_selector
+from .freshness import OPTION_CHAIN_MAX_AGE_SECONDS, OPTION_CHAIN_STALE, _finite
 from .greeks import build_greeks_view
 from .models import ResolvedOptionContract
 from .selection import resolve_delta_contract, resolve_offset_contract
@@ -41,8 +42,18 @@ class OptionsMarketService:
             "updated_at": self._iso_str(snapshot.get("updated_at")),
         }
 
-    def get_chain(self, underlying: str, expiry: str | None) -> dict[str, Any]:
+    def get_chain(
+        self, underlying: str, expiry: str | None, *, require_live_spot: bool = False
+    ) -> dict[str, Any]:
         normalized, snapshot = self._session_snapshot(underlying)
+        if require_live_spot:
+            health = snapshot.get("health") or {}
+            age = _finite(health.get("spot_age_sec"))
+            if health.get("spot_live") is not True or age is None or not 0 <= age <= OPTION_CHAIN_MAX_AGE_SECONDS:
+                raise HTTPException(
+                    status_code=503,
+                    detail={"code": OPTION_CHAIN_STALE, "message": f"No fresh spot quote for {normalized}."},
+                )
         selected_expiry, expiry_data = self._resolve_expiry_data(snapshot, expiry)
         chain_rows = self._normalized_chain_rows(expiry_data)
         payload = {

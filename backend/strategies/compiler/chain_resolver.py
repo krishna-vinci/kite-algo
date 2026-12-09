@@ -93,9 +93,12 @@ def build_production_chain_resolver(market_service: Any) -> ChainResolver:
         moneyness: str = "ATM",
         offset: Optional[int] = None,
         delta_target: Optional[float] = None,
+        strike: Optional[float] = None,
     ) -> Optional[Mapping[str, Any]]:
         leg_payload: Dict[str, Any] = {"option_type": option_type}
-        if delta_target is not None:
+        if strike is not None:
+            leg_payload["strike"] = strike
+        elif delta_target is not None:
             leg_payload["delta_target"] = delta_target
         else:
             kind = str(moneyness or "ATM").upper()

@@ -20,9 +20,9 @@ class StrategyFamily(str, Enum):
 
 
 class MetricKind(str, Enum):
-    INDEX_PRICE = "index_price"
-    COMBINED_PREMIUM_POINTS = "combined_premium_points"
-    BASKET_MTM_RUPEES = "basket_mtm_rupees"
+    INDEX_LTP = "index_ltp"
+    COMBINED_PREMIUM = "combined_premium"
+    STRATEGY_MTM = "strategy_mtm"
 
 
 class RuleRole(str, Enum):
