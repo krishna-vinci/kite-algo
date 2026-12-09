@@ -45,11 +45,11 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from backend.broker_api.orders.autoslice import should_autoslice
 from backend.broker_api.orders.projection_status import EXPIRED_EOD_DERIVED
+from backend.strategies.models import HostedExecutionRequest
 from backend.strategies.attribution_models import (
     EXECUTION_ENVIRONMENTS,
     AccountIngestState,
     Strategy,
-    StrategyApproval,
     StrategyExecutionBarrier,
     StrategyExecutionBarrierEvent,
     StrategyPlan,
@@ -1707,15 +1707,15 @@ def axis_no_live_evaluation_authority(
 
     try:
         approval_rows = db.execute(
-            select(StrategyApproval).where(
-                StrategyApproval.strategy_id == strategy_id,
-                StrategyApproval.status == "active",
+            select(HostedExecutionRequest.approval_id).where(
+                HostedExecutionRequest.canonical_strategy_id == strategy_id,
+                HostedExecutionRequest.approval_status == "active",
             )
         ).scalars().all()
     except (SQLAlchemyError, SettlementEvidenceUnavailable):
         approval_rows = []
-        unknown_sources.append("strategy_approvals")
-    blockers["active_approvals"] = sorted(str(row.approval_id) for row in approval_rows)
+        unknown_sources.append("hosted_execution_requests")
+    blockers["active_approvals"] = sorted(str(approval_id) for approval_id in approval_rows)
 
     try:
         job_rows = _job_rows(

@@ -130,9 +130,10 @@ def test_new_tables_and_columns_exist_in_created_schema(factory):
     assert "authorization_mode" in {
         column["name"] for column in inspect(engine).get_columns("hosted_strategies")
     }
-    assert {"actor_kind", "authorization_evidence"} <= {
-        column["name"] for column in inspect(engine).get_columns("strategy_approvals")
+    assert {"approval_pins", "approval_status", "approval_actor_kind", "approval_evidence"} <= {
+        column["name"] for column in inspect(engine).get_columns("hosted_execution_requests")
     }
+    assert "strategy_approvals" not in tables
 
 
 def test_default_authorization_mode_is_approval_based(world):

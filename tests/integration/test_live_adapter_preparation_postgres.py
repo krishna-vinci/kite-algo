@@ -20,6 +20,7 @@ import pytest
 # The suite drives its own clock in a disposable database with no imported NSE
 # calendar, so the market session is supplied as EVIDENCE through the production
 # seam rather than guessed (see tests/support/market_session_stub.py).
+from tests.support.approval_holder import seed_approval_holder  # noqa: F401
 from tests.support.market_session_stub import open_market_session  # noqa: F401
 
 PG_ADMIN = os.environ.get("RECONCILIATION_PG_ADMIN") or os.environ.get(
@@ -224,6 +225,10 @@ class _Env:
 
             self.approval = ApprovalService(session_factory=factory).approve(
                 ApprovalRequest(
+                    execution_request_id=seed_approval_holder(
+                        factory, plan_id=self.plan_id, strategy_id=self.strategy_id,
+                        account_id=self.account_id, owner_id=OWNER,
+                    ),
                     plan=self.plan(),
                     actor_id=OWNER,
                     reservation_id=str(self.reservation["reservation_id"]),

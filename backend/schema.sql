@@ -3175,62 +3175,6 @@ CREATE TABLE IF NOT EXISTS public.strategy_reservation_events (
 CREATE INDEX IF NOT EXISTS idx_reservation_events
     ON public.strategy_reservation_events (reservation_id, created_at);
 
-CREATE TABLE IF NOT EXISTS public.strategy_approvals (
-    approval_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    plan_id UUID NOT NULL,
-    strategy_id TEXT NOT NULL,
-    account_id TEXT NOT NULL,
-    reservation_id UUID NOT NULL,
-    plan_hash TEXT NOT NULL,
-    exposure_snapshot_version BIGINT NOT NULL,
-    exposure_snapshot_hash TEXT,
-    reconciliation_version BIGINT NOT NULL,
-    catalog_generation UUID NOT NULL,
-    session_product_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb,
-    -- C1.2 S3: the immutable version identity the request pinned, plus the
-    -- frozen option target/generation/policy the owner authorised against.
-    strategy_version_id TEXT,
-    version_number INTEGER,
-    source_sha256 TEXT,
-    policy_hash TEXT,
-    option_run_id TEXT,
-    based_on_generation BIGINT,
-    protection_policy_version TEXT,
-    -- "This approval owns the right to move the run FROM this generation."
-    reserved_option_generation BIGINT,
-    actor_id TEXT NOT NULL,
-    actor_kind TEXT NOT NULL DEFAULT 'manual',
-    authorization_evidence JSONB NOT NULL DEFAULT '{}'::jsonb,
-    status TEXT NOT NULL DEFAULT 'active',
-    valid_from TIMESTAMPTZ NOT NULL,
-    valid_until TIMESTAMPTZ NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    CONSTRAINT ck_appr_status CHECK (status IN ('active', 'expired', 'superseded', 'revoked')),
-    CONSTRAINT ck_appr_actor_kind CHECK (actor_kind IN ('manual', 'automatic')),
-    CONSTRAINT fk_appr_plan FOREIGN KEY (plan_id)
-        REFERENCES public.strategy_plans (plan_id) ON DELETE RESTRICT,
-    CONSTRAINT fk_appr_reservation FOREIGN KEY (reservation_id)
-        REFERENCES public.strategy_reservations (reservation_id) ON DELETE RESTRICT,
-    CONSTRAINT fk_appr_strategy_canonical
-        FOREIGN KEY (strategy_id, account_id)
-        REFERENCES public.strategies (id, account_scope) ON DELETE RESTRICT
-);
--- At most ONE active approval per plan, enforced by the database: a concurrent
--- double-approval resolves to a unique violation, never to two live approvals.
-CREATE UNIQUE INDEX IF NOT EXISTS uq_approvals_plan_active
-    ON public.strategy_approvals (plan_id) WHERE status = 'active';
--- Two approvals can never both own one option run generation: only plans that
--- MOVE a generation (an adjust/roll) reserve one, so several exit plans may
--- still reference the same run.
-CREATE UNIQUE INDEX IF NOT EXISTS uq_approvals_option_generation_active
-    ON public.strategy_approvals (option_run_id, reserved_option_generation)
-    WHERE status = 'active' AND option_run_id IS NOT NULL
-      AND reserved_option_generation IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_approvals_option_run
-    ON public.strategy_approvals (option_run_id);
-CREATE INDEX IF NOT EXISTS idx_approvals_strategy
-    ON public.strategy_approvals (strategy_id, created_at);
-
 -- The counter an approval pins, so divergence discovered AFTER approval
 -- invalidates it. Bumped inside reconcile_account in the same transaction as the
 -- state write, so the version can never disagree with the classification.
@@ -3877,6 +3821,14 @@ CREATE TABLE IF NOT EXISTS public.hosted_execution_requests (
     decision_evidence JSONB NOT NULL DEFAULT '{}'::jsonb,
     approval_id UUID,
     reservation_id UUID,
+    -- The owner approval for this request's plan lives on the request row that
+    -- wrote it (the "holder"); a request that reused it only records approval_id.
+    approval_pins JSONB NOT NULL DEFAULT '{}'::jsonb,
+    approval_status TEXT NOT NULL DEFAULT 'none',
+    approval_actor_kind TEXT,
+    approval_evidence JSONB,
+    approval_valid_from TIMESTAMPTZ,
+    approval_valid_until TIMESTAMPTZ,
     execution_detail JSONB NOT NULL DEFAULT '{}'::jsonb,
     dispatch_claim_id TEXT,
     dispatch_claimed_at TIMESTAMPTZ,
@@ -3907,9 +3859,8 @@ CREATE TABLE IF NOT EXISTS public.hosted_execution_requests (
     CONSTRAINT fk_hosted_execution_request_grant
         FOREIGN KEY (grant_id) REFERENCES public.hosted_execution_grants (grant_id)
         ON DELETE RESTRICT,
-    CONSTRAINT fk_hosted_execution_request_approval
-        FOREIGN KEY (approval_id) REFERENCES public.strategy_approvals (approval_id)
-        ON DELETE RESTRICT,
+    CONSTRAINT ck_hosted_execution_request_approval_status CHECK (approval_status IN (
+        'none', 'active', 'superseded', 'revoked', 'expired')),
     CONSTRAINT fk_hosted_execution_request_reservation
         FOREIGN KEY (reservation_id)
         REFERENCES public.strategy_reservations (reservation_id) ON DELETE RESTRICT
@@ -3920,6 +3871,23 @@ CREATE INDEX IF NOT EXISTS idx_hosted_execution_request_state
     ON public.hosted_execution_requests (status, created_at);
 CREATE INDEX IF NOT EXISTS idx_hosted_execution_request_run
     ON public.hosted_execution_requests (strategy_run_id, created_at DESC);
+-- At most ONE active approval per plan, enforced by the database: a concurrent
+-- double-approval resolves to a unique violation, never to two live approvals.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_hosted_execution_request_approval_plan_active
+    ON public.hosted_execution_requests (plan_id) WHERE approval_status = 'active';
+-- Two approvals can never both own one option run generation: only plans that
+-- MOVE a generation (an adjust/roll) reserve one, so several exit plans may
+-- still reference the same run.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_hosted_execution_request_approval_option_generation
+    ON public.hosted_execution_requests
+    ((approval_pins->>'option_run_id'), (approval_pins->>'reserved_option_generation'))
+    WHERE approval_status = 'active'
+      AND (approval_pins->>'option_run_id') IS NOT NULL
+      AND (approval_pins->>'reserved_option_generation') IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_hosted_execution_request_approval_scope
+    ON public.hosted_execution_requests (canonical_strategy_id, account_id, approval_status);
+CREATE INDEX IF NOT EXISTS idx_hosted_execution_request_approval_id
+    ON public.hosted_execution_requests (approval_id);
 
 CREATE TABLE IF NOT EXISTS public.hosted_execution_audit (
     audit_id BIGSERIAL PRIMARY KEY,

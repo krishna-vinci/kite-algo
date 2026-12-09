@@ -1157,7 +1157,7 @@ class ContinuationCollector:
                     session, strategy_id=strategy_id, run_id=run_id
                 )
             except SQLAlchemyError:
-                unavailable.append("strategy_approvals")
+                unavailable.append("hosted_execution_requests")
 
             # the OPTIONS lane's own durable book (a separate axis: the equity
             # projection below never sees an option structure)

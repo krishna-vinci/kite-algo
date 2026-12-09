@@ -604,6 +604,17 @@ class HostedExecutionRequest(Base):
     decision_evidence = Column(JSON, nullable=False, default=dict)
     approval_id = Column(Text, nullable=True)
     reservation_id = Column(Text, nullable=True)
+    #: The owner approval for this request's plan, held on the request row that
+    #: wrote it (``approval_status`` 'active' / 'superseded' / 'revoked'). A request
+    #: that reused an existing approval only records ``approval_id`` and keeps
+    #: ``approval_status`` 'none'. ``approval_pins`` holds every pin the approval is
+    #: bound to; a JSON null stays distinct from an empty string ("not pinned").
+    approval_pins = Column(JSON, nullable=False, default=dict, server_default=text("'{}'"))
+    approval_status = Column(Text, nullable=False, default="none", server_default="none")
+    approval_actor_kind = Column(Text, nullable=True)
+    approval_evidence = Column(JSON, nullable=True)
+    approval_valid_from = Column(DateTime(timezone=True), nullable=True)
+    approval_valid_until = Column(DateTime(timezone=True), nullable=True)
     execution_detail = Column(JSON, nullable=False, default=dict)
     dispatch_claim_id = Column(Text, nullable=True)
     dispatch_claimed_at = Column(DateTime(timezone=True), nullable=True)
@@ -659,6 +670,43 @@ class HostedExecutionRequest(Base):
         Index("idx_hosted_execution_request_strategy", "strategy_id", "created_at"),
         Index("idx_hosted_execution_request_state", "status", "created_at"),
         Index("idx_hosted_execution_request_run", "strategy_run_id", "created_at"),
+        CheckConstraint(
+            "approval_status IN ('none', 'active', 'superseded', 'revoked', 'expired')",
+            name="ck_hosted_execution_request_approval_status",
+        ),
+        #: At most ONE active approval per plan: a concurrent double-approval
+        #: resolves to a unique violation, never to two live approvals.
+        Index(
+            "uq_hosted_execution_request_approval_plan_active",
+            "plan_id",
+            unique=True,
+            postgresql_where=text("approval_status = 'active'"),
+            sqlite_where=text("approval_status = 'active'"),
+        ),
+        #: Two approvals can never both own one option run generation.
+        Index(
+            "uq_hosted_execution_request_approval_option_generation",
+            text("(approval_pins->>'option_run_id')"),
+            text("(approval_pins->>'reserved_option_generation')"),
+            unique=True,
+            postgresql_where=text(
+                "approval_status = 'active' "
+                "AND (approval_pins->>'option_run_id') IS NOT NULL "
+                "AND (approval_pins->>'reserved_option_generation') IS NOT NULL"
+            ),
+            sqlite_where=text(
+                "approval_status = 'active' "
+                "AND (approval_pins->>'option_run_id') IS NOT NULL "
+                "AND (approval_pins->>'reserved_option_generation') IS NOT NULL"
+            ),
+        ),
+        Index(
+            "idx_hosted_execution_request_approval_scope",
+            "canonical_strategy_id",
+            "account_id",
+            "approval_status",
+        ),
+        Index("idx_hosted_execution_request_approval_id", "approval_id"),
     )
 
 

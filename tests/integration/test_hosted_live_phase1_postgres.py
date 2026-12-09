@@ -19,6 +19,7 @@ import pytest
 # The suite drives its own clock in a disposable database with no imported NSE
 # calendar, so the market session is supplied as EVIDENCE through the production
 # seam rather than guessed (see tests/support/market_session_stub.py).
+from tests.support.approval_holder import seed_approval_holder  # noqa: F401
 from tests.support.kite_writer import fake_kite_writer, started_kite_writer  # noqa: F401
 from tests.support.market_session_stub import open_market_session  # noqa: F401
 
@@ -260,6 +261,10 @@ class _LiveFixture:
 
             self.approval = ApprovalService(session_factory=factory).approve(
                 ApprovalRequest(
+                    execution_request_id=seed_approval_holder(
+                        factory, plan_id=self.plan_id, strategy_id=self.strategy_id,
+                        account_id=self.account_id, owner_id=OWNER,
+                    ),
                     plan=self.plan(),
                     actor_id=OWNER,
                     reservation_id=str(self.reservation["reservation_id"]),
@@ -726,6 +731,10 @@ def test_single_instrument_live_entry_ingestion_exit_and_settlement(pg):
     )
     ApprovalService(session_factory=pg["factory"]).approve(
         ApprovalRequest(
+            execution_request_id=seed_approval_holder(
+                pg["factory"], plan_id=exit_plan_id, strategy_id=fixture.strategy_id,
+                account_id=fixture.account_id, owner_id=OWNER,
+            ),
             plan=exit_view,
             actor_id=OWNER,
             reservation_id=str(exit_reservation["reservation_id"]),
@@ -2062,7 +2071,13 @@ async def test_cnc_sell_checks_kite_at_handoff(
     pipeline = PlanExecutionPipeline(factory, margin_reader=margin, clock=lambda: fixture.now)
     plan = fixture.plan()
     reservation = pipeline.reserve(plan, environment="live", actor=OWNER)
-    pipeline.approve(plan, actor=OWNER, environment="live", reservation_id=reservation["reservation_id"])
+    pipeline.approve(
+        plan, actor=OWNER, environment="live", reservation_id=reservation["reservation_id"],
+        execution_request_id=seed_approval_holder(
+            factory, plan_id=fixture.plan_id, strategy_id=fixture.strategy_id,
+            account_id=fixture.account_id, owner_id=OWNER,
+        ),
+    )
 
     identity = dict(exchange="NSE", tradingsymbol="RELIANCE", instrument_token=738561)
     read_holdings = Mock(
@@ -2252,7 +2267,13 @@ async def test_cnc_market_buy_uses_fresh_money_at_handoff(
     pipeline = PlanExecutionPipeline(factory, margin_reader=margin, clock=lambda: fixture.now)
     plan = fixture.plan()
     reservation = pipeline.reserve(plan, environment="live", actor=OWNER)
-    pipeline.approve(plan, actor=OWNER, environment="live", reservation_id=reservation["reservation_id"])
+    pipeline.approve(
+        plan, actor=OWNER, environment="live", reservation_id=reservation["reservation_id"],
+        execution_request_id=seed_approval_holder(
+            factory, plan_id=fixture.plan_id, strategy_id=fixture.strategy_id,
+            account_id=fixture.account_id, owner_id=OWNER,
+        ),
+    )
     place = Mock(return_value="DELIVERY-BUY")
     kite = SimpleNamespace(
         access_token="fake", margins=lambda: {"equity": {"available": {"live_balance": cash}}},

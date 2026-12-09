@@ -23,6 +23,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from backend.workflows.repository import Base as _Base
+from tests.support.approval_holder import seed_approval_holder
 import backend.strategies.models  # noqa: F401  registers the hosted tables
 import backend.strategies.attribution_models  # noqa: F401  registers the new tables
 
@@ -74,11 +75,15 @@ class ApprovalTestCase(unittest.TestCase):
             )
             dbapi_connection.commit()
 
+        from backend.strategies.models import (
+            HostedExecutionGrant,
+            HostedExecutionRequest,
+            HostedStrategy,
+        )
         from backend.strategies.attribution_models import (
             AccountReconciliationVersion,
             Strategy,
             StrategyAdmissionPolicy,
-            StrategyApproval,
             StrategyPlan,
             StrategyPositionProjection,
             StrategyProjectionState,
@@ -96,7 +101,9 @@ class ApprovalTestCase(unittest.TestCase):
                 StrategyAdmissionPolicy.__table__,
                 StrategyReservation.__table__,
                 StrategyReservationEvent.__table__,
-                StrategyApproval.__table__,
+                HostedStrategy.__table__,
+                HostedExecutionGrant.__table__,
+                HostedExecutionRequest.__table__,
                 AccountReconciliationVersion.__table__,
                 StrategyPositionProjection.__table__,
                 StrategyProjectionState.__table__,
@@ -179,6 +186,13 @@ class ApprovalTestCase(unittest.TestCase):
             )
             session.commit()
 
+    def holder(self, plan_id="plan-1"):
+        """A fresh execution-request row that will hold an approval for the plan."""
+        self.seed_plan(plan_id)
+        return seed_approval_holder(
+            self.factory, plan_id=plan_id, strategy_id="stg-A", account_id="kite:A"
+        )
+
     def plan(self, **overrides):
         values = {
             "plan_id": "plan-1",
@@ -223,6 +237,7 @@ class ApprovalTestCase(unittest.TestCase):
         plan = self.plan(plan_id=plan_id, **overrides)
         return self.approvals.approve(
             ApprovalRequest(
+                execution_request_id=self.holder(plan_id),
                 plan=plan,
                 actor_id=actor,
                 reservation_id=reservation["reservation_id"],
@@ -284,6 +299,7 @@ class ActorTests(ApprovalTestCase):
         with self.assertRaises(ApprovalError) as ctx:
             self.approvals.approve(
                 ApprovalRequest(
+                    execution_request_id=self.holder(),
                     plan=self.plan(), actor_id="app:owner",
                     reservation_id=reservation["reservation_id"],
                 ),
@@ -316,6 +332,7 @@ class PinningTests(ApprovalTestCase):
         with self.assertRaises(ApprovalConflict) as ctx:
             self.approvals.approve(
                 ApprovalRequest(
+                    execution_request_id=self.holder(),
                     plan=self.plan(), actor_id="app:owner",
                     reservation_id=first["reservation_id"],
                     session_product_snapshot={"products": ["CNC"], "valid_products": ["CNC", "MIS", "NRML"]},
@@ -331,6 +348,7 @@ class PinningTests(ApprovalTestCase):
         self.publish_book()  # the exposure snapshot moves
         second = self.approvals.approve(
             ApprovalRequest(
+                execution_request_id=self.holder(),
                 plan=self.plan(), actor_id="app:owner",
                 reservation_id=first["reservation_id"],
                 session_product_snapshot={"products": ["CNC"], "valid_products": ["CNC", "MIS", "NRML"]},
@@ -352,6 +370,7 @@ class PinningTests(ApprovalTestCase):
         # what makes that structural rather than conventional.
         self.approvals.approve(
             ApprovalRequest(
+                execution_request_id=self.holder(),
                 plan=self.plan(), actor_id="app:owner",
                 reservation_id=self.approvals.active_for_plan("plan-1")["reservation_id"],
                 session_product_snapshot={"products": ["CNC"], "valid_products": ["CNC", "MIS", "NRML"]},
@@ -360,7 +379,7 @@ class PinningTests(ApprovalTestCase):
         )
         with self.factory() as session:
             active = session.execute(
-                text("SELECT COUNT(*) FROM strategy_approvals WHERE status='active'")
+                text("SELECT COUNT(*) FROM hosted_execution_requests WHERE approval_status='active'")
             ).scalar()
         self.assertEqual(active, 1)
 
@@ -643,6 +662,7 @@ class BindingTests(ApprovalTestCase):
         reservation = self.reserve(plan_id)
         return self.approvals.approve(
             ApprovalRequest(
+                execution_request_id=self.holder(plan_id),
                 plan=self.plan(plan_id=plan_id, **overrides),
                 actor_id="app:owner",
                 reservation_id=reservation["reservation_id"],
@@ -743,6 +763,7 @@ class ExemptionTests(ApprovalTestCase):
             with self.assertRaises(ApprovalNotRequired) as ctx:
                 self.approvals.approve(
                     ApprovalRequest(
+                        execution_request_id=self.holder(),
                         plan=self.plan(), actor_id="app:owner",
                         reservation_id=reservation["reservation_id"],
                         execution_environment=environment,

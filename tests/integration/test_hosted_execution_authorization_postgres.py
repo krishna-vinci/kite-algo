@@ -354,10 +354,13 @@ class MigrationTests(_PgTestCase):
             for row in _exec(
                 sf,
                 "SELECT column_name FROM information_schema.columns "
-                "WHERE table_schema = 'public' AND table_name = 'strategy_approvals'",
+                "WHERE table_schema = 'public' AND table_name = 'hosted_execution_requests'",
             ).fetchall()
         }
-        self.assertTrue({"actor_kind", "authorization_evidence"} <= approval_columns)
+        self.assertTrue(
+            {"approval_pins", "approval_status", "approval_actor_kind", "approval_evidence"}
+            <= approval_columns
+        )
         indexes = {
             str(row[0])
             for row in _exec(

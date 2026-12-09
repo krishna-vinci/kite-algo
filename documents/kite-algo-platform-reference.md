@@ -608,6 +608,11 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     source hash, policy hash and the option run and generation.
   - Any mismatch is refused by name. Valid for 900 s.
   - **Not pinned to price.** Price is bounded only at live release.
+  - An approval is stored on the `hosted_execution_requests` row that dispatch wrote it for
+    (`approval_pins`, `approval_status`, `approval_actor_kind`, `approval_evidence`,
+    `approval_valid_from/until`); there is no `strategy_approvals` table. One active approval per plan
+    and per option run generation is a partial unique index on those rows. A request that reuses an
+    existing approval only records its `approval_id`.
   - Production approvals are written by request dispatch. The hand-operated
     plan reserve/approval/revoke/execute and approval/reservation-history routes
     were removed; admission preview and plan execution-trail reads remain.

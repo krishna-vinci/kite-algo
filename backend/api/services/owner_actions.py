@@ -53,7 +53,6 @@ from backend.strategies.attribution_models import (
     EXECUTION_ENVIRONMENTS,
     LivePlanSubmission,
     PaperOrderFillProgress,
-    StrategyApproval,
     StrategyFlattenOperation,
     StrategyPlan,
     StrategyPlanExecutionEvent,
@@ -2011,15 +2010,13 @@ class OwnerActionsService:
         evaluator"). An unreadable read is not an absence of authority, so it
         refuses too rather than disposing of work something else may still own.
         """
-        from backend.strategies.attribution_models import StrategyApproval
-
         try:
             with self.session_factory() as session:
                 approvals = session.execute(
-                    select(StrategyApproval.approval_id).where(
-                        StrategyApproval.strategy_id == str(scope["strategy_id"]),
-                        StrategyApproval.account_id == str(scope["account_id"]),
-                        StrategyApproval.status == "active",
+                    select(HostedExecutionRequest.approval_id).where(
+                        HostedExecutionRequest.canonical_strategy_id == str(scope["strategy_id"]),
+                        HostedExecutionRequest.account_id == str(scope["account_id"]),
+                        HostedExecutionRequest.approval_status == "active",
                     )
                 ).scalars().all()
         except Exception:  # noqa: BLE001 - unreadable authority is never "absent"
@@ -2285,12 +2282,12 @@ class OwnerActionsService:
             with self.session_factory() as session:
                 rows = session.execute(
                     select(
-                        StrategyApproval.approval_id,
-                        StrategyApproval.plan_id,
+                        HostedExecutionRequest.approval_id,
+                        HostedExecutionRequest.plan_id,
                     ).where(
-                        StrategyApproval.strategy_id == str(scope["strategy_id"]),
-                        StrategyApproval.account_id == str(scope["account_id"]),
-                        StrategyApproval.status == "active",
+                        HostedExecutionRequest.canonical_strategy_id == str(scope["strategy_id"]),
+                        HostedExecutionRequest.account_id == str(scope["account_id"]),
+                        HostedExecutionRequest.approval_status == "active",
                     )
                 ).all()
                 blocking: List[str] = []

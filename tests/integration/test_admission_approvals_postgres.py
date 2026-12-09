@@ -26,6 +26,7 @@ import pytest
 
 os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
 
+from tests.support.approval_holder import seed_approval_holder
 from tests.support.test_support import install_dependency_stubs
 
 install_dependency_stubs()
@@ -232,6 +233,13 @@ def seed_plan(sf, plan_id, *, plan_hash="h" * 64, strategy_id="stg-A"):
     )
 
 
+def holder(sf, plan_id):
+    """A fresh execution-request row that will hold the approval written for the plan."""
+    return seed_approval_holder(
+        sf, plan_id=plan_id, strategy_id="stg-A", account_id="kite:A"
+    )
+
+
 def plan_dict(plan_id, *, plan_hash="h" * 64):
     return {
         "plan_id": plan_id,
@@ -340,7 +348,7 @@ def claim(ledger, plan_id, *, requirement=1000.0, allocation=10000.0, actor="app
 class TestMigration(_PgTestCase):
     def test_head_and_shape(self):
         sf = self.make_db()
-        assert _scalar(sf, "SELECT version_num FROM alembic_version") >= "20260917_000028"
+        assert _scalar(sf, "SELECT version_num FROM alembic_version") >= "20261210_000067"
         tables = {
             row[0]
             for row in sf().execute(
@@ -352,7 +360,12 @@ class TestMigration(_PgTestCase):
                 )
             ).fetchall()
         }
-        assert len(tables) == 5
+        assert tables == {
+            "strategy_admission_policies",
+            "strategy_reservations",
+            "strategy_reservation_events",
+            "account_reconciliation_versions",
+        }
         triggers = {
             row[0]
             for row in sf().execute(
@@ -362,8 +375,20 @@ class TestMigration(_PgTestCase):
         assert triggers == {"trg_strategy_reservation_events_immutable"}
         assert _scalar(
             sf,
-            "SELECT COUNT(*) FROM pg_indexes WHERE indexname='uq_approvals_plan_active'",
-        ) == 1
+            "SELECT COUNT(*) FROM pg_indexes WHERE indexname IN "
+            "('uq_hosted_execution_request_approval_plan_active',"
+            " 'uq_hosted_execution_request_approval_option_generation',"
+            " 'idx_hosted_execution_request_approval_scope',"
+            " 'idx_hosted_execution_request_approval_id')",
+        ) == 4
+        assert {
+            "approval_pins",
+            "approval_status",
+            "approval_actor_kind",
+            "approval_evidence",
+            "approval_valid_from",
+            "approval_valid_until",
+        } <= _request_columns(sf)
 
     def test_upgrade_from_prior_head_is_additive(self):
         sf = self.make_db("20260917_000027")
@@ -374,69 +399,120 @@ class TestMigration(_PgTestCase):
             "VALUES ('stg-prior', 'app:o', 'prior', 'kite:A')",
         )
         _upgrade(db_url, "head")
-        assert _scalar(sf, "SELECT version_num FROM alembic_version") >= "20260917_000028"
+        assert _scalar(sf, "SELECT version_num FROM alembic_version") >= "20261210_000067"
         assert _scalar(sf, "SELECT name FROM public.strategies WHERE id='stg-prior'") == "prior"
         for table in (
             "strategy_admission_policies",
             "strategy_reservations",
             "strategy_reservation_events",
-            "strategy_approvals",
             "account_reconciliation_versions",
         ):
             assert _scalar(sf, f"SELECT COUNT(*) FROM public.{table}") == 0
 
-    def test_live_approval_binding_migration_round_trips(self):
-        """000051 adds the version/option binding columns and the generation index.
+    def test_request_approvals_migration_round_trips_an_active_approval(self):
+        """000067 moves an active approval onto its request and drops the table.
 
-        The downgrade must restore the prior head VERBATIM - the columns, the
-        partial unique index and the lookup index all leave exactly what they
-        added, so a re-upgrade reproduces the same shape.
+        The downgrade restores the 000051 shape (the table with its binding
+        columns and indexes) and the active approval, and a re-upgrade carries it
+        back onto the request with the same pins.
         """
         sf = self.make_db()
-        binding_columns = {
-            "strategy_version_id",
-            "version_number",
-            "source_sha256",
-            "policy_hash",
-            "option_run_id",
-            "based_on_generation",
-            "protection_policy_version",
-            "reserved_option_generation",
-        }
-
-        def _present() -> set:
-            with sf() as session:
-                rows = session.execute(
-                    text(
-                        "SELECT column_name FROM information_schema.columns "
-                        "WHERE table_schema='public' AND table_name='strategy_approvals'"
-                    )
-                ).fetchall()
-            return {row[0] for row in rows}
-
-        assert binding_columns <= _present()
-        assert _scalar(
-            sf,
-            "SELECT COUNT(*) FROM pg_indexes "
-            "WHERE indexname='uq_approvals_option_generation_active'",
-        ) == 1
-        assert _scalar(
-            sf,
-            "SELECT COUNT(*) FROM pg_indexes WHERE indexname='idx_approvals_option_run'",
-        ) == 1
+        seed_world(sf)
+        seed_plan(sf, PLAN_A)
+        reservation = claim(ReservationLedger(session_factory=sf), PLAN_A)
+        request_id = holder(sf, PLAN_A)
+        approval = ApprovalService(session_factory=sf).approve(
+            ApprovalRequest(
+                plan=plan_dict(PLAN_A),
+                execution_request_id=request_id,
+                actor_id="app:owner",
+                reservation_id=reservation["reservation_id"],
+                session_product_snapshot={"products": ["CNC"]},
+            ),
+            now=NOW,
+            actor_kind="automatic",
+            evidence={"grant_id": "g-1"},
+        )
+        pins_before = _scalar(
+            sf, "SELECT approval_pins FROM public.hosted_execution_requests WHERE request_id=:r",
+            {"r": request_id},
+        )
 
         db_url = _url_for(self._created[-1])
-        _downgrade(db_url, "20260925_000050")
-        assert not (binding_columns & _present())
+        _downgrade(db_url, "20261209_000066")
         assert _scalar(
             sf,
-            "SELECT COUNT(*) FROM pg_indexes "
-            "WHERE indexname IN "
-            "('uq_approvals_option_generation_active','idx_approvals_option_run')",
-        ) == 0
+            "SELECT COUNT(*) FROM pg_tables "
+            "WHERE schemaname='public' AND tablename='strategy_approvals'",
+        ) == 1
+        assert not ({"approval_pins", "approval_status"} & _request_columns(sf))
+        row = sf().execute(
+            text(
+                "SELECT approval_id::text, plan_id::text, status, actor_kind, plan_hash, "
+                "strategy_version_id, reservation_id::text, authorization_evidence "
+                "FROM public.strategy_approvals"
+            )
+        ).one()
+        assert row[0] == approval["approval_id"]
+        assert (row[1], row[2], row[3]) == (PLAN_A, "active", "automatic")
+        assert row[6] == reservation["reservation_id"]
+        assert row[7] == {"grant_id": "g-1"}
+        assert _scalar(
+            sf,
+            "SELECT COUNT(*) FROM pg_indexes WHERE indexname IN "
+            "('uq_approvals_plan_active','uq_approvals_option_generation_active',"
+            " 'idx_approvals_option_run')",
+        ) == 3
 
         _upgrade(db_url, "head")
-        assert binding_columns <= _present()
+        assert _scalar(
+            sf,
+            "SELECT COUNT(*) FROM pg_tables "
+            "WHERE schemaname='public' AND tablename='strategy_approvals'",
+        ) == 0
+        assert _scalar(
+            sf,
+            "SELECT approval_pins FROM public.hosted_execution_requests WHERE request_id=:r",
+            {"r": request_id},
+        ) == pins_before
+        assert ApprovalService(session_factory=sf).active_for_plan(PLAN_A) == approval
+
+    def test_upgrade_from_000066_drops_non_active_history(self):
+        sf = self.make_db("20261209_000066")
+        db_url = _url_for(self._created[-1])
+        seed_world(sf)
+        seed_plan(sf, PLAN_A)
+        reservation = claim(ReservationLedger(session_factory=sf), PLAN_A)
+        for approval_id, status in (
+            ("e0000000-0000-0000-0000-000000000001", "superseded"),
+            ("e0000000-0000-0000-0000-000000000002", "active"),
+        ):
+            _exec(
+                sf,
+                "INSERT INTO public.strategy_approvals "
+                "(approval_id, plan_id, strategy_id, account_id, reservation_id, plan_hash, "
+                " exposure_snapshot_version, reconciliation_version, catalog_generation, "
+                " actor_id, status, valid_from, valid_until) "
+                "VALUES (:aid, :plan, 'stg-A', 'kite:A', :rid, 'x', 0, 0, :gen, "
+                " 'app:owner', :status, NOW(), NOW() + INTERVAL '1 hour')",
+                {
+                    "aid": approval_id, "plan": PLAN_A, "rid": reservation["reservation_id"],
+                    "gen": G1, "status": status,
+                },
+            )
+        _upgrade(db_url, "head")
+        assert _scalar(sf, "SELECT COUNT(*) FROM public.hosted_execution_requests") == 0
+
+
+def _request_columns(sf) -> set:
+    with sf() as session:
+        rows = session.execute(
+            text(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema='public' AND table_name='hosted_execution_requests'"
+            )
+        ).fetchall()
+    return {row[0] for row in rows}
 
 
 # ---------------------------------------------------------------------------
@@ -691,6 +767,7 @@ class TestApprovals(_PgTestCase):
                         "ok",
                         service.approve(
                             ApprovalRequest(
+                                execution_request_id=holder(sf, PLAN_A),
                                 plan=plan_dict(PLAN_A),
                                 actor_id="app:owner",
                                 reservation_id=reservation["reservation_id"],
@@ -714,7 +791,7 @@ class TestApprovals(_PgTestCase):
         errors = [item for item in outcomes if item[0] == "error"]
         assert not errors, errors
         assert _scalar(
-            sf, "SELECT COUNT(*) FROM public.strategy_approvals WHERE status='active'"
+            sf, "SELECT COUNT(*) FROM public.hosted_execution_requests WHERE approval_status='active'"
         ) == 1, outcomes
         assert len([item for item in outcomes if item[0] == "ok"]) >= 1
 
@@ -723,6 +800,7 @@ class TestApprovals(_PgTestCase):
         service = ApprovalService(session_factory=sf)
         service.approve(
             ApprovalRequest(
+                execution_request_id=holder(sf, PLAN_A),
                 plan=plan_dict(PLAN_A), actor_id="app:owner",
                 reservation_id=reservation["reservation_id"],
                 session_product_snapshot={"products": ["CNC"]},
@@ -730,15 +808,12 @@ class TestApprovals(_PgTestCase):
             now=NOW,
         )
         with pytest.raises(Exception):
-            _exec(
+            seed_approval_holder(
                 sf,
-                "INSERT INTO public.strategy_approvals "
-                "(approval_id, plan_id, strategy_id, account_id, reservation_id, plan_hash, "
-                " exposure_snapshot_version, reconciliation_version, catalog_generation, "
-                " actor_id, status, valid_from, valid_until) "
-                "VALUES (gen_random_uuid(), PLAN_A, 'stg-A', 'kite:A', :rid, 'x', 0, 0, :gen, "
-                " 'app:owner', 'active', NOW(), NOW() + INTERVAL '1 hour')",
-                {"rid": reservation["reservation_id"], "gen": G1},
+                plan_id=PLAN_A,
+                strategy_id="stg-A",
+                account_id="kite:A",
+                approval={"reservation_id": reservation["reservation_id"]},
             )
 
     def test_pin_mismatch_matrix_and_unrelated_catalog_change(self):
@@ -746,6 +821,7 @@ class TestApprovals(_PgTestCase):
         service = ApprovalService(session_factory=sf)
         approval = service.approve(
             ApprovalRequest(
+                execution_request_id=holder(sf, PLAN_A),
                 plan=plan_dict(PLAN_A), actor_id="app:owner",
                 reservation_id=reservation["reservation_id"],
                 session_product_snapshot={"products": ["CNC"]},
@@ -865,6 +941,7 @@ class TestOptionGenerationOwnership(_PgTestCase):
                 barrier.wait(timeout=30)
                 service.approve(
                     ApprovalRequest(
+                        execution_request_id=holder(sf, plan_id),
                         plan=option_plan_dict(plan_id),
                         actor_id="app:owner",
                         reservation_id=reservation_id,
@@ -892,8 +969,9 @@ class TestOptionGenerationOwnership(_PgTestCase):
         assert len([item for item in outcomes if item[0] == "ok"]) == 1, outcomes
         assert _scalar(
             sf,
-            "SELECT COUNT(*) FROM public.strategy_approvals "
-            "WHERE status='active' AND option_run_id=:run AND reserved_option_generation=:gen",
+            "SELECT COUNT(*) FROM public.hosted_execution_requests "
+            "WHERE approval_status='active' AND approval_pins->>'option_run_id'=:run "
+            "AND (approval_pins->>'reserved_option_generation')::int=:gen",
             {"run": OPT_RUN, "gen": OPT_GEN},
         ) == 1
 
@@ -902,6 +980,7 @@ class TestOptionGenerationOwnership(_PgTestCase):
         service = ApprovalService(session_factory=sf)
         service.approve(
             ApprovalRequest(
+                execution_request_id=holder(sf, OPT_1),
                 plan=option_plan_dict(OPT_1), actor_id="app:owner",
                 reservation_id=res_1["reservation_id"],
                 session_product_snapshot={"products": ["NRML"]},
@@ -913,6 +992,7 @@ class TestOptionGenerationOwnership(_PgTestCase):
         with pytest.raises(Exception) as ctx:
             service.approve(
                 ApprovalRequest(
+                    execution_request_id=holder(sf, OPT_2),
                     plan=option_plan_dict(OPT_2), actor_id="app:owner",
                     reservation_id=res_2["reservation_id"],
                     session_product_snapshot={"products": ["NRML"]},
@@ -922,13 +1002,15 @@ class TestOptionGenerationOwnership(_PgTestCase):
         assert getattr(ctx.value, "reason_code", "") == "APPROVAL_OPTION_GENERATION_OWNED"
         assert _scalar(
             sf,
-            "SELECT plan_id::text FROM public.strategy_approvals WHERE status='active'",
+            "SELECT plan_id::text FROM public.hosted_execution_requests "
+            "WHERE approval_status='active'",
         ) == OPT_1
         # A LATER generation is a different artifact and stays admissible.
         seed_option_plan(sf, PLAN_B, generation=OPT_GEN + 1)
         res_later = claim(ReservationLedger(session_factory=sf), PLAN_B)
         later = service.approve(
             ApprovalRequest(
+                execution_request_id=holder(sf, PLAN_B),
                 plan=option_plan_dict(PLAN_B, generation=OPT_GEN + 1),
                 actor_id="app:owner",
                 reservation_id=res_later["reservation_id"],

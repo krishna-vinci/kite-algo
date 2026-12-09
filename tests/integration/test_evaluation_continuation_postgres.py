@@ -1132,46 +1132,20 @@ def _seed_request(factory, strategy, version, job, *, status):
 
 
 def _seed_active_approval(factory, strategy):
+    """Make the seeded request hold an ACTIVE approval (the request row stores it)."""
     with factory() as session:
-        # The approval FKs a real reservation. It is ``released`` on purpose: it
-        # must exist as a record without holding any capacity, so the test proves
-        # the APPROVAL does not block rather than piggy-backing on a released
-        # reservation's lack of capacity.
         session.execute(
             text(
-                "INSERT INTO strategy_reservations "
-                "(reservation_id, plan_id, strategy_id, account_id, evaluation_id, "
-                " execution_environment, status, reserved_notional_inr, valid_until, "
-                " created_at) "
-                "VALUES (CAST(:res AS uuid), CAST(:plan AS uuid), :s, :a, 'eval-1', 'paper', "
-                " 'released', 1000, now() + interval '1 day', now() - interval '1 hour') "
-                "ON CONFLICT (reservation_id) DO NOTHING"
-            ),
-            {
-                "res": "00000000-0000-0000-0000-0000000000ee",
-                "plan": PLAN_ID,
-                "s": str(strategy.id),
-                "a": ACCOUNT,
-            },
-        )
-        session.execute(
-            text(
-                "INSERT INTO strategy_approvals "
-                "(approval_id, plan_id, strategy_id, account_id, reservation_id, plan_hash, "
-                " exposure_snapshot_version, reconciliation_version, catalog_generation, "
-                " actor_id, status, valid_from, valid_until) "
-                "VALUES (CAST(:approval AS uuid), CAST(:plan AS uuid), :s, :a, CAST(:res AS uuid), "
-                " 'planhash', 1, 1, CAST(:gen AS uuid), 'app:admin', 'active', now(), "
-                " now() + interval '1 day') "
-                "ON CONFLICT (approval_id) DO NOTHING"
+                "UPDATE hosted_execution_requests SET "
+                " approval_id = CAST(:approval AS uuid), approval_status = 'active', "
+                " approval_actor_kind = 'manual', approval_valid_from = now(), "
+                " approval_valid_until = now() + interval '1 day', "
+                " approval_pins = CAST(:pins AS jsonb) "
+                "WHERE request_id = 'req-1'"
             ),
             {
                 "approval": "00000000-0000-0000-0000-0000000000dd",
-                "res": "00000000-0000-0000-0000-0000000000ee",
-                "plan": PLAN_ID,
-                "s": str(strategy.id),
-                "a": ACCOUNT,
-                "gen": GENERATION_ID,
+                "pins": '{"plan_hash": "planhash", "actor_id": "app:admin"}',
             },
         )
         session.commit()
@@ -1189,8 +1163,8 @@ def test_a_standing_active_approval_does_not_block_a_finished_evaluation(factory
     job = _launched_job(repo, factory, strategy, version)
     repo.report_process_cleanup(job.id, state="confirmed", actor=LEASE_OWNER, expected_attempt=1)
     _publish_held_book(factory, strategy.id, net_quantity=10)
-    _seed_active_approval(factory, strategy)
     _seed_request(factory, strategy, version, job, status="executed")
+    _seed_active_approval(factory, strategy)
 
     response = _release(repo, factory, job, completion="exited", exit_code=0)
 

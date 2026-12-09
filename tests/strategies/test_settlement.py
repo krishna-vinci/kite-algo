@@ -24,6 +24,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from backend.workflows.repository import Base
+from tests.support.approval_holder import seed_approval_holder
 import backend.strategies.models  # noqa: F401  registers the hosted tables on Base
 import backend.strategies.attribution_models  # noqa: F401  registers attribution + settlement tables
 
@@ -864,27 +865,19 @@ class AssessmentTestCase(SettlementTestCase):
 
     def _approval(self, status="active", *, approval_id="appr-1", plan_id="plan-1", strategy=STRATEGY, account=ACCOUNT):
         self._reservation(plan_id, "consumed", reservation_id=f"res-for-{approval_id}", strategy=strategy, account=account)
-        with self.factory() as session:
-            session.execute(
-                text(
-                    "INSERT INTO strategy_approvals "
-                    "(approval_id, plan_id, strategy_id, account_id, reservation_id, plan_hash, "
-                    " exposure_snapshot_version, reconciliation_version, catalog_generation, "
-                    " actor_id, status, valid_from, valid_until) "
-                    "VALUES (:aid, :plan_id, :strategy, :account, :rid, 'h', 1, 0, "                " '11111111-1111-1111-1111-111111111111', 'app:o', :status, :from, :until)"
-                ),
-                {
-                    "aid": approval_id,
-                    "rid": f"res-for-{approval_id}",
-                    "plan_id": plan_id,
-                    "strategy": strategy,
-                    "account": account,
-                    "status": status,
-                    "from": _iso(NOW - timedelta(minutes=5)),
-                    "until": _iso(NOW + timedelta(minutes=55)),
-                },
-            )
-            session.commit()
+        seed_approval_holder(
+            self.factory,
+            plan_id=plan_id,
+            strategy_id=strategy,
+            account_id=account,
+            approval={
+                "approval_id": approval_id,
+                "status": status,
+                "reservation_id": f"res-for-{approval_id}",
+                "valid_from": NOW - timedelta(minutes=5),
+                "valid_until": NOW + timedelta(minutes=55),
+            },
+        )
 
     def _archived_strategy(self):
         with self.factory() as session:

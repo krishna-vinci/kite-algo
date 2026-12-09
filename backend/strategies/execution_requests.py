@@ -1196,6 +1196,7 @@ class ExecutionRequestService:
                     actor=actor,
                     reservation_id=str(reservation["reservation_id"]),
                     environment=environment,
+                    execution_request_id=str(row["request_id"]),
                     actor_kind="automatic" if str(row["authorization_mode"]) == "autonomous" else "manual",
                     # S3: the approval is bound to the immutable version identity the
                     # REQUEST pinned, so a version, source or policy change after the

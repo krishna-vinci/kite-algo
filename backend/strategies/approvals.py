@@ -16,8 +16,9 @@ begins (R3 §6 D2). Two consequences shape this module:
 
 At most one ``active`` approval per plan exists, enforced by a partial unique
 index in the database rather than by a read-then-write in Python, so a concurrent
-double-approval resolves to one winner. Approvals are never rewritten: a
-re-approval inserts a new row and marks the old one ``superseded``.
+double-approval resolves to one winner. An approval is stored on the
+``hosted_execution_requests`` row that wrote it (the holder); a re-approval for
+the same plan marks the old holder ``superseded``.
 """
 
 from __future__ import annotations
@@ -32,10 +33,10 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from backend.strategies.attribution_models import (
     Strategy,
-    StrategyApproval,
     StrategyPositionProjection,
     StrategyProjectionState,
 )
+from backend.strategies.models import HostedExecutionRequest as _Holder
 
 #: Every pin a validity check can report. Listed in the order they are reported.
 PIN_NAMES = (
@@ -171,6 +172,8 @@ class ApprovalRequest:
     plan: Mapping[str, Any]
     actor_id: str
     reservation_id: str
+    #: The execution request row that holds the approval it writes.
+    execution_request_id: str
     execution_environment: str = "live"
     validity_seconds: int = DEFAULT_APPROVAL_VALIDITY_SECONDS
     session_product_snapshot: Optional[Dict[str, Any]] = None
@@ -237,16 +240,19 @@ class ApprovalService:
     def get(self, approval_id: str) -> Optional[Dict[str, Any]]:
         with self.session_factory() as session:
             row = session.execute(
-                select(StrategyApproval).where(StrategyApproval.approval_id == str(approval_id))
+                select(_Holder)
+                .where(_Holder.approval_id == str(approval_id), _Holder.approval_status != "none")
+                .order_by(_Holder.approval_valid_from.desc())
+                .limit(1)
             ).scalar_one_or_none()
             return self._view(row) if row is not None else None
 
     def active_for_plan(self, plan_id: str) -> Optional[Dict[str, Any]]:
         with self.session_factory() as session:
             row = session.execute(
-                select(StrategyApproval).where(
-                    StrategyApproval.plan_id == str(plan_id),
-                    StrategyApproval.status == "active",
+                select(_Holder).where(
+                    _Holder.plan_id == str(plan_id),
+                    _Holder.approval_status == "active",
                 )
             ).scalar_one_or_none()
             return self._view(row) if row is not None else None
@@ -254,18 +260,21 @@ class ApprovalService:
     def list_for_plan(self, plan_id: str) -> List[Dict[str, Any]]:
         with self.session_factory() as session:
             rows = session.execute(
-                select(StrategyApproval)
-                .where(StrategyApproval.plan_id == str(plan_id))
-                .order_by(StrategyApproval.created_at.desc())
+                select(_Holder)
+                .where(_Holder.plan_id == str(plan_id), _Holder.approval_status != "none")
+                .order_by(_Holder.approval_valid_from.desc())
             ).scalars().all()
             return [self._view(row) for row in rows]
 
     def list_for_strategy(self, *, strategy_id: str, limit: int = 50) -> List[Dict[str, Any]]:
         with self.session_factory() as session:
             rows = session.execute(
-                select(StrategyApproval)
-                .where(StrategyApproval.strategy_id == str(strategy_id))
-                .order_by(StrategyApproval.created_at.desc())
+                select(_Holder)
+                .where(
+                    _Holder.canonical_strategy_id == str(strategy_id),
+                    _Holder.approval_status != "none",
+                )
+                .order_by(_Holder.approval_valid_from.desc())
                 .limit(int(limit))
             ).scalars().all()
             return [self._view(row) for row in rows]
@@ -400,9 +409,19 @@ class ApprovalService:
 
         session = self.session_factory()
         try:
+            holder = session.execute(
+                select(_Holder).where(_Holder.request_id == str(request.execution_request_id))
+            ).scalar_one_or_none()
+            if holder is None or str(holder.plan_id) != plan_id:
+                raise ApprovalInputError(
+                    {
+                        "message": "The approval needs the execution request of this plan.",
+                        "execution_request_id": str(request.execution_request_id),
+                    }
+                )
             existing = session.execute(
-                select(StrategyApproval).where(
-                    StrategyApproval.plan_id == plan_id, StrategyApproval.status == "active"
+                select(_Holder).where(
+                    _Holder.plan_id == plan_id, _Holder.approval_status == "active"
                 )
             ).scalar_one_or_none()
             if existing is not None:
@@ -417,22 +436,31 @@ class ApprovalService:
                             ),
                         }
                     )
-                # Pins moved: supersede rather than rewrite. The old authorisation
-                # remains queryable as part of the record.
-                existing.status = "superseded"
+                # Pins moved: the old holder is superseded (or, when it is this very
+                # request, replaced by the new approval below).
+                if existing.request_id != holder.request_id:
+                    existing.approval_status = "superseded"
+                    session.flush()
 
             # A generation reservation is owned by exactly ONE active approval; the
             # partial unique index enforces it, and this read gives the loser a
             # named conflict in the uncontended case.
             if pins["option_run_id"] and pins["reserved_option_generation"] is not None:
-                owner = session.execute(
-                    select(StrategyApproval).where(
-                        StrategyApproval.option_run_id == pins["option_run_id"],
-                        StrategyApproval.reserved_option_generation
-                        == pins["reserved_option_generation"],
-                        StrategyApproval.status == "active",
-                    )
-                ).scalar_one_or_none()
+                owner = next(
+                    (
+                        held
+                        for held in session.execute(
+                            select(_Holder).where(
+                                _Holder.approval_pins["option_run_id"].as_string()
+                                == pins["option_run_id"],
+                                _Holder.approval_status == "active",
+                            )
+                        ).scalars()
+                        if _int_or_none((held.approval_pins or {}).get("reserved_option_generation"))
+                        == pins["reserved_option_generation"]
+                    ),
+                    None,
+                )
                 if owner is not None and str(owner.plan_id) != plan_id:
                     raise OptionGenerationOwned(
                         {
@@ -450,41 +478,25 @@ class ApprovalService:
                     )
 
             approval_id = str(uuid.uuid4())
-            row = StrategyApproval(
-                approval_id=approval_id,
-                plan_id=plan_id,
-                strategy_id=strategy_id,
-                account_id=account_id,
-                reservation_id=str(request.reservation_id),
-                plan_hash=pins["plan_hash"],
-                exposure_snapshot_version=pins["exposure_snapshot_version"],
-                exposure_snapshot_hash=pins["exposure_snapshot_hash"],
-                reconciliation_version=pins["reconciliation_version"],
-                catalog_generation=catalogue_generation,
-                session_product_snapshot=session_product,
-                strategy_version_id=pins["strategy_version_id"],
-                version_number=pins["version_number"],
-                source_sha256=pins["source_sha256"],
-                policy_hash=pins["policy_hash"],
-                option_run_id=pins["option_run_id"],
-                based_on_generation=pins["based_on_generation"],
-                protection_policy_version=pins["protection_policy_version"],
-                reserved_option_generation=pins["reserved_option_generation"],
-                actor_id=str(request.actor_id),
-                actor_kind=kind,
-                authorization_evidence=dict(evidence or {}),
-                status="active",
-                valid_from=moment,
-                valid_until=moment + timedelta(seconds=int(request.validity_seconds)),
-                created_at=moment,
-            )
-            session.add(row)
+            holder.approval_id = approval_id
+            holder.approval_pins = {
+                **pins,
+                "catalog_generation": catalogue_generation,
+                "session_product_snapshot": session_product,
+                "reservation_id": str(request.reservation_id),
+                "actor_id": str(request.actor_id),
+            }
+            holder.approval_status = "active"
+            holder.approval_actor_kind = kind
+            holder.approval_evidence = dict(evidence or {})
+            holder.approval_valid_from = moment
+            holder.approval_valid_until = moment + timedelta(seconds=int(request.validity_seconds))
             session.commit()
-            return self._view(row)
+            return self._view(holder)
         except IntegrityError as exc:
             session.rollback()
             detail = str(getattr(exc, "orig", exc))
-            if "uq_approvals_option_generation_active" in detail:
+            if "approval_option_generation" in detail:
                 # Lost the race for one option run generation: the winner's
                 # approval is the one that may move the run.
                 raise OptionGenerationOwned(
@@ -495,7 +507,7 @@ class ApprovalService:
                         "message": "another approval won the race for this option run generation",
                     }
                 ) from exc
-            # Lost the race on uq_approvals_plan_active: the winner's approval is
+            # Lost the race on the one-active-approval-per-plan index: the winner's approval is
             # the live one, and two active approvals are structurally impossible.
             raise ApprovalConflict(
                 {"plan_id": plan_id, "message": "Another approval for this plan won the race."}
@@ -513,27 +525,30 @@ class ApprovalService:
         moment = now or _utcnow()
         with self.session_factory() as session:
             row = session.execute(
-                select(StrategyApproval).where(StrategyApproval.approval_id == str(approval_id))
+                select(_Holder)
+                .where(_Holder.approval_id == str(approval_id), _Holder.approval_status != "none")
+                .order_by(_Holder.approval_valid_from.desc())
+                .limit(1)
             ).scalar_one_or_none()
             if row is None:
                 raise ApprovalNotFound({"approval_id": str(approval_id)})
             owner = session.execute(
-                select(Strategy.owner_id).where(Strategy.id == str(row.strategy_id))
+                select(Strategy.owner_id).where(Strategy.id == str(row.canonical_strategy_id))
             ).scalar_one_or_none()
             if owner is None or str(actor_id) != str(owner):
                 raise ApprovalNotOwner(
                     {"approval_id": str(approval_id), "actor_id": str(actor_id)}
                 )
-            if str(row.status) != "active":
+            if str(row.approval_status) != "active":
                 raise ApprovalError(
                     {
                         "rejection_reason": "APPROVAL_NOT_ACTIVE",
                         "approval_id": str(approval_id),
-                        "status": str(row.status),
+                        "status": str(row.approval_status),
                     }
                 )
-            row.status = "revoked"
-            row.valid_until = moment
+            row.approval_status = "revoked"
+            row.approval_valid_until = moment
             session.commit()
             return self._view(row)
 
@@ -863,54 +878,54 @@ class ApprovalService:
 
     @staticmethod
     def _pins_equal(
-        existing: StrategyApproval, pins: Mapping[str, Any], session_product: Mapping[str, Any]
+        existing: _Holder, pins: Mapping[str, Any], session_product: Mapping[str, Any]
     ) -> bool:
+        held = dict(existing.approval_pins or {})
         return (
-            str(existing.plan_hash) == str(pins["plan_hash"])
-            and int(existing.exposure_snapshot_version or 0) == int(pins["exposure_snapshot_version"])
-            and existing.exposure_snapshot_hash == pins["exposure_snapshot_hash"]
-            and int(existing.reconciliation_version or 0) == int(pins["reconciliation_version"])
-            and _text_or_none(existing.strategy_version_id) == pins["strategy_version_id"]
-            and _int_or_none(existing.version_number) == pins["version_number"]
-            and _text_or_none(existing.source_sha256) == pins["source_sha256"]
-            and _text_or_none(existing.policy_hash) == pins["policy_hash"]
-            and _text_or_none(existing.option_run_id) == pins["option_run_id"]
-            and _int_or_none(existing.based_on_generation) == pins["based_on_generation"]
-            and _text_or_none(existing.protection_policy_version)
+            str(held.get("plan_hash") or "") == str(pins["plan_hash"])
+            and int(held.get("exposure_snapshot_version") or 0) == int(pins["exposure_snapshot_version"])
+            and held.get("exposure_snapshot_hash") == pins["exposure_snapshot_hash"]
+            and int(held.get("reconciliation_version") or 0) == int(pins["reconciliation_version"])
+            and _text_or_none(held.get("strategy_version_id")) == pins["strategy_version_id"]
+            and _int_or_none(held.get("version_number")) == pins["version_number"]
+            and _text_or_none(held.get("source_sha256")) == pins["source_sha256"]
+            and _text_or_none(held.get("policy_hash")) == pins["policy_hash"]
+            and _text_or_none(held.get("option_run_id")) == pins["option_run_id"]
+            and _int_or_none(held.get("based_on_generation")) == pins["based_on_generation"]
+            and _text_or_none(held.get("protection_policy_version"))
             == pins["protection_policy_version"]
-            and _int_or_none(existing.reserved_option_generation)
+            and _int_or_none(held.get("reserved_option_generation"))
             == pins["reserved_option_generation"]
-            and dict(existing.session_product_snapshot or {}) == dict(session_product)
+            and dict(held.get("session_product_snapshot") or {}) == dict(session_product)
         )
 
     @classmethod
-    def _view(cls, row: StrategyApproval) -> Dict[str, Any]:
+    def _view(cls, row: _Holder) -> Dict[str, Any]:
+        pins = dict(row.approval_pins or {})
         return {
             "approval_id": str(row.approval_id),
             "plan_id": str(row.plan_id),
-            "strategy_id": str(row.strategy_id),
+            "strategy_id": str(row.canonical_strategy_id),
             "account_id": str(row.account_id),
-            "reservation_id": str(row.reservation_id),
-            "plan_hash": str(row.plan_hash),
-            "exposure_snapshot_version": int(row.exposure_snapshot_version or 0),
-            "exposure_snapshot_hash": row.exposure_snapshot_hash,
-            "reconciliation_version": int(row.reconciliation_version or 0),
-            "catalog_generation": str(row.catalog_generation),
-            "strategy_version_id": _text_or_none(row.strategy_version_id),
-            "version_number": _int_or_none(row.version_number),
-            "source_sha256": _text_or_none(row.source_sha256),
-            "policy_hash": _text_or_none(row.policy_hash),
-            "option_run_id": _text_or_none(row.option_run_id),
-            "based_on_generation": _int_or_none(row.based_on_generation),
-            "protection_policy_version": _text_or_none(row.protection_policy_version),
-            "reserved_option_generation": _int_or_none(row.reserved_option_generation),
-            "session_product_snapshot": dict(row.session_product_snapshot or {}),
-            "actor_id": str(row.actor_id),
-            "actor_kind": str(getattr(row, "actor_kind", None) or "manual"),
-            "authorization_evidence": dict(
-                getattr(row, "authorization_evidence", None) or {}
-            ),
-            "status": str(row.status),
-            "valid_from": _as_datetime(row.valid_from).isoformat() if row.valid_from else None,
-            "valid_until": _as_datetime(row.valid_until).isoformat() if row.valid_until else None,
+            "reservation_id": str(pins.get("reservation_id")),
+            "plan_hash": str(pins.get("plan_hash")),
+            "exposure_snapshot_version": int(pins.get("exposure_snapshot_version") or 0),
+            "exposure_snapshot_hash": pins.get("exposure_snapshot_hash"),
+            "reconciliation_version": int(pins.get("reconciliation_version") or 0),
+            "catalog_generation": str(pins.get("catalog_generation")),
+            "strategy_version_id": _text_or_none(pins.get("strategy_version_id")),
+            "version_number": _int_or_none(pins.get("version_number")),
+            "source_sha256": _text_or_none(pins.get("source_sha256")),
+            "policy_hash": _text_or_none(pins.get("policy_hash")),
+            "option_run_id": _text_or_none(pins.get("option_run_id")),
+            "based_on_generation": _int_or_none(pins.get("based_on_generation")),
+            "protection_policy_version": _text_or_none(pins.get("protection_policy_version")),
+            "reserved_option_generation": _int_or_none(pins.get("reserved_option_generation")),
+            "session_product_snapshot": dict(pins.get("session_product_snapshot") or {}),
+            "actor_id": str(pins.get("actor_id")),
+            "actor_kind": str(row.approval_actor_kind or "manual"),
+            "authorization_evidence": dict(row.approval_evidence or {}),
+            "status": str(row.approval_status),
+            "valid_from": _as_datetime(row.approval_valid_from).isoformat() if row.approval_valid_from else None,
+            "valid_until": _as_datetime(row.approval_valid_until).isoformat() if row.approval_valid_until else None,
         }

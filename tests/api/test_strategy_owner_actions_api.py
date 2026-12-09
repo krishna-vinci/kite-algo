@@ -48,13 +48,13 @@ from backend.strategies import models  # noqa: F401,E402  (table registration)
 from backend.strategies.attribution_models import (  # noqa: E402
     LivePlanSubmission,
     PaperOrderFillProgress,
-    StrategyApproval,
     StrategyPlan,
     StrategyPlanExecutionEvent,
     StrategyPlanOptionRun,
     StrategyProposal,
 )
 from backend.strategies.models import HostedExecutionRequest  # noqa: E402
+from tests.support.approval_holder import seed_approval_holder  # noqa: E402
 from backend.workflows.repository import Base  # noqa: E402
 
 BASE = "/api/strategies"
@@ -1274,8 +1274,10 @@ def _seed_approval(
     approval_id="approval-1",
     plan_id="plan-approved",
     account=ACCOUNT,
+    request_status="queued",
+    refusal_code=None,
 ):
-    """One durable ACTIVE owner approval, with the rows its FKs require."""
+    """One durable ACTIVE owner approval, held on its execution request row."""
     from backend.strategies.attribution_models import StrategyReservation
 
     now = datetime.now(timezone.utc)
@@ -1296,28 +1298,28 @@ def _seed_approval(
         )
         # The approval's FK targets this reservation; flush it first so the
         # insert order is explicit rather than depending on mapper sort.
-        session.flush()
-        session.add(
-            StrategyApproval(
-                approval_id=approval_id,
-                plan_id=str(plan_id),
-                strategy_id=str(strategy_id),
-                account_id=account,
-                reservation_id=f"res-{approval_id}",
-                plan_hash="hash-approved",
-                exposure_snapshot_version=1,
-                reconciliation_version=0,
-                catalog_generation=GEN,
-                actor_id="app:admin",
-                actor_kind="manual",
-                status="active",
-                valid_from=now,
-                valid_until=now + timedelta(minutes=15),
-            )
-        )
         session.commit()
     finally:
         session.close()
+    seed_approval_holder(
+        session_factory,
+        plan_id=str(plan_id),
+        strategy_id=str(strategy_id),
+        account_id=account,
+        owner_id="app:admin",
+        plan_hash="hash-approved",
+        request_id=f"holder-{approval_id}",
+        request_status=request_status,
+        refusal_code=refusal_code,
+        approval={
+            "approval_id": approval_id,
+            "reservation_id": f"res-{approval_id}",
+            "catalog_generation": GEN,
+            "actor_id": "app:admin",
+            "valid_from": now,
+            "valid_until": now + timedelta(minutes=15),
+        },
+    )
 
 
 def _seed_execution_request(
@@ -2750,14 +2752,8 @@ async def test_flatten_ignores_approval_of_a_plan_refused_before_any_submission(
         plan_id="plan-refused",
         resolved=_resolved_plan(),
     )
-    _seed_approval(session_factory, strategy_id=strategy_id, approval_id="approval-refused", plan_id="plan-refused")
-    _seed_execution_request(
-        session_factory,
-        strategy_id=strategy_id,
-        plan_id="plan-refused",
-        status="refused",
-        refusal_code="LIVE_APPROVAL_INVALID",
-    )
+    _seed_approval(session_factory, strategy_id=strategy_id, approval_id="approval-refused", plan_id="plan-refused",
+        request_status="refused", refusal_code="LIVE_APPROVAL_INVALID")
     _seed_catalog(session_factory)
 
     async with _client(session_factory, monkeypatch) as client:
@@ -2784,13 +2780,8 @@ async def test_flatten_ignores_approval_of_an_executed_plan(session_factory, mon
         plan_id="plan-executed",
         resolved=_resolved_plan(),
     )
-    _seed_approval(session_factory, strategy_id=strategy_id, approval_id="approval-executed", plan_id="plan-executed")
-    _seed_execution_request(
-        session_factory,
-        strategy_id=strategy_id,
-        plan_id="plan-executed",
-        status="executed",
-    )
+    _seed_approval(session_factory, strategy_id=strategy_id, approval_id="approval-executed", plan_id="plan-executed",
+        request_status="executed")
     _seed_catalog(session_factory)
 
     async with _client(session_factory, monkeypatch) as client:
@@ -2819,13 +2810,8 @@ async def test_flatten_still_refuses_for_a_never_submitted_but_still_queued_plan
         plan_id="plan-queued",
         resolved=_resolved_plan(),
     )
-    _seed_approval(session_factory, strategy_id=strategy_id, approval_id="approval-queued", plan_id="plan-queued")
-    _seed_execution_request(
-        session_factory,
-        strategy_id=strategy_id,
-        plan_id="plan-queued",
-        status="awaiting_approval",
-    )
+    _seed_approval(session_factory, strategy_id=strategy_id, approval_id="approval-queued", plan_id="plan-queued",
+        request_status="awaiting_approval")
 
     async with _client(session_factory, monkeypatch) as client:
         refused = await _post_flatten(client, strategy_id)
@@ -2860,7 +2846,7 @@ async def test_live_flatten_withdraws_the_approval_of_a_withheld_sell(session_fa
     assert response.status_code == 200, response.text
     assert _flatten_item(response.json(), "nonoption_reduction")
     with session_factory() as db:
-        assert db.execute(text("SELECT status FROM strategy_approvals")).scalar_one() == "revoked"
+        assert db.execute(text("SELECT approval_status FROM hosted_execution_requests")).scalar_one() == "revoked"
         assert db.query(LivePlanSubmission).filter_by(plan_id="plan-approved").one().state == "rejected"
 
 

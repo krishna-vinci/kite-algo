@@ -1530,9 +1530,14 @@ async def test_owner_live_flatten_itc_mis_through_route(context, monkeypatch, sc
     assert [(order["transaction_type"], order["quantity"]) for order in context.kite.sent] == [("SELL", 1)]
     async_quote_reader.assert_not_awaited()
     with context.factory() as db:
-        for table in ("strategy_plans", "strategy_proposals", "strategy_reservations", "strategy_approvals"):
+        for table in ("strategy_plans", "strategy_proposals", "strategy_reservations"):
             assert db.execute(text(f"SELECT count(*) FROM {table} WHERE strategy_id=:strategy"),
                               {"strategy": target.strategy_id}).scalar_one() == 0
+        assert db.execute(
+            text("SELECT count(*) FROM hosted_execution_requests "
+                 "WHERE canonical_strategy_id=:strategy AND approval_status <> 'none'"),
+            {"strategy": target.strategy_id},
+        ).scalar_one() == 0
 
 
 @pytest.fixture(scope="module")
