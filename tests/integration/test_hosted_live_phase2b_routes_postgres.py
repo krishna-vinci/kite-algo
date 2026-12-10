@@ -609,8 +609,9 @@ def _execution(factory, plan_id):
         return (
             session.execute(
                 text(
-                    "SELECT lane, state, step_spec, detail FROM public.live_plan_executions "
-                    "WHERE plan_id = :pid"
+                    "SELECT live_lane AS lane, live_state AS state, live_step_spec AS step_spec, "
+                    "live_detail AS detail FROM public.hosted_execution_requests "
+                    "WHERE plan_id = :pid AND live_state IS NOT NULL"
                 ),
                 {"pid": plan_id},
             )
@@ -1068,18 +1069,12 @@ async def _releasing_plan(client, env, attempt):
     with env.factory() as session:
         session.execute(
             text(
-                "INSERT INTO public.live_plan_executions "
-                "(execution_id, plan_id, strategy_id, account_id, execution_environment, "
-                " lane, state, step_spec, detail) "
-                "SELECT :eid, plan_id, strategy_id, account_id, 'live', 'futures_roll', "
-                " 'executing', CAST(:spec AS jsonb), '{}'::jsonb "
-                "FROM public.strategy_plans WHERE plan_id = :pid"
+                "UPDATE public.hosted_execution_requests SET live_state = 'executing', "
+                " live_lane = 'futures_roll', live_step_spec = '[]'::jsonb, "
+                " live_detail = '{}'::jsonb, live_updated_at = NOW() "
+                "WHERE plan_id = :pid AND hold_status <> 'none'"
             ),
-            {
-                "eid": f"live_exec_{uuid.uuid4().hex}",
-                "pid": plan_id,
-                "spec": "[]",
-            },
+            {"pid": plan_id},
         )
         session.execute(
             text(

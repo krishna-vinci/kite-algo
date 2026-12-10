@@ -640,6 +640,17 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     carry the facts that were read from events. `hosted_execution_request_hold_events`
     (was `strategy_reservation_events`, keyed by `request_id`) stays as the append-only
     audit. Reduce-only MIS and owner flatten requests hold nothing.
+  - The live multi-step parent (frozen step specification, per-leg outcomes, settlement) lives
+    on the one request that materialized it (`live_*` columns of `hosted_execution_requests`,
+    migration `20261210_000070`; the `live_plan_executions` table is gone). One holder per
+    plan (partial unique index on `plan_id WHERE live_state IS NOT NULL`); the holder is the
+    request that holds the plan's money, else the newest dispatched request, and a plan with
+    none is refused `LIVE_SEQUENCE_MISSING`. `live_state` (planned, executing, settled,
+    blocked) is the parent's own lifecycle, never the request `status` (a request is
+    `executed` at dispatch while legs are pending). Leg-outcome and settlement writes lock
+    the request row and merge into `live_detail`, and bump `live_updated_at`, which orders the
+    release scan. `LivePlanSequence` keeps its methods and views; `execution_id` is the
+    holder's `request_id`.
   - A valid queued request can survive a clean, reconciled child exit when every authority pin still matches.
   - The dispatcher's claims time out after 900 s.
   - An unproven claim becomes `dispatch_unresolved` and is never replayed.

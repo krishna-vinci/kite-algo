@@ -707,7 +707,7 @@ def _live_execution_inflight(
 ) -> None:
     """(g) a durable live plan PARENT with unresolved legs.
 
-    The parent row is the protocol: while it is not ``settled`` the plan still has
+    The parent (the live columns of the plan's holder request) is the protocol: while it is not ``settled`` the plan still has
     legs that were materialized and are not resolved, so a quiet proof would be
     claiming more than the evidence supports. ``blocked`` is included on purpose -
     a withheld leg whose release is refused (an expired attempt, a stale approval)
@@ -715,22 +715,19 @@ def _live_execution_inflight(
     """
     with _guarded("live_plan_executions"):
         rows = db.execute(
-            text(
-                """
-                SELECT execution_id, plan_id, lane, state
-                FROM public.live_plan_executions
-                WHERE account_id = :account_id
-                  AND strategy_id = :strategy_id
-                  AND execution_environment = :execution_environment
-                  AND state IN ('planned', 'executing', 'blocked')
-                ORDER BY plan_id
-                """
-            ),
-            {
-                "account_id": account_id,
-                "strategy_id": strategy_id,
-                "execution_environment": execution_environment,
-            },
+            select(
+                HostedExecutionRequest.request_id,
+                HostedExecutionRequest.plan_id,
+                HostedExecutionRequest.live_lane,
+                HostedExecutionRequest.live_state,
+            )
+            .where(
+                HostedExecutionRequest.account_id == account_id,
+                HostedExecutionRequest.canonical_strategy_id == strategy_id,
+                HostedExecutionRequest.execution_environment == execution_environment,
+                HostedExecutionRequest.live_state.in_(("planned", "executing", "blocked")),
+            )
+            .order_by(HostedExecutionRequest.plan_id)
         ).fetchall()
     for row in rows:
         items.append(

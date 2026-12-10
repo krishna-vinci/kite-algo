@@ -481,25 +481,6 @@ class _OwnerApiHarness(unittest.IsolatedAsyncioTestCase):
                 )
                 """
             )
-            # The durable multi-step parent (Phase 2A): the in-flight enumeration
-            # reads it, so a live-source fixture has to carry it.
-            cursor.execute(
-                """
-                CREATE TABLE public.live_plan_executions (
-                    execution_id TEXT PRIMARY KEY,
-                    plan_id TEXT NOT NULL UNIQUE,
-                    strategy_id TEXT NOT NULL,
-                    account_id TEXT NOT NULL,
-                    execution_environment TEXT NOT NULL,
-                    lane TEXT NOT NULL,
-                    state TEXT NOT NULL,
-                    step_spec TEXT NOT NULL DEFAULT '[]',
-                    detail TEXT NOT NULL DEFAULT '{}',
-                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-                )
-                """
-            )
             cursor.execute(
                 """
                 CREATE TABLE public.strategy_jobs (

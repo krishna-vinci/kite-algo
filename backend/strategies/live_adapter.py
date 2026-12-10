@@ -51,7 +51,7 @@ from datetime import datetime, timedelta, timezone
 import logging
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
-from sqlalchemy import text
+from sqlalchemy import func, text, update
 
 from backend.app.database import SessionLocal
 from backend.broker_api.orders.autoslice import should_autoslice
@@ -65,6 +65,7 @@ from backend.broker_api.orders.writer import OrderNotSent
 from .admission import AdmissionService, margin_max_age_seconds
 from .approvals import ApprovalService
 from .financing import increases_exposure, opens_or_grows_exposure
+from .models import HostedExecutionRequest
 from backend.options.market.freshness import (
     LIVE_OPTION_CHAIN_MAX_AGE_SECONDS,
     validate_option_chain_at_send,
@@ -1802,8 +1803,8 @@ class LivePlanAdapter:
     ) -> LiveSubmission:
         """Validate every control, materialize the durable parent, dispatch the ready steps.
 
-        ONE frozen plan maps to ONE durable parent (``live_plan_executions``,
-        ``UNIQUE (plan_id)``) whose ordered step/dependency specification is frozen
+        ONE frozen plan maps to ONE durable parent (the ``live_*`` columns of one
+        execution request, one holder per plan) whose ordered step/dependency specification is frozen
         here, at FIRST admission. The parent, every per-leg claim and the per-step
         barrier work are written in ONE transaction on the canonical book lock, so
         a crash leaves either the whole protocol or none of it - and a concurrent
@@ -3531,14 +3532,13 @@ class LivePlanAdapter:
                 session.rollback()
                 return {"state": "releasing", "skipped": True, "released": False}
             session.execute(
-                text(
-                    """
-                    UPDATE public.live_plan_executions
-                    SET state = 'executing', updated_at = {now}
-                    WHERE plan_id = :plan_id AND state = 'planned'
-                    """.format(now=now_expr)
-                ),
-                {"plan_id": plan_id},
+                update(HostedExecutionRequest)
+                .where(
+                    HostedExecutionRequest.plan_id == plan_id,
+                    HostedExecutionRequest.live_state == "planned",
+                )
+                .values(live_state="executing", live_updated_at=func.now())
+                .execution_options(synchronize_session=False)
             )
             session.commit()
         except LiveRefusal:

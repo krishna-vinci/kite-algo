@@ -1841,6 +1841,11 @@ def _seed_single_instrument_plan(
             },
         )
         session.commit()
+    # A plan's live parent is stored on one of its execution requests.
+    seed_hold_holder(
+        factory, plan_id=plan_id, strategy_id=fixture.strategy_id,
+        account_id=fixture.account_id, owner_id=OWNER,
+    )
     return {
         "plan_id": plan_id,
         "proposal_id": proposal_id,

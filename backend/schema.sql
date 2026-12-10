@@ -3003,47 +3003,6 @@ CREATE TABLE IF NOT EXISTS public.live_plan_submissions (
 CREATE INDEX IF NOT EXISTS idx_live_plan_submission_state
     ON public.live_plan_submissions (state);
 
--- The durable PARENT of a multi-step live plan. ``live_plan_submissions`` is a
--- per-step claim; an ordered, dependency-governed step set (a CNC basket, a MIS
--- square-off, a futures roll) needs its own immutable specification, and that
--- protocol does not belong in an ad-hoc ``detail`` blob. Exactly one row per
--- frozen plan; per-leg claims are never duplicated here and this is not a second
--- execution ledger. Parent + every step claim + barrier work are materialized in
--- ONE transaction under the canonical book lock.
-CREATE TABLE IF NOT EXISTS public.live_plan_executions (
-    execution_id TEXT PRIMARY KEY,
-    plan_id UUID NOT NULL,
-    strategy_id TEXT NOT NULL,
-    account_id TEXT NOT NULL,
-    execution_environment TEXT NOT NULL,
-    lane TEXT NOT NULL,
-    state TEXT NOT NULL,
-    -- The immutable ordered step/dependency specification frozen at first
-    -- admission. A retry reads it; it is never re-derived.
-    step_spec JSONB NOT NULL DEFAULT '[]'::jsonb,
-    detail JSONB NOT NULL DEFAULT '{}'::jsonb,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    CONSTRAINT uq_live_plan_execution_plan UNIQUE (plan_id),
-    CONSTRAINT ck_live_plan_execution_state
-        CHECK (state IN ('planned', 'executing', 'settled', 'blocked')),
-    -- ``futures_roll``/``option_structure`` are RESERVED for the next bundle: the
-    -- extension contract admits them here so wiring those lanes adds no new
-    -- constraint migration.
-    CONSTRAINT ck_live_plan_execution_lane
-        CHECK (lane IN ('single_instrument', 'target_weights', 'mis',
-                        'futures_roll', 'option_structure')),
-    CONSTRAINT fk_live_plan_execution_plan FOREIGN KEY (plan_id)
-        REFERENCES public.strategy_plans (plan_id) ON DELETE RESTRICT,
-    CONSTRAINT fk_live_plan_execution_strategy
-        FOREIGN KEY (strategy_id, account_id)
-        REFERENCES public.strategies (id, account_scope) ON DELETE RESTRICT
-);
-CREATE INDEX IF NOT EXISTS idx_live_plan_execution_state
-    ON public.live_plan_executions (state);
-CREATE INDEX IF NOT EXISTS idx_live_plan_execution_book
-    ON public.live_plan_executions (account_id, strategy_id, execution_environment, state);
-
 CREATE TABLE IF NOT EXISTS public.strategy_proposal_journal (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     strategy_id TEXT NOT NULL,
@@ -3771,6 +3730,15 @@ CREATE TABLE IF NOT EXISTS public.hosted_execution_requests (
     hold_released_at TIMESTAMPTZ,
     hold_release_reason TEXT,
     hold_staged_increases JSONB NOT NULL DEFAULT '{}'::jsonb,
+    -- The live multi-step parent of the plan (frozen step specification, leg
+    -- outcomes, settlement), on the ONE request row that materialized it (the
+    -- holder); live_state stays NULL elsewhere. Its lifecycle is separate from
+    -- ``status``: a request is 'executed' at dispatch while legs are still pending.
+    live_state TEXT,
+    live_lane TEXT,
+    live_step_spec JSONB NOT NULL DEFAULT '[]'::jsonb,
+    live_detail JSONB NOT NULL DEFAULT '{}'::jsonb,
+    live_updated_at TIMESTAMPTZ,
     execution_detail JSONB NOT NULL DEFAULT '{}'::jsonb,
     dispatch_claim_id TEXT,
     dispatch_claimed_at TIMESTAMPTZ,
@@ -3808,7 +3776,14 @@ CREATE TABLE IF NOT EXISTS public.hosted_execution_requests (
     CONSTRAINT ck_hosted_execution_request_hold_notional CHECK (hold_notional_inr >= 0),
     CONSTRAINT ck_hosted_execution_request_hold_timestamps CHECK (
         hold_status = 'none'
-        OR (hold_valid_until IS NOT NULL AND hold_created_at IS NOT NULL))
+        OR (hold_valid_until IS NOT NULL AND hold_created_at IS NOT NULL)),
+    CONSTRAINT ck_hosted_execution_request_live_state CHECK (
+        live_state IS NULL OR live_state IN ('planned', 'executing', 'settled', 'blocked')),
+    CONSTRAINT ck_hosted_execution_request_live_lane CHECK (
+        live_lane IS NULL OR live_lane IN ('single_instrument', 'target_weights', 'mis',
+                                           'futures_roll', 'option_structure')),
+    CONSTRAINT ck_hosted_execution_request_live_pair
+        CHECK ((live_state IS NULL) = (live_lane IS NULL))
 );
 CREATE INDEX IF NOT EXISTS idx_hosted_execution_request_strategy
     ON public.hosted_execution_requests (strategy_id, created_at DESC);
@@ -3843,6 +3818,15 @@ CREATE INDEX IF NOT EXISTS idx_hosted_execution_request_hold_strategy
     (canonical_strategy_id, account_id, execution_environment, hold_status);
 CREATE INDEX IF NOT EXISTS idx_hosted_execution_request_hold_validity
     ON public.hosted_execution_requests (hold_status, hold_valid_until);
+-- One live parent per plan, ever: only one request row may carry it.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_hosted_execution_request_live_plan
+    ON public.hosted_execution_requests (plan_id) WHERE live_state IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_hosted_execution_request_live_scan
+    ON public.hosted_execution_requests (execution_environment, live_updated_at)
+    WHERE live_state IN ('planned', 'executing', 'blocked');
+CREATE INDEX IF NOT EXISTS idx_hosted_execution_request_live_book
+    ON public.hosted_execution_requests
+    (account_id, canonical_strategy_id, execution_environment, live_state);
 
 -- Append-only audit of every hold transition; the facts the code acts on are the
 -- hold_* columns of the holder request above.

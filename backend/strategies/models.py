@@ -641,6 +641,17 @@ class HostedExecutionRequest(Base):
     #: ``{authorization_key: cumulative increase_inr}`` of the staged CNC buys the
     #: hold has authorised to spend confirmed account money.
     hold_staged_increases = Column(JSON, nullable=False, default=dict, server_default=text("'{}'"))
+    #: The live multi-step parent of this request's plan (frozen step specification,
+    #: per-leg outcomes, settlement), held on the ONE request row that materialized it
+    #: (the "holder"); ``live_state`` is NULL on every other row. It is the parent's
+    #: own lifecycle ('planned' | 'executing' | 'settled' | 'blocked') and is separate
+    #: from ``status``: a request is 'executed' at dispatch while its legs and its
+    #: settlement are still pending. ``live_updated_at`` orders the release scan.
+    live_state = Column(Text, nullable=True)
+    live_lane = Column(Text, nullable=True)
+    live_step_spec = Column(JSON, nullable=False, default=list, server_default=text("'[]'"))
+    live_detail = Column(JSON, nullable=False, default=dict, server_default=text("'{}'"))
+    live_updated_at = Column(DateTime(timezone=True), nullable=True)
     execution_detail = Column(JSON, nullable=False, default=dict)
     dispatch_claim_id = Column(Text, nullable=True)
     dispatch_claimed_at = Column(DateTime(timezone=True), nullable=True)
@@ -768,6 +779,41 @@ class HostedExecutionRequest(Base):
             "hold_status",
         ),
         Index("idx_hosted_execution_request_hold_validity", "hold_status", "hold_valid_until"),
+        CheckConstraint(
+            "live_state IS NULL OR live_state IN ('planned', 'executing', 'settled', 'blocked')",
+            name="ck_hosted_execution_request_live_state",
+        ),
+        CheckConstraint(
+            "live_lane IS NULL OR live_lane IN ('single_instrument', 'target_weights', "
+            "'mis', 'futures_roll', 'option_structure')",
+            name="ck_hosted_execution_request_live_lane",
+        ),
+        CheckConstraint(
+            "(live_state IS NULL) = (live_lane IS NULL)",
+            name="ck_hosted_execution_request_live_pair",
+        ),
+        #: One live parent per plan, ever: only one request row may carry it.
+        Index(
+            "uq_hosted_execution_request_live_plan",
+            "plan_id",
+            unique=True,
+            postgresql_where=text("live_state IS NOT NULL"),
+            sqlite_where=text("live_state IS NOT NULL"),
+        ),
+        Index(
+            "idx_hosted_execution_request_live_scan",
+            "execution_environment",
+            "live_updated_at",
+            postgresql_where=text("live_state IN ('planned', 'executing', 'blocked')"),
+            sqlite_where=text("live_state IN ('planned', 'executing', 'blocked')"),
+        ),
+        Index(
+            "idx_hosted_execution_request_live_book",
+            "account_id",
+            "canonical_strategy_id",
+            "execution_environment",
+            "live_state",
+        ),
     )
 
 

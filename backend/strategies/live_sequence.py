@@ -5,9 +5,11 @@ square-off or a futures roll is an ORDERED SET of steps whose release is governe
 by dependencies between them, and that protocol cannot live in an ad-hoc
 ``detail`` blob: it has to be immutable, queryable, and enforceable.
 
-``live_plan_executions`` is that durable parent: exactly ONE row per frozen plan,
-carrying the immutable ordered step/dependency specification frozen at FIRST
-ADMISSION. It is not a second execution ledger - per-leg claims stay in
+The durable parent is stored on the execution request that materialized it (the
+holder, its ``live_*`` columns): exactly ONE per frozen plan, carrying the immutable
+ordered step/dependency specification frozen at FIRST ADMISSION. Its ``live_state``
+is its own lifecycle, never the request's dispatch ``status``. It is not a second
+execution ledger - per-leg claims stay in
 ``live_plan_submissions``, and this module never duplicates them.
 
 Three properties carry the design:
@@ -16,7 +18,7 @@ Three properties carry the design:
    claim and the barrier ``work_created`` for each actionable step are written in
    ONE transaction on the caller's canonical book lock. A failure rolls back all
    of it; a concurrent second executor reads the winner's rows instead of
-   creating a second parent (``UNIQUE (plan_id)``).
+   creating a second parent (one holder per plan).
 
 2. **The frozen step sizing is never re-derived.** The delta recorded at first
    admission is what a released step dispatches, even after a partial fill moved
@@ -37,16 +39,18 @@ The release pass is generic over ``depends_on``; it never assumes
 from __future__ import annotations
 
 import json
-import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from sqlalchemy import text
+import copy
+
+from sqlalchemy import func, select, text, update
 
 from backend.app.database import SessionLocal
 
 from .live_adapter import LiveRefusal, LiveSubmissionStore
+from .models import HostedExecutionRequest as _Parent
 from .reservations import ReservationLedger
 from .settlement import ExecutionBarrier
 
@@ -1140,44 +1144,46 @@ class LivePlanSequence:
     def _dialect(session: Any) -> str:
         return LiveSubmissionStore._dialect(session)
 
+    #: Request statuses that can have dispatched a plan (the governing request).
+    _DISPATCH_STATUSES = ("executed", "dispatching", "dispatch_unresolved")
+
+    @staticmethod
+    def _parent_row(session: Any, plan_id: str, *, lock: bool = False) -> Optional[_Parent]:
+        """The request row carrying this plan's parent, freshly read, if any."""
+        statement = select(_Parent).where(
+            _Parent.plan_id == str(plan_id), _Parent.live_state.is_not(None)
+        )
+        if lock:
+            statement = statement.with_for_update()
+        return session.execute(
+            statement.execution_options(populate_existing=True)
+        ).scalar_one_or_none()
+
     def get_execution(self, plan_id: str, *, db: Any = None) -> Optional[Dict[str, Any]]:
         owns = db is None
         session = db or self.session_factory()
         try:
-            row = (
-                session.execute(
-                    text(
-                        """
-                        SELECT execution_id, plan_id, strategy_id, account_id,
-                               execution_environment, lane, state, step_spec, detail
-                        FROM public.live_plan_executions
-                        WHERE plan_id = :plan_id
-                        """
-                    ),
-                    {"plan_id": str(plan_id)},
-                )
-                .mappings()
-                .first()
-            )
+            row = self._parent_row(session, plan_id)
+            view = None if row is None else self._execution_row(row)
         finally:
             if owns:
                 session.close()
-        if row is None:
-            return None
-        return self._execution_row(dict(row))
+        return view
 
     @staticmethod
-    def _execution_row(row: Mapping[str, Any]) -> Dict[str, Any]:
+    def _execution_row(row: _Parent) -> Dict[str, Any]:
         return {
-            "execution_id": str(row.get("execution_id") or ""),
-            "plan_id": str(row.get("plan_id") or ""),
-            "strategy_id": str(row.get("strategy_id") or ""),
-            "account_id": str(row.get("account_id") or ""),
-            "execution_environment": str(row.get("execution_environment") or ""),
-            "lane": str(row.get("lane") or ""),
-            "state": str(row.get("state") or ""),
-            "step_spec": [StepSpec.from_dict(item) for item in _as_list(row.get("step_spec"))],
-            "detail": _as_dict(row.get("detail")),
+            "execution_id": str(row.request_id or ""),
+            "plan_id": str(row.plan_id or ""),
+            "strategy_id": str(row.canonical_strategy_id or ""),
+            "account_id": str(row.account_id or ""),
+            "execution_environment": str(row.execution_environment or ""),
+            "lane": str(row.live_lane or ""),
+            "state": str(row.live_state or ""),
+            "step_spec": [
+                StepSpec.from_dict(item) for item in _as_list(copy.deepcopy(row.live_step_spec))
+            ],
+            "detail": _as_dict(copy.deepcopy(row.live_detail)),
         }
 
     def step_states(self, plan_id: str, *, db: Any = None) -> Dict[int, str]:
@@ -1209,6 +1215,45 @@ class LivePlanSequence:
 
     # ------------------------------------------------------ materialize
 
+    def _holder_request(
+        self, session: Any, plan_id: str, strategy_id: str, account_id: str
+    ) -> str:
+        """The execution request that carries the plan's parent.
+
+        The request that already holds the plan's money, else the newest request
+        that dispatched the plan, else the plan's newest request. A plan with no
+        request at all has no parent.
+        """
+        rows = (
+            session.execute(
+                select(_Parent)
+                .where(_Parent.plan_id == str(plan_id))
+                .order_by(_Parent.created_at.desc(), _Parent.request_id)
+                .execution_options(populate_existing=True)
+            )
+            .scalars()
+            .all()
+        )
+        candidates = [
+            row
+            for row in rows
+            if str(row.account_id) == account_id
+            and str(row.canonical_strategy_id) == strategy_id
+            and str(row.execution_environment) == LIVE_ENVIRONMENT
+        ]
+        for pick in (
+            [row for row in candidates if str(row.hold_status or "none") != "none"],
+            [row for row in candidates if str(row.status) in self._DISPATCH_STATUSES],
+            candidates,
+        ):
+            if pick:
+                return str(pick[0].request_id)
+        raise LiveRefusal(
+            "LIVE_SEQUENCE_MISSING",
+            {"plan_id": plan_id, "message": "no execution request can hold this plan's parent"},
+        )
+
+
     def materialize(
         self,
         *,
@@ -1228,43 +1273,30 @@ class LivePlanSequence:
         plan_id = str(plan.get("plan_id") or "")
         strategy_id = str(plan.get("strategy_id") or "")
         account_id = str(plan.get("account_id") or "")
-        json_cast = (
-            ":{0}" if self._dialect(db) == "sqlite" else "CAST(:{0} AS jsonb)"
-        )
-        execution_id = f"live_exec_{uuid.uuid4().hex}"
+        if self._parent_row(db, plan_id) is not None:
+            # The winner already owns the frozen protocol: a retry reads it.
+            stored = self.get_execution(plan_id, db=db)
+            if stored is None:
+                raise LiveRefusal("LIVE_SEQUENCE_MISSING", {"plan_id": plan_id})
+            return stored, False
+        holder = self._holder_request(db, plan_id, strategy_id, account_id)
         result = db.execute(
-            text(
-                f"""
-                INSERT INTO public.live_plan_executions (
-                    execution_id, plan_id, strategy_id, account_id,
-                    execution_environment, lane, state, step_spec, detail
-                ) VALUES (
-                    :execution_id, :plan_id, :strategy_id, :account_id,
-                    :execution_environment, :lane, :state,
-                    {json_cast.format('step_spec')},
-                    {json_cast.format('detail')}
-                )
-                ON CONFLICT (plan_id) DO NOTHING
-                """
-            ),
-            {
-                "execution_id": execution_id,
-                "plan_id": plan_id,
-                "strategy_id": strategy_id,
-                "account_id": account_id,
-                "execution_environment": LIVE_ENVIRONMENT,
-                "lane": str(lane),
-                "state": PARENT_PLANNED,
-                "step_spec": json.dumps([spec.as_dict() for spec in step_specs]),
-                "detail": json.dumps(dict(detail or {})),
-            },
+            update(_Parent)
+            .where(_Parent.request_id == holder, _Parent.live_state.is_(None))
+            .values(
+                live_state=PARENT_PLANNED,
+                live_lane=str(lane),
+                live_step_spec=[spec.as_dict() for spec in step_specs],
+                live_detail=dict(detail or {}),
+                live_updated_at=func.now(),
+            )
+            .execution_options(synchronize_session=False)
         )
         created = int(getattr(result, "rowcount", 0) or 0) > 0
         stored = self.get_execution(plan_id, db=db)
         if stored is None:
             raise LiveRefusal("LIVE_SEQUENCE_MISSING", {"plan_id": plan_id})
         if not created:
-            # The winner already owns the frozen protocol: a retry reads it.
             return stored, False
 
         for spec in step_specs:
@@ -1335,20 +1367,14 @@ class LivePlanSequence:
         when it releases a withheld dependent leg.
         """
         with self.session_factory() as session:
-            now_expr = (
-                "CURRENT_TIMESTAMP" if self._dialect(session) == "sqlite" else "NOW()"
-            )
             session.execute(
-                text(
-                    "UPDATE public.live_plan_executions SET state = :state, "
-                    f"updated_at = {now_expr} "
-                    "WHERE plan_id = :plan_id AND state = :planned"
-                ),
-                {
-                    "state": PARENT_EXECUTING,
-                    "planned": PARENT_PLANNED,
-                    "plan_id": str(plan_id),
-                },
+                update(_Parent)
+                .where(
+                    _Parent.plan_id == str(plan_id),
+                    _Parent.live_state == PARENT_PLANNED,
+                )
+                .values(live_state=PARENT_EXECUTING, live_updated_at=func.now())
+                .execution_options(synchronize_session=False)
             )
             session.commit()
 
@@ -1369,13 +1395,13 @@ class LivePlanSequence:
         """
         owns = db is None
         session = db or self.session_factory()
-        now_expr = "CURRENT_TIMESTAMP" if self._dialect(session) == "sqlite" else "NOW()"
-        json_cast = ":{0}" if self._dialect(session) == "sqlite" else "CAST(:{0} AS jsonb)"
         try:
-            parent = self.get_execution(plan_id, db=session)
-            if parent is None:
+            # The request row is locked for the read-modify-write: leg and
+            # settlement writers merge into ``live_detail`` one at a time.
+            row = self._parent_row(session, plan_id, lock=True)
+            if row is None:
                 return None
-            detail = dict(parent["detail"])
+            detail = _as_dict(copy.deepcopy(row.live_detail))
             legs = dict(detail.get("legs") or {})
             legs[str(int(step_no))] = {
                 "outcome": str(outcome),
@@ -1384,26 +1410,10 @@ class LivePlanSequence:
                 "at": self._clock().isoformat(),
             }
             detail["legs"] = legs
-            session.execute(
-                text(
-                    f"""
-                    UPDATE public.live_plan_executions
-                    SET state = :state,
-                        detail = {json_cast.format('detail')},
-                        updated_at = {now_expr}
-                    WHERE plan_id = :plan_id
-                    """
-                ),
-                {
-                    "state": (
-                        parent["state"]
-                        if parent["state"] != PARENT_PLANNED
-                        else PARENT_EXECUTING
-                    ),
-                    "detail": json.dumps(detail),
-                    "plan_id": str(plan_id),
-                },
-            )
+            if row.live_state == PARENT_PLANNED:
+                row.live_state = PARENT_EXECUTING
+            row.live_detail = detail
+            row.live_updated_at = func.now()
             session.flush()
             if owns:
                 session.commit()
@@ -1415,6 +1425,33 @@ class LivePlanSequence:
             if owns:
                 session.close()
         return self.get_execution(plan_id)
+
+    def _merge_detail(
+        self,
+        session: Any,
+        plan_id: str,
+        *,
+        put: Mapping[str, Any],
+        drop: Sequence[str] = (),
+        state: Optional[str] = None,
+    ) -> None:
+        """Merge keys into the parent's detail under the request row lock.
+
+        The detail is re-read under the lock, so a leg outcome recorded by another
+        writer since this caller read it is kept, never overwritten.
+        """
+        row = self._parent_row(session, plan_id, lock=True)
+        if row is None:
+            return
+        detail = _as_dict(copy.deepcopy(row.live_detail))
+        detail.update(copy.deepcopy(dict(put)))
+        for key in drop:
+            detail.pop(key, None)
+        row.live_detail = detail
+        if state is not None:
+            row.live_state = state
+        row.live_updated_at = func.now()
+        session.flush()
 
     def settle_parent_if_complete(
         self, *, plan_id: str, db: Any = None, actor_id: str = "live-sequence",
@@ -1438,8 +1475,6 @@ class LivePlanSequence:
         """
         owns = db is None
         session = db or self.session_factory()
-        now_expr = "CURRENT_TIMESTAMP" if self._dialect(session) == "sqlite" else "NOW()"
-        json_cast = ":{0}" if self._dialect(session) == "sqlite" else "CAST(:{0} AS jsonb)"
         try:
             parent = self.get_execution(plan_id, db=session)
             if parent is None:
@@ -1496,17 +1531,15 @@ class LivePlanSequence:
                             detail={"plan_id": plan_id, "lane": str(parent["lane"]), "legs": legs},
                         )
                     except Exception as exc:  # noqa: BLE001 - retried on the next pass
-                        detail["settlement_refused"] = {
-                            "outcome": "consume_refused",
-                            "error": str(exc),
-                        }
-                        session.execute(
-                            text(
-                                f"UPDATE public.live_plan_executions SET detail = "
-                                f"{json_cast.format('detail')}, updated_at = {now_expr} "
-                                "WHERE plan_id = :plan_id"
-                            ),
-                            {"detail": json.dumps(detail), "plan_id": str(plan_id)},
+                        self._merge_detail(
+                            session,
+                            plan_id,
+                            put={
+                                "settlement_refused": {
+                                    "outcome": "consume_refused",
+                                    "error": str(exc),
+                                }
+                            },
                         )
                         if owns:
                             session.commit()
@@ -1526,17 +1559,15 @@ class LivePlanSequence:
                                 actor_id=actor_id,
                             )
                         except Exception as exc:  # noqa: BLE001 - retried on the next pass
-                            detail["settlement_refused"] = {
-                                "outcome": "release_refused",
-                                "error": str(exc),
-                            }
-                            session.execute(
-                                text(
-                                    f"UPDATE public.live_plan_executions SET detail = "
-                                    f"{json_cast.format('detail')}, updated_at = {now_expr} "
-                                    "WHERE plan_id = :plan_id"
-                                ),
-                                {"detail": json.dumps(detail), "plan_id": str(plan_id)},
+                            self._merge_detail(
+                                session,
+                                plan_id,
+                                put={
+                                    "settlement_refused": {
+                                        "outcome": "release_refused",
+                                        "error": str(exc),
+                                    }
+                                },
                             )
                             if owns:
                                 session.commit()
@@ -1553,23 +1584,12 @@ class LivePlanSequence:
                 "lane": str(parent["lane"]),
                 "legs": legs,
             }
-            detail["settlement"] = settlement
-            detail.pop("settlement_refused", None)
-            session.execute(
-                text(
-                    f"""
-                    UPDATE public.live_plan_executions
-                    SET state = :state,
-                        detail = {json_cast.format('detail')},
-                        updated_at = {now_expr}
-                    WHERE plan_id = :plan_id
-                    """
-                ),
-                {
-                    "state": PARENT_SETTLED,
-                    "detail": json.dumps(detail),
-                    "plan_id": str(plan_id),
-                },
+            self._merge_detail(
+                session,
+                plan_id,
+                put={"settlement": settlement},
+                drop=("settlement_refused",),
+                state=PARENT_SETTLED,
             )
             session.flush()
             if owns:
@@ -1626,25 +1646,21 @@ class LivePlanSequence:
     def releasable_parents(self, *, limit: int = 50) -> List[Dict[str, Any]]:
         """Parents with unresolved work, oldest first, for the sequence pass."""
         with self.session_factory() as session:
-            rows = session.execute(
-                text(
-                    """
-                    SELECT execution_id, plan_id, strategy_id, account_id,
-                           execution_environment, lane, state, step_spec, detail
-                    FROM public.live_plan_executions
-                    WHERE execution_environment = :environment
-                      AND state = ANY(:states)
-                    ORDER BY updated_at
-                    LIMIT :limit
-                    """
-                ),
-                {
-                    "environment": LIVE_ENVIRONMENT,
-                    "states": list(PARENT_INFLIGHT),
-                    "limit": int(limit),
-                },
-            ).fetchall()
-        return [self._execution_row(dict(row._mapping)) for row in rows]
+            rows = (
+                session.execute(
+                    select(_Parent)
+                    .where(
+                        _Parent.execution_environment == LIVE_ENVIRONMENT,
+                        _Parent.live_state.in_(PARENT_INFLIGHT),
+                    )
+                    .order_by(_Parent.live_updated_at, _Parent.request_id)
+                    .limit(int(limit))
+                    .execution_options(populate_existing=True)
+                )
+                .scalars()
+                .all()
+            )
+            return [self._execution_row(row) for row in rows]
 
     def withheld_steps(self, plan_id: str) -> List[Dict[str, Any]]:
         with self.session_factory() as session:

@@ -1082,23 +1082,23 @@ class OwnedWorkSnapshotService:
     def _live_step_spec(session: Any, *, plan_id: str) -> Dict[int, Dict[str, Any]]:
         """The frozen step specs of a live parent, when the parent exists.
 
-        ``live_plan_executions`` has no ORM model (it is migration-owned), so it
-        is read directly. A database without the table (a paper-only harness)
-        simply has no live specs, and the plan's own legs are used instead.
+        The parent is stored on the plan's holder execution request. A database
+        without it (a paper-only harness) simply has no live specs, and the plan's
+        own legs are used instead.
         """
         import json
 
-        from sqlalchemy import text
+        from sqlalchemy import select
 
         from backend.strategies.live_sequence import StepSpec
+        from backend.strategies.models import HostedExecutionRequest
 
         try:
             row = session.execute(
-                text(
-                    "SELECT step_spec FROM public.live_plan_executions "
-                    "WHERE plan_id = :plan_id"
-                ),
-                {"plan_id": str(plan_id)},
+                select(HostedExecutionRequest.live_step_spec).where(
+                    HostedExecutionRequest.plan_id == str(plan_id),
+                    HostedExecutionRequest.live_state.is_not(None),
+                )
             ).first()
         except Exception:  # noqa: BLE001 - a missing parent table is not an error
             return {}

@@ -630,8 +630,9 @@ def _execution(factory, plan_id):
         return (
             session.execute(
                 text(
-                    "SELECT lane, state, step_spec, detail FROM public.live_plan_executions "
-                    "WHERE plan_id = :pid"
+                    "SELECT live_lane AS lane, live_state AS state, live_step_spec AS step_spec, "
+                    "live_detail AS detail FROM public.hosted_execution_requests "
+                    "WHERE plan_id = :pid AND live_state IS NOT NULL"
                 ),
                 {"pid": plan_id},
             )
