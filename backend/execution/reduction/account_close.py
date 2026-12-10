@@ -16,6 +16,7 @@ from backend.platform.settings import LIVE_LANE_KEYS, update_live_settings
 from backend.strategies.market_session import IST
 
 from .account_close_store import AccountCloseStore, linked_owner_override
+from .account_close_gtt import classify, covered_quantities
 from .executor import PROTECTIVE_ORDER_TYPES, ReductionBlocked, _WORKING_STATUSES
 from .metadata import MetadataMissing, SUPPORTED_EXCHANGES
 from .models import ReductionAuthority, ReductionTarget
@@ -61,6 +62,7 @@ _REASONS = {
     "POSITIONS_CHANGED": "The position changed direction or instrument. Confirm a fresh preview.",
     "SUB_LOT": "The broker position cannot be closed in a valid lot.",
     "BROKER_REJECTED": "Kite rejected the reduction. Review the order and remaining position in Kite.",
+    "GTT_CANCEL_FAILED": "A GTT that could add exposure was not cancelled. Cancel it in Kite now.",
     "REDUCTION_ROUND_LIMIT": "Three reduction rounds ended with a remainder. Review it in Kite.",
 }
 
@@ -135,21 +137,59 @@ class AccountCloseService:
         except PositionsUnavailable as exc:
             raise ReductionBlocked("POSITIONS_UNAVAILABLE") from exc
 
+    async def _read_gtts(self, kite):
+        gtts = await asyncio.to_thread(kite.get_gtts)
+        if not isinstance(gtts, list) or any(
+            not isinstance(row, dict) or not row.get("id") or not isinstance(row.get("status"), str)
+            or not row["status"] or ("condition" in row and not isinstance(row["condition"], dict))
+            or ("orders" in row and not isinstance(row["orders"], list))
+            for row in gtts
+        ):
+            raise ValueError("invalid GTT response")
+        rows = [{key: value for key, value in row.items() if key in {"id", "status", "type", "condition", "orders"}}
+                for row in gtts]
+        return sorted(rows, key=_json)
+
     async def _gtts(self, kite):
         try:
-            gtts = await asyncio.to_thread(kite.get_gtts)
-            if not isinstance(gtts, list) or any(
-                not isinstance(row, dict) or not row.get("id") or not isinstance(row.get("status"), str)
-                or not row["status"] or ("condition" in row and not isinstance(row["condition"], dict))
-                or ("orders" in row and not isinstance(row["orders"], list))
-                for row in gtts
-            ):
-                raise ValueError("invalid GTT response")
-            rows = [{key: value for key, value in row.items() if key in {"id", "status", "type", "condition", "orders"}}
-                    for row in gtts]
-            return sorted(rows, key=_json), "GTTs stay active in Kite and may trigger after account close."
+            return await self._read_gtts(kite), "Protective sell GTTs on holdings stay active in Kite. Other active GTTs are cancelled."
         except Exception:
             return [], "GTTs could not be read, check them in Kite."
+
+    async def _stop_gtts(self, op, kite):
+        """Cancel active GTTs that could add exposure; keep sells covered by holdings. Idempotent per operation."""
+        if op["progress"].get("gtt_done"):
+            return
+        try:
+            gtts = await self._read_gtts(kite)
+        except Exception:
+            logger.warning("GTTs could not be read during account close", exc_info=True)
+            await self._save(op, {"gtt_done": True, "gtt_unread": True})
+            return
+        active = [row for row in gtts if row["status"] == "active"]
+        cancelled, kept, failed = [], [], []
+        if active:
+            try:
+                holdings = await asyncio.to_thread(kite.holdings)
+                if not isinstance(holdings, list):
+                    raise ValueError("invalid holdings response")
+                cancel, keep = classify(active, covered_quantities(holdings, await self._positions(kite)))
+            except Exception:
+                logger.warning("Holdings could not be read to classify GTTs", exc_info=True)
+                cancel, keep = [], []
+                failed = [{"id": row["id"], "symbol": None, "reason": "holdings_unreadable"} for row in active]
+            kept = keep
+            for item in cancel:
+                try:
+                    await asyncio.to_thread(kite.delete_gtt, item["id"])
+                    cancelled.append(item)
+                except Exception:
+                    logger.warning("GTT %s could not be cancelled", item["id"], exc_info=True)
+                    failed.append(item)
+        # A retry only sees GTTs still active; keep the ones an earlier attempt already cancelled.
+        cancelled = list(op["progress"].get("gtt_cancelled") or []) + cancelled
+        await self._save(op, {"gtt_done": not failed, "gtt_cancelled": cancelled, "gtt_kept": kept,
+                              "gtt_failed": failed})
 
     async def _manifest(self, kite, account):
         positions, orders, books, (gtts, gtt_warning) = await asyncio.gather(
@@ -239,6 +279,8 @@ class AccountCloseService:
         return dict(operation_id=op["operation_id"], account_id=op["account_id"], state=op["state"],
                     complete=op["state"] == "complete", rows=rows, phase=progress.get("phase", 0),
                     gtts=op["manifest"]["gtts"], gtt_warning=op["manifest"]["gtt_warning"],
+                    gtts_cancelled=progress.get("gtt_cancelled", []), gtts_kept=progress.get("gtt_kept", []),
+                    gtts_failed=progress.get("gtt_failed", []),
                     awaiting_settlement=progress.get("awaiting_settlement", False),
                     reason_code=progress.get("code") or None,
                     reason=_reason(progress["code"]) if progress.get("code") else None)
@@ -478,6 +520,8 @@ class AccountCloseService:
                 on_write=mark_closed,
             )
             op["progress"]["lanes_closed"] = True
+        if not stale:
+            await self._stop_gtts(op, kite)
         lock_gate = asyncio.Lock()
 
         async def verify_lock():
@@ -602,10 +646,12 @@ class AccountCloseService:
         pending = phase_waiting or any(
             op["progress"].get(_key(row), {}).get("needs_settlement") for row in rows
         )
-        complete = not remaining and not working and not unsettled and not pending
+        gtt_failed = bool(op["progress"].get("gtt_failed"))
+        complete = not remaining and not working and not unsettled and not pending and not gtt_failed
         state = "complete" if complete else "working" if own_unsettled or pending else "blocked"
         code = {"complete": "", "working": "COORDINATE_WORKING",
-                "blocked": "OPERATION_STALE" if stale else "POSITION_REMAINS"}[state]
+                "blocked": "OPERATION_STALE" if stale else "GTT_CANCEL_FAILED" if gtt_failed and not (
+                    remaining or working) else "POSITION_REMAINS"}[state]
         await self._save(op, {"code": code, "awaiting_settlement": state == "working"}, state=state)
         return self._response({**op, "state": state})
 

@@ -1,6 +1,6 @@
 import { accountCloseRunning, killSwitchRunning } from "@/features/platform/hooks/use-safety-queries";
 import { safetyRefusal } from "@/features/platform/lib/safety";
-import type { AccountCloseStatus, KillSwitchJob, KillSwitchStatus, SafetyPosition } from "@/lib/platform/types";
+import type { AccountCloseGttAction, AccountCloseStatus, KillSwitchJob, KillSwitchStatus, SafetyPosition } from "@/lib/platform/types";
 
 const rowStates: Record<string, string> = {
   open: "Waiting to start",
@@ -89,13 +89,40 @@ function StopEvidence({ killSwitch }: { killSwitch: KillSwitchStatus }) {
   );
 }
 
-function LeftInKite({ gtt }: { gtt?: string }) {
+const gttReasons: Record<string, string> = {
+  buy_leg: "could add a purchase",
+  no_holding_to_protect: "had no holding to protect",
+  protective_sell_kept: "protects your holdings",
+  holdings_unreadable: "holdings could not be read",
+};
+
+function GttList({ title, items }: { title: string; items?: AccountCloseGttAction[] }) {
+  if (!items?.length) return null;
+
   return (
     <div>
+      <p className="font-semibold">{title}</p>
+      <ul className="mt-1 list-disc space-y-1 pl-5">
+        {items.map((gtt) => (
+          <li className="break-words" key={gtt.id}>
+            {gtt.symbol || "Symbol unavailable"} (GTT {gtt.id}): {gttReasons[gtt.reason] ?? gtt.reason}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function LeftInKite({ operation }: { operation?: Partial<AccountCloseStatus> | null }) {
+  const reported = !!(operation?.gtts_cancelled || operation?.gtts_kept || operation?.gtts_failed);
+  return (
+    <div className="space-y-1.5">
+      <GttList title="GTT orders cancelled:" items={operation?.gtts_cancelled} />
+      <GttList title="Sell GTT orders kept to protect your holdings:" items={operation?.gtts_kept} />
       <p className="font-semibold">Not closed by this action. Check these in Kite:</p>
       <ul className="mt-1 list-disc space-y-1 pl-5">
         <li>Shares you hold (holdings) are not sold.</li>
-        <li>{gtt || "GTT orders stay active and can still trigger."}</li>
+        {!reported && <li>{operation?.gtt_warning || "GTT orders stay active and can still trigger."}</li>}
         <li>Commodity and currency positions, and orders on other exchanges.</li>
         <li>Sell orders on delivery shares you hold.</li>
       </ul>
@@ -148,11 +175,11 @@ export function SafetyProgress({
     <div className="space-y-3 rounded-lg border bg-background/40 p-2.5 text-sm sm:p-3">
       <h3 className="font-semibold">{killSwitch ? "Kill switch progress" : "Close account progress"}</h3>
       <p role="status" className="font-medium">
-        {running ? "In progress" : complete ? "Positions and orders in scope are closed" : "Needs attention"}
+        {running ? "In progress" : complete ? "Positions and orders closed. Holdings kept." : "Needs attention"}
       </p>
       {killSwitch && <StopEvidence killSwitch={killSwitch} />}
       {complete && !killSwitch && <p className="text-muted-foreground">The positions covered by this close are flat.</p>}
-      {complete && <LeftInKite gtt={operation?.gtt_warning} />}
+      {complete && <LeftInKite operation={operation} />}
       {!running && !complete && (
         <>
           <RemainingPositions positions={positions} />
@@ -176,6 +203,7 @@ export function SafetyProgress({
           {!running && paperClosed < paper.length ? " Check the remaining practice positions in Strategies." : ""}
         </p>
       )}
+      {!complete && <GttList title="GTT orders that could not be cancelled. Cancel them in Kite:" items={operation?.gtts_failed} />}
       {!complete && operation?.gtt_warning && <p className="text-muted-foreground">{operation.gtt_warning}</p>}
     </div>
   );

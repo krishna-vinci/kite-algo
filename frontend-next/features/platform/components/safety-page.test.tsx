@@ -229,7 +229,7 @@ describe("Safety", () => {
 
     await waitFor(() => expect(postCalls("account-close")).toHaveLength(1));
     expect(button).toBeDisabled();
-    expect(screen.queryByText("Positions and orders in scope are closed")).not.toBeInTheDocument();
+    expect(screen.queryByText("Positions and orders closed. Holdings kept.")).not.toBeInTheDocument();
     finish({ state: "open", operation_id: closeStatus.operation_id });
     expect(await screen.findByText("Close account progress")).toBeVisible();
     expect(postCalls("account-close")).toHaveLength(1);
@@ -256,7 +256,7 @@ describe("Safety", () => {
     fireEvent.click(button);
     await advance(5);
     expect(screen.getByText("Kill switch progress")).toBeVisible();
-    expect(screen.queryByText("Positions and orders in scope are closed")).not.toBeInTheDocument();
+    expect(screen.queryByText("Positions and orders closed. Holdings kept.")).not.toBeInTheDocument();
     expect(postCalls("kill-switch")[0][1]?.json).toEqual({ confirm: "FLATTEN ALL", reason: "Risk limit" });
     onKillStatus = async () => ({
       ...final,
@@ -265,10 +265,10 @@ describe("Safety", () => {
     });
     await advance(2_010);
     expect(screen.getByText(/0 of 1 strategy is flat/i)).toBeVisible();
-    expect(screen.queryByText("Positions and orders in scope are closed")).not.toBeInTheDocument();
+    expect(screen.queryByText("Positions and orders closed. Holdings kept.")).not.toBeInTheDocument();
     onKillStatus = async () => final;
     await advance(2_010);
-    expect(screen.getByText("Positions and orders in scope are closed")).toBeVisible();
+    expect(screen.getByText("Positions and orders closed. Holdings kept.")).toBeVisible();
     const reads = getCalls("kill-switch").length;
     await advance(6_000);
     expect(getCalls("kill-switch")).toHaveLength(reads);
@@ -298,7 +298,7 @@ describe("Safety", () => {
     expect(screen.getByText("These positions are still open. Close them in Kite:")).toBeVisible();
     expect(screen.getByText(/ITC \(NSE · MIS\) · 4 left/)).toBeVisible();
     expect(screen.getByText("The exchange is closed.")).toBeVisible();
-    expect(screen.queryByText("Positions and orders in scope are closed")).not.toBeInTheDocument();
+    expect(screen.queryByText("Positions and orders closed. Holdings kept.")).not.toBeInTheDocument();
 
     const reads = getCalls("account-close/close-1").length;
     await advance(6_000);
@@ -341,6 +341,22 @@ describe("Safety", () => {
     expect(screen.getByText("Not closed by this action. Check these in Kite:")).toBeVisible();
     expect(screen.getByText(/Shares you hold \(holdings\) are not sold/)).toBeVisible();
     expect(screen.queryByText("Everything is closed")).not.toBeInTheDocument();
+  });
+
+  it("lists the GTTs the kill switch cancelled and kept", async () => {
+    onKillStatus = async () => ({
+      ...killStatus,
+      status: "complete",
+      account_close: {
+        ...closeStatus, state: "complete", complete: true,
+        gtts_cancelled: [{ id: 11, symbol: "ITC", reason: "buy_leg" }],
+        gtts_kept: [{ id: 12, symbol: "TCS", reason: "protective_sell_kept" }],
+      },
+    });
+    renderWithQueryClient(<SafetyPage />);
+    expect(await screen.findByText("Positions and orders closed. Holdings kept.")).toBeVisible();
+    expect(screen.getByText("ITC (GTT 11): could add a purchase")).toBeVisible();
+    expect(screen.getByText("TCS (GTT 12): protects your holdings")).toBeVisible();
   });
 
   it("requires an attestation, reason and evidence and explains a refusal", async () => {

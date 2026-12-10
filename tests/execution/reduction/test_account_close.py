@@ -395,3 +395,66 @@ async def test_account_close_keeps_an_unclaimed_stop_until_flat_and_cancels_a_cl
     assert events == sequence
     assert state == ("closed" if close_status == "closed" else "blocked")
     assert op["progress"][_key(row)]["protection_path"] == ("cancel_first" if claimed else "close_first")
+
+
+def _gtt_service(gtts, holdings, delete=None):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from backend.execution.reduction.account_close import AccountCloseService
+    from backend.execution.reduction.models import BrokerPosition
+
+    now = datetime(2026, 12, 7, 6, tzinfo=timezone.utc)
+    executor = SimpleNamespace(store=SimpleNamespace(session_factory=Mock()), clock=lambda: now)
+    service = AccountCloseService(executor)
+    service.store = SimpleNamespace(save=Mock())
+    service._positions = AsyncMock(return_value={})
+    kite = SimpleNamespace(get_gtts=lambda: gtts, holdings=lambda: holdings, delete_gtt=delete or Mock())
+    return service, kite, dict(operation_id="op", progress={}), BrokerPosition
+
+
+def _gtt(gtt_id, side, quantity=5, symbol="ITC"):
+    return {"id": gtt_id, "status": "active", "type": "single",
+            "condition": {"exchange": "NSE", "tradingsymbol": symbol},
+            "orders": [{"exchange": "NSE", "tradingsymbol": symbol, "transaction_type": side, "quantity": quantity}]}
+
+
+@pytest.mark.asyncio
+async def test_stop_cancels_buy_gtt_and_gtt_without_a_holding():
+    from unittest.mock import Mock
+
+    delete = Mock()
+    holdings = [{"exchange": "NSE", "tradingsymbol": "ITC", "quantity": 5, "t1_quantity": 0}]
+    service, kite, op, _ = _gtt_service([_gtt(1, "BUY"), _gtt(2, "SELL", symbol="TCS")], holdings, delete)
+    await service._stop_gtts(op, kite)
+    assert [call.args[0] for call in delete.call_args_list] == [1, 2]
+    assert [(row["id"], row["reason"]) for row in op["progress"]["gtt_cancelled"]] == [
+        (1, "buy_leg"), (2, "no_holding_to_protect")]
+    assert op["progress"]["gtt_kept"] == [] and op["progress"]["gtt_done"]
+
+
+@pytest.mark.asyncio
+async def test_stop_keeps_sell_gtt_covered_by_holdings():
+    from unittest.mock import Mock
+
+    delete = Mock()
+    holdings = [{"exchange": "BSE", "tradingsymbol": "ITC", "quantity": 4, "t1_quantity": 1}]
+    service, kite, op, _ = _gtt_service([_gtt(1, "SELL"), _gtt(2, "SELL")], holdings, delete)
+    await service._stop_gtts(op, kite)
+    assert [row["id"] for row in op["progress"]["gtt_kept"]] == [1]
+    assert op["progress"]["gtt_kept"][0]["reason"] == "protective_sell_kept"
+    assert [call.args[0] for call in delete.call_args_list] == [2]
+
+
+@pytest.mark.asyncio
+async def test_gtt_cancel_failure_blocks_completion():
+    from unittest.mock import Mock
+
+    service, kite, op, _ = _gtt_service([_gtt(1, "BUY")], [], Mock(side_effect=OSError("kite down")))
+    await service._stop_gtts(op, kite)
+    progress = op["progress"]
+    assert progress["gtt_failed"][0]["id"] == 1 and not progress["gtt_done"]
+    response = service._response({**op, "account_id": "kite:A", "state": "blocked", "manifest": {
+        "rows": [], "gtts": [], "gtt_warning": ""}})
+    assert response["gtts_failed"][0]["id"] == 1 and not response["complete"]

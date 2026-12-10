@@ -65,8 +65,15 @@ class Kite:
         self.orders_by_id = {}
         self.sent = []
         self.cancelled = []
+        self.deleted_gtts = []
         self.fill = None
         self.hide_until = 0
+
+    def holdings(self):
+        return []
+
+    def delete_gtt(self, trigger_id):
+        self.deleted_gtts.append(trigger_id)
 
     def profile(self):
         return {"user_id": "EXECUTOR"}
@@ -926,6 +933,7 @@ async def test_account_close_persists_approved_stop_and_closes_lanes_before_canc
     assert preview["gtts"] == [{"id": 78, "status": "active"}]
     response = await closer.start("owner", preview["confirm_token"], "Close account")
     assert response["complete"] and kite.cancelled == ["STOP"]
+    assert kite.deleted_gtts == [78] and response["gtts_cancelled"][0]["id"] == 78
     assert [order["quantity"] for order in kite.sent] == [10]
     assert response["rows"][0]["quantity_at_start"] == 10
     assert response["rows"][0]["quantity_left"] == 0
@@ -1745,6 +1753,7 @@ async def test_account_close_keeps_only_flat_cnc_holdings_sales(context, monkeyp
     closer = account_close(context)
     holdings = Mock(return_value=[dict(exchange="NSE", tradingsymbol="HOLD", instrument_token=11, quantity=11)])
     monkeypatch.setattr(context.kite, "holdings", holdings, raising=False)
+    context.kite.get_gtts = lambda: []
     for order_id, product, symbol, kind in (("hold", "CNC", "HOLD", "LIMIT"), ("stop", "MIS", "STOP", "SL")):
         context.kite.orders_by_id[order_id] = dict(
             order_id=order_id, exchange="NSE", tradingsymbol=symbol, product=product,

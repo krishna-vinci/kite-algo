@@ -125,6 +125,8 @@ export type AccountCloseAccepted = {
   state: string;
 };
 
+export type AccountCloseGttAction = { id: number | string; symbol: string | null; reason: string };
+
 export type AccountCloseStatus = AccountCloseAccepted & {
   complete: boolean;
   rows: (SafetyPosition & {
@@ -135,6 +137,9 @@ export type AccountCloseStatus = AccountCloseAccepted & {
   })[];
   reason: string | null;
   gtt_warning: string;
+  gtts_cancelled?: AccountCloseGttAction[];
+  gtts_kept?: AccountCloseGttAction[];
+  gtts_failed?: AccountCloseGttAction[];
 };
 
 export type KillSwitchJob = {
