@@ -389,6 +389,7 @@ def test_latest_metric_unavailability_is_exposed_for_the_increase_gate():
             "metric": "index_ltp",
             "observed_at": None,
             "checked_at": "2026-09-27T04:00:00+00:00",
+            "unavailable_since": "2026-09-27T04:00:00+00:00",
             "reason": "underlying index LTP is missing or stale",
         }
     ]
@@ -448,3 +449,27 @@ def test_policy_version_changes_when_the_frozen_rules_change():
 
     assert option_protection_policy_version(policy(-1000)) != option_protection_policy_version(policy(-2000))
     assert option_protection_policy_version(policy(-1000)) == option_protection_policy_version(policy(-1000))
+
+
+def test_metric_unavailable_since_is_exposed_in_protection_status():
+    from backend.api.routers.worker_protection import _build_option_observation_snapshot
+
+    run = _option_run()
+    run.metadata = {
+        "protection_metrics": {"open_quantity": 75},
+        "protection_metric_observations": {
+            "index_ltp": {
+                "available": False,
+                "observed_at": None,
+                "checked_at": "2026-09-27T04:05:00+00:00",
+                "unavailable_since": "2026-09-27T04:00:00+00:00",
+                "reason": "stale",
+            }
+        },
+    }
+
+    snapshot = _build_option_observation_snapshot(run)
+
+    assert snapshot["metric_unavailable_since"] == "2026-09-27T04:00:00+00:00"
+    assert snapshot["triggered"] is False
+

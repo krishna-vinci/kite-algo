@@ -50,6 +50,17 @@ PHYSICAL_POLICIES = ("allow_physical_settlement",)
 #: The frozen per-leg roles (``side`` stays the authority; a role is coverage).
 LEG_ROLES = ("hedge", "short", "naked")
 
+#: Exchange freeze quantity (UNITS, not lots) per index option underlying. Kite
+#: autoslices an NFO/BFO order into freeze-sized children (the platform always
+#: sets autoslice for these exchanges), but only up to 10 children per send.
+INDEX_OPTION_FREEZE_QTY = {
+    "NIFTY": 1800,
+    "BANKNIFTY": 900,
+    "FINNIFTY": 1800,
+    "SENSEX": 1000,
+}
+AUTOSLICE_MAX_SLICES = 10
+
 #: The chain resolver shape: keyword selection in, one contract or ``None`` out.
 ChainResolver = Callable[..., Optional[Mapping[str, Any]]]
 
@@ -424,6 +435,19 @@ class OptionStructureCompiler(TargetCompiler):
         reference_price = _as_optional_float(leg.get("reference_price"))
         if reference_price is None:
             reference_price = _as_optional_float(mapping.get("reference_price"))
+
+        freeze_qty = INDEX_OPTION_FREEZE_QTY.get(str(underlying or "").upper())
+        if freeze_qty and quantity > freeze_qty * AUTOSLICE_MAX_SLICES:
+            raise ValidationRefusal(
+                "OPTION_QTY_ABOVE_FREEZE",
+                {
+                    "leg_index": index,
+                    "quantity": quantity,
+                    "freeze_qty": freeze_qty,
+                    "max_quantity": freeze_qty * AUTOSLICE_MAX_SLICES,
+                    "message": "Leg quantity exceeds what Kite autoslice can split (10 x freeze quantity)",
+                },
+            )
 
         resolved_leg: Dict[str, Any] = {
             "instrument_id": str(mapping["instrument_id"]),

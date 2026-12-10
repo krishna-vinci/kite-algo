@@ -163,6 +163,27 @@ class ResolutionTests(OptionStructureTestCase):
         self.assertEqual(legs[1]["signed_quantity"], -75)
         self.assertIn("structure_digest", plan.resolved)
 
+    def test_a_leg_within_ten_freeze_slices_compiles(self):
+        self.option(strike=25000, option_type="CE", token=501)
+        plan = self.compile(
+            self.payload([self.leg(strike=25000, option_type="CE", token=501, ratio=100)])
+        )
+        leg = plan.resolved["legs"][0]
+        # 75 x 100 = 7500 units: above one freeze (1800) but within autoslice reach.
+        self.assertEqual(leg["quantity"], 7500)
+
+    def test_a_leg_beyond_ten_freeze_slices_refuses(self):
+        from backend.strategies.compiler.base import ValidationRefusal
+
+        self.option(strike=25000, option_type="CE", token=501)
+        # 75 x 241 = 18075 units > 10 x 1800.
+        with self.assertRaises(ValidationRefusal) as ctx:
+            self.compile(
+                self.payload([self.leg(strike=25000, option_type="CE", token=501, ratio=241)])
+            )
+        self.assertEqual(ctx.exception.reason_code, "OPTION_QTY_ABOVE_FREEZE")
+        self.assertEqual(ctx.exception.detail["freeze_qty"], 1800)
+
     def test_a_long_leg_is_positive(self):
         self.option(strike=25000, option_type="CE", token=501)
         plan = self.compile(

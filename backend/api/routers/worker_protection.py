@@ -704,6 +704,10 @@ def _build_option_observation_snapshot(run: Any) -> Dict[str, Any]:
         "matched_rule": verdict.get("matched_rule"),
         "metrics": dict(verdict.get("metrics") or {}),
         "unavailable_metrics": unavailable_metrics,
+        "metric_unavailable_since": min(
+            (str(item["unavailable_since"]) for item in unavailable_metrics if item.get("unavailable_since")),
+            default=None,
+        ),
         "recommended_exit_orders_count": len(recommended_exit_orders),
     }
 

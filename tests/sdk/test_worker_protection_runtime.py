@@ -1218,12 +1218,20 @@ class WorkerProtectionRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(repo.timeline_events, [])
         self.assertIn("first_seen_at", repo.runs[0]["runtime_state"]["backend_protection_state"]["option_metric_unavailable"])
 
-        # Two later ticks span the 30-second visibility threshold; the event is
-        # written on the second, then the outage marker suppresses repetition.
-        clock.advance(15)
-        await runtime.evaluate_once()
-        clock.advance(15)
-        await runtime.evaluate_once()
+        # Below the 60-second threshold: no event, no alert.
+        clock.advance(30)
+        with patch("backend.api.services.protection_runtime.alert_owner_nowait") as alert:
+            await runtime.evaluate_once()
+            alert.assert_not_called()
+            self.assertEqual(repo.timeline_events, [])
+            # Crossing it writes the event and alerts the owner once; the outage
+            # marker then suppresses repetition. The run never auto-exits.
+            clock.advance(30)
+            await runtime.evaluate_once()
+            clock.advance(30)
+            await runtime.evaluate_once()
+            alert.assert_called_once()
+        structure_exit.assert_not_awaited()
         unavailable_events = [
             event
             for event in repo.timeline_events

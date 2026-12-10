@@ -40,6 +40,11 @@ def _heartbeat_age(last_heartbeat_at: Any, now: datetime) -> Optional[int]:
     return max(0, int((now.astimezone(timezone.utc) - parsed.astimezone(timezone.utc)).total_seconds()))
 
 
+#: An armed option run whose metrics stay unavailable/stale this long raises an
+#: owner alert (once per outage). The run never auto-exits on missing data.
+METRIC_UNAVAILABLE_ALERT_SECONDS = 60.0
+
+
 def _claim_inflight_seconds() -> float:
     return max(
         0.0, float(os.getenv("PROTECTION_CLAIM_INFLIGHT_SECONDS", "2.0"))
@@ -938,8 +943,8 @@ class WorkerProtectionRuntime:
     ) -> None:
         """Persist one metric-unavailable event per continuous outage.
 
-        The first stale tick anchors the outage. Timeline visibility is delayed
-        until ~30 seconds so a one-tick market-data gap does not create alert
+        The first stale tick anchors the outage. Timeline visibility and the owner
+        alert are delayed until ``METRIC_UNAVAILABLE_ALERT_SECONDS`` so a one-tick market-data gap does not create alert
         noise; the event is then written once and the marker prevents repeats.
         """
 
@@ -995,7 +1000,7 @@ class WorkerProtectionRuntime:
             first_seen = first_seen.replace(tzinfo=timezone.utc)
         elapsed = (now.astimezone(timezone.utc) - first_seen.astimezone(timezone.utc)).total_seconds()
         event_emitted_at = str(unavailable.get("event_emitted_at") or "")
-        if elapsed < 30 or event_emitted_at:
+        if elapsed < METRIC_UNAVAILABLE_ALERT_SECONDS or event_emitted_at:
             return
 
         strategy_run_id = str(run.get("strategy_run_id") or "")
@@ -1029,6 +1034,16 @@ class WorkerProtectionRuntime:
             expected_triggered_rule=state.get("triggered_rule") or "",
             expected_exit_claim_id=state.get("exit_claim_id") or "",
             timeline_events=[event],
+        )
+        names = ", ".join(item["metric"] for item in missing_metrics)
+        alert_owner_nowait(
+            key=f"protection:{strategy_run_id}:metric_unavailable:{first_seen_at}",
+            title="PROTECTION metric unavailable",
+            message=(
+                f"Run {strategy_run_id} ({run.get('account_scope')}): protection metrics ({names}) "
+                f"unavailable since {first_seen_at}. The stop cannot fire until data returns - check the position."
+            ),
+            tags=["warning"],
         )
 
     async def run_tokens(self) -> Dict[str, set[int]]:

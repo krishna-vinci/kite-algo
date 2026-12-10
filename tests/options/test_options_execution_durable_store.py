@@ -287,7 +287,19 @@ def test_protection_metric_snapshots_replace_old_values_and_record_availability(
         "observed_at": None,
         "reason": "underlying index LTP is missing or stale",
         "checked_at": "2026-09-27T04:00:00+00:00",
+        "unavailable_since": "2026-09-27T04:00:00+00:00",
     }
+
+    # A later snapshot that is still unavailable keeps the outage start.
+    again = store.update_protection_metrics(
+        seeded.strategy_run_id,
+        {"strategy_mtm": 130.0},
+        errors={"index_ltp": "still stale"},
+        observed_at="2026-09-27T04:02:00+00:00",
+    )
+    observed = again.metadata["protection_metric_observations"]["index_ltp"]
+    assert observed["unavailable_since"] == "2026-09-27T04:00:00+00:00"
+    assert observed["checked_at"] == "2026-09-27T04:02:00+00:00"
 
 
 def test_missing_run_and_empty_id_errors_are_clear():

@@ -147,6 +147,8 @@ def _unavailable_rule_metrics(
                 "metric": metric,
                 "observed_at": observation.get("observed_at"),
                 "checked_at": observation.get("checked_at"),
+                "unavailable_since": observation.get("unavailable_since")
+                or observation.get("checked_at"),
                 "reason": str(observation.get("reason") or "metric unavailable"),
             }
         )

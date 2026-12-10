@@ -560,6 +560,8 @@ class DurableOptionRunStore:
                 SUPPORTED_PROTECTION_METRIC_KEYS,
             )
 
+            previous = metadata.get("protection_metric_observations")
+            previous = previous if isinstance(previous, dict) else {}
             observations: dict[str, dict[str, Any]] = {}
             for key in sorted(SUPPORTED_PROTECTION_METRIC_KEYS):
                 if key in snapshot and snapshot.get(key) is not None:
@@ -568,9 +570,17 @@ class DurableOptionRunStore:
                         "observed_at": checked_at,
                     }
                     continue
+                prior = previous.get(key)
+                prior = prior if isinstance(prior, dict) else {}
+                since = (
+                    prior.get("unavailable_since") or prior.get("checked_at")
+                    if prior.get("available") is False
+                    else None
+                ) or checked_at
                 observations[key] = {
                     "available": False,
                     "observed_at": None,
+                    "unavailable_since": since,
                     "reason": str(
                         metric_errors.get(key)
                         or "metric unavailable in latest snapshot"
