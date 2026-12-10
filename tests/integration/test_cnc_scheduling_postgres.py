@@ -26,6 +26,7 @@ import pytest
 
 os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
 
+from tests.support.approval_holder import seed_hold_holder
 from tests.support.test_support import install_dependency_stubs
 
 install_dependency_stubs()
@@ -735,6 +736,10 @@ class TestPartialFills(_PgTestCase):
                 " '{}'::jsonb, :gen, 'rev-1', 'mh-1')",
                 {"lid": plan_id, "pid": proposal_id, "eid": f"eval-{plan_id}", "gen": G1},
             )
+        seed_hold_holder(
+            sf, plan_id=plan_id, strategy_id="stg-A", account_id="kite:A",
+            execution_environment="paper", owner_id="app:owner",
+        )
         ledger = ReservationLedger(session_factory=sf)
         reservation = ledger.claim(
             ClaimRequest(

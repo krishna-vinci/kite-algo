@@ -55,7 +55,6 @@ from backend.strategies.attribution_models import (
     StrategyPlan,
     StrategyPositionProjection,
     StrategyReconciliationState,
-    StrategyReservation,
     StrategyRunBinding,
     StrategySettlementAssessment,
 )
@@ -1648,9 +1647,10 @@ def axis_terminal_domain_state(
             )
         ).scalars().all()
         reservation_rows = db.execute(
-            select(StrategyReservation).where(
-                StrategyReservation.strategy_id == strategy_id,
-                StrategyReservation.account_id == account_id,
+            select(HostedExecutionRequest).where(
+                HostedExecutionRequest.canonical_strategy_id == strategy_id,
+                HostedExecutionRequest.account_id == account_id,
+                HostedExecutionRequest.hold_status != "none",
             )
         ).scalars().all()
     except (SQLAlchemyError, SettlementEvidenceUnavailable):
@@ -1658,7 +1658,7 @@ def axis_terminal_domain_state(
         reservation_rows = []
         unknown_sources.append("plans_reservations")
 
-    reservation_by_plan = {str(row.plan_id): str(row.status or "") for row in reservation_rows}
+    reservation_by_plan = {str(row.plan_id): str(row.hold_status or "") for row in reservation_rows}
     for plan in plan_rows:
         plan_id = str(plan.plan_id)
         status = reservation_by_plan.get(plan_id)

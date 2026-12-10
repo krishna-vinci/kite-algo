@@ -2508,8 +2508,8 @@ async def test_a_released_reservation_blocks_the_gated_release_by_name(
 
             session.execute(
                 text(
-                    "UPDATE public.strategy_reservations SET status = 'active' "
-                    "WHERE reservation_id = :rid"
+                    "UPDATE public.hosted_execution_requests SET hold_status = 'active' "
+                    "WHERE request_id = :rid"
                 ),
                 {"rid": reservation["reservation_id"]},
             )

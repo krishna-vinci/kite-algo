@@ -557,8 +557,13 @@ class PlanExecutionPipeline:
         environment: str,
         actor: str,
         validity_seconds: int = 900,
+        execution_request_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Admit and claim capacity in one transaction; first claim wins."""
+        """Admit and claim capacity in one transaction; first claim wins.
+
+        The hold is stored on ``execution_request_id`` (the plan's newest request
+        when omitted).
+        """
         from datetime import timedelta
 
         from backend.strategies.reservations import ClaimRequest
@@ -602,6 +607,9 @@ class PlanExecutionPipeline:
                 margin_evidence=margin,
                 margin_as_of=(margin or {}).get("as_of"),
                 actor_id=str(actor),
+                execution_request_id=(
+                    None if execution_request_id is None else str(execution_request_id)
+                ),
             )
         )
 

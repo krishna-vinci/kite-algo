@@ -19,7 +19,7 @@ import pytest
 # The suite drives its own clock in a disposable database with no imported NSE
 # calendar, so the market session is supplied as EVIDENCE through the production
 # seam rather than guessed (see tests/support/market_session_stub.py).
-from tests.support.approval_holder import seed_approval_holder  # noqa: F401
+from tests.support.approval_holder import seed_approval_holder, seed_hold_holder  # noqa: F401
 from tests.support.kite_writer import fake_kite_writer, started_kite_writer  # noqa: F401
 from tests.support.market_session_stub import open_market_session  # noqa: F401
 
@@ -243,6 +243,10 @@ class _LiveFixture:
         if with_reservation:
             from backend.strategies.reservations import ClaimRequest, ReservationLedger
 
+            seed_hold_holder(
+                factory, plan_id=self.plan_id, strategy_id=self.strategy_id,
+                account_id=self.account_id, owner_id=OWNER,
+            )
             self.reservation = ReservationLedger(session_factory=factory).claim(
                 ClaimRequest(
                     plan_id=self.plan_id,
@@ -697,6 +701,10 @@ def test_single_instrument_live_entry_ingestion_exit_and_settlement(pg):
     from backend.strategies.approvals import ApprovalRequest, ApprovalService
     from backend.strategies.reservations import ClaimRequest, ReservationLedger
 
+    seed_hold_holder(
+        pg["factory"], plan_id=exit_plan_id, strategy_id=fixture.strategy_id,
+        account_id=fixture.account_id, owner_id=OWNER,
+    )
     exit_reservation = ReservationLedger(session_factory=pg["factory"]).claim(
         ClaimRequest(
             plan_id=exit_plan_id,
@@ -902,8 +910,8 @@ def _consume_events(factory, reservation_id):
         return int(
             session.execute(
                 text(
-                    "SELECT COUNT(*) FROM strategy_reservation_events "
-                    "WHERE reservation_id = :rid AND event = 'consumed'"
+                    "SELECT COUNT(*) FROM hosted_execution_request_hold_events "
+                    "WHERE request_id = :rid AND event = 'consumed'"
                 ),
                 {"rid": reservation_id},
             ).scalar()
@@ -2042,6 +2050,10 @@ async def test_cnc_sell_checks_kite_at_handoff(
     margin = Mock(return_value={"usable": -1, "as_of": fixture.now - timedelta(hours=1)})
     pipeline = PlanExecutionPipeline(factory, margin_reader=margin, clock=lambda: fixture.now)
     plan = fixture.plan()
+    seed_hold_holder(
+        factory, plan_id=fixture.plan_id, strategy_id=fixture.strategy_id,
+        account_id=fixture.account_id, owner_id=OWNER,
+    )
     reservation = pipeline.reserve(plan, environment="live", actor=OWNER)
     pipeline.approve(
         plan, actor=OWNER, environment="live", reservation_id=reservation["reservation_id"],
@@ -2238,6 +2250,10 @@ async def test_cnc_market_buy_uses_fresh_money_at_handoff(
     margin = lambda *args: {"usable": 500000, "as_of": fixture.now}
     pipeline = PlanExecutionPipeline(factory, margin_reader=margin, clock=lambda: fixture.now)
     plan = fixture.plan()
+    seed_hold_holder(
+        factory, plan_id=fixture.plan_id, strategy_id=fixture.strategy_id,
+        account_id=fixture.account_id, owner_id=OWNER,
+    )
     reservation = pipeline.reserve(plan, environment="live", actor=OWNER)
     pipeline.approve(
         plan, actor=OWNER, environment="live", reservation_id=reservation["reservation_id"],

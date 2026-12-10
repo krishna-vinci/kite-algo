@@ -39,6 +39,7 @@ import pytest
 # The suite drives its own clock in a disposable database with no imported NSE
 # calendar, so the market session is supplied as EVIDENCE through the production
 # seam rather than guessed (see tests/support/market_session_stub.py).
+from tests.support.approval_holder import seed_hold_holder
 from tests.support.kite_writer import fake_kite_writer  # noqa: F401
 from tests.support.market_session_stub import open_market_session  # noqa: F401
 from tests.support.execution_requests import (
@@ -947,15 +948,15 @@ def test_cnc_full_snapshot_sequences_reductions_before_dependent_increases(pg, l
 
                 reservations = session.execute(
                     text(
-                        "SELECT reservation_id FROM public.strategy_reservations "
-                        "WHERE plan_id = :plan_id"
+                        "SELECT request_id FROM public.hosted_execution_requests "
+                        "WHERE plan_id = :plan_id AND hold_status <> 'none'"
                     ),
                     {"plan_id": plan_id},
                 ).scalars().all()
                 authorizations = session.execute(
                     text(
-                        "SELECT detail FROM public.strategy_reservation_events "
-                        "WHERE reservation_id = :rid "
+                        "SELECT detail FROM public.hosted_execution_request_hold_events "
+                        "WHERE request_id = :rid "
                         "AND event = 'staged_increase_authorized'"
                     ),
                     {"rid": str(reservations[0])},
@@ -1059,6 +1060,10 @@ def test_invested_cnc_target_weights_can_rebalance(pg, live_env, first_fill):
 
                 service = execution_service_for_app(env.app, env.factory)
                 plan_view = service.pipeline.plan(plan["plan_id"])
+                seed_hold_holder(
+                    env.factory, plan_id=plan["plan_id"], strategy_id=plan_view["strategy_id"],
+                    account_id=plan_view["account_id"], owner_id="app:admin",
+                )
                 try:
                     result = service.pipeline.reserve(
                         plan_view, environment="live", actor="app:admin"
@@ -1153,6 +1158,11 @@ async def _race_last_cnc_headroom(env, plans):
     from backend.strategies.reservations import CapacityExceeded
 
     ready = Barrier(2)
+    for plan in plans:
+        seed_hold_holder(
+            env.factory, plan_id=plan["plan_id"], strategy_id=plan["strategy_id"],
+            account_id=plan["account_id"], owner_id="app:admin",
+        )
     pipeline = PlanExecutionPipeline(
         session_factory=env.factory,
         margin_reader=lambda account, plan: {"usable": 5000000, "as_of": env.clock()},

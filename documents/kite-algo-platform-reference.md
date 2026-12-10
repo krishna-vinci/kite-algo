@@ -538,7 +538,7 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 
 - **Operator policy (`StrategyAdmissionPolicy`).** Every field is optional: null means not enforced (`:175-187,1154-1226`).
 - **Lapsed-reservation sweep.** Before measuring capacity, admission expires lapsed
-  `active`/`renewed` reservations only when the plan has no `advanced` event, no
+  `active`/`renewed` reservations only when the hold has no `hold_advanced_at`, no
   `live_plan_submissions` row and no submitted paper trail or runtime paper order.
   A sweep failure is logged and admission continues with its existing held-capacity
   figure.
@@ -629,6 +629,17 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   - Dispatch performs admission, reservation, approval and execution in one
     shared pipeline; a scheduled MIS square-off is a pure reduction and carries
     no owner approval or reservation.
+  - The money hold ("reservation") lives on the execution request that claimed it
+    (`hold_*` columns of `hosted_execution_requests`, migration `20261210_000069`;
+    the `strategy_reservations` table is gone). One holder request per plan
+    (partial unique index on `plan_id WHERE hold_status <> 'none'`); other requests of
+    the plan point at it through `reservation_id`, which is the holder's `request_id`.
+    `hold_status` (active, renewed, action_required, consumed, released, expired) is
+    separate from the request `status`. `ReservationLedger` keeps its methods and views
+    over those columns; `hold_advanced_at`, `hold_consumed_at` and `hold_staged_increases`
+    carry the facts that were read from events. `hosted_execution_request_hold_events`
+    (was `strategy_reservation_events`, keyed by `request_id`) stays as the append-only
+    audit. Reduce-only MIS and owner flatten requests hold nothing.
   - A valid queued request can survive a clean, reconciled child exit when every authority pin still matches.
   - The dispatcher's claims time out after 900 s.
   - An unproven claim becomes `dispatch_unresolved` and is never replayed.

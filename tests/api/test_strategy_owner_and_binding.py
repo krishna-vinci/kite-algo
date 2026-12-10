@@ -1637,7 +1637,7 @@ class AdmissionOwnerApiTests(_ProposalApiHarness):
             # A preview is NOT a reservation: nothing was written.
             with self.factory() as session:
                 reservations = session.execute(
-                    text("SELECT COUNT(*) FROM strategy_reservations")
+                    text("SELECT COUNT(*) FROM hosted_execution_requests WHERE hold_status <> 'none'")
                 ).scalar()
             self.assertEqual(reservations, 0)
 
@@ -1653,7 +1653,7 @@ class AdmissionOwnerApiTests(_ProposalApiHarness):
             self.assertTrue(admitted.json()["admitted"], admitted.text)
             with self.factory() as session:
                 reservations = session.execute(
-                    text("SELECT COUNT(*) FROM strategy_reservations")
+                    text("SELECT COUNT(*) FROM hosted_execution_requests WHERE hold_status <> 'none'")
                 ).scalar()
             self.assertEqual(reservations, 0)
         finally:
@@ -2367,17 +2367,15 @@ class ExecutionOwnerApiTests(_ProposalApiHarness):
             StrategyExecutionBarrierEvent,
             StrategyPlanExecutionEvent,
             StrategyPositionProjection,
-            StrategyReservation,
-            StrategyReservationEvent,
             StrategyRunBinding,
         )
+        from backend.strategies.models import HostedExecutionRequestHoldEvent
 
         Base.metadata.create_all(
             self.engine,
             tables=[
                 StrategyRunBinding.__table__,
-                StrategyReservation.__table__,
-                StrategyReservationEvent.__table__,
+                HostedExecutionRequestHoldEvent.__table__,
                 StrategyPlanExecutionEvent.__table__,
                 StrategyPositionProjection.__table__,
                 StrategyExecutionBarrier.__table__,
@@ -2663,7 +2661,8 @@ class ExecutionOwnerApiTests(_ProposalApiHarness):
             with self.factory() as session:
                 reserved = session.execute(
                     text(
-                        "SELECT status FROM strategy_reservations WHERE plan_id = :plan_id"
+                        "SELECT hold_status FROM hosted_execution_requests "
+                        "WHERE plan_id = :plan_id AND hold_status <> 'none'"
                     ),
                     {"plan_id": plan_id},
                 ).scalar_one()

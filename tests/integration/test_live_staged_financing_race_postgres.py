@@ -37,6 +37,7 @@ import pytest
 # The suite drives its own clock in a disposable database with no imported NSE
 # calendar, so the market session is supplied as EVIDENCE through the production
 # seam rather than guessed (see tests/support/market_session_stub.py).
+from tests.support.approval_holder import seed_hold_holder
 from tests.support.market_session_stub import open_market_session  # noqa: F401
 from tests.support.execution_requests import execution_service_for_app
 
@@ -322,9 +323,9 @@ def _reservation_events(env, plan_id: str, event: str) -> list:
         return list(
             session.execute(
                 text(
-                    "SELECT detail FROM public.strategy_reservation_events e "
-                    "JOIN public.strategy_reservations r "
-                    "  ON r.reservation_id = e.reservation_id "
+                    "SELECT detail FROM public.hosted_execution_request_hold_events e "
+                    "JOIN public.hosted_execution_requests r "
+                    "  ON r.request_id = e.request_id "
                     "WHERE r.plan_id = :plan_id AND e.event = :event"
                 ),
                 {"plan_id": str(plan_id), "event": str(event)},
@@ -637,6 +638,10 @@ def test_a_confirmed_fill_cannot_be_outrun_by_a_pre_lock_funds_read(pg, live_env
             c_plan = c_response.json()["plan"]["plan_id"]
             service = execution_service_for_app(env.app, env.factory)
             pipeline_plan = service.pipeline.plan(c_plan)
+            seed_hold_holder(
+                env.factory, plan_id=c_plan, strategy_id=pipeline_plan["strategy_id"],
+                account_id=pipeline_plan["account_id"], owner_id="app:admin",
+            )
             c_reservation = service.pipeline.reserve(
                 pipeline_plan, environment="live", actor="app:admin"
             )

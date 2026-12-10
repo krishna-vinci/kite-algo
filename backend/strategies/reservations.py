@@ -14,8 +14,12 @@ Two properties carry the whole design (R3 §8):
   action touches, and the owner cannot steal capacity from active execution: once
   a reservation has recorded verified progress it can only move forward.
 
-The reservation row is mutable (it has a lifecycle); its truth is the append-only
-event log beside it, which records every transition with the actor who caused it.
+The hold is stored on the execution request that claimed it (the "holder": its
+``hold_*`` columns), one holder per plan, and its ``reservation_id`` is that request's
+id. It is mutable (it has a lifecycle) and separate from the request's own status. The
+append-only event log beside it records every transition with the actor who caused it,
+but no code reads the log for state: ``hold_advanced_at``, ``hold_consumed_at`` and
+``hold_staged_increases`` carry those facts.
 """
 
 from __future__ import annotations
@@ -33,10 +37,12 @@ from sqlalchemy import func, select, text
 
 from backend.strategies.attribution_models import (
     LivePlanSubmission,
-    StrategyReservation,
-    StrategyReservationEvent,
     StrategyPlan,
     StrategyPlanExecutionEvent,
+)
+from backend.strategies.models import (
+    HostedExecutionRequest as _Hold,
+    HostedExecutionRequestHoldEvent,
 )
 
 logger = logging.getLogger(__name__)
@@ -126,6 +132,12 @@ class ReservationStateError(ReservationError):
     reason_code = "RESERVATION_STATE_INVALID"
 
 
+class HolderRequired(ReservationError):
+    """The plan has no execution request that can hold its money."""
+
+    reason_code = "RESERVATION_HOLDER_REQUIRED"
+
+
 class ReleaseForbidden(ReservationError):
     """No API may release capacity backing active or consumed exposure."""
 
@@ -160,6 +172,9 @@ class ClaimRequest:
     margin_evidence: Optional[Dict[str, Any]] = None
     margin_as_of: Optional[datetime] = None
     actor_id: Optional[str] = None
+    #: The execution request that will hold the plan's money. ``None`` picks the
+    #: plan's newest request; a plan with no request at all cannot be held.
+    execution_request_id: Optional[str] = None
 
 
 class ReservationLedger:
@@ -197,9 +212,9 @@ class ReservationLedger:
         session = db or self.session_factory()
         try:
             rows = session.execute(
-                select(StrategyReservation.reserved_notional_inr).where(
-                    StrategyReservation.account_id == str(account_id),
-                    StrategyReservation.status.in_(HOLDING_STATUSES + ("consumed",)),
+                select(_Hold.hold_notional_inr).where(
+                    _Hold.account_id == str(account_id),
+                    _Hold.hold_status.in_(HOLDING_STATUSES + ("consumed",)),
                 )
             ).scalars().all()
             return float(sum(float(value or 0) for value in rows))
@@ -217,11 +232,7 @@ class ReservationLedger:
         try:
             self._lock_account(session, request.account_id)
 
-            existing = session.execute(
-                select(StrategyReservation).where(
-                    StrategyReservation.plan_id == str(request.plan_id)
-                )
-            ).scalar_one_or_none()
+            existing = self._hold_for_plan(session, str(request.plan_id))
             if existing is not None:
                 # One plan claims capacity once, ever: a retry returns the original
                 # claim rather than extending or duplicating it.
@@ -398,25 +409,20 @@ class ReservationLedger:
                         }
                     )
 
-            reservation_id = str(uuid.uuid4())
-            row = StrategyReservation(
-                reservation_id=reservation_id,
-                plan_id=str(request.plan_id),
-                strategy_id=str(request.strategy_id),
-                account_id=str(request.account_id),
-                evaluation_id=str(request.evaluation_id),
-                execution_environment=str(request.execution_environment),
-                status="active",
-                reserved_notional_inr=requirement_inr,
-                margin_evidence=_json_safe(request.margin_evidence) or None,
-                margin_as_of=request.margin_as_of,
-                valid_until=request.valid_until,
-            )
-            session.add(row)
+            row = self._holder_request(session, request)
+            reservation_id = str(row.request_id)
+            if row.evaluation_id is None:
+                row.evaluation_id = str(request.evaluation_id)
+            row.hold_status = "active"
+            row.hold_notional_inr = requirement_inr
+            row.hold_margin_evidence = _json_safe(request.margin_evidence) or None
+            row.hold_margin_as_of = request.margin_as_of
+            row.hold_valid_until = request.valid_until
+            row.hold_created_at = moment
             session.flush()
             self._record(
                 session,
-                reservation_id=reservation_id,
+                request_id=reservation_id,
                 event="created",
                 actor_id=request.actor_id,
                 detail={
@@ -477,39 +483,30 @@ class ReservationLedger:
         owns = db is None
         session = db or self.session_factory()
         try:
-            row = session.execute(
-                select(StrategyReservation).where(
-                    StrategyReservation.plan_id == str(plan_id)
-                )
-            ).scalar_one_or_none()
+            row = self._hold_for_plan(session, str(plan_id))
             if row is None:
                 raise ReservationNotFound({"plan_id": str(plan_id)})
             self._lock_account(session, str(row.account_id))
             # The advisory lock serializes writers; reread after taking it so the
-            # authorization scans current lifecycle and capacity rows.
-            row = session.execute(
-                select(StrategyReservation).where(
-                    StrategyReservation.plan_id == str(plan_id)
-                )
-            ).scalar_one_or_none()
+            # authorization scans current lifecycle, capacity rows and the
+            # authorizations already recorded on the hold.
+            row = self._hold_for_plan(session, str(plan_id), refresh=True)
             if row is None:
                 raise ReservationNotFound({"plan_id": str(plan_id)})
             from backend.strategies.financing import account_capacity_held_inr
 
-            if str(row.status) not in EXECUTABLE_STATUSES:
+            if str(row.hold_status) not in EXECUTABLE_STATUSES:
                 raise ReservationStateError(
                     {
                         "plan_id": str(plan_id),
-                        "reservation_id": str(row.reservation_id),
-                        "status": str(row.status),
+                        "reservation_id": str(row.request_id),
+                        "status": str(row.hold_status),
                         "message": "only an executable reservation may authorize an increase",
                     }
                 )
             authorization_key = f"{str(plan_id)}:{int(step_no)}"
-            already = self._authorized_increase_inr(
-                session, str(row.reservation_id), authorization_key=authorization_key
-            )
-            authorized_total = self._authorized_increase_inr(session, str(row.reservation_id))
+            already = self._authorized_increase_inr(row, authorization_key=authorization_key)
+            authorized_total = self._authorized_increase_inr(row)
             needed = max(0.0, float(requirement_inr) - already)
             if needed <= 0.0:
                 return {
@@ -517,7 +514,7 @@ class ReservationLedger:
                     "already_authorized": True,
                     "authorization_key": authorization_key,
                     "authorized_increase_inr": already,
-                    "reservation_id": str(row.reservation_id),
+                    "reservation_id": str(row.request_id),
                 }
             # Competing commitments are every OTHER unfilled reservation on this
             # account in this environment. This plan's OWN reservation is not a
@@ -526,7 +523,7 @@ class ReservationLedger:
                 session,
                 account_id=str(row.account_id),
                 execution_environment=str(row.execution_environment),
-            ) - float(row.reserved_notional_inr or 0.0)
+            ) - float(row.hold_notional_inr or 0.0)
             competing = max(0.0, competing)
             # The broker figure is account-wide. This plan's prior keyed
             # authorizations are not other plans' commitments, but they do spend
@@ -538,7 +535,7 @@ class ReservationLedger:
                         "strategy_id": str(row.strategy_id),
                         "execution_environment": str(row.execution_environment),
                         "scope": "account_funds_increase",
-                        "reservation_id": str(row.reservation_id),
+                        "reservation_id": str(row.request_id),
                         "account_capacity_inr": float(account_capacity_inr),
                         "competing_commitments_inr": competing,
                         "already_authorized_inr": authorized_total,
@@ -550,9 +547,13 @@ class ReservationLedger:
                         ),
                     }
                 )
+            row.hold_staged_increases = {
+                **dict(row.hold_staged_increases or {}),
+                authorization_key: already + needed,
+            }
             self._record(
                 session,
-                reservation_id=str(row.reservation_id),
+                request_id=str(row.request_id),
                 event="staged_increase_authorized",
                 actor_id=actor_id,
                 detail={
@@ -574,7 +575,7 @@ class ReservationLedger:
                 "already_authorized": False,
                 "authorization_key": authorization_key,
                 "authorized_increase_inr": already + needed,
-                "reservation_id": str(row.reservation_id),
+                "reservation_id": str(row.request_id),
             }
         except Exception:
             if owns:
@@ -585,25 +586,13 @@ class ReservationLedger:
                 session.close()
 
 
-    def _authorized_increase_inr(
-        self, session: Any, reservation_id: str, *, authorization_key: Optional[str] = None
-    ) -> float:
-        """Cumulative increase already authorized on this reservation."""
-        rows = session.execute(
-            select(StrategyReservationEvent.detail).where(
-                StrategyReservationEvent.reservation_id == str(reservation_id),
-                StrategyReservationEvent.event == "staged_increase_authorized",
-            )
-        ).scalars().all()
-        total = 0.0
-        for detail in rows:
-            payload = dict(detail or {})
-            if authorization_key is not None and str(
-                payload.get("authorization_key") or ""
-            ) != str(authorization_key):
-                continue
-            total += float(payload.get("increase_inr") or 0.0)
-        return total
+    @staticmethod
+    def _authorized_increase_inr(row: Any, *, authorization_key: Optional[str] = None) -> float:
+        """Cumulative increase already authorized on this hold (per key, or in total)."""
+        authorized = dict(row.hold_staged_increases or {})
+        if authorization_key is not None:
+            return float(authorized.get(str(authorization_key)) or 0.0)
+        return float(sum(float(value or 0.0) for value in authorized.values()))
 
     @staticmethod
     def _evidence_digest(evidence: Optional[Mapping[str, Any]]) -> str:
@@ -637,11 +626,11 @@ class ReservationLedger:
             actor_id=actor_id,
             detail=detail,
         ) as row:
-            row.status = "renewed"
-            row.renewed_at = moment
-            base = _as_datetime(row.valid_until) or moment
+            row.hold_status = "renewed"
+            row.hold_renewed_at = moment
+            base = _as_datetime(row.hold_valid_until) or moment
             window = int(extend_seconds if extend_seconds is not None else 900)
-            row.valid_until = max(base, moment) + timedelta(seconds=window)
+            row.hold_valid_until = max(base, moment) + timedelta(seconds=window)
         return self.get(reservation_id)
 
     def advance(
@@ -661,8 +650,8 @@ class ReservationLedger:
             now=moment,
             actor_id=actor_id,
         ) as row:
-            row.status = "renewed"
-            row.renewed_at = moment
+            row.hold_status = "renewed"
+            row.hold_renewed_at = moment
         return self.get(reservation_id)
 
     def consume(
@@ -689,7 +678,7 @@ class ReservationLedger:
             actor_id=actor_id,
             detail=detail,
         ) as row:
-            row.status = "consumed"
+            row.hold_status = "consumed"
         return self.get(reservation_id)
 
     def release(
@@ -709,28 +698,28 @@ class ReservationLedger:
         session = self.session_factory()
         try:
             self._lock_account(session, str(self._required(session, reservation_id).account_id))
-            row = self._required(session, reservation_id)
-            if str(row.status) == "consumed" or self._has_event(session, reservation_id, "advanced"):
+            row = self._required(session, reservation_id, refresh=True)
+            if str(row.hold_status) == "consumed" or row.hold_advanced_at is not None:
                 raise ReleaseForbidden(
                     {
                         "reservation_id": str(reservation_id),
-                        "status": str(row.status),
+                        "status": str(row.hold_status),
                         "message": (
                             "This reservation backs active or consumed exposure; no API may "
                             "release that capacity."
                         ),
                     }
                 )
-            if str(row.status) not in UNSTARTED_STATUSES:
+            if str(row.hold_status) not in UNSTARTED_STATUSES:
                 raise ReservationStateError(
-                    {"reservation_id": str(reservation_id), "status": str(row.status)}
+                    {"reservation_id": str(reservation_id), "status": str(row.hold_status)}
                 )
-            row.status = "released"
-            row.released_at = moment
-            row.release_reason = str(reason)
+            row.hold_status = "released"
+            row.hold_released_at = moment
+            row.hold_release_reason = str(reason)
             self._record(
                 session,
-                reservation_id=str(reservation_id),
+                request_id=str(reservation_id),
                 event="released",
                 actor_id=actor_id,
                 detail={"reason": str(reason)},
@@ -756,7 +745,7 @@ class ReservationLedger:
         session = self.session_factory()
         try:
             row = self._required(session, reservation_id)
-            if str(row.status) == "consumed":
+            if str(row.hold_status) == "consumed":
                 raise ReservationStateError(
                     {
                         "reservation_id": str(reservation_id),
@@ -764,26 +753,26 @@ class ReservationLedger:
                         "message": "Consumed capacity is never released by expiry.",
                     }
                 )
-            if str(row.status) not in UNSTARTED_STATUSES:
+            if str(row.hold_status) not in UNSTARTED_STATUSES:
                 raise ReservationStateError(
-                    {"reservation_id": str(reservation_id), "status": str(row.status)}
+                    {"reservation_id": str(reservation_id), "status": str(row.hold_status)}
                 )
-            valid_until = _as_datetime(row.valid_until)
+            valid_until = _as_datetime(row.hold_valid_until)
             if valid_until is not None and moment < valid_until:
                 raise ReservationStateError(
                     {
                         "reservation_id": str(reservation_id),
-                        "status": str(row.status),
+                        "status": str(row.hold_status),
                         "valid_until": valid_until.isoformat(),
                         "message": "Reservation validity has not lapsed.",
                     }
                 )
-            row.status = "expired"
-            row.released_at = moment
-            row.release_reason = "validity_lapsed"
+            row.hold_status = "expired"
+            row.hold_released_at = moment
+            row.hold_release_reason = "validity_lapsed"
             self._record(
                 session,
-                reservation_id=str(reservation_id),
+                request_id=str(reservation_id),
                 event="expired",
                 actor_id=actor_id,
                 detail={},
@@ -820,23 +809,24 @@ class ReservationLedger:
             self._lock_account(session, str(account_id))
             rows = (
                 session.execute(
-                    select(StrategyReservation)
+                    select(_Hold)
                     .where(
-                        StrategyReservation.account_id == str(account_id),
-                        StrategyReservation.strategy_id == str(strategy_id),
-                        StrategyReservation.execution_environment == str(execution_environment),
-                        StrategyReservation.status.in_(UNSTARTED_STATUSES),
-                        StrategyReservation.valid_until < moment,
+                        _Hold.account_id == str(account_id),
+                        _Hold.canonical_strategy_id == str(strategy_id),
+                        _Hold.execution_environment == str(execution_environment),
+                        _Hold.hold_status.in_(UNSTARTED_STATUSES),
+                        _Hold.hold_valid_until < moment,
                     )
-                    .order_by(StrategyReservation.valid_until, StrategyReservation.reservation_id)
+                    .order_by(_Hold.hold_valid_until, _Hold.request_id)
+                    .execution_options(populate_existing=True)
                 )
                 .scalars()
                 .all()
             )
             for row in rows:
-                reservation_id = str(row.reservation_id)
+                reservation_id = str(row.request_id)
                 blockers: list[str] = []
-                if self._has_event(session, reservation_id, "advanced"):
+                if row.hold_advanced_at is not None:
                     blockers.append("advanced")
                 if self._has_live_work(session, str(row.plan_id)):
                     blockers.append("live_plan_submission")
@@ -850,12 +840,12 @@ class ReservationLedger:
                         ",".join(blockers),
                     )
                     continue
-                row.status = "expired"
-                row.released_at = moment
-                row.release_reason = "validity_lapsed"
+                row.hold_status = "expired"
+                row.hold_released_at = moment
+                row.hold_release_reason = "validity_lapsed"
                 self._record(
                     session,
-                    reservation_id=reservation_id,
+                    request_id=reservation_id,
                     event="expired",
                     actor_id="system",
                     detail={},
@@ -934,7 +924,7 @@ class ReservationLedger:
             actor_id=actor_id,
             detail=detail,
         ) as row:
-            row.status = "action_required"
+            row.hold_status = "action_required"
         return self.get(reservation_id)
 
 
@@ -943,27 +933,26 @@ class ReservationLedger:
     def get(self, reservation_id: str) -> Optional[Dict[str, Any]]:
         with self.session_factory() as session:
             row = session.execute(
-                select(StrategyReservation).where(
-                    StrategyReservation.reservation_id == str(reservation_id)
+                select(_Hold).where(
+                    _Hold.request_id == str(reservation_id), _Hold.hold_status != "none"
                 )
             ).scalar_one_or_none()
             return self._view(row) if row is not None else None
 
     def for_plan(self, plan_id: str, *, db: Optional[Any] = None) -> Optional[Dict[str, Any]]:
         with (nullcontext(db) if db is not None else self.session_factory()) as session:
-            row = session.execute(
-                select(StrategyReservation).where(
-                    StrategyReservation.plan_id == str(plan_id)
-                )
-            ).scalar_one_or_none()
+            row = self._hold_for_plan(session, str(plan_id))
             return self._view(row) if row is not None else None
 
     def list_for_strategy(self, *, strategy_id: str, limit: int = 50) -> List[Dict[str, Any]]:
         with self.session_factory() as session:
             rows = session.execute(
-                select(StrategyReservation)
-                .where(StrategyReservation.strategy_id == str(strategy_id))
-                .order_by(StrategyReservation.created_at.desc())
+                select(_Hold)
+                .where(
+                    _Hold.canonical_strategy_id == str(strategy_id),
+                    _Hold.hold_status != "none",
+                )
+                .order_by(_Hold.hold_created_at.desc())
                 .limit(int(limit))
             ).scalars().all()
             return [self._view(row) for row in rows]
@@ -971,10 +960,11 @@ class ReservationLedger:
     def events(self, reservation_id: str) -> List[Dict[str, Any]]:
         with self.session_factory() as session:
             rows = session.execute(
-                select(StrategyReservationEvent)
-                .where(StrategyReservationEvent.reservation_id == str(reservation_id))
+                select(HostedExecutionRequestHoldEvent)
+                .where(HostedExecutionRequestHoldEvent.request_id == str(reservation_id))
                 .order_by(
-                    StrategyReservationEvent.created_at, StrategyReservationEvent.event
+                    HostedExecutionRequestHoldEvent.created_at,
+                    HostedExecutionRequestHoldEvent.event,
                 )
             ).scalars().all()
             return [
@@ -1008,44 +998,74 @@ class ReservationLedger:
             detail=detail,
         )
 
-    def _required(self, session: Any, reservation_id: str) -> StrategyReservation:
-        row = session.execute(
-            select(StrategyReservation).where(
-                StrategyReservation.reservation_id == str(reservation_id)
+    @staticmethod
+    def _hold_for_plan(session: Any, plan_id: str, *, refresh: bool = False) -> Optional[_Hold]:
+        """The request row carrying this plan's hold, if the plan has one."""
+        statement = select(_Hold).where(
+            _Hold.plan_id == str(plan_id), _Hold.hold_status != "none"
+        )
+        if refresh:
+            statement = statement.execution_options(populate_existing=True)
+        return session.execute(statement).scalar_one_or_none()
+
+    @staticmethod
+    def _holder_request(session: Any, claim: ClaimRequest) -> _Hold:
+        """The execution request that will carry the plan's new hold."""
+        if claim.execution_request_id is not None:
+            row = session.execute(
+                select(_Hold).where(_Hold.request_id == str(claim.execution_request_id))
+            ).scalar_one_or_none()
+        else:
+            row = session.execute(
+                select(_Hold)
+                .where(_Hold.plan_id == str(claim.plan_id))
+                .order_by(_Hold.created_at.desc(), _Hold.request_id.desc())
+                .limit(1)
+            ).scalars().first()
+        if (
+            row is None
+            or str(row.plan_id) != str(claim.plan_id)
+            or str(row.account_id) != str(claim.account_id)
+            or str(row.canonical_strategy_id) != str(claim.strategy_id)
+            or str(row.execution_environment) != str(claim.execution_environment)
+        ):
+            raise HolderRequired(
+                {
+                    "plan_id": str(claim.plan_id),
+                    "execution_request_id": claim.execution_request_id,
+                    "message": "A plan's money is held by one of its execution requests.",
+                }
             )
-        ).scalar_one_or_none()
+        return row
+
+    def _required(self, session: Any, reservation_id: str, *, refresh: bool = False) -> _Hold:
+        statement = select(_Hold).where(
+            _Hold.request_id == str(reservation_id), _Hold.hold_status != "none"
+        )
+        if refresh:
+            statement = statement.execution_options(populate_existing=True)
+        row = session.execute(statement).scalar_one_or_none()
         if row is None:
             raise ReservationNotFound({"reservation_id": str(reservation_id)})
         return row
 
     @staticmethod
-    def _has_event(session: Any, reservation_id: str, event: str) -> bool:
-        return (
-            session.execute(
-                select(StrategyReservationEvent.id).where(
-                    StrategyReservationEvent.reservation_id == str(reservation_id),
-                    StrategyReservationEvent.event == str(event),
-                )
-            ).first()
-            is not None
-        )
-
-    @staticmethod
     def _record(
         session: Any,
         *,
-        reservation_id: str,
+        request_id: str,
         event: str,
         actor_id: Optional[str],
         detail: Mapping[str, Any],
         at: datetime,
-    ) -> None:
-        # Strictly increasing per reservation: created_at is the only ordering the
+    ) -> datetime:
+        """Append one audit event and return its (strictly increasing) timestamp."""
+        # Strictly increasing per hold: created_at is the only ordering the
         # schema carries, and a caller may legitimately supply one `now` for a
         # sequence of transitions.
         latest = session.execute(
-            select(func.max(StrategyReservationEvent.created_at)).where(
-                StrategyReservationEvent.reservation_id == str(reservation_id)
+            select(func.max(HostedExecutionRequestHoldEvent.created_at)).where(
+                HostedExecutionRequestHoldEvent.request_id == str(request_id)
             )
         ).scalar()
         stamp = at
@@ -1053,15 +1073,16 @@ class ReservationLedger:
         if latest_dt is not None and latest_dt >= stamp:
             stamp = latest_dt + timedelta(microseconds=1)
         session.add(
-            StrategyReservationEvent(
+            HostedExecutionRequestHoldEvent(
                 id=str(uuid.uuid4()),
-                reservation_id=str(reservation_id),
+                request_id=str(request_id),
                 event=str(event),
                 actor_id=actor_id,
                 detail=dict(detail or {}),
                 created_at=stamp,
             )
         )
+        return stamp
 
     @staticmethod
     def _iso(value: Any) -> Optional[str]:
@@ -1070,22 +1091,22 @@ class ReservationLedger:
         return parsed.isoformat() if parsed is not None else None
 
     @classmethod
-    def _view(cls, row: StrategyReservation) -> Dict[str, Any]:
+    def _view(cls, row: _Hold) -> Dict[str, Any]:
         return {
-            "reservation_id": str(row.reservation_id),
+            "reservation_id": str(row.request_id),
             "plan_id": str(row.plan_id),
-            "strategy_id": str(row.strategy_id),
+            "strategy_id": str(row.canonical_strategy_id),
             "account_id": str(row.account_id),
-            "evaluation_id": str(row.evaluation_id),
+            "evaluation_id": str(row.evaluation_id or row.plan_id),
             "execution_environment": str(row.execution_environment),
-            "status": str(row.status),
-            "reserved_notional_inr": float(row.reserved_notional_inr or 0),
-            "margin_evidence": dict(row.margin_evidence or {}),
-            "margin_as_of": cls._iso(row.margin_as_of),
-            "valid_until": cls._iso(row.valid_until),
-            "renewed_at": cls._iso(row.renewed_at),
-            "released_at": cls._iso(row.released_at),
-            "release_reason": row.release_reason,
+            "status": str(row.hold_status),
+            "reserved_notional_inr": float(row.hold_notional_inr or 0),
+            "margin_evidence": dict(row.hold_margin_evidence or {}),
+            "margin_as_of": cls._iso(row.hold_margin_as_of),
+            "valid_until": cls._iso(row.hold_valid_until),
+            "renewed_at": cls._iso(row.hold_renewed_at),
+            "released_at": cls._iso(row.hold_released_at),
+            "release_reason": row.hold_release_reason,
         }
 
 
@@ -1113,11 +1134,11 @@ class _Transition:
         self.session = None
         self.row = None
 
-    def __enter__(self) -> StrategyReservation:
+    def __enter__(self) -> _Hold:
         self.session = self.ledger.session_factory()
         self.row = self.ledger._required(self.session, self.reservation_id)
-        if str(self.row.status) not in self.allowed:
-            status = str(self.row.status)
+        if str(self.row.hold_status) not in self.allowed:
+            status = str(self.row.hold_status)
             self.session.close()
             raise ReservationStateError(
                 {"reservation_id": self.reservation_id, "status": status, "allowed": list(self.allowed)}
@@ -1129,14 +1150,19 @@ class _Transition:
             if exc_type is not None:
                 self.session.rollback()
                 return False
-            self.ledger._record(
+            stamp = self.ledger._record(
                 self.session,
-                reservation_id=self.reservation_id,
+                request_id=self.reservation_id,
                 event=self.event,
                 actor_id=self.actor_id,
                 detail=self.detail,
                 at=self.now,
             )
+            # The hold's own facts, written in the same transaction as the event.
+            if self.event == "advanced" and self.row.hold_advanced_at is None:
+                self.row.hold_advanced_at = stamp
+            elif self.event == "consumed":
+                self.row.hold_consumed_at = stamp
             self.session.commit()
             return False
         finally:

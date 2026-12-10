@@ -25,6 +25,7 @@ from backend.strategies.scheduling import DECISION_CLAIM_STALE_SECONDS
 from backend.workflows.repository import Base as _Base
 import backend.strategies.models  # noqa: F401  registers the hosted tables
 import backend.strategies.attribution_models  # noqa: F401  registers the new tables
+from tests.support.approval_holder import seed_hold
 
 #: A fixed instant so every expectation is arithmetic rather than "now".
 NOW = datetime(2026, 10, 15, 12, 0, tzinfo=timezone.utc)
@@ -63,7 +64,6 @@ class SchedulingTestCase(unittest.TestCase):
             LivePlanSubmission,
             Strategy,
             StrategyPlan,
-            StrategyReservation,
             StrategyScheduleOccurrence,
         )
 
@@ -75,7 +75,6 @@ class SchedulingTestCase(unittest.TestCase):
                 LivePlanSubmission.__table__,
                 Strategy.__table__,
                 StrategyPlan.__table__,
-                StrategyReservation.__table__,
                 StrategyScheduleOccurrence.__table__,
                 HostedStrategy.__table__,
                 HostedStrategyVersion.__table__,
@@ -239,21 +238,22 @@ class SchedulingTestCase(unittest.TestCase):
                  "eval": evaluation_id, "status": proposal_status,
                  "job": f"job-{evaluation_id}"},
             )
-            if reservation_status is not None:
-                session.execute(
-                    text(
-                        "INSERT INTO strategy_reservations "
-                        "(reservation_id, plan_id, strategy_id, account_id, evaluation_id, "
-                        " execution_environment, status, reserved_notional_inr, valid_until) "
-                        "VALUES (:rid, :lid, :sid, :acct, :eval, 'paper', :status, 1000, "
-                        " :valid)"
-                    ),
-                    {"rid": f"res-{evaluation_id}", "lid": f"plan-{evaluation_id}",
-                     "sid": "hs-sch-1", "acct": "kite:paper",
-                     "eval": evaluation_id, "status": reservation_status,
-                     "valid": NOW + timedelta(days=30)},
-                )
             session.commit()
+        if reservation_status is not None:
+            seed_hold(
+                self.factory,
+                plan_id=f"plan-{evaluation_id}",
+                strategy_id="hs-sch-1",
+                account_id="kite:paper",
+                execution_environment="paper",
+                status=reservation_status,
+                notional=1000.0,
+                valid_until=NOW + timedelta(days=30),
+                created_at=NOW,
+                request_id=f"res-{evaluation_id}",
+                evaluation_id=evaluation_id,
+                owner_id="app:o",
+            )
 
 
 class OccurrenceComputationTests(SchedulingTestCase):
@@ -812,7 +812,7 @@ class OverlapTests(SchedulingTestCase):
             evaluation_id=evaluation, reservation_status="released",
         )
         with self.factory.begin() as session:
-            session.execute(text("DELETE FROM strategy_reservations"))
+            session.execute(text("DELETE FROM hosted_execution_requests"))
             session.add(HostedExecutionRequest(
                 request_id="request-1", owner_id="app:o", strategy_id=schedule["strategy_id"],
                 canonical_strategy_id=schedule["strategy_id"], account_id=schedule["account_scope"],
@@ -848,7 +848,7 @@ class OverlapTests(SchedulingTestCase):
         # The earlier decision resolves. The blocked occurrence is still pending,
         # so this tick finally takes the decision it deferred.
         with self.factory() as session:
-            session.execute(text("UPDATE strategy_reservations SET status = 'consumed'"))
+            session.execute(text("UPDATE hosted_execution_requests SET hold_status = 'consumed'"))
             session.commit()
         second = self.scheduler.tick(now=NOW + timedelta(minutes=5))
         self.assertEqual(second["fired"], ["sch-1:2026-10-10"])

@@ -3132,7 +3132,7 @@ def _weights_submission(world, *, stated):
 def _weights_ledger_counts(world):
     from sqlalchemy import func
 
-    from backend.strategies.attribution_models import StrategyReservation
+    from backend.strategies.models import HostedExecutionRequest
 
     with world["factory"]() as session:
         plans = session.execute(
@@ -3146,8 +3146,11 @@ def _weights_ledger_counts(world):
         ).scalar()
         reservations = session.execute(
             select(func.count())
-            .select_from(StrategyReservation)
-            .where(StrategyReservation.strategy_id == str(world["strategy"].id))
+            .select_from(HostedExecutionRequest)
+            .where(
+                HostedExecutionRequest.canonical_strategy_id == str(world["strategy"].id),
+                HostedExecutionRequest.hold_status != "none",
+            )
         ).scalar()
     return int(plans or 0), int(reservations or 0)
 

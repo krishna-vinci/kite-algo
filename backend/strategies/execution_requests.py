@@ -33,9 +33,10 @@ from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from sqlalchemy import or_, select, text, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.orm import aliased
 
 from backend.strategies import journal_bridge
-from backend.strategies.attribution_models import StrategyPlan, StrategyReservation
+from backend.strategies.attribution_models import StrategyPlan
 from backend.strategies.execution_authorization import (
     ExecutionAuthorizationService,
     sha256_json,
@@ -335,6 +336,7 @@ class ExecutionRequestService:
         if not owner:
             return []
         with self.session_factory() as session:
+            holder = aliased(HostedExecutionRequest)
             rows = session.execute(
                 select(
                     HostedExecutionRequest,
@@ -342,7 +344,7 @@ class ExecutionRequestService:
                     StrategyPlan.plan_kind,
                     StrategyPlan.logical_plan,
                     StrategyPlan.resolved_plan,
-                    StrategyReservation.valid_until,
+                    holder.hold_valid_until,
                 )
                 .join(
                     HostedStrategy,
@@ -352,9 +354,9 @@ class ExecutionRequestService:
                     StrategyPlan, StrategyPlan.plan_id == HostedExecutionRequest.plan_id
                 )
                 .outerjoin(
-                    StrategyReservation,
-                    StrategyReservation.reservation_id
-                    == HostedExecutionRequest.reservation_id,
+                    holder,
+                    (holder.request_id == HostedExecutionRequest.reservation_id)
+                    & (holder.hold_status != "none"),
                 )
                 .where(
                     HostedExecutionRequest.owner_id == owner,
@@ -1189,7 +1191,10 @@ class ExecutionRequestService:
                     "renewed",
                 ):
                     reservation = self.pipeline.reserve(
-                        plan, environment=environment, actor=actor
+                        plan,
+                        environment=environment,
+                        actor=actor,
+                        execution_request_id=str(row["request_id"]),
                     )
                 approval = self.pipeline.approve(
                     plan,

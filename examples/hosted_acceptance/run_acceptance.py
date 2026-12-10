@@ -552,8 +552,10 @@ def collect_evidence(session_factory, strategy_id: str, account: str) -> Dict[st
             dict(row)
             for row in session.execute(
                 text(
-                    "SELECT reservation_id, plan_id, status, execution_environment "
-                    "FROM strategy_reservations WHERE strategy_id = :sid ORDER BY created_at"
+                    "SELECT request_id AS reservation_id, plan_id, hold_status AS status, "
+                    "execution_environment FROM hosted_execution_requests "
+                    "WHERE canonical_strategy_id = :sid AND hold_status <> 'none' "
+                    "ORDER BY hold_created_at"
                 ),
                 {"sid": strategy_id},
             ).mappings()

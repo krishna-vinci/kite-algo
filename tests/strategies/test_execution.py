@@ -27,6 +27,7 @@ from sqlalchemy.pool import StaticPool
 from backend.workflows.repository import Base as _Base
 import backend.strategies.models  # noqa: F401  registers the hosted tables
 import backend.strategies.attribution_models  # noqa: F401  registers the strategy tables
+from tests.support.approval_holder import seed_hold_holder
 
 G1 = "11111111-1111-1111-1111-111111111111"
 NOW = datetime(2026, 9, 17, 12, 0, tzinfo=timezone.utc)
@@ -206,13 +207,17 @@ class ExecutionTestCase(unittest.TestCase):
             StrategyPlan,
             StrategyPlanExecutionEvent,
             StrategyPositionProjection,
-            StrategyReservation,
-            StrategyReservationEvent,
             StrategyRoll,
             StrategyRollEvent,
             StrategyRunBinding,
         )
         from backend.strategies.attribution_models import PaperOrderFillProgress
+        from backend.strategies.models import (
+            HostedExecutionGrant,
+            HostedExecutionRequest,
+            HostedExecutionRequestHoldEvent,
+            HostedStrategy,
+        )
 
         _Base.metadata.create_all(
             self.engine,
@@ -222,8 +227,10 @@ class ExecutionTestCase(unittest.TestCase):
                 StrategyPlan.__table__,
                 StrategyPlanExecutionEvent.__table__,
                 StrategyPositionProjection.__table__,
-                StrategyReservation.__table__,
-                StrategyReservationEvent.__table__,
+                HostedStrategy.__table__,
+                HostedExecutionGrant.__table__,
+                HostedExecutionRequest.__table__,
+                HostedExecutionRequestHoldEvent.__table__,
                 StrategyExecutionBarrier.__table__,
                 StrategyExecutionBarrierEvent.__table__,
                 # Weight-sized plans read their sizing basis from the recorded
@@ -790,6 +797,14 @@ class ExecutorTestCase(ExecutionTestCase):
         from backend.strategies.reservations import ClaimRequest, ReservationLedger
 
         self.ledger = ReservationLedger(session_factory=self.factory)
+        seed_hold_holder(
+            self.factory,
+            plan_id=plan_id,
+            strategy_id=STRATEGY,
+            account_id=account,
+            execution_environment=environment,
+            owner_id=OWNER,
+        )
         return self.ledger.claim(
             ClaimRequest(
                 plan_id=plan_id,
@@ -1074,8 +1089,8 @@ class ExecutorPreconditionTests(ExecutorTestCase, unittest.IsolatedAsyncioTestCa
         with self.factory() as session:
             session.execute(
                 text(
-                    "UPDATE strategy_reservations SET execution_environment = 'live' "
-                    "WHERE reservation_id = :rid"
+                    "UPDATE hosted_execution_requests SET execution_environment = 'live' "
+                    "WHERE request_id = :rid"
                 ),
                 {"rid": reservation["reservation_id"]},
             )
@@ -1088,8 +1103,8 @@ class ExecutorPreconditionTests(ExecutorTestCase, unittest.IsolatedAsyncioTestCa
         with self.factory() as session:
             session.execute(
                 text(
-                    "UPDATE strategy_reservations SET valid_until = :past "
-                    "WHERE reservation_id = :rid"
+                    "UPDATE hosted_execution_requests SET hold_valid_until = :past "
+                    "WHERE request_id = :rid"
                 ),
                 {"rid": reservation["reservation_id"], "past": NOW - timedelta(hours=1)},
             )

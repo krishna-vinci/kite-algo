@@ -524,17 +524,19 @@ class ScheduleScheduler:
         from backend.strategies.attribution_models import (
             LivePlanSubmission,
             StrategyPlan,
-            StrategyReservation,
         )
+        from sqlalchemy.orm import aliased
+
         from backend.strategies.live_states import LIVE_UNRESOLVED_STATES
         from backend.strategies.models import HostedExecutionRequest, StrategyJob
 
+        holder = aliased(HostedExecutionRequest)
         try:
             with self.session_factory() as session:
                 rows = session.execute(
                     select(
                         StrategyPlan.proposal_status,
-                        StrategyReservation.status,
+                        holder.hold_status,
                         StrategyJob.status,
                         StrategyJob.reconciled_at,
                         HostedExecutionRequest.status,
@@ -555,7 +557,10 @@ class ScheduleScheduler:
                             StrategyPlan.account_id == str(account_scope),
                         ),
                     )
-                    .outerjoin(StrategyReservation, StrategyReservation.plan_id == StrategyPlan.plan_id)
+                    .outerjoin(
+                        holder,
+                        and_(holder.plan_id == StrategyPlan.plan_id, holder.hold_status != "none"),
+                    )
                     .outerjoin(HostedExecutionRequest, HostedExecutionRequest.plan_id == StrategyPlan.plan_id)
                     .outerjoin(
                         StrategyJob,

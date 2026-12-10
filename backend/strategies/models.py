@@ -22,6 +22,7 @@ from sqlalchemy import (
     CheckConstraint,
     Column,
     DateTime,
+    Float,
     ForeignKey,
     ForeignKeyConstraint,
     Index,
@@ -33,6 +34,7 @@ from sqlalchemy import (
     text,
 )
 
+from backend.shared.guid import GUID
 from backend.workflows.repository import Base
 
 
@@ -615,6 +617,30 @@ class HostedExecutionRequest(Base):
     approval_evidence = Column(JSON, nullable=True)
     approval_valid_from = Column(DateTime(timezone=True), nullable=True)
     approval_valid_until = Column(DateTime(timezone=True), nullable=True)
+    #: The money hold of this request's plan, held on the ONE request row that
+    #: claimed it (the "holder"); ``hold_status`` is 'none' on every other row.
+    #: It is the hold's lifecycle and is separate from ``status`` (a request is
+    #: 'executed' at dispatch while its hold may later be consumed or released).
+    #: A request that reuses the plan's hold only records its id in
+    #: ``reservation_id``, which is the holder's ``request_id``.
+    hold_status = Column(Text, nullable=False, default="none", server_default="none")
+    hold_notional_inr = Column(Float, nullable=False, default=0.0, server_default=text("0"))
+    hold_margin_evidence = Column(JSON, nullable=True)
+    hold_margin_as_of = Column(DateTime(timezone=True), nullable=True)
+    hold_valid_until = Column(DateTime(timezone=True), nullable=True)
+    hold_created_at = Column(DateTime(timezone=True), nullable=True)
+    hold_renewed_at = Column(DateTime(timezone=True), nullable=True)
+    #: Set when verified progress was recorded; from then on the hold can only
+    #: move forward (it is never released or expired).
+    hold_advanced_at = Column(DateTime(timezone=True), nullable=True)
+    #: When the hold was consumed (capacity stays charged until a complete
+    #: publication after this instant).
+    hold_consumed_at = Column(DateTime(timezone=True), nullable=True)
+    hold_released_at = Column(DateTime(timezone=True), nullable=True)
+    hold_release_reason = Column(Text, nullable=True)
+    #: ``{authorization_key: cumulative increase_inr}`` of the staged CNC buys the
+    #: hold has authorised to spend confirmed account money.
+    hold_staged_increases = Column(JSON, nullable=False, default=dict, server_default=text("'{}'"))
     execution_detail = Column(JSON, nullable=False, default=dict)
     dispatch_claim_id = Column(Text, nullable=True)
     dispatch_claimed_at = Column(DateTime(timezone=True), nullable=True)
@@ -707,6 +733,74 @@ class HostedExecutionRequest(Base):
             "approval_status",
         ),
         Index("idx_hosted_execution_request_approval_id", "approval_id"),
+        CheckConstraint(
+            "hold_status IN ('none', 'active', 'renewed', 'action_required', "
+            "'consumed', 'released', 'expired')",
+            name="ck_hosted_execution_request_hold_status",
+        ),
+        CheckConstraint(
+            "hold_notional_inr >= 0", name="ck_hosted_execution_request_hold_notional"
+        ),
+        CheckConstraint(
+            "hold_status = 'none' OR (hold_valid_until IS NOT NULL "
+            "AND hold_created_at IS NOT NULL)",
+            name="ck_hosted_execution_request_hold_timestamps",
+        ),
+        #: One hold per plan, ever: only one request row may carry it.
+        Index(
+            "uq_hosted_execution_request_hold_plan",
+            "plan_id",
+            unique=True,
+            postgresql_where=text("hold_status <> 'none'"),
+            sqlite_where=text("hold_status <> 'none'"),
+        ),
+        Index(
+            "idx_hosted_execution_request_hold_account",
+            "account_id",
+            "execution_environment",
+            "hold_status",
+        ),
+        Index(
+            "idx_hosted_execution_request_hold_strategy",
+            "canonical_strategy_id",
+            "account_id",
+            "execution_environment",
+            "hold_status",
+        ),
+        Index("idx_hosted_execution_request_hold_validity", "hold_status", "hold_valid_until"),
+    )
+
+
+class HostedExecutionRequestHoldEvent(Base):
+    """Append-only audit of every money-hold transition of one request. Trigger-immutable.
+
+    The facts the code acts on live in the ``hold_*`` columns of the holder
+    request; this log only records who did what and when.
+    """
+
+    __tablename__ = "hosted_execution_request_hold_events"
+
+    id = Column(GUID, primary_key=True)
+    request_id = Column(Text, nullable=False)
+    event = Column(Text, nullable=False)
+    actor_id = Column(Text, nullable=True)
+    detail = Column(JSON, nullable=False, server_default=text("'{}'"))
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+    __table_args__ = (
+        CheckConstraint(
+            "event IN ('created', 'renewed', 'advanced', 'consumed', 'released', "
+            "'expired', 'action_required', 'disposition_confirmed', "
+            "'staged_increase_authorized')",
+            name="ck_hosted_hold_event",
+        ),
+        ForeignKeyConstraint(
+            ["request_id"],
+            ["hosted_execution_requests.request_id"],
+            name="fk_hosted_hold_event_request",
+            ondelete="RESTRICT",
+        ),
+        Index("idx_hosted_hold_events", "request_id", "created_at"),
     )
 
 

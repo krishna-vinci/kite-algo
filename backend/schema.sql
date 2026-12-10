@@ -3114,58 +3114,6 @@ CREATE TABLE IF NOT EXISTS public.strategy_admission_policies (
         REFERENCES public.strategies (id, account_scope) ON DELETE RESTRICT
 );
 
-CREATE TABLE IF NOT EXISTS public.strategy_reservations (
-    reservation_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    plan_id UUID NOT NULL,
-    strategy_id TEXT NOT NULL,
-    account_id TEXT NOT NULL,
-    evaluation_id TEXT NOT NULL,
-    execution_environment TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'active',
-    reserved_notional_inr DOUBLE PRECISION NOT NULL,
-    margin_evidence JSONB,
-    margin_as_of TIMESTAMPTZ,
-    valid_until TIMESTAMPTZ NOT NULL,
-    renewed_at TIMESTAMPTZ,
-    released_at TIMESTAMPTZ,
-    release_reason TEXT,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    -- One plan claims capacity once, ever.
-    CONSTRAINT uq_reservations_plan UNIQUE (plan_id),
-    CONSTRAINT ck_res_execution_environment
-        CHECK (execution_environment IN ('live', 'paper', 'dry_run')),
-    CONSTRAINT ck_res_status CHECK (status IN (
-        'active', 'renewed', 'consumed', 'released', 'expired', 'action_required'
-    )),
-    -- A reservation is MUTABLE (it has a lifecycle), which is why it carries no
-    -- insert-only trigger; the append-only record lives in the event log below.
-    CONSTRAINT ck_res_notional_non_negative CHECK (reserved_notional_inr >= 0),
-    CONSTRAINT fk_res_plan FOREIGN KEY (plan_id)
-        REFERENCES public.strategy_plans (plan_id) ON DELETE RESTRICT,
-    CONSTRAINT fk_res_strategy_canonical
-        FOREIGN KEY (strategy_id, account_id)
-        REFERENCES public.strategies (id, account_scope) ON DELETE RESTRICT
-);
-CREATE INDEX IF NOT EXISTS idx_reservations_account_status
-    ON public.strategy_reservations (account_id, status);
-
-CREATE TABLE IF NOT EXISTS public.strategy_reservation_events (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    reservation_id UUID NOT NULL,
-    event TEXT NOT NULL,
-    actor_id TEXT,
-    detail JSONB NOT NULL DEFAULT '{}'::jsonb,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    CONSTRAINT ck_res_event CHECK (event IN (
-        'created', 'renewed', 'advanced', 'consumed', 'released', 'expired',
-        'action_required', 'disposition_confirmed', 'staged_increase_authorized'
-    )),
-    CONSTRAINT fk_res_event_reservation FOREIGN KEY (reservation_id)
-        REFERENCES public.strategy_reservations (reservation_id) ON DELETE RESTRICT
-);
-CREATE INDEX IF NOT EXISTS idx_reservation_events
-    ON public.strategy_reservation_events (reservation_id, created_at);
-
 -- The counter an approval pins, so divergence discovered AFTER approval
 -- invalidates it. Bumped inside reconcile_account in the same transaction as the
 -- state write, so the version can never disagree with the classification.
@@ -3174,19 +3122,6 @@ CREATE TABLE IF NOT EXISTS public.account_reconciliation_versions (
     version BIGINT NOT NULL DEFAULT 0,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
-
--- Append-only event log; the reservation row itself is mutable by design.
-CREATE OR REPLACE FUNCTION forbid_strategy_reservation_event_mutation() RETURNS trigger AS $$
-BEGIN
-    RAISE EXCEPTION 'strategy_reservation_events are append-only (insert-only)';
-END;
-$$ LANGUAGE plpgsql;
-
-DROP TRIGGER IF EXISTS trg_strategy_reservation_events_immutable
-    ON public.strategy_reservation_events;
-CREATE TRIGGER trg_strategy_reservation_events_immutable
-    BEFORE UPDATE OR DELETE ON public.strategy_reservation_events
-    FOR EACH ROW EXECUTE FUNCTION forbid_strategy_reservation_event_mutation();
 
 -- =========================================
 -- Settlement barrier and four-axis settlement evidence (G7, Phase 5)
@@ -3811,7 +3746,9 @@ CREATE TABLE IF NOT EXISTS public.hosted_execution_requests (
     decision_at TIMESTAMPTZ,
     decision_evidence JSONB NOT NULL DEFAULT '{}'::jsonb,
     approval_id UUID,
-    reservation_id UUID,
+    -- The id of the request that holds this plan's money (see hold_* below): this
+    -- request's own id when it is the holder.
+    reservation_id TEXT,
     -- The owner approval for this request's plan lives on the request row that
     -- wrote it (the "holder"); a request that reused it only records approval_id.
     approval_pins JSONB NOT NULL DEFAULT '{}'::jsonb,
@@ -3820,6 +3757,20 @@ CREATE TABLE IF NOT EXISTS public.hosted_execution_requests (
     approval_evidence JSONB,
     approval_valid_from TIMESTAMPTZ,
     approval_valid_until TIMESTAMPTZ,
+    -- The plan's money hold, on the ONE request row that claimed it (the holder);
+    -- hold_status stays 'none' elsewhere. Its lifecycle is separate from ``status``.
+    hold_status TEXT NOT NULL DEFAULT 'none',
+    hold_notional_inr DOUBLE PRECISION NOT NULL DEFAULT 0,
+    hold_margin_evidence JSONB,
+    hold_margin_as_of TIMESTAMPTZ,
+    hold_valid_until TIMESTAMPTZ,
+    hold_created_at TIMESTAMPTZ,
+    hold_renewed_at TIMESTAMPTZ,
+    hold_advanced_at TIMESTAMPTZ,
+    hold_consumed_at TIMESTAMPTZ,
+    hold_released_at TIMESTAMPTZ,
+    hold_release_reason TEXT,
+    hold_staged_increases JSONB NOT NULL DEFAULT '{}'::jsonb,
     execution_detail JSONB NOT NULL DEFAULT '{}'::jsonb,
     dispatch_claim_id TEXT,
     dispatch_claimed_at TIMESTAMPTZ,
@@ -3852,9 +3803,12 @@ CREATE TABLE IF NOT EXISTS public.hosted_execution_requests (
         ON DELETE RESTRICT,
     CONSTRAINT ck_hosted_execution_request_approval_status CHECK (approval_status IN (
         'none', 'active', 'superseded', 'revoked', 'expired')),
-    CONSTRAINT fk_hosted_execution_request_reservation
-        FOREIGN KEY (reservation_id)
-        REFERENCES public.strategy_reservations (reservation_id) ON DELETE RESTRICT
+    CONSTRAINT ck_hosted_execution_request_hold_status CHECK (hold_status IN (
+        'none', 'active', 'renewed', 'action_required', 'consumed', 'released', 'expired')),
+    CONSTRAINT ck_hosted_execution_request_hold_notional CHECK (hold_notional_inr >= 0),
+    CONSTRAINT ck_hosted_execution_request_hold_timestamps CHECK (
+        hold_status = 'none'
+        OR (hold_valid_until IS NOT NULL AND hold_created_at IS NOT NULL))
 );
 CREATE INDEX IF NOT EXISTS idx_hosted_execution_request_strategy
     ON public.hosted_execution_requests (strategy_id, created_at DESC);
@@ -3879,6 +3833,47 @@ CREATE INDEX IF NOT EXISTS idx_hosted_execution_request_approval_scope
     ON public.hosted_execution_requests (canonical_strategy_id, account_id, approval_status);
 CREATE INDEX IF NOT EXISTS idx_hosted_execution_request_approval_id
     ON public.hosted_execution_requests (approval_id);
+-- One money hold per plan, ever: only one request row may carry it.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_hosted_execution_request_hold_plan
+    ON public.hosted_execution_requests (plan_id) WHERE hold_status <> 'none';
+CREATE INDEX IF NOT EXISTS idx_hosted_execution_request_hold_account
+    ON public.hosted_execution_requests (account_id, execution_environment, hold_status);
+CREATE INDEX IF NOT EXISTS idx_hosted_execution_request_hold_strategy
+    ON public.hosted_execution_requests
+    (canonical_strategy_id, account_id, execution_environment, hold_status);
+CREATE INDEX IF NOT EXISTS idx_hosted_execution_request_hold_validity
+    ON public.hosted_execution_requests (hold_status, hold_valid_until);
+
+-- Append-only audit of every hold transition; the facts the code acts on are the
+-- hold_* columns of the holder request above.
+CREATE TABLE IF NOT EXISTS public.hosted_execution_request_hold_events (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    request_id TEXT NOT NULL,
+    event TEXT NOT NULL,
+    actor_id TEXT,
+    detail JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT ck_hosted_hold_event CHECK (event IN (
+        'created', 'renewed', 'advanced', 'consumed', 'released', 'expired',
+        'action_required', 'disposition_confirmed', 'staged_increase_authorized'
+    )),
+    CONSTRAINT fk_hosted_hold_event_request FOREIGN KEY (request_id)
+        REFERENCES public.hosted_execution_requests (request_id) ON DELETE RESTRICT
+);
+CREATE INDEX IF NOT EXISTS idx_hosted_hold_events
+    ON public.hosted_execution_request_hold_events (request_id, created_at);
+
+CREATE OR REPLACE FUNCTION forbid_hosted_hold_event_mutation() RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'hosted_execution_request_hold_events are append-only (insert-only)';
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_hosted_hold_events_immutable
+    ON public.hosted_execution_request_hold_events;
+CREATE TRIGGER trg_hosted_hold_events_immutable
+    BEFORE UPDATE OR DELETE ON public.hosted_execution_request_hold_events
+    FOR EACH ROW EXECUTE FUNCTION forbid_hosted_hold_event_mutation();
 
 CREATE TABLE IF NOT EXISTS public.hosted_execution_audit (
     audit_id BIGSERIAL PRIMARY KEY,

@@ -24,7 +24,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from backend.workflows.repository import Base
-from tests.support.approval_holder import seed_approval_holder
+from tests.support.approval_holder import seed_approval_holder, seed_hold
 import backend.strategies.models  # noqa: F401  registers the hosted tables on Base
 import backend.strategies.attribution_models  # noqa: F401  registers attribution + settlement tables
 
@@ -837,25 +837,18 @@ class AssessmentTestCase(SettlementTestCase):
 
     def _reservation(self, plan_id, status="active", *, reservation_id="res-1", strategy=STRATEGY, account=ACCOUNT):
         self._proposal_and_plan(plan_id)
-        with self.factory() as session:
-            session.execute(
-                text(
-                    "INSERT INTO strategy_reservations "
-                    "(reservation_id, plan_id, strategy_id, account_id, evaluation_id, "
-                    " execution_environment, status, reserved_notional_inr, valid_until) "
-                    "VALUES (:rid, :plan_id, :strategy, :account, :eid, 'live', :status, 1000.0, :until)"
-                ),
-                {
-                    "rid": reservation_id,
-                    "plan_id": plan_id,
-                    "strategy": strategy,
-                    "account": account,
-                    "eid": f"eval-{plan_id}",
-                    "status": status,
-                    "until": _iso(NOW + timedelta(hours=1)),
-                },
-            )
-            session.commit()
+        seed_hold(
+            self.factory,
+            plan_id=plan_id,
+            strategy_id=strategy,
+            account_id=account,
+            status=status,
+            notional=1000.0,
+            valid_until=NOW + timedelta(hours=1),
+            created_at=NOW,
+            request_id=reservation_id,
+            evaluation_id=f"eval-{plan_id}",
+        )
 
     def _approval(self, status="active", *, approval_id="appr-1", plan_id="plan-1", strategy=STRATEGY, account=ACCOUNT):
         self._reservation(plan_id, "consumed", reservation_id=f"res-for-{approval_id}", strategy=strategy, account=account)

@@ -21,6 +21,7 @@ from sqlalchemy.pool import StaticPool
 from backend.workflows.repository import Base as _Base
 import backend.strategies.models  # noqa: F401  registers the hosted tables
 import backend.strategies.attribution_models  # noqa: F401  registers the new tables
+from tests.support.approval_holder import seed_hold_holder
 
 NOW = datetime(2026, 10, 15, 12, 0, tzinfo=timezone.utc)
 
@@ -223,6 +224,10 @@ class ReservationConsequenceTests(PartialFillTestCase):
                 )
             )
             session.commit()
+        seed_hold_holder(
+            self.factory, plan_id="plan-1", strategy_id="stg-A", account_id="kite:A",
+            execution_environment="paper",
+        )
         return ledger.claim(
             __import__("backend.strategies.reservations", fromlist=["ClaimRequest"]).ClaimRequest(
                 plan_id="plan-1", strategy_id="stg-A", account_id="kite:A", evaluation_id="eval-1",

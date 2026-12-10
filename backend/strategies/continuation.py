@@ -45,9 +45,9 @@ from backend.strategies.attribution_models import (
     StrategyPositionProjection,
     StrategyProjectionState,
     StrategyReconciliationState,
-    StrategyReservation,
 )
 from backend.strategies.execution_snapshot import FINISHED_OPTION_RUN_STATES
+from backend.strategies.models import HostedExecutionRequest
 from backend.strategies.settlement import ExecutionBarrier
 
 __all__ = [
@@ -1191,11 +1191,11 @@ class ContinuationCollector:
             # Active reservations can belong to a decision that submitted no
             # work. A renewed reservation or one needing action is different.
             pending = session.execute(
-                select(StrategyReservation.status).where(
-                    StrategyReservation.account_id == account_id,
-                    StrategyReservation.strategy_id == strategy_id,
-                    StrategyReservation.execution_environment == environment,
-                    StrategyReservation.status.in_(("active", "renewed", "action_required")),
+                select(HostedExecutionRequest.hold_status).where(
+                    HostedExecutionRequest.account_id == account_id,
+                    HostedExecutionRequest.canonical_strategy_id == strategy_id,
+                    HostedExecutionRequest.execution_environment == environment,
+                    HostedExecutionRequest.hold_status.in_(("active", "renewed", "action_required")),
                 )
             ).scalars().all()
             paper_pending = interval and environment == "paper" and interval_paper_work_pending(

@@ -1266,29 +1266,7 @@ def _seed_approval(
     refusal_code=None,
 ):
     """One durable ACTIVE owner approval, held on its execution request row."""
-    from backend.strategies.attribution_models import StrategyReservation
-
     now = datetime.now(timezone.utc)
-    session = session_factory()
-    try:
-        session.add(
-            StrategyReservation(
-                reservation_id=f"res-{approval_id}",
-                plan_id=str(plan_id),
-                strategy_id=str(strategy_id),
-                account_id=account,
-                evaluation_id=f"eval-{plan_id}",
-                execution_environment="paper",
-                status="active",
-                reserved_notional_inr=0.0,
-                valid_until=now + timedelta(hours=1),
-            )
-        )
-        # The approval's FK targets this reservation; flush it first so the
-        # insert order is explicit rather than depending on mapper sort.
-        session.commit()
-    finally:
-        session.close()
     seed_approval_holder(
         session_factory,
         plan_id=str(plan_id),
@@ -1308,6 +1286,18 @@ def _seed_approval(
             "valid_until": now + timedelta(minutes=15),
         },
     )
+    # The same request row also holds the plan's (empty) money hold.
+    session = session_factory()
+    try:
+        row = session.get(HostedExecutionRequest, f"holder-{approval_id}")
+        row.hold_status = "active"
+        row.hold_notional_inr = 0.0
+        row.hold_valid_until = now + timedelta(hours=1)
+        row.hold_created_at = now
+        row.evaluation_id = f"eval-{plan_id}"
+        session.commit()
+    finally:
+        session.close()
 
 
 def _seed_execution_request(

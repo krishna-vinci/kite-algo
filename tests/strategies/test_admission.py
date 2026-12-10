@@ -22,6 +22,7 @@ from sqlalchemy.pool import StaticPool
 from backend.workflows.repository import Base as _Base
 import backend.strategies.models  # noqa: F401  registers the hosted tables
 import backend.strategies.attribution_models  # noqa: F401  registers the new tables
+from tests.support.approval_holder import seed_hold
 
 G1 = "11111111-1111-1111-1111-111111111111"
 T1 = "2026-09-01T00:00:00+00:00"
@@ -102,10 +103,11 @@ class AdmissionTestCase(unittest.TestCase):
             StrategyPlanOptionRun,
             StrategyPositionProjection,
             StrategyProjectionState,
-            StrategyReservation,
-            StrategyReservationEvent,
         )
         from backend.strategies.models import (
+            HostedExecutionGrant,
+            HostedExecutionRequest,
+            HostedExecutionRequestHoldEvent,
             HostedStrategy,
             HostedStrategyVersion,
             StrategyJob,
@@ -118,8 +120,9 @@ class AdmissionTestCase(unittest.TestCase):
                 StrategyPlan.__table__,
                 StrategyPlanOptionRun.__table__,
                 StrategyAdmissionPolicy.__table__,
-                StrategyReservation.__table__,
-                StrategyReservationEvent.__table__,
+                HostedExecutionGrant.__table__,
+                HostedExecutionRequest.__table__,
+                HostedExecutionRequestHoldEvent.__table__,
                 LivePlanSubmission.__table__,
                 StrategyPlanExecutionEvent.__table__,
                 AccountReconciliationVersion.__table__,
@@ -420,38 +423,23 @@ class AdmissionTestCase(unittest.TestCase):
         valid_until=None,
     ):
         self.seed_plan_row(plan_id, strategy_id=strategy_id)
-        with self.factory() as session:
-            session.execute(
-                text(
-                    "INSERT INTO strategy_reservations "
-                    "(reservation_id, plan_id, strategy_id, account_id, evaluation_id, "
-                    " execution_environment, status, reserved_notional_inr, valid_until, created_at) "
-                    "VALUES (:rid, :pid, :sid, 'kite:A', 'eval-x', 'live', :status, :notional, "
-                    " :valid, :created)"
-                ),
-                {
-                    "rid": f"res-{plan_id}",
-                    "pid": plan_id,
-                    "sid": strategy_id,
-                    "status": status,
-                    "notional": float(notional),
-                    "valid": valid_until or NOW + timedelta(hours=1),
-                    "created": NOW - timedelta(seconds=30),
-                },
-            )
-            if consumed_at is not None:
-                # The IMMUTABLE consumption timestamp: the server-written
-                # ``consumed`` event. A reservation row alone carries no proof of
-                # when (or whether) its fill landed.
-                session.execute(
-                    text(
-                        "INSERT INTO strategy_reservation_events "
-                        "(id, reservation_id, event, actor_id, detail, created_at) "
-                        "VALUES (:eid, :rid, 'consumed', 'test', '{}', :at)"
-                    ),
-                    {"eid": f"evt-{plan_id}", "rid": f"res-{plan_id}", "at": consumed_at},
-                )
-            session.commit()
+        # The hold lives on the plan's request; ``consumed_at`` is the IMMUTABLE
+        # consumption timestamp, and a hold without one carries no proof of when
+        # (or whether) its fill landed.
+        seed_hold(
+            self.factory,
+            plan_id=plan_id,
+            strategy_id=strategy_id,
+            account_id="kite:A",
+            status=status,
+            notional=notional,
+            valid_until=valid_until or NOW + timedelta(hours=1),
+            created_at=NOW - timedelta(seconds=30),
+            consumed_at=consumed_at,
+            request_id=f"res-{plan_id}",
+            evaluation_id="eval-x",
+            owner_id="app:o",
+        )
 
 
 class PolicyRequirementTests(AdmissionTestCase):
@@ -492,7 +480,7 @@ class AllocationTests(AdmissionTestCase):
         self.assertTrue(verdict.admitted, verdict.detail)
         with self.factory() as session:
             status = session.execute(
-                text("SELECT status FROM strategy_reservations WHERE reservation_id=:rid"),
+                text("SELECT hold_status FROM hosted_execution_requests WHERE request_id=:rid"),
                 {"rid": "res-plan-lapsed"},
             ).scalar()
         self.assertEqual(status, "expired")
@@ -574,7 +562,10 @@ class AllocationTests(AdmissionTestCase):
         # A released reservation holds nothing, so the same plan now fits.
         with self.factory() as session:
             session.execute(
-                text("UPDATE strategy_reservations SET status='released' WHERE plan_id='plan-a'")
+                text(
+                    "UPDATE hosted_execution_requests SET hold_status='released' "
+                    "WHERE plan_id='plan-a'"
+                )
             )
             session.commit()
         self.assertTrue(

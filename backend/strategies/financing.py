@@ -46,9 +46,8 @@ from backend.strategies.attribution_models import (
     StrategyPlanExecutionEvent,
     StrategyPositionProjection,
     StrategyProjectionState,
-    StrategyReservation,
-    StrategyReservationEvent,
 )
+from backend.strategies.models import HostedExecutionRequest
 
 __all__ = [
     "PENDING_COMMITMENT_STATUSES",
@@ -448,32 +447,16 @@ def _publication(
     }
 
 
-def _consumption_times(db: Any, *, reservation_ids: List[str]) -> Dict[str, datetime]:
-    """Immutable ``consumed`` event times, keyed by reservation id.
+def _consumption_times(rows: Any) -> Dict[str, datetime]:
+    """The time each consumed hold was consumed, keyed by hold (request) id.
 
-    The reservation row's ``created_at`` is NOT the consumption time: a rebuild
-    that lands between creation and consumption would otherwise look like proof
-    that the fill is published.
+    The hold's own creation time is NOT the consumption time: a rebuild that
+    lands between creation and consumption would otherwise look like proof that
+    the fill is published. A consumed hold with no recorded time is no evidence.
     """
-    if not reservation_ids:
-        return {}
-    try:
-        rows = db.execute(
-            select(
-                StrategyReservationEvent.reservation_id,
-                func.max(StrategyReservationEvent.created_at),
-            )
-            .where(
-                StrategyReservationEvent.reservation_id.in_(reservation_ids),
-                StrategyReservationEvent.event == "consumed",
-            )
-            .group_by(StrategyReservationEvent.reservation_id)
-        ).all()
-    except Exception:  # noqa: BLE001 - unreadable events are no evidence
-        return {}
     stamps: Dict[str, datetime] = {}
-    for reservation_id, created_at in rows:
-        aware = _as_aware(created_at)
+    for reservation_id, consumed_at in rows:
+        aware = _as_aware(consumed_at)
         if aware is not None:
             stamps[str(reservation_id)] = aware
     return stamps
@@ -560,23 +543,25 @@ def capacity_held(
         execution_environment=execution_environment,
     )
     statement = select(
-        StrategyReservation.reservation_id,
-        StrategyReservation.status,
-        StrategyReservation.reserved_notional_inr,
-        StrategyReservation.plan_id,
+        HostedExecutionRequest.request_id,
+        HostedExecutionRequest.hold_status,
+        HostedExecutionRequest.hold_notional_inr,
+        HostedExecutionRequest.plan_id,
+        HostedExecutionRequest.hold_consumed_at,
     ).where(
-        StrategyReservation.account_id == str(account_id),
-        StrategyReservation.strategy_id == str(strategy_id),
-        StrategyReservation.execution_environment == str(execution_environment),
-        StrategyReservation.status.in_(PENDING_COMMITMENT_STATUSES + ("consumed",)),
+        HostedExecutionRequest.account_id == str(account_id),
+        HostedExecutionRequest.canonical_strategy_id == str(strategy_id),
+        HostedExecutionRequest.execution_environment == str(execution_environment),
+        HostedExecutionRequest.hold_status.in_(PENDING_COMMITMENT_STATUSES + ("consumed",)),
     )
     if exclude_plan_id is not None:
         # A plan's OWN reservation is not "capacity held beside" it: it is the
         # claim this very plan made, and the caller adds the requirement itself.
-        statement = statement.where(StrategyReservation.plan_id != str(exclude_plan_id))
-    rows = db.execute(statement).all()
+        statement = statement.where(HostedExecutionRequest.plan_id != str(exclude_plan_id))
+    held_rows = db.execute(statement).all()
+    rows = [row[:4] for row in held_rows]
     consumed_ids = [str(row[0]) for row in rows if str(row[1]) == "consumed"]
-    consumed_at = _consumption_times(db, reservation_ids=consumed_ids)
+    consumed_at = _consumption_times((row[0], row[4]) for row in held_rows if str(row[1]) == "consumed")
 
     def published_after_consumption(reservation_id: str) -> bool:
         stamp = consumed_at.get(reservation_id)
@@ -656,10 +641,10 @@ def account_capacity_held_inr(
     ``committed_inr``.)
     """
     total = db.execute(
-        select(func.coalesce(func.sum(StrategyReservation.reserved_notional_inr), 0.0)).where(
-            StrategyReservation.account_id == str(account_id),
-            StrategyReservation.execution_environment == str(execution_environment),
-            StrategyReservation.status.in_(PENDING_COMMITMENT_STATUSES),
+        select(func.coalesce(func.sum(HostedExecutionRequest.hold_notional_inr), 0.0)).where(
+            HostedExecutionRequest.account_id == str(account_id),
+            HostedExecutionRequest.execution_environment == str(execution_environment),
+            HostedExecutionRequest.hold_status.in_(PENDING_COMMITMENT_STATUSES),
         )
     ).scalar()
     return float(total or 0.0)

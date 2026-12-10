@@ -27,6 +27,7 @@ from sqlalchemy.pool import StaticPool
 from backend.workflows.repository import Base as _Base
 import backend.strategies.models  # noqa: F401
 import backend.strategies.attribution_models  # noqa: F401
+from tests.support.approval_holder import seed_hold_holder
 
 NOW = datetime(2026, 10, 15, 10, 0, tzinfo=timezone.utc)
 
@@ -128,6 +129,10 @@ class TickCertificationTestCase(unittest.TestCase):
                 {"lid": plan_id},
             )
             session.commit()
+        seed_hold_holder(
+            self.factory, plan_id=plan_id, strategy_id="stg-B", account_id="kite:paper",
+            execution_environment="paper",
+        )
         ledger = ReservationLedger(session_factory=self.factory)
         return ledger, ledger.claim(
             ClaimRequest(

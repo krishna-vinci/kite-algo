@@ -42,6 +42,7 @@ import pytest
 
 os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
 
+from tests.support.approval_holder import seed_hold_holder
 from tests.support.test_support import install_dependency_stubs
 
 install_dependency_stubs()
@@ -372,6 +373,10 @@ def admit_and_reserve(sf, plan, *, environment="paper", valid_seconds=3600, allo
     assert verdict.admitted, verdict.as_dict()
     policy = service.policy_for(str(plan["strategy_id"])) or {}
     ledger = ReservationLedger(session_factory=sf)
+    seed_hold_holder(
+        sf, plan_id=str(plan["plan_id"]), strategy_id=str(plan["strategy_id"]),
+        account_id=str(plan["account_id"]), execution_environment=environment, owner_id=OWNER,
+    )
     return ledger, ledger.claim(
         ClaimRequest(
             plan_id=str(plan["plan_id"]),
@@ -721,6 +726,10 @@ def test_invested_cnc_intent_bundle_can_rebalance(disposable_db, paper_env, monk
     assert verdict.detail["projected_inr"] == 15 * PRICE
     above = service.evaluate(target(first_fill + 6), execution_environment="paper")
     assert above.refusal_reason == "ALLOCATION_EXCEEDED", above.as_dict()
+    seed_hold_holder(
+        sf, plan_id=str(second["plan_id"]), strategy_id=str(second["strategy_id"]),
+        account_id=str(second["account_id"]), execution_environment="paper", owner_id=OWNER,
+    )
     held = PlanExecutionPipeline(session_factory=sf).reserve(second, environment="paper", actor=OWNER)
     assert held["reserved_notional_inr"] == 5 * PRICE
 
@@ -752,7 +761,8 @@ def test_capacity_after_consumption_cannot_double_spend(disposable_db, paper_env
     assert (
         _scalar(
             disposable_db,
-            "SELECT COUNT(*) FROM public.strategy_reservations WHERE account_id = :account",
+            "SELECT COUNT(*) FROM public.hosted_execution_requests "
+            "WHERE account_id = :account AND hold_status <> 'none'",
             {"account": ACCOUNT},
         )
         == 1
@@ -803,7 +813,7 @@ def test_concurrent_execute_yields_exactly_one_submission(disposable_db, paper_e
     ) == 1
     assert _scalar(
         disposable_db,
-        "SELECT COUNT(*) FROM public.strategy_reservation_events WHERE reservation_id = :rid AND event = 'consumed'",
+        "SELECT COUNT(*) FROM public.hosted_execution_request_hold_events WHERE request_id = :rid AND event = 'consumed'",
         {"rid": reservation["reservation_id"]},
     ) == 1
 

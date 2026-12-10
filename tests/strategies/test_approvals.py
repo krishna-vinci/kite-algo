@@ -23,7 +23,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from backend.workflows.repository import Base as _Base
-from tests.support.approval_holder import seed_approval_holder
+from tests.support.approval_holder import seed_approval_holder, seed_hold_holder
 import backend.strategies.models  # noqa: F401  registers the hosted tables
 import backend.strategies.attribution_models  # noqa: F401  registers the new tables
 
@@ -78,6 +78,7 @@ class ApprovalTestCase(unittest.TestCase):
         from backend.strategies.models import (
             HostedExecutionGrant,
             HostedExecutionRequest,
+            HostedExecutionRequestHoldEvent,
             HostedStrategy,
         )
         from backend.strategies.attribution_models import (
@@ -87,8 +88,6 @@ class ApprovalTestCase(unittest.TestCase):
             StrategyPlan,
             StrategyPositionProjection,
             StrategyProjectionState,
-            StrategyReservation,
-            StrategyReservationEvent,
         )
 
         _Base.metadata.create_all(
@@ -97,8 +96,7 @@ class ApprovalTestCase(unittest.TestCase):
                 Strategy.__table__,
                 StrategyPlan.__table__,
                 StrategyAdmissionPolicy.__table__,
-                StrategyReservation.__table__,
-                StrategyReservationEvent.__table__,
+                HostedExecutionRequestHoldEvent.__table__,
                 HostedStrategy.__table__,
                 HostedExecutionGrant.__table__,
                 HostedExecutionRequest.__table__,
@@ -211,6 +209,9 @@ class ApprovalTestCase(unittest.TestCase):
         from backend.strategies.reservations import ClaimRequest
 
         self.seed_plan(plan_id)
+        seed_hold_holder(
+            self.factory, plan_id=plan_id, strategy_id="stg-A", account_id="kite:A"
+        )
         return self.ledger.claim(
             ClaimRequest(
                 plan_id=plan_id, strategy_id="stg-A", account_id="kite:A",

@@ -169,10 +169,11 @@ def unsent_reservation_plans(db, limit):
     return db.execute(text(f"""
         SELECT DISTINCT r.plan_id
         FROM public.hosted_execution_requests r
-        JOIN public.strategy_reservations capacity ON capacity.plan_id = r.plan_id
+        JOIN public.hosted_execution_requests capacity
+            ON capacity.plan_id = r.plan_id AND capacity.hold_status <> 'none'
         WHERE r.status = 'refused' AND (r.execution_detail ->> 'recovered_not_sent' = 'true'
             OR (r.refusal_code = 'ORDER_REJECTED' AND r.execution_detail ->> 'recovered' = 'true'))
-          AND capacity.status IN ('active', 'renewed')
+          AND capacity.hold_status IN ('active', 'renewed')
           AND NOT EXISTS (
               SELECT 1 FROM public.live_plan_submissions s
               WHERE s.plan_id = r.plan_id AND (s.state NOT IN ('rejected', 'no_op')

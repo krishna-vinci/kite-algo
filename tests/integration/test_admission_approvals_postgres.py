@@ -26,7 +26,7 @@ import pytest
 
 os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
 
-from tests.support.approval_holder import seed_approval_holder
+from tests.support.approval_holder import seed_approval_holder, seed_hold_holder
 from tests.support.test_support import install_dependency_stubs
 
 install_dependency_stubs()
@@ -336,6 +336,10 @@ def option_plan_dict(plan_id, *, option_run_id=OPT_RUN, generation=OPT_GEN, plan
 
 
 def claim(ledger, plan_id, *, requirement=1000.0, allocation=10000.0, actor="app:owner"):
+    # The plan's money is held by one of its execution requests.
+    seed_hold_holder(
+        ledger.session_factory, plan_id=plan_id, strategy_id="stg-A", account_id="kite:A"
+    )
     return ledger.claim(
         ClaimRequest(
             plan_id=plan_id, strategy_id="stg-A", account_id="kite:A",
@@ -362,24 +366,24 @@ class TestMigration(_PgTestCase):
                 text(
                     "SELECT tablename FROM pg_tables WHERE schemaname='public' AND tablename IN "
                     "('strategy_admission_policies','strategy_reservations',"
-                    "'strategy_reservation_events','strategy_approvals',"
+                    "'strategy_reservation_events','hosted_execution_request_hold_events',"
+                    "'strategy_approvals',"
                     "'account_reconciliation_versions')"
                 )
             ).fetchall()
         }
         assert tables == {
             "strategy_admission_policies",
-            "strategy_reservations",
-            "strategy_reservation_events",
+            "hosted_execution_request_hold_events",
             "account_reconciliation_versions",
         }
         triggers = {
             row[0]
             for row in sf().execute(
-                text("SELECT tgname FROM pg_trigger WHERE tgname='trg_strategy_reservation_events_immutable'")
+                text("SELECT tgname FROM pg_trigger WHERE tgname='trg_hosted_hold_events_immutable'")
             ).fetchall()
         }
-        assert triggers == {"trg_strategy_reservation_events_immutable"}
+        assert triggers == {"trg_hosted_hold_events_immutable"}
         assert _scalar(
             sf,
             "SELECT COUNT(*) FROM pg_indexes WHERE indexname IN "
@@ -395,7 +399,20 @@ class TestMigration(_PgTestCase):
             "approval_evidence",
             "approval_valid_from",
             "approval_valid_until",
+            "hold_status",
+            "hold_notional_inr",
+            "hold_advanced_at",
+            "hold_consumed_at",
+            "hold_staged_increases",
         } <= _request_columns(sf)
+        assert _scalar(
+            sf,
+            "SELECT COUNT(*) FROM pg_indexes WHERE indexname IN "
+            "('uq_hosted_execution_request_hold_plan',"
+            " 'idx_hosted_execution_request_hold_account',"
+            " 'idx_hosted_execution_request_hold_strategy',"
+            " 'idx_hosted_execution_request_hold_validity')",
+        ) == 4
 
     def test_upgrade_from_prior_head_is_additive(self):
         sf = self.make_db("20260917_000027")
@@ -410,8 +427,7 @@ class TestMigration(_PgTestCase):
         assert _scalar(sf, "SELECT name FROM public.strategies WHERE id='stg-prior'") == "prior"
         for table in (
             "strategy_admission_policies",
-            "strategy_reservations",
-            "strategy_reservation_events",
+            "hosted_execution_request_hold_events",
             "account_reconciliation_versions",
         ):
             assert _scalar(sf, f"SELECT COUNT(*) FROM public.{table}") == 0
@@ -490,14 +506,15 @@ class TestMigration(_PgTestCase):
         seed_world(sf)
         seed_plan_before_merge(sf, PLAN_A)
         # The ledger reads the merged plan shape, so the pre-merge database gets
-        # its reservation by direct insert.
+        # its reservation by direct insert. It is a released one: a hold that still
+        # matters needs a request to hold it (see the 000069 abort test).
         reservation = {"reservation_id": "f0000000-0000-0000-0000-000000000001"}
         _exec(
             sf,
             "INSERT INTO public.strategy_reservations "
             "(reservation_id, plan_id, strategy_id, account_id, evaluation_id, "
             " execution_environment, status, reserved_notional_inr, valid_until) "
-            "VALUES (:rid, :plan, 'stg-A', 'kite:A', :eid, 'live', 'active', 1000, "
+            "VALUES (:rid, :plan, 'stg-A', 'kite:A', :eid, 'live', 'released', 1000, "
             " NOW() + INTERVAL '1 hour')",
             {"rid": reservation["reservation_id"], "plan": PLAN_A, "eid": f"eval-{PLAN_A}"},
         )
@@ -520,6 +537,147 @@ class TestMigration(_PgTestCase):
             )
         _upgrade(db_url, "head")
         assert _scalar(sf, "SELECT COUNT(*) FROM public.hosted_execution_requests") == 0
+
+
+def _raw_request(sf, plan_id, reservation_id):
+    """A request row written in the pre-000069 shape (the ORM already has hold columns)."""
+    request_id = str(uuid.uuid4())
+    _exec(
+        sf,
+        "INSERT INTO public.hosted_strategies (id, owner_id, name, template_id, "
+        " default_account_scope, max_duration_s, progress_deadline_s, stale_exit_policy) "
+        "SELECT 'stg-A', 'app:owner', 'A', 'hosted:stg-A', 'kite:A', 3600, 600, 'none' "
+        "WHERE NOT EXISTS (SELECT 1 FROM public.hosted_strategies WHERE id='stg-A')",
+    )
+    _exec(
+        sf,
+        "INSERT INTO public.hosted_execution_requests (request_id, owner_id, strategy_id, "
+        " canonical_strategy_id, account_id, execution_environment, strategy_run_id, "
+        " version_id, source_sha256, policy_hash, plan_id, plan_hash, authorization_mode, "
+        " status, idempotency_key, request_hash, reservation_id) "
+        "VALUES (:rid, 'app:owner', 'stg-A', 'stg-A', 'kite:A', 'live', 'run', 'v', 's', 'p', "
+        " :plan, 'h', 'approval_based', 'executed', :key, 'r', :res)",
+        {"rid": request_id, "plan": plan_id, "key": f"key-{request_id}", "res": reservation_id},
+    )
+    return request_id
+
+
+class TestRequestHoldsMigration(_PgTestCase):
+    """000069: the hold moves onto one holder request per plan, and back."""
+
+    def _seed(self, sf):
+        seed_world(sf)
+        for plan_id in (PLAN_A, PLAN_B, OPT_1, OPT_2):
+            seed_plan(sf, plan_id)
+        ids = {}
+        for plan_id, status in ((PLAN_A, "active"), (PLAN_B, "consumed"), (OPT_1, "released")):
+            rid = str(uuid.uuid4())
+            ids[plan_id] = rid
+            _exec(
+                sf,
+                "INSERT INTO public.strategy_reservations "
+                "(reservation_id, plan_id, strategy_id, account_id, evaluation_id, "
+                " execution_environment, status, reserved_notional_inr, valid_until) "
+                "VALUES (:rid, :plan, 'stg-A', 'kite:A', :eid, 'live', :status, 1000, "
+                " NOW() + INTERVAL '1 hour')",
+                {"rid": rid, "plan": plan_id, "eid": f"eval-{plan_id}", "status": status},
+            )
+            _exec(
+                sf,
+                "INSERT INTO public.strategy_reservation_events (reservation_id, event, actor_id) "
+                "VALUES (:rid, 'created', 'app:owner')",
+                {"rid": rid},
+            )
+        for event in ("advanced", "consumed"):
+            _exec(
+                sf,
+                "INSERT INTO public.strategy_reservation_events (reservation_id, event, actor_id) "
+                "VALUES (:rid, :event, 'app:owner')",
+                {"rid": ids[PLAN_B], "event": event},
+            )
+        # the released hold of OPT_2 has no request at all and is dropped
+        orphan = str(uuid.uuid4())
+        _exec(
+            sf,
+            "INSERT INTO public.strategy_reservations "
+            "(reservation_id, plan_id, strategy_id, account_id, evaluation_id, "
+            " execution_environment, status, reserved_notional_inr, valid_until) "
+            "VALUES (:rid, :plan, 'stg-A', 'kite:A', 'e', 'live', 'released', 5, NOW())",
+            {"rid": orphan, "plan": OPT_2},
+        )
+        requests = {
+            plan_id: _raw_request(sf, plan_id, ids[plan_id]) for plan_id in (PLAN_A, PLAN_B, OPT_1)
+        }
+        # A second request of PLAN_A that reused the hold.
+        reuser = _raw_request(sf, PLAN_A, ids[PLAN_A])
+        return ids, requests, reuser
+
+    def test_upgrade_moves_holds_onto_one_holder_per_plan_and_round_trips(self):
+        sf = self.make_db("20261210_000068")
+        db_url = _url_for(self._created[-1])
+        ids, requests, reuser = self._seed(sf)
+
+        _upgrade(db_url, "head")
+        rows = {
+            row[0]: row[1:]
+            for row in sf().execute(
+                text(
+                    "SELECT request_id, hold_status, hold_notional_inr, reservation_id, "
+                    "hold_advanced_at IS NOT NULL, hold_consumed_at IS NOT NULL "
+                    "FROM public.hosted_execution_requests WHERE hold_status <> 'none'"
+                )
+            )
+        }
+        assert set(rows) == set(requests.values())
+        assert rows[requests[PLAN_A]][:3] == ("active", 1000.0, requests[PLAN_A])
+        assert rows[requests[PLAN_B]] == ("consumed", 1000.0, requests[PLAN_B], True, True)
+        assert rows[requests[OPT_1]][0] == "released"
+        # The reusing request points at the holder and holds nothing itself.
+        assert _scalar(
+            sf,
+            "SELECT reservation_id || ':' || hold_status FROM public.hosted_execution_requests "
+            "WHERE request_id=:r",
+            {"r": reuser},
+        ) == f"{requests[PLAN_A]}:none"
+        assert _scalar(
+            sf, "SELECT COUNT(*) FROM public.hosted_execution_request_hold_events"
+        ) == 5  # the orphan's event went with its dropped hold
+        assert _scalar(sf, "SELECT to_regclass('public.strategy_reservations')") is None
+
+        _downgrade(db_url, "20261210_000068")
+        restored = {
+            row[0]: row[1]
+            for row in sf().execute(
+                text("SELECT reservation_id::text, status FROM public.strategy_reservations")
+            )
+        }
+        assert restored == {
+            requests[PLAN_A]: "active",
+            requests[PLAN_B]: "consumed",
+            requests[OPT_1]: "released",
+        }
+        _upgrade(db_url, "head")
+        assert _scalar(
+            sf, "SELECT COUNT(*) FROM public.hosted_execution_requests WHERE hold_status <> 'none'"
+        ) == 3
+
+    def test_upgrade_aborts_when_a_live_hold_has_no_request(self):
+        sf = self.make_db("20261210_000068")
+        db_url = _url_for(self._created[-1])
+        seed_world(sf)
+        seed_plan(sf, PLAN_A)
+        _exec(
+            sf,
+            "INSERT INTO public.strategy_reservations "
+            "(reservation_id, plan_id, strategy_id, account_id, evaluation_id, "
+            " execution_environment, status, reserved_notional_inr, valid_until) "
+            "VALUES (gen_random_uuid(), :plan, 'stg-A', 'kite:A', 'e', 'live', 'active', 5, "
+            " NOW() + INTERVAL '1 hour')",
+            {"plan": PLAN_A},
+        )
+        with pytest.raises(Exception) as exc:
+            _upgrade(db_url, "head")
+        assert "no execution request exists to hold them" in str(exc.value)
 
 
 def _request_columns(sf) -> set:
@@ -571,8 +729,10 @@ class TestCapacityRace(_PgTestCase):
         errors = [item for item in outcomes if item[0] == "error"]
         assert not errors, errors
         assert sorted(item[0] for item in outcomes) == ["ok", "refused"], outcomes
-        assert _scalar(sf, "SELECT COUNT(*) FROM public.strategy_reservations") == 1
-        assert _scalar(sf, "SELECT COUNT(*) FROM public.strategy_reservation_events") == 1
+        assert _scalar(
+            sf, "SELECT COUNT(*) FROM public.hosted_execution_requests WHERE hold_status <> 'none'"
+        ) == 1
+        assert _scalar(sf, "SELECT COUNT(*) FROM public.hosted_execution_request_hold_events") == 1
 
     def test_the_race_is_only_safe_because_of_the_lock(self):
         """Remove the lock and the same race produces TWO reservations.
@@ -614,7 +774,9 @@ class TestCapacityRace(_PgTestCase):
         assert not [item for item in outcomes if item[0] == "error"], outcomes
         # Both claimed: the capacity was oversubscribed, which is exactly what the
         # lock exists to prevent.
-        assert _scalar(sf, "SELECT COUNT(*) FROM public.strategy_reservations") == 2, outcomes
+        assert _scalar(
+            sf, "SELECT COUNT(*) FROM public.hosted_execution_requests WHERE hold_status <> 'none'"
+        ) == 2, outcomes
 
 
 # ---------------------------------------------------------------------------
@@ -629,8 +791,8 @@ class TestSchemaEnforcement(_PgTestCase):
         seed_plan(sf, PLAN_A)
         claim(ReservationLedger(session_factory=sf), PLAN_A)
         for statement in (
-            "UPDATE public.strategy_reservation_events SET event='released'",
-            "DELETE FROM public.strategy_reservation_events",
+            "UPDATE public.hosted_execution_request_hold_events SET event='released'",
+            "DELETE FROM public.hosted_execution_request_hold_events",
         ):
             with pytest.raises(Exception) as exc:
                 _exec(sf, statement)
@@ -640,43 +802,40 @@ class TestSchemaEnforcement(_PgTestCase):
         sf = self.make_db()
         seed_world(sf)
         seed_plan(sf, PLAN_A)
-        with pytest.raises(Exception):
-            _exec(
-                sf,
-                "INSERT INTO public.strategy_reservations "
-                "(reservation_id, plan_id, strategy_id, account_id, evaluation_id, "
-                " execution_environment, status, reserved_notional_inr, valid_until) "
-                "VALUES (gen_random_uuid(), PLAN_A, 'stg-A', 'kite:OTHER', 'e', 'live', "
-                " 'active', 1, NOW() + INTERVAL '1 hour')",
+        with pytest.raises(Exception) as exc:
+            seed_approval_holder(
+                sf, plan_id=PLAN_A, strategy_id="stg-A", account_id="kite:OTHER"
             )
+        assert "ForeignKeyViolation" in str(exc.value)
 
     def test_one_reservation_per_plan(self):
         sf = self.make_db()
         seed_world(sf)
         seed_plan(sf, PLAN_A)
         claim(ReservationLedger(session_factory=sf), PLAN_A)
+        # A second request of the same plan can never also carry a hold.
+        second = holder(sf, PLAN_A)
         with pytest.raises(Exception):
             _exec(
                 sf,
-                "INSERT INTO public.strategy_reservations "
-                "(reservation_id, plan_id, strategy_id, account_id, evaluation_id, "
-                " execution_environment, status, reserved_notional_inr, valid_until) "
-                "VALUES (gen_random_uuid(), PLAN_A, 'stg-A', 'kite:A', 'e2', 'live', "
-                " 'active', 1, NOW() + INTERVAL '1 hour')",
+                "UPDATE public.hosted_execution_requests SET hold_status='active', "
+                "hold_valid_until=NOW() + INTERVAL '1 hour', hold_created_at=NOW() "
+                "WHERE request_id=:rid",
+                {"rid": second},
             )
 
     def test_unknown_reservation_status_is_refused(self):
         sf = self.make_db()
         seed_world(sf)
         seed_plan(sf, PLAN_A)
+        request_id = holder(sf, PLAN_A)
         with pytest.raises(Exception):
             _exec(
                 sf,
-                "INSERT INTO public.strategy_reservations "
-                "(reservation_id, plan_id, strategy_id, account_id, evaluation_id, "
-                " execution_environment, status, reserved_notional_inr, valid_until) "
-                "VALUES (gen_random_uuid(), PLAN_A, 'stg-A', 'kite:A', 'e', 'live', "
-                " 'invented', 1, NOW() + INTERVAL '1 hour')",
+                "UPDATE public.hosted_execution_requests SET hold_status='invented', "
+                "hold_valid_until=NOW() + INTERVAL '1 hour', hold_created_at=NOW() "
+                "WHERE request_id=:rid",
+                {"rid": request_id},
             )
 
 
@@ -729,8 +888,8 @@ class TestLifecycle(_PgTestCase):
         reservation = claim(ledger, PLAN_A)
         _exec(
             sf,
-            "UPDATE public.strategy_reservations SET valid_until=:valid "
-            "WHERE reservation_id=:rid",
+            "UPDATE public.hosted_execution_requests SET hold_valid_until=:valid "
+            "WHERE request_id=:rid",
             {
                 "valid": NOW - timedelta(seconds=1),
                 "rid": reservation["reservation_id"],
@@ -747,8 +906,8 @@ class TestLifecycle(_PgTestCase):
         assert expired == [reservation["reservation_id"]]
         assert _scalar(
             sf,
-            "SELECT status FROM public.strategy_reservations "
-            "WHERE reservation_id=:rid",
+            "SELECT hold_status FROM public.hosted_execution_requests "
+            "WHERE request_id=:rid",
             {"rid": reservation["reservation_id"]},
         ) == "expired"
         assert [

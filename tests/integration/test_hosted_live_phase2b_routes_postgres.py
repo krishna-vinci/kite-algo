@@ -26,6 +26,7 @@ import pytest
 # The suite drives its own clock in a disposable database with no imported NSE
 # calendar, so the market session is supplied as EVIDENCE through the production
 # seam rather than guessed (see tests/support/market_session_stub.py).
+from tests.support.approval_holder import seed_hold_holder
 from tests.support.market_session_stub import open_market_session  # noqa: F401
 from tests.support.execution_requests import (
     execute_plan_request_for_app,
@@ -1059,6 +1060,10 @@ async def _releasing_plan(client, env, attempt):
     # about, so the reservation must exist for the assertion to mean anything.
     service = execution_service_for_app(env.app, env.factory)
     plan = service.pipeline.plan(plan_id)
+    seed_hold_holder(
+        env.factory, plan_id=plan_id, strategy_id=plan["strategy_id"],
+        account_id=plan["account_id"], owner_id="app:admin",
+    )
     service.pipeline.reserve(plan, environment="live", actor="app:admin")
     with env.factory() as session:
         session.execute(

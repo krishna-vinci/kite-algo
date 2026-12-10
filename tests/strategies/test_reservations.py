@@ -23,6 +23,7 @@ from sqlalchemy.pool import StaticPool
 from backend.workflows.repository import Base as _Base
 import backend.strategies.models  # noqa: F401  registers the hosted tables
 import backend.strategies.attribution_models  # noqa: F401  registers the new tables
+from tests.support.approval_holder import seed_hold_holder
 
 G1 = "11111111-1111-1111-1111-111111111111"
 NOW = datetime(2026, 9, 17, 12, 0, tzinfo=timezone.utc)
@@ -53,8 +54,12 @@ class ReservationTestCase(unittest.TestCase):
             StrategyPlanExecutionEvent,
             StrategyPositionProjection,
             StrategyProjectionState,
-            StrategyReservation,
-            StrategyReservationEvent,
+        )
+        from backend.strategies.models import (
+            HostedExecutionGrant,
+            HostedExecutionRequest,
+            HostedExecutionRequestHoldEvent,
+            HostedStrategy,
         )
 
         _Base.metadata.create_all(
@@ -63,8 +68,10 @@ class ReservationTestCase(unittest.TestCase):
                 Strategy.__table__,
                 StrategyPlan.__table__,
                 StrategyAdmissionPolicy.__table__,
-                StrategyReservation.__table__,
-                StrategyReservationEvent.__table__,
+                HostedStrategy.__table__,
+                HostedExecutionGrant.__table__,
+                HostedExecutionRequest.__table__,
+                HostedExecutionRequestHoldEvent.__table__,
                 LivePlanSubmission.__table__,
                 StrategyPlanExecutionEvent.__table__,
                 AccountReconciliationVersion.__table__,
@@ -118,6 +125,10 @@ class ReservationTestCase(unittest.TestCase):
                 {"pid": plan_id, "prop": f"prop-{plan_id}", "gen": G1},
             )
             session.commit()
+        # The plan's money is held by one of its execution requests.
+        seed_hold_holder(
+            self.factory, plan_id=plan_id, strategy_id="stg-A", account_id="kite:A"
+        )
 
     def claim(self, plan_id="plan-1", *, requirement=1000.0, allocation=10000.0, valid_for=3600,
               actor="app:o", now=NOW):
@@ -253,6 +264,9 @@ class CapacityClaimTests(ReservationTestCase):
     def _cnc_request(self, plan_id):
         from backend.strategies.reservations import ClaimRequest
 
+        seed_hold_holder(
+            self.factory, plan_id=plan_id, strategy_id="stg-A", account_id="kite:A"
+        )
         return ClaimRequest(
             plan_id=plan_id,
             strategy_id="stg-A",

@@ -20,6 +20,7 @@ from unittest.mock import patch
 
 import pytest
 
+from tests.support.approval_holder import seed_hold_holder
 from tests.support.execution_requests import (
     execute_plan_request_for_app,
     execution_service_for_app,
@@ -255,6 +256,10 @@ class _Env:
             account_id=ACCOUNT,
             updated_by=OWNER,
             allocation_inr=1_000_000.0,
+        )
+        seed_hold_holder(
+            factory, plan_id=self.entry_plan_id, strategy_id=self.strategy_id,
+            account_id=ACCOUNT, execution_environment="paper", owner_id=OWNER,
         )
         ReservationLedger(session_factory=factory).claim(
             ClaimRequest(
