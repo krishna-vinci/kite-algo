@@ -867,3 +867,25 @@ async def test_a_cnc_target_must_be_nonnegative_and_integral(harness, target):
     result = await _submit(harness, child, payload)
     assert result.status == "refused"
     assert result.plan is None
+
+
+@pytest.mark.asyncio
+async def test_a_paper_option_structure_resolves_against_the_option_chain(harness, monkeypatch):
+    """Paper ready-made structures name strikes by selection: the chain must resolve them.
+
+    Without the option market the compiler refuses SELECTION_POLICY_UNRESOLVABLE
+    (the 10 Dec paper-week start failed exactly so).
+    """
+    from backend.api.routers import worker_proposals
+
+    seen: list[bool] = []
+    real_store = worker_proposals._store
+
+    def spy(request, *, with_option_market=True):
+        seen.append(with_option_market)
+        return real_store(request, with_option_market=with_option_market)
+
+    monkeypatch.setattr(worker_proposals, "_store", spy)
+    child = harness.mint("trade", TRADE_CAPS)
+    await _submit(harness, child, _payload(child, target_kind="option_structure"))
+    assert seen == [True]

@@ -219,15 +219,6 @@ def _authority_for(
     }
 
 
-def _is_paper_account(account_scope: str) -> bool:
-    from backend.algo_runtime.account_scope import parse_account_scope
-
-    try:
-        return parse_account_scope(account_scope).mode == "paper"
-    except ValueError:
-        return False
-
-
 def _bound_job_id(payload: ProposalSubmitRequest, hosted_job: Any) -> Any:
     """The job id the envelope records: derived from authority, never the caller.
 
@@ -353,10 +344,9 @@ async def submit_proposal(request: Request, payload: ProposalSubmitRequest) -> P
     await _start_option_session_before_admission(
         request, payload=payload, target_kind=target_kind
     )
-    option_market = (
-        target_kind == "option_structure"
-        and not _is_paper_account(authority["account_id"])
-    )
+    # Paper and live option plans both resolve their strikes against the chain:
+    # without it a ready-made structure refuses SELECTION_POLICY_UNRESOLVABLE.
+    option_market = target_kind == "option_structure"
     job_id = _bound_job_id(payload, hosted_job)
     bound_evaluation_id = _bound_evaluation_id(hosted_job)
     if bound_evaluation_id is not None:
