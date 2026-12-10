@@ -1075,3 +1075,73 @@ def test_ready_made_closes_held_legs_of_a_partial_run_instead_of_returning():
     payload = run.last_payload["payload"]
     assert payload["phase"] == "exit"
     assert [(leg["tradingsymbol"], leg["side"]) for leg in payload["legs"]] == [("NIFTY200CE", "SELL")]
+
+
+def _live_ctx(script, run, params=None, preview_payload=None):
+    from types import SimpleNamespace
+
+    today = datetime.now(script.IST).date()
+    payload = preview_payload or {"legs": [{"side": "SELL"}, {"side": "BUY"}]}
+    ctx = _Ctx(SimpleNamespace(options=SimpleNamespace(
+        preview_strategy=lambda _p: {"expiry": (today + timedelta(days=7)).isoformat(), "payload": payload},
+    )), run, params=params or {"structure": "iron_condor", "lots": 1})
+    ctx.execution_mode = "live"
+    ctx.occurrence = {}
+    return ctx
+
+
+class _LiveRun(_Run):
+    """Owned work changes between reads, the way fills arrive after dispatch."""
+
+    def __init__(self, work_reads, **kwargs):
+        super().__init__(owned_work=work_reads[0], **kwargs)
+        self._reads = list(work_reads)
+
+    def owned_work(self):
+        return self._reads.pop(0) if len(self._reads) > 1 else self._reads[0]
+
+
+def _flat_work(option_runs):
+    return {"coverage": "known", "pending": [], "positions": [],
+            "option_runs_coverage": {"coverage": "known"}, "option_runs": option_runs}
+
+
+def test_ready_made_live_refuses_naked_short_and_more_than_one_lot(monkeypatch):
+    script = _ready_made_script()
+    monkeypatch.setattr(script.time, "sleep", lambda _s: None)
+    for params in ({"structure": "short_straddle", "lots": 1}, {"structure": "iron_condor", "lots": 2}):
+        run = _Run(statuses=[], owned_work=_flat_work([]), submitted={"execution_request": {"request_id": "r"}})
+        assert script.main(_live_ctx(script, run, params)) == 1
+        assert not hasattr(run, "last_payload")
+
+
+def test_ready_made_live_waits_for_fills_not_just_dispatch(monkeypatch):
+    script = _ready_made_script()
+    monkeypatch.setattr(script.time, "sleep", lambda _s: None)
+    pending = {"option_run_id": "new", "status": "entered", "pending_legs": [{"x": 1}], "failed_legs": []}
+    filled = {**pending, "pending_legs": []}
+    run = _LiveRun(
+        [_flat_work([]), _flat_work([pending]), _flat_work([filled])],
+        statuses=["awaiting_approval", "executed"],
+        submitted={"execution_request": {"request_id": "r"}},
+    )
+    ctx = _live_ctx(script, run)
+    assert script.main(ctx) == 0
+    assert ctx.said.count("Waiting for the legs to fill") == 1
+    assert any("waiting for your approval" in text for text in ctx.said)
+
+
+def test_ready_made_live_reports_a_partial_entry_after_dispatch(monkeypatch):
+    script = _ready_made_script()
+    monkeypatch.setattr(script.time, "sleep", lambda _s: None)
+    partial = {"option_run_id": "new", "status": "partial_entry", "pending_legs": [], "failed_legs": []}
+    run = _LiveRun([_flat_work([]), _flat_work([partial])], statuses=["executed"],
+                   submitted={"execution_request": {"request_id": "r"}})
+    assert script.main(_live_ctx(script, run)) == 1
+
+
+def test_ready_made_still_refuses_other_modes():
+    script = _ready_made_script()
+    ctx = _live_ctx(script, _Run(statuses=[], owned_work=_flat_work([])))
+    ctx.execution_mode = "dry_run"
+    assert script.main(ctx) == 1

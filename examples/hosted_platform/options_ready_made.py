@@ -1,4 +1,5 @@
-"""Run once per evaluation on paper. Enter one structure per expiry and close it near expiry."""
+"""Run once per evaluation on paper or, when the version says live, on real money with the owner approving each entry.
+Enter one structure per expiry and close it near expiry."""
 
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -7,6 +8,7 @@ IST = timezone(timedelta(hours=5, minutes=30))
 CLOSED = {"exited", "settled"}
 UNSETTLED = {"partial_entry", "cleanup_required", "partial_exit"}
 FINISHED = {"executed", "refused", "rejected", "dispatch_unresolved"}
+LIVE_WAIT_SECONDS = 840  # inside the 15 minute run limit
 
 
 def say(message):
@@ -88,9 +90,44 @@ def closing_payload(ctx, run, expiry, held=None):
     }
 
 
+def live_refusal(params):
+    """Real money: one lot of a hedged structure, nothing else."""
+    if str(params.get("structure") or "").startswith("short_"):
+        return "Real money does not take a naked short. Choose a hedged structure."
+    if int(params.get("lots") or 1) != 1:
+        return "Real money starts with exactly 1 lot."
+    return None
+
+
+def wait_for_fills(ctx, deadline, known, exit_run_id):
+    """Live: `executed` only means the orders were sent. Wait until the option run shows the legs filled
+    (entry: status entered, nothing pending or failed) or closed (exit)."""
+    while time.monotonic() < deadline:
+        work = ctx.run.owned_work()
+        rows = work.get("option_runs") or []
+        if exit_run_id:
+            row = next((r for r in rows if r.get("option_run_id") == exit_run_id), None)
+            if row and row.get("status") in CLOSED:
+                say(f"Run {exit_run_id} is {row.get('status')}.")
+                return 0
+        else:
+            row = next((r for r in rows if r.get("option_run_id") not in known), None)
+            if row and row.get("status") == "entered" and not row.get("pending_legs") and not row.get("failed_legs"):
+                say(f"Run {row.get('option_run_id')} is entered. All legs are filled.")
+                return 0
+        if row and (row.get("status") in UNSETTLED or row.get("failed_legs")):
+            say(f"Run {row.get('option_run_id')} is {row.get('status')}. Check it on the strategy page.")
+            return 1
+        ctx.progress("Waiting for the legs to fill")
+        time.sleep(2)
+    say("The legs are not filled yet. Check the strategy page.")
+    return 2
+
+
 def main(ctx):
-    if ctx.execution_mode != "paper":
-        say("Start this example in paper mode.")
+    live = ctx.execution_mode == "live"
+    if ctx.execution_mode != "paper" and not live:
+        say("Start this example in paper or live mode.")
         return 1
     identity = ctx.run.attribution()
     if not identity.get("attributed"):
@@ -100,12 +137,19 @@ def main(ctx):
     params = dict(ctx.params or {})
     exit_days = int(params.pop("exit_days_before_expiry", 1))
     channels = params.pop("notify_channels", None)
+    if live:
+        refusal = live_refusal(params)
+        if refusal:
+            say(refusal)
+            return 1
     today = datetime.now(IST).date()
     work = ctx.run.owned_work()
     if (work.get("option_runs_coverage") or {}).get("coverage") != "known" or work.get("pending"):
         say("The strategy's option book is unreadable or has pending work.")
         return 1
 
+    known_runs = {row.get("option_run_id") for row in work.get("option_runs") or []}
+    exit_run_id = None
     active = [row for row in work.get("option_runs") or [] if row.get("status") not in CLOSED]
     if active:
         if len(active) != 1:
@@ -125,6 +169,7 @@ def main(ctx):
             except Exception as exc:  # noqa: BLE001
                 owner_action(ctx, channels, f"run {held['option_run_id']} is {held.get('status')} and cannot be closed automatically ({exc}).")
                 return 1
+            exit_run_id = held["option_run_id"]
             say(f"Run is {held.get('status')}; closing the legs that are held.")
         elif held.get("status") != "entered":
             owner_action(ctx, channels, f"run {held['option_run_id']} is {held.get('status')}.")
@@ -133,6 +178,7 @@ def main(ctx):
             say(f"Holding the protected structure through the next evaluation. Expiry {expiry}.")
             return 0
         else:
+            exit_run_id = held["option_run_id"]
             payload = closing_payload(ctx, held, expiry)
     else:
         if work.get("coverage") != "known" or any(
@@ -148,6 +194,13 @@ def main(ctx):
             say(f"Already traded expiry {preview['expiry']}. Waiting for the next one.")
             return 0
         payload = preview["payload"]
+        if live and any(
+            str(leg.get("side") or leg.get("transaction_type") or "").upper() == "SELL" for leg in payload.get("legs") or []
+        ) and not any(
+            str(leg.get("side") or leg.get("transaction_type") or "").upper() == "BUY" for leg in payload.get("legs") or []
+        ):
+            say("Real money does not take a naked short.")
+            return 1
 
     occurrence = ctx.occurrence or {}
     evaluation_id = occurrence.get("evaluation_id") or f"options-ready-made-{ctx.run_id}"
@@ -168,14 +221,21 @@ def main(ctx):
         say(f"Plan refused: {submitted.get('refusal') or submitted}")
         return 1
 
-    deadline = time.monotonic() + 120
+    deadline = time.monotonic() + (LIVE_WAIT_SECONDS if live else 120)
     while time.monotonic() < deadline:
         outcome = ctx.run.execution_request(request_id)
         status = outcome.get("status")
         if status in FINISHED:
             say(f"Request {request_id}: {status}. {outcome.get('refusal_code') or ''}")
-            return 0 if status == "executed" else 1
-        ctx.progress(f"Waiting for paper request {request_id}")
+            if status != "executed":
+                return 1
+            if live:
+                return wait_for_fills(ctx, deadline, known_runs, exit_run_id)
+            return 0
+        if live and status == "awaiting_approval":
+            ctx.progress(f"Request {request_id} is waiting for your approval")
+        else:
+            ctx.progress(f"Waiting for {'live' if live else 'paper'} request {request_id}")
         time.sleep(2)
     say(f"Request {request_id} still needs checking.")
     return 2

@@ -10,7 +10,21 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { DEFAULT_STRUCTURE, STRUCTURES, isNakedShort, startOnPractice, usesDistance, usesWings, type Started } from "@/features/options/lib/ready-made";
+import {
+  DEFAULT_STRUCTURE,
+  PRACTICE,
+  REAL_MONEY,
+  STRUCTURES,
+  isLiveStructure,
+  isNakedShort,
+  realMoneyUnavailable,
+  startOnPractice,
+  startOnRealMoney,
+  usesDistance,
+  usesWings,
+  type Money,
+  type Started,
+} from "@/features/options/lib/ready-made";
 import { useHostedOptions } from "@/features/strategies/hooks/use-hosted-strategies-queries";
 import { hostedErrorMessage } from "@/features/strategies/lib/format";
 import { OPTIONS_READY_MADE } from "@/features/strategies/lib/examples";
@@ -53,7 +67,11 @@ const whole = (value: string, least: number) => /^\d+$/.test(value.trim()) && Nu
 const money = (value: string) => value.trim() === "" || Number(value) > 0;
 
 /** The values to send, or the first thing to correct. */
-export function readDraft(draft: Draft): { params: ReadyMadeParams } | { problem: string } {
+export function readDraft(draft: Draft, mode: Money = PRACTICE): { params: ReadyMadeParams } | { problem: string } {
+  if (mode === REAL_MONEY) {
+    if (!isLiveStructure(draft.structure)) return { problem: "Real money takes hedged trades only." };
+    if (draft.lots.trim() !== "1") return { problem: "Real money starts with exactly 1 lot." };
+  }
   const distance = usesDistance(draft.structure);
   const least = draft.structure.endsWith("strangle") || draft.structure === "iron_condor" ? 1 : 0;
   if (!whole(draft.lots, 1)) return { problem: "Lots must be 1 or more." };
@@ -147,17 +165,59 @@ function Preview({ preview, target }: Readonly<{ preview: ReadyMadePreview; targ
   );
 }
 
+function Confirm({
+  preview,
+  busy,
+  onBack,
+  onConfirm,
+}: Readonly<{ preview: ReadyMadePreview; busy: boolean; onBack: () => void; onConfirm: () => void }>) {
+  return (
+    <div role="alertdialog" aria-label="Confirm real money" className="flex flex-col gap-4 rounded-lg border border-loss/50 p-4">
+      <p className="font-medium text-loss">Real money. Each entry waits for your approval.</p>
+      <ul className="divide-y">
+        {preview.legs.map((leg) => (
+          <li key={`${leg.symbol}:${leg.side}`} className="flex justify-between gap-4 py-2">
+            <span>
+              {leg.side === "BUY" ? "Buy" : "Sell"} {units(leg.quantity)} {leg.strike.toLocaleString("en-IN")}{" "}
+              {leg.option_type === "CE" ? "call" : "put"}
+            </span>
+            <span>{price(leg.price)}</span>
+          </li>
+        ))}
+      </ul>
+      <dl className="grid grid-cols-2 gap-x-6 gap-y-3">
+        <Fact label="Most you can lose" className="text-loss">
+          {preview.max_loss_inr === null ? "No limit" : rupees(preview.max_loss_inr, 0)}
+        </Fact>
+        <Fact label="Margin">Kite works it out when the entry is ready. You see it before you approve.</Fact>
+      </dl>
+      <div className="flex flex-col gap-2 sm:flex-row">
+        <Button onClick={onConfirm} disabled={busy} className="sm:flex-1">
+          {busy ? "Starting" : "Confirm, real money"}
+        </Button>
+        <Button variant="outline" onClick={onBack} disabled={busy} className="sm:flex-1">
+          Back
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 export function ReadyMadePage() {
   const router = useRouter();
   const options = useHostedOptions();
   const [draft, setDraft] = useState<Draft>(FIRST);
   const [practiceMoney, setPracticeMoney] = useState("200000");
+  const [mode, setMode] = useState<Money>(PRACTICE);
+  const [realMoney, setRealMoney] = useState("");
+  const [confirming, setConfirming] = useState(false);
   const [started, setStarted] = useState<Started | null>(null);
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
 
   const settled = useSettled(draft, 400);
-  const read = readDraft(settled);
+  const real = mode === REAL_MONEY;
+  const read = readDraft(settled, mode);
   const params = "params" in read ? read.params : null;
   const preview = useQuery({
     queryKey: ["options", "ready-made", params],
@@ -169,32 +229,59 @@ export function ReadyMadePage() {
   });
   const current = settled === draft && preview.data && !preview.isPlaceholderData && !preview.isError;
   const scope = options.data?.account_scopes.find((item) => item.toLowerCase().includes("paper"));
+  const realUnavailable = realMoneyUnavailable(options.data);
+  const amount = real ? realMoney : practiceMoney;
   const structure = STRUCTURES.find((item) => item.id === draft.structure) ?? STRUCTURES[0];
   const open = inMarketHours(new Date());
 
-  const set = (key: keyof Draft) => (value: string) => setDraft((now) => ({ ...now, [key]: value }));
+  const set = (key: keyof Draft) => (value: string) => {
+    setConfirming(false);
+    setDraft((now) => ({ ...now, [key]: value }));
+  };
+
+  function pick(next: Money) {
+    if (next === mode) return;
+    setConfirming(false);
+    setMode(next);
+    // Real money: one lot of a hedged trade.
+    if (next === REAL_MONEY) {
+      setDraft((now) => ({
+        ...now,
+        lots: "1",
+        structure: isLiveStructure(now.structure) ? now.structure : DEFAULT_STRUCTURE,
+      }));
+    }
+  }
 
   async function start() {
-    if (!params || !preview.data || !scope) return;
+    if (!params || !preview.data || (real ? realUnavailable !== null : !scope)) return;
     setBusy(true);
     setFailure(null);
     try {
-      const id = await startOnPractice({
+      const begin = real ? startOnRealMoney : startOnPractice;
+      const id = await begin({
         name: `${params.underlying} ${structure.name.toLowerCase()}, ${day(preview.data.expiry)}`,
         params,
         preview: preview.data,
-        moneyInr: Number(practiceMoney),
-        accountScope: scope,
+        moneyInr: Number(amount),
+        accountScope: scope ?? "",
         marketOpen: open,
         started,
         onStep: setStarted,
       });
-      toast.success(open ? "Started on practice." : `Saved. It starts at ${OPTIONS_READY_MADE.atTime} on the next market day.`);
+      toast.success(
+        real
+          ? `Saved. It checks at ${OPTIONS_READY_MADE.atTime} each market day. Each entry waits for your approval.`
+          : open
+            ? "Started on practice."
+            : `Saved. It starts at ${OPTIONS_READY_MADE.atTime} on the next market day.`,
+      );
       router.push(`/strategies/${id}`);
     } catch (error) {
       setFailure(hostedErrorMessage(error));
     } finally {
       setBusy(false);
+      setConfirming(false);
     }
   }
 
@@ -205,6 +292,7 @@ export function ReadyMadePage() {
         id={`ready-${key}`}
         inputMode="decimal"
         value={draft[key]}
+        disabled={real && key === "lots"}
         placeholder={hint}
         onChange={(event) => set(key)(event.target.value)}
       />
@@ -213,11 +301,42 @@ export function ReadyMadePage() {
 
   return (
     <div className="flex flex-col gap-6">
-      <PageHeader title="Ready-made options" description="Choose a trade. The app picks the strikes and closes it at your stop-loss. Practice money only." />
+      <PageHeader
+        title="Ready-made options"
+        description={`Choose a trade. The app picks the strikes and closes it at your stop-loss. ${
+          real ? "Real money." : "Practice money only."
+        }`}
+      />
       <div className="grid items-start gap-8 xl:grid-cols-2">
         <div className="flex flex-col gap-5">
+          <div className="grid gap-2">
+            <div role="radiogroup" aria-label="Money" className="grid grid-cols-2 gap-2">
+              {(
+                [
+                  [PRACTICE, "Practice money"],
+                  [REAL_MONEY, "Real money"],
+                ] as const
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  role="radio"
+                  aria-checked={mode === id}
+                  disabled={id === REAL_MONEY && realUnavailable !== null}
+                  onClick={() => pick(id)}
+                  className={cn(
+                    "rounded-lg border px-4 py-3 text-left font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50",
+                    mode === id ? "border-primary/60 bg-secondary" : "bg-card hover:bg-secondary/60",
+                  )}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            {realUnavailable ? <p className="text-muted-foreground">{realUnavailable}</p> : null}
+          </div>
           <div role="radiogroup" aria-label="Trade" className="grid gap-2 sm:grid-cols-2">
-            {STRUCTURES.map((item) => (
+            {STRUCTURES.filter((item) => !real || isLiveStructure(item.id)).map((item) => (
               <button
                 key={item.id}
                 type="button"
@@ -273,16 +392,16 @@ export function ReadyMadePage() {
             </div>
             {usesDistance(draft.structure) ? field("distance", "Strikes away from today's price") : null}
             {usesWings(draft.structure) ? field("wings", "Gap to the second option, in strikes") : null}
-            {field("lots", "Lots")}
+            {field("lots", real ? "Lots (real money starts with 1)" : "Lots")}
             {field("stop", "Stop-loss (₹)", "The app suggests one")}
             {field("target", "Target (₹, optional)")}
             <div className="grid gap-1.5">
-              <Label htmlFor="ready-money">Practice money for it (₹)</Label>
+              <Label htmlFor="ready-money">{real ? "Real money for it (₹)" : "Practice money for it (₹)"}</Label>
               <Input
                 id="ready-money"
                 inputMode="decimal"
-                value={practiceMoney}
-                onChange={(event) => setPracticeMoney(event.target.value)}
+                value={amount}
+                onChange={(event) => (real ? setRealMoney : setPracticeMoney)(event.target.value)}
               />
             </div>
           </div>
@@ -304,12 +423,24 @@ export function ReadyMadePage() {
             </Surface>
           )}
           <div className="mt-5 flex flex-col gap-2">
-            <Button onClick={() => void start()} disabled={!current || busy || !scope || !(Number(practiceMoney) > 0)}>
-              {busy ? "Starting" : "Start on practice"}
-            </Button>
+            {real && confirming && preview.data ? (
+              <Confirm preview={preview.data} busy={busy} onBack={() => setConfirming(false)} onConfirm={() => void start()} />
+            ) : real ? (
+              <Button
+                onClick={() => setConfirming(true)}
+                disabled={!current || busy || realUnavailable !== null || !(Number(amount) > 0)}
+              >
+                Review and start with real money
+              </Button>
+            ) : (
+              <Button onClick={() => void start()} disabled={!current || busy || !scope || !(Number(amount) > 0)}>
+                {busy ? "Starting" : "Start on practice"}
+              </Button>
+            )}
             <p className="text-muted-foreground">
-              One trade per expiry. It runs each market day at {OPTIONS_READY_MADE.atTime} and closes one trading day
-              before expiry if the stop-loss or target has not closed it.
+              {real
+                ? `One trade per expiry. It checks each market day at ${OPTIONS_READY_MADE.atTime}, and each entry waits for your approval. It does not enter now.`
+                : `One trade per expiry. It runs each market day at ${OPTIONS_READY_MADE.atTime} and closes one trading day before expiry if the stop-loss or target has not closed it.`}
             </p>
             {failure ? (
               <p role="alert" className="text-loss">

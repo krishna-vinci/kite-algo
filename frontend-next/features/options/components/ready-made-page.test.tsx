@@ -1,7 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { readDraft } from "@/features/options/components/ready-made-page";
-import { DEFAULT_STRUCTURE, isNakedShort, startOnPractice, type Started } from "@/features/options/lib/ready-made";
+import {
+  DEFAULT_STRUCTURE, LIVE_SCOPE, isNakedShort, realMoneyUnavailable, startOnPractice, startOnRealMoney, type Started,
+} from "@/features/options/lib/ready-made";
 import * as api from "@/lib/hosted-strategies/api";
 import type { ReadyMadePreview } from "@/lib/options/types";
 
@@ -52,5 +54,38 @@ describe("ready-made options", () => {
     expect(api.createHostedVersion).toHaveBeenCalledWith("hs_1", expect.objectContaining({ risk_policy: { naked_permitted: false } }));
     expect(api.runHostedStrategy).toHaveBeenCalledTimes(1);
     expect(api.runHostedStrategy).toHaveBeenCalledWith("hs_1", expect.objectContaining({ execution_mode: "paper" }));
+  });
+
+  it("starts real money approval-based on the live account, with no grant and no run now", async () => {
+    const read = readDraft(draft, "live");
+    if (!("params" in read)) throw new Error(read.problem);
+    const input = {
+      name: "NIFTY iron condor", params: read.params, preview: { risk_policy: {} } as unknown as ReadyMadePreview,
+      moneyInr: 100000, accountScope: "kite:paper", marketOpen: true, started: null, onStep: () => {},
+    };
+    await expect(startOnRealMoney(input)).resolves.toBe("hs_1");
+    expect(api.createHostedStrategy).toHaveBeenCalledWith(expect.objectContaining({ execution_mode: "live", account_scope: LIVE_SCOPE }));
+    expect(api.setAuthorizationMode).toHaveBeenCalledWith("hs_1", expect.objectContaining({ mode: "approval_based" }));
+    expect(api.issueExecutionGrant).not.toHaveBeenCalled();
+    expect(api.saveHostedSchedule).toHaveBeenCalledWith("hs_1", expect.objectContaining({ execution_mode: "live", enabled: true }));
+    expect(api.runHostedStrategy).not.toHaveBeenCalled();
+    await expect(startOnRealMoney({ ...input, params: { ...read.params, lots: 2 } })).rejects.toThrow("one lot");
+  });
+
+  it("real money takes one lot of a hedged trade only", () => {
+    expect(readDraft(draft, "live")).toHaveProperty("params");
+    expect(readDraft({ ...draft, structure: "short_strangle" }, "live")).toHaveProperty("problem");
+    expect(readDraft({ ...draft, structure: "buy_call" }, "live")).toHaveProperty("problem");
+    expect(readDraft({ ...draft, lots: "2" }, "live")).toHaveProperty("problem");
+    expect(readDraft({ ...draft, lots: "2" })).toHaveProperty("params");
+  });
+
+  it("offers real money only when the server opens it", () => {
+    const open = { execution_modes: ["paper", "live"], live_lanes: ["options"], account_scopes: [LIVE_SCOPE] };
+    expect(realMoneyUnavailable(open)).toBeNull();
+    expect(realMoneyUnavailable({ ...open, execution_modes: ["paper"] })).toMatch(/switched off/);
+    expect(realMoneyUnavailable({ ...open, live_lanes: ["cnc"] })).toMatch(/options/);
+    expect(realMoneyUnavailable({ ...open, account_scopes: ["kite:paper"] })).toMatch(/account/);
+    expect(realMoneyUnavailable(undefined)).not.toBeNull();
   });
 });

@@ -1,5 +1,5 @@
 import { OPTIONS_READY_MADE } from "@/features/strategies/lib/examples";
-import { AUTONOMOUS } from "@/features/strategies/lib/modes";
+import { APPROVAL_BASED, AUTONOMOUS, LIVE_MODE } from "@/features/strategies/lib/modes";
 import { newIdempotencyKey } from "@/features/strategies/lib/format";
 import {
   createHostedStrategy,
@@ -32,11 +32,33 @@ export const usesDistance = (structure: string) => !structure.endsWith("straddle
 export const usesWings = (structure: string) => structure === "iron_condor" || structure.endsWith("_spread");
 
 export const PRACTICE = "paper";
+export const REAL_MONEY = LIVE_MODE;
+export type Money = typeof PRACTICE | typeof REAL_MONEY;
+
+/** The one account real-money options may use. The server must also allow it. */
+export const LIVE_SCOPE = "kite:XJJ446";
+/** Real money takes hedged trades only: the most you can lose is known before you start. */
+export const LIVE_STRUCTURES = ["iron_condor", "bull_call_spread", "bear_put_spread"] as const;
+/** Real money waits for the owner's approval and for fills, so a run needs longer than a practice one. */
+const LIVE_MAX_DURATION_S = 900;
+const LIVE_PROGRESS_DEADLINE_S = 300;
+export const isLiveStructure = (structure: string) => (LIVE_STRUCTURES as readonly string[]).includes(structure);
+
+type Offer = { execution_modes?: string[]; live_lanes?: string[]; account_scopes?: string[] } | undefined;
+
+/** Why real money cannot be used here, or null when the server offers it. */
+export function realMoneyUnavailable(options: Offer): string | null {
+  if (!options) return "Checking whether real money is available.";
+  if (!options.execution_modes?.includes(REAL_MONEY)) return "Real money is switched off on this server.";
+  if (!options.live_lanes?.includes("options")) return "Real-money options are not open yet.";
+  if (!options.account_scopes?.includes(LIVE_SCOPE)) return "The real-money account is not allowed for strategies yet.";
+  return null;
+}
 
 /** Steps already saved, so pressing Start again after a failure continues instead of creating a second one. */
 export type Started = { key: string; strategyId: string; versionId?: string; grantKey: string; runKey: string };
 
-export async function startOnPractice(input: {
+type StartInput = {
   name: string;
   params: ReadyMadeParams;
   preview: ReadyMadePreview;
@@ -45,19 +67,34 @@ export async function startOnPractice(input: {
   marketOpen: boolean;
   started: Started | null;
   onStep: (started: Started) => void;
-}): Promise<string> {
+};
+
+export function startOnPractice(input: StartInput): Promise<string> {
+  return startReadyMade(input, PRACTICE);
+}
+
+/** Real money: a new approval-based live strategy on the live account. It never runs now, and never trades by itself. */
+export function startOnRealMoney(input: StartInput): Promise<string> {
+  return startReadyMade({ ...input, accountScope: LIVE_SCOPE }, REAL_MONEY);
+}
+
+async function startReadyMade(input: StartInput, money: Money): Promise<string> {
   const { params, accountScope } = input;
-  const key = JSON.stringify([input.name, params, input.moneyInr]);
+  const live = money === REAL_MONEY;
+  if (live && (params.lots !== 1 || !isLiveStructure(params.structure))) {
+    throw new Error("Real money takes one lot of a hedged trade.");
+  }
+  const key = JSON.stringify(live ? [money, input.name, params, input.moneyInr] : [input.name, params, input.moneyInr]);
   let started = input.started?.key === key ? input.started : null;
   if (!started) {
     const strategy = await createHostedStrategy({
       name: input.name,
       description: null,
-      execution_mode: PRACTICE,
+      execution_mode: money,
       job_kind: OPTIONS_READY_MADE.jobKind,
       account_scope: accountScope,
-      max_duration_s: Number(OPTIONS_READY_MADE.maxDuration),
-      progress_deadline_s: Number(OPTIONS_READY_MADE.progressDeadline),
+      max_duration_s: live ? LIVE_MAX_DURATION_S : Number(OPTIONS_READY_MADE.maxDuration),
+      progress_deadline_s: live ? LIVE_PROGRESS_DEADLINE_S : Number(OPTIONS_READY_MADE.progressDeadline),
       stale_exit_policy: "none",
     });
     started = {
@@ -81,16 +118,21 @@ export async function startOnPractice(input: {
   }
   const version_id = started.versionId as string;
   await saveAdmissionPolicy(strategyId, { allocation_inr: input.moneyInr });
-  await setAuthorizationMode(strategyId, { mode: AUTONOMOUS, reason: "ready-made options on practice" });
-  await issueExecutionGrant(strategyId, {
-    idempotency_key: started.grantKey,
-    version_id,
-    execution_environment: PRACTICE,
-  });
+  if (live) {
+    // The owner approves each entry. No standing grant is issued, so nothing here can trade by itself.
+    await setAuthorizationMode(strategyId, { mode: APPROVAL_BASED, reason: "ready-made options on real money" });
+  } else {
+    await setAuthorizationMode(strategyId, { mode: AUTONOMOUS, reason: "ready-made options on practice" });
+    await issueExecutionGrant(strategyId, {
+      idempotency_key: started.grantKey,
+      version_id,
+      execution_environment: PRACTICE,
+    });
+  }
   // The daily run is what enters the next expiry and closes the trade before its own.
   await saveHostedSchedule(strategyId, {
     version_id,
-    execution_mode: PRACTICE,
+    execution_mode: money,
     job_kind: OPTIONS_READY_MADE.jobKind,
     params,
     schedule_kind: "daily",
@@ -103,7 +145,7 @@ export async function startOnPractice(input: {
     stop_offset_min: null,
     enabled: true,
   });
-  if (input.marketOpen) {
+  if (input.marketOpen && !live) {
     await runHostedStrategy(strategyId, {
       version_id,
       params,
