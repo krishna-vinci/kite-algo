@@ -936,7 +936,8 @@ class TestProposalsMergedIntoPlans(_PgTestCase):
         old_fks = self._fk_count(sf)
         assert old_fks >= 1
 
-        _upgrade(db_url, "head")
+        # Upgrade to this step's own revision: later steps drop tables that also link here.
+        _upgrade(db_url, "20261210_000068")
         assert _scalar(sf, "SELECT to_regclass('public.strategy_proposals')") is None
         assert self._fk_count(sf) == old_fks
         rows = {
