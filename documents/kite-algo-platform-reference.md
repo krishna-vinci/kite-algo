@@ -539,7 +539,7 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 - **Operator policy (`StrategyAdmissionPolicy`).** Every field is optional: null means not enforced (`:175-187,1154-1226`).
 - **Lapsed-reservation sweep.** Before measuring capacity, admission expires lapsed
   `active`/`renewed` reservations only when the hold has no `hold_advanced_at`, no
-  `live_plan_submissions` row and no submitted paper trail or runtime paper order.
+  `order_request_steps` row and no submitted paper trail or runtime paper order.
   A sweep failure is logged and admission continues with its existing held-capacity
   figure.
 
@@ -651,6 +651,12 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     the request row and merge into `live_detail`, and bump `live_updated_at`, which orders the
     release scan. `LivePlanSequence` keeps its methods and views; `execution_id` is the
     holder's `request_id`.
+  - The per-step live claim table is `order_request_steps` (was `live_plan_submissions`,
+    renamed in place by migration `20261210_000071`; model `OrderRequestStep`). Columns,
+    states and the `UNIQUE (plan_id, step_no)` send fence are unchanged. New `request_id`
+    references the plan's live-parent holder request (set when `LivePlanSequence.materialize`
+    claims the steps, backfilled from the holder); it is NULL only for settled history whose
+    plan has no holder, and the migration aborts if an open step has no holder.
   - A valid queued request can survive a clean, reconciled child exit when every authority pin still matches.
   - The dispatcher's claims time out after 900 s.
   - An unproven claim becomes `dispatch_unresolved` and is never replayed.

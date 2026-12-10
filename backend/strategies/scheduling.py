@@ -522,7 +522,7 @@ class ScheduleScheduler:
         cannot prove the previous decision finished must not start the next one.
         """
         from backend.strategies.attribution_models import (
-            LivePlanSubmission,
+            OrderRequestStep,
             StrategyPlan,
         )
         from sqlalchemy.orm import aliased
@@ -541,10 +541,10 @@ class ScheduleScheduler:
                         StrategyJob.reconciled_at,
                         HostedExecutionRequest.status,
                         HostedExecutionRequest.reservation_id,
-                        select(LivePlanSubmission.submission_id)
+                        select(OrderRequestStep.submission_id)
                         .where(
-                            LivePlanSubmission.plan_id == StrategyPlan.plan_id,
-                            LivePlanSubmission.state.in_(sorted(LIVE_UNRESOLVED_STATES)),
+                            OrderRequestStep.plan_id == StrategyPlan.plan_id,
+                            OrderRequestStep.state.in_(sorted(LIVE_UNRESOLVED_STATES)),
                         ).exists(),
                     )
                     .select_from(StrategyScheduleOccurrence)

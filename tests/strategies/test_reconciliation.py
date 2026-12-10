@@ -504,7 +504,7 @@ def test_live_collector_counts_residual_abandoned_as_resolved():
         conn.execute(
             text(
                 """
-                CREATE TABLE public.live_plan_submissions (
+                CREATE TABLE public.order_request_steps (
                     account_id TEXT NOT NULL,
                     strategy_id TEXT NOT NULL,
                     execution_environment TEXT NOT NULL,
@@ -552,7 +552,7 @@ def test_live_collector_counts_residual_abandoned_as_resolved():
         conn.execute(
             text(
                 """
-                INSERT INTO public.live_plan_submissions
+                INSERT INTO public.order_request_steps
                     (account_id, strategy_id, execution_environment, state)
                 VALUES (:account, :strategy, 'live', 'residual_abandoned')
                 """

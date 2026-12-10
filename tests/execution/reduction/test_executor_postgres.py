@@ -1918,7 +1918,7 @@ async def test_flatten_and_hosted_claim_have_one_winner(context, monkeypatch, wi
     from backend.broker_api.orders.admission import CoordinateWorking
     from backend.broker_api.orders.writer import OrderNotSent
     from backend.strategies.live_adapter import LiveSubmissionStore
-    from backend.strategies.attribution_models import LivePlanSubmission
+    from backend.strategies.attribution_models import OrderRequestStep
 
     target, _, _ = attributed_context(context, monkeypatch)
     plan, proposal, generation = (str(uuid4()) for _ in range(3))
@@ -1992,7 +1992,7 @@ async def test_flatten_and_hosted_claim_have_one_winner(context, monkeypatch, wi
         assert db.execute(text(
             "SELECT count(*) FROM kite_write_claims WHERE client_order_ref IN ('RACE', 'FLATTEN')"
         )).scalar_one() == 1
-        assert db.query(LivePlanSubmission).filter_by(plan_id=plan).one().state == (
+        assert db.query(OrderRequestStep).filter_by(plan_id=plan).one().state == (
             "releasing" if winner == "sender" else "rejected"
         )
 
@@ -2071,6 +2071,10 @@ async def test_corporate_action_confirm_and_flatten(context, monkeypatch, delive
             with pytest.MonkeyPatch.context() as patch:
                 patch.setenv("DATABASE_URL", context.factory.kw["bind"].url.render_as_string(hide_password=False))
                 config = Config("backend/alembic.ini")
+                with context.factory.begin() as db:
+                    # Earlier tests of this module seed steps with no live parent; the
+                    # 000071 upgrade refuses an open step that has no holder request.
+                    db.execute(text("DELETE FROM public.order_request_steps WHERE request_id IS NULL"))
                 command.downgrade(config, "20261209_000063")
                 try:
                     assert (await book.rebuild(**scope))["unchanged"]

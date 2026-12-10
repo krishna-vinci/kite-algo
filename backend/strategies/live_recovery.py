@@ -29,7 +29,7 @@ STEP_WRITE_CLAIMS = """
 async def reclaim_hosted_leases(conn):
     """Called while taking the writer lock, before starting the new consumer."""
     await conn.execute(f"""
-        UPDATE public.live_plan_submissions s
+        UPDATE public.order_request_steps s
         SET consumer_token = NULL, consumer_until = NULL
         FROM public.strategy_plans p
         WHERE s.plan_id = p.plan_id AND s.execution_environment = 'live'
@@ -44,7 +44,7 @@ def interrupted_requests(db, limit):
                c.claim_id, c.broker_order_id, c.broker_status, c.state AS write_state
         FROM public.hosted_execution_requests r
         JOIN public.strategy_plans p ON p.plan_id = r.plan_id
-        LEFT JOIN public.live_plan_submissions s ON s.plan_id = p.plan_id
+        LEFT JOIN public.order_request_steps s ON s.plan_id = p.plan_id
         LEFT JOIN public.kite_write_claims c ON {STEP_WRITE_CLAIMS}
         WHERE r.execution_environment = 'live' AND {SINGLE_KITE_PLAN}
           AND r.status IN ('dispatching', 'dispatch_unresolved')
@@ -57,7 +57,7 @@ def interrupted_requests(db, limit):
 def settled_portfolio_requests(db, limit):
     no_unknown_send = f"""
         NOT EXISTS (
-            SELECT 1 FROM public.live_plan_submissions s
+            SELECT 1 FROM public.order_request_steps s
             WHERE s.plan_id = r.plan_id AND (
                 EXISTS (SELECT 1 FROM public.kite_write_claims c WHERE {STEP_WRITE_CLAIMS}
                         AND NOT (({REJECTED_WITHOUT_FILLS} AND
@@ -86,10 +86,10 @@ def settled_portfolio_requests(db, limit):
     return db.execute(text(f"""
         SELECT r.request_id,
             ARRAY(SELECT DISTINCT jsonb_array_elements_text(s.broker_order_ids)
-                  FROM public.live_plan_submissions s WHERE s.plan_id = r.plan_id
+                  FROM public.order_request_steps s WHERE s.plan_id = r.plan_id
                     AND NOT EXISTS (SELECT 1 FROM public.kite_write_claims c
                                     WHERE {STEP_WRITE_CLAIMS} AND {REJECTED_WITHOUT_FILLS})) AS orders,
-            EXISTS (SELECT 1 FROM public.live_plan_submissions s JOIN public.kite_write_claims c
+            EXISTS (SELECT 1 FROM public.order_request_steps s JOIN public.kite_write_claims c
                     ON {STEP_WRITE_CLAIMS} WHERE s.plan_id = r.plan_id AND {REJECTED_WITHOUT_FILLS}) AS rejected
         FROM public.hosted_execution_requests r
         WHERE r.request_id = ANY(:requests) AND {no_unknown_send}
@@ -114,7 +114,7 @@ def portfolio_send_fenced(db, plan_id):
 def restore_hosted_steps(db):
     """Make broker-backed steps visible to the ordinary outcome consumer."""
     db.execute(text(f"""
-        UPDATE public.live_plan_submissions s
+        UPDATE public.order_request_steps s
         SET state = 'pending', broker_order_ids = jsonb_build_array(c.broker_order_id),
             updated_at = NOW()
         FROM public.strategy_plans p, public.kite_write_claims c
@@ -133,7 +133,7 @@ def restore_hosted_steps(db):
     db.execute(text(f"""
         WITH evidence AS (
             SELECT s.submission_id, c.state, COALESCE(r.refusal_code, c.broker_status) AS code
-            FROM public.live_plan_submissions s
+            FROM public.order_request_steps s
             JOIN public.strategy_plans p ON p.plan_id = s.plan_id
             LEFT JOIN public.kite_write_claims c ON {STEP_WRITE_CLAIMS}
             LEFT JOIN public.hosted_execution_requests r ON r.plan_id = p.plan_id
@@ -150,7 +150,7 @@ def restore_hosted_steps(db):
                       AND r.request_id IS NOT NULL)
               ))
         )
-        UPDATE public.live_plan_submissions s
+        UPDATE public.order_request_steps s
         SET state = 'rejecting', detail = s.detail || jsonb_build_object(
             'not_sent', COALESCE(e.state = 'not_sent', TRUE),
             'refusal_code', COALESCE(e.code, 'ORDER_REJECTED'),
@@ -175,7 +175,7 @@ def unsent_reservation_plans(db, limit):
             OR (r.refusal_code = 'ORDER_REJECTED' AND r.execution_detail ->> 'recovered' = 'true'))
           AND capacity.hold_status IN ('active', 'renewed')
           AND NOT EXISTS (
-              SELECT 1 FROM public.live_plan_submissions s
+              SELECT 1 FROM public.order_request_steps s
               WHERE s.plan_id = r.plan_id AND (s.state NOT IN ('rejected', 'no_op')
                   OR (s.broker_order_ids <> '[]'::jsonb AND NOT EXISTS (
                       SELECT 1 FROM public.kite_write_claims c WHERE {STEP_WRITE_CLAIMS} AND {REJECTED_WITHOUT_FILLS}

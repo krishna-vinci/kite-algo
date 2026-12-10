@@ -10,7 +10,7 @@ digest, a reason and (for a dead submission) a disposition. Never a quantity,
 an account, an environment or an order id to cancel: candidates come from the
 strategy's own plan trail (``strategy_plan_execution_events`` plus
 ``paper_order_fill_progress``) and its own live claims
-(``live_plan_submissions`` plus the broker order projection). An order whose
+(``order_request_steps`` plus the broker order projection). An order whose
 ownership, remaining quantity or entry basis cannot be proved is refused by
 name rather than cancelled.
 
@@ -51,7 +51,7 @@ from backend.options.execution.repair import (
 )
 from backend.strategies.attribution_models import (
     EXECUTION_ENVIRONMENTS,
-    LivePlanSubmission,
+    OrderRequestStep,
     PaperOrderFillProgress,
     StrategyFlattenOperation,
     StrategyPlan,
@@ -818,9 +818,9 @@ class OwnerActionsService:
             # withheld/partial live step can still release and trade later.
             try:
                 pending = session.execute(
-                    select(LivePlanSubmission.state).where(
-                        LivePlanSubmission.plan_id == str(plan_id),
-                        LivePlanSubmission.state.in_(sorted(LIVE_UNRESOLVED_STATES)),
+                    select(OrderRequestStep.state).where(
+                        OrderRequestStep.plan_id == str(plan_id),
+                        OrderRequestStep.state.in_(sorted(LIVE_UNRESOLVED_STATES)),
                     )
                 ).first()
             except Exception:  # noqa: BLE001 - unreadable is never proof of done
@@ -839,8 +839,8 @@ class OwnerActionsService:
         """
         try:
             rows = session.execute(
-                select(LivePlanSubmission.state).where(
-                    LivePlanSubmission.plan_id == str(plan_id)
+                select(OrderRequestStep.state).where(
+                    OrderRequestStep.plan_id == str(plan_id)
                 )
             ).all()
         except Exception:  # noqa: BLE001 - an unreadable claim is not resolved
@@ -1011,15 +1011,15 @@ class OwnerActionsService:
         try:
             rows = session.execute(
                 select(
-                    LivePlanSubmission.plan_id,
-                    LivePlanSubmission.step_no,
-                    LivePlanSubmission.state,
-                    LivePlanSubmission.broker_order_ids,
-                    LivePlanSubmission.delta_snapshot,
+                    OrderRequestStep.plan_id,
+                    OrderRequestStep.step_no,
+                    OrderRequestStep.state,
+                    OrderRequestStep.broker_order_ids,
+                    OrderRequestStep.delta_snapshot,
                 ).where(
-                    LivePlanSubmission.strategy_id == str(scope["strategy_id"]),
-                    LivePlanSubmission.account_id == str(scope["account_id"]),
-                    LivePlanSubmission.execution_environment == "live",
+                    OrderRequestStep.strategy_id == str(scope["strategy_id"]),
+                    OrderRequestStep.account_id == str(scope["account_id"]),
+                    OrderRequestStep.execution_environment == "live",
                 )
             ).all()
         except Exception:  # noqa: BLE001
@@ -1541,15 +1541,15 @@ class OwnerActionsService:
         try:
             row = session.execute(
                 select(
-                    LivePlanSubmission.step_ref,
-                    LivePlanSubmission.state,
-                    LivePlanSubmission.broker_order_ids,
-                    LivePlanSubmission.delta_snapshot,
-                    LivePlanSubmission.account_id,
-                    LivePlanSubmission.execution_environment,
+                    OrderRequestStep.step_ref,
+                    OrderRequestStep.state,
+                    OrderRequestStep.broker_order_ids,
+                    OrderRequestStep.delta_snapshot,
+                    OrderRequestStep.account_id,
+                    OrderRequestStep.execution_environment,
                 ).where(
-                    LivePlanSubmission.plan_id == str(plan_id),
-                    LivePlanSubmission.step_no == int(step_no),
+                    OrderRequestStep.plan_id == str(plan_id),
+                    OrderRequestStep.step_no == int(step_no),
                 )
             ).first()
         except Exception:  # noqa: BLE001 - an unreadable claim is not an absent one
@@ -3320,11 +3320,11 @@ class OwnerActionsService:
         try:
             with self.session_factory() as session:
                 resolved = {(str(plan_id), int(step_no)) for plan_id, step_no in session.execute(
-                    select(LivePlanSubmission.plan_id, LivePlanSubmission.step_no).where(
-                        LivePlanSubmission.account_id == scope["account_id"],
-                        LivePlanSubmission.strategy_id == scope["strategy_id"],
-                        LivePlanSubmission.execution_environment == "live",
-                        LivePlanSubmission.state.in_(("filled", "rejected", "no_op", "residual_abandoned")),
+                    select(OrderRequestStep.plan_id, OrderRequestStep.step_no).where(
+                        OrderRequestStep.account_id == scope["account_id"],
+                        OrderRequestStep.strategy_id == scope["strategy_id"],
+                        OrderRequestStep.execution_environment == "live",
+                        OrderRequestStep.state.in_(("filled", "rejected", "no_op", "residual_abandoned")),
                     )
                 )}
         except Exception:  # noqa: BLE001 - unreadable evidence resolves nothing
@@ -3545,12 +3545,12 @@ class OwnerActionsService:
             barrier.lock_book(
                 session, account_id=scope["account_id"], strategy_id=scope["strategy_id"], execution_environment="live",
             )
-            rows = session.execute(select(LivePlanSubmission).where(
-                LivePlanSubmission.account_id == scope["account_id"],
-                LivePlanSubmission.strategy_id == scope["strategy_id"],
-                LivePlanSubmission.execution_environment == "live",
-                LivePlanSubmission.state.in_(("withheld", "releasing")),
-            ).order_by(LivePlanSubmission.plan_id, LivePlanSubmission.step_no).with_for_update()).scalars().all()
+            rows = session.execute(select(OrderRequestStep).where(
+                OrderRequestStep.account_id == scope["account_id"],
+                OrderRequestStep.strategy_id == scope["strategy_id"],
+                OrderRequestStep.execution_environment == "live",
+                OrderRequestStep.state.in_(("withheld", "releasing")),
+            ).order_by(OrderRequestStep.plan_id, OrderRequestStep.step_no).with_for_update()).scalars().all()
             releasing = []
             for row in rows:
                 detail = row.detail or {}
@@ -3581,11 +3581,11 @@ class OwnerActionsService:
                     )
             session.commit()
             fenced = {str(plan_id) for plan_id, detail in session.execute(
-                select(LivePlanSubmission.plan_id, LivePlanSubmission.detail).where(
-                    LivePlanSubmission.account_id == scope["account_id"],
-                    LivePlanSubmission.strategy_id == scope["strategy_id"],
-                    LivePlanSubmission.execution_environment == "live",
-                    LivePlanSubmission.state == "rejected",
+                select(OrderRequestStep.plan_id, OrderRequestStep.detail).where(
+                    OrderRequestStep.account_id == scope["account_id"],
+                    OrderRequestStep.strategy_id == scope["strategy_id"],
+                    OrderRequestStep.execution_environment == "live",
+                    OrderRequestStep.state == "rejected",
                 )
             ) if (detail or {}).get("reason_code") in {"SUBMISSION_FENCED", "OWNER_FLATTEN_WITHHELD"}}
         # Idempotent, and repeated on every Flatten, so a failure here cannot
@@ -3608,9 +3608,9 @@ class OwnerActionsService:
         with self.session_factory() as session:
             for entry in steps:
                 plan_id, step_no = entry["plan_id"], entry["step_no"]
-                row = session.execute(select(LivePlanSubmission).where(
-                    LivePlanSubmission.plan_id == plan_id, LivePlanSubmission.step_no == step_no,
-                    LivePlanSubmission.account_id == scope["account_id"],
+                row = session.execute(select(OrderRequestStep).where(
+                    OrderRequestStep.plan_id == plan_id, OrderRequestStep.step_no == step_no,
+                    OrderRequestStep.account_id == scope["account_id"],
                 )).scalar_one_or_none()
                 if row is None:
                     claims = []

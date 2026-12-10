@@ -36,7 +36,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional
 from sqlalchemy import func, select, text
 
 from backend.strategies.attribution_models import (
-    LivePlanSubmission,
+    OrderRequestStep,
     StrategyPlan,
     StrategyPlanExecutionEvent,
 )
@@ -797,7 +797,7 @@ class ReservationLedger:
     ) -> list[str]:
         """Expire lapsed unstarted reservations only when no work exists.
 
-        A missing ``live_plan_submissions`` row proves no live broker claim was
+        A missing ``order_request_steps`` row proves no live broker claim was
         materialized. A missing submitted paper trail/runtime order proves no paper
         work began. Anything less - including verified progress recorded by an
         ``advanced`` event - keeps holding capacity.
@@ -868,8 +868,8 @@ class ReservationLedger:
         return (
             session.execute(
                 select(func.count())
-                .select_from(LivePlanSubmission)
-                .where(LivePlanSubmission.plan_id == str(plan_id))
+                .select_from(OrderRequestStep)
+                .where(OrderRequestStep.plan_id == str(plan_id))
             ).scalar()
             > 0
         )

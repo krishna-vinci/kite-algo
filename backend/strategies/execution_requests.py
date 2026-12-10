@@ -2100,7 +2100,7 @@ class ExecutionRequestService:
         submission from a claim.
         """
         from backend.strategies.attribution_models import (
-            LivePlanSubmission,
+            OrderRequestStep,
             StrategyPlanExecutionEvent,
         )
 
@@ -2118,11 +2118,11 @@ class ExecutionRequestService:
         submissions = (
             session.execute(
                 select(
-                    LivePlanSubmission.submission_id,
-                    LivePlanSubmission.state,
-                    LivePlanSubmission.broker_order_ids,
-                    LivePlanSubmission.detail,
-                ).where(LivePlanSubmission.plan_id == str(plan_id))
+                    OrderRequestStep.submission_id,
+                    OrderRequestStep.state,
+                    OrderRequestStep.broker_order_ids,
+                    OrderRequestStep.detail,
+                ).where(OrderRequestStep.plan_id == str(plan_id))
             )
             .all()
         )

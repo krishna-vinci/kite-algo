@@ -467,7 +467,7 @@ class LivePlanExecutor:
                 submissions = int(
                     session.execute(
                         text(
-                            "SELECT COUNT(*) FROM live_plan_submissions "
+                            "SELECT COUNT(*) FROM order_request_steps "
                             "WHERE plan_id = :plan_id"
                         ),
                         {"plan_id": plan_id},

@@ -591,7 +591,7 @@ def _claims(factory, plan_id):
             session.execute(
                 text(
                     "SELECT step_no, state, broker_order_ids, delta_snapshot, detail "
-                    "FROM public.live_plan_submissions WHERE plan_id = :pid "
+                    "FROM public.order_request_steps WHERE plan_id = :pid "
                     "ORDER BY step_no"
                 ),
                 {"pid": plan_id},
@@ -1078,7 +1078,7 @@ async def _releasing_plan(client, env, attempt):
         )
         session.execute(
             text(
-                "INSERT INTO public.live_plan_submissions "
+                "INSERT INTO public.order_request_steps "
                 "(submission_id, plan_id, step_no, step_ref, strategy_id, account_id, "
                 " execution_environment, state, broker_order_ids, delta_snapshot, detail) "
                 "SELECT :sid, plan_id, 1, :ref, strategy_id, account_id, 'live', "

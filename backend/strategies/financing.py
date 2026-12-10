@@ -41,7 +41,7 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 from sqlalchemy import func, select
 
 from backend.strategies.attribution_models import (
-    LivePlanSubmission,
+    OrderRequestStep,
     StrategyPlan,
     StrategyPlanExecutionEvent,
     StrategyPositionProjection,
@@ -468,7 +468,7 @@ def _published_reservation_fills(
 ) -> Dict[str, Tuple[float, bool]]:
     """Value buys already in the book at the prices used to reserve them."""
     if environment == "live":
-        submission = LivePlanSubmission
+        submission = OrderRequestStep
         rows = db.execute(
             select(submission.plan_id, submission.step_no, submission.broker_order_ids, submission.detail)
             .where(submission.plan_id.in_(plans))

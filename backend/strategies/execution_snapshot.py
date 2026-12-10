@@ -8,7 +8,7 @@ guess.
 Three rules decide the shape of the answer:
 
 * **One coordinate, one row.** A live step is ONE unit of work: its plan-trail
-  event and its ``live_plan_submissions`` claim are merged on
+  event and its ``order_request_steps`` claim are merged on
   ``(plan_id, step_no)``, never concatenated, and a fill is never counted as
   remaining work twice.
 * **Attributed, never relabelled.** Every row is filtered through the
@@ -31,7 +31,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 from sqlalchemy import select, text
 
 from backend.strategies.attribution_models import (
-    LivePlanSubmission,
+    OrderRequestStep,
     StrategyPlan,
     StrategyPlanExecutionEvent,
     StrategyPlanOptionRun,
@@ -960,13 +960,13 @@ class OwnedWorkSnapshotService:
         """A live claim is authoritative for its step; the trail is merged in."""
         rows = (
             session.execute(
-                select(LivePlanSubmission)
+                select(OrderRequestStep)
                 .where(
-                    LivePlanSubmission.strategy_id == strategy_id,
-                    LivePlanSubmission.account_id == account_id,
-                    LivePlanSubmission.execution_environment == environment,
+                    OrderRequestStep.strategy_id == strategy_id,
+                    OrderRequestStep.account_id == account_id,
+                    OrderRequestStep.execution_environment == environment,
                 )
-                .order_by(LivePlanSubmission.plan_id, LivePlanSubmission.step_no)
+                .order_by(OrderRequestStep.plan_id, OrderRequestStep.step_no)
             )
             .scalars()
             .all()

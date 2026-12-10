@@ -47,7 +47,7 @@ class ReservationTestCase(unittest.TestCase):
 
         from backend.strategies.attribution_models import (
             AccountReconciliationVersion,
-            LivePlanSubmission,
+            OrderRequestStep,
             Strategy,
             StrategyAdmissionPolicy,
             StrategyPlan,
@@ -72,7 +72,7 @@ class ReservationTestCase(unittest.TestCase):
                 HostedExecutionGrant.__table__,
                 HostedExecutionRequest.__table__,
                 HostedExecutionRequestHoldEvent.__table__,
-                LivePlanSubmission.__table__,
+                OrderRequestStep.__table__,
                 StrategyPlanExecutionEvent.__table__,
                 AccountReconciliationVersion.__table__,
                 # The ledger revalidates the strategy's POST-PLAN book under its
@@ -157,7 +157,7 @@ class ReservationTestCase(unittest.TestCase):
         with self.factory() as session:
             session.execute(
                 text(
-                    "INSERT INTO live_plan_submissions "
+                    "INSERT INTO order_request_steps "
                     "(submission_id, plan_id, step_no, step_ref, strategy_id, account_id, "
                     " execution_environment, state, broker_order_ids, delta_snapshot, detail) "
                     "VALUES (:submission_id, :plan_id, 1, 'step-1', 'stg-A', 'kite:A', "

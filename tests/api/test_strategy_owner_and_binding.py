@@ -451,7 +451,7 @@ class _OwnerApiHarness(unittest.IsolatedAsyncioTestCase):
             )
             cursor.execute(
                 """
-                CREATE TABLE public.live_plan_submissions (
+                CREATE TABLE public.order_request_steps (
                     submission_id TEXT PRIMARY KEY,
                     plan_id TEXT NOT NULL,
                     step_no INTEGER NOT NULL,

@@ -594,7 +594,7 @@ def _claim(factory, plan_id, step_no):
             session.execute(
                 text(
                     "SELECT state, broker_order_ids, delta_snapshot, detail "
-                    "FROM public.live_plan_submissions "
+                    "FROM public.order_request_steps "
                     "WHERE plan_id = :pid AND step_no = :step"
                 ),
                 {"pid": plan_id, "step": int(step_no)},
@@ -612,7 +612,7 @@ def _claims(factory, plan_id):
             session.execute(
                 text(
                     "SELECT step_no, state, broker_order_ids, delta_snapshot, detail "
-                    "FROM public.live_plan_submissions WHERE plan_id = :pid "
+                    "FROM public.order_request_steps WHERE plan_id = :pid "
                     "ORDER BY step_no"
                 ),
                 {"pid": plan_id},
@@ -2003,7 +2003,7 @@ def test_residual_disposition_refuses_unknown_authority_evidence(pg, live_env):
             with env.factory() as session:
                 state = session.execute(
                     text(
-                        "SELECT state FROM public.live_plan_submissions "
+                        "SELECT state FROM public.order_request_steps "
                         "WHERE plan_id = :pid"
                     ),
                     {"pid": orphan_plan_id},
@@ -2667,7 +2667,7 @@ def _park_claim_in_releasing(env, *, plan_id: str, step_no: int) -> None:
     with env.factory() as session:
         session.execute(
             text(
-                "UPDATE public.live_plan_submissions SET state = 'releasing', "
+                "UPDATE public.order_request_steps SET state = 'releasing', "
                 " broker_order_ids = '[]'::jsonb, updated_at = NOW() "
                 "WHERE plan_id = :pid AND step_no = :step"
             ),
@@ -2761,7 +2761,7 @@ def _seed_orphan_repair_step(env, attempt) -> str:
         )
         session.execute(
             text(
-                "INSERT INTO public.live_plan_submissions (submission_id, plan_id, "
+                "INSERT INTO public.order_request_steps (submission_id, plan_id, "
                 " step_no, step_ref, strategy_id, account_id, execution_environment, "
                 " state, broker_order_ids, delta_snapshot, detail) "
                 "VALUES (:sid, :plan, 1, :ref, :strat, :account, 'live', "

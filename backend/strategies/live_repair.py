@@ -152,7 +152,7 @@ class LiveRepairService:
                     """
                     SELECT submission_id, plan_id, step_no, step_ref, state, strategy_id,
                            account_id, broker_order_ids, delta_snapshot, detail
-                    FROM public.live_plan_submissions
+                    FROM public.order_request_steps
                     WHERE plan_id = :plan_id AND step_no = :step_no
                     """
                 ),
@@ -520,7 +520,7 @@ class LiveRepairService:
             updated = session.execute(
                 text(
                     """
-                    UPDATE public.live_plan_submissions
+                    UPDATE public.order_request_steps
                     SET state = :state,
                         detail = COALESCE(detail, '{}'::jsonb) || CAST(:detail AS jsonb),
                         updated_at = NOW()
@@ -804,7 +804,7 @@ class LiveRepairService:
             updated = session.execute(
                 text(
                     """
-                    UPDATE public.live_plan_submissions
+                    UPDATE public.order_request_steps
                     SET state = :state,
                         detail = COALESCE(detail, '{}'::jsonb) || CAST(:detail AS jsonb),
                         updated_at = NOW()
@@ -970,7 +970,7 @@ class LiveRepairService:
         rows = (
             session.execute(
                 text(
-                    "SELECT step_no, step_ref, state, detail FROM public.live_plan_submissions "
+                    "SELECT step_no, step_ref, state, detail FROM public.order_request_steps "
                     "WHERE plan_id = :plan_id"
                 ),
                 {"plan_id": str(plan_id)},
@@ -1037,7 +1037,7 @@ class LiveRepairService:
             session.execute(
                 text(
                     "SELECT step_no, state, broker_order_ids, detail "
-                    "FROM public.live_plan_submissions WHERE plan_id = :plan_id "
+                    "FROM public.order_request_steps WHERE plan_id = :plan_id "
                     "ORDER BY step_no"
                 ),
                 {"plan_id": str(plan_id)},
@@ -1166,7 +1166,7 @@ class LiveRepairService:
             updated = session.execute(
                 text(
                     """
-                    UPDATE public.live_plan_submissions
+                    UPDATE public.order_request_steps
                     SET state = 'pending',
                         broker_order_ids = CAST(:orders AS jsonb),
                         detail = COALESCE(detail, '{}'::jsonb) || CAST(:detail AS jsonb),
@@ -1326,7 +1326,7 @@ class LiveRepairService:
                 session.execute(
                     text(
                         """
-                        UPDATE public.live_plan_submissions
+                        UPDATE public.order_request_steps
                         SET detail = COALESCE(detail, '{}'::jsonb)
                             || CAST(:detail AS jsonb),
                             updated_at = NOW()
@@ -1361,7 +1361,7 @@ class LiveRepairService:
                 """
                 SELECT submission_id, plan_id, step_no, step_ref, state, strategy_id,
                        account_id, broker_order_ids, delta_snapshot, detail
-                FROM public.live_plan_submissions
+                FROM public.order_request_steps
                 WHERE plan_id = :plan_id AND step_no = :step_no
                 FOR UPDATE
                 """
@@ -1388,7 +1388,7 @@ class LiveRepairService:
         """
         rows = session.execute(
             text(
-                "SELECT step_no, state, broker_order_ids FROM public.live_plan_submissions "
+                "SELECT step_no, state, broker_order_ids FROM public.order_request_steps "
                 "WHERE plan_id = :plan_id AND state = ANY(:states) "
                 "ORDER BY step_no"
             ),

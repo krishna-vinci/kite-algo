@@ -863,7 +863,7 @@ def test_the_authority_is_rechecked_at_the_moment_of_dispatch(pg):
     with pg["factory"]() as session:
         claims = session.execute(
             text(
-                "SELECT COUNT(*) FROM public.live_plan_submissions WHERE plan_id = :p"
+                "SELECT COUNT(*) FROM public.order_request_steps WHERE plan_id = :p"
             ),
             {"p": env.plan_id},
         ).scalar()

@@ -256,7 +256,7 @@ class ReconciliationEvidenceCollector:
             unresolved_steps = session.execute(
                 text(
                     """
-                    SELECT COUNT(*) FROM public.live_plan_submissions
+                    SELECT COUNT(*) FROM public.order_request_steps
                     WHERE account_id = :account_id AND strategy_id = :strategy_id
                       AND execution_environment = 'live'
                       AND state IN :unresolved
@@ -366,7 +366,7 @@ class ReconciliationEvidenceCollector:
         steps = _to_int_checked(unresolved_steps)
         if steps is None:
             work_state = "unknown"
-            unavailable.append("live_plan_submissions")
+            unavailable.append("order_request_steps")
         elif steps > 0:
             work_state = "outstanding"
         elif publication is None or not truth_complete:

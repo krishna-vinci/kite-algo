@@ -33,7 +33,7 @@ class LiveSubmissionStoreTests(unittest.TestCase):
             cursor.execute("ATTACH DATABASE ':memory:' AS public")
             cursor.execute(
                 """
-                CREATE TABLE public.live_plan_submissions (
+                CREATE TABLE public.order_request_steps (
                     submission_id TEXT PRIMARY KEY,
                     plan_id TEXT NOT NULL,
                     step_no INTEGER NOT NULL,
@@ -47,6 +47,7 @@ class LiveSubmissionStoreTests(unittest.TestCase):
                     detail TEXT NOT NULL DEFAULT '{}',
                     consumer_token TEXT,
                     consumer_until TIMESTAMP,
+                    request_id TEXT,
                     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
                     updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
                     UNIQUE (plan_id, step_no)

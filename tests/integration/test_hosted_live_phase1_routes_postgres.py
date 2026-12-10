@@ -774,7 +774,7 @@ def test_hosted_live_acceptance_through_public_routes(pg, live_env):
             str(row[0])
             for row in session.execute(
                 text(
-                    "SELECT state FROM public.live_plan_submissions WHERE account_id = :account "
+                    "SELECT state FROM public.order_request_steps WHERE account_id = :account "
                     "AND strategy_id = :sid ORDER BY created_at"
                 ),
                 {"account": account_scope, "sid": result["strategy_id"]},

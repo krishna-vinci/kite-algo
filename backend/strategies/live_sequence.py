@@ -1,6 +1,6 @@
 """Durable multi-step live execution parent and the lane extension contract.
 
-``live_plan_submissions`` is a PER-STEP claim. A portfolio/CNC basket, a MIS
+``order_request_steps`` is a PER-STEP claim. A portfolio/CNC basket, a MIS
 square-off or a futures roll is an ORDERED SET of steps whose release is governed
 by dependencies between them, and that protocol cannot live in an ad-hoc
 ``detail`` blob: it has to be immutable, queryable, and enforceable.
@@ -10,7 +10,7 @@ holder, its ``live_*`` columns): exactly ONE per frozen plan, carrying the immut
 ordered step/dependency specification frozen at FIRST ADMISSION. Its ``live_state``
 is its own lifecycle, never the request's dispatch ``status``. It is not a second
 execution ledger - per-leg claims stay in
-``live_plan_submissions``, and this module never duplicates them.
+``order_request_steps``, and this module never duplicates them.
 
 Three properties carry the design:
 
@@ -1192,7 +1192,7 @@ class LivePlanSequence:
         try:
             rows = session.execute(
                 text(
-                    "SELECT step_no, state FROM public.live_plan_submissions "
+                    "SELECT step_no, state FROM public.order_request_steps "
                     "WHERE plan_id = :plan_id"
                 ),
                 {"plan_id": str(plan_id)},
@@ -1335,6 +1335,7 @@ class LivePlanSequence:
                     "release_rule": str(spec.release_rule),
                     "step_spec": spec.as_dict(),
                 },
+                request_id=holder,
                 db=db,
             )
             if spec.quantity:
@@ -1671,7 +1672,7 @@ class LivePlanSequence:
                         SELECT submission_id, plan_id, step_no, step_ref, state,
                                strategy_id, account_id, broker_order_ids,
                                delta_snapshot, detail
-                        FROM public.live_plan_submissions
+                        FROM public.order_request_steps
                         WHERE plan_id = :plan_id AND state = :state
                         ORDER BY step_no
                         """
@@ -1704,7 +1705,7 @@ class LivePlanSequence:
             session.execute(
                 text(
                     f"""
-                    UPDATE public.live_plan_submissions
+                    UPDATE public.order_request_steps
                     SET detail = COALESCE(detail, '{{}}'::jsonb) || {json_cast.format('patch')},
                         updated_at = {now_expr}
                     WHERE plan_id = :plan_id AND step_no = :step_no

@@ -24,7 +24,7 @@ from backend.execution.reduction.recovery import lock_operation
 from backend.platform.owner_alerts import alert_owner_nowait
 from backend.platform.settings import LIVE_LANE_KEYS, owner_lane_change, read_live_settings, update_live_settings
 from backend.strategies.attribution_models import (
-    LivePlanSubmission,
+    OrderRequestStep,
     StrategyPositionProjection,
     StrategyProposalJournal,
 )
@@ -166,14 +166,14 @@ def strategy_exposure_targets(
         # the unfilled remainder.
         working = session.execute(
             select(
-                LivePlanSubmission.strategy_id,
-                LivePlanSubmission.account_id,
-                LivePlanSubmission.execution_environment,
+                OrderRequestStep.strategy_id,
+                OrderRequestStep.account_id,
+                OrderRequestStep.execution_environment,
             )
             .where(
-                LivePlanSubmission.strategy_id.in_(wanted),
-                LivePlanSubmission.execution_environment == "live",
-                LivePlanSubmission.state.in_(sorted(LIVE_UNRESOLVED_STATES)),
+                OrderRequestStep.strategy_id.in_(wanted),
+                OrderRequestStep.execution_environment == "live",
+                OrderRequestStep.state.in_(sorted(LIVE_UNRESOLVED_STATES)),
             )
             .distinct()
         ).all()

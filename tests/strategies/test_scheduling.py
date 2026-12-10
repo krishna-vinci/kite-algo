@@ -61,7 +61,7 @@ class SchedulingTestCase(unittest.TestCase):
             StrategyJob,
         )
         from backend.strategies.attribution_models import (
-            LivePlanSubmission,
+            OrderRequestStep,
             Strategy,
             StrategyPlan,
             StrategyScheduleOccurrence,
@@ -72,7 +72,7 @@ class SchedulingTestCase(unittest.TestCase):
             tables=[
                 HostedExecutionGrant.__table__,
                 HostedExecutionRequest.__table__,
-                LivePlanSubmission.__table__,
+                OrderRequestStep.__table__,
                 Strategy.__table__,
                 StrategyPlan.__table__,
                 StrategyScheduleOccurrence.__table__,

@@ -2969,40 +2969,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_sfo_open_scope
     ON public.strategy_flatten_operations (account_id, strategy_id, execution_environment)
     WHERE status NOT IN ('complete', 'cancelled');
 
--- The durable claim/outcome row for one live plan step (internal live adapter,
--- public live routes remain closed). The UNIQUE (plan_id, step_no) claim is what
--- stops two adapter instances or a restart from dispatching the same step twice.
-CREATE TABLE IF NOT EXISTS public.live_plan_submissions (
-    submission_id TEXT PRIMARY KEY,
-    plan_id UUID NOT NULL,
-    step_no INTEGER NOT NULL,
-    step_ref TEXT NOT NULL,
-    strategy_id TEXT NOT NULL,
-    account_id TEXT NOT NULL,
-    execution_environment TEXT NOT NULL,
-    state TEXT NOT NULL,
-    broker_order_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
-    delta_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb,
-    detail JSONB NOT NULL DEFAULT '{}'::jsonb,
-    -- Single-writer consumer lease: the outcome consumer takes it with a
-    -- conditional UPDATE so exactly one instance processes a step, and
-    -- ``consumer_until`` is the crash repair (an abandoned lease expires).
-    consumer_token TEXT,
-    consumer_until TIMESTAMPTZ,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    CONSTRAINT uq_live_plan_step UNIQUE (plan_id, step_no),
-    CONSTRAINT ck_live_plan_submission_state
-        CHECK (state IN ('pending', 'withheld', 'releasing', 'partial', 'finalizing', 'rejecting', 'repair_required', 'residual_abandoned', 'filled', 'uncertain', 'rejected', 'no_op')),
-    CONSTRAINT fk_live_plan_submission_plan FOREIGN KEY (plan_id)
-        REFERENCES public.strategy_plans (plan_id) ON DELETE RESTRICT,
-    CONSTRAINT fk_live_plan_submission_strategy
-        FOREIGN KEY (strategy_id, account_id)
-        REFERENCES public.strategies (id, account_scope) ON DELETE RESTRICT
-);
-CREATE INDEX IF NOT EXISTS idx_live_plan_submission_state
-    ON public.live_plan_submissions (state);
-
 CREATE TABLE IF NOT EXISTS public.strategy_proposal_journal (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     strategy_id TEXT NOT NULL,
@@ -3827,6 +3793,46 @@ CREATE INDEX IF NOT EXISTS idx_hosted_execution_request_live_scan
 CREATE INDEX IF NOT EXISTS idx_hosted_execution_request_live_book
     ON public.hosted_execution_requests
     (account_id, canonical_strategy_id, execution_environment, live_state);
+
+-- The durable claim/outcome row for one order step of an execution request (internal
+-- live adapter). The UNIQUE (plan_id, step_no) claim is what stops two adapter instances
+-- or a restart from dispatching the same step twice. ``request_id`` is the plan's
+-- live-parent holder request (NULL only for settled history that has no holder).
+CREATE TABLE IF NOT EXISTS public.order_request_steps (
+    submission_id TEXT PRIMARY KEY,
+    plan_id UUID NOT NULL,
+    step_no INTEGER NOT NULL,
+    step_ref TEXT NOT NULL,
+    strategy_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    execution_environment TEXT NOT NULL,
+    state TEXT NOT NULL,
+    broker_order_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+    delta_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb,
+    detail JSONB NOT NULL DEFAULT '{}'::jsonb,
+    -- Single-writer consumer lease: the outcome consumer takes it with a
+    -- conditional UPDATE so exactly one instance processes a step, and
+    -- ``consumer_until`` is the crash repair (an abandoned lease expires).
+    consumer_token TEXT,
+    consumer_until TIMESTAMPTZ,
+    request_id TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT uq_order_request_step UNIQUE (plan_id, step_no),
+    CONSTRAINT ck_order_request_step_state
+        CHECK (state IN ('pending', 'withheld', 'releasing', 'partial', 'finalizing', 'rejecting', 'repair_required', 'residual_abandoned', 'filled', 'uncertain', 'rejected', 'no_op')),
+    CONSTRAINT fk_order_request_step_plan FOREIGN KEY (plan_id)
+        REFERENCES public.strategy_plans (plan_id) ON DELETE RESTRICT,
+    CONSTRAINT fk_order_request_step_strategy
+        FOREIGN KEY (strategy_id, account_id)
+        REFERENCES public.strategies (id, account_scope) ON DELETE RESTRICT,
+    CONSTRAINT fk_order_request_step_request FOREIGN KEY (request_id)
+        REFERENCES public.hosted_execution_requests (request_id) ON DELETE RESTRICT
+);
+CREATE INDEX IF NOT EXISTS idx_order_request_step_state
+    ON public.order_request_steps (state);
+CREATE INDEX IF NOT EXISTS idx_order_request_step_request
+    ON public.order_request_steps (request_id);
 
 -- Append-only audit of every hold transition; the facts the code acts on are the
 -- hold_* columns of the holder request above.

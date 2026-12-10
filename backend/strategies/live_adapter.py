@@ -15,7 +15,7 @@ It reuses rather than rebuilds:
   exact immutable plan;
 * ``ReservationLedger`` for the live reservation;
 * ``ExecutionBarrier`` for pre-dispatch work and proof invalidation;
-* a durable per-step claim (``live_plan_submissions``) that survives restart and
+* a durable per-step claim (``order_request_steps``) that survives restart and
   serializes concurrent instances, so a step is dispatched at most once;
 * ``KiteOrdersIntentHandler`` (the same handler bootstrap wires for live) as the
   dispatch boundary - a fake broker is injected there in tests, never a network.
@@ -28,7 +28,7 @@ Fills are never inferred from a submission response. Broker acceptance records a
 order reference and keeps the work/reservation pending; confirmed fills come from
 the existing ingestion/attribution sources through ``confirmed_fills``.
 
-The submission itself is DURABLE (``live_plan_submissions``): one unique claim per
+The submission itself is DURABLE (``order_request_steps``): one unique claim per
 plan step, written before the network under the book's advisory lock, so two
 adapter instances - or the same instance after a restart - can never dispatch the
 same step twice. An accepted order is ``pending``; a transport failure OR a
@@ -231,7 +231,7 @@ class LiveSubmissionStore:
             row = (
                 session.execute(
                     text(
-                        f"SELECT {self._SELECT_COLUMNS} FROM public.live_plan_submissions "
+                        f"SELECT {self._SELECT_COLUMNS} FROM public.order_request_steps "
                         "WHERE plan_id = :plan_id AND step_no = :step_no"
                     ),
                     {"plan_id": str(plan_id), "step_no": int(step_no)},
@@ -248,7 +248,7 @@ class LiveSubmissionStore:
         """Bind a Kite claim while holding the submission row through commit."""
         lock = "" if self._dialect(db) == "sqlite" else " FOR UPDATE"
         row = db.execute(text(
-            f"SELECT {self._SELECT_COLUMNS} FROM public.live_plan_submissions "
+            f"SELECT {self._SELECT_COLUMNS} FROM public.order_request_steps "
             "WHERE plan_id = :plan_id AND step_no = :step_no AND step_ref = :step_ref" + lock
         ), dict(plan_id=plan_id, step_no=step_no, step_ref=step_ref)).mappings().one_or_none()
         step = self._row(row) if row is not None else {}
@@ -284,7 +284,7 @@ class LiveSubmissionStore:
                         SELECT submission_id, plan_id, step_no, step_ref, state,
                                broker_order_ids, delta_snapshot, detail,
                                consumer_token, consumer_until
-                        FROM public.live_plan_submissions
+                        FROM public.order_request_steps
                         WHERE execution_environment = 'live'
                           AND state IN ('pending', 'partial')
                           AND {limit_filter}
@@ -338,7 +338,7 @@ class LiveSubmissionStore:
                 session.execute(
                     text(
                         """
-                        UPDATE public.live_plan_submissions
+                        UPDATE public.order_request_steps
                         SET consumer_token = :token,
                             consumer_until = {until_expr},
                             updated_at = {now}
@@ -384,7 +384,7 @@ class LiveSubmissionStore:
             session.execute(
                 text(
                     """
-                    UPDATE public.live_plan_submissions
+                    UPDATE public.order_request_steps
                     SET consumer_token = NULL, consumer_until = NULL
                     WHERE plan_id = :plan_id AND step_no = :step_no
                       AND consumer_token = :token
@@ -416,6 +416,7 @@ class LiveSubmissionStore:
         state: str = "pending",
         broker_order_ids: Sequence[str] = (),
         detail: Optional[Mapping[str, Any]] = None,
+        request_id: Optional[str] = None,
         db: Any = None,
     ) -> tuple[Dict[str, Any], bool]:
         """Claim the step (or return the existing claim). ``created`` says which."""
@@ -428,16 +429,16 @@ class LiveSubmissionStore:
             result = session.execute(
                 text(
                     f"""
-                    INSERT INTO public.live_plan_submissions (
+                    INSERT INTO public.order_request_steps (
                         submission_id, plan_id, step_no, step_ref, strategy_id,
                         account_id, execution_environment, state, broker_order_ids,
-                        delta_snapshot, detail
+                        delta_snapshot, detail, request_id
                     ) VALUES (
                         :submission_id, :plan_id, :step_no, :step_ref, :strategy_id,
                         :account_id, :execution_environment, :state,
                         {json_cast.format('broker_order_ids')},
                         {json_cast.format('delta_snapshot')},
-                        {json_cast.format('detail')}
+                        {json_cast.format('detail')}, :request_id
                     )
                     ON CONFLICT (plan_id, step_no) DO NOTHING
                     """
@@ -454,6 +455,7 @@ class LiveSubmissionStore:
                     "broker_order_ids": json.dumps(list(broker_order_ids)),
                     "delta_snapshot": json.dumps(dict(delta_snapshot)),
                     "detail": json.dumps(dict(detail or {})),
+                    "request_id": None if request_id is None else str(request_id),
                 },
             )
             created = int(getattr(result, "rowcount", 0) or 0) > 0
@@ -531,7 +533,7 @@ class LiveSubmissionStore:
             session.execute(
                 text(
                     f"""
-                    UPDATE public.live_plan_submissions
+                    UPDATE public.order_request_steps
                     SET state = :state,
                         broker_order_ids = {orders_expr},
                         detail = {detail_expr},
@@ -2292,7 +2294,7 @@ class LivePlanAdapter:
 
                 pending = db.execute(text("""
                     SELECT s.plan_id, s.strategy_id, s.delta_snapshot, s.detail
-                    FROM public.live_plan_submissions s
+                    FROM public.order_request_steps s
                     JOIN public.kite_write_claims c ON c.claim_id = s.detail ->> 'kite_write_claim_id'
                     WHERE s.account_id = :account AND c.product = 'CNC' AND c.side = 'BUY'
                       AND s.step_ref <> :ref
@@ -2329,7 +2331,7 @@ class LivePlanAdapter:
                 if cost + own_plan_pending + max(0.0, account_held) + account_uplift > cash:
                     raise OrderNotSent(409, over_budget)
                 db.execute(text("""
-                    UPDATE public.live_plan_submissions
+                    UPDATE public.order_request_steps
                     SET detail = detail || jsonb_build_object('buy_cost_inr', CAST(:cost AS double precision))
                     WHERE plan_id = :plan AND step_no = :step
                 """), {"plan": plan_id, "step": spec.step_no, "cost": cost})
@@ -3519,7 +3521,7 @@ class LivePlanAdapter:
             result = session.execute(
                 text(
                     """
-                    UPDATE public.live_plan_submissions
+                    UPDATE public.order_request_steps
                     SET state = 'releasing', updated_at = {now}
                     WHERE plan_id = :plan_id AND step_no = :step_no
                       AND state = 'withheld'
@@ -3613,7 +3615,7 @@ class LivePlanAdapter:
             session.execute(
                 text(
                     """
-                    UPDATE public.live_plan_submissions
+                    UPDATE public.order_request_steps
                     SET state = 'withheld', updated_at = {now}
                     WHERE plan_id = :plan_id AND step_no = :step_no
                       AND state = 'releasing'
@@ -3632,7 +3634,7 @@ class LivePlanAdapter:
     def _step_states(session: Any, plan_id: str) -> Dict[int, str]:
         rows = session.execute(
             text(
-                "SELECT step_no, state FROM public.live_plan_submissions "
+                "SELECT step_no, state FROM public.order_request_steps "
                 "WHERE plan_id = :plan_id"
             ),
             {"plan_id": str(plan_id)},

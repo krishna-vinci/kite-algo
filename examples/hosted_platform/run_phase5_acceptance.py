@@ -3999,7 +3999,7 @@ def scenario_recovery(session_factory) -> Dict[str, Any]:
             if name == "withheld":
                 session.execute(
                     text(
-                        "INSERT INTO live_plan_submissions ("
+                        "INSERT INTO order_request_steps ("
                         " submission_id, plan_id, step_no, step_ref, strategy_id, account_id,"
                         " execution_environment, state, broker_order_ids, delta_snapshot, detail,"
                         " created_at, updated_at)"
@@ -4017,7 +4017,7 @@ def scenario_recovery(session_factory) -> Dict[str, Any]:
             elif name == "accepted":
                 session.execute(
                     text(
-                        "INSERT INTO live_plan_submissions ("
+                        "INSERT INTO order_request_steps ("
                         " submission_id, plan_id, step_no, step_ref, strategy_id, account_id,"
                         " execution_environment, state, broker_order_ids, delta_snapshot, detail,"
                         " created_at, updated_at)"
@@ -4045,7 +4045,7 @@ def scenario_recovery(session_factory) -> Dict[str, Any]:
             else:
                 session.execute(
                     text(
-                        "INSERT INTO live_plan_submissions ("
+                        "INSERT INTO order_request_steps ("
                         " submission_id, plan_id, step_no, step_ref, strategy_id, account_id,"
                         " execution_environment, state, broker_order_ids, delta_snapshot, detail,"
                         " created_at, updated_at)"

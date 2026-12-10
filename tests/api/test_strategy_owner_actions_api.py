@@ -46,7 +46,7 @@ from backend.app.auth import AppUser  # noqa: E402
 from backend.options.execution.models import OptionRunState  # noqa: E402
 from backend.strategies import models  # noqa: F401,E402  (table registration)
 from backend.strategies.attribution_models import (  # noqa: E402
-    LivePlanSubmission,
+    OrderRequestStep,
     PaperOrderFillProgress,
     StrategyPlan,
     StrategyPlanExecutionEvent,
@@ -1353,7 +1353,7 @@ def _seed_live_submission(
     session = session_factory()
     try:
         session.add(
-            LivePlanSubmission(
+            OrderRequestStep(
                 submission_id=submission_id or f"submission-{plan_id}-{step_no}",
                 plan_id=plan_id,
                 step_no=step_no,
@@ -1499,11 +1499,11 @@ def _seed_live_claim(
     environment="live",
 ):
     """A durable LIVE claim still unresolved, plus its broker order projection."""
-    from backend.strategies.attribution_models import LivePlanSubmission
+    from backend.strategies.attribution_models import OrderRequestStep
 
     with session_factory() as session:
         session.add(
-            LivePlanSubmission(
+            OrderRequestStep(
                 submission_id=f"sub-{plan_id}-{step_no}",
                 plan_id=str(plan_id),
                 step_no=int(step_no),
@@ -2809,7 +2809,7 @@ async def test_live_flatten_withdraws_the_approval_of_a_withheld_sell(session_fa
     _seed_live_claim(session_factory, strategy_id=strategy_id, plan_id="plan-approved", account=account,
                      order_id="", state="withheld")
     with session_factory.begin() as db:
-        db.query(LivePlanSubmission).filter_by(plan_id="plan-approved").one().broker_order_ids = []
+        db.query(OrderRequestStep).filter_by(plan_id="plan-approved").one().broker_order_ids = []
     _seed_projection(session_factory, strategy_id=strategy_id, instrument_id=EQ_ID, product="MIS",
                      net_quantity=1, environment="live", account=account)
     _seed_catalog(session_factory)
@@ -2821,7 +2821,7 @@ async def test_live_flatten_withdraws_the_approval_of_a_withheld_sell(session_fa
     assert _flatten_item(response.json(), "nonoption_reduction")
     with session_factory() as db:
         assert db.execute(text("SELECT approval_status FROM hosted_execution_requests")).scalar_one() == "revoked"
-        assert db.query(LivePlanSubmission).filter_by(plan_id="plan-approved").one().state == "rejected"
+        assert db.query(OrderRequestStep).filter_by(plan_id="plan-approved").one().state == "rejected"
 
 
 @pytest.mark.asyncio
@@ -2841,7 +2841,7 @@ async def test_live_flatten_fences_hosted_release_leftovers(session_factory, mon
     _seed_live_claim(session_factory, strategy_id=strategy_id, plan_id="released-plan", account=live_account,
                      order_id="", state=claim_state)
     with session_factory.begin() as db:
-        db.query(LivePlanSubmission).filter_by(plan_id="released-plan").one().broker_order_ids = []
+        db.query(OrderRequestStep).filter_by(plan_id="released-plan").one().broker_order_ids = []
         if intent_status is not None:
             db.execute(text("""
                 INSERT INTO public.live_order_intents (account_id, idempotency_key, status, error_json)
@@ -2855,7 +2855,7 @@ async def test_live_flatten_fences_hosted_release_leftovers(session_factory, mon
         response = await _post_flatten(client, strategy_id)
     assert response.status_code == 200, response.text
     with session_factory() as db:
-        claim = db.query(LivePlanSubmission).filter_by(plan_id="released-plan").one()
+        claim = db.query(OrderRequestStep).filter_by(plan_id="released-plan").one()
         if intent_status is None or proof:
             assert claim.state == "rejected" and claim.detail["not_sent"] is True
             assert _flatten_item(response.json(), "nonoption_reduction")
@@ -2890,7 +2890,7 @@ async def test_live_flatten_reduces_other_books_when_one_submission_is_dead(sess
         _seed_live_claim(session_factory, strategy_id=strategy_id, plan_id="dead-live", account=account,
                          order_id="", quantity=0, state="uncertain")
         with session_factory.begin() as db:
-            submission = db.query(LivePlanSubmission).filter_by(plan_id="dead-live").one()
+            submission = db.query(OrderRequestStep).filter_by(plan_id="dead-live").one()
             submission.broker_order_ids = []
             if evidence in {"unknown", "settled"}:
                 submission.detail = {"kite_write_claim_id": "write-dead"}

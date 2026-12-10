@@ -209,7 +209,7 @@ class _AccountCash:
                 text(
                     """
                     SELECT COALESCE(SUM((delta_snapshot ->> 'notional_inr')::numeric), 0)
-                    FROM public.live_plan_submissions
+                    FROM public.order_request_steps
                     WHERE account_id = :account
                       AND state IN (
                           'pending', 'partial', 'finalizing', 'rejecting', 'uncertain'
@@ -258,7 +258,7 @@ class _CashAfterFills:
                 text(
                     """
                     SELECT COALESCE(SUM((delta_snapshot ->> 'notional_inr')::numeric), 0)
-                    FROM public.live_plan_submissions
+                    FROM public.order_request_steps
                     WHERE account_id = :account
                       AND state = 'filled'
                       AND delta_snapshot ->> 'increases_exposure' = 'true'

@@ -108,11 +108,11 @@ def _read_ingest_states() -> list[Mapping[str, Any]]:
 
 
 def _read_unknown_outcomes() -> dict[str, list[str]]:
-    from backend.strategies.attribution_models import LivePlanSubmission
+    from backend.strategies.attribution_models import OrderRequestStep
     from backend.strategies.models import HostedExecutionRequest
 
-    submissions = select(LivePlanSubmission.account_id, LivePlanSubmission.submission_id).where(
-        LivePlanSubmission.execution_environment == "live", LivePlanSubmission.state == "uncertain"
+    submissions = select(OrderRequestStep.account_id, OrderRequestStep.submission_id).where(
+        OrderRequestStep.execution_environment == "live", OrderRequestStep.state == "uncertain"
     )
     requests = select(HostedExecutionRequest.account_id, HostedExecutionRequest.request_id).where(
         HostedExecutionRequest.execution_environment == "live",
@@ -154,13 +154,13 @@ def calendar_days_left(end: date | None, today: date) -> int | None:
 def _read_oldest_unresolved() -> datetime | None:
     from backend.api.services.owner_actions import LIVE_UNRESOLVED_STATES
     from backend.broker_api.orders.admission import OPEN_CLAIMS
-    from backend.strategies.attribution_models import LivePlanSubmission
+    from backend.strategies.attribution_models import OrderRequestStep
     from sqlalchemy import text
 
     with platform_session_factory()() as db:
-        oldest_step = db.scalar(select(func.min(LivePlanSubmission.created_at)).where(
-            LivePlanSubmission.execution_environment == "live",
-            LivePlanSubmission.state.in_(sorted(LIVE_UNRESOLVED_STATES)),
+        oldest_step = db.scalar(select(func.min(OrderRequestStep.created_at)).where(
+            OrderRequestStep.execution_environment == "live",
+            OrderRequestStep.state.in_(sorted(LIVE_UNRESOLVED_STATES)),
         ))
         oldest_claim = db.scalar(text(f"SELECT MIN(created_at) FROM public.kite_write_claims WHERE {OPEN_CLAIMS}"))
         return min((value for value in (oldest_step, oldest_claim) if value is not None), default=None)

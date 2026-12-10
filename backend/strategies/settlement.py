@@ -494,12 +494,12 @@ def _submitted_order_quantities(
     db: Any, *, account_id: str, strategy_id: str, order_ids: List[str]
 ) -> Dict[str, tuple[Any, Any, Any, Any, Any]]:
     """A step's quantity belongs to a physical order only for an unsliced singleton."""
-    with _guarded("live_plan_submissions"):
+    with _guarded("order_request_steps"):
         rows = db.execute(
             text(
                 """
                 SELECT broker_order_ids, delta_snapshot, detail
-                FROM public.live_plan_submissions
+                FROM public.order_request_steps
                 WHERE account_id = :account_id AND strategy_id = :strategy_id
                   AND execution_environment = 'live' AND broker_order_ids ->> 0 IN :order_ids
                 """
@@ -593,12 +593,12 @@ def _live_submission_inflight(
         "uncertain",
         "repair_required",
     )
-    with _guarded("live_plan_submissions"):
+    with _guarded("order_request_steps"):
         rows = db.execute(
             text(
                 """
                 SELECT step_ref, state, plan_id, broker_order_ids
-                FROM public.live_plan_submissions
+                FROM public.order_request_steps
                 WHERE account_id = :account_id
                   AND strategy_id = :strategy_id
                   AND execution_environment = :execution_environment

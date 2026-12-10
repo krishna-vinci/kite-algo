@@ -3,7 +3,7 @@
 A broker acceptance is PENDING, never filled. This consumer closes the loop from
 the platform's ordinary ingestion fact tables::
 
-``live_plan_submissions.pending`` -> ``order_trade_fills`` for the bound broker
+``order_request_steps.pending`` -> ``order_trade_fills`` for the bound broker
 order ids -> ``partial``/``finalizing``/``filled`` -> barrier ``work_resolved``
 -> attribution recompute -> reservation consumption.
 
@@ -206,7 +206,7 @@ class LiveOutcomeConsumer:
                     """
                     SELECT submission_id, plan_id, step_no, step_ref, state,
                            strategy_id, account_id, broker_order_ids, delta_snapshot, detail
-                    FROM public.live_plan_submissions
+                    FROM public.order_request_steps
                     WHERE execution_environment = :environment
                       AND state = ANY(:states)
                     ORDER BY updated_at
@@ -514,7 +514,7 @@ class LiveOutcomeConsumer:
             held = session.execute(
                 text(
                     f"""
-                    SELECT 1 FROM public.live_plan_submissions
+                    SELECT 1 FROM public.order_request_steps
                     WHERE plan_id = :plan_id AND step_no = :step_no
                       AND consumer_token = :token
                       AND consumer_until IS NOT NULL

@@ -265,7 +265,7 @@ def seed_hosted_submission(sf):
         ) VALUES (:plan, :plan, :sid, :account, 'eval', 'run_now', 'run-1',
                   'single_instrument', '{}', 'sha', 'validated', 'single_instrument', 'hash',
                   '{}', '{}', :plan);
-        INSERT INTO public.live_plan_submissions (
+        INSERT INTO public.order_request_steps (
             submission_id, plan_id, step_no, step_ref, strategy_id, account_id,
             execution_environment, state, broker_order_ids, delta_snapshot, detail
         ) VALUES ('submission', :plan, 0, 'step', :sid, :account, 'live', 'filled', '["OID-1"]',
@@ -530,13 +530,13 @@ def test_hosted_order_fills_and_audited_manual_close_allow_quiescence(disposable
 
     # Order coverage in a pending submission uses the same fill proof, but
     # the submission itself remains outstanding until its durable state advances.
-    _exec(sf, "UPDATE live_plan_submissions SET state = 'pending'")
+    _exec(sf, "UPDATE order_request_steps SET state = 'pending'")
     with sf() as db:
         (item,) = enumerate_inflight_work(**book, db=db)
     assert item.kind == "live_submission_pending"
     assert item.detail["uncovered_order_ids"] == []
 
-    _exec(sf, """UPDATE live_plan_submissions SET broker_order_ids = '["OID-1", "OID-2"]'""")
+    _exec(sf, """UPDATE order_request_steps SET broker_order_ids = '["OID-1", "OID-2"]'""")
     with sf() as db:
         items = enumerate_inflight_work(**book, db=db)
     submission = next(item for item in items if item.kind == "live_submission_pending")

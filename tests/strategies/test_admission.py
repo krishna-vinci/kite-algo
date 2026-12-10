@@ -95,7 +95,7 @@ class AdmissionTestCase(unittest.TestCase):
 
         from backend.strategies.attribution_models import (
             AccountReconciliationVersion,
-            LivePlanSubmission,
+            OrderRequestStep,
             Strategy,
             StrategyAdmissionPolicy,
             StrategyPlan,
@@ -123,7 +123,7 @@ class AdmissionTestCase(unittest.TestCase):
                 HostedExecutionGrant.__table__,
                 HostedExecutionRequest.__table__,
                 HostedExecutionRequestHoldEvent.__table__,
-                LivePlanSubmission.__table__,
+                OrderRequestStep.__table__,
                 StrategyPlanExecutionEvent.__table__,
                 AccountReconciliationVersion.__table__,
                 StrategyPositionProjection.__table__,

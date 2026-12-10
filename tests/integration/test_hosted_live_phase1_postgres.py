@@ -473,7 +473,7 @@ def _claim(factory, plan_id: str):
             session.execute(
                 text(
                     "SELECT state, broker_order_ids, delta_snapshot, detail, consumer_token "
-                    "FROM public.live_plan_submissions "
+                    "FROM public.order_request_steps "
                     "WHERE plan_id = :pid AND step_no = 1"
                 ),
                 {"pid": plan_id},
@@ -1017,7 +1017,7 @@ def test_crash_after_publish_resumes_without_duplicate_effects(pg):
     # barrier not recorded) — the recovery cursor a crash would leave behind.
     with pg["factory"]() as session:
         detail = session.execute(
-            text("SELECT detail FROM public.live_plan_submissions WHERE plan_id = :pid"),
+            text("SELECT detail FROM public.order_request_steps WHERE plan_id = :pid"),
             {"pid": fixture.plan_id},
         ).scalar_one()
         if isinstance(detail, str):
@@ -1027,7 +1027,7 @@ def test_crash_after_publish_resumes_without_duplicate_effects(pg):
         cursor.pop("barrier_version", None)
         session.execute(
             text(
-                "UPDATE public.live_plan_submissions SET state = 'finalizing', detail = :detail, "
+                "UPDATE public.order_request_steps SET state = 'finalizing', detail = :detail, "
                 " consumer_token = NULL, consumer_until = NULL WHERE plan_id = :pid"
             ),
             {"pid": fixture.plan_id, "detail": json.dumps({"cursor": cursor})},
@@ -1053,7 +1053,7 @@ def test_staged_claim_stays_in_flight_for_the_settlement_barrier(pg):
     with pg["factory"]() as session:
         session.execute(
             text(
-                "UPDATE public.live_plan_submissions SET state = 'finalizing' WHERE plan_id = :pid"
+                "UPDATE public.order_request_steps SET state = 'finalizing' WHERE plan_id = :pid"
             ),
             {"pid": fixture.plan_id},
         )
@@ -1156,7 +1156,7 @@ def test_abandoned_lease_is_taken_over_after_expiry(pg):
     with pg["factory"]() as session:
         session.execute(
             text(
-                "UPDATE public.live_plan_submissions SET consumer_token = 'dead-consumer', "
+                "UPDATE public.order_request_steps SET consumer_token = 'dead-consumer', "
                 " consumer_until = NOW() - INTERVAL '1 minute' WHERE plan_id = :pid"
             ),
             {"pid": fixture.plan_id},
@@ -1320,7 +1320,7 @@ def test_paused_owner_after_takeover_cannot_apply_effects(pg):
     with pg["factory"]() as session:
         session.execute(
             text(
-                "UPDATE public.live_plan_submissions "
+                "UPDATE public.order_request_steps "
                 "SET consumer_token = 'stale-owner', "
                 " consumer_until = NOW() - INTERVAL '1 minute' WHERE plan_id = :pid"
             ),

@@ -711,7 +711,7 @@ class OptionProtectionOwnerEvent(Base):
     )
 
 
-class LivePlanSubmission(Base):
+class OrderRequestStep(Base):
     """The DURABLE claim for one live plan step (preparatory live adapter).
 
     A live submission cannot live in process memory: two adapter instances (or a
@@ -732,7 +732,7 @@ class LivePlanSubmission(Base):
     this metadata); no live ORDER is ever inferred from this table.
     """
 
-    __tablename__ = "live_plan_submissions"
+    __tablename__ = "order_request_steps"
 
     submission_id = Column(Text, primary_key=True)
     plan_id = Column(Text, nullable=False)
@@ -745,11 +745,13 @@ class LivePlanSubmission(Base):
     broker_order_ids = Column(JSON, nullable=False, server_default=text("'[]'"))
     delta_snapshot = Column(JSON, nullable=False, server_default=text("'{}'"))
     detail = Column(JSON, nullable=False, server_default=text("'{}'"))
+    # The plan's live-parent holder request; NULL only for settled history with no holder.
+    request_id = Column(Text, nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
     __table_args__ = (
-        UniqueConstraint("plan_id", "step_no", name="uq_live_plan_step"),
+        UniqueConstraint("plan_id", "step_no", name="uq_order_request_step"),
         CheckConstraint(
             # The vocabulary SHIPPED by migrations 20260922_000039 / 000040. Kept
             # in step with ``backend/schema.sql`` so a metadata-created database
@@ -757,21 +759,28 @@ class LivePlanSubmission(Base):
             "state IN ('pending', 'withheld', 'releasing', 'partial', 'finalizing', "
             "'rejecting', 'repair_required', 'residual_abandoned', 'filled', "
             "'uncertain', 'rejected', 'no_op')",
-            name="ck_live_plan_submission_state",
+            name="ck_order_request_step_state",
         ),
         ForeignKeyConstraint(
             ["plan_id"],
             ["strategy_plans.plan_id"],
-            name="fk_live_plan_submission_plan",
+            name="fk_order_request_step_plan",
             ondelete="RESTRICT",
         ),
         ForeignKeyConstraint(
             ["strategy_id", "account_id"],
             ["strategies.id", "strategies.account_scope"],
-            name="fk_live_plan_submission_strategy",
+            name="fk_order_request_step_strategy",
             ondelete="RESTRICT",
         ),
-        Index("idx_live_plan_submission_state", "state"),
+        ForeignKeyConstraint(
+            ["request_id"],
+            ["hosted_execution_requests.request_id"],
+            name="fk_order_request_step_request",
+            ondelete="RESTRICT",
+        ),
+        Index("idx_order_request_step_state", "state"),
+        Index("idx_order_request_step_request", "request_id"),
     )
 
 

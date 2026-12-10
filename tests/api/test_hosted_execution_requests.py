@@ -46,7 +46,7 @@ from backend.strategies.admission import AdmissionService  # noqa: E402
 from backend.strategies.approvals import ApprovalService  # noqa: E402
 from backend.strategies.attribution import SqlAttributionStore  # noqa: E402
 from backend.strategies.attribution_models import (  # noqa: E402
-    LivePlanSubmission,
+    OrderRequestStep,
     StrategyPlanExecutionEvent,
     StrategyPlan,
     StrategyPlanOptionRun,
@@ -2001,7 +2001,7 @@ def test_recovery_distinguishes_withheld_acceptance_rejection_and_unknown(world)
     def _claim(name: str, **values: object) -> None:
         with world["factory"]() as session:
             session.add(
-                LivePlanSubmission(
+                OrderRequestStep(
                     submission_id=str(uuid.uuid4()),
                     plan_id=plans[name],
                     step_no=1,
@@ -2432,7 +2432,7 @@ def _live_claim(
 ):
     with factory() as session:
         session.add(
-            LivePlanSubmission(
+            OrderRequestStep(
                 submission_id=str(uuid.uuid4()),
                 plan_id=str(plan_id),
                 step_no=int(step_no),
