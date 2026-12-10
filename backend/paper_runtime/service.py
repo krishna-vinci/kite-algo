@@ -65,6 +65,7 @@ class PaperTradingService:
         charges_calculator: PaperChargesCalculator | None = None,
         journal_service: Any | None = None,
         default_starting_balance: Decimal | str | float = Decimal("1000000"),
+        default_slippage_bps: Decimal | str | float = Decimal("0"),
     ) -> None:
         self.repository = repository or SqlAlchemyPaperRepository()
         self.instruments_repository = instruments_repository or InstrumentsRepository()
@@ -74,6 +75,9 @@ class PaperTradingService:
         self.charges_calculator = charges_calculator or PaperChargesCalculator()
         self.journal_service = journal_service
         self.default_starting_balance = Decimal(str(default_starting_balance))
+        #: Market-style fills move this many bps against the trader; a paper
+        #: account's ``metadata.slippage_bps`` overrides it. 0 keeps fills exact.
+        self.default_slippage_bps = Decimal(str(default_slippage_bps))
         self.run_state_service = PaperRunStateService(self.repository)
         self._account_locks: Dict[str, asyncio.Lock] = {}
 
@@ -146,7 +150,7 @@ class PaperTradingService:
         )
         estimated_charges = cost_contract.total_charges
         required_cash = incremental_margin + estimated_charges
-        if account.available_funds < required_cash:
+        if account.available_funds < required_cash and not self._reduces_risk(existing_position, hypothetical):
             return await self._reject_order(account_scope, request, attribution, reason="Insufficient paper funds or margin")
 
         order = PaperOrder(
@@ -179,7 +183,7 @@ class PaperTradingService:
         order = await self._persist_stop_limit_trigger_state(order=order, request=request, market_snapshot=market_snapshot)
 
         if self._should_fill_immediately(order, request=request, market_snapshot=market_snapshot):
-            fill_price = self._fill_price(order, market_snapshot=market_snapshot, fallback=reference_price)
+            fill_price = self._fill_price(order, market_snapshot=market_snapshot, fallback=reference_price, account=account)
             return await self._fill_order_progressively(order=order, account=account, request=request, instrument=instrument, fill_price=fill_price, existing_position=existing_position)
 
         pending_order = order.model_copy(update={"status": PaperOrderStatus.OPEN, "updated_at": _utcnow()})
@@ -303,7 +307,7 @@ class PaperTradingService:
                 instrument = await asyncio.to_thread(self.instruments_repository.get_instrument_by_exchange_symbol, order.exchange, order.tradingsymbol or "")
                 if not instrument:
                     continue
-                fill_price = self._fill_price(order, market_snapshot=tick, fallback=Decimal(str(tick.get("last_price") or 0)))
+                fill_price = self._fill_price(order, market_snapshot=tick, fallback=Decimal(str(tick.get("last_price") or 0)), account=account)
                 await self._fill_order_progressively(order=order, account=account, request=request, instrument=instrument, fill_price=fill_price, existing_position=existing_position)
 
         positions = await asyncio.to_thread(self.repository.list_open_positions_for_instrument, instrument_token)
@@ -1175,7 +1179,7 @@ class PaperTradingService:
         margin_adjustment = new_margin - (old_margin + reserved_margin)
         charges = Decimal(str((order.metadata or {}).get("estimated_charges") or "0"))
         projected_available = Decimal(account.available_funds) - margin_adjustment - charges
-        if projected_available < 0:
+        if projected_available < 0 and not self._reduces_risk(existing_position, new_position):
             rejected = order.model_copy(update={"status": PaperOrderStatus.REJECTED, "updated_at": _utcnow(), "metadata": {**order.metadata, "rejection_reason": "Insufficient funds for fill-time margin adjustment"}})
             rejected = await asyncio.to_thread(self.repository.update_order, rejected)
             await self._apply_account_delta(account, reserve_delta=-reserved_margin, reserve_entry=rejected.order_id)
@@ -1329,7 +1333,7 @@ class PaperTradingService:
         )
         estimated_charges = cost_contract.total_charges
         required_cash = incremental_margin + estimated_charges
-        if account.available_funds < required_cash:
+        if account.available_funds < required_cash and not self._reduces_risk(existing_position, hypothetical):
             return self._build_rejected_result(account_scope, request, attribution, reason="Insufficient paper funds or margin"), account
 
         order = PaperOrder(
@@ -1366,7 +1370,7 @@ class PaperTradingService:
             staged_events.append(("paper.orders.events", paper_order_event_payload(event_type="open", order=pending_order)))
             return {"mode": "paper", "status": "accepted", "order": pending_order.model_dump(mode="json")}, account
 
-        fill_price = self._fill_price(order, market_snapshot=market_snapshot, fallback=reference_price)
+        fill_price = self._fill_price(order, market_snapshot=market_snapshot, fallback=reference_price, account=account)
         return self._fill_order_uow(
             uow=uow,
             order=order,
@@ -1399,7 +1403,7 @@ class PaperTradingService:
         charges = Decimal(str((order.metadata or {}).get("estimated_charges") or "0"))
 
         projected_available = Decimal(account.available_funds) - margin_adjustment - charges
-        if projected_available < 0:
+        if projected_available < 0 and not self._reduces_risk(existing_position, new_position):
             return self._build_rejected_result(order.account_scope, request, dict(order.metadata or {}), reason="Insufficient funds for fill-time margin adjustment"), account
 
         if margin_adjustment != 0:
@@ -2052,7 +2056,31 @@ class PaperTradingService:
             return best_buy >= limit_price
         return last_price >= limit_price
 
-    def _fill_price(self, order: PaperOrder, *, market_snapshot: Dict[str, Any], fallback: Decimal) -> Decimal:
+    @staticmethod
+    def _reduces_risk(existing: PaperPosition | None, hypothetical: PaperPosition) -> bool:
+        """True when a fill only shrinks an open position, without flipping its side."""
+        if existing is None or int(existing.net_quantity) == 0:
+            return False
+        before, after = int(existing.net_quantity), int(hypothetical.net_quantity)
+        return abs(after) < abs(before) and (after == 0 or (after > 0) == (before > 0))
+
+    def _slippage_bps(self, account: PaperAccount | None) -> Decimal:
+        raw = (account.metadata or {}).get("slippage_bps") if account is not None else None
+        try:
+            return max(Decimal(str(raw)), Decimal("0")) if raw not in (None, "") else self.default_slippage_bps
+        except Exception:  # noqa: BLE001 - a bad setting falls back to the default
+            return self.default_slippage_bps
+
+    def _fill_price(self, order: PaperOrder, *, market_snapshot: Dict[str, Any], fallback: Decimal, account: PaperAccount | None = None) -> Decimal:
+        price = self._raw_fill_price(order, market_snapshot=market_snapshot, fallback=fallback)
+        bps = self._slippage_bps(account)
+        order_type = self._paper_order_type_value(order.order_type)
+        if bps <= 0 or order_type in (PaperOrderType.LIMIT.value, PaperOrderType.SL.value):
+            return price
+        sign = Decimal("1") if self._paper_side_value(order.transaction_type) == PaperOrderSide.BUY.value else Decimal("-1")
+        return price * (Decimal("1") + sign * bps / Decimal("10000"))
+
+    def _raw_fill_price(self, order: PaperOrder, *, market_snapshot: Dict[str, Any], fallback: Decimal) -> Decimal:
         depth = market_snapshot.get("depth") or {}
         buy_depth = depth.get("buy") or []
         sell_depth = depth.get("sell") or []

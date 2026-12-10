@@ -26,12 +26,13 @@ The rules that make it safe, stated once:
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
-from sqlalchemy import or_, select, text, update
+from sqlalchemy import bindparam, or_, select, text, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import aliased
 
@@ -1568,6 +1569,8 @@ class ExecutionRequestService:
                     "plan_id": str(row.plan_id),
                     "claim_id": str(row.dispatch_claim_id or ""),
                     "claimed_at": row.dispatch_claimed_at,
+                    "environment": str(row.execution_environment or ""),
+                    "account_id": str(row.account_id or ""),
                 }
                 for row in rows
             ]
@@ -1612,6 +1615,32 @@ class ExecutionRequestService:
                         "after the send; no order was accepted and nothing is retried"
                     ),
                 }
+            elif (ingested := self._ingested_order_evidence(candidate)) is not None:
+                # No trail proof, but the paper order book (paper) or the ingested
+                # broker evidence (live) settles it. Still nothing is replayed.
+                evidence_kind = ingested["kind"]
+                proofs = {**proofs, "ingested": ingested}
+                if evidence_kind == "orders":
+                    status, code = "executed", None
+                    counts["proved_submitted"] += 1
+                    detail = {
+                        "recovered": True,
+                        "outcome_state": "submitted",
+                        "broker_order_ids": ingested["order_ids"],
+                        "evidence": proofs,
+                        "note": "orders already recorded for this plan were attached; nothing was replayed",
+                    }
+                else:
+                    status = "refused"
+                    code = "ORDER_REJECTED" if evidence_kind == "rejected" else "DISPATCH_ABANDONED_NO_ORDER"
+                    counts["proved_no_order"] = int(counts.get("proved_no_order") or 0) + 1
+                    detail = {
+                        "recovered": True,
+                        "outcome_state": "rejected" if evidence_kind == "rejected" else "not_sent",
+                        "recovered_not_sent": True,
+                        "evidence": proofs,
+                        "note": "recorded order evidence proves no order was accepted; nothing was replayed",
+                    }
             else:
                 status = "dispatch_unresolved"
                 code = "DISPATCH_OUTCOME_UNKNOWN"
@@ -2186,6 +2215,81 @@ class ExecutionRequestService:
         if attempted_submissions:
             evidence["in_flight_claims"] = attempted_submissions
         return evidence
+
+    def _ingested_order_evidence(self, candidate: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+        """Settle an abandoned claim from order records, or None when they prove nothing.
+
+        Paper reads the paper order book (the runtime commits the order row before
+        anything else can happen). Live reads only what ingestion already stored:
+        ``live_order_intents`` by the step's idempotency key, the write claim of
+        the same client ref and ``order_trade_fills`` by broker order id. No broker
+        call is made. Any read failure or ambiguity means no proof.
+        """
+        plan_id, account_id = candidate["plan_id"], candidate["account_id"]
+        environment = candidate.get("environment")
+        try:
+            with self.session_factory() as session:
+                postgres = session.get_bind().dialect.name == "postgresql"
+                if environment == "paper":
+                    field = (
+                        "metadata_json ->> 'plan_id'" if postgres
+                        else "json_extract(metadata_json, '$.plan_id')"
+                    )
+                    rows = session.execute(
+                        text(
+                            "SELECT order_id, status FROM paper_orders "
+                            f"WHERE account_scope = :account AND {field} = :plan"
+                        ),
+                        {"account": account_id, "plan": plan_id},
+                    ).all()
+                    live_ids = [str(r[0]) for r in rows if str(r[1]) != "rejected"]
+                    if live_ids:
+                        return {"kind": "orders", "order_ids": sorted(live_ids)}
+                    return {"kind": "rejected" if rows else "no_order", "order_ids": []}
+                if environment != "live":
+                    return None
+                from backend.strategies.attribution_models import OrderRequestStep
+
+                steps = session.execute(
+                    select(OrderRequestStep.step_ref, OrderRequestStep.state)
+                    .where(OrderRequestStep.plan_id == plan_id)
+                ).all()
+                refs = [str(r[0]) for r in steps]
+                if not refs:
+                    return None
+                intents = session.execute(
+                    text(
+                        "SELECT i.idempotency_key, i.broker_order_id, i.status, i.error_json, "
+                        "c.state AS claim_state FROM live_order_intents i "
+                        "LEFT JOIN kite_write_claims c ON c.account_id = i.account_id "
+                        "AND c.client_order_ref = i.client_order_ref "
+                        "WHERE i.account_id = :account AND i.idempotency_key IN :refs"
+                    ).bindparams(bindparam("refs", expanding=True)),
+                    {"account": account_id, "refs": refs},
+                ).mappings().all()
+                order_ids = {str(i["broker_order_id"]) for i in intents if i["broker_order_id"]}
+                if order_ids:
+                    return {"kind": "orders", "order_ids": sorted(order_ids)}
+                if any(i["claim_state"] in ("placed", "working", "terminal") for i in intents):
+                    return None
+                by_ref = {str(i["idempotency_key"]): i for i in intents}
+                for ref, state in steps:
+                    if str(state) in ("withheld", "no_op"):
+                        continue
+                    intent = by_ref.get(str(ref))
+                    error = (intent or {}).get("error_json")
+                    if isinstance(error, str):
+                        error = json.loads(error)
+                    if not (
+                        intent and intent["status"] == "failed" and isinstance(error, Mapping)
+                        and error.get("not_sent") is True and intent["claim_state"] in (None, "not_sent")
+                    ):
+                        return None
+                if all(str(state) in ("withheld", "no_op") for _ref, state in steps):
+                    return None
+                return {"kind": "no_order", "order_ids": []}
+        except Exception:  # noqa: BLE001 - an unreadable source is no proof
+            return None
 
     @staticmethod
     def _event_proves_broker_send(refusal_reason: Any, detail: Any) -> bool:

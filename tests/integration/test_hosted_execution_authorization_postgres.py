@@ -940,12 +940,12 @@ class StaleFinishTests(_PgTestCase):
         self.assertEqual(len(claimed), 1)
         claim_id = claimed[0]["dispatch_claim_id"]
 
-        # Recovery resolves the abandoned claim (proved not submitted) and moves
-        # the row on; the original worker is now STALE.
+        # Recovery resolves the abandoned claim (the empty paper order book proves
+        # nothing was sent) and moves the row on; the original worker is now STALE.
         recovered = service.recover_abandoned_claims(
             timeout_seconds=0, limit=5, now=NOW + timedelta(hours=1)
         )
-        self.assertEqual(recovered["unresolved"], 1, recovered)
+        self.assertEqual(recovered["proved_no_order"], 1, recovered)
 
         with self.assertRaises(ExecutionRequestStateError):
             service.finish(
@@ -964,7 +964,7 @@ class StaleFinishTests(_PgTestCase):
                 "SELECT status FROM public.hosted_execution_requests WHERE request_id = :id",
                 {"id": request_id},
             ),
-            "dispatch_unresolved",
+            "refused",
         )
         self.assertEqual(
             _scalar(
@@ -972,7 +972,7 @@ class StaleFinishTests(_PgTestCase):
                 "SELECT refusal_code FROM public.hosted_execution_requests WHERE request_id = :id",
                 {"id": request_id},
             ),
-            "DISPATCH_OUTCOME_UNKNOWN",
+            "DISPATCH_ABANDONED_NO_ORDER",
         )
 
     def test_a_finish_from_a_superseded_claim_is_refused(self):

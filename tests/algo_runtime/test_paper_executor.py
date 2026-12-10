@@ -849,6 +849,42 @@ class PaperExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(order.status, PaperOrderStatus.REJECTED)
         self.assertEqual(len(self.repository.trades), 0)
 
+    async def test_reduce_only_close_is_not_rejected_by_the_cash_gate(self):
+        buy = {"exchange": "NSE", "tradingsymbol": "INFY", "transaction_type": "BUY", "variety": "regular",
+               "product": "MIS", "order_type": "MARKET", "quantity": 2}
+        attribution = {"strategy_run_id": "run-close-cash", "strategy_tag": "close_cash"}
+        await self.service.place_order(account_scope="kite:test-paper", order_payload=buy, attribution=attribution)
+        account = self.repository.accounts["kite:test-paper"]
+        self.repository.accounts["kite:test-paper"] = account.model_copy(update={"available_funds": Decimal("0.00")})
+
+        result = await self.service.place_order(
+            account_scope="kite:test-paper",
+            order_payload={**buy, "transaction_type": "SELL"},
+            attribution=attribution,
+        )
+
+        self.assertEqual(result["status"], "filled")
+        position = next(iter(self.repository.positions.values()))
+        self.assertEqual(position.net_quantity, 0)
+
+    async def test_paper_slippage_moves_market_fills_against_the_trader(self):
+        self.service.default_slippage_bps = Decimal("10")
+        buy = await self.service.place_order(
+            account_scope="kite:test-paper",
+            order_payload={"exchange": "NSE", "tradingsymbol": "INFY", "transaction_type": "BUY", "variety": "regular",
+                           "product": "MIS", "order_type": "MARKET", "quantity": 2},
+            attribution={"strategy_run_id": "run-slip", "strategy_tag": "slip"},
+        )
+        sell = await self.service.place_order(
+            account_scope="kite:test-paper",
+            order_payload={"exchange": "NSE", "tradingsymbol": "INFY", "transaction_type": "SELL", "variety": "regular",
+                           "product": "MIS", "order_type": "MARKET", "quantity": 2},
+            attribution={"strategy_run_id": "run-slip", "strategy_tag": "slip"},
+        )
+
+        self.assertAlmostEqual(float(buy["order"]["average_price"]), 150.1 * 1.001, places=4)
+        self.assertAlmostEqual(float(sell["order"]["average_price"]), 149.9 * 0.999, places=4)
+
     async def test_blocked_funds_clears_after_full_position_exit(self):
         await self.service.place_order(
             account_scope="kite:test-paper",

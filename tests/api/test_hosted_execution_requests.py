@@ -2141,6 +2141,99 @@ def test_pre_send_rejected_event_is_not_broker_acceptance(world):
     assert row["execution_detail"]["evidence"]["non_proof_events"]
 
 
+def _abandoned(world, *, key, quantity, environment="paper"):
+    _record_policy(world)
+    _autonomous(world, key=f"grant-{key}")
+    plan_id, _hash = _plan(world["factory"], strategy=world["strategy"], quantity=quantity)
+    request = world["service"].create_for_job(
+        job=world["job"], plan_id=plan_id, idempotency_key=f"exec-{key}", now=NOW
+    )
+    world["service"].claim_next(limit=10, now=NOW)
+    request_id = request["request"]["request_id"]
+    if environment != "paper":
+        with world["factory"]() as session:
+            session.execute(
+                text("UPDATE hosted_execution_requests SET execution_environment = :e WHERE request_id = :r"),
+                {"e": environment, "r": request_id},
+            )
+            session.commit()
+    return plan_id, request_id
+
+
+def _recover(world):
+    return world["service"].recover_abandoned_claims(timeout_seconds=60, now=NOW + timedelta(hours=1))
+
+
+def test_abandoned_paper_claim_with_an_empty_order_book_is_refused_not_unresolved(world):
+    plan_id, request_id = _abandoned(world, key="nobook-1", quantity=9)
+    with world["factory"]() as session:
+        session.execute(text(
+            "CREATE TABLE paper_orders (account_scope TEXT, order_id TEXT, status TEXT, metadata_json TEXT)"
+        ))
+        session.commit()
+
+    counts = _recover(world)
+
+    assert counts["proved_no_order"] == 1 and counts["unresolved"] == 0
+    row = world["service"].get(request_id)
+    assert row["status"] == "refused"
+    assert row["refusal_code"] == "DISPATCH_ABANDONED_NO_ORDER"
+
+
+def test_abandoned_live_claim_with_an_ingested_broker_order_is_attached_as_executed(world):
+    plan_id, request_id = _abandoned(world, key="liveord-1", quantity=10, environment="live")
+    with world["factory"]() as session:
+        session.add(OrderRequestStep(
+            submission_id=str(uuid.uuid4()), plan_id=plan_id, step_no=1, step_ref=f"plan:{plan_id}:step:1",
+            strategy_id=str(world["strategy"].id), account_id=ACCOUNT, execution_environment="live",
+            state="releasing", delta_snapshot={"quantity": 1}, detail={},
+        ))
+        session.execute(text(
+            "CREATE TABLE live_order_intents (account_id TEXT, client_order_ref TEXT, idempotency_key TEXT, "
+            "broker_order_id TEXT, status TEXT, error_json TEXT)"
+        ))
+        session.execute(text(
+            "CREATE TABLE kite_write_claims (account_id TEXT, client_order_ref TEXT, state TEXT)"
+        ))
+        session.execute(text(
+            "INSERT INTO live_order_intents VALUES (:a, 'KA1', :k, '250001', 'placed', '{}')"
+        ), {"a": ACCOUNT, "k": f"plan:{plan_id}:step:1"})
+        session.commit()
+
+    counts = _recover(world)
+
+    assert counts["proved_submitted"] == 1
+    row = world["service"].get(request_id)
+    assert row["status"] == "executed"
+    assert row["execution_detail"]["broker_order_ids"] == ["250001"]
+    assert world["executor"].calls == []
+
+
+def test_abandoned_live_claim_without_ingested_evidence_stays_unresolved(world):
+    plan_id, request_id = _abandoned(world, key="liveno-1", quantity=11, environment="live")
+    with world["factory"]() as session:
+        session.add(OrderRequestStep(
+            submission_id=str(uuid.uuid4()), plan_id=plan_id, step_no=1, step_ref=f"plan:{plan_id}:step:1",
+            strategy_id=str(world["strategy"].id), account_id=ACCOUNT, execution_environment="live",
+            state="releasing", delta_snapshot={"quantity": 1}, detail={},
+        ))
+        session.execute(text(
+            "CREATE TABLE live_order_intents (account_id TEXT, client_order_ref TEXT, idempotency_key TEXT, "
+            "broker_order_id TEXT, status TEXT, error_json TEXT)"
+        ))
+        session.execute(text(
+            "CREATE TABLE kite_write_claims (account_id TEXT, client_order_ref TEXT, state TEXT)"
+        ))
+        session.commit()
+
+    counts = _recover(world)
+
+    assert counts["unresolved"] == 1 and not counts.get("proved_no_order")
+    row = world["service"].get(request_id)
+    assert row["status"] == "dispatch_unresolved"
+    assert row["refusal_code"] == "DISPATCH_OUTCOME_UNKNOWN"
+
+
 # ---------------------------------------------------------------------------
 # dependent releases
 # ---------------------------------------------------------------------------
