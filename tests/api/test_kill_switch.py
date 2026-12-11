@@ -483,6 +483,40 @@ async def test_kill_switch_does_not_close_until_every_job_is_proven_stopped(sess
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("claim_open", [False, True])
+async def test_kill_switch_treats_a_long_expired_lease_as_stopped(session_factory, monkeypatch, claim_open):
+    """A job fenced by a restart never gets supervisor cleanup proof; its expired lease is the proof."""
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import AsyncMock
+
+    from backend.api.services import kill_switch as kill_switch_module
+
+    monkeypatch.setattr(kill_switch_module, "has_open_claims", lambda _db, _account: claim_open)
+    account = _FlatAccount()
+    close = AsyncMock(wraps=account.start_internal)
+    account.start_internal = close
+    async with _client(session_factory, monkeypatch, account_close_service=account) as client:
+        strategy_id = await _create(client, name="ks-dead-lease")
+        job_id = _seed_job(session_factory, strategy_id=strategy_id, status="running",
+                           handoff_at=datetime.now(timezone.utc) - timedelta(hours=2))
+        expired = datetime.now(timezone.utc) - timedelta(seconds=kill_switch_module.DEAD_LEASE_GRACE_S + 60)
+        with session_factory() as session:
+            session.execute(text("UPDATE strategy_jobs SET lease_until = :at, account_scope = 'kite:TEST' "
+                                 "WHERE id = :id"), {"at": expired, "id": job_id})
+            session.commit()
+        response = await client.post(KILL_URL, json={"confirm": CONFIRM})
+        assert response.status_code == 200, response.text
+    body = response.json()
+    if claim_open:
+        # An open write claim means an order may still be on its way: keep waiting.
+        assert close.await_count == 0
+        assert [(row["job_id"], row["state"]) for row in body["waiting_on_jobs"]] == [(job_id, "write_claim_open")]
+    else:
+        assert close.await_count == 1
+        assert body["waiting_on_jobs"] == []
+
+
+@pytest.mark.asyncio
 async def test_kill_switch_resumes_a_paper_book_after_a_crash_before_its_flatten(session_factory, monkeypatch):
     """A key checkpointed as attempted with no Flatten operation is run again, not skipped."""
     from backend.api.services.kill_switch import KillSwitchService
