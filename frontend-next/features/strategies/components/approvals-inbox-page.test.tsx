@@ -63,6 +63,31 @@ describe("ApprovalsInboxPage", () => {
     });
   });
 
+  it("shows Kite's margin and warns when it is more than the free margin", async () => {
+    const base = {
+      strategy_name: "Condor",
+      plan_id: "plan",
+      environment: "live",
+      summary: "Iron condor NIFTY",
+      created_at: "2026-12-11T06:40:00Z",
+      expires_at: null,
+    };
+    apiMocks.fetchPendingApprovals.mockResolvedValue({
+      count: 3,
+      items: [
+        { ...base, strategy_id: "s1", request_id: "ok", margin: { required_inr: 70036, available_inr: 246155.35, checked_at: "x", source: "kite_basket" } },
+        { ...base, strategy_id: "s2", request_id: "short", margin: { required_inr: 70036, available_inr: 50000, checked_at: "x", source: "kite_basket" } },
+        { ...base, strategy_id: "s3", request_id: "unknown", margin: { checked_at: "x", source: "unavailable", error: "KITE_MARGIN_UNAVAILABLE" } },
+      ],
+    });
+
+    renderWithQueryClient(<ApprovalsInboxPage />);
+
+    expect(await screen.findByTestId("margin-ok")).toHaveTextContent("Margin needed ₹70,036, you have ₹2,46,155 free.");
+    expect(screen.getByTestId("margin-short")).toHaveTextContent("Not enough margin");
+    expect(screen.getByTestId("margin-unknown")).toHaveTextContent("Kite could not tell us the margin");
+  });
+
   it("shows an empty state when nothing is waiting", async () => {
     apiMocks.fetchPendingApprovals.mockResolvedValue({ count: 0, items: [] });
 

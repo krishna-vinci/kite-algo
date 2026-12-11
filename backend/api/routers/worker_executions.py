@@ -129,6 +129,7 @@ def _request_response(row: Dict[str, Any], *, idempotent: bool = False) -> Dict[
             "approval_id",
             "reservation_id",
             "execution_detail",
+            "margin",
             "version_id",
             "attempt",
             "created_at",
@@ -179,7 +180,8 @@ async def request_execution(
         )
     service = ExecutionRequestService(_strategies_session_factory(request))
     try:
-        result = service.create_for_job(
+        result = await asyncio.to_thread(
+            service.create_for_job,
             job=job,
             plan_id=payload.plan_id,
             idempotency_key=payload.idempotency_key,

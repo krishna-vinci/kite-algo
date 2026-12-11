@@ -7,7 +7,7 @@ from the run's persisted binding and its hosting job, never from the payload.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -24,6 +24,15 @@ class RunExecutionRequestCreate(BaseModel):
     strategy_run_id: str = Field(min_length=1, max_length=128)
     plan_id: str = Field(min_length=1, max_length=64)
     idempotency_key: str = Field(min_length=8, max_length=160)
+
+
+class OptionRequestMargin(BaseModel):
+    required_inr: Optional[float] = None
+    final_inr: Optional[float] = None
+    available_inr: Optional[float] = None
+    checked_at: datetime
+    source: Literal["kite_basket", "unavailable"]
+    error: Optional[str] = None
 
 
 class RunExecutionRequestResponse(BaseModel):
@@ -46,6 +55,7 @@ class RunExecutionRequestResponse(BaseModel):
     approval_id: Optional[str] = None
     reservation_id: Optional[str] = None
     execution_detail: Dict[str, Any] = Field(default_factory=dict)
+    margin: Optional[OptionRequestMargin] = None
     version_id: str
     attempt: Optional[int] = None
     created_at: Optional[datetime] = None
