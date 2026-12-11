@@ -13,6 +13,8 @@ from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequ
 from fastapi import HTTPException
 from sqlalchemy import or_, select
 
+from backend.broker_api.orders.admission import has_open_claims
+from backend.broker_api.orders.writer import IDEMPOTENCY_PROCESSING_TTL_SECONDS
 from backend.api.services.owner_actions import (
     LIVE_UNRESOLVED_STATES,
     OwnerActionRefusal,
@@ -72,6 +74,9 @@ STATUS_BLOCKED = "blocked"
 
 #: The hosted job statuses this action stops.
 ACTIVE_JOB_STATUSES = ("queued", "starting", "running")
+# A send that passed its lease check reaches Kite within the write-claim window
+# or never; past it, an expired-lease job with no open claim cannot send.
+DEAD_LEASE_GRACE_S = IDEMPOTENCY_PROCESSING_TTL_SECONDS + 30
 #: The environments whose exposure the kill switch flattens.
 EXPOSURE_ENVIRONMENTS = ("live", "paper")
 
@@ -547,12 +552,46 @@ class KillSwitchService:
                     or_(StrategyJob.id.in_(ids), StrategyJob.status.in_(ACTIVE_JOB_STATUSES))
                 )).scalars().all()
                 views = [(str(getattr(job, "strategy_id", "") or ""), _job_stop_view(job)) for job in rows]
+                dead = {str(job.id): self._dead_lease_reason(db, job) for job in rows}
         except Exception as exc:  # noqa: BLE001 - an unreadable ledger is unproven
             return [{"strategy_id": "", "job_id": None, "state": "unreadable", "error": type(exc).__name__}]
         seen = {row["job_id"] for row in waiting}
-        waiting.extend({"strategy_id": strategy_id, "job_id": view["job_id"], "state": view["state"]}
-                       for strategy_id, view in views if not view["proven_stopped"] and view["job_id"] not in seen)
+        waiting.extend({"strategy_id": strategy_id, "job_id": view["job_id"],
+                        "state": dead.get(view["job_id"]) or view["state"]}
+                       for strategy_id, view in views
+                       if not view["proven_stopped"] and dead.get(view["job_id"]) != "lease_expired"
+                       and view["job_id"] not in seen)
         return waiting
+
+    @staticmethod
+    def _dead_lease_reason(db, job) -> Optional[str]:
+        """``lease_expired`` when a stop-requested job can no longer send orders.
+
+        Every order path needs an unexpired lease when it is requested, and a
+        request that passed that check sends within the Kite write-claim window
+        or not at all. So a job whose lease ended more than that window ago, on
+        an account with no open write claim, cannot reach Kite again, even when
+        its supervisor never confirmed process cleanup (for example after a
+        finance-app restart fenced it).
+        """
+        if str(getattr(job, "status", "") or "") not in ACTIVE_JOB_STATUSES:
+            return None
+        requested = (getattr(job, "stop_requested_at", None) is not None
+                     or str(getattr(job, "desired_state", "") or "") == "stopped")
+        lease_until = getattr(job, "lease_until", None)
+        if not requested or lease_until is None:
+            return None
+        if lease_until.tzinfo is None:
+            lease_until = lease_until.replace(tzinfo=timezone.utc)
+        if (datetime.now(timezone.utc) - lease_until).total_seconds() <= DEAD_LEASE_GRACE_S:
+            return None
+        account = str(getattr(job, "account_scope", "") or "")
+        try:
+            open_claim = not account or has_open_claims(db, account)
+        except Exception:  # noqa: BLE001 - unreadable claims are never proof
+            logger.exception("Kill switch could not read write claims for job %s", getattr(job, "id", ""))
+            return "write_claim_unreadable"
+        return "write_claim_open" if open_claim else "lease_expired"
 
     def _progress(self, target: Mapping[str, Any]) -> Dict[str, Any]:
         """One target's CURRENT progress from its own flatten operation."""
