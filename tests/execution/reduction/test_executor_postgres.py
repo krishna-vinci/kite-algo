@@ -264,6 +264,9 @@ async def test_partial_autoslice_receipt_sends_the_remainder_next_round(context,
     kite.exchange = "NFO"
     calls = []
 
+    # Model an order above the freeze quantity: only those are autosliced.
+    monkeypatch.setattr("backend.execution.reduction.executor.autoslice_order", lambda *args: True)
+
     def autoslice(route, *, url_args, params):
         calls.append(params["quantity"])
         if len(calls) == 1:
@@ -339,6 +342,9 @@ async def test_autoslice_uses_one_round_and_waits_for_both_children(context, mon
 
     kite = context.kite
     kite.exchange = exchange
+
+    # Model an order above the freeze quantity: only those are autosliced.
+    monkeypatch.setattr("backend.execution.reduction.executor.autoslice_order", lambda *args: True)
 
     def autoslice(route, *, url_args, params):
         assert route == "order.place" and params["autoslice"] == "true"
@@ -1864,6 +1870,8 @@ async def test_owner_option_executor_accounts_physical_children_before_any_hedge
             raise TimeoutError("Lost broker acknowledgement")
         return {"order_id": "short-parent", "children": children}
 
+    # Model orders above the freeze quantity: only those are autosliced.
+    monkeypatch.setattr("backend.execution.reduction.executor.autoslice_order", lambda *args: True)
     monkeypatch.setattr(context.kite, "_post", autoslice)
     book = SimpleNamespace(publish=AsyncMock(return_value={"projection_version": 1}),
                            open_positions=AsyncMock(side_effect=lambda **_: [

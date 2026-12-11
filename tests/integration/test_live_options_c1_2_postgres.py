@@ -1629,7 +1629,8 @@ async def test_live_protective_exit_restart_never_creates_a_second_stage(
             (row["tradingsymbol"], row["transaction_type"], row["quantity"])
             for row in basket.placed
         ] == [(OPT_SHORT, "BUY", LOT)], basket.placed
-        assert all(order["autoslice"] is True for order in basket.placed), basket.placed
+        # One-lot legs are below the freeze quantity, where Kite refuses autoslice.
+        assert all(order["autoslice"] is False for order in basket.placed), basket.placed
         assert _owner_row(pg["factory"], run["id"])["action_state"] == "staging"
 
         # A RESTART: the exit claim's own window has elapsed, so the loop

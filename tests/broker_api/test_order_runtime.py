@@ -303,6 +303,18 @@ class OrderRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(should_autoslice("NFO"))
         self.assertFalse(should_autoslice("NSE"))
 
+    def test_autoslice_only_above_the_freeze_quantity(self):
+        from backend.broker_api.orders.autoslice import autoslice_order
+
+        # Kite rejects autoslice below the freeze quantity (live 400 on 11 Dec).
+        self.assertFalse(autoslice_order("NFO", "NIFTY26D2226000CE", 65))
+        self.assertFalse(autoslice_order("NFO", "NIFTY26D2226000CE", 1800))
+        self.assertTrue(autoslice_order("NFO", "NIFTY26D2226000CE", 1865))
+        self.assertTrue(autoslice_order("NFO", "BANKNIFTY26D2252000CE", -930))
+        self.assertFalse(autoslice_order("NFO", "BANKNIFTY26D2252000CE", 30))
+        self.assertFalse(autoslice_order("NFO", "RELIANCE26D221400CE", 5000))  # freeze not known
+        self.assertFalse(autoslice_order("NSE", "NIFTYBEES", 5000))
+
     def test_autoslice_child_inherits_exactly_one_parent_run_link(self):
         runtime = CanonicalOrderEventRuntime(
             basket_store=MagicMock(),

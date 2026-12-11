@@ -54,12 +54,13 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 from sqlalchemy import func, text, update
 
 from backend.app.database import SessionLocal
-from backend.broker_api.orders.autoslice import should_autoslice
+from backend.broker_api.orders.autoslice import autoslice_order
 from backend.broker_api.orders.autoslice import (
     autoslice_child_order_ids,
     bound_run_for_plan,
     merge_order_ids,
 )
+
 from backend.broker_api.orders.writer import OrderNotSent
 
 from .admission import AdmissionService, margin_max_age_seconds
@@ -893,7 +894,17 @@ class LivePlanAdapter:
                 "days_to_expiry": check.days_to_expiry,
                 "policy": str(check.policy or ""),
             }
-            if check.action_required:
+            # The 5-day window is the owner's ALERT window for open structures, not an entry
+            # rule: expiry-day strategies (butterflies, straddles) enter on expiry day. An
+            # entry is refused only once the expiry-day safety close time has passed.
+            from backend.api.services.expiry_watch import cutoff_time_ist
+
+            remaining = check.days_to_expiry
+            now_ist = self._clock().astimezone(timezone(timedelta(hours=5, minutes=30))).strftime("%H:%M")
+            past_cutoff = remaining is not None and (
+                remaining < 0 or (remaining == 0 and now_ist >= cutoff_time_ist())
+            )
+            if check.action_required and past_cutoff:
                 raise LiveRefusal(
                     "OPTION_EXPIRY_CUTOFF_PASSED",
                     {
@@ -901,9 +912,8 @@ class LivePlanAdapter:
                         "instrument_id": "",
                         **detail,
                         "message": (
-                            "the frozen structure exits before the expiry cutoff and this "
-                            "entry is already inside the window; the platform does not open "
-                            "what it would immediately have to escalate"
+                            "the expiry-day safety close time has passed for this expiry, "
+                            "so the trade is not opened"
                         ),
                     },
                 )
@@ -2516,8 +2526,10 @@ class LivePlanAdapter:
                 ),
                 "quantity": int(quantity),
                 **({"price": float(execution_order["price"])} if execution_order else {}),
-                "autoslice": should_autoslice(
-                    str(spec.broker_exchange or spec.exchange or "")
+                "autoslice": autoslice_order(
+                    str(spec.broker_exchange or spec.exchange or ""),
+                    str(spec.broker_symbol or spec.tradingsymbol or ""),
+                    quantity,
                 ),
                 # Attribution binds the broker order id to THIS plan step's run
                 # BEFORE the order exists, so ingestion can attribute the fill

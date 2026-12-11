@@ -12,7 +12,7 @@ from fastapi import HTTPException
 
 from backend.broker_api.instruments.catalog import InstrumentCatalog
 from backend.broker_api.orders import admission, order_event_runtime, realtime_positions_service
-from backend.broker_api.orders.autoslice import autoslice_parent_id, should_autoslice
+from backend.broker_api.orders.autoslice import autoslice_order, autoslice_parent_id
 from backend.broker_api.orders.models import PlaceOrderRequest
 from backend.broker_api.orders.admission import TERMINAL_ORDER_STATUSES
 from backend.broker_api.orders.service import BrokerOrderRejected, KiteTokenException
@@ -751,7 +751,7 @@ class ReductionExecutor:
         order = PlaceOrderRequest(
             exchange=op["exchange"], tradingsymbol=op["tradingsymbol"], product=op["product"],
             transaction_type=sizing.side, quantity=sizing.quantity, variety="regular", order_type="MARKET",
-            market_protection=-1, autoslice=True if should_autoslice(op["exchange"]) else None,
+            market_protection=-1, autoslice=True if autoslice_order(op["exchange"], op["tradingsymbol"], sizing.quantity) else None,
             tag=tag, attribution=attribution,
         )
         await self.orders_service.place_order(

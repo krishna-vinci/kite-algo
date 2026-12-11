@@ -5978,7 +5978,7 @@ class ProtectionOwnerPolicySyncTests(unittest.TestCase):
 
 
 class LiveExitAutosliceTests(unittest.TestCase):
-    def test_owner_exit_and_flatten_autoslice_fno_but_not_equity(self):
+    def test_owner_exit_and_flatten_autoslice_only_above_freeze(self):
         from backend.api.routers.worker_execution import _live_exit_orders_from_legs
 
         attribution = {"strategy_run_id": "run-1"}
@@ -5991,6 +5991,12 @@ class LiveExitAutosliceTests(unittest.TestCase):
                     "product": "NRML",
                 },
                 {
+                    "exchange": "NFO",
+                    "tradingsymbol": "NIFTY26OCTFUT",
+                    "net_quantity": -2000,
+                    "product": "NRML",
+                },
+                {
                     "exchange": "NSE",
                     "tradingsymbol": "INFY",
                     "net_quantity": 5,
@@ -5999,7 +6005,8 @@ class LiveExitAutosliceTests(unittest.TestCase):
             ],
             attribution,
         )
-        self.assertEqual([order["autoslice"] for order in orders], [True, False])
+        # Kite rejects autoslice below the freeze quantity, so only the order above it slices.
+        self.assertEqual([order["autoslice"] for order in orders], [False, True, False])
 
 
 if __name__ == "__main__":

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
+from backend.broker_api.orders.autoslice import AUTOSLICE_MAX_SLICES, INDEX_OPTION_FREEZE_QTY  # noqa: F401 - re-exported
 from backend.options.protection.runtime import normalize_protection_config
 from backend.strategies.compiler.base import (
     PinnedCatalogRead,
@@ -50,16 +51,6 @@ PHYSICAL_POLICIES = ("allow_physical_settlement",)
 #: The frozen per-leg roles (``side`` stays the authority; a role is coverage).
 LEG_ROLES = ("hedge", "short", "naked")
 
-#: Exchange freeze quantity (UNITS, not lots) per index option underlying. Kite
-#: autoslices an NFO/BFO order into freeze-sized children (the platform always
-#: sets autoslice for these exchanges), but only up to 10 children per send.
-INDEX_OPTION_FREEZE_QTY = {
-    "NIFTY": 1800,
-    "BANKNIFTY": 900,
-    "FINNIFTY": 1800,
-    "SENSEX": 1000,
-}
-AUTOSLICE_MAX_SLICES = 10
 
 #: The chain resolver shape: keyword selection in, one contract or ``None`` out.
 ChainResolver = Callable[..., Optional[Mapping[str, Any]]]

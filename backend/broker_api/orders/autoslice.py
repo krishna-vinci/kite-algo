@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from sqlalchemy import text
@@ -12,9 +13,46 @@ AUTOSLICE_TAG_PREFIX = "autoslice:"
 EVENT_PROCESSOR_LOCK_ID = 87234101
 
 
+#: Exchange freeze quantity (UNITS, not lots) per index option underlying. Kite
+#: splits an order above it into freeze-sized children, up to 10 per send.
+INDEX_OPTION_FREEZE_QTY = {
+    "NIFTY": 1800,
+    "BANKNIFTY": 900,
+    "FINNIFTY": 1800,
+    "SENSEX": 1000,
+}
+AUTOSLICE_MAX_SLICES = 10
+
+_UNDERLYING = re.compile(r"^(BANKNIFTY|FINNIFTY|NIFTY|SENSEX)(?=\d)")
+
+
 def should_autoslice(exchange: Any) -> bool:
-    """Autoslice applies only to derivatives and commodity orders."""
+    """Whether the exchange supports Kite autoslice (derivatives and commodities)."""
     return str(exchange or "").strip().upper() in AUTOSLICE_EXCHANGES
+
+
+def freeze_quantity(tradingsymbol: Any) -> Optional[int]:
+    """The freeze quantity for an index option symbol, or None when not known."""
+    match = _UNDERLYING.match(str(tradingsymbol or "").strip().upper())
+    return INDEX_OPTION_FREEZE_QTY.get(match.group(1)) if match else None
+
+
+def autoslice_order(exchange: Any, tradingsymbol: Any, quantity: Any) -> bool:
+    """The ``autoslice`` flag for one order.
+
+    Kite rejects autoslice on an order below the freeze quantity ("Quantity should be
+    greater than or equal to ... for order slicing"), so it is set only when the order
+    is larger than a known freeze quantity. An order above an unknown freeze limit is
+    sent whole and Kite refuses it; it is never silently resized.
+    """
+    if not should_autoslice(exchange):
+        return False
+    freeze = freeze_quantity(tradingsymbol)
+    try:
+        size = abs(int(quantity))
+    except (TypeError, ValueError):
+        return False
+    return freeze is not None and size > freeze
 
 
 def autoslice_parent_id(payload: Mapping[str, Any]) -> Optional[str]:

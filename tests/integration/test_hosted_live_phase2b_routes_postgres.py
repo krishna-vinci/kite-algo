@@ -998,7 +998,7 @@ def test_option_entry_gates_the_short_on_the_confirmed_hedge_fill(pg, live_env):
     asyncio.run(_run())
 
 
-def test_an_option_entry_inside_the_frozen_expiry_cutoff_is_refused(pg, live_env):
+def test_an_option_entry_past_the_expiry_day_close_time_is_refused(pg, live_env, monkeypatch):
     """The frozen ``exit_before_cutoff`` policy is enforced at admission time.
 
     Opening a structure the platform would immediately have to escalate is not a
@@ -1007,7 +1007,10 @@ def test_an_option_entry_inside_the_frozen_expiry_cutoff_is_refused(pg, live_env
     """
     env = _Env(pg, live_env)
     _seed_catalog(env.factory)
-    soon = (datetime.now(timezone.utc) + timedelta(days=2)).date().isoformat()
+    # Expiry day, after the expiry-day safety close time: the trade would be closed at once.
+    monkeypatch.setenv("OPTION_EXPIRY_CUTOFF_TIME_IST", "00:00")
+    monkeypatch.setattr("backend.options.protection.expiry_policy.days_to_expiry", lambda *a, **k: 0)
+    soon = "2030-10-31"
 
     async def _run():
         client = await _operator_client(env.app)
