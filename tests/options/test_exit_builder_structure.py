@@ -31,6 +31,18 @@ def long_leg(symbol, quantity, **over):
 
 
 class OrderingTests(unittest.TestCase):
+    def test_hedges_close_in_full_only_when_the_caller_proves_no_short_is_open(self):
+        # An entry stopped after its hedges filled and before any short was sent.
+        legs = [long_leg("NIFTY26DEC26000CE", 65), long_leg("NIFTY26DEC25400PE", 65)]
+        # Without the caller's proof that no short is open, the hedges stay held.
+        _held, held_detail = build_structure_exit_orders(legs)
+        self.assertEqual(len(held_detail["withheld_hedges"]), 2)
+        orders, detail = build_structure_exit_orders(legs, no_open_shorts=True)
+        self.assertEqual([(o["tradingsymbol"], o["transaction_type"], o["quantity"]) for o in orders], [
+            ("NIFTY26DEC26000CE", "SELL", 65), ("NIFTY26DEC25400PE", "SELL", 65),
+        ])
+        self.assertEqual(detail["withheld_hedges"], [])
+
     def test_shorts_precede_hedges(self):
         """When a call produces both a close and a release, the close is first."""
         legs = [

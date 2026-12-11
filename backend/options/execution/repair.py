@@ -28,7 +28,7 @@ import json
 from dataclasses import replace
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
-from .lifecycle import mark_cleanup_required, mark_closed, mark_exit_previewed, mark_exiting
+from .lifecycle import mark_cleanup_required, mark_closed, mark_exit_previewed, mark_exiting, transition_to
 from .models import OptionRunState, OptionRunStatus
 from .plan_binding import PLAN_EXECUTION_FINISHED, PLAN_EXECUTION_UNKNOWN
 from ..protection.staged_exit import known_run_legs
@@ -53,6 +53,7 @@ REPAIRABLE_RUN_STATUSES = (
 #: statuses BEFORE an entry are deliberately absent: an exit may not precede the
 #: entry it closes.
 OWNER_EXIT_RUN_STATUSES = (
+    OptionRunStatus.ENTERING.value,
     OptionRunStatus.PARTIAL_ENTRY.value,
     OptionRunStatus.CLEANUP_REQUIRED.value,
     OptionRunStatus.ADJUSTING.value,
@@ -334,7 +335,11 @@ def assess_option_run_repair(
         else:
             state = STATE_FLAT
             reason_code = None
-    elif status not in admissible:
+    elif status not in admissible or (
+        status == OptionRunStatus.ENTERING.value
+        and (not owner_exit or not any(open_by_leg.values())
+             or (getattr(run, "metadata", None) or {}).get("execution_environment") != "live")
+    ):
         state = STATE_NOT_REPAIRABLE
         reason_code = REASON_NOT_REPAIRABLE
         reasons = [f"status_{status or 'unknown'}"]
@@ -448,6 +453,8 @@ def _repair_exiting(run: OptionRunState, *, pending_legs: List[str]) -> OptionRu
     for the plan path, the repair path and the owner exit alike.
     """
     working = run
+    if str(working.status) == OptionRunStatus.ENTERING.value:
+        working = transition_to(working, OptionRunStatus.PARTIAL_ENTRY)
     if str(working.status) in (
         OptionRunStatus.PARTIAL_ENTRY.value,
         OptionRunStatus.ADJUSTING.value,

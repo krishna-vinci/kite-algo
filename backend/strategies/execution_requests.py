@@ -1020,6 +1020,12 @@ class ExecutionRequestService:
         steps = list(result.get("steps") or [])
         step_states = [str(step.get("state") or "") for step in steps]
         outcome_state = status or (step_states[0] if step_states else "submitted")
+        not_sent = [step for step in steps if step.get("state") == "rejected"
+                    and (step.get("detail") or {}).get("not_sent") is True]
+        if not_sent and len(not_sent) == sum(state not in ("withheld", "no_op") for state in step_states):
+            detail = not_sent[0]["detail"]
+            return {"status": "refused", "refusal_code": detail.get("refusal_code") or "KITE_WRITE_NOT_SENT",
+                    "outcome_state": "not_sent"}
         if status == "rejected" or (step_states and set(step_states) == {"rejected"}):
             detail = (steps[0].get("detail") or {}) if len(steps) == 1 else {}
             reason = detail.get("refusal_code")

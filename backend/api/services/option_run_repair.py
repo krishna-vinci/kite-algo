@@ -16,10 +16,14 @@ from uuid import uuid4
 from fastapi import HTTPException
 
 from backend.api.services.hosted_strategy_authz import authorize_account_scope
+from backend.options.execution.entry_abort import (
+    ENTRY_STATUSES, EXIT_MARKER, OWNER_EXIT, claim_entry_exit, finish_entry_exit,
+)
 from backend.options.execution.repair import (
     ACTION_OWNER_EXIT,
     STATE_FLAT,
     STATE_RESIDUAL,
+    REASON_STATE_CHANGED,
     TERMINAL_RUN_STATUSES,
     OptionRunRepairRefusal,
     OptionRunRepairService,
@@ -88,22 +92,26 @@ def option_run_repair_scope(
     }
 
 
+def option_run_store(request: Any, session_factory: Any) -> Any:
+    from backend.options.execution.durable_store import DurableOptionRunStore
+
+    return (getattr(_app_state(request), "option_run_store", None)
+            or DurableOptionRunStore(session_factory=session_factory))
+
+
 def build_option_run_repair_service(request: Any, session_factory: Any) -> OptionRunRepairService:
     """The repair service over the SAME durable store and staged-exit engine.
 
     No second engine: the assessment reads the run's own confirmed fills through
     ``StagedStructureExit``, and a residual close is submitted through it too.
     """
-    from backend.options.execution.durable_store import DurableOptionRunStore
     from backend.options.execution.repair import option_adjust_owner_reader
     from backend.options.execution.repair import (
         option_run_ledger_consistency_reader,
     )
     from backend.options.protection.staged_exit import StagedStructureExit
 
-    run_store = getattr(_app_state(request), "option_run_store", None)
-    if run_store is None:
-        run_store = DurableOptionRunStore(session_factory=session_factory)
+    run_store = option_run_store(request, session_factory)
     staged = StagedStructureExit(session_factory=session_factory, run_store=run_store)
     # The owner reader is what lets an ``adjusting`` run be classified: it is the
     # SAME shared rule the adjust gate asks, so the repair path cannot disagree
@@ -555,17 +563,13 @@ async def submit_owner_exit_stage(
     durably before the send, and never re-sends an unresolved one. The action
     contributes only the boundary and the attribution the stage carries.
     """
-    from backend.options.execution.durable_store import DurableOptionRunStore
     from backend.options.protection.staged_exit import StagedStructureExit
 
     metadata = dict(getattr(run, "metadata", None) or {})
     attribution_run_id = owner_exit_attribution_run_id(session_factory, run)
-    run_store = getattr(_app_state(request), "option_run_store", None)
-    if run_store is None:
-        run_store = DurableOptionRunStore(session_factory=session_factory)
     staged = StagedStructureExit(
         session_factory=session_factory,
-        run_store=run_store,
+        run_store=option_run_store(request, session_factory),
         place_orders=boundary,
     )
     protection = dict(getattr(run, "protection", None) or {})
@@ -629,6 +633,7 @@ async def run_owner_exit(
     observed = service.assessment(option_run_id, owner_exit=True)
     owner_exit_gates(observed)
     pinned_digest = str(evidence_digest or observed.get("evidence_digest") or "")
+    observed_run = service.run(option_run_id)
     next_run, assessment = service.plan(
         option_run_id=option_run_id,
         action=ACTION_OWNER_EXIT,
@@ -646,6 +651,21 @@ async def run_owner_exit(
         # Already past the exit: report it complete, do not write the same
         # terminal status again.
         committed = next_run
+    elif scope["execution_environment"] == "live" and observed_status in ENTRY_STATUSES and (
+        observed_status == "entering" or state == STATE_RESIDUAL
+    ):
+        import asyncio
+
+        committed = await asyncio.to_thread(
+            claim_entry_exit, session_factory, option_run_store(request, session_factory),
+            observed_run, reason=OWNER_EXIT,
+        )
+        if committed is None:
+            raise OptionRunRepairRefusal(
+                REASON_STATE_CHANGED,
+                {"option_run_id": option_run_id, "observed_status": observed_status,
+                 "message": "Entry orders are still settling or the run moved. Re-inspect the run."},
+            )
     else:
         committed = service.commit(next_run, allowed_from=observed_status)
     action_id = str(uuid4())
@@ -654,6 +674,8 @@ async def run_owner_exit(
         submission = await submit_owner_exit_stage(
             request, session_factory, run=committed, scope=scope, boundary=boundary
         )
+        if submission.get("complete") and committed.metadata.get(EXIT_MARKER):
+            finish_entry_exit(session_factory, option_run_store(request, session_factory), option_run_id)
     refusal = None if state == STATE_FLAT else owner_exit_submission_refusal(submission)
     if state == STATE_FLAT:
         status = "complete"
