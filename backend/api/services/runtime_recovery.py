@@ -166,6 +166,10 @@ async def evaluate_worker_run_settlement_status(
     }
 
 
+# A stage already claimed or sent must be resolved by the staged exit itself, never re-sent by a raw close.
+_STAGE_IN_FLIGHT_REASONS = {"stage_send_unknown", "stage_claimed_by_other", "stage_not_sent"}
+
+
 class WorkerRuntimeRecoveryService:
     def __init__(
         self,
@@ -179,6 +183,7 @@ class WorkerRuntimeRecoveryService:
         active_basket_loader: Optional[Callable[[str], bool]] = None,
         live_exit_retry: Optional[Callable[[Dict[str, Any]], Awaitable[Dict[str, Any]]]] = None,
         structure_exit_submitter: Optional[Callable[[Dict[str, Any]], Awaitable[Optional[Dict[str, Any]]]]] = None,
+        notify_option_run: Optional[Callable[..., Awaitable[Any]]] = None,
     ) -> None:
         self.repo = repo
         self.now_fn = now_fn
@@ -189,6 +194,25 @@ class WorkerRuntimeRecoveryService:
         self.active_basket_loader = active_basket_loader
         self.live_exit_retry = live_exit_retry
         self.structure_exit_submitter = structure_exit_submitter
+        self.notify_option_run = notify_option_run
+
+    async def _alert_structure_fallback(self, run: Dict[str, Any], *, reason: str, error: Optional[str]) -> None:
+        if self.notify_option_run is None:
+            return
+        strategy_run_id = str(run.get("strategy_run_id") or "")
+        try:
+            await self.notify_option_run(
+                run=run,
+                text=(
+                    f"Option structure {strategy_run_id} went stale and its staged exit could not start "
+                    f"({reason}{': ' + error if error else ''}). Its positions were closed directly, short legs "
+                    "first. Check the book."
+                ),
+                subject="Option stale exit used the fallback",
+                idempotency_key=f"stale-structure-fallback:{strategy_run_id}",
+            )
+        except Exception:  # noqa: BLE001 - notification failure never blocks recovery
+            pass
 
     async def recover_stale_runs_once(self) -> Dict[str, int]:
         rows = await self.repo.list_stale_recovery_runs()
@@ -231,11 +255,25 @@ class WorkerRuntimeRecoveryService:
                 if mode == "paper":
                     # An open option structure exits through the staged structure exit
                     # (shorts first), never as a raw close of every position.
-                    structure = (
-                        await self.structure_exit_submitter(run)
-                        if self.structure_exit_submitter is not None
-                        else None
-                    )
+                    structure_error = None
+                    try:
+                        structure = (
+                            await self.structure_exit_submitter(run)
+                            if self.structure_exit_submitter is not None
+                            else None
+                        )
+                    except Exception as exc:  # noqa: BLE001 - an unstartable staged exit falls back below
+                        structure = {"submitted": False, "complete": False, "reason": "structure_exit_error"}
+                        structure_error = str(exc)
+                    if (
+                        structure is not None
+                        and not structure.get("submitted")
+                        and str(structure.get("reason") or "") not in _STAGE_IN_FLIGHT_REASONS
+                    ):
+                        # The staged exit could not start. Close the book anyway, shorts first
+                        # (paper_exit_submitter orders them), and tell the owner.
+                        await self._alert_structure_fallback(run, reason=str(structure.get("reason") or "no_stage"), error=structure_error)
+                        structure = None
                     if structure is not None:
                         if structure.get("submitted") and structure.get("complete"):
                             await self.repo.update_run_status(
@@ -427,17 +465,24 @@ def build_worker_runtime_recovery_service(app: Any, *, stale_action_seconds: int
         strategy_run_id = str(run.get("strategy_run_id") or "")
         owners = await repo.list_protection_owners()
         owner = next((row for row in owners if str(row.get("strategy_run_id") or "") == strategy_run_id), None)
-        if owner is None:
-            return None
-        return await submit_worker_protection_structure_exit(
+        # Without a protection owner the option run is still found through its creation binding.
+        result = await submit_worker_protection_structure_exit(
             request,
-            dict(owner),
+            dict(owner) if owner is not None else dict(run),
             {
                 "status": "triggered",
                 "triggered_rule": "worker_stale",
                 "exit_idempotency_key": f"worker-stale:{strategy_run_id}",
             },
         )
+        if result.get("reason") == "no_bound_option_run":
+            return None  # not an option strategy
+        return result
+
+    async def _notify_option_run(**kwargs: Any) -> Any:
+        from backend.app.background import _notify_option_run_owner
+
+        return await _notify_option_run_owner(request, **kwargs)
 
     async def _live_flatness_loader(run: Dict[str, Any]) -> Dict[str, Any]:
         return await load_live_run_flatness(request, run)
@@ -462,4 +507,5 @@ def build_worker_runtime_recovery_service(app: Any, *, stale_action_seconds: int
         active_basket_loader=basket_execution_store.has_active_basket_execution,
         live_exit_retry=_live_exit_retry,
         structure_exit_submitter=_structure_exit_submitter,
+        notify_option_run=_notify_option_run,
     )

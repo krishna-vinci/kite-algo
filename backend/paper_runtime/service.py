@@ -767,7 +767,11 @@ class PaperTradingService:
                     "product": legacy_position.product,
                     "net_quantity": int(legacy_position.net_quantity),
                 }
-        linked_positions = [position for position in exit_position_map.values() if _to_int(position.get("net_quantity")) != 0]
+        # Short legs first: buy back the shorts before the long hedges are sold.
+        linked_positions = sorted(
+            (position for position in exit_position_map.values() if _to_int(position.get("net_quantity")) != 0),
+            key=lambda position: _to_int(position.get("net_quantity")) > 0,
+        )
         if not linked_positions:
             return {"mode": "paper", "status": "noop", "strategy_id": normalized_strategy_id, "results": [], "message": "No open paper positions found for strategy"}
 

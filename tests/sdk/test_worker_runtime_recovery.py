@@ -122,6 +122,67 @@ def test_stale_paper_run_with_an_open_option_structure_uses_the_staged_exit():
     assert repo.updated_statuses[-1] == ("run-paper", "closed")
 
 
+def test_stale_paper_option_run_falls_back_to_a_direct_exit_and_alerts_when_the_stage_cannot_start():
+    repo = FakeRecoveryRepo(
+        run={
+            "strategy_run_id": "run-paper",
+            "execution_mode": "paper",
+            "status": "open",
+            "worker_session_nonce": "nonce-1",
+            "worker_session_claimed_at": dt("2026-05-06T09:00:00Z"),
+            "last_heartbeat_at": dt("2026-05-06T09:01:00Z"),
+            "runtime_state": {},
+        }
+    )
+    paper_exit = AsyncMock(return_value={"status": "closed"})
+    structure = AsyncMock(return_value={"submitted": False, "complete": False, "reason": "no_order_boundary"})
+    notify = AsyncMock()
+    service = WorkerRuntimeRecoveryService(
+        repo=repo,
+        now_fn=lambda: dt("2026-05-06T09:10:00Z"),
+        stale_action_seconds=180,
+        claimed_without_heartbeat_seconds=120,
+        paper_exit_submitter=paper_exit,
+        live_flatness_loader=AsyncMock(),
+        structure_exit_submitter=structure,
+        notify_option_run=notify,
+    )
+
+    result = asyncio.run(service.recover_stale_runs_once())
+
+    assert result["closed"] == 1
+    paper_exit.assert_called_once()
+    notify.assert_called_once()
+
+
+def test_stale_paper_option_run_with_a_stage_in_flight_is_not_closed_directly():
+    repo = FakeRecoveryRepo(
+        run={
+            "strategy_run_id": "run-paper",
+            "execution_mode": "paper",
+            "status": "open",
+            "worker_session_nonce": "nonce-1",
+            "worker_session_claimed_at": dt("2026-05-06T09:00:00Z"),
+            "last_heartbeat_at": dt("2026-05-06T09:01:00Z"),
+            "runtime_state": {},
+        }
+    )
+    paper_exit = AsyncMock()
+    service = WorkerRuntimeRecoveryService(
+        repo=repo,
+        now_fn=lambda: dt("2026-05-06T09:10:00Z"),
+        stale_action_seconds=180,
+        claimed_without_heartbeat_seconds=120,
+        paper_exit_submitter=paper_exit,
+        live_flatness_loader=AsyncMock(),
+        structure_exit_submitter=AsyncMock(return_value={"submitted": False, "reason": "stage_send_unknown"}),
+    )
+
+    asyncio.run(service.recover_stale_runs_once())
+
+    paper_exit.assert_not_called()
+
+
 def test_exiting_live_run_closes_when_flatness_is_proven():
     repo = FakeRecoveryRepo(
         run={
