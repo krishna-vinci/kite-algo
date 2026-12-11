@@ -1481,9 +1481,11 @@ def _to_execution_leg(leg: Mapping[str, Any], *, plan_id: str, index: int) -> di
     # alone, so a multi-unit structure's run legs describe what they hold.
     lot_size = int(leg.get("lot_size") or 0)
     lots = abs(int(quantity or 0)) // lot_size if lot_size > 0 else leg.get("ratio")
+    token = leg.get("broker_token")
     return {
         "leg_id": f"{plan_id}:{index}",
         "tradingsymbol": str(leg.get("broker_symbol") or leg.get("tradingsymbol") or ""),
+        "instrument_token": token if type(token) is int and token > 0 else None,
         "transaction_type": str(leg.get("side") or "BUY").upper(),
         "quantity": abs(int(quantity or 0)),
         "exchange": str(leg.get("broker_exchange") or leg.get("exchange") or "NFO"),

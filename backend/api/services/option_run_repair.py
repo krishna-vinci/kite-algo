@@ -460,6 +460,7 @@ def live_owner_exit_reduction_boundary(executor, *, strategy_id: str, actor: str
     """Submit each server-derived stage leg through the durable reduction ledger."""
     import asyncio
 
+    from backend.execution.reduction.metadata import MetadataMissing
     from backend.execution.reduction.models import ReductionAuthority, ReductionTarget
     from backend.execution.reduction.option_stage import OWNER_OPTION_REDUCTION, authority_id, outcome
 
@@ -473,12 +474,16 @@ def live_owner_exit_reduction_boundary(executor, *, strategy_id: str, actor: str
                 continue
             token = leg.get("instrument_token")
             if type(token) is not int or token <= 0:
-                answers.append({
-                    "index": index, "state": "not_sent", "error": "INSTRUMENT_METADATA_MISSING",
-                    "reduction_status": "blocked", "quantity_left": leg["quantity"],
-                })
-                short_blocked |= leg["transaction_type"] == "BUY"
-                continue
+                try:
+                    instrument = await executor.metadata.resolve_by_symbol(leg["exchange"], leg["tradingsymbol"])
+                except MetadataMissing:
+                    answers.append({
+                        "index": index, "state": "not_sent", "error": "INSTRUMENT_METADATA_MISSING",
+                        "reduction_status": "blocked", "quantity_left": leg["quantity"],
+                    })
+                    short_blocked |= leg["transaction_type"] == "BUY"
+                    continue
+                token = instrument.token
             identity = authority_id(idempotency_key, index)
             target = ReductionTarget(account_id, leg["exchange"], leg["tradingsymbol"], token, leg["product"],
                                      leg["quantity"], strategy_id, worker_run_id, leg["transaction_type"])

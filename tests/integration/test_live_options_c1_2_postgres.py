@@ -125,7 +125,7 @@ def _option_run(factory, plan_id: str) -> dict:
         row = session.execute(
             text(
                 """
-                SELECT r.strategy_run_id, r.status, r.metadata, r.trades
+                SELECT r.strategy_run_id, r.status, r.legs, r.metadata, r.trades
                 FROM public.strategy_plan_option_runs b
                 JOIN public.option_run_states r ON r.strategy_run_id = b.option_run_id
                 WHERE b.plan_id = :plan_id
@@ -136,6 +136,7 @@ def _option_run(factory, plan_id: str) -> dict:
     return {
         "id": str(row["strategy_run_id"]),
         "status": str(row["status"]),
+        "legs": row["legs"] if isinstance(row["legs"], list) else json.loads(row["legs"]),
         "metadata": (
             row["metadata"]
             if isinstance(row["metadata"], dict)
@@ -726,7 +727,12 @@ async def test_live_options_resize_roll_and_protective_exit_end_to_end(
     )
     lane_plan_ids = [entry_plan["plan_id"]]
     try:
-        run_id = _option_run(pg["factory"], entry_plan["plan_id"])["id"]
+        entry = _option_run(pg["factory"], entry_plan["plan_id"])
+        run_id = entry["id"]
+        assert {leg["tradingsymbol"]: leg["instrument_token"] for leg in entry["legs"]} == {
+            OPT_SHORT: OPT_SHORT_TOKEN, OPT_HEDGE: OPT_HEDGE_TOKEN,
+        }
+        assert all(type(leg["instrument_token"]) is int for leg in entry["legs"])
         assert _owner_row_count(pg["factory"], run_id) == 1
 
         async def lane_fill(order_no, trade_id, quantity, side, symbol, token):
@@ -821,6 +827,10 @@ async def test_live_options_resize_roll_and_protective_exit_end_to_end(
         assert counts["filled"] == 1, counts
         rolled = _option_run(pg["factory"], entry_plan["plan_id"])
         assert rolled["status"] == "entered", rolled
+        assert {leg["tradingsymbol"]: leg["instrument_token"] for leg in rolled["legs"]} == {
+            "NIFTY30NOV25000CE": 900003, "NIFTY30NOV30000CE": 900004,
+        }
+        assert all(type(leg["instrument_token"]) is int for leg in rolled["legs"])
         assert int(rolled["metadata"]["structure_generation"]) == 3, rolled["metadata"]
         rolled_owner = _owner_row(pg["factory"], run_id)
         assert _owner_row_count(pg["factory"], run_id) == 1

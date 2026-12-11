@@ -1177,6 +1177,7 @@ class StagedStructureExit:
             order = dict(order or {})
             symbol = str(order.get("tradingsymbol") or "")
             run_leg = dict(run_legs.get(symbol) or {})
+            token = run_leg.get("instrument_token")
             legs.append(
                 {
                     "index": index,
@@ -1193,7 +1194,7 @@ class StagedStructureExit:
                     ),
                     # The expectations a later ingestion read is checked against:
                     # a fill that disagrees with these is NOT this run's evidence.
-                    "instrument_token": run_leg.get("instrument_token"),
+                    "instrument_token": token if type(token) is int and token > 0 else None,
                     "exchange": str(order.get("exchange") or options_exchange_for_symbol(symbol)),
                     "product": str(order.get("product") or ""),
                     "variety": str(order.get("variety") or "regular"),

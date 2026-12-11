@@ -335,9 +335,12 @@ class LiveLaneLedger:
                 (dict(leg) for leg in old_legs if str(leg.get("leg_id") or "") == leg_id),
                 None,
             )
+            token = option.get("broker_token")
+            token = token if type(token) is int and token > 0 else None
             leg = existing or {
                 "leg_id": leg_id,
                 "tradingsymbol": str(getattr(spec, "tradingsymbol") or ""),
+                "instrument_token": token,
                 "exchange": str(getattr(spec, "exchange") or ""),
                 "product": str(getattr(spec, "product") or ""),
                 "lot_size": int(getattr(spec, "lot_size") or 1),
@@ -348,6 +351,8 @@ class LiveLaneLedger:
                     "structure_id": str(option.get("structure_id") or ""),
                 },
             }
+            if leg.get("instrument_token") is None and token is not None:
+                leg["instrument_token"] = token
             leg.update(
                 {
                     "quantity": abs(target),

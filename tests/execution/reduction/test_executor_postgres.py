@@ -1838,9 +1838,40 @@ async def test_account_close_responds_after_persistence_and_times_out_only_the_w
     assert rows["HEDGE"]["state"] == rows["ITC"]["state"] == "blocked"
 
 
+OPTION_EXIT_SHORT, OPTION_EXIT_HEDGE = "NIFTY26DEC25000PE", "NIFTY26DEC24500PE"
+
+
+@pytest.fixture(scope="module")
+def owner_exit_catalog(factory):
+    from backend.broker_api.instruments.catalog import InstrumentCatalog
+
+    generation = str(uuid4())
+    with factory.begin() as db:
+        db.execute(text("""
+            INSERT INTO instrument_catalog_generations (id, status, published_at, accepted_exchanges)
+            VALUES (:generation, 'published', NOW(), ARRAY['NFO'])
+        """), {"generation": generation})
+        for symbol, token in ((OPTION_EXIT_SHORT, 11), (OPTION_EXIT_HEDGE, 12)):
+            params = {"generation": generation, "symbol": symbol, "key": f"NFO:{symbol}", "token": token}
+            instrument = db.execute(text("""
+                INSERT INTO instrument_catalog_records
+                    (identity_key, public_key, exchange, tradingsymbol, name, instrument_type,
+                     lot_size, current_generation_id)
+                VALUES (:key, :key, 'NFO', :symbol, 'NIFTY', 'PE', 1, :generation)
+                RETURNING instrument_id
+            """), params).scalar_one()
+            db.execute(text("""
+                INSERT INTO instrument_broker_mappings
+                    (instrument_id, broker, broker_exchange, broker_symbol,
+                     broker_token, valid_from_generation, is_current)
+                VALUES (:instrument, 'kite', 'NFO', :symbol, :token, :generation, TRUE)
+            """), {**params, "instrument": instrument})
+    return InstrumentCatalog(factory)
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", ["closed", "exhausted", "uncertain"])
-async def test_owner_option_executor_accounts_physical_children_before_any_hedge(context, monkeypatch, scenario):
+@pytest.mark.parametrize("scenario", ["closed", "exhausted", "uncertain", "legacy", "invalid", "missing"])
+async def test_owner_option_executor_accounts_physical_children_before_any_hedge(context, monkeypatch, request, scenario):
     from backend.api.services.option_run_repair import live_owner_exit_reduction_boundary
     from backend.options.execution.models import OptionRunState
     from backend.options.protection.staged_exit import StagedStructureExit
@@ -1848,7 +1879,9 @@ async def test_owner_option_executor_accounts_physical_children_before_any_hedge
     exhausted = scenario == "exhausted"
     hidden = False
     target, _, _ = attributed_context(context, monkeypatch)
-    short, hedge = "NIFTY26DEC25000PE", "NIFTY26DEC24500PE"
+    # The missing case has a nearby strike in the published catalog.
+    short = "NIFTY26DEC25050PE" if scenario == "missing" else OPTION_EXIT_SHORT
+    hedge = OPTION_EXIT_HEDGE
     net = multi_position_kite(context, monkeypatch, [
         ("NFO", short, "NRML", -4, "PE", "NIFTY"),
         ("NFO", hedge, "NRML", 2, "PE", "NIFTY"),
@@ -1883,6 +1916,10 @@ async def test_owner_option_executor_accounts_physical_children_before_any_hedge
                  instrument_token=net["NFO", symbol, "NRML"]["instrument_token"],
                  transaction_type=side, quantity=qty)
             for symbol, side, qty in ((short, "SELL", 4), (hedge, "BUY", 2))]
+    if scenario in {"legacy", "invalid", "missing"}:
+        executor.metadata.catalog = request.getfixturevalue("owner_exit_catalog")
+        legs[0]["instrument_token"] = 0 if scenario == "invalid" else None
+        legs[1]["instrument_token"] = "invalid" if scenario == "invalid" else None
     run = OptionRunState(strategy_run_id="opt_owner", strategy_name="spread", product="NRML", status="exiting",
                          legs=legs, trades=[dict(leg) for leg in legs])
 
@@ -1908,6 +1945,15 @@ async def test_owner_option_executor_accounts_physical_children_before_any_hedge
     monkeypatch.setattr(staged, "resolve_run_for_worker_run", lambda **_: (run, {}))
     worker = {"strategy_run_id": target.run_id, "account_scope": ACCOUNT}
     submitted = await staged.submit(worker_run=worker, trigger={"status": "triggered"})
+    if scenario == "missing":
+        assert submitted["submitted"] is False
+        outcome = submitted["leg_outcomes"][0]
+        assert (outcome["state"], outcome["reduction_status"], outcome["error"]) == (
+            "not_sent", "blocked", "INSTRUMENT_METADATA_MISSING",
+        )
+        assert not context.kite.sent
+        return
+    assert context.kite.sent
     assert all(order["tradingsymbol"] == short for order in context.kite.sent)
     if scenario == "uncertain":
         assert submitted["reason"] == "stage_send_unknown"

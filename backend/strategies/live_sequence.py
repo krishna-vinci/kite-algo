@@ -980,6 +980,11 @@ def build_option_steps(ctx: LaneContext) -> List[StepSpec]:
                         "phase": phase,
                         "option_run_id": run_id,
                         "run_leg_id": str(leg.get("_run_leg_id") or ""),
+                        "broker_token": (
+                            leg.get("broker_token")
+                            if type(leg.get("broker_token")) is int and leg.get("broker_token") > 0
+                            else None
+                        ),
                         "structure_id": str(leg.get("structure_id") or ""),
                         "structure_digest": str(leg.get("structure_digest") or ""),
                         "expiry": str(leg.get("expiry") or ""),

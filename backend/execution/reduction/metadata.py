@@ -45,12 +45,15 @@ class InstrumentMetadataResolver:
 
     def _catalog(self, token, exchange, symbol, day):
         try:
-            row = self.catalog.resolve_broker_token(token)
+            row = (self.catalog.resolve_public_key(f"{exchange}:{symbol}") if token is None
+                   else self.catalog.resolve_broker_token(token))
             retained = _validated(row.broker_token, row.exchange, row.tradingsymbol, row.lot_size,
                                   row.instrument_type, row.name)
         except Exception:
             return None, False
-        if retained is None or (retained.token, retained.exchange, retained.symbol) != (token, exchange, symbol):
+        if retained is None or (retained.exchange, retained.symbol) != (exchange, symbol):
+            return None, False
+        if token is not None and retained.token != token:
             return None, False
         try:
             health = self.catalog.health()
@@ -103,6 +106,16 @@ class InstrumentMetadataResolver:
     async def warm(self, kite):
         day = self.clock().astimezone(IST).date()
         await asyncio.gather(*(self._snapshot(kite, exchange, day) for exchange in SUPPORTED_EXCHANGES))
+
+    async def resolve_by_symbol(self, exchange, symbol):
+        """Recover a missing token from today's exact published coordinate."""
+        if exchange not in SUPPORTED_EXCHANGES or not symbol:
+            raise MetadataMissing
+        day = self.clock().astimezone(IST).date()
+        item, current = await asyncio.to_thread(self._catalog, None, exchange, symbol, day)
+        if not current:
+            raise MetadataMissing
+        return item
 
     async def resolve(self, kite, token, exchange, symbol):
         if exchange not in SUPPORTED_EXCHANGES or type(token) is not int or token <= 0:
