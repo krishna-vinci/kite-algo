@@ -50,6 +50,23 @@ from backend.broker_api.market.daily_candle_finalization import schedule_daily_c
 logger = logging.getLogger(__name__)
 market_data_runtime: MarketDataRuntime | None = None
 
+
+def live_option_chain_reader(app: FastAPI):
+    """The current option chain read a live option send is checked against."""
+
+    def _read(plan: dict) -> dict:
+        from backend.options.api.market_router import get_options_session_manager
+        from backend.options.market.service import OptionsMarketService
+
+        resolved = plan.get("resolved_plan") or {}
+        manager = get_options_session_manager(app)
+        return OptionsMarketService(manager).get_chain(
+            str(resolved.get("underlying") or ""),
+            str(resolved.get("expiry") or ""),
+        )
+
+    return _read
+
 def run_schema_migrations() -> None:
     conn = None
     try:
@@ -114,9 +131,12 @@ async def start_live_outcome_consumer(app: FastAPI) -> Optional[asyncio.Task]:
         factory = getattr(app.state, "strategies_session_factory", None)
         if factory is None:
             factory = SessionLocal
+        # The releaser sends the withheld option shorts, so it needs the same
+        # current-chain read as the execute route or every release fails closed.
         releaser = LivePlanExecutor(
             session_factory=factory,
             authorization=ExecutionRequestService(factory),
+            option_chain_reader=live_option_chain_reader(app),
         )
         consumer = LiveOutcomeConsumer(
             sequence_releaser=releaser.release_sequence,
@@ -176,21 +196,10 @@ def ensure_governed_execution_state(app: FastAPI) -> None:
     factory = getattr(app.state, "strategies_session_factory", None) or SessionLocal
 
     def _live_executor() -> Any:
-        def _option_chain_reader(plan: dict) -> dict:
-            from backend.options.api.market_router import get_options_session_manager
-            from backend.options.market.service import OptionsMarketService
-
-            resolved = plan.get("resolved_plan") or {}
-            manager = get_options_session_manager(app)
-            return OptionsMarketService(manager).get_chain(
-                str(resolved.get("underlying") or ""),
-                str(resolved.get("expiry") or ""),
-            )
-
         return LivePlanExecutor(
             session_factory=factory,
             authorization=ExecutionRequestService(factory),
-            option_chain_reader=_option_chain_reader,
+            option_chain_reader=live_option_chain_reader(app),
         )
 
     def _paper_executor() -> Any:
