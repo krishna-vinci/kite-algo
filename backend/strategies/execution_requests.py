@@ -248,6 +248,7 @@ class ExecutionRequestService:
             "decision_actor": row.decision_actor,
             "decision_at": row.decision_at,
             "decision_evidence": dict(row.decision_evidence or {}),
+            "margin": (row.decision_evidence or {}).get("margin"),
             # PostgreSQL stores these two as uuid (the model says Text), so the
             # driver hands back UUID objects; the API contract is a string.
             "approval_id": str(row.approval_id) if row.approval_id is not None else None,
@@ -379,6 +380,7 @@ class ExecutionRequestService:
                 "summary": _plan_summary(plan_kind, logical_plan, resolved_plan),
                 "created_at": row.created_at,
                 "expires_at": valid_until,
+                "margin": (row.decision_evidence or {}).get("margin"),
             }
             for row, strategy_name, plan_kind, logical_plan, resolved_plan, valid_until in rows
         ]
@@ -589,6 +591,12 @@ class ExecutionRequestService:
                         }
                     )
 
+            if environment == "live" and decision["status"] in ("awaiting_approval", "queued"):
+                from backend.options.execution.plan_binding import is_option_entry_plan
+
+                if is_option_entry_plan(plan):
+                    decision["decision_evidence"]["margin"] = self._option_margin_preview(account_id, plan)
+
             row = HostedExecutionRequest(
                 request_id=request_id,
                 owner_id=owner_id,
@@ -699,6 +707,44 @@ class ExecutionRequestService:
 
     # -- owner decisions ----------------------------------------------------
 
+    def _option_margin_preview(self, account_scope: str, plan: Mapping[str, Any]) -> Dict[str, Any]:
+        from backend.options.execution.basket_margin import basket_margin, finite_amount
+        from backend.strategies.plan_pipeline import _live_kite_for_account, _option_margin_items
+
+        try:
+            kite = _live_kite_for_account(account_scope, self.session_factory)
+            if getattr(kite, "account_scope", account_scope) != account_scope:
+                return self._unavailable_option_margin("KITE_MARGIN_SCOPE_MISMATCH")
+            legs = plan["resolved_plan"].get("legs") or []
+            items = _option_margin_items(kite, account_scope, legs)
+            if not items or len(items) != len(legs):
+                return self._unavailable_option_margin("KITE_MARGIN_LEGS_UNAVAILABLE")
+            required, final = basket_margin(
+                kite, [item.model_dump() for item in items], consider_positions=True,
+            )
+        except Exception:
+            return self._unavailable_option_margin("KITE_MARGIN_UNAVAILABLE")
+        try:
+            equity = kite.margins().get("equity") or {}
+            available = finite_amount((equity.get("available") or {}).get("live_balance"))
+            if available is None:
+                available = finite_amount(equity.get("net"))
+        except Exception:
+            available = None
+        if available is None:
+            return self._unavailable_option_margin("KITE_FUNDS_UNAVAILABLE")
+        return {
+            "required_inr": float(required),
+            "final_inr": float(final),
+            "available_inr": float(available),
+            "checked_at": self._clock().isoformat(),
+            "source": "kite_basket",
+            "error": None,
+        }
+
+    def _unavailable_option_margin(self, error: str) -> Dict[str, Any]:
+        return {"checked_at": self._clock().isoformat(), "source": "unavailable", "error": error}
+
     def approve(
         self,
         request_id: str,
@@ -779,6 +825,7 @@ class ExecutionRequestService:
             row.decision_actor = str(actor)
             row.decision_at = moment
             row.decision_evidence = {
+                **(row.decision_evidence or {}),
                 "authorization_mode": str(row.authorization_mode),
                 "approved_by": str(actor),
                 "plan_id": str(row.plan_id),

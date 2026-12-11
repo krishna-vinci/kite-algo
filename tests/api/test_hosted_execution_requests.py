@@ -3308,3 +3308,43 @@ def test_view_stringifies_postgres_uuid_ids_for_the_response_schema():
     assert view["approval_id"] == str(approval)
     assert view["reservation_id"] == str(reservation)
     ExecutionRequestRow(**view)
+
+
+@pytest.mark.parametrize("kite_up", [True, False])
+def test_live_option_entry_margin_preview_reads_the_kite_basket(monkeypatch, kite_up):
+    """The owner sees Kite's own margin for the exact entry legs before approving."""
+    from types import SimpleNamespace
+
+    from backend.strategies.execution_requests import ExecutionRequestService
+
+    class _Kite:
+        account_scope = "kite:TEST"
+
+        def basket_order_margins(self, orders, consider_positions, mode):
+            if not kite_up:
+                raise RuntimeError("Kite is down")
+            assert consider_positions is True and mode == "compact"
+            assert [order["transaction_type"] for order in orders] == ["BUY", "SELL"]
+            return {"initial": {"total": 70036.0}, "final": {"total": 70036.0}}
+
+        def margins(self):
+            return {"equity": {"available": {"live_balance": 246155.35}, "net": 246155.35}}
+
+    item = SimpleNamespace(model_dump=lambda: {"transaction_type": "SELL"})
+    hedge = SimpleNamespace(model_dump=lambda: {"transaction_type": "BUY"})
+    monkeypatch.setattr("backend.strategies.plan_pipeline._live_kite_for_account", lambda *_a, **_k: _Kite())
+    monkeypatch.setattr("backend.strategies.plan_pipeline._option_margin_items", lambda *_a: [item, hedge])
+    moment = datetime(2026, 12, 11, 6, 40, tzinfo=timezone.utc)
+    service = ExecutionRequestService(lambda: None, clock=lambda: moment)
+
+    margin = service._option_margin_preview("kite:TEST", {"resolved_plan": {"legs": [{}, {}]}})
+
+    if kite_up:
+        assert margin == {
+            "required_inr": 70036.0, "final_inr": 70036.0, "available_inr": 246155.35,
+            "checked_at": moment.isoformat(), "source": "kite_basket", "error": None,
+        }
+    else:
+        # Never a made-up number: the owner is told the margin is unknown.
+        assert margin == {"checked_at": moment.isoformat(), "source": "unavailable",
+                          "error": "KITE_MARGIN_UNAVAILABLE"}

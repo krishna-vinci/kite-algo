@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from backend.api.schemas.execution_requests import OptionRequestMargin
 from backend.platform.options_settings import AVAILABLE_OPTION_UNDERLYINGS
 
 
@@ -263,6 +264,7 @@ class PendingApprovalRow(BaseModel):
     #: When the linked reservation lapses. ``None`` while no reservation exists,
     #: because unknown is reported as unknown.
     expires_at: Optional[datetime] = None
+    margin: Optional[OptionRequestMargin] = None
 
 
 class PendingApprovalsResponse(BaseModel):

@@ -13,9 +13,9 @@ import { Button } from "@/components/ui/button";
 import { hostedKeys } from "@/features/strategies/hooks/keys";
 import { usePendingApprovals } from "@/features/strategies/hooks/use-hosted-strategies-queries";
 import { hostedErrorMessage } from "@/features/strategies/lib/format";
-import { age, dayAndTime } from "@/lib/format";
+import { age, dayAndTime, rupees } from "@/lib/format";
 import { approveExecutionRequest, rejectExecutionRequest } from "@/lib/hosted-strategies/api";
-import type { PendingApprovalItem } from "@/lib/hosted-strategies/types";
+import type { OptionRequestMargin, PendingApprovalItem } from "@/lib/hosted-strategies/types";
 import { ownerKeys, useNow } from "@/lib/owner/queries";
 
 function expiresText(value: string | null, now: Date): string {
@@ -23,6 +23,25 @@ function expiresText(value: string | null, now: Date): string {
   const left = (Date.parse(value) - now.getTime()) / 1000;
   if (Number.isNaN(left)) return "Time limit not known";
   return left <= 0 ? "Too late to approve" : `${age(left)} left to decide`;
+}
+
+/** Kite's own margin for the exact entry legs, read when the trade was asked for. */
+function MarginLine({ margin, id }: { margin: OptionRequestMargin; id: string }) {
+  if (margin.source !== "kite_basket" || margin.required_inr == null) {
+    return (
+      <p data-testid={`margin-${id}`} className="mt-1 text-warn">
+        Kite could not tell us the margin for this trade. Check it in Kite before you approve.
+      </p>
+    );
+  }
+  const short = margin.available_inr != null && margin.required_inr > margin.available_inr;
+  return (
+    <p data-testid={`margin-${id}`} className={short ? "mt-1 text-destructive" : "mt-1 text-muted-foreground"}>
+      Margin needed {rupees(margin.required_inr, 0)}
+      {margin.available_inr != null ? `, you have ${rupees(margin.available_inr, 0)} free` : ""}.
+      {short ? " Not enough margin: Kite will reject this trade." : ""}
+    </p>
+  );
 }
 
 export function ApprovalsInboxPage() {
@@ -76,6 +95,7 @@ export function ApprovalsInboxPage() {
                       <span>Asked {dayAndTime(item.created_at, now)}.</span>
                       <span data-testid={`expires-${item.request_id}`}>{expiresText(item.expires_at, now)}</span>
                     </p>
+                    {item.margin ? <MarginLine margin={item.margin} id={item.request_id} /> : null}
                   </div>
                   <div className="flex gap-2">
                     <Button

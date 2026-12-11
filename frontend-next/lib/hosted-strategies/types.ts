@@ -597,6 +597,15 @@ export type ReservationRow = {
 // P2-UX: cross-strategy approvals inbox
 // ---------------------------------------------------------------------------
 
+export type OptionRequestMargin = {
+  required_inr?: number | null;
+  final_inr?: number | null;
+  available_inr?: number | null;
+  checked_at: string;
+  source: "kite_basket" | "unavailable";
+  error?: string | null;
+};
+
 export type PendingApprovalItem = {
   strategy_id: string;
   strategy_name: string;
@@ -606,6 +615,7 @@ export type PendingApprovalItem = {
   summary: string;
   created_at: string | null;
   expires_at: string | null;
+  margin?: OptionRequestMargin | null;
 };
 
 export type PendingApprovalList = {

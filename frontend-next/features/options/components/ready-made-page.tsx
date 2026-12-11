@@ -190,7 +190,7 @@ function Confirm({
         <Fact label="Most you can lose" className="text-loss">
           {preview.max_loss_inr === null ? "No limit" : rupees(preview.max_loss_inr, 0)}
         </Fact>
-        <Fact label="Margin">Kite works it out when the entry is ready. You see it before you approve.</Fact>
+        <Fact label="Margin">Kite works it out when the entry is ready. With real money you see it on the approval before you approve.</Fact>
       </dl>
       <div className="flex flex-col gap-2 sm:flex-row">
         <Button onClick={onConfirm} disabled={busy} className="sm:flex-1">

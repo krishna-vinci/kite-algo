@@ -13,6 +13,8 @@ from typing import Any, Dict, List, Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from backend.api.schemas.execution_requests import OptionRequestMargin
+
 
 class StrategyCreateKind(str, Enum):
     HOSTED = "hosted"
@@ -805,6 +807,7 @@ class ExecutionRequestRow(BaseModel):
     decision_actor: Optional[str] = None
     decision_at: Optional[datetime] = None
     decision_evidence: Dict[str, Any] = Field(default_factory=dict)
+    margin: Optional[OptionRequestMargin] = None
     approval_id: Optional[str] = None
     reservation_id: Optional[str] = None
     execution_detail: Dict[str, Any] = Field(default_factory=dict)
