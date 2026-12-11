@@ -232,9 +232,9 @@ class DurableOptionRunStore:
         finally:
             session.close()
 
-    def get_run_in_session(self, session: Any, strategy_run_id: str) -> OptionRunState:
+    def get_run_in_session(self, session: Any, strategy_run_id: str, *, for_update: bool = False) -> OptionRunState:
         self._require_id(strategy_run_id)
-        return self._get_run_in_session(session, strategy_run_id)
+        return self._get_run_in_session(session, strategy_run_id, for_update=for_update)
 
     def _get_run_in_session(self, session: Any, strategy_run_id: str, *, for_update: bool = False) -> OptionRunState:
         lock_clause = self._lock_clause(session, for_update=for_update)

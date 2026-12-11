@@ -56,6 +56,7 @@ def build_structure_exit_orders(
     order_variety: str = "regular",
     product_override: str | None = None,
     exit_order_type: str = "MARKET",
+    no_open_shorts: bool = False,
 ) -> tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Close short liabilities first, and release hedges only against proof (D-6).
 
@@ -109,7 +110,10 @@ def build_structure_exit_orders(
         quantity = abs(int(payload.get("quantity") or payload.get("net_quantity") or 0))
         if quantity == 0:
             continue
-        covered = _covered_short_quantity(payload, shorts, short_plan)
+        # The caller proved the run holds no open short (for example an entry
+        # stopped after its hedges filled and before any short was sent): there
+        # is no liability for the long to bound, so it closes in full.
+        covered = quantity if no_open_shorts else _covered_short_quantity(payload, shorts, short_plan)
         if covered <= 0:
             # No short this hedge answers to is proven closed, so the protection
             # stays exactly where it is.

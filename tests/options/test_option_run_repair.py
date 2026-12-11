@@ -951,3 +951,30 @@ def test_the_owner_exit_view_names_the_run_evidence_a_post_must_match():
     )
     service, _store = _exit_service(staged)
     assert owner_exit_view(service, staged.strategy_run_id)["protective_stage_state"] == "sending"
+
+
+def _entering(trades: list, *, environment: str = "live") -> OptionRunState:
+    run = _run("entering", trades=trades)
+    run.metadata = {**run.metadata, "execution_environment": environment}
+    return run
+
+
+def test_a_live_entering_run_with_filled_hedges_admits_the_owner_exit():
+    """Hedges filled, shorts withheld: the owner can always close what was bought."""
+    run = _entering([_trade("leg_hedge", "BUY", 75)])
+    assert assess_option_run_repair(run, _staged_exit())["state"] == STATE_NOT_REPAIRABLE
+
+    assessment = assess_option_run_repair(run, _staged_exit(), owner_exit=True)
+    assert assessment["state"] == STATE_RESIDUAL
+    assert [
+        (order["tradingsymbol"], order["transaction_type"], order["quantity"])
+        for order in assessment["close_plan"]
+    ] == [(HEDGE, "SELL", 75)]
+
+
+@pytest.mark.parametrize("trades,environment", [([], "live"), ([("leg_hedge", "BUY", 75)], "paper")])
+def test_an_entering_run_without_fills_or_outside_live_stays_not_repairable(trades, environment):
+    run = _entering([_trade(*trade) for trade in trades], environment=environment)
+    assessment = assess_option_run_repair(run, _staged_exit(), owner_exit=True)
+    assert assessment["state"] == STATE_NOT_REPAIRABLE
+    assert assessment["reasons"] == ["status_entering"]

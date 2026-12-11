@@ -293,7 +293,7 @@ class LivePlanExecutor:
         except LiveRefusal as exc:
             wrapped = ExecutionRefusal(exc.reason_code, exc.detail)
             self._record_refusal(
-                plan_id=plan_id, actor=actor, exc=wrapped, reservation=reservation
+                plan_id=plan_id, actor=actor, exc=wrapped, reservation=reservation, typed_live_refusal=True,
             )
             raise wrapped from exc
 
@@ -365,7 +365,7 @@ class LivePlanExecutor:
         except LiveRefusal as exc:
             wrapped = ExecutionRefusal(exc.reason_code, exc.detail)
             self._record_refusal(
-                plan_id=plan_id, actor=actor, exc=wrapped, reservation=reservation
+                plan_id=plan_id, actor=actor, exc=wrapped, reservation=reservation, typed_live_refusal=True,
             )
             raise wrapped from exc
 
@@ -444,7 +444,14 @@ class LivePlanExecutor:
         actor: str,
         exc: ExecutionRefusal,
         reservation: Optional[Dict[str, Any]] = None,
+        typed_live_refusal: bool = False,
     ) -> None:
+        if typed_live_refusal:
+            try:
+                if not self.sequence.step_states(plan_id):
+                    exc.detail = {**exc.detail, "outcome_state": "not_sent"}
+            except Exception:
+                logger.exception("Could not verify the submission state for live refusal %s", plan_id)
         self._trail._record_event(
             plan_id,
             step_no=1,
@@ -455,6 +462,14 @@ class LivePlanExecutor:
             at=self._clock(),
         )
         self._release_refused_before_submission(plan_id, reservation)
+        try:
+            from backend.options.execution.entry_abort import close_unsent_entry_runs
+
+            closed = close_unsent_entry_runs(self.session_factory, plan_id)
+            if closed:
+                logger.info("closed unsent option entry runs %s after refusal of plan %s", closed, plan_id)
+        except Exception:
+            logger.exception("Could not close the unsent option entry of refused plan %s", plan_id)
 
     def _release_refused_before_submission(
         self, plan_id: str, reservation: Optional[Dict[str, Any]]

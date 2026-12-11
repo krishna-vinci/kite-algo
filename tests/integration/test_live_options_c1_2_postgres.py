@@ -2532,3 +2532,89 @@ async def test_a_released_reservation_blocks_the_gated_release_by_name(
         assert len(broker_calls) == 2
     finally:
         await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_an_entry_whose_job_died_after_the_hedge_fill_closes_the_hedge_and_never_sends_the_short(
+    pg, live_env, _margin_boundary
+):
+    """11 Dec: a restart fenced the job after the hedges filled; the shorts were stranded.
+
+    Recovery cancels the withheld short (never sends it), moves the run to exiting
+    and plans a hedge-only close.
+    """
+    from datetime import datetime, timezone
+
+    from sqlalchemy import text
+
+    from backend.options.execution.durable_store import DurableOptionRunStore
+    from backend.options.execution.entry_abort import (
+        EXIT_MARKER, OWNER_LOST, claim_entry_exit, interrupted_entry_candidates,
+    )
+    from backend.options.protection.staged_exit import StagedStructureExit
+
+    _seed_catalog(pg["factory"])
+    clock = _clock()
+    broker_calls = []
+
+    class _Broker:
+        async def handle(self, intent, *, context=None):
+            broker_calls.append(intent)
+            return {"result": {"order_id": f"O-{len(broker_calls)}"}}
+
+    app, _executor = _build_app(pg["factory"], _Broker(), clock)
+    client = await _operator_client(app)
+    try:
+        attempt = await _prepare_live_attempt(
+            client, account_scope=live_env["account_scope"], lease_until=clock() + timedelta(hours=12),
+        )
+        _declare_version_risk_policy(
+            pg["factory"], attempt["strategy_id"], {"allowed_structure_families": ["vertical_spread"]},
+        )
+        proposed = await _submit_proposal(
+            client, attempt, _option_payload(phase="entry"), account_scope=live_env["account_scope"],
+        )
+        assert proposed.status_code < 400, proposed.text
+        plan = proposed.json()["plan"]
+        executed, _reservation = await _execute(client, attempt["strategy_id"], plan["plan_id"])
+        assert executed.status_code < 400, executed.text
+        assert len(broker_calls) == 1, executed.text
+        _ingest_fill(
+            pg["factory"], account_id=live_env["account_scope"], run_id=attempt["run_id"],
+            order_id=executed.json()["broker_order_ids"][0], trade_id="TR-LOST-HEDGE",
+            quantity=75, side="BUY", symbol="NIFTY30OCT30000CE", token=900002,
+        )
+        from backend.strategies.live_ingestion import LiveOutcomeConsumer
+
+        await LiveOutcomeConsumer(session_factory=pg["factory"], clock=clock).poll_once()
+        option_run_id = _option_run(pg["factory"], plan["plan_id"])["id"]
+        now = datetime.now(timezone.utc)
+        store = DurableOptionRunStore(session_factory=pg["factory"])
+        run = store.get_run(option_run_id)
+        assert run.status in ("entering", "partial_entry") and run.trades, run
+
+        # The job is alive: nothing happens.
+        with pg["factory"]() as session:
+            assert interrupted_entry_candidates(session, now=now) == []
+        assert claim_entry_exit(pg["factory"], store, run, reason=OWNER_LOST, now=now) is None
+
+        # The restart fenced it: its lease ended minutes ago.
+        with pg["factory"]() as session:
+            session.execute(text("UPDATE public.strategy_jobs SET lease_until = :at WHERE run_id = :run"),
+                            {"at": now - timedelta(minutes=5), "run": attempt["run_id"]})
+            session.commit()
+            assert [row["strategy_run_id"] for row in interrupted_entry_candidates(session, now=now)] == [option_run_id]
+        exiting = claim_entry_exit(pg["factory"], store, store.get_run(option_run_id), reason=OWNER_LOST, now=now)
+        assert exiting is not None and exiting.status == "exiting"
+        assert exiting.metadata[EXIT_MARKER]["reason"] == OWNER_LOST
+        claims = _claims(pg["factory"], plan["plan_id"])
+        short = [claim for claim in claims if claim["state"] != "filled" and claim["detail"].get("not_sent")]
+        assert short and all(claim["state"] == "rejected" for claim in short), claims
+
+        orders, _detail = StagedStructureExit(session_factory=pg["factory"], run_store=store).plan_exit(exiting)
+        assert [(o["tradingsymbol"], o["transaction_type"], o["quantity"]) for o in orders] == [
+            ("NIFTY30OCT30000CE", "SELL", 75),
+        ]
+        assert len(broker_calls) == 1, "the withheld short was sent"
+    finally:
+        await client.aclose()

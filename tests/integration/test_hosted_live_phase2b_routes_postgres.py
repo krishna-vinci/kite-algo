@@ -1035,6 +1035,17 @@ def test_an_option_entry_past_the_expiry_day_close_time_is_refused(pg, live_env,
             ), executed.text
             assert len(env.broker.calls) == calls_before
             assert _execution(env.factory, plan_id) is None, "a refused entry materialized work"
+            # The unsent entry run is closed, so it is not outstanding work that
+            # blocks the job from finishing and the strategy from running again.
+            from sqlalchemy import text
+
+            with env.factory() as session:
+                statuses = session.execute(text("""
+                    SELECT r.status FROM public.strategy_plan_option_runs b
+                    JOIN public.option_run_states r ON r.strategy_run_id = b.option_run_id
+                    WHERE b.plan_id = :plan_id
+                """), {"plan_id": plan_id}).scalars().all()
+            assert statuses == ["exited"], statuses
         finally:
             await client.aclose()
 

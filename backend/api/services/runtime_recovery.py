@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Dict, List, Optional
@@ -184,6 +185,7 @@ class WorkerRuntimeRecoveryService:
         live_exit_retry: Optional[Callable[[Dict[str, Any]], Awaitable[Dict[str, Any]]]] = None,
         structure_exit_submitter: Optional[Callable[[Dict[str, Any]], Awaitable[Optional[Dict[str, Any]]]]] = None,
         notify_option_run: Optional[Callable[..., Awaitable[Any]]] = None,
+        interrupted_option_exit: Optional[Callable[[datetime], Awaitable[Dict[str, int]]]] = None,
     ) -> None:
         self.repo = repo
         self.now_fn = now_fn
@@ -195,6 +197,7 @@ class WorkerRuntimeRecoveryService:
         self.live_exit_retry = live_exit_retry
         self.structure_exit_submitter = structure_exit_submitter
         self.notify_option_run = notify_option_run
+        self.interrupted_option_exit = interrupted_option_exit
 
     async def _alert_structure_fallback(self, run: Dict[str, Any], *, reason: str, error: Optional[str]) -> None:
         if self.notify_option_run is None:
@@ -373,6 +376,10 @@ class WorkerRuntimeRecoveryService:
     async def recover_exiting_runs_once(self) -> Dict[str, int]:
         rows = await self.repo.list_exiting_recovery_runs()
         result = {"scanned": len(rows), "closed": 0, "stalled": 0, "errored": 0}
+        if self.interrupted_option_exit is not None:
+            option_result = await self.interrupted_option_exit(_ensure_tz(self.now_fn()) or _utcnow())
+            for key, count in option_result.items():
+                result[key] += count
 
         for run in rows:
             strategy_run_id = str(run.get("strategy_run_id") or "")
@@ -440,6 +447,71 @@ class WorkerRuntimeRecoveryService:
         return result
 
 
+async def recover_interrupted_option_entries(request, session_factory, *, now, notify_option_run):
+    from backend.api.services.option_run_repair import (
+        build_option_run_repair_service, option_run_store, require_owner_exit_boundary,
+        submit_owner_exit_stage,
+    )
+    from backend.options.execution.entry_abort import (
+        ENTRY_STATUSES, EXIT_MARKER, OWNER_LOST, claim_entry_exit, finish_entry_exit,
+        interrupted_entry_candidates, record_entry_exit_notification,
+    )
+    from backend.options.execution.repair import STATE_RESIDUAL
+    from backend.strategies.live_sequence import LivePlanSequence
+
+    def candidates():
+        with session_factory() as session:
+            return interrupted_entry_candidates(session, now=now)
+
+    rows = await asyncio.to_thread(candidates)
+    result = {"scanned": len(rows), "closed": 0, "stalled": 0, "errored": 0}
+    store = option_run_store(request, session_factory)
+    service = build_option_run_repair_service(request, session_factory)
+    sequence = LivePlanSequence(session_factory=session_factory)
+    for row in rows:
+        option_run_id = row["strategy_run_id"]
+        try:
+            run = await asyncio.to_thread(store.get_run, option_run_id)
+            if run.status in ENTRY_STATUSES:
+                assessment = await asyncio.to_thread(service.assessment, option_run_id, owner_exit=True)
+                if assessment["state"] != STATE_RESIDUAL:
+                    continue
+                run = await asyncio.to_thread(
+                    claim_entry_exit, session_factory, store, run, reason=OWNER_LOST, now=now,
+                )
+                if run is None:
+                    continue
+            marker = run.metadata.get(EXIT_MARKER)
+            if run.status != "exiting" or not marker:
+                continue
+            if marker["reason"] == OWNER_LOST and not marker.get("notified"):
+                notified = await notify_option_run(
+                    run={"strategy_run_id": row["worker_run_id"], "account_scope": row["account_id"]},
+                    text=(f"Option run {option_run_id} lost its hosted job during entry. "
+                          "Unsent legs were cancelled and recovery is closing confirmed fills, shorts first."),
+                    subject="Interrupted live option entry",
+                    idempotency_key=f"interrupted-option-entry:{option_run_id}",
+                )
+                if notified:
+                    await asyncio.to_thread(record_entry_exit_notification, session_factory, store, option_run_id)
+            await asyncio.to_thread(
+                sequence.settle_parent_if_complete, plan_id=marker["plan_id"], actor_id="option-entry-exit",
+            )
+            scope = {**row, "execution_environment": "live"}
+            boundary = await require_owner_exit_boundary(request, scope=scope, run=run)
+            stage = await submit_owner_exit_stage(
+                request, session_factory, run=run, scope=scope, boundary=boundary,
+            )
+            closed = stage.get("complete") and await asyncio.to_thread(
+                finish_entry_exit, session_factory, store, option_run_id,
+            )
+            result["closed" if closed else "stalled"] += 1
+        except Exception:
+            logging.exception("Could not recover interrupted option entry %s", option_run_id)
+            result["errored"] += 1
+    return result
+
+
 def build_worker_runtime_recovery_service(app: Any, *, stale_action_seconds: int, claimed_without_heartbeat_seconds: int) -> WorkerRuntimeRecoveryService:
     repo = getattr(app.state, "algo_worker_repository", None)
     if repo is None:
@@ -484,6 +556,14 @@ def build_worker_runtime_recovery_service(app: Any, *, stale_action_seconds: int
 
         return await _notify_option_run_owner(request, **kwargs)
 
+    async def _interrupted_option_exit(now: datetime) -> Dict[str, int]:
+        from backend.app.database import SessionLocal
+
+        return await recover_interrupted_option_entries(
+            request, getattr(app.state, "strategies_session_factory", None) or SessionLocal,
+            now=now, notify_option_run=_notify_option_run,
+        )
+
     async def _live_flatness_loader(run: Dict[str, Any]) -> Dict[str, Any]:
         return await load_live_run_flatness(request, run)
 
@@ -508,4 +588,5 @@ def build_worker_runtime_recovery_service(app: Any, *, stale_action_seconds: int
         live_exit_retry=_live_exit_retry,
         structure_exit_submitter=_structure_exit_submitter,
         notify_option_run=_notify_option_run,
+        interrupted_option_exit=_interrupted_option_exit,
     )

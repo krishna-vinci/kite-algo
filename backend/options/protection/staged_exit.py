@@ -1130,9 +1130,24 @@ class StagedStructureExit:
         positions = self.own_positions(run)
         if not positions:
             return [], {"positions": 0, "reason": "run_flat"}
-        _closed, proven = self.short_closure_state(run)
+        closed, proven = self.short_closure_state(run)
+        # ``own_positions`` lists a long only once every short is proven closed
+        # from the run's own fills, so a long-only list means no short is open.
+        # A short sell still working at the broker could fill after the hedge is
+        # sold, so any outstanding SELL on a short leg keeps the hedges held.
+        _buys, outstanding_sell = self.outstanding_by_symbol(run)
+        short_symbols = {
+            str(dict(leg or {}).get("tradingsymbol") or "")
+            for leg in self.known_run_legs(run)
+            if str(dict(leg or {}).get("transaction_type") or "").upper() == "SELL"
+        }
+        no_open_shorts = (
+            bool(closed)
+            and all(str(row.get("side")) == "BUY" for row in positions)
+            and not any(outstanding_sell.get(symbol, 0) for symbol in short_symbols)
+        )
         orders, detail = build_structure_exit_orders(
-            positions, closed_short_quantities=proven
+            positions, closed_short_quantities=proven, no_open_shorts=no_open_shorts
         )
         return list(orders), {"positions": len(positions), **dict(detail or {})}
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Iterable
 
 from .models import OptionRunState, OptionRunStatus
@@ -194,3 +195,10 @@ def mark_closed(state: OptionRunState) -> OptionRunState:
     next_state = transition_to(state, OptionRunStatus.EXITED)
     next_state.pending_legs = []
     return next_state
+
+
+def mark_unsent_entry_closed(state: OptionRunState) -> OptionRunState:
+    """Close an entry whose caller proved that no order was sent."""
+    if state.status not in ("created", "entry_previewed", "entering") or state.trades or state.orders:
+        raise ValueError("Unsent entry closure requires a run without orders or fills")
+    return replace(state, status=OptionRunStatus.EXITED.value, pending_legs=[])
