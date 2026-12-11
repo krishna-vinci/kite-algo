@@ -1,3 +1,4 @@
+import { apiFetch } from "@/lib/api/client";
 import { OPTIONS_READY_MADE } from "@/features/strategies/lib/examples";
 import { APPROVAL_BASED, AUTONOMOUS, LIVE_MODE } from "@/features/strategies/lib/modes";
 import { newIdempotencyKey } from "@/features/strategies/lib/format";
@@ -55,6 +56,21 @@ export function realMoneyUnavailable(options: Offer): string | null {
   return null;
 }
 
+export type PracticeFunds = { available_funds: number; blocked_funds: number };
+
+/** What the practice account holds right now. */
+export function fetchPracticeFunds(scope: string, signal?: AbortSignal): Promise<PracticeFunds> {
+  return apiFetch<PracticeFunds>(`/api/system/paper/accounts/${encodeURIComponent(scope)}`, { signal });
+}
+
+/** Sets the practice cash. The server leaves it alone when the account has open positions or orders. */
+export function setPracticeMoney(scope: string, amount: number): Promise<{ changed: boolean } & PracticeFunds> {
+  return apiFetch(`/api/system/paper/accounts/${encodeURIComponent(scope)}/practice-money`, {
+    method: "POST",
+    json: { amount },
+  });
+}
+
 /** Steps already saved, so pressing Start again after a failure continues instead of creating a second one. */
 export type Started = { key: string; strategyId: string; versionId?: string; grantKey: string; runKey: string };
 
@@ -87,6 +103,8 @@ async function startReadyMade(input: StartInput, money: Money): Promise<string> 
   const key = JSON.stringify(live ? [money, input.name, params, input.moneyInr] : [input.name, params, input.moneyInr]);
   let started = input.started?.key === key ? input.started : null;
   if (!started) {
+    // The paper engine checks the paper account's own cash, so the number the user typed has to land there.
+    if (!live) await setPracticeMoney(accountScope, input.moneyInr);
     const strategy = await createHostedStrategy({
       name: input.name,
       description: null,

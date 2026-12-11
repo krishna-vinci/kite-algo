@@ -15,6 +15,7 @@ import {
   PRACTICE,
   REAL_MONEY,
   STRUCTURES,
+  fetchPracticeFunds,
   isLiveStructure,
   isNakedShort,
   realMoneyUnavailable,
@@ -229,6 +230,12 @@ export function ReadyMadePage() {
   });
   const current = settled === draft && preview.data && !preview.isPlaceholderData && !preview.isError;
   const scope = options.data?.account_scopes.find((item) => item.toLowerCase().includes("paper"));
+  const funds = useQuery({
+    queryKey: ["options", "practice-funds", scope],
+    queryFn: ({ signal }) => fetchPracticeFunds(scope as string, signal),
+    enabled: !real && Boolean(scope),
+    retry: false,
+  });
   const realUnavailable = realMoneyUnavailable(options.data);
   const amount = real ? realMoney : practiceMoney;
   const structure = STRUCTURES.find((item) => item.id === draft.structure) ?? STRUCTURES[0];
@@ -403,6 +410,11 @@ export function ReadyMadePage() {
                 value={amount}
                 onChange={(event) => (real ? setRealMoney : setPracticeMoney)(event.target.value)}
               />
+              {!real && funds.data ? (
+                <p className="text-muted-foreground">
+                  Practice account: {rupees(funds.data.available_funds, 0)} available, {rupees(funds.data.blocked_funds, 0)} in use
+                </p>
+              ) : null}
             </div>
           </div>
         </div>

@@ -4,10 +4,12 @@ import { readDraft } from "@/features/options/components/ready-made-page";
 import {
   DEFAULT_STRUCTURE, LIVE_SCOPE, isNakedShort, realMoneyUnavailable, startOnPractice, startOnRealMoney, type Started,
 } from "@/features/options/lib/ready-made";
+import { apiFetch } from "@/lib/api/client";
 import * as api from "@/lib/hosted-strategies/api";
 import type { ReadyMadePreview } from "@/lib/options/types";
 
 vi.mock("@/lib/hosted-strategies/api");
+vi.mock("@/lib/api/client");
 
 const draft = {
   structure: "iron_condor", underlying: "NIFTY" as const, expiry: "nearest",
@@ -54,6 +56,24 @@ describe("ready-made options", () => {
     expect(api.createHostedVersion).toHaveBeenCalledWith("hs_1", expect.objectContaining({ risk_policy: { naked_permitted: false } }));
     expect(api.runHostedStrategy).toHaveBeenCalledTimes(1);
     expect(api.runHostedStrategy).toHaveBeenCalledWith("hs_1", expect.objectContaining({ execution_mode: "paper" }));
+    // The paper account's cash is set once, before the strategy exists; the retry does not set it again.
+    expect(apiFetch).toHaveBeenCalledTimes(1);
+    expect(apiFetch).toHaveBeenCalledWith("/api/system/paper/accounts/kite%3Apaper/practice-money", { method: "POST", json: { amount: 200000 } });
+  });
+
+  it("does not start when the practice cash cannot be set, and never touches it for real money", async () => {
+    const read = readDraft(draft);
+    if (!("params" in read)) throw new Error(read.problem);
+    const input = {
+      name: "NIFTY iron condor", params: read.params, preview: { risk_policy: {} } as unknown as ReadyMadePreview,
+      moneyInr: 200000, accountScope: "kite:paper", marketOpen: true, started: null, onStep: () => {},
+    };
+    vi.mocked(apiFetch).mockRejectedValueOnce(new Error("down"));
+    await expect(startOnPractice(input)).rejects.toThrow("down");
+    expect(api.createHostedStrategy).not.toHaveBeenCalled();
+    vi.mocked(apiFetch).mockClear();
+    await startOnRealMoney(input);
+    expect(apiFetch).not.toHaveBeenCalled();
   });
 
   it("starts real money approval-based on the live account, with no grant and no run now", async () => {

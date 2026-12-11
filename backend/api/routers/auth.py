@@ -1,3 +1,4 @@
+from decimal import Decimal
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -97,6 +98,10 @@ class AppUserResponse(BaseModel):
 
 class PaperAccountResetRequest(BaseModel):
     starting_balance: float | None = None
+
+
+class PaperPracticeMoneyRequest(BaseModel):
+    amount: float = Field(gt=0)
 
 
 class PaperAccountUpsertRequest(BaseModel):
@@ -239,6 +244,15 @@ async def reset_paper_account(request: Request, account_scope: str, payload: Pap
     if paper_market_engine:
         await paper_market_engine.sync_subscriptions()
     return result
+
+
+@router.post("/system/paper/accounts/{account_scope}/practice-money", tags=["System"])
+async def set_paper_practice_money(request: Request, account_scope: str, payload: PaperPracticeMoneyRequest):
+    require_app_user(request)
+    paper_runtime_service = getattr(request.app.state, "paper_runtime_service", None)
+    if not paper_runtime_service:
+        raise HTTPException(status_code=503, detail="Paper runtime is not available")
+    return await paper_runtime_service.set_practice_cash(account_scope, amount=Decimal(str(payload.amount)))
 
 
 @router.post("/system/paper/accounts/{account_scope}/upsert", tags=["System"])

@@ -848,6 +848,60 @@ class PaperTradingService:
         )
         return {"account": account.model_dump(mode="json")}
 
+    async def set_practice_cash(self, account_scope: str, *, amount: Decimal) -> Dict[str, Any]:
+        """Set the paper cash to ``amount`` only while the account holds nothing.
+
+        Unlike :meth:`reset_account` this keeps orders, trades and the ledger. With an open
+        position or open order the balance is left alone and ``changed`` is False.
+        """
+        amount = Decimal(str(amount))
+        if amount <= 0:
+            raise ValueError("Practice money must be more than zero")
+        async with self._account_lock(account_scope):
+            account = await self.ensure_account(account_scope)
+            positions = await self.list_positions(account_scope, only_open=True)
+            orders = await asyncio.to_thread(self.repository.list_orders, account_scope, limit=1000)
+            live_states = {PaperOrderStatus.PENDING.value, PaperOrderStatus.OPEN.value, PaperOrderStatus.PARTIALLY_FILLED.value}
+            open_orders = [order for order in orders if str(getattr(order.status, "value", order.status)) in live_states]
+            changed = not positions and not open_orders
+            if changed:
+                delta = amount - Decimal(account.available_funds)
+
+                def apply() -> PaperAccount:
+                    with self.repository.unit_of_work() as uow:
+                        updated = uow.upsert_account(
+                            account.model_copy(
+                                update={
+                                    "starting_balance": amount,
+                                    "available_funds": amount,
+                                    "blocked_funds": Decimal("0"),
+                                    "realized_pnl": Decimal("0"),
+                                    "updated_at": _utcnow(),
+                                }
+                            )
+                        )
+                        if delta != 0:
+                            uow.append_fund_ledger_entry(
+                                PaperFundLedgerEntry(
+                                    account_scope=account_scope,
+                                    entry_type=FundLedgerEntryType.CREDIT if delta > 0 else FundLedgerEntryType.DEBIT,
+                                    amount=abs(delta),
+                                    balance_after=updated.available_funds,
+                                    reference_type="practice_money",
+                                    reference_id=account_scope,
+                                    notes="practice money set from the ready-made options page",
+                                )
+                            )
+                        return updated
+
+                account = await asyncio.to_thread(apply)
+        return {
+            "changed": changed,
+            "account_scope": account.account_scope,
+            "available_funds": float(account.available_funds),
+            "blocked_funds": float(account.blocked_funds),
+        }
+
     async def active_market_tokens(self) -> List[int]:
         return await asyncio.to_thread(self.repository.list_active_market_tokens)
 

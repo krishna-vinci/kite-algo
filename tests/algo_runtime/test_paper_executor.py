@@ -1018,3 +1018,33 @@ class PaperExecutorTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result["status"], "blocked")
         self.assertTrue(any("unresolved_lots" in reason for reason in result.get("stale_reasons", [])))
+
+    async def test_practice_cash_is_set_when_the_account_holds_nothing(self):
+        result = await self.service.set_practice_cash("kite:test-paper", amount=Decimal("250000"))
+
+        self.assertTrue(result["changed"])
+        self.assertEqual(result["available_funds"], 250000.0)
+        account = self.repository.accounts["kite:test-paper"]
+        self.assertEqual(account.starting_balance, Decimal("250000"))
+        self.assertEqual(len(self.repository.fund_ledger), 1)
+
+    async def test_practice_cash_is_left_alone_with_an_open_position(self):
+        await self.service.place_order(
+            account_scope="kite:test-paper",
+            order_payload={
+                "exchange": "NSE",
+                "tradingsymbol": "INFY",
+                "transaction_type": "BUY",
+                "variety": "regular",
+                "product": "MIS",
+                "order_type": "MARKET",
+                "quantity": 1,
+            },
+            attribution={},
+        )
+        before = self.repository.accounts["kite:test-paper"].available_funds
+
+        result = await self.service.set_practice_cash("kite:test-paper", amount=Decimal("250000"))
+
+        self.assertFalse(result["changed"])
+        self.assertEqual(self.repository.accounts["kite:test-paper"].available_funds, before)

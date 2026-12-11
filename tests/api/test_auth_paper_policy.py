@@ -11,11 +11,13 @@ install_dependency_stubs()
 from backend.api.routers.auth import (  # noqa: E402
     PaperAccountResetRequest,
     PaperAccountUpsertRequest,
+    PaperPracticeMoneyRequest,
     PaperStrategyExitRequest,
     exit_paper_strategy,
     list_paper_strategies,
     reset_paper_account,
     runtime_status,
+    set_paper_practice_money,
     upsert_paper_account,
 )
 
@@ -30,6 +32,10 @@ class _FakePaperRuntimeService:
     async def reset_account(self, account_scope, *, starting_balance=None):
         self.reset_calls.append({"account_scope": account_scope, "starting_balance": starting_balance})
         return {"ok": True, "account_scope": account_scope}
+
+    async def set_practice_cash(self, account_scope, *, amount):
+        self.practice_calls = getattr(self, "practice_calls", []) + [(account_scope, amount)]
+        return {"changed": True, "available_funds": float(amount), "blocked_funds": 0.0}
 
     async def ensure_account(self, account_scope, *, starting_balance=None):
         self.ensure_calls.append({"account_scope": account_scope, "starting_balance": starting_balance})
@@ -153,3 +159,13 @@ class AuthPaperPolicyTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(ctx.exception.status_code, 409)
         self.assertEqual(paper_service.exit_calls, [])
+
+    async def test_practice_money_route_passes_the_amount_to_the_paper_service(self):
+        service = _FakePaperRuntimeService()
+        request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(paper_runtime_service=service)))
+        with patch("backend.api.routers.auth.require_app_user"):
+            result = await set_paper_practice_money(request, "kite:paper-a", PaperPracticeMoneyRequest(amount=200000))
+
+        self.assertTrue(result["changed"])
+        self.assertEqual(service.practice_calls[0][0], "kite:paper-a")
+        self.assertEqual(float(service.practice_calls[0][1]), 200000.0)
