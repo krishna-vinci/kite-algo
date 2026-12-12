@@ -17,8 +17,9 @@ It is read-only and safe at any time.
 1. The worst loss is capped: real money takes hedged structures only.
 2. If the app does not come back within 2 minutes, close in the **Kite app**: buy back the short legs
    first, then sell the hedges.
-3. Tell Claude afterwards. The app reconciles from Kite's fills when it is back. Do not repeat the close
-   in the app.
+3. **Before the app comes back, turn on the kill switch or tell Claude.** Until the protection broker cap is
+   released (task protcap), the app's automatic stop-loss sizes from its own records: it could send the close again,
+   and selling a hedge you already closed would leave a NAKED SHORT. Do not repeat the close in the app.
 
 ## An exit or close looks stuck (no progress for 2 minutes)
 
