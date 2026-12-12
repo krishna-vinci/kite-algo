@@ -39,9 +39,9 @@ def price_paper_option_trades(session_factory, run, *, account_id):
 class PaperProtectionExit(StagedStructureExit):
     """Stage paper closes from this run's own fills and paper order receipts."""
 
-    async def submit(self, *, worker_run, trigger):
+    async def submit(self, *, worker_run, trigger, retry_backoff_s=0.0):
         if trigger.get("status") != "triggered":
-            return await super().submit(worker_run=worker_run, trigger=trigger)
+            return await super().submit(worker_run=worker_run, trigger=trigger, retry_backoff_s=retry_backoff_s)
         run, detail = await asyncio.to_thread(
             self.resolve_run_for_worker_run,
             worker_run_id=str(worker_run["strategy_run_id"]),
@@ -61,7 +61,8 @@ class PaperProtectionExit(StagedStructureExit):
             return {"submitted": False, "complete": False, "reason": "option_run_not_available_for_protection"}
 
         result = await super().submit(
-            worker_run={**worker_run, "owner_exit_option_run_id": str(run.strategy_run_id)}, trigger=trigger
+            worker_run={**worker_run, "owner_exit_option_run_id": str(run.strategy_run_id)}, trigger=trigger,
+            retry_backoff_s=retry_backoff_s,
         )
         if result.get("complete"):
             current = await asyncio.to_thread(self._runs().get_run, str(run.strategy_run_id))

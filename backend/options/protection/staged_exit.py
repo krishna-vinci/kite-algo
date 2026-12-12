@@ -69,6 +69,18 @@ STAGE_UNKNOWN = "unknown"
 
 RESOLVED_STAGE_STATES = (STAGE_SUBMITTED, STAGE_PARTIAL, STAGE_REJECTED, STAGE_UNKNOWN)
 
+
+def _resolved_within(record: Mapping[str, Any], seconds: float) -> bool:
+    if seconds <= 0:
+        return False
+    try:
+        resolved = datetime.fromisoformat(str(record.get("resolved_at") or record.get("recorded_at")))
+    except (TypeError, ValueError):
+        return False
+    if resolved.tzinfo is None:
+        resolved = resolved.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - resolved).total_seconds() < seconds
+
 #: Owner-row resolution refusals (B2.4). The owner row is the worker-run ->
 #: option-run relation that MOVES at a handover, so an unreadable owner table is
 #: a refusal: falling back to the creation-time metadata binding would resolve a
@@ -1220,9 +1232,12 @@ class StagedStructureExit:
         return legs
 
     async def submit(
-        self, *, worker_run: Mapping[str, Any], trigger: Mapping[str, Any]
+        self, *, worker_run: Mapping[str, Any], trigger: Mapping[str, Any], retry_backoff_s: float = 0.0
     ) -> Dict[str, Any]:
-        """Submit ONE stage of the structure exit, or refuse by name."""
+        """Submit ONE stage of the structure exit, or refuse by name.
+
+        ``retry_backoff_s`` spaces automatic retries of a rejected stage whose evidence has not changed.
+        """
         if str((trigger or {}).get("status") or "") != "triggered":
             return {"submitted": False, "complete": False, "reason": "not_triggered", "orders": []}
         worker_run_id = str((worker_run or {}).get("strategy_run_id") or "")
@@ -1414,6 +1429,17 @@ class StagedStructureExit:
             # Anything else - a REJECTED stage, or one the platform proved never
             # reached the order path - placed NOTHING, so a later pass may try
             # again under fresh evidence instead of treating it as submitted.
+            if previous_state == STAGE_REJECTED and _resolved_within(previous, retry_backoff_s):
+                # Same evidence, rejected moments ago: retrying on every pass only grows the run's record.
+                return {
+                    "submitted": False,
+                    "complete": False,
+                    "reason": "stage_retry_backoff",
+                    "stage_digest": digest,
+                    "option_run_id": str(run.strategy_run_id),
+                    "orders": orders,
+                    "detail": detail,
+                }
             if previous_state not in (STAGE_SUBMITTED, STAGE_PARTIAL):
                 detail = {**detail, "retry_after": previous_state}
         if self._place_orders is None:

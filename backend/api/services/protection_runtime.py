@@ -43,6 +43,8 @@ def _heartbeat_age(last_heartbeat_at: Any, now: datetime) -> Optional[int]:
 #: An armed option run whose metrics stay unavailable/stale this long raises an
 #: owner alert (once per outage). The run never auto-exits on missing data.
 METRIC_UNAVAILABLE_ALERT_SECONDS = 60.0
+#: A rejected exit stage with unchanged evidence is retried at most this often by protection.
+PROTECTION_STAGE_RETRY_BACKOFF_S = 30.0
 
 
 def _claim_inflight_seconds() -> float:
@@ -1827,7 +1829,7 @@ async def submit_worker_protection_structure_exit(
                 source="backend_protection", strategy_name="option_structure_protection",
             ),
         )
-        return await staged.submit(worker_run=run, trigger=state)
+        return await staged.submit(worker_run=run, trigger=state, retry_backoff_s=PROTECTION_STAGE_RETRY_BACKOFF_S)
 
     async def place_orders(
         *,
@@ -1935,4 +1937,4 @@ async def submit_worker_protection_structure_exit(
         session_factory=session_factory,
         place_orders=place_orders,
     )
-    return await staged.submit(worker_run=run, trigger=state)
+    return await staged.submit(worker_run=run, trigger=state, retry_backoff_s=PROTECTION_STAGE_RETRY_BACKOFF_S)
