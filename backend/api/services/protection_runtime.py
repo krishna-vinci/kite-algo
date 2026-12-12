@@ -22,6 +22,7 @@ from backend.options.protection.runtime import (
     normalize_protection_config as normalize_option_protection_config,
 )
 from backend.platform.owner_alerts import alert_owner_nowait
+from backend.strategies.execution_snapshot import FINISHED_OPTION_RUN_STATES
 
 
 def _utcnow() -> datetime:
@@ -779,6 +780,9 @@ class WorkerProtectionRuntime:
         if protection is None:
             return None
         if state.get("exit_submitted"):
+            return False
+        if option_run.status in FINISHED_OPTION_RUN_STATES:
+            # A closed structure has nothing left to protect or measure.
             return False
         is_paper = str(run.get("execution_mode") or "").lower() == "paper"
         if is_paper and option_run.metadata.get("execution_environment") == "paper":
