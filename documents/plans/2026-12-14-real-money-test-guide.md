@@ -9,11 +9,16 @@ bid-ask spread.
 
 ## Before 09:30
 
-1. Tell Claude "starting". Claude checks: no open option runs, no open Kite write claims, lanes, and the
-   Kite login.
-2. Open the Kite app on your phone as a backup. If the app ever looks stuck for more than 2 minutes,
+1. Tell Claude "starting". Claude runs `python3 scripts/live_test_watch.py precheck` (read-only). Every
+   line must say PASS, except "Options lane open" and "Market data ticking" before the market opens.
+2. Open **Settings → Real money** (`/settings?tab=live-trading`). Under "What may trade with real money"
+   turn on **Options**. Keep **Delivery** on (your investing strategy needs it).
+3. Open the Kite app on your phone as a backup. If the app ever looks stuck for more than 2 minutes,
    tell Claude first. Close in the Kite app only if Claude cannot see progress.
-3. Open **Safety** (`/safety`). It should show nothing open.
+4. Open **Safety** (`/safety`). It should say "Nothing is running".
+
+While the tests run, Claude records evidence every 10 s with `python3 scripts/live_test_watch.py watch`
+into `documents/research/live-test-evidence-2026-12-14.jsonl`.
 
 ## Test 1: entry and Owner Exit (around 09:45)
 
@@ -55,7 +60,9 @@ This proves: the app's own stop-loss sends real exit orders.
    - the condor closed, shorts first;
    - Kite shows quantity 0.
    Holdings (CNC shares) are not sold: the kill switch closes positions only.
-4. Afterwards, Claude gives you the exact step to reopen the live lanes you want.
+4. The kill switch turns off every real-money lane, including **Delivery**. Afterwards open
+   **Settings → Real money** and turn **Delivery** back on, or your investing strategy will not trade
+   tomorrow. Leave Options off unless you plan more option trades.
 5. Tell Claude "test 3 done".
 
 This proves: the kill switch finishes instead of waiting forever on a dead job.
