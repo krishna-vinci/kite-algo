@@ -458,6 +458,7 @@ async def recover_interrupted_option_entries(request, session_factory, *, now, n
     )
     from backend.options.execution.repair import STATE_RESIDUAL
     from backend.strategies.live_sequence import LivePlanSequence
+    from backend.strategies.service import template_id_for
 
     def candidates():
         with session_factory() as session:
@@ -486,7 +487,11 @@ async def recover_interrupted_option_entries(request, session_factory, *, now, n
                 continue
             if marker["reason"] == OWNER_LOST and not marker.get("notified"):
                 notified = await notify_option_run(
-                    run={"strategy_run_id": row["worker_run_id"], "account_scope": row["account_id"]},
+                    run={
+                        "strategy_run_id": row["worker_run_id"],
+                        "account_scope": row["account_id"],
+                        "template_id": template_id_for(row["strategy_id"]),
+                    },
                     text=(f"Option run {option_run_id} lost its hosted job during entry. "
                           "Unsent legs were cancelled and recovery is closing confirmed fills, shorts first."),
                     subject="Interrupted live option entry",
@@ -554,6 +559,13 @@ def build_worker_runtime_recovery_service(app: Any, *, stale_action_seconds: int
     async def _notify_option_run(**kwargs: Any) -> Any:
         from backend.app.background import _notify_option_run_owner
 
+        if getattr(app.state, "notification_repository", None) is None:
+            from backend.app.database import SessionLocal
+            from backend.notifications.repository import SqlAlchemyNotificationRepository
+
+            factory = (getattr(app.state, "alerts_session_factory", None)
+                       or getattr(app.state, "strategies_session_factory", None) or SessionLocal)
+            app.state.notification_repository = SqlAlchemyNotificationRepository(factory)
         return await _notify_option_run_owner(request, **kwargs)
 
     async def _interrupted_option_exit(now: datetime) -> Dict[str, int]:

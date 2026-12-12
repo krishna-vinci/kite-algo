@@ -17,6 +17,7 @@ import pytest
 # seam rather than guessed (see tests/support/market_session_stub.py).
 from tests.support.market_session_stub import open_market_session  # noqa: F401
 from tests.support.execution_requests import execute_plan_request_for_app
+from tests.support.kite_writer import fake_kite_writer, started_kite_writer  # noqa: F401
 
 from tests.integration.test_hosted_live_phase2b_routes_postgres import (
     _FakeOptionsManager,
@@ -2616,5 +2617,224 @@ async def test_an_entry_whose_job_died_after_the_hedge_fill_closes_the_hedge_and
             ("NIFTY30OCT30000CE", "SELL", 75),
         ]
         assert len(broker_calls) == 1, "the withheld short was sent"
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_interrupted_iron_condor_recovery_closes_both_hedges_once(
+    pg, live_env, monkeypatch, started_kite_writer,
+):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from sqlalchemy import text
+
+    from backend.algo_runtime.intent_bridge import KiteOrdersIntentHandler
+    from backend.api.services.runtime_recovery import build_worker_runtime_recovery_service
+    from backend.broker_api.orders import order_runtime, service
+    from backend.execution.reduction.executor import ReductionExecutor
+    from backend.notifications.repository import SqlAlchemyNotificationRepository
+    from backend.options.execution.durable_store import DurableOptionRunStore
+    from backend.options.execution.entry_abort import EXIT_MARKER, OWNER_LOST
+    from backend.strategies.attribution import StrategyAttributionService
+    from backend.strategies.live_ingestion import LiveOutcomeConsumer
+    from tests.support.market_session_stub import open_session_provider
+
+    factory = pg["factory"]
+    account = live_env["account_scope"]
+    clock = _clock()
+    catalog = _seed_catalog(factory)
+    put_hedge, put_short = "NIFTY30OCT24000PE", "NIFTY30OCT24500PE"
+    puts = [(put_hedge, 900005, 24000, "BUY", 40.0), (put_short, 900006, 24500, "SELL", 100.0)]
+    payload = _entry_payload(structure_units=2)
+    with factory.begin() as session:
+        session.execute(text("""
+            UPDATE public.instrument_catalog_generations SET accepted_exchanges = ARRAY['NFO'] WHERE id = :gen
+        """), {"gen": catalog["generation"]})
+        session.execute(text("""
+            UPDATE public.instrument_catalog_records SET name = 'NIFTY' WHERE exchange = 'NFO'
+        """))
+        for symbol, token, strike, side, premium in puts:
+            params = {"iid": str(uuid.uuid4()), "symbol": symbol, "key": f"NFO:{symbol}",
+                      "gen": catalog["generation"], "strike": strike, "token": token, "lot": LOT}
+            session.execute(text("""
+                INSERT INTO public.instrument_catalog_records
+                    (instrument_id, identity_key, public_key, exchange, tradingsymbol, instrument_type,
+                     name, underlying, strike, expiry, lot_size, tick_size, lifecycle_status, current_generation_id)
+                VALUES (:iid, :key, :key, 'NFO', :symbol, 'PE', 'NIFTY', 'NIFTY', :strike, '2030-10-31',
+                        :lot, 0.05, 'active', :gen)
+            """), params)
+            session.execute(text("""
+                INSERT INTO public.instrument_broker_mappings
+                    (instrument_id, broker, broker_exchange, broker_symbol, broker_token, valid_from_generation, is_current)
+                VALUES (:iid, 'kite', 'NFO', :symbol, :token, :gen, true)
+            """), params)
+            payload["payload"]["legs"].append({
+                "instrument_token": token, "exchange": "NFO", "tradingsymbol": symbol,
+                "side": side, "ratio": 1, "reference_price": premium,
+            })
+
+    class _Kite:
+        access_token = f"fake-access-token:{account}"
+
+        def __init__(self):
+            self.placed = {}
+
+        def profile(self):
+            return {"user_id": account.split(":", 1)[1]}
+
+        def place_order(self, **order):
+            order_id = f"OID-RECOVERY-{len(self.placed) + 1}"
+            token = tokens[order["tradingsymbol"]]
+            self.placed[order_id] = {
+                **order, "order_id": order_id, "instrument_token": token,
+                "order_timestamp": clock(), "status": "COMPLETE",
+                "filled_quantity": order["quantity"], "average_price": 100.0,
+            }
+            return order_id
+
+        def _post(self, route, *, url_args, params):
+            assert route == "order.place"
+            return self.place_order(**url_args, **params)
+
+        def orders(self):
+            return list(self.placed.values())
+
+        def order_history(self, order_id):
+            return [self.placed[order_id]]
+
+        def order_trades(self, order_id):
+            return [{**self.placed[order_id], "trade_id": f"TR-{order_id}"}]
+
+        def positions(self):
+            net = []
+            for symbol, token in tokens.items():
+                buys, sells = (
+                    sum(row["quantity"] for row in self.placed.values()
+                        if row["tradingsymbol"] == symbol and row["transaction_type"] == side)
+                    for side in ("BUY", "SELL")
+                )
+                net.append({"exchange": "NFO", "product": "NRML", "tradingsymbol": symbol,
+                            "instrument_token": token, "quantity": buys - sells,
+                            "day_buy_quantity": buys, "day_sell_quantity": sells})
+            return {"net": net}
+
+    tokens = {leg["tradingsymbol"]: leg["instrument_token"] for leg in payload["payload"]["legs"]}
+    kite = _Kite()
+    monkeypatch.setattr("backend.app.database.SessionLocal", factory)
+    monkeypatch.setattr(service, "SessionLocal", factory)
+    monkeypatch.setattr("backend.broker_api.orders.live_order_intents.SessionLocal", factory)
+    monkeypatch.setattr(order_runtime, "SessionLocal", factory)
+    monkeypatch.setattr(order_runtime, "engine", pg["engine"])
+    monkeypatch.setattr(order_runtime, "_ORDER_RUNTIME_SCHEMA_COMPAT_READY", True)
+    monkeypatch.setattr(order_runtime, "publish_event", AsyncMock())
+    monkeypatch.setattr(order_runtime, "LiveJournalProjector", lambda: SimpleNamespace(project=Mock()))
+    monkeypatch.setattr("backend.execution_accounting.kite_costs.build_live_order_cost_contract",
+                        lambda **_: SimpleNamespace(journal_payload=lambda: {}))
+    monkeypatch.setattr(KiteOrdersIntentHandler, "_load_kite_client", lambda *_: kite)
+    cache = {}
+
+    async def set_key(key, value, *, ex, nx=False):
+        if nx and key in cache:
+            return False
+        cache[key] = value
+        return True
+
+    async def clear_key(_script, _keys, key, value):
+        if cache.get(key) == value:
+            del cache[key]
+
+    monkeypatch.setattr(service, "get_redis", lambda: SimpleNamespace(
+        get=AsyncMock(side_effect=cache.get), set=set_key, eval=clear_key,
+    ))
+    orders = service.OrdersService()
+    app, executor = _build_app(factory, KiteOrdersIntentHandler(orders_service=orders, session_factory=factory), clock)
+    snapshot = app.state.options_session_manager.get_snapshot("NIFTY")
+    rows = snapshot["per_expiry"]["2030-10-31"]["rows"]
+    rows[1]["ce"], rows[1]["pe"] = rows[1]["pe"], None
+    for symbol, token, strike, _, premium in puts:
+        rows.append({"strike": strike, "ce": None, "pe": {
+            "token": token, "tsym": symbol, "ltp": premium, "updated_at": clock(),
+        }})
+    monkeypatch.setattr(app.state.options_session_manager, "get_snapshot", lambda _: snapshot)
+    ingestion = order_runtime.CanonicalOrderEventRuntime()
+    positions_cache = SimpleNamespace(sync_account_cache_from_db=AsyncMock(), publish_snapshot=AsyncMock())
+    app.state.reduction_executor = ReductionExecutor(
+        session_factory=factory, kite_for_account=lambda _: kite, orders_service=orders,
+        attribution_service=StrategyAttributionService(app.state.attribution_store),
+        order_runtime=ingestion, positions_service=positions_cache, clock=clock,
+        market_session=open_session_provider, alert=Mock(),
+    )
+    recovery = build_worker_runtime_recovery_service(
+        app, stale_action_seconds=30, claimed_without_heartbeat_seconds=30,
+    )
+    recovery.now_fn = clock
+    consumer = LiveOutcomeConsumer(session_factory=factory, clock=clock, sequence_releaser=executor.release_sequence)
+    client = await _operator_client(app)
+    try:
+        attempt = await _prepare_live_attempt(client, account_scope=account, lease_until=clock() + timedelta(hours=12))
+        _declare_version_risk_policy(factory, attempt["strategy_id"], {"allowed_structure_families": ["iron_condor"]})
+        proposed = await _submit_proposal(client, attempt, payload, account_scope=account)
+        assert proposed.status_code < 400, proposed.text
+        plan_id = proposed.json()["plan"]["plan_id"]
+        executed, _reservation = await _execute(client, attempt["strategy_id"], plan_id)
+        assert executed.status_code < 400, executed.text
+        hedge_orders = [(symbol, "BUY", 2 * LOT) for symbol in sorted((OPT_HEDGE, put_hedge))]
+
+        def sent_orders():
+            return sorted((row["tradingsymbol"], row["transaction_type"], row["quantity"]) for row in kite.orders())
+
+        assert sent_orders() == hedge_orders
+        await ingestion.ingest_order_book(account, kite.orders())
+        assert await ingestion.process_pending_events() == 2
+        assert await ingestion.sync_dirty_orders(kite, positions_cache, account_id=account) == 2
+        # Restart before the short releaser sees the hedge fills.
+        with factory.begin() as session:
+            owner = session.execute(text("""
+                UPDATE public.strategy_jobs SET lease_until = :at WHERE run_id = :run RETURNING owner_id
+            """), {"at": clock() - timedelta(minutes=5), "run": attempt["run_id"]}).scalar_one()
+        SqlAlchemyNotificationRepository(factory).upsert_channel(
+            owner, "ops", "ntfy", {"url": "https://example.invalid"}, None, True,
+        )
+        assert (await consumer.poll_once())["filled"] == 2
+        entering = _option_run(factory, plan_id)
+        assert entering["status"] in ("entering", "partial_entry")
+        assert len(entering["trades"]) == 2
+        assert sent_orders() == hedge_orders
+        withheld = {row["step_no"] for row in _claims(factory, plan_id) if row["state"] == "withheld"}
+        assert len(withheld) == 2
+
+        counts = await recovery.recover_exiting_runs_once()
+        assert counts == {"scanned": 1, "closed": 0, "stalled": 1, "errored": 0}, counts
+        close_orders = [(symbol, "SELL", qty) for symbol, _, qty in hedge_orders]
+        assert sent_orders() == sorted(hedge_orders + close_orders), DurableOptionRunStore(
+            session_factory=factory,
+        ).get_run(entering["id"]).orders
+        cancelled = [row for row in _claims(factory, plan_id) if row["step_no"] in withheld]
+        assert len(cancelled) == 2
+        assert all(row["state"] == "rejected" and not row["broker_order_ids"] and row["detail"]["not_sent"]
+                   and row["detail"]["reason_code"] == OWNER_LOST for row in cancelled), cancelled
+
+        assert await recovery.recover_exiting_runs_once() == {"scanned": 1, "closed": 1, "stalled": 0, "errored": 0}
+        exited = _option_run(factory, plan_id)
+        assert exited["status"] == "exited"
+        assert len(exited["trades"]) == 4
+        assert exited["metadata"][EXIT_MARKER]["notified"] is True
+        assert await recovery.recover_exiting_runs_once() == {"scanned": 0, "closed": 0, "stalled": 0, "errored": 0}
+        assert sent_orders() == sorted(hedge_orders + close_orders)
+
+        with factory() as session:
+            assert session.execute(text("""
+                SELECT tradingsymbol, transaction_type, quantity FROM public.order_trade_fills
+                WHERE account_id = :account AND applied_to_position
+                ORDER BY tradingsymbol, transaction_type
+            """), {"account": account}).all() == sorted(hedge_orders + close_orders)
+            assert session.execute(text("""
+                SELECT e.owner_id, e.occurrence_key, d.status FROM public.signal_events e
+                LEFT JOIN public.deliveries d ON d.event_id = e.id WHERE e.run_id = :run
+            """), {"run": attempt["run_id"]}).all() == [
+                (owner, f"hosted-run:{attempt['run_id']}:interrupted-option-entry:{exited['id']}", "pending"),
+            ]
     finally:
         await client.aclose()
