@@ -9,11 +9,12 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 from backend.broker_api.instruments.instruments_repository import InstrumentsRepository
 from backend.broker_api.core.redis_events import publish_event
 from backend.execution_accounting.contracts import signed_cash_flow
+from backend.options.execution.basket_margin import system_kite_client
 
 
 from .charges import PaperChargesCalculator
 from .events import paper_order_event_payload, paper_position_event_payload, paper_trade_event_payload
-from .margin_engine import PaperMarginEngine
+from .margin_engine import OPTION_TYPES, PaperMarginEngine, PaperOptionMargin, quote_option_book
 from .models import (
     FundLedgerEntryType,
     PaperAccount,
@@ -62,6 +63,7 @@ class PaperTradingService:
         market_data_runtime: Any | None = None,
         ltp_fallback: Callable[[str, str], Awaitable[Optional[float]]] | None = None,
         margin_engine: PaperMarginEngine | None = None,
+        option_margin_kite: Callable[[], Any] | None = None,
         charges_calculator: PaperChargesCalculator | None = None,
         journal_service: Any | None = None,
         default_starting_balance: Decimal | str | float = Decimal("1000000"),
@@ -72,6 +74,7 @@ class PaperTradingService:
         self.market_data_runtime = market_data_runtime
         self.ltp_fallback = ltp_fallback
         self.margin_engine = margin_engine or PaperMarginEngine()
+        self.option_margin_kite = option_margin_kite or self._system_kite_for_option_margin
         self.charges_calculator = charges_calculator or PaperChargesCalculator()
         self.journal_service = journal_service
         self.default_starting_balance = Decimal(str(default_starting_balance))
@@ -116,6 +119,14 @@ class PaperTradingService:
         if not instrument:
             return await self._reject_order(account_scope, request, attribution, reason=f"Instrument not found for {request['exchange']}:{request['tradingsymbol']}")
 
+        market_snapshot = await self._market_snapshot(
+            int(instrument["instrument_token"]),
+            exchange=request["exchange"],
+            tradingsymbol=request["tradingsymbol"],
+        )
+        if str(instrument.get("instrument_type") or "").upper() in OPTION_TYPES:
+            return await self._place_option_order(account, request, instrument, market_snapshot, attribution)
+
         existing_position = await asyncio.to_thread(
             self.repository.get_position,
             account_scope,
@@ -124,11 +135,6 @@ class PaperTradingService:
         )
         if not await asyncio.to_thread(self._conversion_exit_allowed, account_scope, request, attribution, existing_position):
             return await self._reject_order(account_scope, request, attribution, reason="The strategy's share quantity changed")
-        market_snapshot = await self._market_snapshot(
-            int(instrument["instrument_token"]),
-            exchange=request["exchange"],
-            tradingsymbol=request["tradingsymbol"],
-        )
         reference_price = self._reference_price(request=request, instrument=instrument, market_snapshot=market_snapshot)
         if reference_price <= 0:
             return await self._reject_order(account_scope, request, attribution, reason="No reference price available for paper execution")
@@ -191,6 +197,39 @@ class PaperTradingService:
         await publish_event("paper.orders.events", paper_order_event_payload(event_type="open", order=pending_order))
         return {"mode": "paper", "status": "accepted", "order": pending_order.model_dump(mode="json")}
 
+    async def _place_option_order(self, account, request, instrument, market_snapshot, attribution):
+        from .partial_fills import partial_fill_ratio
+
+        progressive = partial_fill_ratio() < 1.0
+        events = []
+
+        def place():
+            with self.repository.unit_of_work() as uow:
+                result, _ = self._place_order_locked_uow(
+                    uow=uow, account_scope=account.account_scope, account=account, request=request,
+                    instrument=instrument, market_snapshot=market_snapshot, attribution=attribution,
+                    staged_events=events, defer_fill=progressive,
+                )
+                if result["status"] == "rejected" and not events:
+                    order = uow.insert_order(PaperOrder.model_validate(result["order"]))
+                    result["order"] = order.model_dump(mode="json")
+                    events.append(("paper.orders.events", paper_order_event_payload(event_type="rejected", order=order)))
+                return result
+
+        result = await asyncio.to_thread(place)
+        await self._publish_staged_results(events, [result])
+        if progressive and result["status"] == "accepted":
+            order = PaperOrder.model_validate(result["order"])
+            if self._should_fill_immediately(order, request=request, market_snapshot=market_snapshot):
+                account = await self.ensure_account(account.account_scope)
+                price = self._reference_price(request=request, instrument=instrument, market_snapshot=market_snapshot)
+                return await self._fill_order_progressively(
+                    order=order, account=account, request=request, instrument=instrument,
+                    fill_price=self._fill_price(order, market_snapshot=market_snapshot, fallback=price, account=account),
+                    existing_position=None,  # The option fill transaction re-reads it.
+                )
+        return result
+
     async def place_basket(self, *, account_scope: str, basket_payload: Dict[str, Any], attribution: Dict[str, Any]) -> Dict[str, Any]:
         async with self._account_lock(account_scope):
             return await self._place_basket_locked(account_scope=account_scope, basket_payload=basket_payload, attribution=attribution)
@@ -218,7 +257,7 @@ class PaperTradingService:
         return {"mode": "paper", "status": overall, "results": results, "errors": failures}
 
     async def _place_basket_all_or_none_atomic(self, *, account_scope: str, orders: List[Dict[str, Any]], attribution: Dict[str, Any]) -> Dict[str, Any]:
-        prepared: List[Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]] = []
+        prepared: List[Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any], Dict[str, Any]]] = []
         for raw_order in orders:
             request = self._normalize_order_request(raw_order)
             order_attribution = self._merged_attribution(attribution, (raw_order or {}).get("metadata"))
@@ -242,10 +281,17 @@ class PaperTradingService:
             )
             prepared.append((request, instrument, market_snapshot, order_attribution))
 
+        try:
+            staged_events, staged_results = await asyncio.to_thread(self._execute_atomic_basket, account_scope, prepared)
+        except _AtomicBasketRejected as exc:
+            return {"mode": "paper", "status": "failed", "results": [], "errors": [exc.payload]}
+        await self._publish_staged_results(staged_events, staged_results)
+        return {"mode": "paper", "status": "success", "results": staged_results, "errors": []}
+
+    def _execute_atomic_basket(self, account_scope, prepared):
         staged_events: List[Tuple[str, Dict[str, Any]]] = []
         staged_results: List[Dict[str, Any]] = []
-        try:
-            with self.repository.unit_of_work() as uow:
+        with self.repository.unit_of_work() as uow:
                 account = uow.get_account(account_scope)
                 if account is None:
                     now = _utcnow()
@@ -277,9 +323,9 @@ class PaperTradingService:
 
                     if result.get("status") == "rejected":
                         raise _AtomicBasketRejected(result)
-        except _AtomicBasketRejected as exc:
-            return {"mode": "paper", "status": "failed", "results": [], "errors": [exc.payload]}
+        return staged_events, staged_results
 
+    async def _publish_staged_results(self, staged_events, staged_results):
         for topic, payload in staged_events:
             await publish_event(topic, payload)
         for result in staged_results:
@@ -289,7 +335,6 @@ class PaperTradingService:
                 await self._record_journal_order(PaperOrder.model_validate(order_payload))
             if trade_payload:
                 await self._record_journal_trade(PaperTrade.model_validate(trade_payload))
-        return {"mode": "paper", "status": "success", "results": staged_results, "errors": []}
 
     async def process_tick(self, tick: Dict[str, Any]) -> None:
         instrument_token = int(tick.get("instrument_token") or 0)
@@ -1066,6 +1111,27 @@ class PaperTradingService:
                 pass
         return self._position_margin(position, instrument_type=instrument_type, reference_price=reference_price)
 
+    def _system_kite_for_option_margin(self) -> Any | None:
+        session_factory = getattr(self.repository, "session_factory", None)
+        return system_kite_client(session_factory) if session_factory else None
+
+    def _option_margin(self, uow, existing, position, price, *, requote=True) -> PaperOptionMargin:
+        def current_margin(other):
+            return self._position_margin_in_use(other, instrument_type=None, reference_price=Decimal(other.average_price))
+
+        if requote:
+            open_positions = uow.list_positions(position.account_scope, only_open=True)
+            margin = quote_option_book(
+                kite_client=self.option_margin_kite, open_positions=open_positions,
+                replacement=position, current_margin=current_margin,
+            )
+            if margin is not None:
+                return margin
+        instrument_type = position.metadata["instrument_type"]
+        estimated = self._position_margin(position, instrument_type=instrument_type, reference_price=price)
+        old_margin = self._position_margin_in_use(existing, instrument_type=instrument_type, reference_price=price)
+        return PaperOptionMargin("estimate", estimated - old_margin, {PaperOptionMargin.key(position): estimated})
+
     def _apply_fill_to_position(self, *, account_scope: str, position: PaperPosition | None, request: Dict[str, Any], fill_price: Decimal, instrument: Dict[str, Any]) -> PaperPosition:
         side = 1 if str(request["transaction_type"]).upper() == "BUY" else -1
         qty = int(request["quantity"])
@@ -1229,6 +1295,22 @@ class PaperTradingService:
         fill_price: Decimal,
         existing_position: PaperPosition | None,
     ) -> Dict[str, Any]:
+        if str(instrument.get("instrument_type") or "").upper() in OPTION_TYPES:
+            events = []
+
+            def fill():
+                with self.repository.unit_of_work() as uow:
+                    current = uow.get_position(order.account_scope, order.instrument_token, order.product)
+                    result, _ = self._fill_order_uow(
+                        uow=uow, order=order, account=account, request=request, instrument=instrument,
+                        fill_price=fill_price, existing_position=current, staged_events=events,
+                    )
+                    return result
+
+            result = await asyncio.to_thread(fill)
+            await self._publish_staged_results(events, [result])
+            return result
+
         reserved_margin = Decimal(str((order.metadata or {}).get("reserved_margin") or "0"))
         old_margin = self._position_margin_in_use(existing_position, instrument_type=instrument.get("instrument_type"), reference_price=fill_price)
         new_position = self._apply_fill_to_position(account_scope=order.account_scope, position=existing_position, request=request, fill_price=fill_price, instrument=instrument)
@@ -1366,6 +1448,7 @@ class PaperTradingService:
         market_snapshot: Dict[str, Any],
         attribution: Dict[str, Any],
         staged_events: List[Tuple[str, Dict[str, Any]]],
+        defer_fill: bool = False,
     ) -> Tuple[Dict[str, Any], PaperAccount]:
         existing_position = uow.get_position(account_scope, int(instrument["instrument_token"]), request["product"])
         if not self._conversion_exit_allowed(account_scope, request, attribution, existing_position, uow=uow):
@@ -1378,10 +1461,17 @@ class PaperTradingService:
         if lot_size > 1 and int(request["quantity"]) % lot_size != 0:
             return self._build_rejected_result(account_scope, request, attribution, reason=f"Quantity must be a multiple of lot size {lot_size}"), account
 
-        old_margin = self._position_margin(existing_position, instrument_type=instrument.get("instrument_type"), reference_price=reference_price)
         hypothetical = self._apply_fill_to_position(account_scope=account_scope, position=existing_position, request=request, fill_price=reference_price, instrument=instrument)
-        new_margin = self._position_margin(hypothetical, instrument_type=instrument.get("instrument_type"), reference_price=reference_price)
-        incremental_margin = max(new_margin - old_margin, Decimal("0"))
+        option_margin = None
+        margin_metadata = {}
+        if str(instrument.get("instrument_type") or "").upper() in OPTION_TYPES:
+            option_margin = self._option_margin(uow, existing_position, hypothetical, reference_price)
+            margin_metadata = {"margin_source": option_margin.source}
+            incremental_margin = max(option_margin.delta, Decimal("0"))
+        else:
+            old_margin = self._position_margin(existing_position, instrument_type=instrument.get("instrument_type"), reference_price=reference_price)
+            new_margin = self._position_margin(hypothetical, instrument_type=instrument.get("instrument_type"), reference_price=reference_price)
+            incremental_margin = max(new_margin - old_margin, Decimal("0"))
         cost_contract = self.charges_calculator.estimate_contract(
             price=reference_price,
             quantity=request["quantity"],
@@ -1392,7 +1482,7 @@ class PaperTradingService:
         estimated_charges = cost_contract.total_charges
         required_cash = incremental_margin + estimated_charges
         if account.available_funds < required_cash and not self._reduces_risk(existing_position, hypothetical):
-            return self._build_rejected_result(account_scope, request, attribution, reason="Insufficient paper funds or margin"), account
+            return self._build_rejected_result(account_scope, request, {**attribution, **margin_metadata}, reason="Insufficient paper funds or margin"), account
 
         order = PaperOrder(
             account_scope=account_scope,
@@ -1409,6 +1499,7 @@ class PaperTradingService:
             status=PaperOrderStatus.PENDING,
             metadata={
                 **attribution,
+                **margin_metadata,
                 "reserved_margin": str(incremental_margin),
                 "estimated_charges": str(estimated_charges),
                 "cost_contract": cost_contract.journal_payload(),
@@ -1422,7 +1513,7 @@ class PaperTradingService:
         staged_events.append(("paper.orders.events", paper_order_event_payload(event_type="accepted", order=order)))
         order = self._persist_stop_limit_trigger_state_uow(uow, order=order, request=request, market_snapshot=market_snapshot)
 
-        if not self._should_fill_immediately(order, request=request, market_snapshot=market_snapshot):
+        if defer_fill or not self._should_fill_immediately(order, request=request, market_snapshot=market_snapshot):
             pending_order = order.model_copy(update={"status": PaperOrderStatus.OPEN, "updated_at": _utcnow()})
             pending_order = uow.update_order(pending_order)
             staged_events.append(("paper.orders.events", paper_order_event_payload(event_type="open", order=pending_order)))
@@ -1438,6 +1529,7 @@ class PaperTradingService:
             fill_price=fill_price,
             existing_position=existing_position,
             staged_events=staged_events,
+            option_margin=option_margin,
         )
 
     def _fill_order_uow(
@@ -1451,18 +1543,35 @@ class PaperTradingService:
         fill_price: Decimal,
         existing_position: PaperPosition | None,
         staged_events: List[Tuple[str, Dict[str, Any]]],
+        option_margin: PaperOptionMargin | None = None,
     ) -> Tuple[Dict[str, Any], PaperAccount]:
         reserved_margin = Decimal(str((order.metadata or {}).get("reserved_margin") or "0"))
-        old_margin = self._position_margin_in_use(existing_position, instrument_type=instrument.get("instrument_type"), reference_price=fill_price)
         new_position = self._apply_fill_to_position(account_scope=order.account_scope, position=existing_position, request=request, fill_price=fill_price, instrument=instrument)
         new_position = new_position.model_copy(update={"account_scope": order.account_scope})
-        new_margin = self._position_margin(new_position, instrument_type=instrument.get("instrument_type"), reference_price=fill_price)
-        margin_adjustment = new_margin - (old_margin + reserved_margin)
+        if str(instrument.get("instrument_type") or "").upper() in OPTION_TYPES:
+            if option_margin is None or option_margin.source == "estimate":
+                option_margin = self._option_margin(uow, existing_position, new_position, fill_price, requote=option_margin is None)
+            margin_adjustment = option_margin.delta - reserved_margin
+            new_margin = option_margin.by_position[PaperOptionMargin.key(new_position)]
+            order = order.model_copy(update={"metadata": {**order.metadata, "margin_source": option_margin.source}})
+        else:
+            old_margin = self._position_margin_in_use(existing_position, instrument_type=instrument.get("instrument_type"), reference_price=fill_price)
+            new_margin = self._position_margin(new_position, instrument_type=instrument.get("instrument_type"), reference_price=fill_price)
+            margin_adjustment = new_margin - (old_margin + reserved_margin)
         charges = Decimal(str((order.metadata or {}).get("estimated_charges") or "0"))
 
         projected_available = Decimal(account.available_funds) - margin_adjustment - charges
         if projected_available < 0 and not self._reduces_risk(existing_position, new_position):
-            return self._build_rejected_result(order.account_scope, request, dict(order.metadata or {}), reason="Insufficient funds for fill-time margin adjustment"), account
+            reason = "Insufficient funds for fill-time margin adjustment"
+            if option_margin is None:
+                return self._build_rejected_result(order.account_scope, request, dict(order.metadata or {}), reason=reason), account
+            rejected = uow.update_order(order.model_copy(update={
+                "status": PaperOrderStatus.REJECTED, "updated_at": _utcnow(),
+                "metadata": {**order.metadata, "rejection_reason": reason},
+            }))
+            account = self._apply_account_delta_uow(uow, account, reserve_delta=-reserved_margin, reserve_entry=order.order_id)
+            staged_events.append(("paper.orders.events", paper_order_event_payload(event_type="rejected", order=rejected)))
+            return {"mode": "paper", "status": "rejected", "reason": reason, "order": rejected.model_dump(mode="json")}, account
 
         if margin_adjustment != 0:
             account = self._apply_account_delta_uow(uow, account, reserve_delta=margin_adjustment, reserve_entry=order.order_id)
@@ -1546,6 +1655,16 @@ class PaperTradingService:
                 strict_preference=bool(exit_strategy_id),
             )
         new_position.metadata["margin_in_use"] = str(new_margin)
+        if option_margin is not None:
+            new_position.metadata.update(option_margin.metadata(new_position))
+            if len(option_margin.by_position) > 1:
+                for position in uow.list_positions(order.account_scope, only_open=True):
+                    key = PaperOptionMargin.key(position)
+                    if key in option_margin.by_position and key != PaperOptionMargin.key(new_position):
+                        updated = uow.upsert_position(position.model_copy(update={
+                            "metadata": {**position.metadata, **option_margin.metadata(position)},
+                        }))
+                        staged_events.append(("paper.positions.events", paper_position_event_payload(event_type="updated", position=updated)))
         new_position.metadata["last_price"] = str(fill_price)
         new_position.metadata.update(
             {

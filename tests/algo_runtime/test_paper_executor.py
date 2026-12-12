@@ -1048,3 +1048,97 @@ class PaperExecutorTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(result["changed"])
         self.assertEqual(self.repository.accounts["kite:test-paper"].available_funds, before)
+
+
+class _OptionCatalog(FakeInstrumentsRepository):
+    def get_instrument_by_exchange_symbol(self, exchange, tradingsymbol):
+        if tradingsymbol == "NIFTY24APR22200CE":
+            return {"instrument_token": 5002, "exchange": exchange, "tradingsymbol": tradingsymbol,
+                    "lot_size": 50, "instrument_type": "CE", "last_price": 40.0}
+        return super().get_instrument_by_exchange_symbol(exchange, tradingsymbol)
+
+
+class _BasketKite:
+    """Quotes a naked short at 150000 and a hedged spread at 40000."""
+
+    def __init__(self):
+        self.calls = []
+
+    def basket_order_margins(self, orders, consider_positions, mode):
+        self.calls.append((sorted((o["tradingsymbol"], o["transaction_type"], o["quantity"]) for o in orders), consider_positions))
+        total = 40000 if any(o["transaction_type"] == "BUY" for o in orders) else 150000
+        return {"initial": {"total": total}, "final": {"total": total}}
+
+
+class PaperOptionMarginTests(unittest.IsolatedAsyncioTestCase):
+    SCOPE = "kite:test-paper"
+
+    async def asyncSetUp(self):
+        self.repository = FakePaperRepository()
+        self.kite = _BasketKite()
+        self.market_runtime = FakeMarketRuntime({
+            5001: {"instrument_token": 5001, "last_price": 102.5, "depth": {"buy": [{"price": 102.5}], "sell": [{"price": 102.5}]}},
+            5002: {"instrument_token": 5002, "last_price": 40.0, "depth": {"buy": [{"price": 40.0}], "sell": [{"price": 40.0}]}},
+        })
+        self.patches = [
+            patch("backend.paper_runtime.service.asyncio.to_thread", new=_inline_to_thread),
+            patch("backend.paper_runtime.service.publish_event", autospec=True),
+        ]
+        for item in self.patches:
+            item.start()
+
+    async def asyncTearDown(self):
+        for item in self.patches:
+            item.stop()
+
+    def _service(self, kite):
+        return PaperTradingService(
+            repository=self.repository, instruments_repository=_OptionCatalog(),
+            market_data_runtime=self.market_runtime, option_margin_kite=lambda: kite,
+            default_starting_balance=Decimal("1000000.00"),
+        )
+
+    async def _order(self, service, symbol, side):
+        return await service.place_order(
+            account_scope=self.SCOPE,
+            order_payload={"exchange": "NFO", "tradingsymbol": symbol, "transaction_type": side, "variety": "regular",
+                           "product": "NRML", "order_type": "MARKET", "quantity": 50},
+            attribution={"algo_instance_id": "algo-opt"},
+        )
+
+    def _option_margin(self):
+        return sum(Decimal(p.metadata["margin_in_use"]) for p in self.repository.positions.values())
+
+    async def test_paper_option_margin_reprices_the_whole_book_with_kite(self):
+        service = self._service(self.kite)
+
+        short = await self._order(service, "NIFTY24APR22000CE", "SELL")
+        self.assertEqual(short["status"], "filled")
+        account = self.repository.get_account(self.SCOPE)
+        self.assertEqual(account.blocked_funds, Decimal("150000"))
+        self.assertEqual(self._option_margin(), Decimal("150000"))
+
+        hedge = await self._order(service, "NIFTY24APR22200CE", "BUY")
+        self.assertEqual(hedge["status"], "filled")
+        account = self.repository.get_account(self.SCOPE)
+        # The hedge lowers the book margin; every leg carries its Kite-quoted share.
+        self.assertEqual(account.blocked_funds, Decimal("40000"))
+        self.assertEqual(self._option_margin(), Decimal("40000"))
+        self.assertEqual({p.metadata["margin_source"] for p in self.repository.positions.values()}, {"kite_basket"})
+        self.assertTrue(all(consider is False for _, consider in self.kite.calls))
+        self.assertIn([("NIFTY24APR22000CE", "SELL", 50), ("NIFTY24APR22200CE", "BUY", 50)], [legs for legs, _ in self.kite.calls])
+
+        await self._order(service, "NIFTY24APR22000CE", "BUY")
+        await self._order(service, "NIFTY24APR22200CE", "SELL")
+        self.assertEqual(self.repository.get_account(self.SCOPE).blocked_funds, Decimal("0"))
+        self.assertEqual(self._option_margin(), Decimal("0"))
+
+    async def test_paper_option_margin_falls_back_to_the_estimate_without_kite(self):
+        service = self._service(None)
+
+        result = await self._order(service, "NIFTY24APR22000CE", "SELL")
+
+        self.assertEqual(result["status"], "filled")
+        position = next(iter(self.repository.positions.values()))
+        self.assertEqual(position.metadata["margin_source"], "estimate")
+        self.assertEqual(self.repository.get_account(self.SCOPE).blocked_funds, Decimal("102.5") * 50 * Decimal("1.25"))
