@@ -482,6 +482,49 @@ def test_orphan_recovery_skips_existing_records_and_live_local_processes(tmp_pat
     assert not any(action == "recover" for action, _ in api.calls)
 
 
+def test_orphan_recovery_finishes_persisted_cleanup_with_lost_identity(tmp_path, monkeypatch):
+    api = FakeApi()
+    api.jobs = []
+    api.orphan_candidates = [{"job_id": "hsj_1", "lease_epoch": 1, "attempt": 1}]
+    sup = _supervisor(tmp_path, api)
+    sup._persist(AttemptRecord(
+        job_id="hsj_1", lease_owner="sup-before-restart", lease_epoch=1, attempt=1,
+        phase="cleanup_required", error="process_identity_lost,cleanup_unresolved",
+        identity={"pid": 123, "pgid": 123},
+    ))
+    monkeypatch.setattr(sup, "_terminate_identity", lambda *_: "identity_lost")
+    assert sup.startup_recover()[0]["phase"] == "cleanup_required"
+    assert api.calls == [("job_state", {
+        "job_id": "hsj_1", "lease_owner": "sup-before-restart", "lease_epoch": 1, "attempt": 1,
+    })]
+
+    proc_root = tmp_path / "proc"
+    proc_root.mkdir()
+    scan = sup._scan_child_jobs
+    monkeypatch.setattr(sup, "_scan_child_jobs", lambda: None)
+    sup.run_once()
+    assert sup._load_records()[0].phase == "cleanup_required"
+    assert not any(action == "recover" for action, _ in api.calls)
+
+    monkeypatch.setattr(sup, "_scan_child_jobs", lambda: scan(proc_root))
+    recover = api.recover
+
+    def fence_orphan(job_id, **kwargs):
+        return {**recover(job_id, **kwargs), "reason": "lease_expired_orphan"}
+
+    monkeypatch.setattr(api, "recover", fence_orphan)
+    sup.run_once()
+    record = sup._load_records()[0]
+    assert record.phase == "cleanup_resolved" and record.error is None
+    assert sup.startup_recover() == []
+    assert sup.retry_cleanup() == []
+    sup.run_once()  # Even if discovery repeats the candidate, the record is finished.
+    assert [args for action, args in api.calls if action == "recover"] == [{
+        "job_id": "hsj_1", "lease_owner": "sup-test", "lease_epoch": 1,
+        "attempt": 1, "orphan_cleanup_confirmed": True,
+    }]
+
+
 def test_startup_recover_terminates_surviving_child(tmp_path):
     api = FakeApi()
     sup = _supervisor(tmp_path, api)
@@ -498,7 +541,7 @@ def test_startup_recover_terminates_surviving_child(tmp_path):
             strategy_id="hs_1",
             attempt=1,
             lease_epoch=1,
-            lease_owner="sup-test",
+            lease_owner="sup-before-restart",
             phase="running",
             identity=handle.identity.to_dict(),
         )
@@ -507,6 +550,9 @@ def test_startup_recover_terminates_surviving_child(tmp_path):
     assert handle.poll() is not None  # the surviving child was terminated
     assert any(a["job_id"] == "hsj_1" for a in actions)
     assert sup._load_records()[0].phase in {"fenced", "cleanup_resolved"}
+    assert [(action, args["lease_owner"]) for action, args in api.calls] == [
+        ("fence", "sup-before-restart"), ("process_cleanup", "sup-before-restart"),
+    ]
 
 
 def test_startup_recover_spawning_without_identity_never_signals(tmp_path):
@@ -603,6 +649,8 @@ def test_cleanup_api_refusal_is_retryable(tmp_path):
     assert result["cleanup_required"] is True
     assert sup._load_records()[0].phase == "cleanup_required"
 
+    assert any(action == "process_cleanup" and args["state"] == "confirmed" for action, args in api.calls)
+    api.job_state_payload["process_cleanup_state"] = "confirmed"
     api.fence_error = None
     retried = sup.retry_cleanup()
     assert retried and retried[0]["resolved"] is True

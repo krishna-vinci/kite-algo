@@ -306,6 +306,9 @@ class AttemptRecord:
     def to_json(self) -> str:
         return json.dumps(asdict(self), sort_keys=True)
 
+    def is_lost_cleanup(self) -> bool:
+        return self.phase == "cleanup_required" and "process_identity_lost" in str(self.error or "").split(",")
+
 
 class HostedSupervisor:
     def __init__(
@@ -381,17 +384,22 @@ class HostedSupervisor:
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
 
+    def _read_attempt_record(self, path: Path) -> Optional[AttemptRecord]:
+        try:
+            return AttemptRecord(**json.loads(path.read_text(encoding="utf-8")))
+        except (OSError, TypeError, ValueError):
+            logger.warning("supervisor_attempt_record_unreadable", extra={"path": str(path)})
+            return None
+
     def _load_records(self) -> List[AttemptRecord]:
         directory = self._workspace / "attempts"
         if not directory.is_dir():
             return []
         records: List[AttemptRecord] = []
         for path in sorted(directory.glob("*.json")):
-            try:
-                payload = json.loads(path.read_text(encoding="utf-8"))
-                records.append(AttemptRecord(**payload))
-            except Exception:  # pragma: no cover - corrupt record is skipped
-                logger.warning("supervisor_attempt_record_unreadable", extra={"path": str(path)})
+            record = self._read_attempt_record(path)
+            if record is not None:
+                records.append(record)
         return records
 
     # -- discovery ----------------------------------------------------------
@@ -449,18 +457,26 @@ class HostedSupervisor:
             job_id = job["job_id"]
             if job_id in tracked_jobs:
                 logger.warning("hosted_supervisor_orphan_process_tracked", extra={"job_id": job_id})
-            elif not self._attempt_path(job_id).exists():
-                candidates.append(job)
+                continue
+            path = self._attempt_path(job_id)
+            record = None
+            if path.exists():
+                record = self._read_attempt_record(path)
+                if record is None or not record.is_lost_cleanup() or (
+                    record.job_id, record.lease_epoch, record.attempt
+                ) != (job_id, job["lease_epoch"], job["attempt"]):
+                    continue
+            candidates.append((job, record))
         if not candidates:
             return
         child_jobs = self._scan_child_jobs()
-        for job in candidates:
+        for job, record in candidates:
             job_id = job["job_id"]
             if child_jobs is None or job_id in child_jobs:
                 logger.warning("hosted_supervisor_orphan_process_unproven", extra={"job_id": job_id})
                 continue
             try:
-                self.api.recover(
+                result = self.api.recover(
                     job_id, lease_owner=self.config.lease_owner, lease_epoch=job["lease_epoch"],
                     attempt=job["attempt"], orphan_cleanup_confirmed=True,
                 )
@@ -469,34 +485,45 @@ class HostedSupervisor:
                     continue
                 logger.warning("hosted_supervisor_orphan_recovery_failed", extra={"job_id": job_id}, exc_info=True)
                 return
+            if record is not None and result.get("reason") == "lease_expired_orphan":
+                record.phase = "cleanup_resolved"
+                record.error = None
+                self._persist(record)
 
     # -- cleanup helper -----------------------------------------------------
 
     _TERMINAL_STATUSES = {"recovery_required", "stopped", "failed"}
 
-    def _state_or_none(self, job_id: str, epoch: int, attempt: int) -> Optional[Dict[str, Any]]:
+    def _state_or_none(
+        self, job_id: str, epoch: int, attempt: int, *, lease_owner: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
         try:
             return self.api.job_state(
-                job_id, lease_owner=self.config.lease_owner, lease_epoch=epoch, attempt=attempt
+                job_id, lease_owner=lease_owner or self.config.lease_owner, lease_epoch=epoch, attempt=attempt
             )
         except (SupervisorApiError, SupervisorTransportError):
             return None
 
-    def _report_process_cleanup(self, job_id: str, epoch: int, attempt: int, state: str) -> bool:
+    def _report_process_cleanup(
+        self, job_id: str, epoch: int, attempt: int, state: str, *, lease_owner: Optional[str] = None,
+    ) -> bool:
         """Best-effort attempt-bound cleanup evidence report (never raises)."""
         try:
             self.api.process_cleanup(
                 job_id,
-                lease_owner=self.config.lease_owner,
+                lease_owner=lease_owner or self.config.lease_owner,
                 lease_epoch=epoch,
                 attempt=attempt,
                 state=state,
             )
             return True
         except Exception as exc:  # best effort; local control flow is unaffected
+            error = type(exc).__name__
+            if isinstance(exc, SupervisorApiError):
+                error = f"HTTP {exc.status_code} {exc.reason or ''}".rstrip()
             logger.warning(
-                "hosted_supervisor_process_cleanup_report_failed",
-                extra={"job_id": job_id, "state": state, "error": type(exc).__name__},
+                "hosted_supervisor_process_cleanup_report_failed: %s", error,
+                extra={"job_id": job_id, "state": state},
             )
             return False
 
@@ -617,7 +644,7 @@ class HostedSupervisor:
         return {"ok": True, "reason": None, "state": state}
 
     def _fail_closed(
-        self, job_id: str, epoch: int, attempt: int, *, reason: str
+        self, job_id: str, epoch: int, attempt: int, *, reason: str, lease_owner: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Fence while the lease is live, recover once expired, then confirm.
 
@@ -628,6 +655,7 @@ class HostedSupervisor:
         or transport error, and a still-live lease, leaves ``cleanup_required``
         so the caller keeps the retry record and never claims success.
         """
+        lease_owner = lease_owner or self.config.lease_owner
         report: Dict[str, Any] = {
             "fence": "not_attempted",
             "recover": "not_attempted",
@@ -638,7 +666,7 @@ class HostedSupervisor:
         def _try_fence() -> str:
             try:
                 self.api.fence(
-                    job_id, lease_owner=self.config.lease_owner, lease_epoch=epoch, attempt=attempt, reason=reason
+                    job_id, lease_owner=lease_owner, lease_epoch=epoch, attempt=attempt, reason=reason
                 )
                 return "ok"
             except SupervisorApiError as exc:
@@ -649,7 +677,7 @@ class HostedSupervisor:
         def _try_recover() -> str:
             try:
                 self.api.recover(
-                    job_id, lease_owner=self.config.lease_owner, lease_epoch=epoch, attempt=attempt, reason=reason
+                    job_id, lease_owner=lease_owner, lease_epoch=epoch, attempt=attempt, reason=reason
                 )
                 return "ok"
             except SupervisorApiError as exc:
@@ -673,7 +701,7 @@ class HostedSupervisor:
 
         # Everything else (including HOSTED_ATTEMPT_FENCED/STOPPED) must be
         # confirmed by an authenticated state read.
-        state = self._state_or_none(job_id, epoch, attempt)
+        state = self._state_or_none(job_id, epoch, attempt, lease_owner=lease_owner)
         if state is not None and str(state.get("status") or "") in self._TERMINAL_STATUSES:
             report["cleanup_required"] = False
             report["terminal_confirmed"] = True
@@ -694,16 +722,26 @@ class HostedSupervisor:
             except Exception as exc:  # pragma: no cover - defensive
                 process_result = "identity_unreadable"
                 notes.append(f"identity_unreadable:{type(exc).__name__}")
-            if process_result in {"group_unresolved"}:
-                notes.append("process_group_unresolved")
-            elif process_result == "identity_lost":
-                # We did not signal anything we could not prove; record it.
-                notes.append("process_identity_lost")
+        elif record.is_lost_cleanup():
+            process_result = "identity_lost"
+        if process_result == "group_unresolved":
+            notes.append("process_group_unresolved")
+        elif process_result == "identity_lost":
+            notes.append("process_identity_lost")
 
         authority_ok = True
         if record.lease_epoch is not None and record.attempt is not None:
+            epoch, attempt = int(record.lease_epoch), int(record.attempt)
+            if process_result == "identity_lost":
+                state = self._state_or_none(record.job_id, epoch, attempt, lease_owner=record.lease_owner) or {}
+                if state.get("status") in self._TERMINAL_STATUSES:
+                    return {"resolved": True, "process": process_result, "notes": notes}
+                if record.is_lost_cleanup() or state.get("process_cleanup_state") != "confirmed":
+                    # A normal fence would remove the job from orphan discovery
+                    # before the sweep can prove absence and release its session.
+                    return {"resolved": False, "process": process_result, "notes": notes}
             cleanup = self._fail_closed(
-                record.job_id, int(record.lease_epoch), int(record.attempt), reason=reason
+                record.job_id, epoch, attempt, reason=reason, lease_owner=record.lease_owner,
             )
             authority_ok = not cleanup["cleanup_required"]
             # Report attempt-bound process-cleanup evidence for the operator.
@@ -711,12 +749,14 @@ class HostedSupervisor:
                 process_state = "unresolved"  # an unrecorded child may exist
             elif record.identity is None:
                 process_state = "confirmed"  # nothing was spawned
-            elif process_result in {"exited", "terminated", "killed", "group_terminated", "group_killed", "clean"}:
+            elif process_result in {
+                "exited", "terminated", "killed", "group_terminated", "group_killed", "clean", "identity_lost",
+            }:
                 process_state = "confirmed"
             else:
                 process_state = "unresolved"
             self._report_process_cleanup(
-                record.job_id, int(record.lease_epoch), int(record.attempt), process_state
+                record.job_id, epoch, attempt, process_state, lease_owner=record.lease_owner,
             )
         elif record.phase not in {"claiming", "claim_refused", "api_unreachable"}:
             authority_ok = True
