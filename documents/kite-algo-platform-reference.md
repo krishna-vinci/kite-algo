@@ -755,7 +755,9 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 | --- | --- | --- | --- |
 | Cancel pending | EXISTS | EXISTS | Reductions and protective legs cannot be cancelled |
 | Dead-submission disposition | EXISTS | EXISTS | |
-| Option owner exit | EXISTS | EXISTS | Via `option_run_repair.py:427-621` |
+| Option owner exit | EXISTS | EXISTS | Via `option_run_repair.py`. Live legs carry the frozen Kite `broker_token` as `instrument_token`; a leg without one is resolved by exchange and symbol from the current instrument catalog (`reduction/metadata.py` `resolve_by_symbol`), else `INSTRUMENT_METADATA_MISSING`. A live run still `entering` with fills exits through the interrupted-entry path (`options/execution/entry_abort.py`). |
+| Interrupted live option entry | EXISTS | n/a | Runtime recovery (`runtime_recovery.py` `recover_interrupted_option_entries`) finds live entries whose job died after hedges filled but before shorts were released: cancels the withheld short steps, then closes the filled hedges in full (staged exit passes `no_open_shorts` only when every short is proven unsent and no sell is outstanding). A refused entry with nothing sent closes its run as unsent, so continuation is not blocked. |
+| Margin on live option approval | EXISTS | n/a | Live option entry requests store Kite basket margin (`basket_order_margins`, positions considered) in `decision_evidence.margin`: required, final, available, checked time, source `kite_basket` or `unavailable`. Shown on the approvals inbox. Paper margin stays heuristic. |
 | Flatten | EXISTS | EXISTS | Live non-option books use the attributed reduction executor and durable attempts. The request returns in progress after ten seconds while the status route reports each book. Live owner option exits account for every physical child and keep hedges until shorts are settled. Paper uses the governed plan path (`owner_actions.py`, `option_run_repair.py`). |
 | Kill switch (`POST` and `GET /api/platform/kill-switch`) | EXISTS | EXISTS | Owner session and same-origin POST with `confirm: "FLATTEN ALL"`. Persists the operation, closes all live lanes, requests every active job stop, runs account close including manual positions and working orders, then flattens paper books. POST waits up to ten seconds. GET shows live finality, account-close rows, reasons, remaining exposure and the GTT warning. |
 
@@ -767,6 +769,10 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   Dead submissions stay visible as individual blocked items. Affected books wait for proven claim settlement.
   Unresolved protective stages hold their run and books of the affected underlying
   (`backend/api/services/owner_actions.py`, `backend/api/services/flatten_fence.py`, `backend/strategies/live_adapter.py`).
+- **Kill-switch dead jobs.** A job counts as stopped when stop was requested, its lease expired more than
+  `IDEMPOTENCY_PROCESSING_TTL_SECONDS + 30` s ago and the account has no open Kite write claim
+  (`kill_switch.py` `_dead_lease_reason`). Otherwise it is listed as waiting with `write_claim_open` or
+  `write_claim_unreadable`.
 - **Kill-switch recovery.** The owner-action journal links each manifest atomically to the live close. An
   existing owner account close is adopted. Recovery reasserts lane closure and job stops only while the
   live part is active on the original IST day. A settings-route lane change records `ended_by_owner` with
