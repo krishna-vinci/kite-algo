@@ -18,7 +18,7 @@ bid-ask spread.
 ## Test 1: entry and Owner Exit (around 09:45)
 
 1. Open **Options → Ready-made** (`/options/ready-made`).
-2. Choose: NIFTY, Iron condor, 1 lot, nearest expiry, wing width 2, distance 4 strikes,
+2. Choose: NIFTY, Iron condor, 1 lot, **expiry 22 Dec** (not 15 Dec: the strategy refuses an expiry within 1 trading day, and stale 11 Dec runs used 15 Dec strikes), wing width 2, distance 4 strikes,
    "Closes at a loss of" ₹1,500. Choose **Real money**, then **Confirm, real money**.
 3. Open **Strategies → Approvals** (`/strategies/approvals`). Check the margin line against Kite's
    margin. Approve.
