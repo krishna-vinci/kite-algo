@@ -64,6 +64,7 @@ scripts/*
 !scripts/smoke_alerts.sh
 !scripts/restore_drill.sh
 !scripts/alerts_capacity_benchmark.py
+!scripts/daily_reconcile.py
 !scripts/ops/
 scripts/ops/*
 !scripts/ops/pg_backup.sh

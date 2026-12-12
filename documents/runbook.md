@@ -12,6 +12,27 @@ python3 scripts/live_test_watch.py precheck
 This prints PASS/WARN/FAIL lines, plus open option runs, orders in flight and Kite positions.
 It is read-only and safe at any time.
 
+## Daily reconciliation
+
+Run after the last fills have reached the app, on the same IST day.
+
+```bash
+python3 scripts/daily_reconcile.py
+```
+
+`--date YYYY-MM-DD` explicitly selects today's IST date. Kite and the app supply current
+snapshots, so run it before midnight IST and keep the resulting
+`documents/research/reconcile-<date>.json` for review.
+
+- **PASS** (exit 0) means orders, fills and net quantities agree, with no unfinished option
+  runs, open claims, unaccounted claim fills or expired leases in active job statuses.
+- **MISMATCH** (exit 1) means the JSON has differences, outstanding work or a snapshot error.
+  Start with the nonzero counts. Look up the order IDs, trade IDs or claim IDs in Kite and
+  the app. An active option run can be expected, so check its environment and status.
+- In `positions`, `delta` is the strategy books plus the manual book minus Kite net quantity.
+  The manual book comes from recorded unlinked fills and audited adjustments. Settled CNC
+  holdings can produce a delta because Kite reports them separately from net positions.
+
 ## An option position is open and the app is down or stuck
 
 1. The worst loss is capped: real money takes hedged structures only.
