@@ -32,6 +32,7 @@ class FakeApi:
     def __init__(self) -> None:
         self.calls = []
         self.jobs = [{"job_id": "hsj_1", "strategy_id": "hs_1", "attempt": 1, "lease_epoch": 0, "status": "queued"}]
+        self.orphan_candidates = []
         #: One dict per log shipment (job/live/raw text/redacted text), in order.
         self.log_shipments = []
         self.lease_epoch = 1
@@ -65,6 +66,9 @@ class FakeApi:
     def list_jobs(self, *, status="queued", limit=50):
         self._record("list_jobs", status=status)
         return list(self.jobs)
+
+    def list_orphan_candidates(self, **_kwargs):
+        return list(self.orphan_candidates)
 
     def claim(self, job_id, **kwargs):
         self._record("claim", job_id=job_id, **kwargs)
@@ -443,6 +447,39 @@ def test_signal_handler_sets_stop_flag(tmp_path):
 # ---------------------------------------------------------------------------
 # restart cleanup
 # ---------------------------------------------------------------------------
+
+
+def test_orphan_recovery_skips_existing_records_and_live_local_processes(tmp_path, monkeypatch, caplog):
+    api = FakeApi()
+    api.jobs = []
+    api.orphan_candidates = [
+        {"job_id": job_id, "lease_epoch": 2, "attempt": 1}
+        for job_id in ("hsj_gone", "hsj_live", "hsj_recorded", "hsj_tracked")
+    ]
+    sup = _supervisor(tmp_path, api)
+    sup._attempt_path("hsj_recorded").write_text("unreadable record")
+    sup._active["hsj_tracked"] = object()
+
+    proc_root = tmp_path / "proc"
+    child = proc_root / str(os.getpid() + 1)
+    child.mkdir(parents=True)
+    (child / "status").write_text(f"State:\tS (sleeping)\nUid:\t{os.geteuid()}\n")
+    (child / "cmdline").write_bytes(b"python\0-m\0kite_algo_worker.hosted\0/old/source/hsj_live/hsv_1.py\0")
+    scan = sup._scan_child_jobs
+    monkeypatch.setattr(sup, "_scan_child_jobs", lambda: scan(proc_root))
+
+    assert sup.run_once() == {"status": "idle"}
+    assert [args for action, args in api.calls if action == "recover"] == [{
+        "job_id": "hsj_gone", "lease_owner": "sup-test", "lease_epoch": 2,
+        "attempt": 1, "orphan_cleanup_confirmed": True,
+    }]
+    assert any(record.job_id == "hsj_live" for record in caplog.records if hasattr(record, "job_id"))
+
+    # A worker-UID descendant with an unidentified command line could be the orphan.
+    (child / "cmdline").write_bytes(b"python\0-c\0pass\0")
+    api.calls.clear()
+    sup.run_once()
+    assert not any(action == "recover" for action, _ in api.calls)
 
 
 def test_startup_recover_terminates_surviving_child(tmp_path):

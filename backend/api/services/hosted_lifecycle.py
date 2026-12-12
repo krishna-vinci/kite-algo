@@ -40,6 +40,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from fastapi import Request
+from sqlalchemy import select, text, update
 
 from backend.api.repositories.algo_worker_repo import SqlAlchemyAlgoWorkerRepository, WorkerToken
 from backend.api.routers.worker_shared import (
@@ -48,7 +49,10 @@ from backend.api.routers.worker_shared import (
     create_worker_run_for_token,
 )
 from backend.api.schemas.worker import WorkerRunCreateRequest, WorkerTokenCreateRequest
+from backend.api.services.kill_switch import DEAD_LEASE_GRACE_S
+from backend.broker_api.orders.admission import has_open_claims
 from backend.platform.owner_alerts import alert_owner_nowait
+from backend.platform.status import LIVE_JOB_STATUSES
 from backend.strategies import service as strategy_service
 from backend.strategies.attribution import RunBindingInput
 from backend.strategies.models import StrategyJob
@@ -77,6 +81,7 @@ __all__ = [
 ]
 
 _LIVE_STATUSES = ("starting", "running")
+_ORPHAN_REASON = "lease_expired_orphan"
 
 
 class HostedLifecycleError(Exception):
@@ -979,6 +984,70 @@ async def release(
     }
 
 
+def _orphan_candidate_filter(now: datetime):
+    return (
+        StrategyJob.status.in_(LIVE_JOB_STATUSES),
+        StrategyJob.lease_until < now - timedelta(seconds=DEAD_LEASE_GRACE_S),
+    )
+
+
+def list_orphan_candidates(*, strategy_repo: SqlAlchemyStrategyRepository, after_job_id: str, limit: int):
+    """Find expired leases, including jobs with a stop request still pending."""
+    with strategy_repo.session_factory() as db:
+        rows = db.execute(
+            select(StrategyJob.id, StrategyJob.lease_epoch, StrategyJob.attempt)
+            .where(*_orphan_candidate_filter(_utcnow()), StrategyJob.id > after_job_id)
+            .order_by(StrategyJob.id)
+            .limit(limit)
+        )
+        return [{"job_id": row.id, "lease_epoch": row.lease_epoch, "attempt": row.attempt} for row in rows]
+
+
+def _expire_orphan(
+    strategy_repo: SqlAlchemyStrategyRepository, job_id: str, reporter: str, lease_epoch: int, attempt: int,
+) -> str:
+    """Apply the fence, cleanup report and worker revocation in one transaction."""
+    with strategy_repo.session_factory() as db, db.begin():
+        # The supervisor fence and reconciliation both lock the parent first.
+        strategy_id = strategy_repo._strategy_id_for_job(db, job_id)
+        if strategy_id is None:
+            raise HostedLifecycleError(404, "HOSTED_JOB_NOT_FOUND")
+        strategy_repo._lock_strategy(db, strategy_id)
+        now = _utcnow()
+        authority = (
+            StrategyJob.id == job_id, StrategyJob.lease_epoch == lease_epoch, StrategyJob.attempt == attempt,
+        )
+        job = db.execute(
+            select(StrategyJob).where(*authority, *_orphan_candidate_filter(now)).with_for_update()
+        ).scalar_one_or_none()
+        if job is None:
+            raise HostedLifecycleError(409, "HOSTED_FENCE_REFUSED")
+        if not job.account_scope or has_open_claims(db, job.account_scope):
+            raise HostedLifecycleError(409, "HOSTED_ORPHAN_WRITE_CLAIM_OPEN")
+
+        fenced = db.execute(
+            update(StrategyJob).where(*authority, StrategyJob.status == job.status).values(
+                status="recovery_required", recovery_required_at=now, lease_until=None, updated_at=now,
+                process_cleanup_state="confirmed", process_cleanup_at=now, process_cleanup_actor=reporter,
+                last_error=_ORPHAN_REASON,
+            )
+        )
+        if not fenced.rowcount:
+            raise HostedLifecycleError(409, "HOSTED_FENCE_REFUSED")
+        if job.run_id:
+            db.execute(text("""
+                UPDATE public.algo_worker_runs
+                SET worker_session_nonce = NULL, worker_session_claimed_at = NULL, updated_at = NOW()
+                WHERE strategy_run_id = :run_id
+            """), {"run_id": job.run_id})
+        if job.token_id:
+            db.execute(text("""
+                UPDATE public.algo_worker_tokens SET status = 'revoked', updated_at = NOW()
+                WHERE token_id = :token_id
+            """), {"token_id": job.token_id})
+        return strategy_id
+
+
 async def expire(
     *,
     strategy_repo: SqlAlchemyStrategyRepository,
@@ -988,6 +1057,7 @@ async def expire(
     lease_epoch: int,
     attempt: int,
     reason: str = "lease_expired",
+    orphan_cleanup_confirmed: bool = False,
 ) -> Dict[str, Any]:
     """Authenticated lease-loss recovery for an EXPIRED attempt.
 
@@ -998,6 +1068,18 @@ async def expire(
     execution authority — it durably fences the attempt to ``recovery_required``
     and revokes the child token. A still-live lease is refused (use ``fence``).
     """
+    if orphan_cleanup_confirmed:
+        strategy_id = await asyncio.to_thread(_expire_orphan, strategy_repo, job_id, lease_owner, lease_epoch, attempt)
+        logger.warning("Hosted job %s fenced: %s", job_id, _ORPHAN_REASON)
+        alert_owner_nowait(
+            key=f"hosted-orphan:{job_id}",
+            title="A strategy job was lost in a restart and was closed",
+            message=f"Job {job_id} for strategy {strategy_id} is awaiting reconciliation.",
+            tags=["warning"],
+        )
+        return {
+            "status": "recovery_required", "job_id": job_id, "replacement_blocked": True, "reason": _ORPHAN_REASON,
+        }
     job = await asyncio.to_thread(strategy_repo.get_job_by_id, job_id)
     job = require_job_authority(
         job,

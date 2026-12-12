@@ -55,6 +55,11 @@ class FenceRequest(_Authority):
     reason: Optional[str] = Field(default=None, max_length=200)
 
 
+class RecoverRequest(FenceRequest):
+    #: For an orphan, lease_owner identifies the supervisor reporting cleanup.
+    orphan_cleanup_confirmed: bool = False
+
+
 class ChildLaunchConfigResponse(BaseModel):
     """The one-time child configuration handed to the supervisor.
 
@@ -184,6 +189,16 @@ class JobListResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     jobs: List[JobSummaryResponse] = Field(default_factory=list)
+
+
+class OrphanCandidate(BaseModel):
+    job_id: str
+    lease_epoch: int
+    attempt: int
+
+
+class OrphanCandidateListResponse(BaseModel):
+    jobs: List[OrphanCandidate]
 
 
 class JobSourceResponse(BaseModel):

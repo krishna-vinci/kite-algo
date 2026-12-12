@@ -116,6 +116,13 @@ class LifecycleApiClient:
         payload = self._request("GET", "/hosted-supervisor/jobs", params={"status": status, "limit": limit})
         return list(payload.get("jobs") or [])
 
+    def list_orphan_candidates(self, *, after_job_id: str, limit: int) -> List[Dict[str, Any]]:
+        payload = self._request(
+            "GET", "/hosted-supervisor/jobs/orphan-candidates",
+            params={"after_job_id": after_job_id, "limit": limit},
+        )
+        return list(payload.get("jobs") or [])
+
     def claim(
         self,
         job_id: str,
@@ -212,17 +219,16 @@ class LifecycleApiClient:
         )
 
     def recover(
-        self, job_id: str, *, lease_owner: str, lease_epoch: int, attempt: int, reason: str = "lease_expired"
+        self, job_id: str, *, lease_owner: str, lease_epoch: int, attempt: int, reason: str = "lease_expired",
+        orphan_cleanup_confirmed: bool = False,
     ) -> Dict[str, Any]:
+        body = {"lease_owner": lease_owner, "lease_epoch": lease_epoch, "attempt": attempt, "reason": reason}
+        if orphan_cleanup_confirmed:
+            body["orphan_cleanup_confirmed"] = True
         return self._request(
             "POST",
             f"/hosted-supervisor/jobs/{job_id}/recover",
-            body={
-                "lease_owner": lease_owner,
-                "lease_epoch": lease_epoch,
-                "attempt": attempt,
-                "reason": reason,
-            },
+            body=body,
         )
 
     def process_logs(

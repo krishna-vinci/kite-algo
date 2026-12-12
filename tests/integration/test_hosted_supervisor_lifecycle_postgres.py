@@ -22,6 +22,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
+import httpx
 import psycopg2  # real psycopg2 BEFORE the stubs
 import pytest
 
@@ -39,6 +40,9 @@ from sqlalchemy.orm import sessionmaker  # noqa: E402
 from sqlalchemy.pool import NullPool  # noqa: E402
 
 from backend.api.services import hosted_lifecycle  # noqa: E402
+from backend.api.routers.hosted_lifecycle import router  # noqa: E402
+from backend.api.services.owner_actions import _job_stop_view  # noqa: E402
+from backend.strategies.supervisor_auth import HEADER_NAME  # noqa: E402
 from backend.strategies.repository import (  # noqa: E402
     SqlAlchemyStrategyRepository,
     StrategyConflict,
@@ -368,6 +372,125 @@ def test_racing_recover_fences_once(env):
     assert len(results) == 1
     assert len(errors) == 1
     assert repo.get_job(OWNER, job.id).status == "recovery_required"
+
+
+@pytest.fixture()
+def orphan_api(env, monkeypatch):
+    factory, _engine = env
+    app = FastAPI()
+    app.include_router(router, prefix="/api")
+    app.state.strategies_session_factory = factory
+    app.state.algo_worker_repository = FakeWorkerRepository()
+    monkeypatch.setenv("HOSTED_SUPERVISOR_CREDENTIAL", "orphan-test")
+    alerts = []
+    monkeypatch.setattr(hosted_lifecycle, "alert_owner_nowait", lambda **kw: alerts.append(kw))
+
+    async def request(method, path, *, authenticated=True, **kwargs):
+        headers = {HEADER_NAME: "orphan-test"} if authenticated else {}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            return await client.request(method, f"/api/hosted-supervisor/jobs/{path}", headers=headers, **kwargs)
+
+    async def recover(job_id, *, epoch=1):
+        return await request("POST", f"{job_id}/recover", json={
+            "lease_owner": "sup-B", "lease_epoch": epoch, "attempt": 1, "orphan_cleanup_confirmed": True,
+        })
+
+    return request, recover, alerts
+
+
+def _age_job_lease(conn, job_id):
+    conn.execute(text("UPDATE strategy_jobs SET lease_until = :lease WHERE id = :id"), {
+        "id": job_id,
+        "lease": datetime.now(timezone.utc) - timedelta(seconds=hosted_lifecycle.DEAD_LEASE_GRACE_S + 60),
+    })
+
+
+def test_supervisor_closes_orphan_with_confirmed_cleanup_and_revokes_authority(env, orphan_api):
+    factory, engine = env
+    repo, job = _seed_job(factory)
+    _prepare_context(factory, repo, job)
+    launched = repo.get_job(OWNER, job.id)
+    assert launched.stop_requested_at is None
+    with engine.begin() as conn:
+        _age_job_lease(conn, job.id)
+        conn.execute(text("""
+            INSERT INTO algo_worker_tokens (token_id, name, token_hash) VALUES (:token, 'test', :token)
+        """), {"token": launched.token_id})
+        conn.execute(text("""
+            INSERT INTO algo_worker_runs (strategy_run_id, token_id, template_id, account_scope, execution_mode,
+                                          worker_session_nonce, worker_session_claimed_at)
+            VALUES (:run, :token, 'test', 'kite:paper', 'paper', 'fake-nonce', NOW())
+        """), {"run": launched.run_id, "token": launched.token_id})
+
+    request, recover, alerts = orphan_api
+
+    async def race():
+        assert (await request("GET", "orphan-candidates", authenticated=False)).status_code == 401
+        candidates = (await request("GET", "orphan-candidates")).json()["jobs"]
+        assert {"job_id": job.id, "lease_epoch": 1, "attempt": 1} in candidates
+        assert (await recover(job.id, epoch=0)).status_code == 409
+        return await asyncio.gather(recover(job.id), recover(job.id))
+
+    replies = asyncio.run(race())
+    assert sorted(reply.status_code for reply in replies) == [200, 409]
+    assert next(reply for reply in replies if reply.is_success).json()["reason"] == "lease_expired_orphan"
+    closed = repo.get_job(OWNER, job.id)
+    assert closed.status == "recovery_required"
+    assert closed.process_cleanup_state == "confirmed" and closed.process_cleanup_actor == "sup-B"
+    assert closed.last_error == "lease_expired_orphan" and closed.lease_until is None
+    assert _job_stop_view(closed)["proven_stopped"]
+    assert [alert["key"] for alert in alerts] == [f"hosted-orphan:{job.id}"]
+    assert alerts[0]["title"] == "A strategy job was lost in a restart and was closed"
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT status FROM algo_worker_tokens WHERE token_id = :token"),
+                            {"token": launched.token_id}).scalar_one() == "revoked"
+        session = conn.execute(text("""
+            SELECT worker_session_nonce, worker_session_claimed_at FROM algo_worker_runs WHERE strategy_run_id = :run
+        """), {"run": launched.run_id}).one()
+        assert tuple(session) == (None, None)
+
+
+def test_orphan_recovery_leaves_a_fresh_lease_untouched(env, orphan_api):
+    factory, engine = env
+    repo, job = _seed_job(factory)
+    request, recover, alerts = orphan_api
+    original = repo.get_job(OWNER, job.id)
+    listed = asyncio.run(request("GET", "orphan-candidates")).json()["jobs"]
+    assert all(candidate["job_id"] != job.id for candidate in listed)
+    assert asyncio.run(recover(job.id)).status_code == 409
+    after = repo.get_job(OWNER, job.id)
+    assert (after.status, after.lease_until, after.process_cleanup_state) == ("starting", original.lease_until, None)
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE strategy_jobs SET lease_until = NOW() - interval '1 second' WHERE id = :id"),
+                     {"id": job.id})
+    assert asyncio.run(recover(job.id)).status_code == 409  # Still inside the grace period.
+    assert alerts == []
+
+
+def test_orphan_recovery_waits_for_open_kite_write_claim(env, orphan_api):
+    factory, engine = env
+    repo, job = _seed_job(factory)
+    assert repo.request_stop_active(job.id, owner_id=OWNER, expected_attempt=1, actor=OWNER)
+    with engine.begin() as conn:
+        _age_job_lease(conn, job.id)
+        conn.execute(text("UPDATE strategy_jobs SET status = 'fencing' WHERE id = :id"), {"id": job.id})
+        conn.execute(text("""
+            INSERT INTO kite_write_claims (claim_id, account_id, exchange, tradingsymbol, product, side, quantity,
+                                           purpose, client_order_ref, state, source)
+            VALUES (:id, :account, 'NSE', 'TEST', 'CNC', 'BUY', 1, 'other', :id, 'pending', 'test')
+        """), {"id": job.id, "account": job.account_scope})
+    request, recover, alerts = orphan_api
+    assert {"job_id": job.id, "lease_epoch": 1, "attempt": 1} in asyncio.run(request("GET", "orphan-candidates")).json()["jobs"]
+    reply = asyncio.run(recover(job.id))
+    assert reply.status_code == 409
+    assert reply.json()["detail"]["rejection_reason"] == "HOSTED_ORPHAN_WRITE_CLAIM_OPEN"
+    assert repo.get_job(OWNER, job.id).status == "fencing"
+    assert alerts == []
+
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE kite_write_claims SET state = 'not_sent' WHERE claim_id = :id"), {"id": job.id})
+    assert asyncio.run(recover(job.id)).status_code == 200
+    assert len(alerts) == 1
 
 
 def test_concurrent_reconcile_and_replacement(env):

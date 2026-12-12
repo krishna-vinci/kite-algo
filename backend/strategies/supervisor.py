@@ -11,9 +11,9 @@ terminates / fences / recovers as required.
 
 Design rules (v1, trusted single-operator):
 
-- **No reattach / no replay.** A ``running`` job found after a supervisor restart
-  is left as ``recovery_required`` by the control plane's reconciliation; the
-  supervisor never adopts or restarts a child it did not just spawn.
+- **No reattach / no replay.** The supervisor never adopts or restarts a child it
+  did not spawn. It fences long-expired attempts missing from its workspace once
+  it can confirm their processes are gone.
 - **Prepare once.** A lost/timed-out prepare response is *not* retried; the
   supervisor fails its own attempt closed (fence while the lease is live,
   recover once it has expired) and moves on.
@@ -70,6 +70,7 @@ _DEFAULT_SDK_PATH = str(Path(__file__).resolve().parents[2] / "sdk" / "python")
 
 #: Child-scratch subdirectory holding Numba's on-disk JIT cache.
 _NUMBA_CACHE_DIRNAME = ".numba-cache"
+_ORPHAN_PAGE_SIZE = 25
 
 #: Largest child-log chunk the lifecycle API accepts in one piece. Mirrors
 #: ``backend.api.services.hosted_lifecycle.LOG_CHUNK_MAX_BYTES``; the runner is a
@@ -397,6 +398,77 @@ class HostedSupervisor:
 
     def discover(self) -> List[Dict[str, Any]]:
         return self.api.list_jobs(status="queued", limit=50)
+
+    def _scan_child_jobs(self, proc_root: Path = Path("/proc")) -> Optional[set[str]]:
+        """Read job IDs from hosted source paths, including children of an older runner."""
+        child_uid = self.config.child_uid if self.config.child_uid is not None else os.geteuid()
+        child_jobs: set[str] = set()
+        try:
+            pids = {path.name for path in proc_root.iterdir() if path.name.isdecimal()}
+            for pid in pids - {str(os.getpid())}:
+                path = proc_root / pid
+                try:
+                    status = dict(line.split(":", 1) for line in (path / "status").read_text().splitlines())
+                    if status["State"].split()[0] in {"Z", "X"}:
+                        continue
+                    argv = (path / "cmdline").read_bytes().split(b"\0")
+                except (FileNotFoundError, ProcessLookupError):
+                    continue  # The process exited during this scan.
+                if len(argv) > 3 and argv[1:3] == [b"-m", b"kite_algo_worker.hosted"]:
+                    source = Path(os.fsdecode(argv[3]))
+                    if source.parent.parent.name == "source" and source.suffix == ".py":
+                        child_jobs.add(source.parent.name)
+                        continue
+                # A descendant can have a different command line. An unidentified
+                # process under the worker UID leaves cleanup unproven.
+                if str(child_uid) in status["Uid"].split():
+                    return None
+            if any(path.name.isdecimal() and path.name not in pids for path in proc_root.iterdir()):
+                return None  # A process forked or appeared during the scan.
+        except (OSError, ValueError, KeyError, IndexError):
+            return None
+        return child_jobs
+
+    def _recover_orphans(self) -> None:
+        jobs = []
+        after_job_id = ""
+        try:
+            while True:
+                page = self.api.list_orphan_candidates(after_job_id=after_job_id, limit=_ORPHAN_PAGE_SIZE)
+                jobs.extend(page)
+                if len(page) < _ORPHAN_PAGE_SIZE:
+                    break
+                after_job_id = page[-1]["job_id"]
+        except (SupervisorApiError, SupervisorTransportError):
+            logger.warning("hosted_supervisor_orphan_discovery_failed", exc_info=True)
+            return
+        with self._state_lock:
+            tracked_jobs = set(self._active)
+        candidates = []
+        for job in jobs:
+            job_id = job["job_id"]
+            if job_id in tracked_jobs:
+                logger.warning("hosted_supervisor_orphan_process_tracked", extra={"job_id": job_id})
+            elif not self._attempt_path(job_id).exists():
+                candidates.append(job)
+        if not candidates:
+            return
+        child_jobs = self._scan_child_jobs()
+        for job in candidates:
+            job_id = job["job_id"]
+            if child_jobs is None or job_id in child_jobs:
+                logger.warning("hosted_supervisor_orphan_process_unproven", extra={"job_id": job_id})
+                continue
+            try:
+                self.api.recover(
+                    job_id, lease_owner=self.config.lease_owner, lease_epoch=job["lease_epoch"],
+                    attempt=job["attempt"], orphan_cleanup_confirmed=True,
+                )
+            except (SupervisorApiError, SupervisorTransportError) as exc:
+                if isinstance(exc, SupervisorApiError) and exc.is_conflict:
+                    continue
+                logger.warning("hosted_supervisor_orphan_recovery_failed", extra={"job_id": job_id}, exc_info=True)
+                return
 
     # -- cleanup helper -----------------------------------------------------
 
@@ -847,6 +919,7 @@ class HostedSupervisor:
             # healthy.
             self._record_health(None)
             return result
+        self._recover_orphans()
         if not jobs:
             self._record_health(None)
             return {"status": "idle"}

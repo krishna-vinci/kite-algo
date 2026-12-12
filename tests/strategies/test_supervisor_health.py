@@ -281,6 +281,9 @@ class _IdleApi:
     def list_jobs(self, **_kwargs):
         return []
 
+    def list_orphan_candidates(self, **_kwargs):
+        return []
+
 
 def test_an_authentication_rejection_is_reported_as_auth_failed(tmp_path):
     supervisor = _supervisor(tmp_path, _DeniedApi())
@@ -326,7 +329,7 @@ def test_an_idle_cycle_records_success(tmp_path):
 def test_a_failed_child_keeps_the_supervisor_healthy(tmp_path, monkeypatch):
     """A job that fails is the job's outcome; the loop still did its work."""
 
-    class _JobApi:
+    class _JobApi(_IdleApi):
         def list_jobs(self, **_kwargs):
             return [
                 {
