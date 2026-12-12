@@ -54,3 +54,56 @@ It is read-only and safe at any time.
 
 - It turns off every real-money lane. Turn **Delivery** back on in **Settings → Real money** before the
   next market day, or the investing strategy will not trade.
+
+## Database restore drill
+
+`kite-db-backup` writes custom-format dumps at 02:30 IST to `/home/krishna/kite-algo-backups/`
+with 14-day retention configured. It checks the archive size and table of contents before publishing
+the dump and updating `LAST_SUCCESS`. The last successful nightly dump at the 12 Dec 2026 drill
+was `kite-20261212-0230.dump`, completed at 02:30:13 IST and about 17 h 56 min old.
+
+Run from the repo root with Alembic installed and the local `postgres:16-alpine` image available.
+
+```bash
+# Newest release rollback archive by modification time
+scripts/restore_drill.sh
+
+# Latest successful nightly archive
+backup_dir="$HOME/kite-algo-backups"
+scripts/restore_drill.sh --dump "$backup_dir/$(awk '{print $2}' "$backup_dir/LAST_SUCCESS")"
+```
+
+In a worktree, set `RESTORE_DRILL_PYTHON=/home/krishna/kite-algo/.venv/bin/python` if needed.
+The script creates `restore_drill_YYYYMMDD` on `127.0.0.1:15433` and drops it on exit.
+An existing database with that name makes the drill stop. The client reads the archive from a
+read-only mount and skips ownership and privilege replay. Production access is a single read-only
+count query. The count check uses production rows timestamped since the archive as an upper bound
+on count growth and fails when a table has fewer production rows than restored rows. The monitoring
+check runs the four SQL queries from `live_test_watch.py` against scratch.
+
+Measured on 12 Dec 2026. The rollback archive came from `rollback-20261212-201916/prod.dump`.
+
+| Step | Release rollback | Nightly |
+| --- | ---: | ---: |
+| Read archive metadata | 0.428 s | 0.414 s |
+| Create scratch database | 0.641 s | 0.692 s |
+| Restore with `pg_restore` | **31.534 s** | **50.435 s** |
+| Verify Alembic | 1.361 s | 1.814 s |
+| Count scratch rows | 0.531 s | 1.274 s |
+| Count production rows | 0.150 s | 0.141 s |
+| Compare counts | 0.004 s | 0.004 s |
+| Run monitoring queries | 0.609 s | 2.213 s |
+| Drop scratch database | 0.876 s | 3.651 s |
+
+Both archives restored at repo head `20261210_000071`. Both matched all five production counts
+exactly at 20:25 and 20:26 IST respectively.
+
+| Table | Rows in each restore and production |
+| --- | ---: |
+| `strategy_jobs` | 97 |
+| `option_run_states` | 5 |
+| `kite_write_claims` | 27 |
+| `order_trade_fills` | 105 |
+| `strategy_position_projection` | 2 |
+
+All four monitoring queries ran successfully on both restores, and both scratch databases were dropped.
