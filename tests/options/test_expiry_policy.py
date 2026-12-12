@@ -224,6 +224,24 @@ class CutoffTests(ExpiryTestCase):
             self.assertNotIn(forbidden, source)
 
 
+class ProtectionOwnerListTests(ExpiryTestCase):
+    def test_only_unfinished_paper_runs_keep_their_active_owners_in_the_list(self):
+        from backend.options.protection.ownership import OptionProtectionOwnerStore
+
+        for status in ("exited", "settled", "entered", "exiting", "partial_exit", "cleanup_required"):
+            self.seed_run(status, status=status)
+        with self.engine.begin() as conn:
+            conn.execute(text(
+                "UPDATE public.option_protection_owners SET state = 'active', owner_run_id = 'worker'"
+            ))
+
+        store = OptionProtectionOwnerStore(session_factory=self.factory)
+        self.assertEqual(
+            {row["option_run_status"] for row in store.list_protection_owners()},
+            {"entered", "exiting", "partial_exit", "cleanup_required"},
+        )
+
+
 class EvidenceTests(ExpiryTestCase):
     def service(self):
         from backend.options.protection.expiry_policy import OptionSettlementService

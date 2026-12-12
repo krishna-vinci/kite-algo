@@ -1948,6 +1948,50 @@ def test_a_released_owner_row_leaves_the_closed_run_unprotected(pg):
     assert _stage_states(pg, option_run.strategy_run_id) == []
 
 
+def test_stale_finished_owners_are_not_listed_or_evaluated(pg):
+    from sqlalchemy import text
+
+    from backend.options.execution.durable_store import DurableOptionRunStore
+    from backend.options.execution.models import OptionRunCreateRequest
+    from backend.options.protection.ownership import OptionProtectionOwnerStore
+
+    broker, _seeded, open_run = _owned_structure_seed(pg)
+    factory = pg["factory"]
+    runs = DurableOptionRunStore(session_factory=factory)
+    owners = OptionProtectionOwnerStore(session_factory=factory)
+    for status in ("exited", "settled"):
+        stale_worker = _seed_live_run(factory, legs=[], protection={"exit_on_worker_stale": True})
+        _set_worker_run_status(factory, stale_worker["run_id"], "closed")
+        stale_run = runs.create_run(
+            OptionRunCreateRequest(
+                strategy_name=open_run.strategy_name,
+                product=open_run.product,
+                legs=open_run.legs,
+                metadata={
+                    **open_run.metadata,
+                    "worker_run_id": stale_worker["run_id"],
+                    "strategy_id": stale_worker["strategy_id"],
+                },
+            )
+        )
+        _claim_owner(factory, stale_run, stale_worker["run_id"])
+        # Simulate a historical status repair that bypassed the release hook.
+        with factory.begin() as session:
+            session.execute(
+                text("UPDATE public.option_run_states SET status = :status WHERE strategy_run_id = :run"),
+                {"status": status, "run": stale_run.strategy_run_id},
+            )
+        assert owners.read(stale_run.strategy_run_id)["state"] == "active"
+
+    assert [row["option_run_id"] for row in owners.list_protection_owners()] == [
+        open_run.strategy_run_id
+    ]
+    runtime, _request = _runtime(factory, broker, pnl_legs=[])
+    result = asyncio.run(runtime.evaluate_once())
+    assert result == {"evaluated": 1, "triggered": 1, "errors": 0}, result
+    assert _placed_orders(broker) == [("NIFTY26OCT25000CE", "BUY", 75)]
+
+
 def _seed_handover_successor_run(factory, *, structure: dict, protection: dict) -> str:
     """The successor's own OPEN, structured worker run (B2.4 S3).
 

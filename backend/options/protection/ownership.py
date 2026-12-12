@@ -37,7 +37,7 @@ import json
 import uuid
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional
 
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
 from backend.app.database import SessionLocal
 
 if TYPE_CHECKING:  # pragma: no cover - typing only. Importing this at runtime
@@ -273,14 +273,15 @@ class OptionProtectionOwnerStore:
         account_id: Optional[str] = None,
         execution_environment: Optional[str] = None,
     ) -> list[dict[str, Any]]:
-        """Every ACTIVE owner row, with its option run's live evidence.
+        """Active owners of unfinished option runs, with their live evidence.
 
         This is the protection loop's enumeration (design section 2 step 3): the
         row - not the owning worker run's status - is what keeps a structure
         protected, so the option run's own live evidence is joined in and NO
         predicate is placed on the worker run being ``open``. A structure whose
         worker run has closed stays protected until the option run itself reaches
-        a terminal status and releases the row.
+        a terminal status and releases the row. Filter terminal statuses here
+        too, so stale active rows never reach protection evaluation.
 
         ``owner_run_id`` narrows the read to the rows ONE worker run is
         authoritative for, which is how the safety gate resolves a hosted,
@@ -292,8 +293,11 @@ class OptionProtectionOwnerStore:
         the structures it is about to continue.
         """
 
-        conditions = ["o.state = 'active'"]
-        params: dict[str, Any] = {}
+        conditions = [
+            "o.state = 'active'",
+            "(s.status IS NULL OR s.status NOT IN :terminal_statuses)",
+        ]
+        params: dict[str, Any] = {"terminal_statuses": sorted(TERMINAL_RUN_STATUSES)}
         if owner_run_id is not None:
             conditions.append("o.owner_run_id = :owner_run_id")
             params["owner_run_id"] = str(owner_run_id)
@@ -326,7 +330,7 @@ class OptionProtectionOwnerStore:
                         WHERE {' AND '.join(conditions)}
                         ORDER BY o.option_run_id
                         """
-                    ),
+                    ).bindparams(bindparam("terminal_statuses", expanding=True)),
                     params,
                 )
                 .mappings()
