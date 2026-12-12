@@ -43,6 +43,7 @@ from tests.integration.test_hosted_live_phase2b_routes_postgres import (
 )
 from tests.integration import test_hosted_live_phase2b_routes_postgres as phase2b_routes
 from tests.integration.test_hosted_live_phase2b_routes_postgres import LOT
+from tests.integration.test_hosted_live_phase2b_protection_postgres import _fake_kite_positions
 
 
 def _clock():
@@ -1231,7 +1232,9 @@ def _protection_runtime(factory, basket, *, now_fn=None):
 
     async def _structure_exit(run, state):
         original = getattr(worker_shared, "_load_live_kite_for_account", None)
-        worker_shared._load_live_kite_for_account = lambda scope: {"scope": scope}
+        worker_shared._load_live_kite_for_account = lambda scope: SimpleNamespace(
+            positions=lambda: _fake_kite_positions(factory, scope),
+        )
         try:
             return await submit_worker_protection_structure_exit(request, run, state)
         finally:

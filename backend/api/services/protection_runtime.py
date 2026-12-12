@@ -1798,8 +1798,7 @@ async def submit_worker_protection_structure_exit(
     broker session and server-side attribution, so a risk-reducing action stays
     available after the child's credential is gone.
 
-    Nothing here reads the child's token, and nothing here can INCREASE exposure:
-    every order is a close of a leg the run's own evidence says it holds.
+    Live stages cap the run's own close quantities against fresh Kite net positions.
     """
     import asyncio
     from uuid import uuid4
@@ -1809,6 +1808,7 @@ async def submit_worker_protection_structure_exit(
     from backend.api.routers.worker_shared import _load_live_kite_for_account
     from backend.app.database import SessionLocal
     from backend.broker_api.orders import BasketOrderRequest, OrdersService
+    from backend.execution.reduction.positions import PositionsUnavailable, read_positions
     from backend.options.protection.staged_exit import StagedStructureExit
 
     account_id = str(run.get("account_scope") or "")
@@ -1835,6 +1835,24 @@ async def submit_worker_protection_structure_exit(
         )
         return await staged.submit(worker_run=run, trigger=state, retry_backoff_s=PROTECTION_STAGE_RETRY_BACKOFF_S)
 
+    kite = None
+
+    async def load_broker_positions(account_id):
+        nonlocal kite
+        try:
+            kite = await asyncio.to_thread(_load_live_kite_for_account, account_id)
+        except Exception as exc:
+            raise PositionsUnavailable("live Kite session is unavailable") from exc
+        return await read_positions(kite)
+
+    def notify_broker_cap(option_run_id):
+        alert_owner_nowait(
+            key=f"option-protection:broker-cap:{option_run_id}",
+            title="Option protection sized to Kite positions",
+            message=(f"Run {option_run_id}. Kite already closed part of this structure. "
+                     "The app will close only what is left."),
+        )
+
     async def place_orders(
         *,
         account_id: str,
@@ -1846,7 +1864,6 @@ async def submit_worker_protection_structure_exit(
     ) -> Dict[str, Any]:
         from backend.algo_runtime.execution_attribution import build_execution_attribution
 
-        kite = await asyncio.to_thread(_load_live_kite_for_account, account_id)
         stage = idempotency_key.rsplit(":", 1)[-1][:8].upper()
         payload_orders = []
         for index, leg in enumerate(legs):
@@ -1940,5 +1957,7 @@ async def submit_worker_protection_structure_exit(
     staged = StagedStructureExit(
         session_factory=session_factory,
         place_orders=place_orders,
+        load_broker_positions=load_broker_positions,
+        notify_broker_cap=notify_broker_cap,
     )
     return await staged.submit(worker_run=run, trigger=state, retry_backoff_s=PROTECTION_STAGE_RETRY_BACKOFF_S)

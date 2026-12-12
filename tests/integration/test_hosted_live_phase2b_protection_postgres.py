@@ -468,15 +468,46 @@ async def _production_structure_submitter(request, run, state, *, live_kite=None
         submit_worker_protection_structure_exit,
     )
 
+    from types import SimpleNamespace
+
+    factory = request.app.state.algo_worker_repository.session_factory
     original = getattr(worker_shared, "_load_live_kite_for_account", None)
     worker_shared._load_live_kite_for_account = lambda scope: (
-        live_kite if live_kite is not None else {"scope": scope}
+        live_kite if live_kite is not None else SimpleNamespace(
+            positions=lambda: _fake_kite_positions(factory, scope, seeded_positions=True),
+        )
     )
     try:
         return await submit_worker_protection_structure_exit(request, run, state)
     finally:
         if original is not None:
             worker_shared._load_live_kite_for_account = original
+
+
+def _fake_kite_positions(factory, account_id, *, seeded_positions=False):
+    from sqlalchemy import text
+
+    opening = """
+        SELECT exchange, tradingsymbol, product, instrument_token,
+               net_quantity AS quantity, 0 AS buys, 0 AS sells
+        FROM public.account_positions WHERE account_id = :account
+        UNION ALL
+    """ if seeded_positions else ""
+    with factory() as session:
+        rows = session.execute(text(f"""
+            SELECT exchange, tradingsymbol, product, instrument_token, SUM(quantity) AS quantity,
+                   SUM(buys) AS day_buy_quantity, SUM(sells) AS day_sell_quantity
+            FROM (
+                {opening}
+                SELECT exchange, tradingsymbol, product, instrument_token,
+                       CASE WHEN transaction_type = 'BUY' THEN quantity ELSE -quantity END,
+                       CASE WHEN transaction_type = 'BUY' THEN quantity ELSE 0 END,
+                       CASE WHEN transaction_type = 'SELL' THEN quantity ELSE 0 END
+                FROM public.order_trade_fills WHERE account_id = :account
+            ) AS inventory(exchange, tradingsymbol, product, instrument_token, quantity, buys, sells)
+            GROUP BY exchange, tradingsymbol, product, instrument_token
+        """), {"account": account_id}).mappings()
+        return {"net": [dict(row) for row in rows]}
 
 
 def _ingest_platform_order_fill(
@@ -598,7 +629,7 @@ def _seed_option_run(
         OptionRunCreateRequest(
             strategy_name="phase2b-structure",
             product="NRML",
-            legs=[dict(leg) for leg in legs],
+            legs=[{"lot_size": 5, **leg} for leg in legs],
             metadata={
                 "worker_run_id": worker_run_id,
                 "strategy_id": strategy_id,
@@ -1334,6 +1365,89 @@ def _stage_states(pg, run_id: str) -> list:
     ]
 
 
+@pytest.mark.parametrize(
+    ("short", "hedge", "expected"),
+    [
+        (0, 75, [("NIFTY26OCT30000CE", "SELL", 75)]),
+        (0, 0, []),
+        (-42, 75, [("NIFTY26OCT25000CE", "BUY", 40)]),
+        (-75, 0, [("NIFTY26OCT25000CE", "BUY", 75)]),
+    ],
+    ids=["short-closed", "everything-closed", "partial-close", "hedge-closed"],
+)
+def test_protection_caps_closes_to_kite_net_positions(pg, monkeypatch, short, hedge, expected):
+    from types import SimpleNamespace
+
+    from backend.options.execution.durable_store import DurableOptionRunStore
+
+    broker, seeded, option_run = _single_short_env(pg)
+    _claim_owner(pg["factory"], option_run, seeded["run_id"])
+    snapshot = _fake_kite_positions(pg["factory"], ACCOUNT, seeded_positions=True)
+    for row in snapshot["net"]:
+        row["quantity"] = short if row["instrument_token"] == 900001 else hedge
+    kite = SimpleNamespace(positions=lambda: snapshot)
+    alerts = []
+    monkeypatch.setattr("backend.api.services.protection_runtime.alert_owner_nowait", lambda **kw: alerts.append(kw))
+    clock = _MoveableClock(datetime.now(timezone.utc))
+    runtime, _request = _runtime(pg["factory"], broker, pnl_legs=[], now_fn=clock, live_kite=kite)
+
+    assert asyncio.run(runtime.evaluate_once())["errors"] == 0
+    assert _placed_orders(broker) == expected
+    # Fake broker fills the stage, but has no app fill for the external close.
+    for symbol, side, quantity in expected:
+        token = 900001 if side == "BUY" else 900002
+        _ingest_platform_order_fill(
+            pg["factory"], order_id=_stage_order_id(broker, symbol=symbol), trade_id="TR-CAP",
+            quantity=quantity, side=side, symbol=symbol, token=token,
+        )
+    snapshot["net"] = []
+    clock.advance(180)
+    assert asyncio.run(runtime.evaluate_once())["errors"] == 0
+    assert _placed_orders(broker) == expected
+    recorded = DurableOptionRunStore(session_factory=pg["factory"]).get_run(option_run.strategy_run_id)
+    assert recorded.status == "exited"
+    assert recorded.metadata["protection_exit_evidence"] == "broker_positions_flat"
+    assert len(recorded.trades) == len(option_run.trades) + len(expected)
+    assert _owner_row(pg["factory"], option_run.strategy_run_id)["state"] == "released"
+    assert _protection_state(pg, seeded["run_id"])["structure_exit_complete"] is True
+    cap_alerts = [alert for alert in alerts if alert["key"].startswith("option-protection:broker-cap:")]
+    assert len(cap_alerts) == 1, alerts
+
+
+def test_protection_refuses_unreadable_positions_and_retries(pg):
+    from types import SimpleNamespace
+
+    broker, seeded, option_run = _single_short_env(pg)
+    kite = SimpleNamespace(positions=lambda: {"net": None})
+    clock = _MoveableClock(datetime.now(timezone.utc))
+    runtime, _request = _runtime(pg["factory"], broker, pnl_legs=[], now_fn=clock, live_kite=kite)
+
+    assert asyncio.run(runtime.evaluate_once())["errors"] == 0
+    state = _protection_state(pg, seeded["run_id"])
+    assert state["exit_submission_status"] == "BROKER_POSITIONS_UNAVAILABLE"
+    assert broker.placed == []
+    assert _stage_states(pg, option_run.strategy_run_id) == []
+
+    kite.positions = lambda: _fake_kite_positions(pg["factory"], ACCOUNT, seeded_positions=True)
+    clock.advance(180)
+    assert asyncio.run(runtime.evaluate_once())["errors"] == 0
+    assert _placed_orders(broker) == [("NIFTY26OCT25000CE", "BUY", 75)]
+
+
+def test_protection_holds_hedge_if_kite_still_has_short_after_own_closure(pg):
+    from types import SimpleNamespace
+
+    broker, seeded, option_run = _single_short_env(pg)
+    _record_run_trade(pg["factory"], option_run.strategy_run_id, leg_id="leg-short", side="BUY", quantity=75)
+    # The run's own fill says the short closed, while Kite still shows it open.
+    kite = SimpleNamespace(positions=lambda: _fake_kite_positions(pg["factory"], ACCOUNT, seeded_positions=True))
+    runtime, _request = _runtime(pg["factory"], broker, pnl_legs=[], live_kite=kite)
+
+    assert asyncio.run(runtime.evaluate_once())["errors"] == 0
+    assert broker.placed == []
+    assert _protection_state(pg, seeded["run_id"])["structure_exit_complete"] is False
+
+
 def _latest_live_order_intent(pg) -> dict | None:
     """The platform's own PRE-SEND record for a structure-protection leg."""
     from sqlalchemy import text
@@ -1566,6 +1680,7 @@ def test_a_post_acceptance_timeout_via_orders_service_is_never_retried(pg, monke
     broker, seeded, option_run = _single_short_env(pg)
     clock = _MoveableClock(datetime.now(timezone.utc))
     live_kite = _AcceptThenLoseResponseKite()
+    live_kite.positions = lambda: _fake_kite_positions(pg["factory"], ACCOUNT, seeded_positions=True)
     redis = _FakeAsyncRedis()
     # Point durable writes at the scratch database and idempotency at fake Redis.
     monkeypatch.setattr("backend.app.database.SessionLocal", pg["factory"])

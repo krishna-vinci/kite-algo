@@ -8,7 +8,7 @@ whole-book basket that sells the long with (or before) the short opens exactly t
 naked window the structure was built to avoid.
 
 This module is the missing engine adapter. It derives the exit actions from
-PERSISTED, SERVER-SIDE evidence only:
+SERVER-SIDE evidence only:
 
 * the durable option run bound to the worker run (its own legs and its own
   confirmed trades - never a caller's position list and never the strategy's
@@ -17,7 +17,9 @@ PERSISTED, SERVER-SIDE evidence only:
   is released only once EVERY short the run holds is PROVEN fully closed);
 * the run's own durable stage records and the ordinary ingestion facts
   (``live_order_intents`` / ``order_trade_fills`` / ``order_state_projection``)
-  for what has already been sent and what has actually filled.
+  for what has already been sent and what has actually filled;
+* fresh Kite net positions for live automatic stages, to cap each close and
+  confirm that no short remains on the structure's coordinates before a hedge sells.
 
 Four properties matter, and each is asserted by tests:
 
@@ -52,12 +54,16 @@ import hashlib
 import json
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence
 
 from sqlalchemy import text
 
 from backend.app.database import SessionLocal
 from backend.broker_api.orders.projection_status import DERIVED_ORDER_STATUSES
+from backend.execution.reduction.metadata import MetadataMissing
+from backend.execution.reduction.models import BrokerPosition
+from backend.execution.reduction.positions import PositionsUnavailable
+from backend.execution.reduction.sizing import size_reduction, unreserved_quantity
 
 #: Stage states. ``sending`` is the durable pre-send claim; the others are the
 #: outcomes it resolves to. An unresolved ``sending`` stage NEVER re-sends.
@@ -66,6 +72,7 @@ STAGE_SUBMITTED = "submitted"
 STAGE_PARTIAL = "partial"
 STAGE_REJECTED = "rejected"
 STAGE_UNKNOWN = "unknown"
+BROKER_POSITIONS_UNAVAILABLE = "BROKER_POSITIONS_UNAVAILABLE"
 
 RESOLVED_STAGE_STATES = (STAGE_SUBMITTED, STAGE_PARTIAL, STAGE_REJECTED, STAGE_UNKNOWN)
 
@@ -251,6 +258,8 @@ class StagedStructureExit:
         session_factory: Optional[Callable[[], Any]] = None,
         run_store: Any = None,
         place_orders: Optional[Callable[..., Any]] = None,
+        load_broker_positions: Optional[Callable[[str], Awaitable[dict[tuple[str, str, str], BrokerPosition]]]] = None,
+        notify_broker_cap: Optional[Callable[[str], None]] = None,
         clock: Optional[Callable[[], datetime]] = None,
         lease_seconds: float = 300.0,
     ) -> None:
@@ -264,6 +273,8 @@ class StagedStructureExit:
         #: ``None`` means the platform cannot place anything, so the stage is
         #: refused (never simulated).
         self._place_orders = place_orders
+        self._load_broker_positions = load_broker_positions
+        self._notify_broker_cap = notify_broker_cap
         self._clock = clock or _utcnow
         #: This sender's identity and how long its stage claim is stamped as
         #: exclusive. The claim is taken under the run's row lock, so two senders can
@@ -1078,7 +1089,7 @@ class StagedStructureExit:
             proven[str(leg.get("tradingsymbol") or "")] = peak
         return all_closed, proven
 
-    def own_positions(self, run: Any) -> List[Dict[str, Any]]:
+    def own_positions(self, run: Any, *, broker_shorts_closed: bool | None = None) -> List[Dict[str, Any]]:
         """The run's own positions as the exit builder's row shape (SIGNED).
 
         Built from ``known_run_legs`` - the held legs and every generation a roll
@@ -1089,6 +1100,8 @@ class StagedStructureExit:
         open_by_leg = self.own_open_by_leg(run)
         outstanding_buy, outstanding_sell = self.outstanding_by_symbol(run)
         shorts_closed, proven_by_symbol = self.short_closure_state(run)
+        if broker_shorts_closed is not None:
+            shorts_closed = broker_shorts_closed
         rows: List[Dict[str, Any]] = []
         for leg in self.known_run_legs(run):
             leg = dict(leg or {})
@@ -1106,8 +1119,7 @@ class StagedStructureExit:
                 liability = -(to_close + proven)
             else:
                 if not shorts_closed:
-                    # The hedge stays exactly where it is until every short it can
-                    # answer for is PROVEN gone.
+                    # Every short the hedge can answer for must be proven closed.
                     continue
                 open_long = max(0, net)
                 liability = max(0, open_long - outstanding_sell.get(symbol, 0))
@@ -1135,11 +1147,11 @@ class StagedStructureExit:
             )
         return rows
 
-    def plan_exit(self, run: Any) -> tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    def plan_exit(self, run: Any, *, broker_shorts_closed: bool | None = None) -> tuple[List[Dict[str, Any]], Dict[str, Any]]:
         """The bounded exit actions for this run's CURRENT state, or none."""
         from backend.options.protection.exit_builder import build_structure_exit_orders
 
-        positions = self.own_positions(run)
+        positions = self.own_positions(run, broker_shorts_closed=broker_shorts_closed)
         if not positions:
             return [], {"positions": 0, "reason": "run_flat"}
         closed, proven = self.short_closure_state(run)
@@ -1147,21 +1159,103 @@ class StagedStructureExit:
         # from the run's own fills, so a long-only list means no short is open.
         # A short sell still working at the broker could fill after the hedge is
         # sold, so any outstanding SELL on a short leg keeps the hedges held.
-        _buys, outstanding_sell = self.outstanding_by_symbol(run)
-        short_symbols = {
-            str(dict(leg or {}).get("tradingsymbol") or "")
-            for leg in self.known_run_legs(run)
-            if str(dict(leg or {}).get("transaction_type") or "").upper() == "SELL"
-        }
-        no_open_shorts = (
-            bool(closed)
-            and all(str(row.get("side")) == "BUY" for row in positions)
-            and not any(outstanding_sell.get(symbol, 0) for symbol in short_symbols)
-        )
+        no_open_shorts = broker_shorts_closed
+        if no_open_shorts is None:
+            _buys, outstanding_sell = self.outstanding_by_symbol(run)
+            short_symbols = {
+                str(dict(leg or {}).get("tradingsymbol") or "")
+                for leg in self.known_run_legs(run)
+                if str(dict(leg or {}).get("transaction_type") or "").upper() == "SELL"
+            }
+            no_open_shorts = (
+                bool(closed)
+                and all(str(row.get("side")) == "BUY" for row in positions)
+                and not any(outstanding_sell.get(symbol, 0) for symbol in short_symbols)
+            )
         orders, detail = build_structure_exit_orders(
             positions, closed_short_quantities=proven, no_open_shorts=no_open_shorts
         )
         return list(orders), {"positions": len(positions), **dict(detail or {})}
+
+    @staticmethod
+    def _coordinate(row, product=""):
+        symbol = str(row.get("tradingsymbol") or "")
+        return (
+            str(row.get("exchange") or options_exchange_for_symbol(symbol)), symbol,
+            str(product or row.get("product") or "NRML"),
+        )
+
+    def _plan_broker_exit(self, run, positions):
+        """Size planned closes against one Kite snapshot, consuming each coordinate once."""
+        run_legs = {}
+        for leg in self.known_run_legs(run):
+            run_legs.setdefault(self._coordinate(leg, run.product), leg)
+        broker_net = {}
+        for key, leg in run_legs.items():
+            row = positions.get(key)
+            if row and leg.get("instrument_token") and row.instrument_token != leg["instrument_token"]:
+                raise PositionsUnavailable(f"broker instrument token does not match {key}")
+            broker_net[key] = row.quantity if row else 0
+
+        buy_working, sell_working = self.outstanding_by_symbol(run)
+        no_working_orders = not (buy_working or sell_working)
+        no_broker_shorts = all(quantity >= 0 for quantity in broker_net.values())
+        orders, detail = self.plan_exit(run, broker_shorts_closed=no_broker_shorts and no_working_orders)
+        sendable, caps = [], []
+        remaining = dict(broker_net)
+        for order in orders:
+            key = self._coordinate(order)
+            side = order["transaction_type"]
+            quantity = int(order["quantity"])
+            net = remaining[key]
+            send_quantity = 0
+            if (side == "BUY" and net < 0) or (side == "SELL" and net > 0):
+                lot_size = run_legs[key].get("lot_size")
+                if type(lot_size) is not int or lot_size <= 0:
+                    raise MetadataMissing(f"missing lot size for {key}")
+                working = (buy_working if side == "BUY" else sell_working).get(key[1], 0)
+                own = -quantity if side == "BUY" else quantity
+                send_quantity = size_reduction(
+                    remaining_target=quantity, own=own, broker=unreserved_quantity(net, working), original_side=side,
+                    lot_size=lot_size, attributed=True,
+                ).quantity
+                remaining[key] += send_quantity if side == "BUY" else -send_quantity
+            if send_quantity < quantity:
+                caps.append({"exchange": key[0], "tradingsymbol": key[1], "product": key[2],
+                             "side": side, "requested_quantity": quantity, "quantity": send_quantity})
+            if send_quantity:
+                sendable.append({**order, "product": key[2], "quantity": send_quantity})
+        flat = no_working_orders and (not any(broker_net.values()) or (self.run_is_flat(run) and no_broker_shorts))
+        return sendable, detail, caps, flat
+
+    def _record_broker_observation(self, run, *, caps, flat):
+        """Persist broker evidence under the run lock without creating fill rows."""
+        from backend.options.execution.lifecycle import mark_closed, mark_exiting, mark_exit_previewed
+
+        run_id = str(run.strategy_run_id)
+        with self.session_factory() as db:
+            current = self._runs().get_run_in_session(db, run_id, for_update=True)
+            if current != run:
+                return False
+            if caps:
+                current.orders.append({
+                    "stage_digest": _digest({"option_run_id": run_id, "broker_position_caps": caps}),
+                    "state": "observed", "broker_position_caps": caps,
+                    "source": "hosted_option_protection", "recorded_at": self._clock().isoformat(),
+                })
+            status = current.status
+            if flat:
+                if status not in ("entered", "cleanup_required"):
+                    return False
+                current = mark_closed(mark_exiting(mark_exit_previewed(current)))
+                current.completed_legs = []
+                current.metadata["protection_exit_evidence"] = "broker_positions_flat"
+            if not self._runs().save_run_if_status(current, allowed_from=(status,), db=db):
+                return False
+            db.commit()
+        if caps and self._notify_broker_cap is not None:
+            self._notify_broker_cap(run_id)
+        return True
 
     def run_is_flat(self, run: Any) -> bool:
         """Whether the run's OWN confirmed fills say it holds nothing.
@@ -1273,6 +1367,8 @@ class StagedStructureExit:
         expected_run_id = worker_run.get("owner_exit_option_run_id")
         if expected_run_id and str(run.strategy_run_id) != expected_run_id:
             return {"submitted": False, "complete": False, "reason": "option_run_binding_changed", "orders": []}
+        if self._load_broker_positions is not None and run.status in ("exited", "settled"):
+            return {"submitted": True, "complete": True, "reason": "run_flat", "orders": []}
         # 1. Translate the fills ordinary ingestion already confirmed for OUR
         #    protection orders onto this run, so the proof below is real evidence.
         try:
@@ -1317,8 +1413,25 @@ class StagedStructureExit:
             self.reconcile_own_fills(run)
             run = self._runs().get_run(str(run.strategy_run_id))
         # 3. Derive the bounded actions for the current evidence.
-        orders, detail = self.plan_exit(run)
         records = self.stage_records(run)
+        caps = []
+        if self._load_broker_positions is None:
+            orders, detail = self.plan_exit(run)
+            flat = self.run_is_flat(run)
+        else:
+            try:
+                positions = await self._load_broker_positions(account_id)
+                orders, detail, caps, flat = self._plan_broker_exit(run, positions)
+            except (PositionsUnavailable, MetadataMissing) as exc:
+                return {
+                    "submitted": False, "complete": False, "orders": [],
+                    "reason": BROKER_POSITIONS_UNAVAILABLE if isinstance(exc, PositionsUnavailable)
+                              else "INSTRUMENT_METADATA_MISSING",
+                    "option_run_id": str(run.strategy_run_id), "error": str(exc),
+                }
+        first_cap = bool(caps) and not any(
+            isinstance(row, Mapping) and row.get("broker_position_caps") for row in run.orders
+        )
         if records and records[-1].get("state") in (STAGE_PARTIAL, STAGE_REJECTED):
             previous = records[-1]
             refused_refs = {
@@ -1341,8 +1454,14 @@ class StagedStructureExit:
             if retry:
                 orders = retry
 
-        flat = self.run_is_flat(run)
         if not orders:
+            broker_only_flat = self._load_broker_positions is not None and flat and not self.run_is_flat(run)
+            if broker_only_flat or first_cap:
+                if not self._record_broker_observation(run, caps=caps if first_cap else [], flat=broker_only_flat):
+                    return {
+                        "submitted": False, "complete": False, "reason": "option_run_state_changed",
+                        "option_run_id": str(run.strategy_run_id), "orders": [],
+                    }
             return {
                 "submitted": True,
                 "complete": flat,
@@ -1353,7 +1472,7 @@ class StagedStructureExit:
                 ),
                 "option_run_id": str(run.strategy_run_id),
                 "orders": [],
-                "detail": detail,
+                "detail": {**detail, "broker_position_caps": caps} if caps else detail,
                 "ingested_fills": int(ingested.get("recorded") or 0),
             }
         evidence = {
@@ -1362,6 +1481,8 @@ class StagedStructureExit:
             "detail": detail,
         }
         digest = _digest(evidence)
+        if caps:
+            detail = {**detail, "broker_position_caps": caps}
         # The ATTEMPT number is derived from the run's own durable records for this
         # evidence: an unresolved claim (or the first attempt) keeps it stable, and
         # only a settled "nothing was placed" outcome advances it, which is what
@@ -1474,6 +1595,8 @@ class StagedStructureExit:
             "source": "owner_reduction_executor" if getattr(self._place_orders, "owner_reduction", False) is True
                       else "hosted_option_protection",
         }
+        if caps:
+            claim["broker_position_caps"] = caps
         try:
             # ATOMIC: one sender owns the stage. The run's row lock makes the
             # "is another claim live?" check and the insert one decision, so two
@@ -1505,6 +1628,8 @@ class StagedStructureExit:
                 "orders": orders,
                 "detail": detail,
             }
+        if first_cap and self._notify_broker_cap is not None:
+            self._notify_broker_cap(str(run.strategy_run_id))
         try:
             result = self._place_orders(
                 account_id=account_id,
