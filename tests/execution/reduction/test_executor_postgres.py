@@ -136,6 +136,7 @@ def context(factory, monkeypatch, started_kite_writer):
     monkeypatch.setattr(order_runtime, "SessionLocal", factory)
     monkeypatch.setattr(order_runtime, "engine", factory.kw["bind"])
     monkeypatch.setattr(order_runtime, "_ORDER_RUNTIME_SCHEMA_COMPAT_READY", True)
+    monkeypatch.setattr(order_runtime, "publish_event", AsyncMock())
     monkeypatch.setattr(order_runtime, "LiveJournalProjector", lambda: SimpleNamespace(project=lambda **_: None))
     monkeypatch.setattr("backend.execution_accounting.kite_costs.build_live_order_cost_contract",
                         lambda **_: SimpleNamespace(journal_payload=lambda: {}))
@@ -1601,6 +1602,9 @@ async def delivery_book(context, monkeypatch, quantity, holding):
             bought += amount
             kite.qty += amount
         else:
+            # Tag-based recovery compares the broker timestamp to the database claim time.
+            with context.factory() as db:
+                context.clock.now = max(context.clock(), db.scalar(text("SELECT clock_timestamp()")))
             assert amount <= holding["quantity"] + holding.get("t1_quantity", 0) + kite.qty
             kite.qty -= amount
             kite.sold += amount
@@ -1654,7 +1658,8 @@ async def delivery_book(context, monkeypatch, quantity, holding):
 async def test_owner_flatten_cnc_delivery(context, monkeypatch, delivery_catalog, scenario):
     import asyncio
 
-    from tests.api.test_strategy_owner_actions_api import _client, _flatten_item, _post_flatten
+    from backend.api.services import flatten_reduction
+    from tests.api.test_strategy_owner_actions_api import _client, _flatten_item, _flatten_url, _post_flatten
 
     kite = context.kite
     quantity = 2 if scenario in {"partial", "limited", "mixed"} else 1
@@ -1682,6 +1687,8 @@ async def test_owner_flatten_cnc_delivery(context, monkeypatch, delivery_catalog
         expected_sells = [2]
         kite.qty = 1
     if scenario == "lost_reply":
+        # Model setup taking longer than the frozen clock's initial lead over PostgreSQL.
+        context.clock.now -= timedelta(minutes=1)
         place = kite.place_order
 
         def lose_reply(**params):
@@ -1718,6 +1725,12 @@ async def test_owner_flatten_cnc_delivery(context, monkeypatch, delivery_catalog
             assert first.json()["operation_id"] == response.json()["operation_id"]
         else:
             response = await _post_flatten(client, strategy_id)
+        if scenario == "partial" and response.json()["status"] == "in_progress":
+            operation_id = response.json()["operation_id"]
+            for task, operation in tuple(flatten_reduction.LIVE_FLATTEN_TASKS.values()):
+                if operation.get("operation_id") == operation_id:
+                    await task
+            response = await client.get(_flatten_url(strategy_id))
         if scenario == "limited":
             first = response.json()
             assert first["status"] == "blocked" and first["refusal"] == "BROKER_POSITION_ABSENT", first
