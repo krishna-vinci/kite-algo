@@ -39,7 +39,7 @@ def _position(row: Mapping[str, Any]) -> Dict[str, Any]:
         "exchange", "tradingsymbol", "instrument_token", "product", "quantity",
         "overnight_quantity", "day_buy_quantity", "day_sell_quantity", "buy_quantity",
         "sell_quantity", "buy_price", "sell_price", "average_price", "last_price",
-        "pnl", "unrealised", "realised",
+        "pnl", "m2m", "unrealised", "realised",
     )
     return {name: item.get(name) for name in names}
 

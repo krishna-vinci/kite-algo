@@ -118,7 +118,7 @@ def _holding(quantity, t1=0, exchange="BSE"):
 
 def _position(quantity):
     return {"exchange": "NSE", "tradingsymbol": "NIFTYBEES", "instrument_token": BEES, "product": "CNC",
-            "quantity": quantity, "last_price": 300.0, "average_price": 299.0, "pnl": 1.0}
+            "quantity": quantity, "last_price": 300.0, "average_price": 299.0, "pnl": 1.0, "m2m": 0.5}
 
 
 def test_bought_today_belongs_to_the_strategy_and_the_old_holding_to_the_owner(session_factory):
@@ -131,6 +131,7 @@ def test_bought_today_belongs_to_the_strategy_and_the_old_holding_to_the_owner(s
     )
     assert view["positions"][0]["strategies"] == [{"strategy_id": "hs_1", "name": "Trend", "quantity": 1}]
     assert view["holdings"][0]["strategies"] == []
+    assert (view["positions"][0]["pnl"], view["positions"][0]["day_pnl"]) == (1.0, 0.5)
     # Spendable cash is Kite's live balance, never the opening "cash" figure.
     assert view["funds"]["available"] == 1000.5
     fund = view["mutual_funds"]["holdings"][0]

@@ -156,6 +156,8 @@ def build_portfolio(kite: Any, *, account_id: str, session_factory: Callable[[],
                 "average_price": _number(row["average_price"]),
                 "last_price": _number(row["last_price"]),
                 "pnl": _number(row["pnl"]),
+                # Kite's ``m2m`` is the position's P&L for today (marked from the previous close).
+                "day_pnl": _number(row.get("m2m")),
                 "bought_today": int(row["day_buy_quantity"] or 0),
                 "sold_today": int(row["day_sell_quantity"] or 0),
                 "strategies": taken,
