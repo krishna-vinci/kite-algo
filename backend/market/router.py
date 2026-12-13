@@ -77,9 +77,10 @@ def _register(target: APIRouter) -> None:
     @target.get("/movers")
     async def market_movers(
         index: str = Query("NIFTY 50", max_length=20),
+        period: str = Query("1D", max_length=2),
         deps: MarketDeps = Depends(get_market_deps),
     ):
-        return await _respond(lambda: movers.get_movers(deps, index))
+        return await _respond(lambda: movers.get_movers(deps, index, period))
 
     @target.get("/volatility")
     async def market_volatility(

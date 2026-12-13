@@ -3552,7 +3552,7 @@
       "scope": "none"
     },
     {
-      "description": "Index constituents with live free-float weight, change %, points contribution, sector totals, breadth (advancers/decliners) and residual points for NIFTY 50 or NIFTY BANK.",
+      "description": "Index constituents with live free-float weight, change %, points contribution, sector totals, breadth (advancers/decliners) and residual points for NIFTY 50 or NIFTY BANK. Optional period 1D|1W|1M|1Y measures points since the close on the last session on or before today minus 7/30/365 days.",
       "effect": "read",
       "group": "market_data",
       "idempotent": true,
@@ -3564,6 +3564,13 @@
             "description": "NIFTY 50 or NIFTY BANK",
             "maxLength": 20,
             "title": "Index",
+            "type": "string"
+          },
+          "period": {
+            "default": "1D",
+            "description": "1D (default), 1W, 1M or 1Y; longer periods use today's index weights",
+            "maxLength": 2,
+            "title": "Period",
             "type": "string"
           }
         },

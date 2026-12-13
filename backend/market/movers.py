@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from backend.market.cache import Fetched
+from backend.market.candles import IST, daily_series
 from backend.market.deps import MarketDeps
 from backend.market.market_hours import live_ttl
 from backend.market.envelope import MarketInputError, MarketResult, MarketSourceUnavailable
@@ -62,17 +64,25 @@ def compute_movers(
     quotes: dict[str, dict[str, Any]],
     index_prev_close: float,
     index_ltp: float,
+    *,
+    strict_prev: bool = False,
 ) -> dict[str, Any]:
-    """Pure maths. ``points = index_prev_close * weight/100 * change_pct/100`` per stock."""
+    """Pure maths. ``points = index_prev_close * weight/100 * change_pct/100`` per stock.
+
+    ``strict_prev`` (period views): the quote's ``prev_close`` is the period start close and
+    must not fall back to the table's previous close or daily change.
+    """
     stocks: list[dict[str, Any]] = []
     for row in rows:
         symbol = str(row["tradingsymbol"])
         quote = quotes.get(symbol) or {}
         weight = _num(row.get("index_weight"))
         ltp = _num(quote.get("ltp")) if quote.get("ltp") is not None else _num(row.get("ltp"))
-        prev = _num(quote.get("prev_close")) or _num(row.get("close"))
+        prev = _num(quote.get("prev_close")) or (None if strict_prev else _num(row.get("close")))
         if ltp is not None and prev:
             change_pct: float | None = (ltp / prev - 1.0) * 100.0
+        elif strict_prev:
+            change_pct = None
         else:
             change_pct = _num(row.get("change_1d"))
         points = (
@@ -116,10 +126,40 @@ def compute_movers(
     }
 
 
-async def get_movers(deps: MarketDeps, index: str) -> MarketResult:
+PERIOD_DAYS = {"1W": 7, "1M": 30, "1Y": 365}
+PERIODS = ("1D", *PERIOD_DAYS)
+PERIOD_TTL_SECONDS = 60
+#: One lookback for every period so each symbol's daily history is cached (1 h) once.
+HISTORY_DAYS = 375
+WEIGHTS_WARNING = "Contribution uses today's index weights"
+
+
+def close_on_or_before(bars: list[dict[str, Any]], target: date) -> tuple[date, float] | None:
+    """``(session date, close)`` of the last bar on or before ``target``; None if history starts later."""
+    best: tuple[date, float] | None = None
+    for bar in bars:
+        day = date.fromisoformat(str(bar["t"])[:10])
+        if day <= target and bar.get("c") is not None:
+            if best is None or day >= best[0]:
+                best = (day, float(bar["c"]))
+    return best
+
+
+async def _daily_bars(deps: MarketDeps, symbol: str) -> list[dict[str, Any]] | None:
+    try:
+        bars, *_ = await daily_series(deps, symbol, HISTORY_DAYS)
+    except Exception:  # noqa: BLE001 - one stock without history must not sink the view
+        return None
+    return bars
+
+
+async def get_movers(deps: MarketDeps, index: str, period: str = "1D") -> MarketResult:
     name = " ".join(str(index or "").strip().upper().split())
     if name not in SOURCE_LISTS:
         raise MarketInputError(f"index must be one of {', '.join(SOURCE_LISTS)}")
+    period = str(period or "1D").strip().upper()
+    if period not in PERIODS:
+        raise MarketInputError(f"period must be one of {', '.join(PERIODS)}")
 
     async def fetch() -> Fetched:
         rows, warnings = await deps.constituents(SOURCE_LISTS[name])
@@ -134,12 +174,46 @@ async def get_movers(deps: MarketDeps, index: str) -> MarketResult:
         except MarketSourceUnavailable:
             quotes = {}
             warnings = [*warnings, "live stock quotes unavailable; using last stored prices"]
-        data = compute_movers(rows, quotes, float(index_quote["prev_close"]), float(index_quote["ltp"]))
-        data.update(index=name, index_ltp=index_quote["ltp"], index_prev_close=index_quote["prev_close"])
+
+        period_start: str | None = None
+        index_start: float | None = None
+        if period == "1D":
+            base = float(index_quote["prev_close"])
+        else:
+            target = datetime.now(IST).date() - timedelta(days=PERIOD_DAYS[period])
+            index_bars = await _daily_bars(deps, name)
+            found = close_on_or_before(index_bars or [], target)
+            if found is None:
+                raise MarketSourceUnavailable("kite", f"no {name} history for the {period} start date")
+            start_day, base = found
+            index_start, period_start = base, start_day.isoformat()
+            quotes = {k: dict(v) for k, v in quotes.items()}
+            for row in rows:  # one stock at a time: history keeps Kite's own pacing
+                symbol = str(row["tradingsymbol"])
+                bars = await _daily_bars(deps, f"NSE:{symbol}")
+                start_close = close_on_or_before(bars or [], start_day)
+                quote = quotes.setdefault(symbol, {})
+                quote["prev_close"] = start_close[1] if start_close else None
+            warnings = [*warnings, WEIGHTS_WARNING]
+
+        data = compute_movers(
+            rows, quotes, base, float(index_quote["ltp"]), strict_prev=period != "1D"
+        )
+        data.update(
+            index=name,
+            period=period,
+            period_start=period_start,
+            index_ltp=index_quote["ltp"],
+            index_prev_close=index_quote["prev_close"],
+        )
+        if index_start is not None:
+            data["index_start_close"] = index_start
         missing = sum(1 for s in data["stocks"] if s["points"] is None)
         if missing:
             warnings = [*warnings, f"{missing} constituent(s) lack a weight or price and are excluded from totals"]
         return Fetched(data, warnings)
 
-    result = await deps.cache.get_or_fetch(f"movers:{name}", await live_ttl(deps, TTL_SECONDS), fetch, source="kite")
+    ttl = await live_ttl(deps, TTL_SECONDS) if period == "1D" else PERIOD_TTL_SECONDS
+    key = f"movers:{name}" if period == "1D" else f"movers:{name}:{period}"
+    result = await deps.cache.get_or_fetch(key, ttl, fetch, source="kite")
     return MarketResult(result.data, "derived", result.as_of, result.stale, result.warnings)
