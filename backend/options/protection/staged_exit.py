@@ -260,6 +260,7 @@ class StagedStructureExit:
         place_orders: Optional[Callable[..., Any]] = None,
         load_broker_positions: Optional[Callable[[str], Awaitable[dict[tuple[str, str, str], BrokerPosition]]]] = None,
         notify_broker_cap: Optional[Callable[[str], None]] = None,
+        before_exit: Optional[Callable[[str], Awaitable[None]]] = None,
         clock: Optional[Callable[[], datetime]] = None,
         lease_seconds: float = 300.0,
     ) -> None:
@@ -275,6 +276,7 @@ class StagedStructureExit:
         self._place_orders = place_orders
         self._load_broker_positions = load_broker_positions
         self._notify_broker_cap = notify_broker_cap
+        self._before_exit = before_exit
         self._clock = clock or _utcnow
         #: This sender's identity and how long its stage claim is stamped as
         #: exclusive. The claim is taken under the run's row lock, so two senders can
@@ -1413,6 +1415,9 @@ class StagedStructureExit:
             self.reconcile_own_fills(run)
             run = self._runs().get_run(str(run.strategy_run_id))
         # 3. Derive the bounded actions for the current evidence.
+        if self._before_exit is not None:
+            await self._before_exit(str(run.strategy_run_id))
+            run = self._runs().get_run(str(run.strategy_run_id))
         records = self.stage_records(run)
         caps = []
         if self._load_broker_positions is None:

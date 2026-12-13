@@ -460,6 +460,9 @@ class LiveLaneLedger:
                     # the trades are recorded and the status stays as it was.
                     return status
                 if store.save_run_if_status(next_run, allowed_from=(status,)):
+                    from backend.options.protection.backup_stop import place_backup_stops
+
+                    place_backup_stops(next_run, session_factory=self.session_factory)
                     return str(next_run.status)
             return status
         if status in EXIT_IN_FLIGHT_STATUSES:

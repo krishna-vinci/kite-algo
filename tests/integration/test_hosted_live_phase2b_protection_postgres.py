@@ -1414,6 +1414,68 @@ def test_protection_caps_closes_to_kite_net_positions(pg, monkeypatch, short, he
     assert len(cap_alerts) == 1, alerts
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path,fail_delete", [("protection", False), ("protection", True), ("expiry", False), ("owner", False)])
+async def test_live_exit_attempts_backup_stop_cancellation_before_send(pg, monkeypatch, path, fail_delete):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from backend.api.services.expiry_watch import ExpiryWatchService
+    from backend.api.services.option_run_repair import submit_owner_exit_stage
+    from backend.options.protection import backup_stop
+    from tests.options.test_backup_stop import FakeAlertKite, seed_fake_alert
+
+    factory = pg["factory"]
+    broker, seeded, option_run = _single_short_env(pg)
+    _claim_owner(factory, option_run, seeded["run_id"])
+    run_id = option_run.strategy_run_id
+    kite = FakeAlertKite()
+    kite.positions = lambda: _fake_kite_positions(factory, ACCOUNT, seeded_positions=True)
+    kite.fail_delete = fail_delete
+    seed_fake_alert(kite, factory, run_id, "NIFTY26OCT25000CE")
+    monkeypatch.setenv("OPTION_BACKUP_STOP_ENABLED", "true")
+    monkeypatch.setattr(backup_stop, "_kite_for_account", lambda _: kite)
+    alert = Mock()
+    monkeypatch.setattr(backup_stop, "alert_owner_nowait", alert)
+    basket = broker.place_basket
+
+    async def place_basket(*args, **kwargs):
+        kite.events.append(("ORDER", "basket", None))
+        return await basket(*args, **kwargs)
+
+    monkeypatch.setattr(broker, "place_basket", place_basket)
+    runtime, request = _runtime(factory, broker, pnl_legs=[], live_kite=kite)
+    if path == "protection":
+        assert (await runtime.evaluate_once())["triggered"] == 1
+    elif path == "expiry":
+        now = datetime.now(timezone.utc).replace(hour=10, minute=0)
+        owner_run, = await runtime.repo.list_protection_owners()
+        owner_run["protection_owner"]["policy"].update(expiry=(now + timedelta(hours=5, minutes=30)).date().isoformat(),
+                                                       expiry_policy="exit_before_cutoff")
+        expiry = ExpiryWatchService(repo=SimpleNamespace(
+            list_protection_owners=AsyncMock(return_value=[owner_run]), update_run_runtime_state=AsyncMock(),
+        ), structure_exit_submitter=runtime.structure_exit_submitter, now_fn=lambda: now)
+        assert (await expiry.evaluate_once())["escalated"] == 1
+    else:
+        async def boundary(**kwargs):
+            kite.events.append(("ORDER", "owner", None))
+            return {"legs": [{"index": 0, "order_id": "owner-close"}]}
+
+        stage = await submit_owner_exit_stage(
+            request, factory, run=option_run,
+            scope={"account_id": ACCOUNT, "execution_environment": "live"}, boundary=boundary,
+        )
+        assert stage["submitted"]
+    first_order = next(i for i, (method, _, _) in enumerate(kite.events) if method == "ORDER")
+    assert kite.events[first_order - 2:first_order] == [
+        ("DELETE", "/alerts", {"uuid": "alert-1"}), ("GET", "/alerts/{uuid}", {"uuid": "alert-1"}),
+    ]
+    if fail_delete:
+        assert alert.call_args.kwargs["key"] == f"option-backup-stop:cancel:{run_id}"
+    else:
+        assert not kite.alerts
+
+
 def test_protection_refuses_unreadable_positions_and_retries(pg):
     from types import SimpleNamespace
 

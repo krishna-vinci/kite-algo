@@ -5,6 +5,7 @@ from backend.broker_api.instruments.instruments_repository import options_exchan
 import hashlib
 import json
 import asyncio
+import logging
 import os
 import uuid
 from datetime import datetime, timezone
@@ -13,6 +14,9 @@ from typing import Any, Awaitable, Callable, Dict, Iterable, Mapping, Optional
 from backend.api.services.protection import evaluate_backend_protection, validate_backend_protection_payload
 from backend.broker_api.core.redis_events import publish_event
 from backend.broker_api.orders.autoslice import autoslice_order
+from backend.options.protection.backup_stop import (
+    backup_stop_enabled, backup_stop_exit_candidates, cancel_backup_stops,
+)
 from backend.options.protection.live_metrics import (
     derive_live_option_protection_metrics,
     open_option_positions,
@@ -142,7 +146,18 @@ class WorkerProtectionRuntime:
         self._last_metric_persist: Dict[str, datetime] = {}
 
     async def evaluate_once(self) -> Dict[str, int]:
-        return await self.evaluate_runs(None)
+        result = await self.evaluate_runs(None)
+        if backup_stop_enabled():
+            from backend.app.database import SessionLocal
+
+            factory = getattr(self.repo, "session_factory", None) or SessionLocal
+            try:
+                run_ids = await asyncio.to_thread(backup_stop_exit_candidates, factory)
+                for run_id in run_ids:
+                    await asyncio.to_thread(cancel_backup_stops, run_id, session_factory=factory)
+            except Exception:
+                logging.exception("Could not sweep option backup stops")
+        return result
 
     async def pending_runs(self) -> list[Dict[str, Any]]:
         """Return the deduplicated runs currently eligible for protection."""
@@ -1845,6 +1860,9 @@ async def submit_worker_protection_structure_exit(
             raise PositionsUnavailable("live Kite session is unavailable") from exc
         return await read_positions(kite)
 
+    async def cancel_backup(option_run_id):
+        await asyncio.to_thread(cancel_backup_stops, option_run_id, session_factory=session_factory)
+
     def notify_broker_cap(option_run_id):
         alert_owner_nowait(
             key=f"option-protection:broker-cap:{option_run_id}",
@@ -1959,5 +1977,6 @@ async def submit_worker_protection_structure_exit(
         place_orders=place_orders,
         load_broker_positions=load_broker_positions,
         notify_broker_cap=notify_broker_cap,
+        before_exit=cancel_backup if backup_stop_enabled() else None,
     )
     return await staged.submit(worker_run=run, trigger=state, retry_backoff_s=PROTECTION_STAGE_RETRY_BACKOFF_S)

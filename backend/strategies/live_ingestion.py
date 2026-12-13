@@ -1123,7 +1123,13 @@ class LiveOutcomeConsumer:
 
         # Stage 2: consume the capacity the fill actually used.
         if not cursor.get("capacity"):
-            if not self._consume_reservation(plan_id, filled=filled, step_no=step_no):
+            from backend.options.protection.backup_stop import backup_stop_enabled
+
+            if backup_stop_enabled():
+                consumed = await asyncio.to_thread(self._consume_reservation, plan_id, filled=filled, step_no=step_no)
+            else:
+                consumed = self._consume_reservation(plan_id, filled=filled, step_no=step_no)
+            if not consumed:
                 cursor["blocking"] = "capacity_unconsumed"
                 self._stage(
                     plan_id=plan_id, step_no=step_no, orders=orders,

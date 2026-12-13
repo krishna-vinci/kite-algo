@@ -1949,6 +1949,7 @@ class PaperPlanExecutor:
             "tradingsymbol": str(run_leg.get("tradingsymbol") or ""),
             "broker_symbol": str(run_leg.get("tradingsymbol") or ""),
             "broker_exchange": str(run_leg.get("exchange") or ""),
+            "broker_token": run_leg.get("instrument_token"),
             "exchange": str(run_leg.get("exchange") or ""),
             "product": run_leg.get("product"),
             "lot_size": run_leg.get("lot_size"),

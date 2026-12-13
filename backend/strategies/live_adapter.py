@@ -2262,6 +2262,11 @@ class LivePlanAdapter:
 
         if not spec.increases_exposure:
             await asyncio.to_thread(self._check_reduction_size, plan, leg, spec.target_quantity, quantity, side)
+            if spec.product != "CNC":
+                token = (spec.detail.get("option") or {}).get("broker_token")
+                if token is not None:
+                    leg = {**leg, "broker_token": token}
+                await self._check_broker_reduction(kite, plan, leg, exchange, spec.product, quantity, side)
 
     def _check_quote_at_handoff(self, plan, leg, quote):
         try:
@@ -2395,6 +2400,38 @@ class LivePlanAdapter:
             raise OrderNotSent(409, "Kite CNC positions could not be verified") from exc
         if available < quantity:
             raise OrderNotSent(409, "The strategy's units are no longer in the Kite account")
+
+    async def _check_broker_reduction(self, kite, plan, leg, exchange, product, quantity, side):
+        from backend.execution.reduction.positions import PositionsUnavailable, read_positions
+
+        symbol = leg["broker_symbol"] or leg["tradingsymbol"]
+        try:
+            positions = await read_positions(kite)
+        except PositionsUnavailable as exc:
+            raise OrderNotSent(409, "Kite positions could not be verified") from exc
+        row = positions.get((exchange, symbol, product))
+        if row is not None:
+            expected_token = leg.get("broker_token")
+            if expected_token is None:
+                matching = [
+                    frozen for frozen in self._legs(plan)
+                    if str(frozen.get("instrument_id")) == leg["instrument_id"]
+                    and frozen.get("product") == product
+                    and (frozen.get("broker_exchange") or frozen.get("exchange")) == exchange
+                    and (frozen.get("broker_symbol") or frozen.get("tradingsymbol")) == symbol
+                ]
+                if len(matching) == 1:
+                    expected_token = matching[0].get("broker_token")
+            try:
+                token = int(expected_token)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise OrderNotSent(409, "Kite positions could not be verified") from exc
+            if token <= 0 or token != row.instrument_token:
+                raise OrderNotSent(409, "Kite positions could not be verified")
+        net = row.quantity if row is not None else 0
+        available = net if side == "SELL" else -net
+        if available < quantity:
+            raise OrderNotSent(409, "Kite shows less of this position than the exit would close")
 
     async def dispatch_step(
         self,
@@ -2554,6 +2591,12 @@ class LivePlanAdapter:
             },
         }
         intent = OrderIntent(intent_type="place_order", payload=payload, dedupe_key=step_ref)
+        if not spec.increases_exposure and spec.lane == "option_structure":
+            from backend.options.protection.backup_stop import backup_stop_enabled, cancel_backup_stops
+
+            option_run_id = (spec.detail.get("option") or {}).get("option_run_id")
+            if option_run_id and backup_stop_enabled():
+                await asyncio.to_thread(cancel_backup_stops, option_run_id, session_factory=self.session_factory)
         if execution_order is not None:
             # PRE-SEND evidence: the frozen reference, the observed quote, the
             # chosen price, the band and the tick are durable BEFORE the broker
@@ -2585,8 +2628,7 @@ class LivePlanAdapter:
             result = await self.intent_handler.handle(intent, context={
                 "plan_id": plan_id, "increases_exposure": bool(spec.increases_exposure), "on_claim": on_claim,
                 **({"send_guard": send_guard} if send_guard is not None else {}),
-                **({"before_send": before_send} if spec.product == "CNC"
-                   or (not spec.increases_exposure and spec.product != "MIS") else {}),
+                **({"before_send": before_send} if spec.product == "CNC" or not spec.increases_exposure else {}),
                 **({"recovery_key": recovery_key} if recovery_key else {}),
             })
         except Exception as exc:  # noqa: BLE001 - transport uncertainty is not a retry

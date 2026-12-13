@@ -853,6 +853,9 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 - **Hedge fill gate**: `backend/options/protection/hedge_gate.py:82-100`, called at `live_service.py:953-990`.
 - **Staged exit**: shorts close first, and the stage is made durable before the send
   (`backend/options/protection/staged_exit.py`, `exit_builder.py:50`).
+- **Live exit sizing.** Staged protection and owner reductions cap closes at fresh Kite net quantities.
+  Hosted non-CNC reductions recheck the matching Kite position before sending and refuse if the full
+  requested quantity is unavailable (`backend/strategies/live_adapter.py`).
 - **Protection ownership**: one owner row per run with an `owner_epoch` CAS (`ownership.py:340-737`). The entry
   claim is at `plan_binding.py:2199-2217`.
   - **PARTIAL:** `transfer()` has no production caller.
@@ -914,6 +917,12 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   - Paper owner protection reads account-scoped paper order receipts and actual fill prices, claims the option run's
     exit transition, and releases ownership after confirmed flat. It can act after the hosted worker closes
     (`backend/options/protection/paper_exit.py:14`, `backend/api/services/protection_runtime.py:127-158,679-850`).
+- **Optional Kite backup stop.** `OPTION_BACKUP_STOP_ENABLED` defaults to false. Once live entry fills every leg,
+  each short gets a Kite ATO on its own last-traded price. The trigger is the short's entry VWAP times
+  `OPTION_BACKUP_STOP_MULTIPLE` (default `3.0`), rounded to ₹0.05. The ATO buys back the short in its original
+  product. Exit paths attempt cancellation before sending and the protection watchdog retries unconfirmed
+  cancellations. Trigger evidence raises an owner alert. ATO fills have no strategy attribution
+  (`backend/options/protection/backup_stop.py`).
 - **Owner policy with generic position rules: fixed** in Phase 0 (`2502123`). It was confirmed by
   `test_generic_owner_rules_do_not_block_a_resize`: metric-less rules made every resize-up or roll acquire
   "unreadable". `_option_protection_block` now skips metric-less rules; an unsupported option metric still fails

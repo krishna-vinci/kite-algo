@@ -62,6 +62,21 @@ class DurableOptionRunStore:
         return "CURRENT_TIMESTAMP" if cls._dialect_name(session) == "sqlite" else "NOW()"
 
     @classmethod
+    def _metadata_write(cls, session: Any) -> str:
+        # Alert state is updated independently under the run lock. A lifecycle
+        # write based on an earlier read must preserve those broker references.
+        if cls._dialect_name(session) == "sqlite":
+            return """json_patch(json_remove(:metadata, '$.backup_stops', '$.backup_stop_exit_started'), json_object(
+                'backup_stops', json_extract(metadata, '$.backup_stops'),
+                'backup_stop_exit_started', json_extract(metadata, '$.backup_stop_exit_started')
+            ))"""
+        return """(CAST(:metadata AS jsonb) - ARRAY['backup_stops', 'backup_stop_exit_started'])
+        || jsonb_strip_nulls(jsonb_build_object(
+            'backup_stops', metadata -> 'backup_stops',
+            'backup_stop_exit_started', metadata -> 'backup_stop_exit_started'
+        ))"""
+
+    @classmethod
     def _lock_clause(cls, session: Any, *, for_update: bool) -> str:
         if not for_update or cls._dialect_name(session) == "sqlite":
             return ""
@@ -151,6 +166,9 @@ class DurableOptionRunStore:
             strategy_run_id = f"opt_run_{strategy_run_id}"
 
         run = OptionRunState.from_create_request(request, strategy_run_id=strategy_run_id)
+        # Broker alert references are authored only by the backup-stop service.
+        run.metadata.pop("backup_stops", None)
+        run.metadata.pop("backup_stop_exit_started", None)
         owns_session = db is None
         session = db or self._session_factory()
         try:
@@ -347,7 +365,7 @@ class DurableOptionRunStore:
                     status = :status,
                     legs = {json_args["legs"]},
                     protection = {json_args["protection"]},
-                    metadata = {json_args["metadata"]},
+                    metadata = {self._metadata_write(session)},
                     orders = {json_args["orders"]},
                     trades = {json_args["trades"]},
                     completed_legs = {json_args["completed_legs"]},
@@ -463,7 +481,7 @@ class DurableOptionRunStore:
                         status = :status,
                         legs = {json_args["legs"]},
                         protection = {json_args["protection"]},
-                        metadata = {json_args["metadata"]},
+                        metadata = {self._metadata_write(session)},
                         orders = {json_args["orders"]},
                         trades = {json_args["trades"]},
                         completed_legs = {json_args["completed_legs"]},

@@ -86,6 +86,31 @@ async def test_kill_switch_closes_manual_and_attributed_quantity(context, monkey
                    canonical_instrument_id, instrument_token, exchange, tradingsymbol, net_quantity, projection_version)
                 VALUES (:account, :strategy, 'live', 'canonical', :instrument, 'MIS', :instrument, 408065, 'NSE', 'ITC', 1, 1)
             """), {"account": ACCOUNT, "strategy": target.strategy_id, "instrument": instrument})
+    else:
+        from backend.options.execution.durable_store import DurableOptionRunStore
+        from backend.options.execution.models import OptionRunCreateRequest
+        from tests.options.test_backup_stop import FakeAlertKite, seed_fake_alert
+
+        alerts = FakeAlertKite()
+        store = DurableOptionRunStore(session_factory=context.factory)
+        run = store.create_run(OptionRunCreateRequest(
+            strategy_name="option backup", product="NRML", legs=[{
+                "leg_id": "short", "tradingsymbol": "NIFTY30OCT25000CE", "transaction_type": "SELL",
+                "lot_size": 75, "quantity": 75, "exchange": "NFO", "product": "NRML",
+            }], metadata={"execution_environment": "live", "account_id": ACCOUNT},
+        ))
+        seed_fake_alert(alerts, context.factory, run.strategy_run_id)
+        monkeypatch.setenv("OPTION_BACKUP_STOP_ENABLED", "true")
+        monkeypatch.setattr(context.kite, "_routes", alerts._routes, raising=False)
+        monkeypatch.setattr(context.kite, "_request", alerts._request, raising=False)
+        send = context.kite.place_order
+
+        def place_order(**kwargs):
+            assert not alerts.alerts
+            assert alerts.events[-1] == ("GET", "/alerts/{uuid}", {"uuid": "alert-1"})
+            return send(**kwargs)
+
+        monkeypatch.setattr(context.kite, "place_order", place_order)
     closer = account_close(context, attribution_service=book)
     expected = context.kite.qty
     response = await start(context, monkeypatch, closer)

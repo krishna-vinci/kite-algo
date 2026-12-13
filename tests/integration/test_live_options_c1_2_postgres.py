@@ -686,8 +686,9 @@ async def test_delayed_approval_uses_fresh_current_chain_price_safety(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("backup_enabled", [False, True])
 async def test_live_options_resize_roll_and_protective_exit_end_to_end(
-    pg, live_env, monkeypatch
+    pg, live_env, monkeypatch, backup_enabled,
 ):
     """C1.2 S5 end to end on the LIVE lane, with a fake broker only.
 
@@ -704,6 +705,11 @@ async def test_live_options_resize_roll_and_protective_exit_end_to_end(
     """
     from backend.options.protection.ownership import option_protection_policy_version
     from backend.strategies.live_ingestion import LiveOutcomeConsumer
+    from tests.options.test_backup_stop import FakeAlertKite
+
+    kite = FakeAlertKite()
+    monkeypatch.setenv("OPTION_BACKUP_STOP_ENABLED", str(backup_enabled).lower())
+    monkeypatch.setattr("backend.options.protection.backup_stop._kite_for_account", lambda _: kite)
 
     _seed_roll_catalog(pg["factory"])
     _fresh_options_manager(monkeypatch, base=_RollOptionsManager)
@@ -714,6 +720,7 @@ async def test_live_options_resize_roll_and_protective_exit_end_to_end(
         calls = []
 
         async def handle(self, intent, *, context=None):
+            kite.events.append(("ORDER", intent.payload["order"]["tradingsymbol"], None))
             broker_calls.append(intent)
             response = {"result": {"order_id": f"O-C12S5-E2E-{len(broker_calls)}"}}
             self.calls.append((intent, response))
@@ -736,6 +743,9 @@ async def test_live_options_resize_roll_and_protective_exit_end_to_end(
         }
         assert all(type(leg["instrument_token"]) is int for leg in entry["legs"])
         assert _owner_row_count(pg["factory"], run_id) == 1
+        if backup_enabled:
+            stop, = entry["metadata"]["backup_stops"].values()
+            assert (stop["tradingsymbol"], stop["quantity"], stop["trigger"]) == (OPT_SHORT, LOT, 4500.0)
 
         async def lane_fill(order_no, trade_id, quantity, side, symbol, token):
             _ingest_fill(
@@ -819,6 +829,12 @@ async def test_live_options_resize_roll_and_protective_exit_end_to_end(
             6, "TR-S5-ROLL-ACQ-SHORT", rolled_size, "SELL", "NIFTY30NOV25000CE", 900003
         )
         assert counts["sequence_released"] >= 1, counts
+        if backup_enabled:
+            assert kite.events[-3:] == [
+                ("DELETE", "/alerts", {"uuid": "alert-1"}),
+                ("GET", "/alerts/{uuid}", {"uuid": "alert-1"}),
+                ("ORDER", OPT_SHORT, None),
+            ]
         counts = await lane_fill(
             7, "TR-S5-ROLL-REL-SHORT", rolled_size, "BUY", OPT_SHORT, OPT_SHORT_TOKEN
         )
@@ -942,6 +958,10 @@ async def test_live_options_resize_roll_and_protective_exit_end_to_end(
         assert runs.get_run(run_id).status == "exited"
         assert _owner_row(pg["factory"], run_id)["state"] == "released"
         assert _owner_row_count(pg["factory"], run_id) == 1
+        if not backup_enabled:
+            assert all(method == "ORDER" for method, _, _ in kite.events)
+        else:
+            assert not kite.alerts
     finally:
         await client.aclose()
 
@@ -2642,6 +2662,7 @@ async def test_interrupted_iron_condor_recovery_closes_both_hedges_once(
     from backend.options.execution.entry_abort import EXIT_MARKER, OWNER_LOST
     from backend.strategies.attribution import StrategyAttributionService
     from backend.strategies.live_ingestion import LiveOutcomeConsumer
+    from tests.options.test_backup_stop import FakeAlertKite, seed_fake_alert
     from tests.support.market_session_stub import open_session_provider
 
     factory = pg["factory"]
@@ -2678,16 +2699,18 @@ async def test_interrupted_iron_condor_recovery_closes_both_hedges_once(
                 "side": side, "ratio": 1, "reference_price": premium,
             })
 
-    class _Kite:
+    class _Kite(FakeAlertKite):
         access_token = f"fake-access-token:{account}"
 
         def __init__(self):
+            super().__init__()
             self.placed = {}
 
         def profile(self):
             return {"user_id": account.split(":", 1)[1]}
 
         def place_order(self, **order):
+            self.events.append(("ORDER", order["tradingsymbol"], None))
             order_id = f"OID-RECOVERY-{len(self.placed) + 1}"
             token = tokens[order["tradingsymbol"]]
             self.placed[order_id] = {
@@ -2808,8 +2831,18 @@ async def test_interrupted_iron_condor_recovery_closes_both_hedges_once(
         withheld = {row["step_no"] for row in _claims(factory, plan_id) if row["state"] == "withheld"}
         assert len(withheld) == 2
 
+        monkeypatch.setenv("OPTION_BACKUP_STOP_ENABLED", "true")
+        monkeypatch.setattr("backend.options.protection.backup_stop._kite_for_account", lambda _: kite)
+        seed_fake_alert(kite, factory, entering["id"], OPT_SHORT)
+        kite.events.clear()
         counts = await recovery.recover_exiting_runs_once()
         assert counts == {"scanned": 1, "closed": 0, "stalled": 1, "errored": 0}, counts
+        assert kite.events[2:4] == [
+            ("DELETE", "/alerts", {"uuid": "alert-1"}),
+            ("GET", "/alerts/{uuid}", {"uuid": "alert-1"}),
+        ]
+        assert all(method == "ORDER" for method, _, _ in kite.events[4:])
+        assert len(kite.events) == 6
         close_orders = [(symbol, "SELL", qty) for symbol, _, qty in hedge_orders]
         assert sent_orders() == sorted(hedge_orders + close_orders), DurableOptionRunStore(
             session_factory=factory,

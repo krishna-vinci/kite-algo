@@ -19,7 +19,12 @@ from __future__ import annotations
 import asyncio
 import os
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
 
 from backend.strategies.live_adapter import LivePlanAdapter, LiveRefusal
 from backend.strategies.live_limit_orders import (
@@ -470,6 +475,47 @@ class GatedDispatchTests(unittest.TestCase):
                     )
                 self.assertEqual(refusal.exception.reason_code, expected)
                 self.assertEqual(broker.intents, [], "a refused leg reached the broker")
+
+
+@pytest.mark.parametrize("net,reason", [
+    (-100, None),
+    (0, "Kite shows less of this position than the exit would close"),
+    (None, "Kite positions could not be verified"),
+])
+def test_live_option_reduction_checks_kite_before_placing(net, reason):
+    class Broker(_FakeBroker):
+        async def handle(self, intent, *, context=None):
+            await context["before_send"](kite)
+            return await super().handle(intent, context=context)
+
+    positions = {"net": []} if net == 0 else {"net": [{
+        "exchange": "NFO", "tradingsymbol": "OPTION", "product": "NRML",
+        "instrument_token": 42, "quantity": net, "day_buy_quantity": 0, "day_sell_quantity": 100,
+    }]}
+    kite = SimpleNamespace(positions=Mock(return_value=positions, side_effect=OSError() if net is None else None))
+    broker = Broker()
+    adapter = _adapter(broker=broker)
+    adapter.position_reader = lambda **_kwargs: -100
+    adapter.admission = SimpleNamespace(market_session_state=lambda *_args: {"open": True})
+    adapter.barrier = SimpleNamespace(record_work_event_once=Mock())
+    spec = replace(
+        _spec(lane="option_structure", release_rule=RULE_IMMEDIATE, depends_on=()),
+        broker_exchange="NFO", broker_symbol="OPTION", product="NRML", current_quantity=-100,
+        target_quantity=0, increases_exposure=False, detail={"option": {"broker_token": 42}},
+    )
+    outcome = asyncio.run(adapter.dispatch_step(
+        {"plan_id": "plan-1", "plan_kind": "option_structure"}, spec,
+        binding={"strategy_run_id": "run-1"}, account_id="kite:A", strategy_id="stg-A",
+    ))
+    kite.positions.assert_called_once_with()
+    if reason is None:
+        assert outcome["state"] == "pending"
+        assert broker.intents_of("place_order")[0].payload["order"]["quantity"] == 100
+    else:
+        assert outcome["state"] == "rejected"
+        assert outcome["detail"]["not_sent"] is True
+        assert outcome["detail"]["message"] == reason
+        assert broker.intents == []
 
 
 class LimitTimeoutTests(unittest.TestCase):

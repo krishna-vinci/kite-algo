@@ -572,10 +572,18 @@ async def submit_owner_exit_stage(
 
     metadata = dict(getattr(run, "metadata", None) or {})
     attribution_run_id = owner_exit_attribution_run_id(session_factory, run)
+    from backend.options.protection.backup_stop import backup_stop_enabled, cancel_backup_stops
+
+    async def cancel_backup(option_run_id):
+        import asyncio
+
+        await asyncio.to_thread(cancel_backup_stops, option_run_id, session_factory=session_factory)
+
     staged = StagedStructureExit(
         session_factory=session_factory,
         run_store=option_run_store(request, session_factory),
         place_orders=boundary,
+        before_exit=cancel_backup if scope.get("execution_environment") == "live" and backup_stop_enabled() else None,
     )
     protection = dict(getattr(run, "protection", None) or {})
     return await staged.submit(

@@ -521,6 +521,18 @@ class AccountCloseService:
             )
             op["progress"]["lanes_closed"] = True
         if not stale:
+            from backend.options.protection.backup_stop import (
+                backup_stop_enabled, backup_stop_exit_candidates, cancel_backup_stops,
+            )
+
+            if backup_stop_enabled():
+                try:
+                    factory = self.store.session_factory
+                    run_ids = await asyncio.to_thread(backup_stop_exit_candidates, factory, account_id=account_id)
+                    for run_id in run_ids:
+                        await asyncio.to_thread(cancel_backup_stops, run_id, kite, session_factory=factory)
+                except Exception:
+                    logger.exception("Could not sweep option backup stops for account close")
             await self._stop_gtts(op, kite)
         lock_gate = asyncio.Lock()
 
