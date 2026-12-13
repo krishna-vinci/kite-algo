@@ -43,6 +43,8 @@ class FakeKite:
         self.stocks: dict[str, dict[str, float]] = {}
         self.bars = make_bars(closes_from_returns([0.005, -0.005] * 150))
         self.bars_by_symbol: dict[str, list[dict[str, Any]]] = {}
+        self.raw_quotes: dict[str, dict[str, Any]] = {}
+        self.quote_keys: list[str] = []
 
     def _row(self, symbol: str, ltp: float, prev_close: float) -> dict[str, Any]:
         change = ltp - prev_close
@@ -64,18 +66,28 @@ class FakeKite:
             raise MarketSourceUnavailable("kite", "down")
         return {s: self._row(s, **self.stocks[s]) for s in symbols if s in self.stocks}
 
+    async def quote(self, keys: list[str]) -> dict[str, dict[str, Any]]:
+        self.calls.append("quote")
+        self.quote_keys = list(keys)
+        if self.fail:
+            raise MarketSourceUnavailable("kite", "down")
+        return {k: self.raw_quotes[k] for k in keys if k in self.raw_quotes}
+
     async def option_quotes(self, underlying: str, expiry: Any, spot: float, window: int = 15) -> dict[str, Any]:
         self.calls.append(f"option_quotes:{underlying}:{window}")
 
-        def leg(ltp: float, oi: float) -> dict[str, Any]:
-            return {"tsym": "X", "ltp": ltp, "oi": oi}
+        def leg(strike: int, kind: str, ltp: float, oi: float) -> dict[str, Any]:
+            return {
+                "tsym": f"OPT{strike}{kind}", "ltp": ltp, "oi": oi, "volume": 7.0, "prev_close": ltp - 5, "bid": ltp - 1,
+                "bid_qty": 10.0, "ask": ltp + 1, "ask_qty": 20.0,
+            }
 
         return {
             "atm_strike": 22500,
             "chain": [
-                {"strike": 22400, "ce": leg(180.0, 1000), "pe": leg(40.0, 3000)},
-                {"strike": 22500, "ce": leg(110.0, 2000), "pe": leg(90.0, 2500)},
-                {"strike": 22600, "ce": leg(50.0, 4000), "pe": leg(160.0, 500)},
+                {"strike": 22400, "ce": leg(22400, "CE", 180.0, 1000), "pe": leg(22400, "PE", 40.0, 3000)},
+                {"strike": 22500, "ce": leg(22500, "CE", 110.0, 2000), "pe": leg(22500, "PE", 90.0, 2500)},
+                {"strike": 22600, "ce": leg(22600, "CE", 50.0, 4000), "pe": leg(22600, "PE", 160.0, 500)},
             ],
         }
 

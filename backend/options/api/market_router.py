@@ -2,12 +2,22 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from backend.broker_api.instruments.instruments_repository import InstrumentsRepository
 from backend.broker_api.options.options_sessions import OptionsSessionManager
 from backend.app.database import SessionLocal
+from backend.market.cache import Fetched
+from backend.market.deps import MarketDeps, get_market_deps
+from backend.market.envelope import MarketSourceUnavailable
+from backend.market.option_chain_data import (
+    DEFAULT_WINDOW,
+    MAX_WINDOW,
+    build_iv_smile,
+    build_oi_profile,
+    enrich_chain,
+)
 from backend.options.market.freshness import OPTION_CHAIN_UNAVAILABLE
 from backend.options.market.service import OptionsMarketService
 from backend.options.strategy.ready_made import READY_MADE_STRUCTURES, ReadyMadeRequest, build_ready_made
@@ -120,9 +130,57 @@ async def list_option_expiries(
 async def get_option_chain(
     underlying: str,
     expiry: str | None = None,
+    window: int = Query(DEFAULT_WINDOW, ge=1, le=MAX_WINDOW),
     manager=Depends(get_options_session_manager),
+    deps: MarketDeps = Depends(get_market_deps),
 ):
-    return OptionsMarketService(manager).get_chain(underlying, expiry)
+    chain = OptionsMarketService(manager).get_chain(underlying, expiry)
+    # OI change, volume, change %, bid/ask for the strikes around ATM (batched Kite quotes).
+    return await enrich_chain(deps, chain["underlying"], chain, window)
+
+
+@router.get("/underlyings/{underlying}/analytics/oi-profile")
+async def get_option_oi_profile(
+    underlying: str,
+    expiry: str | None = None,
+    window: int = Query(DEFAULT_WINDOW, ge=1, le=MAX_WINDOW),
+    manager=Depends(get_options_session_manager),
+    deps: MarketDeps = Depends(get_market_deps),
+):
+    chain = OptionsMarketService(manager).get_chain(underlying, expiry)
+    return await build_oi_profile(deps, chain["underlying"], chain, window)
+
+
+@router.get("/underlyings/{underlying}/analytics/iv-smile")
+async def get_option_iv_smile(
+    underlying: str,
+    expiries: str | None = Query(None, max_length=40),
+    manager=Depends(get_options_session_manager),
+    deps: MarketDeps = Depends(get_market_deps),
+):
+    requested = [e.strip() for e in (expiries or "").split(",") if e.strip()]
+    if len(requested) > 2:
+        raise HTTPException(status_code=422, detail={"code": "OPTION_INVALID_EXPIRIES", "message": "at most 2 expiries"})
+    service = OptionsMarketService(manager)
+    normalized = service._normalize_underlying(underlying)
+    market_open = await deps.is_market_open()
+
+    async def fetch():
+        data = await build_iv_smile(service, manager, normalized, requested or None)
+        if not any(e["available"] for e in data["expiries"]):
+            raise MarketSourceUnavailable("kite", "no implied volatility available")
+        return Fetched(data, data["warnings"])
+
+    try:
+        result = await deps.cache.get_or_fetch(
+            f"ivsmile:{normalized}:{','.join(requested)}", 5 if market_open else 600, fetch, source="kite"
+        )
+    except MarketSourceUnavailable as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": OPTION_CHAIN_UNAVAILABLE, "message": f"IV smile unavailable: {exc}"},
+        ) from exc
+    return {**result.data, "stale": bool(result.stale or not market_open), "warnings": result.warnings}
 
 
 @router.get("/underlyings/{underlying}/analytics/pcr")

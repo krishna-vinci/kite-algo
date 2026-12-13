@@ -254,8 +254,7 @@ class KiteSource:
                 continue
             legs[(float(inst["strike"]), str(inst["option_type"]).upper())] = {
                 "tsym": inst["tradingsymbol"],
-                "ltp": _num(quote.get("last_price")),
-                "oi": _num(quote.get("oi")),
+                **parse_option_quote(quote),
             }
         rows = [
             {"strike": strike, "ce": legs.get((strike, "CE")), "pe": legs.get((strike, "PE"))}
@@ -304,6 +303,23 @@ class KiteSource:
         from backend.broker_api.market.candle_ingestion import CandleIngestion
 
         return CandleIngestion(client)
+
+
+def parse_option_quote(raw: dict[str, Any]) -> dict[str, Any]:
+    """Compact leg quote (ltp, oi, volume, prev close, best bid/ask) from a raw ``kite.quote`` entry."""
+    depth = raw.get("depth") or {}
+    bid = (depth.get("buy") or [{}])[0] or {}
+    ask = (depth.get("sell") or [{}])[0] or {}
+    return {
+        "ltp": _num(raw.get("last_price")),
+        "oi": _num(raw.get("oi")),
+        "volume": _num(raw.get("volume_traded", raw.get("volume"))),
+        "prev_close": _num((raw.get("ohlc") or {}).get("close")),
+        "bid": _num(bid.get("price")),
+        "bid_qty": _num(bid.get("quantity")),
+        "ask": _num(ask.get("price")),
+        "ask_qty": _num(ask.get("quantity")),
+    }
 
 
 def _aware(value: datetime) -> datetime:

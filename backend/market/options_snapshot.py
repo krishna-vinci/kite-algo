@@ -54,6 +54,12 @@ async def closed_market_chain(deps: MarketDeps, underlying: str, chain: dict[str
     return {**chain, "spot_ltp": spot, "atm_strike": quoted["atm_strike"], "chain": quoted["chain"]}
 
 
+def baseline_ttl_seconds(now: datetime) -> int:
+    """Seconds until the per-day OI baseline may expire (next IST midnight plus an hour)."""
+    midnight = datetime.combine(now.date() + timedelta(days=1), time.min, IST)
+    return int((midnight - now).total_seconds()) + 3600
+
+
 def baseline_name(strike: float, option_type: str) -> str:
     return f"{float(strike):g}|{option_type}"
 
@@ -155,7 +161,7 @@ async def get_options_snapshot(
         baseline, existed = await deps.cache.merge_baseline(
             f"oibase:{underlying}:{chain['expiry']}:{now.date().isoformat()}",
             current_oi(chain.get("chain") or []),
-            int((datetime.combine(now.date() + timedelta(days=1), time.min, IST) - now).total_seconds()) + 3600,
+            baseline_ttl_seconds(now),
         )
         data, warnings = build_snapshot(chain, now.date(), baseline, existed)
         if closed:
