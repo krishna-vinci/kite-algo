@@ -84,27 +84,27 @@ All `GET`, cookie-authenticated like the rest of the UI, each also exposed as an
 Live updates reuse the existing price websocket; the movers heatmap subscribes to the constituents'
 tokens.
 
-## 5. Floating order ticket
+## 5. Floating trade launcher (owner decision 13 Dec: ready-made strategies, not manual orders)
 
-- Opens prefilled from a symbol, option chain row or position; or empty with symbol search.
-- Fields: symbol, buy/sell, quantity (lots for F&O), product (MIS/NRML/CNC), order type, price.
-- **Exits on the ticket (owner decision 13 Dec):** stop-loss (price or points or %), target, trailing
-  stop, and an option-structure rupee stop when the ticket holds several option legs.
-- **Owner:** default is the built-in **Manual** strategy; a dropdown can attach the order to a running
-  strategy instead.
-- Shows before send: required margin (Kite basket margin), charges, and whether the kill switch or
-  a lane rule would refuse it.
+No manual order entry. The floating window launches **ready-made strategies** (iron condor, strangle
+with wings, credit spreads, Nifty trend, ...) with their stop-loss and target, from any page.
 
-### Backend needed (today there is NO manual order entry; write routes are off by decision)
+- Opens from anywhere (keyboard, or from the chart / option chain with the underlying and expiry
+  prefilled), draggable, stays open across pages.
+- Pick: structure, underlying, expiry, lots, stop-loss (rupees), optional target and trailing.
+- Live preview before launch (existing `POST /api/options/ready-made/preview`): exact contracts,
+  premium, Greeks, payoff chart, max loss, breakevens, margin, warnings.
+- **Max loss in rupees is shown in large type before the Launch button.** Launch goes through the
+  existing governed path (proposal, admission, execution), so protection, attribution, P&L, the kill
+  switch, the Kite position cap and the daily reconciliation all apply.
+- **Intuition tag:** each launch can carry a reason ("plan" or "intuition") and a one-line note. The
+  Journal reports P&L by tag, so intuition trades are measured, not guessed.
+- Guard rails for discretionary launches: stop-loss is required; lots capped by the owner risk policy;
+  optional daily limit on intuition launches.
+- Running launches appear in the bottom deck with their stop, target and distance to each, plus Exit.
 
-- A built-in **Manual** hosted strategy per account. Ticket orders go through the existing governed
-  path (proposal, admission, execution) as that strategy, so protection, attribution, P&L, the kill
-  switch, the Kite position cap and the daily reconciliation all apply with no second order path.
-- Stop-loss / target / trailing are app-side protection rules on the resulting position (existing
-  protection runtime). Options also get the Kite ATO disaster stop when that flag is on. Equity can
-  optionally rest an SL-L order at Kite (SL-M is blocked for options).
-- Modify / cancel a working ticket order and edit its stop or target from the bottom deck.
-- High-risk backend work: implemented by Codex, reviewed and tested by Claude, its own release.
+Backend needed: small. Hosted ready-made launch from the UI with the owner's confirmation, the
+reason tag in the run metadata, and the Journal breakdown by tag. The order path is unchanged.
 
 ## 6. Milestones (each one released separately after the owner's yes)
 
@@ -112,9 +112,8 @@ tokens.
 2. **Market page part 1:** market read API (indices, candles, movers), main chart, heatmap.
 3. **Market page part 2:** σ levels, returns table, options snapshot, breadth.
 4. **Market page part 3:** global markets, economic calendar.
-5. **Floating order ticket:** backend Manual strategy + ticket orders + stop/target/trailing first
-   (Codex), then the ticket UI (Claude). Released only after the Monday tests and the supervised run
-   show the exit paths work with real money.
+5. **Floating trade launcher:** small backend (launch from UI, reason tag, Journal by tag) by Codex,
+   then the launcher UI (Claude). Released after the Monday tests prove ready-made exits with real money.
 
 Each milestone: backend tests for the new endpoints, vitest for helpers (points formula, σ maths),
 Playwright smoke at 1440 px and 390 px, no console errors.
