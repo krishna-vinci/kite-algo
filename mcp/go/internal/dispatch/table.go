@@ -76,5 +76,13 @@ var Table = map[string]Dispatch{
 	"update_option_protection":    {Method: "PUT", Path: "/worker/options/runs/{strategy_run_id}/protection", RunIDField: "strategy_run_id", Lease: true, AuthRun: true},
 	"get_option_protection":       {Method: "GET", Path: "/worker/options/runs/{strategy_run_id}/protection/state", RunIDField: "strategy_run_id", Lease: false, AuthRun: true},
 	"replay_option_protection":    {Method: "POST", Path: "/worker/options/runs/{strategy_run_id}/protection/replay", RunIDField: "strategy_run_id", Lease: false, AuthRun: true},
+	"market_indices":              {Method: "GET", Path: "/worker/market-data/indices", RunIDField: "", Lease: false},
+	"market_candles":              {Method: "GET", Path: "/worker/market-data/candles", RunIDField: "", Lease: false},
+	"market_movers":               {Method: "GET", Path: "/worker/market-data/movers", RunIDField: "", Lease: false},
+	"market_volatility":           {Method: "GET", Path: "/worker/market-data/volatility", RunIDField: "", Lease: false},
+	"market_returns":              {Method: "GET", Path: "/worker/market-data/returns", RunIDField: "", Lease: false},
+	"market_options_snapshot":     {Method: "GET", Path: "/worker/market-data/options-snapshot", RunIDField: "", Lease: false},
+	"market_global":               {Method: "GET", Path: "/worker/market-data/global", RunIDField: "", Lease: false},
+	"market_calendar":             {Method: "GET", Path: "/worker/market-data/calendar", RunIDField: "", Lease: false},
 	"calculate_indicator":         {Method: "POST", Path: "/worker/indicators", RunIDField: "", Lease: false},
 }

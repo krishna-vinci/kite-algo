@@ -1220,3 +1220,30 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
   `backend/strategies/attribution.py:389-435`, `backend/strategies/daily_loss.py:105-123,162-186`,
   `backend/journaling/repositories/episodes.py:75-154`, `backend/api/services/protection_runtime.py:1565-1594`,
   `backend/execution/reduction/positions.py:125-152`).
+
+## Market data API: `/api/market` (read-only, 13 Dec 2026)
+
+- Package `backend/market/`. Eight GET endpoints: `indices`, `candles`, `movers`, `volatility`, `returns`,
+  `options-snapshot`, `global`, `calendar`. Owner cookie auth like other `/api/*` UI routes. The same handlers
+  are mounted at `/api/algo-workers/worker/market-data/*` with a worker bearer token (`market:read`) for the
+  MCP tools `market_indices`, `market_candles`, `market_movers`, `market_volatility`, `market_returns`,
+  `market_options_snapshot`, `market_global`, `market_calendar` (`mcp/go/internal/catalog/catalog.json`,
+  `dispatch/table.go`). No orders and no writes to trading tables.
+- Every response is `{data, as_of, source: kite|yfinance|biquote|derived, stale, warnings}`. `cache.py` is a Redis
+  TTL cache (memory fallback) with one in-flight fetch per key. On upstream failure the last good value is
+  served with `stale: true`; with none, HTTP 503 `{"code": "MARKET_SOURCE_UNAVAILABLE", "source": ...}`.
+- Sources: Kite through the system client (`WorkerMarketDataService._get_system_kite_client`, history via
+  `CandleIngestion.fetch_raw_records`), yfinance (lazy import) for US indices, futures, crude, gold, USDINR,
+  US10Y, DXY and non-Kite symbols, biquote for the economic calendar.
+- Volatility: `sigma_N = std(last 252 daily log returns, ddof=1) * sqrt(N)` plus a `recent` variant using the last
+  N returns; levels `price * exp(+-k*sigma)`. It replaces the old std-of-rolling-vol method. `mode=iv` uses the
+  nearest-expiry ATM IV from the option chain, falling back to India VIX for NIFTY 50.
+- Movers use live free-float weights from `kite_ticker_tickers` (`ensure_fresh_live_metrics`) and Kite quotes:
+  `points = index_prev_close * weight/100 * change_pct/100`, plus sector totals, breadth and residual points.
+- Kite quote budget: all market-package `kite.quote` calls share one process-wide batcher (`QuoteBatcher` in
+  `sources/kite_source.py`): at most one call per 3 s, concurrent callers merged (max 500 keys). Indices and
+  movers TTL 5 s while NSE is open (exchange calendar, weekday hours as fallback), 10 min otherwise.
+- Daily history is cached 1 h per (symbol, lookback) and the last bar is patched with the live LTP; volatility and
+  returns cache only the derived result for 60 s.
+- `oi_buildup[].oi_change` = OI minus the first OI seen that IST day (Redis baseline per underlying/expiry/strike/type;
+  `oi_change_basis: since_first_seen_today`). The chain has no previous-day OI.

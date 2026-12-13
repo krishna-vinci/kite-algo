@@ -13,6 +13,7 @@ from backend.app.database import SessionLocal
 from backend.app.middleware import setup_middleware
 
 from backend.api.routers import ALL_ROUTERS
+from backend.market.router import router as market_router, worker_router as market_worker_router
 from backend.options.api.market_router import router as options_market_router
 
 load_dotenv()  # Load environment variables from .env file
@@ -71,6 +72,8 @@ for router, prefix in ALL_ROUTERS:
     app.include_router(router, prefix=prefix)
 
 app.include_router(options_market_router)
+app.include_router(market_router)
+app.include_router(market_worker_router)
 
 logger = logging.getLogger(__name__)
 

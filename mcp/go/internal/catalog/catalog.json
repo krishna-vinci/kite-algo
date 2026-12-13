@@ -3416,6 +3416,304 @@
       "scope": "run"
     },
     {
+      "description": "Economic calendar events (biquote) normalised; missing values stay null, time is date-only when not exact.",
+      "effect": "read",
+      "group": "market_data",
+      "idempotent": true,
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "countries": {
+            "default": "IN,US",
+            "maxLength": 120,
+            "title": "Countries",
+            "type": "string"
+          },
+          "from": {
+            "description": "YYYY-MM-DD",
+            "maxLength": 10,
+            "title": "From",
+            "type": "string"
+          },
+          "importance": {
+            "default": "high,medium",
+            "description": "Comma-separated high, medium, low",
+            "maxLength": 40,
+            "title": "Importance",
+            "type": "string"
+          },
+          "to": {
+            "description": "YYYY-MM-DD, at most 62 days after from",
+            "maxLength": 10,
+            "title": "To",
+            "type": "string"
+          }
+        },
+        "required": [
+          "from",
+          "to"
+        ],
+        "title": "MarketCalendarRequest",
+        "type": "object"
+      },
+      "live_only": false,
+      "name": "market_calendar",
+      "reconcile_with": null,
+      "request_model": null,
+      "required_action": "market:read",
+      "scope": "none"
+    },
+    {
+      "description": "OHLC candles [{t,o,h,l,c,v}] for a chart (max 2000 bars). Intervals 1m, 5m, 15m, 1h, 1D; non-Kite symbols (e.g. ^GSPC) support 1D only.",
+      "effect": "read",
+      "group": "market_data",
+      "idempotent": true,
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "from": {
+            "description": "ISO date or datetime (naive values are IST)",
+            "maxLength": 40,
+            "title": "From",
+            "type": "string"
+          },
+          "interval": {
+            "default": "5m",
+            "maxLength": 4,
+            "title": "Interval",
+            "type": "string"
+          },
+          "symbol": {
+            "description": "Index name or EXCHANGE:SYMBOL, e.g. NIFTY 50 or NSE:RELIANCE",
+            "maxLength": 40,
+            "title": "Symbol",
+            "type": "string"
+          },
+          "to": {
+            "description": "ISO date or datetime (naive values are IST)",
+            "maxLength": 40,
+            "title": "To",
+            "type": "string"
+          }
+        },
+        "required": [
+          "symbol"
+        ],
+        "title": "MarketCandlesRequest",
+        "type": "object"
+      },
+      "live_only": false,
+      "name": "market_candles",
+      "reconcile_with": null,
+      "request_model": null,
+      "required_action": "market:read",
+      "scope": "none"
+    },
+    {
+      "description": "Global board via yfinance: Dow, S&P 500, Nasdaq, ES and NQ futures, crude, gold, USDINR, US 10Y yield, dollar index.",
+      "effect": "read",
+      "group": "market_data",
+      "idempotent": true,
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "title": "MarketGlobalRequest",
+        "type": "object"
+      },
+      "live_only": false,
+      "name": "market_global",
+      "reconcile_with": null,
+      "request_model": null,
+      "required_action": "market:read",
+      "scope": "none"
+    },
+    {
+      "description": "Index strip: LTP, change, change % and OHLC for Kite indices (default NIFTY 50, NIFTY BANK, INDIA VIX). Read-only; every market_* result is an envelope {data, as_of, source, stale, warnings}.",
+      "effect": "read",
+      "group": "market_data",
+      "idempotent": true,
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "symbols": {
+            "description": "Comma-separated index names, e.g. NIFTY 50,NIFTY BANK,INDIA VIX",
+            "maxLength": 300,
+            "title": "Symbols",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "title": "MarketIndicesRequest",
+        "type": "object"
+      },
+      "live_only": false,
+      "name": "market_indices",
+      "reconcile_with": null,
+      "request_model": null,
+      "required_action": "market:read",
+      "scope": "none"
+    },
+    {
+      "description": "Index constituents with live free-float weight, change %, points contribution, sector totals, breadth (advancers/decliners) and residual points for NIFTY 50 or NIFTY BANK.",
+      "effect": "read",
+      "group": "market_data",
+      "idempotent": true,
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "index": {
+            "default": "NIFTY 50",
+            "description": "NIFTY 50 or NIFTY BANK",
+            "maxLength": 20,
+            "title": "Index",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "title": "MarketMoversRequest",
+        "type": "object"
+      },
+      "live_only": false,
+      "name": "market_movers",
+      "reconcile_with": null,
+      "request_model": null,
+      "required_action": "market:read",
+      "scope": "none"
+    },
+    {
+      "description": "Options snapshot for NIFTY or BANKNIFTY: ATM straddle, expected move %, PCR, max pain and top open-interest strikes. oi_change is null (the chain carries no previous-day OI).",
+      "effect": "read",
+      "group": "market_data",
+      "idempotent": true,
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "expiry": {
+            "description": "YYYY-MM-DD, default nearest",
+            "maxLength": 10,
+            "title": "Expiry",
+            "type": "string"
+          },
+          "underlying": {
+            "default": "NIFTY",
+            "description": "NIFTY or BANKNIFTY",
+            "maxLength": 12,
+            "title": "Underlying",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "title": "MarketOptionsSnapshotRequest",
+        "type": "object"
+      },
+      "live_only": false,
+      "name": "market_options_snapshot",
+      "reconcile_with": null,
+      "request_model": null,
+      "required_action": "market:read",
+      "scope": "none"
+    },
+    {
+      "description": "Period returns in percent per symbol (1D, 1W, 1M, 3M, 6M, 1Y), with an optional custom from/to range.",
+      "effect": "read",
+      "group": "market_data",
+      "idempotent": true,
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "from": {
+            "description": "Custom range start (ISO date)",
+            "maxLength": 40,
+            "title": "From",
+            "type": "string"
+          },
+          "periods": {
+            "default": "1D,1W,1M,3M,1Y",
+            "maxLength": 60,
+            "title": "Periods",
+            "type": "string"
+          },
+          "symbols": {
+            "description": "Comma-separated, default NIFTY 50,NIFTY BANK",
+            "maxLength": 600,
+            "title": "Symbols",
+            "type": "string"
+          },
+          "to": {
+            "description": "Custom range end (ISO date)",
+            "maxLength": 40,
+            "title": "To",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "title": "MarketReturnsRequest",
+        "type": "object"
+      },
+      "live_only": false,
+      "name": "market_returns",
+      "reconcile_with": null,
+      "request_model": null,
+      "required_action": "market:read",
+      "scope": "none"
+    },
+    {
+      "description": "Sigma levels (price*exp(+-k*sigma), k=1..3) per window, today's z-score, daily-return histogram with normal fit, and share of days within +-1%/+-2%/beyond 3 sigma. mode=iv adds the nearest-expiry implied move for NIFTY 50 / NIFTY BANK.",
+      "effect": "read",
+      "group": "market_data",
+      "idempotent": true,
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "custom_days": {
+            "description": "One extra window in sessions",
+            "maximum": 504,
+            "minimum": 2,
+            "title": "Custom Days",
+            "type": "integer"
+          },
+          "lookback_years": {
+            "default": 5,
+            "description": "1, 3, 5 or 10",
+            "title": "Lookback Years",
+            "type": "integer"
+          },
+          "mode": {
+            "default": "hist",
+            "description": "hist or iv",
+            "maxLength": 4,
+            "title": "Mode",
+            "type": "string"
+          },
+          "symbol": {
+            "description": "Index name, EXCHANGE:SYMBOL or a Yahoo symbol such as ^GSPC",
+            "maxLength": 40,
+            "title": "Symbol",
+            "type": "string"
+          },
+          "windows": {
+            "default": "5,22,252",
+            "description": "Comma-separated window lengths in sessions",
+            "maxLength": 60,
+            "title": "Windows",
+            "type": "string"
+          }
+        },
+        "required": [
+          "symbol"
+        ],
+        "title": "MarketVolatilityRequest",
+        "type": "object"
+      },
+      "live_only": false,
+      "name": "market_volatility",
+      "reconcile_with": null,
+      "request_model": null,
+      "required_action": "market:read",
+      "scope": "none"
+    },
+    {
       "description": "Explicit modify gtt write.",
       "effect": "trade_write",
       "group": "orders",

@@ -24,3 +24,4 @@ redis
 numba
 PyJWT
 pytest
+yfinance==1.2.0
