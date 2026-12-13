@@ -7,6 +7,8 @@
 import { ApiClientError, apiFetch } from "@/lib/api/client";
 import type {
   OptionAnalyticValue,
+  IvSmileResponse,
+  OiProfile,
   OptionChain,
   OptionExpiries,
   OptionSession,
@@ -41,8 +43,9 @@ export async function fetchOptionExpiries(underlying: string): Promise<OptionExp
   return apiFetch<OptionExpiries>(`${BASE}/underlyings/${encodeURIComponent(underlying)}/expiries`);
 }
 
-export async function fetchOptionChain(underlying: string, expiry: string): Promise<OptionChain> {
+export async function fetchOptionChain(underlying: string, expiry: string, window?: number): Promise<OptionChain> {
   const params = new URLSearchParams({ expiry });
+  if (window != null) params.set("window", String(window));
   return apiFetch<OptionChain>(
     `${BASE}/underlyings/${encodeURIComponent(underlying)}/chain?${params.toString()}`,
   );
@@ -64,4 +67,27 @@ export async function fetchOptionMaxPain(underlying: string, expiry: string): Pr
 
 export async function previewReadyMade(params: ReadyMadeParams, signal?: AbortSignal): Promise<ReadyMadePreview> {
   return apiFetch<ReadyMadePreview>(`${BASE}/ready-made/preview`, { method: "POST", json: params, signal });
+}
+
+export async function fetchOptionOiProfile(
+  underlying: string,
+  expiry: string,
+  window?: number,
+  signal?: AbortSignal,
+): Promise<OiProfile> {
+  const params = new URLSearchParams({ expiry });
+  if (window != null) params.set("window", String(window));
+  return apiFetch<OiProfile>(
+    `${BASE}/underlyings/${encodeURIComponent(underlying)}/analytics/oi-profile?${params.toString()}`,
+    { signal },
+  );
+}
+
+/** One or two expiries; IVs are decimals. A 503 OPTION_CHAIN_UNAVAILABLE means there is no data to draw. */
+export async function fetchOptionIvSmile(underlying: string, expiries: string[], signal?: AbortSignal): Promise<IvSmileResponse> {
+  const params = new URLSearchParams({ expiries: expiries.join(",") });
+  return apiFetch<IvSmileResponse>(
+    `${BASE}/underlyings/${encodeURIComponent(underlying)}/analytics/iv-smile?${params.toString()}`,
+    { signal },
+  );
 }

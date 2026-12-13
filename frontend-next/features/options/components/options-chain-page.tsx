@@ -1,31 +1,16 @@
 "use client";
 
-import dynamic from "next/dynamic";
-import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 
-import { Empty, Figure, Figures, LoadError, LoadingRows, PageHeader, Section, Surface } from "@/components/shared/page";
-import { Button } from "@/components/ui/button";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
-import { rupees } from "@/lib/format";
-import { inMarketHours } from "@/lib/owner/market";
-import { cn } from "@/lib/utils";
-import { OPTION_UNDERLYINGS } from "@/lib/options/types";
-import type { OptionChainRow, OptionContractView, OptionUnderlying } from "@/lib/options/types";
+import { Body, Panel, SkeletonRows, Warnings } from "@/features/market/components/panel";
+import { Segmented } from "@/features/market/components/segmented";
+import { useLayoutMode } from "@/features/market/hooks/use-layout-mode";
+import { useNow } from "@/features/market/hooks/use-now";
+import { BuilderPanel } from "@/features/options/components/builder-panel";
+import { ChainTable, type PickEvent } from "@/features/options/components/chain-table";
+import { OiPanel } from "@/features/options/components/oi-panel";
+import { OptionsHeader } from "@/features/options/components/options-header";
+import { SmilePanel } from "@/features/options/components/smile-panel";
 import {
   useOptionChain,
   useOptionExpiries,
@@ -34,403 +19,225 @@ import {
   useOptionSession,
   useStartOptionSession,
 } from "@/features/options/hooks/use-options-queries";
-import { computePayoffProfile, totalPayoff, type OptionSide, type PayoffLeg } from "@/features/options/lib/payoff";
+import { useOptionsView } from "@/features/options/hooks/use-options-view";
+import { WINDOWS, atmIvOf, atmStrikeOf, straddleOf, type ColumnSet } from "@/features/options/lib/chain-model";
+import type { OptionSide, PayoffLeg } from "@/features/options/lib/payoff";
+import { asResult } from "@/features/options/lib/view-result";
+import type { OptionUnderlying } from "@/lib/options/types";
 
-/** The chart library is heavy and only needed once a payoff is drawn. */
-const PayoffChart = dynamic(() => import("@/features/options/components/payoff-chart").then((m) => m.PayoffChart), {
-  ssr: false,
-  loading: () => <div className="h-64 w-full" aria-hidden />,
-});
-
-function fmtNum(value: number | null | undefined, dp = 2): string {
-  if (value === null || value === undefined || Number.isNaN(value)) return "Not known";
-  return value.toLocaleString("en-IN", { minimumFractionDigits: dp, maximumFractionDigits: dp });
-}
-
-function fmtInt(value: number | null | undefined): string {
-  if (value === null || value === undefined || Number.isNaN(value)) return "Not known";
-  return Math.round(value).toLocaleString("en-IN");
-}
-
-/** Kite-style volatility: the server sends 0.138 for 13.8%. A borrowed value is not shown. */
-function fmtIv(contract: OptionContractView | null): string {
-  if (contract?.iv == null || contract.iv_source === "expiry_fallback") return "";
-  return `${(contract.iv * 100).toFixed(1)}%`;
-}
-
-/** Price with its two actions. Adding a leg only changes the payoff chart. */
-function PriceCell({
-  contract,
-  name,
-  onPick,
-}: Readonly<{ contract: OptionContractView | null; name: string; onPick: (side: OptionSide) => void }>) {
-  if (contract?.ltp == null) return <TableCell className="text-center text-muted-foreground">No price</TableCell>;
-  return (
-    <TableCell>
-      <div className="flex items-center justify-center gap-2">
-        <span className="min-w-16 text-right font-medium">{fmtNum(contract.ltp)}</span>
-        <span className="flex gap-1">
-          {(["BUY", "SELL"] as const).map((side) => (
-            <button
-              key={side}
-              type="button"
-              onClick={() => onPick(side)}
-              aria-label={`Add ${side === "BUY" ? "bought" : "sold"} ${name} to the payoff`}
-              title={side === "BUY" ? "Add as bought" : "Add as sold"}
-              className={cn(
-                "size-6 rounded-sm border text-xs font-medium text-muted-foreground transition-colors",
-                side === "BUY"
-                  ? "hover:border-gain/50 hover:text-gain"
-                  : "hover:border-loss/50 hover:text-loss",
-              )}
-            >
-              {side === "BUY" ? "B" : "S"}
-            </button>
-          ))}
-        </span>
-      </div>
-    </TableCell>
-  );
-}
-
-/** Open interest as a number with a bar, so the heavy strikes stand out. */
-function OiCell({ value, max, side }: Readonly<{ value: number | null | undefined; max: number; side: "ce" | "pe" }>) {
-  const width = value && max > 0 ? Math.max(2, (value / max) * 100) : 0;
-  return (
-    <TableCell className={cn("relative hidden text-muted-foreground sm:table-cell", side === "ce" ? "text-right" : "text-left")}>
-      <span
-        aria-hidden
-        className={cn("absolute inset-y-1.5 bg-secondary", side === "ce" ? "right-0 rounded-l-sm" : "left-0 rounded-r-sm")}
-        style={{ width: `${width}%` }}
-      />
-      <span className="relative">{value ? compactIndian(value) : ""}</span>
-    </TableCell>
-  );
-}
-
-/** 47457865 becomes "4.75 cr", the way traders read it. */
-function compactIndian(value: number): string {
-  if (value >= 1e7) return `${(value / 1e7).toFixed(2)} cr`;
-  if (value >= 1e5) return `${(value / 1e5).toFixed(1)} L`;
-  return Math.round(value).toLocaleString("en-IN");
-}
+const SETS: { value: ColumnSet; label: string }[] = [
+  { value: "basic", label: "Basic" },
+  { value: "greeks", label: "Greeks" },
+  { value: "oi", label: "OI" },
+];
 
 /** An expiry that already closed today is not a useful first choice. */
-function firstUsefulExpiry(expiries: string[], now: Date): string {
+export function firstUsefulExpiry(expiries: string[], now: Date): string {
   const ist = new Date(now.getTime() + 330 * 60_000).toISOString();
   const closed = ist.slice(11, 16) >= "15:30";
   return expiries.find((day) => (closed ? day > ist.slice(0, 10) : day >= ist.slice(0, 10))) ?? expiries[0];
 }
 
-function expiryLabel(day: string): string {
-  return new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" }).format(
-    new Date(day),
-  );
+let legCounter = 0;
+const nextLegId = () => `leg-${Date.now()}-${(legCounter += 1)}`;
+
+function typing(target: EventTarget | null): boolean {
+  return target instanceof HTMLElement && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName));
 }
 
-let legIdCounter = 0;
-function nextLegId(): string {
-  legIdCounter += 1;
-  return `leg-${Date.now()}-${legIdCounter}`;
-}
-
+/** The Options page: header figures, the chain, open interest, the smile and a local trade builder. */
 export function OptionsChainPage() {
-  const [underlying, setUnderlying] = useState<OptionUnderlying>("NIFTY");
-  const [expiry, setExpiry] = useState<string | null>(null);
-  const [legs, setLegs] = useState<PayoffLeg[]>([]);
+  const { view, update } = useOptionsView();
+  const layout = useLayoutMode();
+  const phone = layout === "phone";
+  const now = useNow(30_000);
+  const { underlying } = view;
+
+  const [sellMode, setSellMode] = useState(false);
+  const [legState, setLegState] = useState<{ key: string; legs: PayoffLeg[] }>({ key: "", legs: [] });
 
   const sessionQuery = useOptionSession(underlying);
   const startSession = useStartOptionSession(underlying);
   const hasSession = sessionQuery.data != null;
-
   const expiriesQuery = useOptionExpiries(underlying, hasSession);
-  const expiries = expiriesQuery.data?.expiries ?? sessionQuery.data?.expiries ?? [];
+  const expiries = useMemo(() => expiriesQuery.data?.expiries ?? sessionQuery.data?.expiries ?? [], [expiriesQuery.data, sessionQuery.data]);
 
-  // Auto-start a session for the underlying when none exists yet.
+  // Auto-start a session for the underlying when none exists yet (the same call the page always made).
   useEffect(() => {
-    if (sessionQuery.isSuccess && sessionQuery.data == null && !startSession.isPending) {
-      startSession.mutate();
-    }
+    if (sessionQuery.isSuccess && sessionQuery.data == null && !startSession.isPending) startSession.mutate();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionQuery.isSuccess, sessionQuery.data, underlying]);
 
-  // Reset the picked expiry when the underlying changes or the current one drops out.
-  useEffect(() => {
-    if (expiries.length === 0) return;
-    if (!expiry || !expiries.includes(expiry)) {
-      setExpiry(firstUsefulExpiry(expiries, new Date()));
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [underlying, expiries.join(",")]);
+  const expiry = useMemo(() => {
+    if (expiries.length === 0) return null;
+    if (view.expiry && expiries.includes(view.expiry)) return view.expiry;
+    return firstUsefulExpiry(expiries, new Date());
+  }, [expiries, view.expiry]);
+  const nextExpiry = expiry ? (expiries[expiries.indexOf(expiry) + 1] ?? null) : null;
 
-  useEffect(() => {
-    setLegs([]);
-    setExpiry(null);
-  }, [underlying]);
-
-  const chainQuery = useOptionChain(underlying, expiry);
+  const chainQuery = useOptionChain(underlying, expiry, view.window);
   const pcrQuery = useOptionPcr(underlying, expiry);
   const maxPainQuery = useOptionMaxPain(underlying, expiry);
-
   const chain = chainQuery.data;
-  const atmStrike = chain?.atm_strike ?? null;
+  const rows = useMemo(() => chain?.chain ?? [], [chain]);
+  const spot = chain?.spot_ltp ?? sessionQuery.data?.spot_ltp ?? null;
+  const atm = atmStrikeOf(rows, spot, chain?.atm_strike);
+  const atmIv = atmIvOf(rows, atm);
+  const straddle = straddleOf(rows, atm);
 
-  function addLeg(row: OptionChainRow, optionType: "ce" | "pe", side: OptionSide) {
-    const contract = row[optionType];
-    if (!contract || row.strike === null || contract.ltp === null) return;
-    setLegs((current) => [
-      ...current,
-      {
-        id: nextLegId(),
-        optionType: optionType === "ce" ? "CE" : "PE",
-        side,
-        strike: row.strike as number,
-        premium: contract.ltp as number,
-        lots: 1,
-        lotSize: contract.lot_size ?? 1,
-        delta: contract.delta,
-        gamma: contract.gamma,
-        theta: contract.theta,
-        vega: contract.vega,
-      },
-    ]);
+  const legsKey = `${underlying}:${expiry ?? ""}`;
+  const legs = legState.key === legsKey ? legState.legs : [];
+
+  function addLeg({ row, side, sell }: PickEvent) {
+    const contract = row[side];
+    if (!contract || row.strike == null || contract.ltp == null) return;
+    const leg: PayoffLeg = {
+      id: nextLegId(),
+      optionType: side === "ce" ? "CE" : "PE",
+      side: (sell ? "SELL" : "BUY") as OptionSide,
+      strike: row.strike,
+      premium: contract.ltp,
+      lots: 1,
+      lotSize: contract.lot_size ?? 1,
+      delta: contract.delta,
+      gamma: contract.gamma,
+      theta: contract.theta,
+      vega: contract.vega,
+      iv: contract.iv != null && contract.iv_source !== "expiry_fallback" ? contract.iv : null,
+    };
+    setLegState((current) => ({ key: legsKey, legs: [...(current.key === legsKey ? current.legs : []), leg] }));
   }
+  const changeLeg = (id: string, patch: Partial<PayoffLeg>) =>
+    setLegState((current) => ({ key: legsKey, legs: current.legs.map((leg) => (leg.id === id ? { ...leg, ...patch } : leg)) }));
+  const removeLeg = (id: string) => setLegState((current) => ({ key: legsKey, legs: current.legs.filter((leg) => leg.id !== id) }));
+  const clearLegs = () => setLegState({ key: legsKey, legs: [] });
 
-  function updateLeg(id: string, patch: Partial<PayoffLeg>) {
-    setLegs((current) => current.map((leg) => (leg.id === id ? { ...leg, ...patch } : leg)));
+  // S flips whether a plain click buys or sells.
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key.toLowerCase() !== "s" || event.ctrlKey || event.metaKey || event.altKey || event.repeat || event.defaultPrevented) return;
+      if (typing(event.target)) return;
+      setSellMode((on) => !on);
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  const loading = chainQuery.isLoading || sessionQuery.isLoading || expiriesQuery.isLoading || (expiry == null && !sessionQuery.isError);
+  const chainResult = { ...asResult(chainQuery, { asOf: chain?.updated_at, stale: chain?.stale, warnings: chain?.warnings }), isLoading: loading };
+
+  const chainPanel = (
+    <Panel
+      title="Option chain"
+      result={chainResult}
+      quietBelowS={30}
+      className="min-h-[300px]"
+      actions={
+        <>
+          <Segmented label="Column set" value={view.cols} onChange={(cols) => update({ cols })} options={SETS} className={phone ? "hidden" : undefined} />
+          <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+            Strikes
+            <select
+              aria-label="Strikes shown around the price"
+              value={view.window}
+              onChange={(event) => update({ window: Number(event.target.value) })}
+              className="h-7 rounded-md border bg-background px-1.5 text-[13px] text-foreground"
+            >
+              {[...new Set([...WINDOWS, view.window])].sort((a, b) => a - b).map((n) => (
+                <option key={n} value={n}>
+                  ±{n}
+                </option>
+              ))}
+            </select>
+          </label>
+          <Segmented
+            label="A click adds"
+            value={sellMode ? "sell" : "buy"}
+            onChange={(value) => setSellMode(value === "sell")}
+            options={[
+              { value: "buy", label: "Buy" },
+              { value: "sell", label: "Sell", hint: "S" },
+            ]}
+          />
+        </>
+      }
+    >
+      <Body result={chainResult} skeleton={<SkeletonRows rows={10} />} className="flex min-h-0 flex-1 flex-col">
+        {() =>
+          rows.length === 0 ? (
+            <p className="text-[13px] text-muted-foreground">Prices are on their way. The first prices take a few seconds.</p>
+          ) : (
+            <ChainTable
+              rows={rows}
+              spot={spot}
+              atm={chain?.atm_strike ?? null}
+              set={view.cols}
+              phone={phone}
+              sellMode={sellMode}
+              centerKey={`${underlying}:${expiry}:${view.window}`}
+              onPick={addLeg}
+            />
+          )
+        }
+      </Body>
+      <Warnings warnings={chain?.warnings ?? []} limit={1} />
+    </Panel>
+  );
+
+  const wide = layout === "wide";
+  const oi = <OiPanel underlying={underlying} expiry={expiry} window={view.window} spot={spot} chartHeight={280} className="flex-none" />;
+  const smile = <SmilePanel underlying={underlying} expiry={expiry} nextExpiry={nextExpiry} chartHeight={wide ? 280 : 190} className="flex-none" />;
+  const builder = (
+    <BuilderPanel legs={legs} onChange={changeLeg} onRemove={removeLeg} onClear={clearLegs} spot={spot} atmIv={atmIv} expiry={expiry} now={now} split={wide} className="flex-none" />
+  );
+
+  const header = (
+    <OptionsHeader
+      underlying={underlying as OptionUnderlying}
+      onUnderlying={(value) => update({ underlying: value, expiry: null })}
+      expiries={expiries}
+      expiry={expiry}
+      onExpiry={(day) => update({ expiry: day })}
+      now={now}
+      spot={spot}
+      atmIv={atmIv}
+      straddle={straddle}
+      pcr={pcrQuery.data?.value ?? null}
+      maxPain={maxPainQuery.data?.value ?? null}
+    />
+  );
+
+  if (phone) {
+    return (
+      <div className="flex flex-col divide-y">
+        {header}
+        {chainPanel}
+        {oi}
+        {smile}
+        {builder}
+      </div>
+    );
   }
-
-  function removeLeg(id: string) {
-    setLegs((current) => current.filter((leg) => leg.id !== id));
-  }
-
-  const payoff = useMemo(() => computePayoffProfile(legs), [legs]);
-  // The profile runs from zero so its limits are exact. The chart shows only the
-  // prices that could matter: around the strikes and today's price.
-  const chart = useMemo(() => {
-    if (legs.length === 0) return [];
-    const marks = [...legs.map((leg) => leg.strike), ...(chain?.spot_ltp ? [chain.spot_ltp] : [])];
-    const low = Math.min(...marks);
-    const high = Math.max(...marks);
-    const room = Math.max((high - low) * 0.6, high * 0.03);
-    const right = Math.round(high + room);
-    const left = Math.round(Math.max(0, low - room));
-    const points = computePayoffProfile(legs, right).points.filter((point) => point.spot > left);
-    return [{ spot: left, pnl: totalPayoff(legs, left) }, ...points];
-  }, [legs, chain?.spot_ltp]);
-
-  const rows = chain?.chain ?? [];
-  const maxOi = Math.max(0, ...rows.flatMap((row) => [row.ce?.oi ?? 0, row.pe?.oi ?? 0]));
-  const loading = chainQuery.isLoading || sessionQuery.isLoading || expiriesQuery.isLoading;
-  const open = inMarketHours(new Date());
 
   return (
-    <div className="flex flex-col gap-6">
-      <PageHeader
-        title="Options"
-        description={open ? "Live prices. Nothing here places an order." : "Market closed. These are the last prices. Nothing here places an order."}
-        actions={
-          <>
-            <Button asChild>
-              <Link href="/options/ready-made">Ready-made trades</Link>
-            </Button>
-            <Select value={underlying} onValueChange={(value) => setUnderlying(value as OptionUnderlying)}>
-              <SelectTrigger className="w-40" aria-label="Index or share">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {OPTION_UNDERLYINGS.map((u) => (
-                  <SelectItem key={u} value={u}>
-                    {u}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-            <Select value={expiry ?? ""} onValueChange={setExpiry} disabled={expiries.length === 0}>
-              <SelectTrigger className="w-40" aria-label="Expiry">
-                <SelectValue placeholder="Expiry" />
-              </SelectTrigger>
-              <SelectContent>
-                {expiries.map((exp) => (
-                  <SelectItem key={exp} value={exp}>
-                    {expiryLabel(exp)}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </>
-        }
-      />
-
-      <Figures>
-        <Figure label={underlying} loading={loading} value={fmtNum(chain?.spot_ltp)} />
-        <Figure label="Nearest strike" loading={loading} value={fmtInt(atmStrike)} />
-        <Figure label="Put/call ratio" loading={pcrQuery.isLoading} value={fmtNum(pcrQuery.data?.value, 2)} />
-        <Figure
-          label="Max pain"
-          loading={maxPainQuery.isLoading}
-          value={fmtNum(maxPainQuery.data?.value, 0)}
-          note="Where option buyers lose most"
-        />
-      </Figures>
-
-      <div className="grid items-start gap-8 xl:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]">
-        <Section title="Option chain">
-          <Surface>
-            {loading ? (
-              <LoadingRows rows={8} />
-            ) : chainQuery.isError ? (
-              <LoadError what="the option chain" onRetry={() => void chainQuery.refetch()} />
-            ) : rows.length === 0 ? (
-              <Empty title="Prices are on their way">The first prices take a few seconds.</Empty>
-            ) : (
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead className="hidden text-right sm:table-cell">Open interest</TableHead>
-                    <TableHead className="hidden text-right md:table-cell">Volatility</TableHead>
-                    <TableHead className="text-center">Calls</TableHead>
-                    <TableHead className="text-center">Strike</TableHead>
-                    <TableHead className="text-center">Puts</TableHead>
-                    <TableHead className="hidden sm:table-cell">Open interest</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {rows.map((row) => {
-                    const isAtm =
-                      atmStrike !== null && row.strike !== null && Math.abs(row.strike - atmStrike) < 1e-6;
-                    return (
-                      <TableRow key={row.strike} className={cn(isAtm && "bg-secondary")}>
-                        <OiCell value={row.ce?.oi} max={maxOi} side="ce" />
-                        <TableCell className="hidden text-right text-muted-foreground md:table-cell">
-                          {fmtIv(row.ce) || fmtIv(row.pe)}
-                        </TableCell>
-                        <PriceCell
-                          contract={row.ce}
-                          name={`${fmtInt(row.strike)} call`}
-                          onPick={(side) => addLeg(row, "ce", side)}
-                        />
-                        <TableCell className="text-center font-semibold">
-                          {fmtInt(row.strike)}
-                          {isAtm ? <span className="sr-only"> nearest to the price</span> : null}
-                        </TableCell>
-                        <PriceCell
-                          contract={row.pe}
-                          name={`${fmtInt(row.strike)} put`}
-                          onPick={(side) => addLeg(row, "pe", side)}
-                        />
-                        <OiCell value={row.pe?.oi} max={maxOi} side="pe" />
-                      </TableRow>
-                    );
-                  })}
-                </TableBody>
-              </Table>
-            )}
-          </Surface>
-        </Section>
-
-        <Section
-          title="Payoff at expiry"
-          className="xl:sticky xl:top-16"
-          action={
-            legs.length > 0 ? (
-              <Button size="sm" variant="ghost" onClick={() => setLegs([])}>
-                Clear
-              </Button>
-            ) : undefined
-          }
-        >
-          {legs.length === 0 ? (
-            <Surface>
-              <Empty title="Try an options trade without placing it">
-                Press B to add an option you would buy, or S for one you would sell. The profit and loss at expiry
-                shows here.
-              </Empty>
-            </Surface>
-          ) : (
-            <div className="flex flex-col gap-5">
-              <ul className="divide-y border-y">
-                {legs.map((leg) => {
-                  const name = `${fmtInt(leg.strike)} ${leg.optionType === "CE" ? "call" : "put"}`;
-                  return (
-                    <li key={leg.id} className="flex flex-wrap items-center gap-x-3 gap-y-2 py-2">
-                      <Button
-                        type="button"
-                        size="xs"
-                        variant="outline"
-                        className={leg.side === "BUY" ? "text-gain" : "text-loss"}
-                        aria-label={`${name}: change to ${leg.side === "BUY" ? "sold" : "bought"}`}
-                        onClick={() => updateLeg(leg.id, { side: leg.side === "BUY" ? "SELL" : "BUY" })}
-                      >
-                        {leg.side === "BUY" ? "Buy" : "Sell"}
-                      </Button>
-                      <span className="min-w-0 flex-1">
-                        {name} at {fmtNum(leg.premium)}
-                      </span>
-                      <span className="flex items-center gap-1">
-                        <Button
-                          type="button"
-                          size="icon-xs"
-                          variant="outline"
-                          aria-label={`${name}: one lot less`}
-                          disabled={leg.lots <= 1}
-                          onClick={() => updateLeg(leg.id, { lots: Math.max(1, leg.lots - 1) })}
-                        >
-                          −
-                        </Button>
-                        <span className="min-w-12 text-center">
-                          {leg.lots} {leg.lots === 1 ? "lot" : "lots"}
-                        </span>
-                        <Button
-                          type="button"
-                          size="icon-xs"
-                          variant="outline"
-                          aria-label={`${name}: one lot more`}
-                          onClick={() => updateLeg(leg.id, { lots: leg.lots + 1 })}
-                        >
-                          +
-                        </Button>
-                      </span>
-                      <Button type="button" size="xs" variant="ghost" onClick={() => removeLeg(leg.id)}>
-                        Remove
-                      </Button>
-                    </li>
-                  );
-                })}
-              </ul>
-
-              <dl className="grid grid-cols-2 gap-x-6 gap-y-3">
-                <div>
-                  <dt className="text-muted-foreground">Max profit</dt>
-                  <dd className="font-semibold text-gain">
-                    {payoff.maxProfit === null ? "Unlimited" : rupees(payoff.maxProfit, 0)}
-                  </dd>
-                </div>
-                <div>
-                  <dt className="text-muted-foreground">Max loss</dt>
-                  <dd className="font-semibold text-loss">
-                    {payoff.maxLoss === null ? "Unlimited" : rupees(Math.abs(payoff.maxLoss), 0)}
-                  </dd>
-                </div>
-                <div>
-                  <dt className="text-muted-foreground">No profit, no loss at</dt>
-                  <dd className="font-medium">
-                    {payoff.breakevens.length ? payoff.breakevens.map((b) => fmtInt(b)).join(", ") : "Never"}
-                  </dd>
-                </div>
-                <div>
-                  <dt className="text-muted-foreground">Delta, theta and vega</dt>
-                  <dd className="font-medium">
-                    {fmtNum(payoff.netGreeks.delta, 1)}, {fmtNum(payoff.netGreeks.theta, 1)},{" "}
-                    {fmtNum(payoff.netGreeks.vega, 1)}
-                  </dd>
-                </div>
-              </dl>
-
-              <PayoffChart data={chart} underlying={underlying} spot={chain?.spot_ltp ?? null} />
+    <div className="flex h-[calc(100dvh-3rem-var(--deck-h,32px))] flex-col">
+      {header}
+      <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)]">
+        <div className="flex min-h-0 flex-col border-r">{chainPanel}</div>
+        <div className="flex min-h-0 flex-col divide-y overflow-y-auto">
+          {wide ? (
+            <div className="grid shrink-0 grid-cols-2 divide-x">
+              {oi}
+              {smile}
             </div>
+          ) : (
+            <>
+              {oi}
+              {smile}
+            </>
           )}
-        </Section>
+          {builder}
+        </div>
       </div>
     </div>
   );

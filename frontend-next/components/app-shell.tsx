@@ -14,7 +14,7 @@ type AppShellProps = Readonly<{
 
 export function AppShell({ navigation, activeHref, children }: AppShellProps) {
   // The Market page is a full-screen grid: it uses the whole width and the whole height.
-  const fullWidth = activeHref === "/dashboard";
+  const fullWidth = activeHref === "/dashboard" || activeHref === "/options";
   return (
     <div className="flex min-h-dvh">
       <a

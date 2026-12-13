@@ -22,6 +22,16 @@ export type OptionContractView = {
   vega: number | null;
   rho: number | null;
   updated_at: string | null;
+  /** Added by the chain with day statistics; all optional until every backend serves them. */
+  oi_change?: number | null;
+  volume?: number | null;
+  prev_close?: number | null;
+  change?: number | null;
+  change_pct?: number | null;
+  bid?: number | null;
+  ask?: number | null;
+  bid_qty?: number | null;
+  ask_qty?: number | null;
 };
 
 export type OptionChainRow = {
@@ -54,6 +64,57 @@ export type OptionChain = {
   chain: OptionChainRow[];
   updated_at: string | null;
   resource_error?: unknown;
+  window?: number | null;
+  stale?: boolean;
+  warnings?: string[];
+  /** "since_first_seen_today": OI change counts from the first sample the app saw today. */
+  oi_change_basis?: string | null;
+};
+
+/** `GET .../analytics/oi-profile`: open interest per strike and the levels read from it. */
+export type OiProfileStrike = {
+  strike: number;
+  ce_oi: number | null;
+  pe_oi: number | null;
+  ce_oi_change?: number | null;
+  pe_oi_change?: number | null;
+};
+
+/** A wall is a strike, or a strike with its open interest. */
+export type OiWall = number | { strike: number; oi?: number | null } | null;
+
+export type OiProfile = {
+  underlying?: string;
+  expiry?: string;
+  atm_strike?: number | null;
+  window?: number | null;
+  strikes: OiProfileStrike[];
+  spot?: number | null;
+  max_pain?: number | null;
+  call_wall?: OiWall;
+  put_wall?: OiWall;
+  pcr_oi?: number | null;
+  pcr_oi_change?: number | null;
+  stale?: boolean;
+  warnings?: string[];
+};
+
+/** `GET .../analytics/iv-smile`: implied volatility by strike, one block per expiry. */
+export type IvSmilePoint = { strike: number; ce_iv?: number | null; pe_iv?: number | null };
+export type IvSmile = {
+  expiry: string;
+  atm_strike: number | null;
+  atm_iv: number | null;
+  available?: boolean;
+  strikes: IvSmilePoint[];
+};
+/** The whole response: IVs are decimals (0.14 is 14%). */
+export type IvSmileResponse = {
+  underlying?: string;
+  iv_unit?: string;
+  stale?: boolean;
+  warnings?: string[];
+  expiries: IvSmile[];
 };
 
 export type OptionAnalyticValue = {

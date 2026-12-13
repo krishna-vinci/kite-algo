@@ -23,6 +23,8 @@ export type PayoffLeg = {
   gamma?: number | null;
   theta?: number | null;
   vega?: number | null;
+  /** Implied volatility as a decimal (0.14), for the today curve. */
+  iv?: number | null;
 };
 
 export type PayoffPoint = { spot: number; pnl: number };

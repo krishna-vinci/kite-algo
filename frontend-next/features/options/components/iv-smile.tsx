@@ -1,0 +1,66 @@
+"use client";
+
+import { share, whole } from "@/features/market/lib/format";
+import { ivPercent, smileGeometry } from "@/features/options/lib/iv-smile";
+import type { IvSmile } from "@/lib/options/types";
+
+const L = 34;
+const R = 10;
+const T = 12;
+const B = 22;
+
+/** Implied volatility by strike: calls in blue, puts in grey, the nearer expiry solid and the next one dashed. */
+export function IvSmileChart({ smiles, width: W = 420, height: H = 170 }: Readonly<{ smiles: IvSmile[]; width?: number; height?: number }>) {
+  const geo = smileGeometry(smiles);
+  if (!geo) return <p className="text-[13px] text-muted-foreground">No implied volatility to draw for this expiry yet.</p>;
+  const { lines, xMin, xMax, yMin, yMax } = geo;
+  const x = (strike: number) => L + ((strike - xMin) / Math.max(xMax - xMin, 1)) * (W - L - R);
+  const y = (iv: number) => H - B - ((iv - yMin) / Math.max(yMax - yMin, 0.01)) * (H - B - T);
+  const first = smiles[0];
+  const atm = first?.atm_strike ?? null;
+  const atmIv = ivPercent(first?.atm_iv ?? null);
+  const yTicks = [yMin, (yMin + yMax) / 2, yMax];
+  const xTicks = [xMin, (xMin + xMax) / 2, xMax];
+  const names = smiles.map((s) => s.expiry).join(" and ");
+
+  return (
+    <svg width={W} height={H} viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`Implied volatility by strike for ${names}. ${atmIv != null ? `At the money ${atmIv.toFixed(1)} percent.` : ""}`} className="block">
+      {yTicks.map((tick) => (
+        <g key={tick}>
+          <line x1={L} x2={W - R} y1={y(tick)} y2={y(tick)} style={{ stroke: "var(--border-soft)" }} />
+          <text x={L - 4} y={y(tick) + 3} textAnchor="end" fontSize={9} style={{ fill: "var(--dim)" }}>
+            {share(tick, 0)}
+          </text>
+        </g>
+      ))}
+      {xTicks.map((tick, i) => (
+        <text key={tick} x={x(tick)} y={H - 6} textAnchor={i === 0 ? "start" : i === 2 ? "end" : "middle"} fontSize={9} style={{ fill: "var(--dim)" }}>
+          {whole(Math.round(tick))}
+        </text>
+      ))}
+      {atm != null && atm >= xMin && atm <= xMax ? (
+        <g>
+          <line x1={x(atm)} x2={x(atm)} y1={T} y2={H - B} strokeDasharray="3 3" style={{ stroke: "var(--text)", strokeOpacity: 0.6 }} />
+          <text x={x(atm) + 4} y={T + 7} fontSize={9.5} style={{ fill: "var(--text)" }}>
+            ATM {whole(atm)}
+            {atmIv != null ? ` ${atmIv.toFixed(1)}%` : ""}
+          </text>
+        </g>
+      ) : null}
+      {lines.map((l) => {
+        const second = smiles.length > 1 && l.expiry === smiles[1].expiry;
+        const d = l.points.map((p, i) => `${i === 0 ? "M" : "L"}${x(p.strike).toFixed(1)} ${y(p.iv).toFixed(1)}`).join("");
+        return (
+          <path
+            key={l.key}
+            d={d}
+            fill="none"
+            strokeWidth={second ? 1.3 : 1.8}
+            strokeDasharray={second ? "4 3" : undefined}
+            style={{ stroke: l.side === "ce" ? "var(--blue)" : "var(--muted)", strokeOpacity: second ? 0.75 : 1 }}
+          />
+        );
+      })}
+    </svg>
+  );
+}

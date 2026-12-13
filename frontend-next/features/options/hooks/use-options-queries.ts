@@ -1,12 +1,14 @@
 "use client";
 
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { pollEvery } from "@/lib/owner/market";
 import { optionsKeys } from "@/features/options/hooks/keys";
 import {
   fetchOptionChain,
   fetchOptionExpiries,
+  fetchOptionIvSmile,
+  fetchOptionOiProfile,
   fetchOptionMaxPain,
   fetchOptionPcr,
   fetchOptionSession,
@@ -45,12 +47,36 @@ export function useStartOptionSession(underlying: string) {
   });
 }
 
-export function useOptionChain(underlying: string, expiry: string | null) {
+export function useOptionChain(underlying: string, expiry: string | null, window?: number) {
   return useQuery({
-    queryKey: optionsKeys.chain(underlying, expiry ?? ""),
-    queryFn: () => fetchOptionChain(underlying, expiry as string),
+    queryKey: optionsKeys.chain(underlying, expiry ?? "", window),
+    queryFn: () => fetchOptionChain(underlying, expiry as string, window),
     enabled: Boolean(underlying) && Boolean(expiry),
     refetchInterval: CHAIN_POLL_MS,
+    placeholderData: keepPreviousData,
+  });
+}
+
+/** Open interest per strike with the walls and max pain. Moves slower than prices. */
+export function useOptionOiProfile(underlying: string, expiry: string | null, window?: number) {
+  return useQuery({
+    queryKey: optionsKeys.oiProfile(underlying, expiry ?? "", window),
+    queryFn: ({ signal }) => fetchOptionOiProfile(underlying, expiry as string, window, signal),
+    enabled: Boolean(underlying) && Boolean(expiry),
+    refetchInterval: SUMMARY_POLL_MS,
+    placeholderData: keepPreviousData,
+    retry: false,
+  });
+}
+
+export function useOptionIvSmile(underlying: string, expiries: string[]) {
+  return useQuery({
+    queryKey: optionsKeys.ivSmile(underlying, expiries.join(",")),
+    queryFn: ({ signal }) => fetchOptionIvSmile(underlying, expiries, signal),
+    enabled: Boolean(underlying) && expiries.length > 0,
+    refetchInterval: SUMMARY_POLL_MS,
+    placeholderData: keepPreviousData,
+    retry: false,
   });
 }
 

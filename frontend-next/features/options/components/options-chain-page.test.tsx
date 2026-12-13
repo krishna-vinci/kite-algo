@@ -1,76 +1,107 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { OptionsChainPage } from "./options-chain-page";
+import { CHAIN, IV_SMILE, OI_PROFILE } from "@/features/options/components/options-fixtures";
+import { OptionsChainPage } from "@/features/options/components/options-chain-page";
+import { renderWithQueryClient } from "@/tests/render-with-query-client";
 
+const replace = vi.fn();
+let search = "";
+
+vi.mock("next/navigation", () => ({
+  useRouter: () => ({ replace }),
+  usePathname: () => "/options",
+  useSearchParams: () => new URLSearchParams(search),
+}));
+vi.mock("@/features/market/hooks/use-layout-mode", () => ({ useLayoutMode: () => "wide" }));
 vi.mock("@/lib/options/api", () => ({
   startOptionSessions: vi.fn().mockResolvedValue({ status: "ok", watchlist: ["NIFTY"] }),
-  fetchOptionSession: vi.fn().mockResolvedValue({
-    underlying: "NIFTY",
-    expiries: ["2030-10-01"],
-    spot_ltp: 25000,
-    updated_at: "2026-09-26T09:15:00Z",
-  }),
-  fetchOptionExpiries: vi.fn().mockResolvedValue({
-    underlying: "NIFTY",
-    expiries: ["2030-10-01"],
-    spot_ltp: 25000,
-    updated_at: "2026-09-26T09:15:00Z",
-  }),
-  fetchOptionChain: vi.fn().mockResolvedValue({
-    underlying: "NIFTY",
-    expiry: "2030-10-01",
-    spot_ltp: 25000,
-    atm_strike: 25000,
-    strikes: [24900, 25000, 25100],
-    chain: [
-      {
-        strike: 24900,
-        ce: { token: 1, tsym: "NIFTY24900CE", lot_size: 75, ltp: 150, iv: 0.12, oi: 1000, delta: 0.6, gamma: 0.001, theta: -2, vega: 5, rho: null, updated_at: null },
-        pe: { token: 2, tsym: "NIFTY24900PE", lot_size: 75, ltp: 60, iv: 0.13, oi: 800, delta: -0.4, gamma: 0.001, theta: -1.5, vega: 4, rho: null, updated_at: null },
-      },
-      {
-        strike: 25000,
-        ce: { token: 3, tsym: "NIFTY25000CE", lot_size: 75, ltp: 100, iv: 0.12, oi: 1500, delta: 0.5, gamma: 0.001, theta: -2, vega: 5, rho: null, updated_at: null },
-        pe: { token: 4, tsym: "NIFTY25000PE", lot_size: 75, ltp: 95, iv: 0.13, oi: 1400, delta: -0.5, gamma: 0.001, theta: -1.5, vega: 4, rho: null, updated_at: null },
-      },
-      {
-        strike: 25100,
-        ce: { token: 5, tsym: "NIFTY25100CE", lot_size: 75, ltp: 60, iv: 0.12, oi: 900, delta: 0.4, gamma: 0.001, theta: -2, vega: 5, rho: null, updated_at: null },
-        pe: { token: 6, tsym: "NIFTY25100PE", lot_size: 75, ltp: 140, iv: 0.13, oi: 1100, delta: -0.6, gamma: 0.001, theta: -1.5, vega: 4, rho: null, updated_at: null },
-      },
-    ],
-    updated_at: "2026-09-26T09:15:00Z",
-  }),
-  fetchOptionPcr: vi.fn().mockResolvedValue({ underlying: "NIFTY", expiry: "2030-10-01", value: 1.1, updated_at: null }),
-  fetchOptionMaxPain: vi
-    .fn()
-    .mockResolvedValue({ underlying: "NIFTY", expiry: "2030-10-01", value: 25000, updated_at: null }),
+  fetchOptionSession: vi.fn().mockResolvedValue({ underlying: "NIFTY", expiries: ["2030-10-01", "2030-10-08"], spot_ltp: 25921.8, updated_at: null }),
+  fetchOptionExpiries: vi.fn().mockResolvedValue({ underlying: "NIFTY", expiries: ["2030-10-01", "2030-10-08"], spot_ltp: 25921.8, updated_at: null }),
+  fetchOptionChain: vi.fn(),
+  fetchOptionPcr: vi.fn().mockResolvedValue({ underlying: "NIFTY", expiry: "2030-10-01", value: 1.17, updated_at: null }),
+  fetchOptionMaxPain: vi.fn().mockResolvedValue({ underlying: "NIFTY", expiry: "2030-10-01", value: 25900, updated_at: null }),
+  fetchOptionOiProfile: vi.fn(),
+  fetchOptionIvSmile: vi.fn(),
 }));
 
-function renderPage() {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(
-    <QueryClientProvider client={client}>
-      <OptionsChainPage />
-    </QueryClientProvider>,
-  );
-}
+import { fetchOptionChain, fetchOptionIvSmile, fetchOptionOiProfile } from "@/lib/options/api";
 
 describe("OptionsChainPage", () => {
-  it("shows volatility as a percentage and tries a trade without placing it", async () => {
-    const user = (await import("@testing-library/user-event")).default.setup();
-    renderPage();
+  beforeEach(() => {
+    search = "";
+    replace.mockClear();
+    vi.mocked(fetchOptionChain).mockResolvedValue(CHAIN);
+    vi.mocked(fetchOptionOiProfile).mockResolvedValue(OI_PROFILE);
+    vi.mocked(fetchOptionIvSmile).mockResolvedValue(IV_SMILE);
+  });
 
-    expect((await screen.findAllByText("12.0%")).length).toBe(3);
-    expect(screen.getByText(/Nothing here places an order/)).toBeInTheDocument();
-    expect(screen.getByText("Try an options trade without placing it")).toBeInTheDocument();
+  it("shows the header figures: ATM IV, straddle with the expected move, PCR and max pain", async () => {
+    renderWithQueryClient(<OptionsChainPage />);
+    expect(await screen.findByText("25,921.80")).toBeInTheDocument();
+    expect(await screen.findByText("13.0%")).toBeInTheDocument();
+    expect(screen.getByText("240.00")).toBeInTheDocument();
+    expect(screen.getByText(/±240 pts \(±0\.93%\)/)).toBeInTheDocument();
+    expect(screen.getAllByText("1.17").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("25,900").length).toBeGreaterThan(0);
+    expect(screen.getByRole("button", { name: /1 Oct/ })).toHaveAttribute("aria-pressed", "true");
+  });
 
-    await user.click(screen.getByRole("button", { name: "Add bought 25,000 call to the payoff" }));
-    expect(await screen.findByText("Max profit")).toBeInTheDocument();
-    expect(screen.getByText("Unlimited")).toBeInTheDocument();
-    // One lot of 75 bought at 100: the most it can lose is what was paid.
-    expect(screen.getByText("₹7,500")).toBeInTheDocument();
+  it("asks the chain for the strike window in the URL and writes changes back to it", async () => {
+    search = "underlying=NIFTY&window=15&cols=oi";
+    const user = userEvent.setup();
+    renderWithQueryClient(<OptionsChainPage />);
+    await waitFor(() => expect(fetchOptionChain).toHaveBeenCalledWith("NIFTY", "2030-10-01", 15));
+    expect(await screen.findByRole("button", { name: "OI", pressed: true })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Greeks" }));
+    expect(replace).toHaveBeenLastCalledWith("/options?window=15&cols=greeks", { scroll: false });
+    await user.click(screen.getByRole("button", { name: /^8 Oct/ }));
+    expect(replace).toHaveBeenLastCalledWith(expect.stringContaining("expiry=2030-10-08"), { scroll: false });
+  });
+
+  it("builds a trade from clicks, shows its payoff, and keeps Launch disabled", async () => {
+    const user = userEvent.setup();
+    renderWithQueryClient(<OptionsChainPage />);
+    await user.click(await screen.findByRole("button", { name: /Add bought 25,900 call at 130\.00/ }));
+    const builder = screen.getByRole("region", { name: "Builder and payoff" });
+    expect(within(builder).getByText("Max profit")).toBeInTheDocument();
+    expect(within(builder).getByText("Unlimited")).toBeInTheDocument();
+    // One lot of 75 bought at 130: the most it can lose is what was paid.
+    expect(within(builder).getAllByText("₹9,750").length).toBeGreaterThan(0);
+    expect(within(builder).getByRole("img", { name: /Profit and loss at expiry and today/ })).toBeInTheDocument();
+    const launch = within(builder).getByRole("button", { name: "Launch this" });
+    expect(launch).toHaveAttribute("aria-disabled", "true");
+    expect(within(builder).getByRole("tooltip", { hidden: true })).toHaveTextContent("Coming next");
+    expect(screen.queryByText(/margin/i)).not.toBeInTheDocument();
+  });
+
+  it("flips a click to a sell with S", async () => {
+    const user = userEvent.setup();
+    renderWithQueryClient(<OptionsChainPage />);
+    await screen.findByRole("button", { name: /Add bought 25,900 call/ });
+    await user.keyboard("s");
+    await user.click(await screen.findByRole("button", { name: /Add sold 25,900 call at 130\.00/ }));
+    const builder = screen.getByRole("region", { name: "Builder and payoff" });
+    expect(within(builder).getByRole("button", { name: /25,900 call: change to bought/ })).toBeInTheDocument();
+    expect(within(builder).getByText("Net credit")).toBeInTheDocument();
+  });
+
+  it("shows a stale chain with its warning and still shows the rows", async () => {
+    vi.mocked(fetchOptionChain).mockResolvedValue({ ...CHAIN, stale: true, warnings: ["Kite prices are delayed"], updated_at: "2026-12-14T04:00:00Z" });
+    renderWithQueryClient(<OptionsChainPage />);
+    expect(await screen.findByText("Kite prices are delayed")).toBeInTheDocument();
+    expect(screen.getAllByText(/Stale/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText("25,900").length).toBeGreaterThan(0);
+  });
+
+  it("explains an empty chain and offers a retry on an error", async () => {
+    vi.mocked(fetchOptionChain).mockResolvedValue({ ...CHAIN, chain: [], strikes: [] });
+    const { unmount } = renderWithQueryClient(<OptionsChainPage />);
+    expect(await screen.findByText(/Prices are on their way/)).toBeInTheDocument();
+    unmount();
+    vi.mocked(fetchOptionChain).mockRejectedValue(new Error("boom"));
+    renderWithQueryClient(<OptionsChainPage />);
+    expect(await screen.findByRole("button", { name: "Retry" })).toBeInTheDocument();
   });
 });
