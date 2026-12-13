@@ -38,18 +38,33 @@ All of these must be true, each with evidence (a test, a real-money run, or a dr
 7. **Supervised live run passes.** 3 trading days, with the investing strategy and 1-lot options both
    live, and zero unexplained mismatches.
 
-## Where we are (12 Dec)
+## Where we are (13 Dec, Sunday evening)
 
-| Area | Status |
-| --- | --- |
-| Investing strategy (NIFTYBEES CNC, trend) | Live and autonomous since 9 Dec. Daily jobs stop cleanly. |
-| Shares MIS / CNC orders, stop-loss, account close | Proven with real orders. |
-| Options entry (margin, hedge first) | Proven with real money on 11 Dec. |
-| Owner Exit, kill switch, restart mid-entry, refused entry | Fixed and released 12 Dec. Not yet proven with real money. |
-| Automatic option stop-loss exit | Code exists. Never fired with real money. |
-| Broker-side backup stop for option shorts | Missing. |
-| Paper option margin | Uses Kite's basket margin since 12 Dec. |
-| Kite library | kiteconnect 5.2.2, pinned. Static IP is in place (the owner confirmed). |
+Building is about 90% done; proof with real money is not. Overall about 75%.
+
+| # | Criterion | Status |
+| --- | --- | --- |
+| 1 | Entries are safe | Done. Margin checked against Kite; hedge first; proven 11 Dec. |
+| 2 | Every exit path works with real money | Built and tested. Automatic stop-loss and strategy exits check Kite positions before every close (133aeca, ba622d6). Real-money proof Mon 14 Dec. |
+| 3 | Protection survives the app being down | Kite ATO disaster stop built (one alert per short leg at 3x entry price). OFF until a live alert probe (fire once, overnight, latency) with the owner's OK. |
+| 4 | Books match Kite | Daily read-only reconciliation (`scripts/daily_reconcile.py`): PASS 13 Dec. |
+| 5 | Owner hears about problems | Most alerts exist. Missing: stale price feed alert; check that each alert reaches ntfy once. |
+| 6 | Ops are boring | Done: release script, daily 08:00 login, nightly backup, restore drill (31-50 s), runbook. Missing: Uptime Kuma checks. |
+| 7 | Supervised live run | Not started. Tue 15 to Thu 17 Dec. |
+
+Released 13 Dec: dead-job fix (hsj_17d5 closed), idle CPU fix, Kite position cap on protection and
+strategy exits, ATO disaster stop (off). Known small gap: a manual Kite close within about a second of
+an app close can still double the close; close with the app's Exit or the kill switch.
+
+### Remaining, in order
+
+1. Mon 14: the three real-money tests (Owner Exit, Rs 300 stop, kill switch) using
+   `documents/plans/2026-12-14-real-money-test-guide.md`; Claude watches read-only.
+2. Mon 14 after 15:30: fix anything found; live ATO alert probe with the owner's OK; turn the backup
+   stop on if it behaves.
+3. Tue 15 to Thu 17: supervised run (Phase 3); build the stale-feed alert, the alert coverage check
+   and Uptime Kuma checks alongside.
+4. Fri 18: production ready for the investing strategy plus hedged 1-lot options.
 
 ## Phase 0: this weekend (no real money)
 
