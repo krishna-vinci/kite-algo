@@ -60,6 +60,12 @@ describe("OptionsChainPage", () => {
     expect(replace).toHaveBeenLastCalledWith(expect.stringContaining("expiry=2030-10-08"), { scroll: false });
   });
 
+  it("asks for a wider window only when the URL does not set one and the screen allows it", async () => {
+    renderWithQueryClient(<OptionsChainPage />);
+    // jsdom has no layout, so the default of 10 is used.
+    await waitFor(() => expect(fetchOptionChain).toHaveBeenCalledWith("NIFTY", "2030-10-01", 10));
+  });
+
   it("builds a trade from clicks, shows its payoff, and keeps Launch disabled", async () => {
     const user = userEvent.setup();
     renderWithQueryClient(<OptionsChainPage />);

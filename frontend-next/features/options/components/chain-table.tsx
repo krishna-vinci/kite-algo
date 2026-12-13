@@ -28,6 +28,11 @@ const LABELS: Record<ColumnKey, string> = {
   vega: "Vega",
 };
 
+/** Hover text for the columns that need it. */
+const HEADER_TIPS: Partial<Record<ColumnKey, string>> = {
+  oi_change: "Open interest change since first seen today",
+};
+
 export type PickEvent = { row: OptionChainRow; side: Side; sell: boolean };
 
 type ChainTableProps = Readonly<{
@@ -152,7 +157,6 @@ export function ChainTable({ rows, spot, atm: namedAtm, set, phone, sellMode, ce
   const lineAfter = spotLineAfter(rows.map((row) => row.strike), spot);
   const calls = columnsFor(set, "ce", phone);
   const puts = columnsFor(set, "pe", phone);
-  const total = calls.length + puts.length + 1;
   const scroller = useRef<HTMLDivElement>(null);
   const centered = useRef<string | null>(null);
 
@@ -182,13 +186,17 @@ export function ChainTable({ rows, spot, atm: namedAtm, set, phone, sellMode, ce
           </tr>
           <tr>
             {calls.map((key) => (
-              <th key={`c-${key}`} className={cn(head, "top-[26px] border-b", key === "ltp" && !phone && "pr-[68px]")}>
+              <th
+                key={`c-${key}`}
+                title={HEADER_TIPS[key]}
+                className={cn(head, "top-[26px] border-b", key === "ltp" && !phone && "pr-[68px]", HEADER_TIPS[key] && "cursor-help")}
+              >
                 {LABELS[key]}
               </th>
             ))}
             <th className={cn(head, "top-[26px] border-b text-center")} />
             {puts.map((key) => (
-              <th key={`p-${key}`} className={cn(head, "top-[26px] border-b text-left")}>
+              <th key={`p-${key}`} title={HEADER_TIPS[key]} className={cn(head, "top-[26px] border-b text-left", HEADER_TIPS[key] && "cursor-help")}>
                 {LABELS[key]}
               </th>
             ))}
@@ -235,12 +243,13 @@ export function ChainTable({ rows, spot, atm: namedAtm, set, phone, sellMode, ce
                 </tr>
                 {lineAfter === index && spot != null ? (
                   <tr aria-hidden data-testid="spot-line">
-                    <td colSpan={total} className="relative h-0 p-0">
-                      <div className="absolute inset-x-0 -top-px border-t-2 border-foreground/70" />
-                      <span className="absolute top-1/2 left-1 z-[5] -translate-y-1/2 rounded-sm bg-foreground px-1.5 text-[11px] leading-4 whitespace-nowrap text-background tabular-nums">
-                        Spot {num(spot, 2)}
+                    <td colSpan={calls.length} className="h-0 border-t border-foreground/70 p-0" />
+                    <td className="relative h-0 border-t border-foreground/70 p-0">
+                      <span className="absolute top-1/2 left-1/2 z-[5] -translate-x-1/2 -translate-y-1/2 rounded-sm bg-foreground px-1 text-[10px] leading-3 whitespace-nowrap text-background tabular-nums">
+                        Spot {phone ? whole(spot) : num(spot, 2)}
                       </span>
                     </td>
+                    <td colSpan={puts.length} className="h-0 border-t border-foreground/70 p-0" />
                   </tr>
                 ) : null}
               </FragmentRow>

@@ -4,7 +4,7 @@ import { useState } from "react";
 
 import { Body, Panel, SkeletonRows, Warnings } from "@/features/market/components/panel";
 import { shortDate } from "@/features/market/lib/format";
-import { IvSmileChart } from "@/features/options/components/iv-smile";
+import { IvSmileChart, SmileLegend } from "@/features/options/components/iv-smile";
 import { NotAvailable } from "@/features/options/components/oi-panel";
 import { Sized } from "@/features/options/components/sized";
 import { useOptionIvSmile } from "@/features/options/hooks/use-options-queries";
@@ -52,9 +52,7 @@ export function SmilePanel({ underlying, expiry, nextExpiry, chartHeight = 190, 
             ) : (
               <>
                 <Sized height={chartHeight} initial={{ w: 420, h: chartHeight }}>{({ w, h }) => <IvSmileChart smiles={shown} width={w} height={h} />}</Sized>
-                <p className="text-xs text-muted-foreground">
-                  Blue: calls. Grey: puts.{shown.length > 1 ? ` Solid ${shortDate(shown[0].expiry)}, dashed ${shortDate(shown[1].expiry)}.` : ""}
-                </p>
+                <SmileLegend smiles={shown} />
               </>
             );
           }}

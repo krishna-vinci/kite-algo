@@ -7,6 +7,7 @@ import {
   atmStrikeOf,
   columnsFor,
   daysLeft,
+  fitWindow,
   inTheMoney,
   maxOpenInterest,
   msToExpiry,
@@ -101,5 +102,15 @@ describe("time to expiry", () => {
     expect(timeToExpiry(msToExpiry("2026-12-14", now))).toBe("4h 0m");
     expect(timeToExpiry(msToExpiry("2026-12-17", now))).toBe("3d 4h");
     expect(timeToExpiry(msToExpiry("2026-12-11", now))).toBe("Expired");
+  });
+});
+
+describe("default strike window", () => {
+  it("is the largest that fits the panel, never below 10 or above 40", () => {
+    expect(fitWindow(null)).toBe(10);
+    expect(fitWindow(500)).toBe(10);
+    // 900 px panel: (900 - 130) / 25.5 = 30 rows, so 29 rows is ±14.
+    expect(fitWindow(900)).toBe(14);
+    expect(fitWindow(5000)).toBe(40);
   });
 });

@@ -19,8 +19,9 @@ import {
   useOptionSession,
   useStartOptionSession,
 } from "@/features/options/hooks/use-options-queries";
+import { useBoxHeight } from "@/features/options/hooks/use-box-height";
 import { useOptionsView } from "@/features/options/hooks/use-options-view";
-import { WINDOWS, atmIvOf, atmStrikeOf, straddleOf, type ColumnSet } from "@/features/options/lib/chain-model";
+import { MAX_WINDOW, WINDOWS, atmIvOf, atmStrikeOf, fitWindow, straddleOf, type ColumnSet } from "@/features/options/lib/chain-model";
 import type { OptionSide, PayoffLeg } from "@/features/options/lib/payoff";
 import { asResult } from "@/features/options/lib/view-result";
 import type { OptionUnderlying } from "@/lib/options/types";
@@ -52,6 +53,11 @@ export function OptionsChainPage() {
   const phone = layout === "phone";
   const now = useNow(30_000);
   const { underlying } = view;
+  const [columnRef, columnHeight] = useBoxHeight<HTMLDivElement>();
+  // Without a window in the URL, show as many strikes as fit the screen (at least 10). A phone scrolls the page.
+  const strikeWindow = Math.min(MAX_WINDOW, view.windowSet || phone ? view.window : fitWindow(columnHeight));
+  // The OI chart keeps its own size unless the owner chose a window.
+  const oiWindow = view.windowSet || phone ? strikeWindow : Math.min(strikeWindow, 10);
 
   const [sellMode, setSellMode] = useState(false);
   const [legState, setLegState] = useState<{ key: string; legs: PayoffLeg[] }>({ key: "", legs: [] });
@@ -75,7 +81,7 @@ export function OptionsChainPage() {
   }, [expiries, view.expiry]);
   const nextExpiry = expiry ? (expiries[expiries.indexOf(expiry) + 1] ?? null) : null;
 
-  const chainQuery = useOptionChain(underlying, expiry, view.window);
+  const chainQuery = useOptionChain(underlying, expiry, strikeWindow);
   const pcrQuery = useOptionPcr(underlying, expiry);
   const maxPainQuery = useOptionMaxPain(underlying, expiry);
   const chain = chainQuery.data;
@@ -139,11 +145,11 @@ export function OptionsChainPage() {
             Strikes
             <select
               aria-label="Strikes shown around the price"
-              value={view.window}
-              onChange={(event) => update({ window: Number(event.target.value) })}
+              value={strikeWindow}
+              onChange={(event) => update({ window: Number(event.target.value), windowSet: true })}
               className="h-7 rounded-md border bg-background px-1.5 text-[13px] text-foreground"
             >
-              {[...new Set([...WINDOWS, view.window])].sort((a, b) => a - b).map((n) => (
+              {[...new Set([...WINDOWS, strikeWindow])].sort((a, b) => a - b).map((n) => (
                 <option key={n} value={n}>
                   ±{n}
                 </option>
@@ -174,7 +180,7 @@ export function OptionsChainPage() {
               set={view.cols}
               phone={phone}
               sellMode={sellMode}
-              centerKey={`${underlying}:${expiry}:${view.window}`}
+              centerKey={`${underlying}:${expiry}:${strikeWindow}`}
               onPick={addLeg}
             />
           )
@@ -185,7 +191,7 @@ export function OptionsChainPage() {
   );
 
   const wide = layout === "wide";
-  const oi = <OiPanel underlying={underlying} expiry={expiry} window={view.window} spot={spot} chartHeight={280} className="flex-none" />;
+  const oi = <OiPanel underlying={underlying} expiry={expiry} window={oiWindow} spot={spot} chartHeight={280} className="flex-none" />;
   const smile = <SmilePanel underlying={underlying} expiry={expiry} nextExpiry={nextExpiry} chartHeight={wide ? 280 : 190} className="flex-none" />;
   const builder = (
     <BuilderPanel legs={legs} onChange={changeLeg} onRemove={removeLeg} onClear={clearLegs} spot={spot} atmIv={atmIv} expiry={expiry} now={now} split={wide} className="flex-none" />
@@ -223,7 +229,9 @@ export function OptionsChainPage() {
     <div className="flex h-[calc(100dvh-3rem-var(--deck-h,32px))] flex-col">
       {header}
       <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)]">
-        <div className="flex min-h-0 flex-col border-r">{chainPanel}</div>
+        <div ref={columnRef} className="flex min-h-0 flex-col border-r">
+          {chainPanel}
+        </div>
         <div className="flex min-h-0 flex-col divide-y overflow-y-auto">
           {wide ? (
             <div className="grid shrink-0 grid-cols-2 divide-x">

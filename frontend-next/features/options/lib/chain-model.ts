@@ -29,6 +29,20 @@ export const WINDOWS = [5, 10, 15, 20, 30, 40] as const;
 export const DEFAULT_WINDOW = 10;
 export const MAX_WINDOW = 40;
 
+/** Height of one chain row, and what sits above the rows (panel title row and the two header lines). */
+export const CHAIN_ROW_PX = 25.5;
+export const CHAIN_OVERHEAD_PX = 130;
+
+/**
+ * The largest strike window (strikes either side of the nearest one) whose rows fit in a chain panel of
+ * `panelHeight` px without scrolling. Never below the default of 10, never above the server's 40.
+ */
+export function fitWindow(panelHeight: number | null | undefined): number {
+  if (!panelHeight || !Number.isFinite(panelHeight)) return DEFAULT_WINDOW;
+  const rows = Math.floor((panelHeight - CHAIN_OVERHEAD_PX) / CHAIN_ROW_PX);
+  return Math.min(MAX_WINDOW, Math.max(DEFAULT_WINDOW, Math.floor((rows - 1) / 2)));
+}
+
 export function parseWindow(value: string | null | undefined): number {
   const n = Number(value);
   if (!Number.isFinite(n) || n < 1) return DEFAULT_WINDOW;

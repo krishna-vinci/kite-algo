@@ -1,4 +1,4 @@
-import { DEFAULT_WINDOW, parseColumnSet, parseUnderlying, parseWindow, type ColumnSet } from "@/features/options/lib/chain-model";
+import { parseColumnSet, parseUnderlying, parseWindow, type ColumnSet } from "@/features/options/lib/chain-model";
 
 export type OptionsView = {
   underlying: ReturnType<typeof parseUnderlying>;
@@ -6,6 +6,8 @@ export type OptionsView = {
   expiry: string | null;
   cols: ColumnSet;
   window: number;
+  /** True when the URL names the window; otherwise the page picks one that fits the screen. */
+  windowSet: boolean;
 };
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -18,6 +20,7 @@ export function parseOptionsView(search: URLSearchParams): OptionsView {
     expiry: expiry && DATE.test(expiry) ? expiry : null,
     cols: parseColumnSet(search.get("cols")),
     window: parseWindow(search.get("window")),
+    windowSet: search.has("window"),
   };
 }
 
@@ -31,6 +34,7 @@ export function writeOptionsView(current: URLSearchParams, view: OptionsView): U
   put("underlying", view.underlying, view.underlying === "NIFTY");
   put("expiry", view.expiry, view.expiry == null);
   put("cols", view.cols, view.cols === "basic");
-  put("window", String(view.window), view.window === DEFAULT_WINDOW);
+  // An explicit choice stays in the URL, even when it equals the default.
+  put("window", String(view.window), !view.windowSet);
   return next;
 }

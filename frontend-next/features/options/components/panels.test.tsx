@@ -52,6 +52,19 @@ describe("IV smile panel", () => {
     expect(screen.getByRole("button", { name: /Compare/ })).toHaveAttribute("aria-pressed", "false");
   });
 
+  it("draws calls solid and puts dashed, with a legend", async () => {
+    vi.mocked(fetchOptionIvSmile).mockResolvedValue(IV_SMILE);
+    const { container } = renderWithQueryClient(<SmilePanel underlying="NIFTY" expiry="2030-10-01" nextExpiry="2030-10-08" />);
+    await screen.findByRole("img", { name: /Implied volatility by strike/ });
+    const calls = container.querySelector('path[data-side="ce"]')!;
+    const puts = container.querySelector('path[data-side="pe"]')!;
+    expect(calls).not.toHaveAttribute("stroke-dasharray");
+    expect(puts).toHaveAttribute("stroke-dasharray", "5 3");
+    const legend = screen.getByRole("list", { name: "Legend" });
+    expect(legend).toHaveTextContent("Calls");
+    expect(legend).toHaveTextContent("Puts");
+  });
+
   it("asks for two expiries when compared", async () => {
     vi.mocked(fetchOptionIvSmile).mockResolvedValue(IV_SMILE);
     renderWithQueryClient(<SmilePanel underlying="NIFTY" expiry="2030-10-01" nextExpiry="2030-10-08" />);
@@ -116,6 +129,16 @@ describe("chain table", () => {
     await user.keyboard("{/Shift}");
     expect(onPick).toHaveBeenLastCalledWith(expect.objectContaining({ side: "ce", sell: true }));
     expect(rerender).toBeDefined();
+  });
+
+  it("explains OI change in its column header, and labels the spot line in the strike column only", () => {
+    renderWithQueryClient(<ChainTable {...base} set="basic" />);
+    expect(screen.getAllByRole("columnheader", { name: "OI chg" })[0]).toHaveAttribute("title", "Open interest change since first seen today");
+    const line = screen.getByTestId("spot-line");
+    expect(line.querySelectorAll("td")).toHaveLength(3);
+    expect(line.querySelectorAll("td")[1]).toHaveTextContent("Spot 25,921.80");
+    expect(line.querySelectorAll("td")[0]).toBeEmptyDOMElement();
+    expect(line.querySelectorAll("td")[2]).toBeEmptyDOMElement();
   });
 
   it("shows only price, OI, OI change and IV per side on a phone", () => {
