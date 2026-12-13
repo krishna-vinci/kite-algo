@@ -1,0 +1,164 @@
+"use client";
+
+import Link from "next/link";
+import { useMemo } from "react";
+
+import { DeckState, TD, TH } from "@/features/deck/components/deck-parts";
+import { useDeckLimits } from "@/features/deck/hooks/use-deck-data";
+import type { Limit, StopTarget } from "@/features/deck/lib/protection";
+import { deckStrategies } from "@/features/deck/lib/deck-model";
+import { FlattenControl } from "@/features/strategies/components/hosted-options-panel";
+import { LIVE_MODE } from "@/features/strategies/lib/modes";
+import { holdingText, runMessage, strategyResult } from "@/features/strategies/lib/overview";
+import { dayAndTime, gainClass, rupees, signedRupees } from "@/lib/format";
+import { portfolioPrices } from "@/lib/owner/prices";
+import { useNow } from "@/lib/owner/queries";
+import type { Portfolio, StrategiesOverview } from "@/lib/owner/types";
+import { cn } from "@/lib/utils";
+
+function LimitText({ name, limit }: Readonly<{ name: string; limit: Limit }>) {
+  const away = limit.away == null ? "" : limit.away < 0 ? " (passed)" : ` (${rupees(limit.away)} away)`;
+  return (
+    <span className="whitespace-nowrap">
+      {name} {rupees(limit.amount)}
+      <span className={limit.away != null && limit.away < 0 ? "text-loss" : "text-muted-foreground"}>{away}</span>
+    </span>
+  );
+}
+
+/** "Stop ₹3,000 (₹1,940 away)", "Target ₹2,000 (₹3,200 away)"; nothing when the run has no such rule. */
+function Limits({ limits, className }: Readonly<{ limits: StopTarget | undefined; className?: string }>) {
+  if (!limits) return null;
+  return (
+    <span className={cn("flex flex-col text-xs", className)}>
+      {limits.stop ? <LimitText name="Stop" limit={limits.stop} /> : null}
+      {limits.target ? <LimitText name="Target" limit={limits.target} /> : null}
+    </span>
+  );
+}
+
+type Query = { data: StrategiesOverview | undefined; isLoading: boolean; error: unknown; refetch: () => unknown };
+
+/**
+ * Running and holding strategies. Exit is the strategy page's own "Sell everything it holds"
+ * control (FlattenControl, with its type-the-name confirmation), shown only for a strategy that
+ * holds something. Stop and target are not in the overview data, so they are not shown here.
+ */
+export function StrategiesTab({ query, portfolio, compact = false }: Readonly<{ query: Query; portfolio: Portfolio | undefined; compact?: boolean }>) {
+  const now = useNow();
+  const rows = useMemo(() => deckStrategies(query.data?.strategies ?? [], now), [query.data, now]);
+  const prices = useMemo(() => portfolioPrices(portfolio), [portfolio]);
+  const limits = useDeckLimits(useMemo(() => rows.filter(({ strategy, status }) => strategy.holding.length > 0 || status.kind === "running").map(({ strategy }) => strategy.strategy_id), [rows]));
+  return (
+    <DeckState query={query} empty={() => rows.length === 0} emptyText="No strategies running or holding anything">
+      {() =>
+        compact ? (
+          <ul>
+            {rows.map(({ strategy, status }) => {
+              const result = strategyResult(strategy, prices);
+              const live = strategy.mode === LIVE_MODE;
+              const recovery = strategy.last_run?.status === "recovery_required";
+              return (
+                <li key={strategy.strategy_id} className="border-b px-3 py-2">
+                  <div className="flex items-baseline justify-between gap-3">
+                    <span className="min-w-0 truncate text-[13px] font-medium">
+                      <Link href={`/strategies/${encodeURIComponent(strategy.strategy_id)}`}>{strategy.name}</Link>
+                      {live ? (
+                        <span className="ml-2 rounded-sm border border-live-border bg-live-soft px-1.5 py-px text-xs font-medium text-live">Real money</span>
+                      ) : (
+                        <span className="ml-2 text-xs font-normal text-muted-foreground">Paper</span>
+                      )}
+                    </span>
+                    <span className={cn("shrink-0 text-[13px] font-medium tabular-nums", result ? gainClass(result.value) : "text-muted-foreground")}>
+                      {result ? `${signedRupees(result.value)}${result.complete ? "" : "*"}` : "–"}
+                    </span>
+                  </div>
+                  <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+                    <Link href={status.href} className={cn("font-medium", status.kind === "attention" || recovery ? "text-loss" : "text-foreground")}>
+                      {status.label}
+                    </Link>
+                    <span className="text-muted-foreground">{holdingText(strategy)}</span>
+                    <Limits limits={limits.get(strategy.strategy_id)} className="basis-full" />
+                    <span className="ml-auto">
+                      {strategy.holding.length > 0 ? (
+                        <FlattenControl strategyId={strategy.strategy_id} strategyName={strategy.name} live={live} />
+                      ) : (
+                        <Link href={`/strategies/${encodeURIComponent(strategy.strategy_id)}`} className="underline underline-offset-4">
+                          Open
+                        </Link>
+                      )}
+                    </span>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        ) : (
+        <table className="w-full border-separate border-spacing-0">
+          <thead>
+            <tr>
+              <th className={TH}>Strategy</th>
+              <th className={TH}>State</th>
+              <th className={cn(TH, "text-right")}>P&amp;L</th>
+              <th className={TH}>Holds</th>
+              <th className={TH}>Stop / target</th>
+              <th className={TH}>Last signal</th>
+              <th className={TH}>
+                <span className="sr-only">Action</span>
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map(({ strategy, status }) => {
+              const result = strategyResult(strategy, prices);
+              const live = strategy.mode === LIVE_MODE;
+              const recovery = strategy.last_run?.status === "recovery_required";
+              const signal = runMessage(strategy.last_run?.last_line) ?? status.sentence;
+              const when = strategy.last_run?.started_at ?? null;
+              return (
+                <tr key={strategy.strategy_id} className="border-t">
+                  <td className={cn(TD, "font-medium")}>
+                    <Link href={`/strategies/${encodeURIComponent(strategy.strategy_id)}`} className="hover:underline hover:underline-offset-4">
+                      {strategy.name}
+                    </Link>
+                    {live ? (
+                      <span className="ml-2 rounded-sm border border-live-border bg-live-soft px-1.5 py-px text-xs font-medium text-live">Real money</span>
+                    ) : (
+                      <span className="ml-2 text-xs text-muted-foreground">Paper</span>
+                    )}
+                  </td>
+                  <td className={cn(TD, status.kind === "attention" || recovery ? "font-medium text-loss" : "text-foreground")}>
+                    <Link href={status.href} className="hover:underline hover:underline-offset-4">
+                      {status.label}
+                    </Link>
+                  </td>
+                  <td className={cn(TD, "text-right font-medium", result ? gainClass(result.value) : "text-muted-foreground")}>
+                    {result ? `${signedRupees(result.value)}${result.complete ? "" : "*"}` : "–"}
+                  </td>
+                  <td className={TD}>{holdingText(strategy)}</td>
+                  <td className={TD}>
+                    <Limits limits={limits.get(strategy.strategy_id)} />
+                  </td>
+                  <td className={cn(TD, "max-w-[15rem] truncate text-muted-foreground")} title={signal}>
+                    {signal}
+                    {when ? <span className="ml-2 text-xs">{dayAndTime(when, now)}</span> : null}
+                  </td>
+                  <td className={cn(TD, "text-right")}>
+                    {strategy.holding.length > 0 ? (
+                      <FlattenControl strategyId={strategy.strategy_id} strategyName={strategy.name} live={live} />
+                    ) : (
+                      <Link href={`/strategies/${encodeURIComponent(strategy.strategy_id)}`} className="text-[13px] underline underline-offset-4 hover:text-foreground">
+                        Open
+                      </Link>
+                    )}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+        )
+      }
+    </DeckState>
+  );
+}

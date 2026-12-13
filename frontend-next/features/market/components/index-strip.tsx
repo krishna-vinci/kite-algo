@@ -13,12 +13,12 @@ import { ALLOWED_INDICES, STRIP_DEFAULTS, indexLabel } from "@/features/market/l
 import type { IndexQuote } from "@/features/market/types";
 import { cn } from "@/lib/utils";
 
-function Tile({ quote, stale, onRemove }: Readonly<{ quote: IndexQuote; stale: boolean; onRemove?: () => void }>) {
+function Tile({ quote, stale, onRemove, className }: Readonly<{ quote: IndexQuote; stale: boolean; onRemove?: () => void; className?: string }>) {
   const flash = useFlash(quote.ltp);
   const label = indexLabel(quote.symbol);
   const spoken = `${label} ${price(quote.ltp)}, ${quote.change == null ? "change not known" : `${quote.change >= 0 ? "up" : "down"} ${Math.abs(quote.change).toFixed(2)} points, ${Math.abs(quote.change_pct ?? 0).toFixed(2)} percent`}`;
   return (
-    <div role="group" aria-label={spoken} className={cn("flex shrink-0 items-baseline gap-1.5 whitespace-nowrap min-[1600px]:gap-2", stale && "opacity-60")}>
+    <div role="group" aria-label={spoken} className={cn("flex shrink-0 items-baseline gap-1.5 whitespace-nowrap min-[1600px]:gap-2", stale && "opacity-60", className)}>
       <span className="text-[13px] font-semibold">{label}</span>
       <span className={cn("rounded-sm px-0.5 text-[15px] tabular-nums transition-colors", flashClass(flash))}>{price(quote.ltp)}</span>
       <span className={cn("text-[13px] tabular-nums", moveClass(quote.change))}>
@@ -57,7 +57,7 @@ function AddIndex({ shown, onAdd, full }: Readonly<{ shown: string[]; onAdd: (na
         <button
           type="button"
           aria-label="Add index to the strip"
-          className="flex h-[26px] shrink-0 items-center gap-1 rounded-md border border-dashed px-2.5 text-[13px] text-muted-foreground hover:bg-secondary hover:text-foreground"
+          className="flex h-[26px] shrink-0 items-center gap-1 rounded-md border border-dashed max-sm:hidden px-2.5 text-[13px] text-muted-foreground hover:bg-secondary hover:text-foreground"
         >
           <Plus className="size-3.5" aria-hidden />
           Index
@@ -129,10 +129,10 @@ export function IndexStrip() {
           </span>
         )
       ) : (
-        names.map((name) => {
+        names.map((name, i) => {
           const quote = byName.get(name);
           return quote ? (
-            <Tile key={name} quote={quote} stale={stale} onRemove={extras.includes(name) ? () => remove(name) : undefined} />
+            <Tile key={name} quote={quote} stale={stale} className={i > 0 ? "max-sm:hidden" : undefined} onRemove={extras.includes(name) ? () => remove(name) : undefined} />
           ) : null;
         })
       )}

@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 
 import { BottomTabs, LeftRail } from "@/components/left-rail";
+import { BottomDeck } from "@/features/deck/components/bottom-deck";
 import { cn } from "@/lib/utils";
 import { TopBar } from "@/components/top-bar";
 import type { NavigationItem } from "@/lib/navigation";
@@ -29,11 +30,12 @@ export function AppShell({ navigation, activeHref, children }: AppShellProps) {
           id="main"
           className={cn(
             "w-full min-w-0 flex-1",
-            fullWidth ? "pb-16 lg:pb-0" : "mx-auto max-w-[1280px] px-4 pt-5 pb-24 lg:px-8 lg:pt-7 lg:pb-12",
+            fullWidth ? "pb-24 lg:pb-0" : "mx-auto max-w-[1280px] px-4 pt-5 pb-32 lg:px-8 lg:pt-7 lg:pb-12",
           )}
         >
           {children}
         </main>
+        <BottomDeck />
       </div>
       <BottomTabs navigation={navigation} activeHref={activeHref} />
     </div>

@@ -24,6 +24,8 @@ export type PortfolioPosition = {
   average_price: number;
   last_price: number;
   pnl: number;
+  /** Kite m2m for the day. Absent from older backends. */
+  day_pnl?: number | null;
   bought_today: number;
   sold_today: number;
   strategies: StrategyShare[];

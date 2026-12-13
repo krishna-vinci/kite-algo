@@ -80,6 +80,7 @@ function TradingState() {
             unknown ? "bg-dim" : blocked ? "bg-loss" : problems.length > 0 ? "bg-warn" : readiness.data ? "bg-gain" : "bg-dim",
           )}
         />
+        <span className="max-sm:sr-only">
         {unknown
           ? "Status not known"
           : !readiness.data
@@ -89,6 +90,7 @@ function TradingState() {
               : problems.length > 0
                 ? `${problems.length} ${problems.length === 1 ? "problem" : "problems"}`
                 : "Ready"}
+        </span>
       </Link>
     </div>
   );

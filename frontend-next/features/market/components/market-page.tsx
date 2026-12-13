@@ -85,7 +85,7 @@ export function MarketPage() {
   if (layout === "tabs") {
     const panels: Record<BottomTab, React.ReactNode> = { sigma, options, global: <GlobalPanel />, events: <EventsPanel /> };
     return (
-      <div className="grid h-[calc(100dvh-3rem)] grid-cols-[minmax(0,1.45fr)_minmax(0,1fr)] grid-rows-[minmax(0,1.5fr)_minmax(0,1fr)]">
+      <div className="grid h-[calc(100dvh-3rem-var(--deck-h,32px))] grid-cols-[minmax(0,1.45fr)_minmax(0,1fr)] grid-rows-[minmax(0,1.5fr)_minmax(0,1fr)]">
         <div className="flex min-h-0 flex-col border-r border-b">{chart}</div>
         <div className="flex min-h-0 flex-col border-b">{movers}</div>
         <div className="col-span-2 flex min-h-0 flex-col">
@@ -109,7 +109,7 @@ export function MarketPage() {
   }
 
   return (
-    <div className="grid h-[calc(100dvh-3rem)] grid-cols-[minmax(0,1.45fr)_minmax(0,1fr)] grid-rows-[minmax(0,1.25fr)_minmax(0,1fr)]">
+    <div className="grid h-[calc(100dvh-3rem-var(--deck-h,32px))] grid-cols-[minmax(0,1.45fr)_minmax(0,1fr)] grid-rows-[minmax(0,1.25fr)_minmax(0,1fr)]">
       <div className="flex min-h-0 flex-col border-r border-b">{chart}</div>
       <div className="flex min-h-0 flex-col border-b">{movers}</div>
       <div className="grid min-h-0 grid-cols-2 border-r">

@@ -744,6 +744,23 @@ export type OptionRunEdge = {
   created_at: string | null;
 };
 
+/**
+ * One protection rule frozen into a ready-made run (backend/options/strategy/ready_made.py):
+ * `stop_loss` (role hard_stop, operator lte, a negative rupee threshold on strategy_mtm) and,
+ * when set, `profit_target` (role profit_target, operator gte, a positive rupee threshold).
+ */
+export type ProtectionRule = {
+  key: string;
+  metric: string;
+  role: string;
+  operator: "lte" | "gte" | string;
+  threshold: number;
+  action: string;
+};
+
+/** What `OptionRunFrozen.protection_policy` holds for a ready-made run. */
+export type ProtectionPolicyView = { naked?: boolean; rules?: ProtectionRule[] };
+
 export type OptionRunFrozen = {
   protection_policy: Record<string, unknown> | null;
   max_loss: Record<string, unknown> | null;
