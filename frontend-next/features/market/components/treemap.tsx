@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { heatColor, type ThemeName } from "@/features/market/lib/heat-color";
-import { percent, points, share } from "@/features/market/lib/format";
+import { percent, pts, share } from "@/features/market/lib/format";
 import { labelFor, layoutTreemap, type TileRect } from "@/features/market/lib/treemap";
 import type { MoverStock } from "@/features/market/types";
 import { cn } from "@/lib/utils";
@@ -11,6 +11,8 @@ import { cn } from "@/lib/utils";
 type TreemapProps = Readonly<{
   stocks: MoverStock[];
   theme: ThemeName;
+  /** % move at which the colour is fully saturated. */
+  heatCap: number;
   selected: string | null;
   onSelect: (symbol: string) => void;
 }>;
@@ -32,11 +34,11 @@ function useSize() {
 }
 
 function tileSummary(stock: MoverStock): string {
-  return `${stock.symbol}, ${points(stock.points)} points, ${percent(stock.change_pct)}, weight ${share(stock.weight_pct)}, ${stock.sector}`;
+  return `${stock.symbol}, ${pts(stock.points)}, ${percent(stock.change_pct)}, weight ${share(stock.weight_pct)}, ${stock.sector}`;
 }
 
 /** Tile size is the stock's weight in the index, colour its % move, label the points it adds or takes. */
-export function Treemap({ stocks, theme, selected, onSelect }: TreemapProps) {
+export function Treemap({ stocks, theme, heatCap, selected, onSelect }: TreemapProps) {
   const { ref, size } = useSize();
   const tiles = useMemo(() => layoutTreemap(stocks, size.w, size.h, 1), [stocks, size.w, size.h]);
   const [active, setActive] = useState<TileRect | null>(null);
@@ -44,7 +46,7 @@ export function Treemap({ stocks, theme, selected, onSelect }: TreemapProps) {
   return (
     <div ref={ref} className="relative min-h-[260px] w-full flex-1" onMouseLeave={() => setActive(null)}>
       {tiles.map((tile) => {
-        const heat = heatColor(tile.stock.change_pct, theme);
+        const heat = heatColor(tile.stock.change_pct, theme, heatCap);
         const label = labelFor(tile);
         return (
           <button
@@ -63,9 +65,14 @@ export function Treemap({ stocks, theme, selected, onSelect }: TreemapProps) {
             style={{ left: tile.x, top: tile.y, width: tile.w, height: tile.h, background: heat.background, color: heat.color }}
           >
             {label ? <span className="truncate text-xs leading-tight font-semibold">{tile.symbol}</span> : null}
-            {label === "full" ? (
-              <span className="truncate text-xs leading-tight tabular-nums" style={{ color: heat.colorDim }}>
-                {points(tile.stock.points)} · {percent(tile.stock.change_pct, 1)}
+            {label === "full" || label === "points" ? (
+              <span className="flex flex-col leading-tight tabular-nums">
+                <span className={cn("font-semibold whitespace-nowrap", label === "full" ? "text-[15px]" : "text-xs")}>{pts(tile.stock.points)}</span>
+                {label === "full" ? (
+                  <span className="text-[11px] whitespace-nowrap" style={{ color: heat.colorDim }}>
+                    {percent(tile.stock.change_pct, 1)}
+                  </span>
+                ) : null}
               </span>
             ) : null}
           </button>
@@ -95,7 +102,7 @@ function Tooltip({ tile, width }: Readonly<{ tile: TileRect; width: number }>) {
         <dt className="text-muted-foreground">Move</dt>
         <dd className="text-right">{percent(stock.change_pct)}</dd>
         <dt className="text-muted-foreground">Points</dt>
-        <dd className="text-right">{points(stock.points, 2)}</dd>
+        <dd className="text-right">{pts(stock.points, 2)}</dd>
         <dt className="text-muted-foreground">Sector</dt>
         <dd className="text-right">{stock.sector}</dd>
       </dl>

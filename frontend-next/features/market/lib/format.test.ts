@@ -8,6 +8,7 @@ import {
   num,
   oiCompact,
   percent,
+  pts,
   points,
   price,
   signed,
@@ -30,6 +31,9 @@ describe("market number formatting", () => {
     expect(signed(0)).toBe("0.00");
     expect(signed(-0.001)).toBe("0.00");
     expect(points(1.84)).toBe("+1.8");
+    expect(pts(50)).toBe("+50.0 pts");
+    expect(pts(-16.64)).toBe("−16.6 pts");
+    expect(pts(null)).toBe("–");
     expect(points(-12.04)).toBe("−12.0");
     expect(percent(0.583)).toBe("+0.58%");
     expect(percent(-2.26)).toBe("−2.26%");

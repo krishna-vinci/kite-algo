@@ -31,9 +31,13 @@ export function layoutTreemap(stocks: MoverStock[], width: number, height: numbe
   );
 }
 
-/** Biggest label that still fits in a tile; `null` when the tile is too small to print anything. */
-export function labelFor(tile: Pick<TileRect, "w" | "h">): "full" | "symbol" | null {
-  if (tile.w >= 74 && tile.h >= 40) return "full";
+/**
+ * Biggest label that still fits in a tile: symbol, points and % ("full"), symbol and points
+ * ("points": the % is dropped before the points are ever cut), the symbol alone, or nothing.
+ */
+export function labelFor(tile: Pick<TileRect, "w" | "h">): "full" | "points" | "symbol" | null {
+  if (tile.w >= 78 && tile.h >= 62) return "full";
+  if (tile.w >= 66 && tile.h >= 44) return "points";
   if (tile.w >= 34 && tile.h >= 18) return "symbol";
   return null;
 }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { barDate, nextInterval, parseInterval, previousDay, referenceDay, tickLabel, toChartBars } from "@/features/market/lib/candles";
+import { barDate, isIntraday, nextInterval, parseInterval, previousDay, rangeRequest, referenceDay, tickLabel, toChartBars } from "@/features/market/lib/candles";
 import type { Candle } from "@/features/market/types";
 
 const bar = (t: string, o: number | null, h: number, l: number, c: number): Candle => ({ t, o, h, l, c, v: 0 });
@@ -29,7 +29,10 @@ describe("candles", () => {
   });
 
   it("cycles and parses intervals", () => {
-    expect(nextInterval("1D")).toBe("1m");
+    expect(nextInterval("1D")).toBe("1M");
+    expect(nextInterval("1M")).toBe("1Y");
+    expect(nextInterval("1Y")).toBe("1m");
+    expect(parseInterval("1Y")).toBe("1Y");
     expect(nextInterval("5m")).toBe("15m");
     expect(parseInterval("1h")).toBe("1h");
     expect(parseInterval("2h")).toBe("5m");
@@ -48,5 +51,15 @@ describe("candles", () => {
     const fridayOpen = new Date("2026-12-11T06:00:00Z");
     expect(referenceDay(daily, fridayOpen, true)).toMatchObject({ high: 10, label: "Prev" });
     expect(referenceDay([], saturday, false)).toBeNull();
+  });
+
+  it("turns 1M and 1Y into daily candles over a date window", () => {
+    const now = new Date("2026-12-14T06:00:00Z");
+    expect(rangeRequest("5m", now)).toEqual({ interval: "5m" });
+    expect(rangeRequest("1D", now)).toEqual({ interval: "1D" });
+    expect(rangeRequest("1M", now)).toEqual({ interval: "1D", from: "2026-11-13" });
+    expect(rangeRequest("1Y", now)).toEqual({ interval: "1D", from: "2025-12-13" });
+    expect(isIntraday("15m")).toBe(true);
+    expect(isIntraday("1M")).toBe(false);
   });
 });

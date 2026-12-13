@@ -1,5 +1,8 @@
 import type { SigmaLevels, VolatilityData } from "@/features/market/types";
 
+/** Windows the page asks for: 1W, 1M and 1Y (the 1-day level is derived from them). */
+export const DEFAULT_WINDOWS = [5, 22, 252];
+
 export type SigmaMode = "hist" | "iv";
 
 /** price * exp(±k·sigma), the same rule as backend/market/volatility.py `_levels`. */

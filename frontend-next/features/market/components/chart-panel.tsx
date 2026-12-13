@@ -11,6 +11,7 @@ import { useNow } from "@/features/market/hooks/use-now";
 import { useThemeName } from "@/features/market/hooks/use-theme-name";
 import {
   INTERVALS,
+  isIntraday,
   VISIBLE_BARS,
   barDate,
   intervalName,
@@ -21,18 +22,18 @@ import {
 } from "@/features/market/lib/candles";
 import { clock, price, shortDate, signed } from "@/features/market/lib/format";
 import { INDEX_OPTIONS, indexOption } from "@/features/market/lib/indices";
-import { dailySigma, levelsFor } from "@/features/market/lib/sigma";
+import { DEFAULT_WINDOWS, dailySigma, levelsFor } from "@/features/market/lib/sigma";
 import { sessionState } from "@/features/market/lib/market-hours";
-import type { CandleInterval, IndexKey } from "@/features/market/types";
+import type { ChartRange, IndexKey } from "@/features/market/types";
 import { Skeleton } from "@/components/ui/skeleton";
 
 type ChartPanelProps = Readonly<{
   index: IndexKey;
-  interval: CandleInterval;
+  interval: ChartRange;
   /** A stock picked on the treemap; its candles replace the index until Esc. */
   focusSymbol: string | null;
   onIndex: (key: IndexKey) => void;
-  onInterval: (interval: CandleInterval) => void;
+  onInterval: (interval: ChartRange) => void;
   onClearFocus: () => void;
   /** The server's read of "closed today" (holiday), for the closed note. */
   holiday: boolean | null;
@@ -43,9 +44,10 @@ function levelLines(
   ref: { high: number; low: number; close: number; label: string } | null,
   fallbackClose: number | null,
   sigma: number | null,
+  closeOnly: boolean,
 ): ChartLine[] {
   const lines: ChartLine[] = [];
-  if (ref) {
+  if (ref && !closeOnly) {
     lines.push(
       { price: ref.high, title: `${ref.label} H`, tone: "level" },
       { price: ref.low, title: `${ref.label} L`, tone: "level" },
@@ -54,7 +56,7 @@ function levelLines(
   const close = ref?.close ?? fallbackClose;
   if (close != null) {
     lines.push({ price: close, title: `${ref?.label ?? "Prev"} C`, tone: "level", dashed: false });
-    if (sigma != null && sigma > 0) {
+    if (sigma != null && sigma > 0 && !closeOnly) {
       const levels = levelsFor(close, sigma);
       lines.push(
         { price: levels["1sd"].upper, title: "+1σ", tone: "sigma1" },
@@ -78,7 +80,7 @@ export function ChartPanel({ index, interval, focusSymbol, onIndex, onInterval, 
   const daily = useCandles(symbol, "1D");
   const quote = useIndices([option.name]);
   // The 1-day sigma comes from the same call the sigma panel makes (windows 5 and 22).
-  const volatility = useVolatility(option.name, "hist", [5, 22]);
+  const volatility = useVolatility(option.name, "hist", DEFAULT_WINDOWS);
 
   const bars = useMemo(() => toChartBars(candles.data ?? []), [candles.data]);
   const last = bars.at(-1) ?? null;
@@ -90,13 +92,13 @@ export function ChartPanel({ index, interval, focusSymbol, onIndex, onInterval, 
     const ref = daily.data && now ? referenceDay(daily.data, now, marketOpen) : null;
     const quoteClose = !focusSymbol ? (quote.data?.[0]?.prev_close ?? null) : null;
     const sigma = !focusSymbol && volatility.data ? dailySigma(volatility.data) : null;
-    return levelLines(ref, quoteClose, sigma);
-  }, [daily.data, now, marketOpen, focusSymbol, quote.data, volatility.data]);
+    return levelLines(ref, quoteClose, sigma, interval === "1M" || interval === "1Y");
+  }, [daily.data, now, marketOpen, focusSymbol, quote.data, volatility.data, interval]);
 
   const lastDate = last ? barDate(last) : null;
   const closedNote =
     session && !session.open && lastDate && now
-      ? `Market closed, showing ${interval === "1D" ? shortDate(lastDate) : `${istDay(lastDate) === istDay(now) ? "" : `${shortDate(lastDate)} `}${clock(lastDate)}`} close`
+      ? `Market closed, showing ${!isIntraday(interval) ? shortDate(lastDate) : `${istDay(lastDate) === istDay(now) ? "" : `${shortDate(lastDate)} `}${clock(lastDate)}`} close`
       : null;
 
   const title = focusSymbol ?? option.name;
@@ -162,10 +164,10 @@ export function ChartPanel({ index, interval, focusSymbol, onIndex, onInterval, 
           bars={bars}
           lines={lines}
           theme={theme}
-          intraday={interval !== "1D"}
+          intraday={isIntraday(interval)}
           fitKey={`${symbol}:${interval}`}
           visibleBars={VISIBLE_BARS[interval]}
-          label={`${title} ${intervalName(interval)} candles with previous day high, low and close${focusSymbol ? "" : " and sigma bands"}`}
+          label={`${title} ${intervalName(interval)} candles with ${interval === "1M" || interval === "1Y" ? "the last close" : `previous day high, low and close${focusSymbol ? "" : " and sigma bands"}`}`}
           onHover={setHover}
         />
       )}

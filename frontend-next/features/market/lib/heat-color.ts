@@ -37,11 +37,11 @@ function css({ l, c, h }: Oklch): string {
 export type Heat = { background: string; color: string; colorDim: string; bg: Oklch; fg: Oklch };
 
 /** Colours for a % move; `null` (no price) gets the neutral tile. */
-export function heatColor(changePct: number | null | undefined, theme: ThemeName): Heat {
+export function heatColor(changePct: number | null | undefined, theme: ThemeName, cap: number = HEAT_CAP_PCT): Heat {
   const scale = SCALE[theme];
   const pct = changePct == null || !Number.isFinite(changePct) ? 0 : changePct;
   // Any real move starts clearly tinted (a +0.2% tile must not look like the background), then grows to the cap.
-  const t = Math.abs(pct) < FLAT_PCT ? 0 : MIN_TINT + (1 - MIN_TINT) * (Math.min(Math.abs(pct), HEAT_CAP_PCT) / HEAT_CAP_PCT);
+  const t = Math.abs(pct) < FLAT_PCT ? 0 : MIN_TINT + (1 - MIN_TINT) * (Math.min(Math.abs(pct), cap) / cap);
   const bg = mix(scale.neutral, pct >= 0 ? scale.up : scale.down, t);
   return { background: css(bg), color: css(scale.text), colorDim: css(scale.textDim), bg, fg: scale.text };
 }

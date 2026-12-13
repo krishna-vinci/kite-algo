@@ -61,6 +61,8 @@ export function MarketPage() {
       indexName={option.name}
       view={moversView}
       onView={setMoversView}
+      period={view.movers}
+      onPeriod={(movers) => update({ movers })}
       selected={focus}
       onSelect={setFocus}
       compact={layout === "phone"}

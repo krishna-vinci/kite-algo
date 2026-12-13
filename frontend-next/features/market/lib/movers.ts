@@ -1,4 +1,4 @@
-import type { MoverSector, MoverStock } from "@/features/market/types";
+import type { MoverSector, MoverStock, MoversPeriod } from "@/features/market/types";
 
 export type RankedMovers = { leaders: MoverStock[]; laggards: MoverStock[]; maxAbs: number };
 
@@ -30,4 +30,15 @@ export function topSector(sectors: MoverSector[]): MoverSector | null {
 /** Sectors by contribution, biggest mover first, for the sector totals list. */
 export function sectorTotals(sectors: MoverSector[]): MoverSector[] {
   return [...sectors].sort((a, b) => Math.abs(b.points) - Math.abs(a.points));
+}
+
+export const MOVERS_PERIODS: MoversPeriod[] = ["1D", "1W", "1M", "1Y"];
+
+export function parseMoversPeriod(value: string | null | undefined): MoversPeriod {
+  return MOVERS_PERIODS.find((period) => period === value) ?? "1D";
+}
+
+/** Treemap colours saturate at this % move: longer periods move further. */
+export function heatCapFor(period: MoversPeriod): number {
+  return { "1D": 3, "1W": 5, "1M": 8, "1Y": 25 }[period];
 }

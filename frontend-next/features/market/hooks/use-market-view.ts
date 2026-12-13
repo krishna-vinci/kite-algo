@@ -5,10 +5,11 @@ import { useCallback, useMemo } from "react";
 
 import { INTERVALS_DEFAULT, parseInterval } from "@/features/market/lib/candles";
 import { DEFAULT_INDEX, parseIndexKey } from "@/features/market/lib/indices";
+import { parseMoversPeriod } from "@/features/market/lib/movers";
 import type { SigmaMode } from "@/features/market/lib/sigma";
-import type { CandleInterval, IndexKey } from "@/features/market/types";
+import type { ChartRange, IndexKey, MoversPeriod } from "@/features/market/types";
 
-export type MarketView = { index: IndexKey; interval: CandleInterval; sigma: SigmaMode };
+export type MarketView = { index: IndexKey; interval: ChartRange; sigma: SigmaMode; movers: MoversPeriod };
 
 /** Page state that a link or an agent can open: `?index=BANKNIFTY&interval=15m&sigma=iv`. Defaults stay out of the URL. */
 export function useMarketView() {
@@ -23,6 +24,7 @@ export function useMarketView() {
       index: parseIndexKey(search.get("index")),
       interval: parseInterval(search.get("interval")),
       sigma: search.get("sigma") === "iv" ? "iv" : "hist",
+      movers: parseMoversPeriod(search.get("movers")),
     };
   }, [paramText]);
 
@@ -37,6 +39,7 @@ export function useMarketView() {
       set("index", next.index, next.index === DEFAULT_INDEX);
       set("interval", next.interval, next.interval === INTERVALS_DEFAULT);
       set("sigma", next.sigma, next.sigma === "hist");
+      set("movers", next.movers, next.movers === "1D");
       const text = search.toString();
       router.replace(text ? `${pathname}?${text}` : pathname, { scroll: false });
     },

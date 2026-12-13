@@ -4,6 +4,7 @@ import { Body, Panel, SkeletonRows, Warnings } from "@/features/market/component
 import { useFlash, flashClass } from "@/features/market/hooks/use-flash";
 import { useOptionsSnapshot, useVolatility } from "@/features/market/hooks/use-market-queries";
 import { oiCompact, price, share, shortDate, signedOi, whole } from "@/features/market/lib/format";
+import { DEFAULT_WINDOWS } from "@/features/market/lib/sigma";
 import type { IndexOption } from "@/features/market/lib/indices";
 import type { OiEntry, OptionsSnapshotData } from "@/features/market/types";
 import { cn } from "@/lib/utils";
@@ -64,7 +65,7 @@ function OiList({ title, rows }: Readonly<{ title: string; rows: OiEntry[] }>) {
 export function OptionsPanel({ index }: Readonly<{ index: IndexOption }>) {
   const snapshot = useOptionsSnapshot(index.key);
   // ATM IV is not in the snapshot; the volatility endpoint's IV mode has it.
-  const iv = useVolatility(index.name, "iv", [5, 22]);
+  const iv = useVolatility(index.name, "iv", DEFAULT_WINDOWS);
   const atmIv = iv.data?.implied?.atm_iv ?? null;
 
   return (

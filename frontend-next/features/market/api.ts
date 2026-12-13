@@ -7,6 +7,7 @@ import type {
   IndexQuote,
   MarketEnvelope,
   MoversData,
+  MoversPeriod,
   OptionsSnapshotData,
   ReturnsData,
   VolatilityData,
@@ -34,8 +35,10 @@ export function fetchCandles(
   return apiFetch<MarketEnvelope<Candle[]>>(`${BASE}/candles${query(params)}`, { signal });
 }
 
-export function fetchMovers(index: string, signal?: AbortSignal) {
-  return apiFetch<MarketEnvelope<MoversData>>(`${BASE}/movers${query({ index })}`, { signal });
+export function fetchMovers(index: string, period: MoversPeriod = "1D", signal?: AbortSignal) {
+  return apiFetch<MarketEnvelope<MoversData>>(`${BASE}/movers${query({ index, period: period === "1D" ? undefined : period })}`, {
+    signal,
+  });
 }
 
 export function fetchVolatility(

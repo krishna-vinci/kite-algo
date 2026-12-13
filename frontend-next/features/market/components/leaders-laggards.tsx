@@ -1,6 +1,6 @@
 "use client";
 
-import { points } from "@/features/market/lib/format";
+import { pts } from "@/features/market/lib/format";
 import { rankMovers, sectorTotals } from "@/features/market/lib/movers";
 import type { MoverStock, MoversData } from "@/features/market/types";
 import { cn } from "@/lib/utils";
@@ -26,7 +26,7 @@ function Column({
                 <button
                   type="button"
                   onClick={() => onSelect(stock.symbol)}
-                  className="grid w-full grid-cols-[minmax(0,92px)_minmax(0,1fr)_56px] items-center gap-2 rounded-sm py-0.5 text-left hover:bg-secondary/60"
+                  className="grid w-full grid-cols-[minmax(0,92px)_minmax(0,1fr)_76px] items-center gap-2 rounded-sm py-0.5 text-left hover:bg-secondary/60"
                 >
                   <span className="truncate text-[13px]">{stock.symbol}</span>
                   <span aria-hidden className="h-2 min-w-px">
@@ -36,7 +36,7 @@ function Column({
                     />
                   </span>
                   <span className={cn("text-right text-[13px] tabular-nums", tone === "up" ? "text-gain" : "text-loss")}>
-                    {points(value)}
+                    {pts(value)}
                   </span>
                 </button>
               </li>
@@ -65,7 +65,7 @@ export function LeadersLaggards({ movers, onSelect, showSectors }: Readonly<{ mo
             {sectors.slice(0, 8).map((sector) => (
               <li key={sector.sector} className="flex justify-between gap-2">
                 <span className="truncate">{sector.sector}</span>
-                <span className={cn("tabular-nums", sector.points > 0 ? "text-gain" : "text-loss")}>{points(sector.points)}</span>
+                <span className={cn("tabular-nums", sector.points > 0 ? "text-gain" : "text-loss")}>{pts(sector.points)}</span>
               </li>
             ))}
           </ul>

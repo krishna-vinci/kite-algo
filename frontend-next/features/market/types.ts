@@ -27,6 +27,11 @@ export type IndexQuote = {
 
 export type CandleInterval = "1m" | "5m" | "15m" | "1h" | "1D";
 
+/** What the chart's range buttons offer: the intraday intervals, 1D, and daily candles for 1M and 1Y. */
+export type ChartRange = CandleInterval | "1M" | "1Y";
+
+export type MoversPeriod = "1D" | "1W" | "1M" | "1Y";
+
 /** One bar. `t` is an ISO time with the IST offset. */
 export type Candle = {
   t: string;
@@ -58,6 +63,10 @@ export type MoversData = {
   breadth: { advancers: number; decliners: number; unchanged: number };
   index_change_points: number;
   residual_points: number;
+  /** Present from the period-aware backend; absent means 1D. */
+  period?: MoversPeriod;
+  /** ISO date the period starts from. */
+  period_start?: string | null;
 };
 
 export type SigmaLevel = { lower: number; upper: number; lower_points: number; upper_points: number };

@@ -34,7 +34,8 @@ describe("layoutTreemap", () => {
   });
 
   it("prints a label only where it fits", () => {
-    expect(labelFor({ w: 120, h: 60 })).toBe("full");
+    expect(labelFor({ w: 120, h: 80 })).toBe("full");
+    expect(labelFor({ w: 90, h: 48 })).toBe("points");
     expect(labelFor({ w: 50, h: 24 })).toBe("symbol");
     expect(labelFor({ w: 20, h: 20 })).toBeNull();
   });

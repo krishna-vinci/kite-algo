@@ -12,13 +12,14 @@ import {
   fetchReturns,
   fetchVolatility,
 } from "@/features/market/api";
-import type { CandleInterval, MarketEnvelope, MarketSource } from "@/features/market/types";
+import type { ChartRange, MarketEnvelope, MarketSource, MoversPeriod } from "@/features/market/types";
+import { rangeRequest } from "@/features/market/lib/candles";
 import { pollEvery } from "@/lib/owner/market";
 
 export const marketKeys = {
   indices: (symbols: string[]) => ["market", "indices", symbols.join(",")] as const,
-  candles: (symbol: string, interval: CandleInterval) => ["market", "candles", symbol, interval] as const,
-  movers: (index: string) => ["market", "movers", index] as const,
+  candles: (symbol: string, range: ChartRange) => ["market", "candles", symbol, range] as const,
+  movers: (index: string, period: MoversPeriod) => ["market", "movers", index, period] as const,
   volatility: (symbol: string, mode: string, windows: string) => ["market", "volatility", symbol, mode, windows] as const,
   returns: (symbols: string[]) => ["market", "returns", symbols.join(",")] as const,
   options: (underlying: string) => ["market", "options", underlying] as const,
@@ -77,24 +78,26 @@ export function useIndices(symbols: string[]) {
 }
 
 /** Candles on demand; the last bar refreshes every 5 s on intraday intervals while the market is open. */
-export function useCandles(symbol: string, interval: CandleInterval) {
-  const intraday = interval !== "1D";
+export function useCandles(symbol: string, range: ChartRange) {
+  const intraday = range !== "1D" && range !== "1M" && range !== "1Y";
   return toResult(
     useQuery({
-      queryKey: marketKeys.candles(symbol, interval),
-      queryFn: ({ signal }) => fetchCandles({ symbol, interval }, signal),
+      queryKey: marketKeys.candles(symbol, range),
+      queryFn: ({ signal }) => fetchCandles({ symbol, ...rangeRequest(range, new Date()) }, signal),
       refetchInterval: intraday ? pollEvery(5_000, 5 * MINUTE) : 5 * MINUTE,
       staleTime: 2_000,
     }),
   );
 }
 
-export function useMovers(index: string) {
+/** Today's moves poll every 5 s while the market is open; longer periods change slowly, so every minute. */
+export function useMovers(index: string, period: MoversPeriod = "1D") {
   return toResult(
     useQuery({
-      queryKey: marketKeys.movers(index),
-      queryFn: ({ signal }) => fetchMovers(index, signal),
-      refetchInterval: pollEvery(5_000, MINUTE),
+      queryKey: marketKeys.movers(index, period),
+      queryFn: ({ signal }) => fetchMovers(index, period, signal),
+      refetchInterval: period === "1D" ? pollEvery(5_000, MINUTE) : MINUTE,
+      placeholderData: keepPreviousData,
       staleTime: 2_000,
     }),
   );

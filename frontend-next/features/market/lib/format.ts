@@ -41,6 +41,11 @@ export function points(value: number | null | undefined, decimals = 1): string {
   return signed(value, decimals);
 }
 
+/** +50.0 pts: index points always carry their unit. */
+export function pts(value: number | null | undefined, decimals = 1): string {
+  return value == null || !Number.isFinite(value) ? "–" : `${signed(value, decimals)} pts`;
+}
+
 /** +0.58% */
 export function percent(value: number | null | undefined, decimals = 2): string {
   if (!finite(value)) return "–";

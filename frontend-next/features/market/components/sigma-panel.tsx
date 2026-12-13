@@ -7,17 +7,18 @@ import { Body, Panel, SkeletonRows, Warnings } from "@/features/market/component
 import { Segmented } from "@/features/market/components/segmented";
 import { useReturns, useVolatility } from "@/features/market/hooks/use-market-queries";
 import { whole, signed, percent, shortDate, moveClass, share } from "@/features/market/lib/format";
-import { buildBell, fatTailText, parseCustomDays, windowLevels, type SigmaMode } from "@/features/market/lib/sigma";
+import { DEFAULT_WINDOWS, buildBell, fatTailText, parseCustomDays, windowLevels, type SigmaMode } from "@/features/market/lib/sigma";
 import { Skeleton } from "@/components/ui/skeleton";
 import type { SigmaLevels, VolatilityData } from "@/features/market/types";
 import { cn } from "@/lib/utils";
 
-type Horizon = "1" | "5" | "22" | "custom";
+type Horizon = "1" | "5" | "22" | "252" | "custom";
 
 const HORIZONS = [
   { value: "1", label: "1D" },
   { value: "5", label: "1W" },
   { value: "22", label: "1M" },
+  { value: "252", label: "1Y" },
   { value: "custom", label: "Custom" },
 ] as const;
 
@@ -99,7 +100,9 @@ function Content({
     ? `to ${shortDate(implied.expiry)} (${implied.days_to_expiry} d)`
     : horizon === "1"
       ? "1 day"
-      : `${days} days`;
+      : horizon === "252"
+        ? "1 year"
+        : `${days} days`;
 
   if (!bell) {
     return <p className="text-[13px] text-muted-foreground">Implied volatility is not available right now.</p>;
@@ -135,7 +138,7 @@ export function SigmaPanel({ indexName, mode, onMode, wide = false }: SigmaPanel
   const parsed = parseCustomDays(customText);
   const custom = "days" in parsed ? parsed.days : null;
   const days = horizon === "custom" ? custom : Number(horizon);
-  const windows = useMemo(() => (custom != null && horizon === "custom" ? [5, 22, custom] : [5, 22]), [custom, horizon]);
+  const windows = useMemo(() => (custom != null && horizon === "custom" ? [...DEFAULT_WINDOWS, custom] : DEFAULT_WINDOWS), [custom, horizon]);
   const vol = useVolatility(indexName, mode, windows);
   const waiting = vol.data !== undefined && vol.data.mode !== mode;
   const loading = waiting || (vol.data === undefined && vol.isLoading);

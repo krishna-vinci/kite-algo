@@ -8,10 +8,10 @@ import { Segmented } from "@/features/market/components/segmented";
 import { Treemap } from "@/features/market/components/treemap";
 import { useMovers } from "@/features/market/hooks/use-market-queries";
 import { useThemeName } from "@/features/market/hooks/use-theme-name";
-import { points } from "@/features/market/lib/format";
-import { topSector } from "@/features/market/lib/movers";
+import { points, shortDate } from "@/features/market/lib/format";
+import { MOVERS_PERIODS, heatCapFor, topSector } from "@/features/market/lib/movers";
 import { Skeleton } from "@/components/ui/skeleton";
-import type { MoversData } from "@/features/market/types";
+import type { MoversData, MoversPeriod } from "@/features/market/types";
 import { cn } from "@/lib/utils";
 
 export type MoversView = "treemap" | "list";
@@ -21,6 +21,8 @@ type MoversPanelProps = Readonly<{
   indexName: string;
   view: MoversView;
   onView: (view: MoversView) => void;
+  period: MoversPeriod;
+  onPeriod: (period: MoversPeriod) => void;
   selected: string | null;
   onSelect: (symbol: string) => void;
   /** Phone: the list only, no tabs and no sector totals. */
@@ -55,10 +57,12 @@ function Footer({ movers }: Readonly<{ movers: MoversData }>) {
   );
 }
 
-export function MoversPanel({ indexName, view, onView, selected, onSelect, compact }: MoversPanelProps) {
-  const movers = useMovers(indexName);
+export function MoversPanel({ indexName, view, onView, period, onPeriod, selected, onSelect, compact }: MoversPanelProps) {
+  const movers = useMovers(indexName, period);
   const theme = useThemeName();
   const weighted = useMemo(() => movers.data?.stocks.some((s) => s.weight_pct != null) ?? true, [movers.data]);
+  // keepPreviousData shows the old period while the new one loads; dim it so it is not mistaken for the new one.
+  const switching = movers.data?.period != null && movers.data.period !== period;
   const effective: MoversView = compact ? "list" : view;
 
   return (
@@ -67,17 +71,28 @@ export function MoversPanel({ indexName, view, onView, selected, onSelect, compa
       result={movers}
       quietBelowS={15}
       actions={
-        compact ? null : (
+        <>
+          {compact ? null : (
+            <Segmented
+              label="Movers view"
+              value={view}
+              onChange={onView}
+              options={[
+                { value: "treemap", label: "Treemap", hint: "T" },
+                { value: "list", label: "Leaders / Laggards" },
+              ]}
+            />
+          )}
           <Segmented
-            label="Movers view"
-            value={view}
-            onChange={onView}
-            options={[
-              { value: "treemap", label: "Treemap", hint: "T" },
-              { value: "list", label: "Leaders / Laggards" },
-            ]}
+            label="Movers period"
+            value={period}
+            onChange={onPeriod}
+            options={MOVERS_PERIODS.map((value) => ({ value, label: value }))}
           />
-        )
+          {movers.data?.period_start && period !== "1D" ? (
+            <span className="text-xs text-muted-foreground">since {shortDate(movers.data.period_start)}</span>
+          ) : null}
+        </>
       }
       className={cn(compact ? "" : "min-h-[320px]")}
     >
@@ -86,7 +101,7 @@ export function MoversPanel({ indexName, view, onView, selected, onSelect, compa
         skeleton={
           effective === "treemap" ? <Skeleton className="h-[260px] w-full" /> : <SkeletonRows rows={8} />
         }
-        className="flex min-h-0 flex-1 flex-col gap-2.5"
+        className={cn("flex min-h-0 flex-1 flex-col gap-2.5", switching && "opacity-50")}
       >
         {(data) =>
           data.stocks.length === 0 || !weighted ? (
@@ -96,7 +111,7 @@ export function MoversPanel({ indexName, view, onView, selected, onSelect, compa
           ) : (
             <>
               {effective === "treemap" ? (
-                <Treemap stocks={data.stocks} theme={theme} selected={selected} onSelect={onSelect} />
+                <Treemap stocks={data.stocks} theme={theme} heatCap={heatCapFor(period)} selected={selected} onSelect={onSelect} />
               ) : (
                 <LeadersLaggards movers={data} onSelect={onSelect} showSectors={!compact} />
               )}

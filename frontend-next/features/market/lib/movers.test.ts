@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { rankMovers, sectorTotals, topSector } from "@/features/market/lib/movers";
+import { heatCapFor, parseMoversPeriod, rankMovers, sectorTotals, topSector } from "@/features/market/lib/movers";
 import type { MoverStock } from "@/features/market/types";
 
 function stock(symbol: string, points: number | null): MoverStock {
@@ -31,5 +31,17 @@ describe("sectors", () => {
   });
   it("orders sector totals by size of contribution", () => {
     expect(sectorTotals(sectors).map((s) => s.sector)).toEqual(["Banks", "IT", "Auto"]);
+  });
+});
+
+describe("movers period", () => {
+  it("parses the URL value and defaults to 1D", () => {
+    expect(parseMoversPeriod("1M")).toBe("1M");
+    expect(parseMoversPeriod("5Y")).toBe("1D");
+    expect(parseMoversPeriod(null)).toBe("1D");
+  });
+  it("widens the colour scale for longer periods", () => {
+    expect(heatCapFor("1D")).toBeLessThan(heatCapFor("1W"));
+    expect(heatCapFor("1M")).toBeLessThan(heatCapFor("1Y"));
   });
 });

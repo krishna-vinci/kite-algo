@@ -1,4 +1,4 @@
-import type { Candle, CandleInterval } from "@/features/market/types";
+import type { Candle, CandleInterval, ChartRange } from "@/features/market/types";
 
 const IST_OFFSET_S = 19_800;
 
@@ -49,37 +49,55 @@ export function previousDay(daily: Candle[], now: Date): PreviousDay | null {
   return null;
 }
 
-/** About how many bars make a comfortable first view for each interval. */
-export const VISIBLE_BARS: Record<CandleInterval, number> = {
+/** About how many bars make a comfortable first view for each range. */
+export const VISIBLE_BARS: Record<ChartRange, number> = {
   "1m": 375,
   "5m": 150,
   "15m": 100,
   "1h": 80,
   "1D": 180,
+  "1M": 30,
+  "1Y": 260,
 };
 
-export const INTERVALS_DEFAULT: CandleInterval = "5m";
+export const INTERVALS_DEFAULT: ChartRange = "5m";
 
-export const INTERVALS: CandleInterval[] = ["1m", "5m", "15m", "1h", "1D"];
+export const INTERVALS: ChartRange[] = ["1m", "5m", "15m", "1h", "1D", "1M", "1Y"];
 
-export function nextInterval(current: CandleInterval): CandleInterval {
+export function nextInterval(current: ChartRange): ChartRange {
   return INTERVALS[(INTERVALS.indexOf(current) + 1) % INTERVALS.length];
 }
 
-export function parseInterval(value: string | null | undefined): CandleInterval {
-  return INTERVALS.find((interval) => interval === value) ?? INTERVALS_DEFAULT;
+export function parseInterval(value: string | null | undefined): ChartRange {
+  return INTERVALS.find((range) => range === value) ?? INTERVALS_DEFAULT;
 }
 
-const LONG_NAMES: Record<CandleInterval, string> = {
+/** 1m to 1h are intraday; 1D, 1M and 1Y are daily candles. */
+export function isIntraday(range: ChartRange): boolean {
+  return range !== "1D" && range !== "1M" && range !== "1Y";
+}
+
+/** The `/api/market/candles` call for a chart range: 1M and 1Y are daily candles over a date window. */
+export function rangeRequest(range: ChartRange, now: Date): { interval: CandleInterval; from?: string } {
+  if (range === "1M" || range === "1Y") {
+    const days = range === "1M" ? 31 : 366;
+    return { interval: "1D", from: istDay(new Date(now.getTime() - days * 86_400_000)) };
+  }
+  return { interval: range };
+}
+
+const LONG_NAMES: Record<ChartRange, string> = {
   "1m": "1 minute",
   "5m": "5 minute",
   "15m": "15 minute",
   "1h": "1 hour",
   "1D": "daily",
+  "1M": "daily, last month",
+  "1Y": "daily, last year",
 };
 
-export function intervalName(interval: CandleInterval): string {
-  return LONG_NAMES[interval];
+export function intervalName(range: ChartRange): string {
+  return LONG_NAMES[range];
 }
 
 /** Axis label in IST for a chart time (already shifted +5:30): HH:mm for a time tick, "11 Dec" for a day tick. */

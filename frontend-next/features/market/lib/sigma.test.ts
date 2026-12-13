@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  DEFAULT_WINDOWS,
   buildBell,
   dailySigma,
   fatTailText,
@@ -45,6 +46,9 @@ describe("sigma levels", () => {
     expect(one.levels["1sd"].upper).toBeCloseTo(24800 * Math.exp(0.0045), 4);
     expect(windowLevels(vol(), 5)!.sigma).toBeCloseTo(0.0045 * Math.sqrt(5), 8);
     expect(windowLevels(vol(), 22)).toBeNull();
+    const year = vol({ windows: [...vol().windows, { window: 252, fixed: { method: "m", sigma: 0.07, levels: levels(24800, 0.07) }, recent: { method: "m", sigma: null, levels: null } }] });
+    expect(windowLevels(year, 252)!.sigma).toBe(0.07);
+    expect(DEFAULT_WINDOWS).toContain(252);
   });
 });
 
