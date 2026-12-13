@@ -64,6 +64,21 @@ class FakeKite:
             raise MarketSourceUnavailable("kite", "down")
         return {s: self._row(s, **self.stocks[s]) for s in symbols if s in self.stocks}
 
+    async def option_quotes(self, underlying: str, expiry: Any, spot: float, window: int = 15) -> dict[str, Any]:
+        self.calls.append(f"option_quotes:{underlying}:{window}")
+
+        def leg(ltp: float, oi: float) -> dict[str, Any]:
+            return {"tsym": "X", "ltp": ltp, "oi": oi}
+
+        return {
+            "atm_strike": 22500,
+            "chain": [
+                {"strike": 22400, "ce": leg(180.0, 1000), "pe": leg(40.0, 3000)},
+                {"strike": 22500, "ce": leg(110.0, 2000), "pe": leg(90.0, 2500)},
+                {"strike": 22600, "ce": leg(50.0, 4000), "pe": leg(160.0, 500)},
+            ],
+        }
+
     async def history(self, symbol: str, interval: str, start: datetime, end: datetime) -> list[dict[str, Any]]:
         self.calls.append(f"history:{symbol}:{interval}")
         if self.fail:

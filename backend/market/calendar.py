@@ -1,7 +1,7 @@
 """Economic calendar from biquote, normalised."""
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from backend.market.cache import Fetched
@@ -9,8 +9,8 @@ from backend.market.deps import MarketDeps
 from backend.market.envelope import MarketInputError, MarketResult
 
 TTL_SECONDS = 15 * 60
-MAX_RANGE_DAYS = 62
-IMPORTANCE = ("high", "medium", "low")
+MAX_RANGE_DAYS = 90
+IMPORTANCE = ("high", "medium", "low", "none")
 
 
 def normalize_event(raw: dict[str, Any]) -> dict[str, Any]:
@@ -56,13 +56,15 @@ def _csv(raw: str | None, allowed: tuple[str, ...] | None, upper: bool) -> list[
 
 async def get_calendar(
     deps: MarketDeps,
-    start: str,
-    end: str,
+    start: str | None = None,
+    end: str | None = None,
     countries: str | None = "IN,US",
     importance: str | None = "high,medium",
 ) -> MarketResult:
+    today = datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
     try:
-        from_d, to_d = date.fromisoformat(start), date.fromisoformat(end)
+        from_d = date.fromisoformat(start) if start else today - timedelta(days=1)
+        to_d = date.fromisoformat(end) if end else today + timedelta(days=7)
     except ValueError as exc:
         raise MarketInputError("from and to must be YYYY-MM-DD dates") from exc
     if from_d > to_d:
@@ -75,8 +77,7 @@ async def get_calendar(
     params = {"from": from_d.isoformat(), "to": to_d.isoformat()}
     if country_list:
         params["countries"] = ",".join(country_list)
-    if importance_list:
-        params["importance"] = ",".join(importance_list)
+    # biquote rejects a multi-value importance filter: fetch all and filter locally.
 
     async def fetch() -> Fetched:
         events = [normalize_event(item) for item in await deps.biquote.events(params)]
@@ -87,6 +88,6 @@ async def get_calendar(
         events.sort(key=lambda e: (e["time"] or "", e["name"] or ""))
         return Fetched(events)
 
-    key = f"calendar:{params['from']}:{params['to']}:{params.get('countries', '')}:{params.get('importance', '')}"
+    key = f"calendar:{params['from']}:{params['to']}:{params.get('countries', '')}:{','.join(importance_list)}"
     result = await deps.cache.get_or_fetch(key, TTL_SECONDS, fetch, source="biquote")
     return MarketResult(result.data, "biquote", result.as_of, result.stale, result.warnings)

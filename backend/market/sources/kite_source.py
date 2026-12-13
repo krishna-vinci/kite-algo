@@ -228,6 +228,41 @@ class KiteSource:
                 self._baselines.apply(key, out[symbol])
         return out
 
+    async def option_quotes(
+        self, underlying: str, expiry: Any, spot: float, window: int = 15
+    ) -> dict[str, Any]:
+        """Last price and OI for the strikes within ``window`` of ATM, in one batched quote.
+
+        Strikes and NFO/BFO trading symbols come from the instrument catalog, so this works
+        when the live option session has no prices (market closed).
+        """
+        from backend.broker_api.instruments.instruments_repository import options_exchange_for  # noqa: PLC0415
+
+        repo = self._repo()
+        strikes = await asyncio.to_thread(repo.get_distinct_strikes, underlying, expiry)
+        picked = repo.window_strikes(strikes, spot, window)
+        if not picked:
+            raise MarketSourceUnavailable("kite", f"no option strikes in the catalog for {underlying}")
+        atm = repo.nearest_strike(strikes, spot)
+        instruments = await asyncio.to_thread(repo.get_option_instruments_for_strikes, underlying, expiry, picked)
+        exchange = options_exchange_for(underlying)
+        raw = await self.quote([f"{exchange}:{i['tradingsymbol']}" for i in instruments])
+        legs: dict[tuple[float, str], dict[str, Any]] = {}
+        for inst in instruments:
+            quote = raw.get(f"{exchange}:{inst['tradingsymbol']}")
+            if quote is None:
+                continue
+            legs[(float(inst["strike"]), str(inst["option_type"]).upper())] = {
+                "tsym": inst["tradingsymbol"],
+                "ltp": _num(quote.get("last_price")),
+                "oi": _num(quote.get("oi")),
+            }
+        rows = [
+            {"strike": strike, "ce": legs.get((strike, "CE")), "pe": legs.get((strike, "PE"))}
+            for strike in sorted(picked)
+        ]
+        return {"atm_strike": atm, "chain": rows}
+
     async def resolve_token(self, symbol: str) -> int:
         key = normalize_symbol(symbol)
         row = await asyncio.to_thread(self._repo().resolve_market_symbol, key)

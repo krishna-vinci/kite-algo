@@ -193,3 +193,40 @@ def test_oi_change_is_measured_from_the_first_oi_seen_today(deps) -> None:
     assert by[(22600.0, "CE")]["oi_change"] == 500 and by[(22400.0, "PE")]["oi_change"] == -1000
     assert by[(22500.0, "CE")]["oi_change"] == 0
     assert second.data["oi_change_basis"] == "since_first_seen_today"
+
+
+def test_closed_market_snapshot_uses_one_batched_quote_of_last_traded_prices(deps, fake_kite) -> None:
+    import asyncio
+
+    import backend.market.options_snapshot as snap
+    from tests.market.conftest import FakeOptionsManager
+
+    manager = FakeOptionsManager()
+    for row in manager.snapshot["per_expiry"][manager.expiry]["rows"]:  # session has no prices off-hours
+        row["ce"] = row["pe"] = None
+    manager.snapshot["spot_ltp"] = None
+    manager.snapshot["per_expiry"][manager.expiry]["atm_strike"] = None
+
+    async def provider(_request, _underlying):
+        return manager
+
+    async def closed() -> bool:
+        return False
+
+    deps.options_manager, deps.is_market_open = provider, closed
+    fake_kite.index["NIFTY 50"]["ltp"] = 22510.0
+    result = asyncio.run(snap.get_options_snapshot(deps, None, "NIFTY"))
+    data = result.data
+    assert "Market closed: last traded prices" in result.warnings
+    assert not any("ATM option prices unavailable" in w for w in result.warnings)
+    assert data["spot"] == 22510.0 and data["atm_strike"] == 22500 and data["straddle"] == pytest.approx(200.0)
+    assert data["expected_move_pct"] == pytest.approx(200.0 / 22510.0 * 100)
+    assert data["pcr"] == pytest.approx(round(6000 / 7000, 2)) and data["max_pain"] == 22500
+    assert [x["strike"] for x in data["oi_buildup"] if x["type"] == "PE"][0] == 22400.0  # highest PE OI
+    assert fake_kite.calls.count("option_quotes:NIFTY:15") == 1
+    asyncio.run(snap.get_options_snapshot(deps, None, "NIFTY"))  # served from the 10 minute cache
+    assert fake_kite.calls.count("option_quotes:NIFTY:15") == 1
+
+
+def test_calendar_route_without_dates_returns_200(client) -> None:
+    assert client.get("/api/market/calendar").status_code == 200

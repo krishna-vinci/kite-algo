@@ -158,3 +158,33 @@ def test_prev_close_is_remembered_for_the_trading_day() -> None:
     row = {"ltp": 10.0, "prev_close": None, "open": None}
     kite._baselines.apply("NSE:A", row)
     assert row["prev_close"] == 9.0 and row["change"] == pytest.approx(1.0)
+
+
+def test_option_quotes_batch_catalog_strikes_into_one_kite_quote() -> None:
+    class Catalog(FakeInstruments):
+        def get_distinct_strikes(self, underlying, expiry):
+            return [22400.0, 22450.0, 22500.0, 22550.0, 22600.0]
+
+        def window_strikes(self, strikes, atm, k):
+            return strikes[1:4]
+
+        def nearest_strike(self, strikes, ref):
+            return 22500.0
+
+        def get_option_instruments_for_strikes(self, underlying, expiry, strikes):
+            return [
+                {"tradingsymbol": f"NIFTY{int(k)}{t}", "strike": k, "option_type": t}
+                for k in strikes for t in ("CE", "PE")
+            ]
+
+    client = CountingClient()
+
+    async def factory():
+        return client
+
+    kite = KiteSource(client_factory=factory, instruments=Catalog(), batcher=QuoteBatcher(0.05))
+    out = asyncio.run(kite.option_quotes("NIFTY", datetime(2026, 12, 17).date(), 22510.0, 15))
+    assert len(client.calls) == 1 and len(client.calls[0][1]) == 6
+    assert all(k.startswith("NFO:NIFTY") for k in client.calls[0][1])
+    assert out["atm_strike"] == 22500.0 and [r["strike"] for r in out["chain"]] == [22450.0, 22500.0, 22550.0]
+    assert out["chain"][0]["ce"]["ltp"] == 10.0

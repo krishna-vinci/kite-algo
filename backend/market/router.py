@@ -133,8 +133,8 @@ def _register(target: APIRouter) -> None:
 
     @target.get("/calendar")
     async def market_calendar(
-        from_: str = Query(..., alias="from", max_length=10),
-        to: str = Query(..., max_length=10),
+        from_: str | None = Query(None, alias="from", max_length=10),
+        to: str | None = Query(None, max_length=10),
         countries: str | None = Query("IN,US", max_length=120),
         importance: str | None = Query("high,medium", max_length=40),
         deps: MarketDeps = Depends(get_market_deps),

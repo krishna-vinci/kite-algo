@@ -13,6 +13,7 @@ from fastapi import HTTPException
 from backend.market.candles import IST
 from backend.market.cache import Fetched
 from backend.market.deps import MarketDeps
+from backend.market.market_hours import live_ttl
 from backend.market.envelope import MarketInputError, MarketResult, MarketSourceUnavailable
 from backend.options.market.analytics import compute_bounded_max_pain, compute_put_call_ratio
 
@@ -25,6 +26,32 @@ def _oi(leg: dict[str, Any] | None) -> float | None:
     if not leg or leg.get("oi") is None:
         return None
     return float(leg["oi"])
+
+
+#: Index whose quote gives the spot when the option session has no prices.
+UNDERLYING_INDEX = {"NIFTY": "NIFTY 50", "BANKNIFTY": "NIFTY BANK"}
+FALLBACK_WINDOW = 15
+CLOSED_WARNING = "Market closed: last traded prices"
+
+
+def has_prices(rows: list[dict[str, Any]]) -> bool:
+    return any(
+        (row.get(leg) or {}).get("ltp") is not None for row in rows for leg in ("ce", "pe")
+    )
+
+
+async def closed_market_chain(deps: MarketDeps, underlying: str, chain: dict[str, Any]) -> dict[str, Any]:
+    """Chain view rebuilt from one batched Kite quote of the strikes around ATM."""
+    from backend.market import indices
+
+    index = await indices.get_indices(deps, [UNDERLYING_INDEX[underlying]])
+    spot = index.data[0]["ltp"] if index.data else None
+    if spot is None:
+        raise MarketSourceUnavailable("kite", f"no index quote for {underlying}")
+    quoted = await deps.kite.option_quotes(
+        underlying, date.fromisoformat(chain["expiry"]), float(spot), FALLBACK_WINDOW
+    )
+    return {**chain, "spot_ltp": spot, "atm_strike": quoted["atm_strike"], "chain": quoted["chain"]}
 
 
 def baseline_name(strike: float, option_type: str) -> str:
@@ -122,15 +149,20 @@ async def get_options_snapshot(
                 raise MarketInputError("invalid expiry for this underlying") from exc
             raise MarketSourceUnavailable("kite", "option chain unavailable") from exc
         now = datetime.now(IST)
+        closed = not has_prices(chain.get("chain") or [])
+        if closed:
+            chain = await closed_market_chain(deps, underlying, chain)
         baseline, existed = await deps.cache.merge_baseline(
             f"oibase:{underlying}:{chain['expiry']}:{now.date().isoformat()}",
             current_oi(chain.get("chain") or []),
             int((datetime.combine(now.date() + timedelta(days=1), time.min, IST) - now).total_seconds()) + 3600,
         )
         data, warnings = build_snapshot(chain, now.date(), baseline, existed)
+        if closed:
+            warnings.append(CLOSED_WARNING)
         return Fetched(data, warnings)
 
     result = await deps.cache.get_or_fetch(
-        f"options:{underlying}:{expiry or 'nearest'}", TTL_SECONDS, fetch, source="kite"
+        f"options:{underlying}:{expiry or 'nearest'}", await live_ttl(deps, TTL_SECONDS), fetch, source="kite"
     )
     return MarketResult(result.data, "derived", result.as_of, result.stale, result.warnings)

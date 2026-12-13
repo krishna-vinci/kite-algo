@@ -42,7 +42,7 @@ def test_get_calendar_filters_and_passes_query(deps, fake_biquote) -> None:
     ]
     result = asyncio.run(get_calendar(deps, "2026-12-12", "2026-12-18"))
     assert [e["id"] for e in result.data] == ["e1", "a:2"]  # low importance and JP dropped, sorted by time
-    assert fake_biquote.params[0] == {"from": "2026-12-12", "to": "2026-12-18", "countries": "IN,US", "importance": "high,medium"}
+    assert fake_biquote.params[0] == {"from": "2026-12-12", "to": "2026-12-18", "countries": "IN,US"}  # no importance: biquote rejects lists
     assert result.source == "biquote"
 
 
@@ -50,9 +50,22 @@ def test_calendar_validates_input_and_reports_outage(deps, fake_biquote) -> None
     with pytest.raises(MarketInputError):
         asyncio.run(get_calendar(deps, "2026-12-20", "2026-12-12"))
     with pytest.raises(MarketInputError):
-        asyncio.run(get_calendar(deps, "2026-01-01", "2026-12-12"))
+        asyncio.run(get_calendar(deps, "2026-09-01", "2026-12-12"))  # 102 days > 90
     with pytest.raises(MarketInputError):
         asyncio.run(get_calendar(deps, "2026-12-12", "2026-12-13", importance="urgent"))
     fake_biquote.fail = True
     with pytest.raises(MarketSourceUnavailable):
         asyncio.run(get_calendar(deps, "2026-12-12", "2026-12-13"))
+
+
+def test_default_range_is_yesterday_to_a_week_ahead_in_ist(deps, fake_biquote) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    today = datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
+    asyncio.run(get_calendar(deps, None, None))
+    params = fake_biquote.params[0]
+    assert params["from"] == (today - timedelta(days=1)).isoformat()
+    assert params["to"] == (today + timedelta(days=7)).isoformat()
+    assert "importance" not in params
+    asyncio.run(get_calendar(deps, "2026-09-01", "2026-11-30"))  # exactly 90 days is allowed
+

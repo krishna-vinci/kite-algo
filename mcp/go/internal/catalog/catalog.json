@@ -3416,7 +3416,7 @@
       "scope": "run"
     },
     {
-      "description": "Economic calendar events (biquote) normalised; missing values stay null, time is date-only when not exact.",
+      "description": "Economic calendar events (biquote) normalised; defaults to yesterday through the next 7 days. Missing values stay null, time is date-only when not exact.",
       "effect": "read",
       "group": "market_data",
       "idempotent": true,
@@ -3430,7 +3430,7 @@
             "type": "string"
           },
           "from": {
-            "description": "YYYY-MM-DD",
+            "description": "YYYY-MM-DD, default yesterday (IST)",
             "maxLength": 10,
             "title": "From",
             "type": "string"
@@ -3443,16 +3443,13 @@
             "type": "string"
           },
           "to": {
-            "description": "YYYY-MM-DD, at most 62 days after from",
+            "description": "YYYY-MM-DD, default today + 7 days, at most 90 days after from",
             "maxLength": 10,
             "title": "To",
             "type": "string"
           }
         },
-        "required": [
-          "from",
-          "to"
-        ],
+        "required": [],
         "title": "MarketCalendarRequest",
         "type": "object"
       },
