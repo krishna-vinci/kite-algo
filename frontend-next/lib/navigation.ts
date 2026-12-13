@@ -7,7 +7,7 @@ export type NavigationItem = {
 };
 
 export const navigation: NavigationItem[] = [
-  { label: "Home", href: "/dashboard", primary: true, group: "trade" },
+  { label: "Market", href: "/dashboard", primary: true, group: "trade" },
   { label: "Strategies", href: "/strategies", primary: true, group: "trade" },
   { label: "Portfolio", href: "/portfolio", primary: true, group: "trade" },
   { label: "Alerts", href: "/alerts", primary: true, group: "trade" },

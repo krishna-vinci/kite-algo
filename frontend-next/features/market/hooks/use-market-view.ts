@@ -1,0 +1,47 @@
+"use client";
+
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { useCallback, useMemo } from "react";
+
+import { INTERVALS_DEFAULT, parseInterval } from "@/features/market/lib/candles";
+import { DEFAULT_INDEX, parseIndexKey } from "@/features/market/lib/indices";
+import type { SigmaMode } from "@/features/market/lib/sigma";
+import type { CandleInterval, IndexKey } from "@/features/market/types";
+
+export type MarketView = { index: IndexKey; interval: CandleInterval; sigma: SigmaMode };
+
+/** Page state that a link or an agent can open: `?index=BANKNIFTY&interval=15m&sigma=iv`. Defaults stay out of the URL. */
+export function useMarketView() {
+  const router = useRouter();
+  const pathname = usePathname();
+  const params = useSearchParams();
+  const paramText = params.toString();
+
+  const view = useMemo<MarketView>(() => {
+    const search = new URLSearchParams(paramText);
+    return {
+      index: parseIndexKey(search.get("index")),
+      interval: parseInterval(search.get("interval")),
+      sigma: search.get("sigma") === "iv" ? "iv" : "hist",
+    };
+  }, [paramText]);
+
+  const update = useCallback(
+    (patch: Partial<MarketView>) => {
+      const next = { ...view, ...patch };
+      const search = new URLSearchParams(paramText);
+      const set = (key: string, value: string, isDefault: boolean) => {
+        if (isDefault) search.delete(key);
+        else search.set(key, value);
+      };
+      set("index", next.index, next.index === DEFAULT_INDEX);
+      set("interval", next.interval, next.interval === INTERVALS_DEFAULT);
+      set("sigma", next.sigma, next.sigma === "hist");
+      const text = search.toString();
+      router.replace(text ? `${pathname}?${text}` : pathname, { scroll: false });
+    },
+    [paramText, pathname, router, view],
+  );
+
+  return { view, update };
+}

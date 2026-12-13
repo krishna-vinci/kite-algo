@@ -3,12 +3,12 @@
 import Link from "next/link";
 import { useEffect, useState } from "react";
 
-import { useMarketwatchQuotes } from "@/features/trading/hooks/use-marketwatch-quotes";
+import { ThemeToggle } from "@/components/theme-toggle";
+import { IndexStrip } from "@/features/market/components/index-strip";
+import { MarketStatus } from "@/features/market/components/market-status";
 import { usePlatformStatus } from "@/features/platform/hooks/use-platform-queries";
-import { useSafetyReadiness } from "@/features/platform/hooks/use-safety-queries";
+import { killSwitchRunning, useKillSwitchProgress, useSafetyReadiness } from "@/features/platform/hooks/use-safety-queries";
 import { marketClosed, readinessChecks } from "@/features/platform/lib/readiness";
-import type { MarketQuote } from "@/features/trading/types";
-import { gainClass, signedPercent } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
 const LANES: Record<string, string> = {
@@ -17,18 +17,6 @@ const LANES: Record<string, string> = {
   futures: "futures",
   options: "options",
 };
-
-function Quote({ quote }: Readonly<{ quote: MarketQuote }>) {
-  return (
-    <span className="whitespace-nowrap">
-      <span className="text-muted-foreground">{quote.symbol === "BANKNIFTY" ? "Bank Nifty" : "Nifty"}</span>{" "}
-      <span className="font-medium">
-        {quote.lastPrice?.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-      </span>{" "}
-      <span className={gainClass(quote.changePercent)}>{signedPercent(quote.changePercent)}</span>
-    </span>
-  );
-}
 
 function IstClock() {
   const [time, setTime] = useState("");
@@ -48,7 +36,7 @@ function IstClock() {
     const timer = window.setInterval(tick, 5_000);
     return () => window.clearInterval(timer);
   }, []);
-  return <span className="hidden min-w-16 text-right text-muted-foreground sm:inline">{time}</span>;
+  return <span className="hidden min-w-16 text-right text-muted-foreground 2xl:inline">{time}</span>;
 }
 
 /** One answer to "can strategies trade right now?", linked to the reasons. */
@@ -65,17 +53,24 @@ function TradingState() {
       {status.data ? (
         <span
           className={cn(
-            "hidden rounded-sm border px-1.5 py-px text-xs font-medium whitespace-nowrap sm:inline",
-            lanes.length > 0 ? "border-live-border bg-live-soft text-live" : "text-muted-foreground",
+            "rounded-sm border px-1.5 py-px text-xs font-medium whitespace-nowrap",
+            lanes.length > 0
+              ? "inline border-live-border bg-live-soft text-live"
+              : "hidden text-muted-foreground 2xl:inline",
           )}
+          title={lanes.length > 0 ? `Real money: ${lanes.map((lane) => LANES[lane] ?? lane).join(", ")}` : undefined}
         >
-          {lanes.length > 0
-            ? `Real money: ${lanes.map((lane) => LANES[lane] ?? lane).join(", ")}`
-            : "Real money is off"}
+          {lanes.length > 0 ? (
+            <>
+              Real money<span className="hidden 2xl:inline">: {lanes.map((lane) => LANES[lane] ?? lane).join(", ")}</span>
+            </>
+          ) : (
+            "Real money is off"
+          )}
         </span>
       ) : null}
       <Link
-        href="/dashboard#checks"
+        href="/safety"
         className="flex items-center gap-2 font-medium whitespace-nowrap hover:underline hover:underline-offset-4"
       >
         <span
@@ -99,35 +94,37 @@ function TradingState() {
   );
 }
 
+/** Read-only: whether the kill switch has been used and is still flattening. */
+function KillSwitchState() {
+  const kill = useKillSwitchProgress(false);
+  if (kill.isError || (kill.isLoading && !kill.data)) return null;
+  const running = killSwitchRunning(kill.data);
+  return (
+    <Link
+      href="/safety"
+      className="hidden items-center gap-1.5 rounded-md border px-2 py-0.5 text-[13px] whitespace-nowrap xl:flex"
+    >
+      <span aria-hidden className={cn("size-[7px] rounded-full", running ? "bg-loss" : "bg-gain")} />
+      {running ? "Kill switch running" : "Kill switch off"}
+    </Link>
+  );
+}
+
 export function TopBar() {
-  const { quotes } = useMarketwatchQuotes();
   const readiness = useSafetyReadiness();
   const closed = marketClosed(readiness.data);
 
   return (
-    <header className="sticky top-0 z-30 flex h-12 items-center justify-between gap-4 border-b bg-background px-4 lg:px-8">
-      <div className="flex min-w-0 items-center gap-5 overflow-hidden">
-        {quotes
-          .filter((quote) => quote.lastPrice != null)
-          .map((quote, index) => (
-            <span key={quote.symbol} className={index > 0 ? "hidden md:inline" : undefined}>
-              <Quote quote={quote} />
-            </span>
-          ))}
-        {closed == null ? null : (
-          <span
-            className={cn(
-              "whitespace-nowrap text-muted-foreground",
-              quotes.some((quote) => quote.lastPrice != null) && "hidden md:inline",
-            )}
-          >
-            {closed ? "Market closed" : "Market open"}
-          </span>
-        )}
-      </div>
-      <div className="flex shrink-0 items-center gap-4">
+    <header className="sticky top-0 z-30 flex h-12 items-center justify-between gap-4 border-b bg-background px-4 lg:px-5">
+      <IndexStrip />
+      <div className="flex shrink-0 items-center gap-3 lg:gap-4">
+        <span className="hidden 2xl:block">
+          <MarketStatus holiday={closed} />
+        </span>
+        <KillSwitchState />
         <TradingState />
         <IstClock />
+        <ThemeToggle />
       </div>
     </header>
   );

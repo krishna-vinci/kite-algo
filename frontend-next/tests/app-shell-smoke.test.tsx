@@ -15,12 +15,13 @@ vi.mock("@/lib/platform/api", () => ({
     live: { enabled: true, lanes_open: ["cnc"] },
   }),
   fetchTradingReadiness: vi.fn().mockResolvedValue({ entry_open: false, checks: {} }),
+  fetchKillSwitch: vi.fn().mockResolvedValue(null),
+}));
+vi.mock("@/features/market/api", () => ({
+  fetchIndices: vi.fn().mockResolvedValue({ data: [], as_of: "2026-12-14T04:00:00Z", source: "kite", stale: false, warnings: [] }),
 }));
 vi.mock("@/lib/hosted-strategies/api", () => ({
   fetchPendingApprovals: vi.fn().mockResolvedValue({ count: 2, items: [] }),
-}));
-vi.mock("@/features/trading/hooks/use-marketwatch-quotes", () => ({
-  useMarketwatchQuotes: () => ({ connected: false, quotes: [] }),
 }));
 
 function renderShell(activeHref: string) {
@@ -40,7 +41,7 @@ describe("AppShell", () => {
       expect(within(desktop).getByRole("link", { name: new RegExp(`^${item.label}`) })).toHaveAttribute("href", item.href);
     }
     expect(within(desktop).getByRole("link", { name: /^Strategies/ })).toHaveAttribute("aria-current", "page");
-    expect(within(desktop).getByRole("link", { name: "Home" })).not.toHaveAttribute("aria-current");
+    expect(within(desktop).getByRole("link", { name: "Market" })).not.toHaveAttribute("aria-current");
     expect((await screen.findAllByLabelText("2 approvals waiting")).length).toBeGreaterThan(0);
   });
 
@@ -53,6 +54,8 @@ describe("AppShell", () => {
   it("says when buying is blocked and what trades with real money", async () => {
     renderShell("/dashboard");
     expect(await screen.findByText("Buying is blocked")).toBeInTheDocument();
-    expect(await screen.findByText("Real money: delivery")).toBeInTheDocument();
+    expect(
+      await screen.findByText((_, element) => element?.tagName === "SPAN" && element.textContent === "Real money: delivery"),
+    ).toBeInTheDocument();
   });
 });
