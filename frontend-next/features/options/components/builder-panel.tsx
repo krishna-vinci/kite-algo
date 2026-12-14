@@ -22,7 +22,7 @@ import { detectStructure, metaOf, structureList } from "@/features/options/lib/s
 import { marginView, popPercent, rewardRisk } from "@/features/options/lib/summary";
 import { buildParams, tileParams, tradeProblem } from "@/features/options/lib/trade";
 import { useHostedOptions } from "@/features/strategies/hooks/use-hosted-strategies-queries";
-import { hostedErrorMessage } from "@/features/strategies/lib/format";
+import { previewErrorMessage } from "@/features/options/lib/preview-error";
 import { inMarketHours } from "@/lib/owner/market";
 import { ownerKeys } from "@/lib/owner/queries";
 import { rupees } from "@/lib/format";
@@ -164,7 +164,7 @@ export function BuilderPanel({ legs, setLegs, underlying, pageExpiry, expiries, 
       setConfirming(false);
       setSent(null);
     } catch (error) {
-      setFillError(hostedErrorMessage(error));
+      setFillError(previewErrorMessage(error));
     } finally {
       setFilling(null);
     }
@@ -203,7 +203,7 @@ export function BuilderPanel({ legs, setLegs, underlying, pageExpiry, expiries, 
       void queryClient.invalidateQueries({ queryKey: ownerKeys.strategies });
       void queryClient.invalidateQueries({ queryKey: ["strategies"] });
     } catch (error) {
-      setFailure(hostedErrorMessage(error));
+      setFailure(previewErrorMessage(error));
     } finally {
       setBusy(false);
       setConfirming(false);
@@ -259,6 +259,11 @@ export function BuilderPanel({ legs, setLegs, underlying, pageExpiry, expiries, 
           </p>
         ) : null}
         <LegsEditor legs={priced} onChange={changeLegs} expiries={expiries} strikesFor={strikesFor} missing={missing} />
+        {preview.isError ? (
+          <p role="alert" className="text-xs text-loss">
+            {previewErrorMessage(preview.error)}
+          </p>
+        ) : null}
         {priced.length > 0 ? (
           <>
             <SummaryRow

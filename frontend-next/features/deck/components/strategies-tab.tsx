@@ -34,11 +34,26 @@ function awayText(row: RuleRow): string {
 function RuleLine({ row }: Readonly<{ row: RuleRow }>) {
   if (row.trailing) {
     const t = row.trailing;
+    if (t.active === false) {
+      return (
+        <span className="whitespace-nowrap">
+          Trailing: <span className="text-muted-foreground">not started{t.startAt != null ? `, starts at ${rupees(t.startAt)} profit` : ""}</span>
+        </span>
+      );
+    }
+    if (t.stopNow != null) {
+      return (
+        <span className="whitespace-nowrap">
+          Trailing: stop {rupees(t.stopNow)}
+          {t.best != null ? <span className="text-muted-foreground"> (best {rupees(t.best)})</span> : null}
+        </span>
+      );
+    }
+    // The server has not said where the stop is: show the rule as set.
     return (
       <span className="whitespace-nowrap">
-        Trailing {t.startAt != null ? `from ${rupees(t.startAt)}` : ""}
+        Trailing{t.startAt != null ? ` from ${rupees(t.startAt)}` : ""}
         {t.trailBy != null ? `, by ${rupees(t.trailBy)}` : ""}
-        <span className="text-muted-foreground">{t.active === false ? " (not started)" : t.stopNow != null ? `, stop now ${rupees(t.stopNow)}` : ""}</span>
       </span>
     );
   }

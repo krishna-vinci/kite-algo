@@ -758,11 +758,22 @@ export type ProtectionRule = {
   action: string;
   /** From the run view, when the server sends them: how far the live value is from the rule, in its own unit. */
   distance_now?: number | null;
-  /** Trailing stop (role `trailing_stop`): where trailing starts, how far it trails, and where the stop is now. */
+  /** Trailing stop (role `trailing_stop`): where trailing starts and how far it trails. */
   activate_at?: number | null;
   trail_by?: number | null;
-  current_stop?: number | null;
+  /** Its live state, when the server puts it on the rule rather than on the run (see `OptionRunTrailing`). */
   activated?: boolean | null;
+  best?: number | null;
+  stop_now?: number | null;
+  generation?: number | null;
+};
+
+/** The trailing stop's live state on an option run: started or not, the best profit seen, and where the stop sits now. */
+export type OptionRunTrailing = {
+  activated?: boolean | null;
+  best?: number | null;
+  stop_now?: number | null;
+  generation?: number | null;
 };
 
 /** What `OptionRunFrozen.protection_policy` holds for a ready-made run. */
@@ -808,6 +819,8 @@ export type OptionRunDetail = {
   refusals: OptionRunRefusal[];
   greeks: OptionRunGreeks;
   pnl: OptionRunPnl;
+  /** Present once the server tracks a trailing stop for the run. */
+  trailing?: OptionRunTrailing | null;
 };
 
 /** One bounded, risk-reducing close action the repair would submit. */

@@ -108,6 +108,7 @@ export function TradePanel(p: Props) {
         )}
       </div>
       {real && p.confirming ? <RealMoneyConfirm legs={p.legs} maxLoss={p.maxLoss} busy={p.busy} onBack={p.onBack} onConfirm={p.onConfirm} /> : null}
+      <p className="text-xs text-muted-foreground">One trade, closes by its exit rules.</p>
       {p.problem ? <p className="text-xs text-muted-foreground">{p.problem}</p> : null}
       {p.failure ? (
         <p role="alert" className="text-xs text-loss">

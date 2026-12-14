@@ -187,9 +187,10 @@ describe("exit rules", () => {
 });
 
 describe("summary figures", () => {
-  it("reads the profit chance as a percent either way", () => {
+  it("reads the profit chance as a percent from the server's fraction", () => {
     expect(popPercent(0.62)).toBeCloseTo(62);
-    expect(popPercent(62)).toBe(62);
+    expect(popPercent(0.9895)).toBeCloseTo(98.95);
+    expect(popPercent(1)).toBe(100);
     expect(popPercent(null)).toBeNull();
   });
   it("works out reward to risk, and margin against what is available", () => {

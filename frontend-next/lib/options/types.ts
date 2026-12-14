@@ -216,7 +216,8 @@ export type ReadyMadePreview = {
   warnings: string[];
   risk_policy: Record<string, unknown>;
   family?: StrategyFamily;
-  bias?: "bullish" | "bearish" | "neutral" | null;
+  /** "bullish", "bearish", "neutral", or "long_volatility". */
+  bias?: string | null;
   /** What the server would use for each exit when the owner sets none. */
   defaults?: ExitRules;
   margin?: { required_inr: number; available_inr: number | null; source: string } | null;

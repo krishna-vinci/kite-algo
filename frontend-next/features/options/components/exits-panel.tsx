@@ -16,7 +16,8 @@ export function distanceText(rule: PreviewRule | undefined): string {
   if (d < 0) return "passed";
   if (rule?.unit === "inr") return `${rupees(d, 0)} away`;
   if (rule?.unit === "pct") return `${num(d, 1)}% away`;
-  return `${num(d, 0)} pts away`;
+  // Premium distances are small numbers of points: keep a decimal below 10.
+  return `${num(d, Math.abs(d) < 10 ? 1 : 0)} pts away`;
 }
 
 type Props = Readonly<{

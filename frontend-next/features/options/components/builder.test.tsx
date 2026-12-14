@@ -10,6 +10,9 @@ import { readyMadeRedirect } from "@/features/options/lib/redirect";
 import type { PayoffLeg } from "@/features/options/lib/payoff";
 import { fetchOptionChain, previewReadyMade } from "@/lib/options/api";
 import type { OptionChain, ReadyMadePreview } from "@/lib/options/types";
+import { ApiClientError } from "@/lib/api/client";
+import { distanceText } from "@/features/options/components/exits-panel";
+import { previewErrorMessage } from "@/features/options/lib/preview-error";
 import { renderWithQueryClient } from "@/tests/render-with-query-client";
 
 vi.mock("@/lib/options/api", () => ({
@@ -209,6 +212,42 @@ describe("strategy builder", () => {
     }
     await waitFor(() => expect(trade).toBeDisabled());
     expect(screen.getByText("Real money starts with exactly 1 lot.")).toBeInTheDocument();
+  });
+});
+
+describe("preview errors", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(fetchOptionChain).mockResolvedValue(CHAIN);
+  });
+
+  it("turns the server's refusals and validation lists into one sentence", () => {
+    expect(previewErrorMessage(new ApiClientError(422, { detail: { code: "READY_MADE_EXIT_INVALID", message: "The lower index exit must be below the current index." } }))).toBe(
+      "The lower index exit must be below the current index.",
+    );
+    expect(
+      previewErrorMessage(new ApiClientError(422, { detail: [{ type: "value_error", loc: ["body", "exits"], msg: "Value error, Give premium_stop in points or percent, not both." }] })),
+    ).toBe("Give premium_stop in points or percent, not both.");
+    expect(previewErrorMessage(new ApiClientError(422, { detail: [{ msg: "Input should be 'plan' or 'intuition'" }] }))).toBe("Input should be 'plan' or 'intuition'");
+    expect(previewErrorMessage(new Error("boom"))).toBe("boom");
+  });
+
+  it("shows a refused preview under the legs and says the trade is one-shot", async () => {
+    const user = userEvent.setup();
+    vi.mocked(previewReadyMade).mockResolvedValueOnce(PREVIEW);
+    vi.mocked(previewReadyMade).mockRejectedValue(new ApiClientError(422, { detail: { code: "READY_MADE_EXIT_INVALID", message: "The lower index exit must be below the current index." } }));
+    await fillCondor(user);
+    expect(await screen.findByText("One trade, closes by its exit rules.")).toBeInTheDocument();
+    // Editing an exit asks the server again, and its refusal is shown where the owner is looking.
+    await user.clear(await screen.findByLabelText("MTM stop (₹)"));
+    await user.type(screen.getByLabelText("MTM stop (₹)"), "4500");
+    expect(await screen.findByText("The lower index exit must be below the current index.")).toBeInTheDocument();
+  });
+
+  it("keeps a decimal on small distances", () => {
+    expect(distanceText({ key: "k", label: "l", threshold: 1, unit: "pts", distance_now: 1.6 })).toBe("1.6 pts away");
+    expect(distanceText({ key: "k", label: "l", threshold: 1, unit: "pts", distance_now: 38 })).toBe("38 pts away");
+    expect(distanceText({ key: "k", label: "l", threshold: 1, unit: "index", distance_now: -2 })).toBe("passed");
   });
 });
 

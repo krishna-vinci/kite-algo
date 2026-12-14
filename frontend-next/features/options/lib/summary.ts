@@ -1,9 +1,9 @@
 import type { StrategyFamily } from "@/lib/options/types";
 
-/** Profit chance as a percent, whether the server sends 0.62 or 62. */
+/** Profit chance as a percent. The server sends a fraction from 0 to 1. */
 export function popPercent(pop: number | null | undefined): number | null {
   if (pop == null || !Number.isFinite(pop)) return null;
-  return pop <= 1 ? pop * 100 : pop;
+  return pop * 100;
 }
 
 /** How much is made for each rupee risked; null when either side has no limit or nothing is at risk. */

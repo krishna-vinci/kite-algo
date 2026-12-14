@@ -55,7 +55,7 @@ describe("every rule of a run, with its distance", () => {
     rule({ key: "neutral-combined-target", metric: "combined_premium_change_pct", role: "profit_target", operator: "lte", threshold: -50, distance_now: -3 }),
     rule({ key: "neutral-mtm-stop", threshold: -4000 }),
     rule({ key: "neutral-mtm-target", role: "profit_target", operator: "gte", threshold: 2500 }),
-    rule({ key: "trail", role: "trailing_stop", metric: "strategy_mtm", threshold: 0, activate_at: 1500, trail_by: 800, current_stop: 700, activated: true }),
+    rule({ key: "trail", role: "trailing_stop", metric: "strategy_mtm", threshold: 0, activate_at: 1500, trail_by: 800 }),
   ];
 
   it("reads index levels against the index price, MTM rules against the P&L, and uses the server's own distance when given", () => {
@@ -69,12 +69,32 @@ describe("every rule of a run, with its distance", () => {
     expect(by["neutral-mtm-target"]).toMatchObject({ label: "Target", threshold: 2500, away: 1560 });
   });
 
-  it("carries the trailing stop's start, distance and where its stop is now", () => {
-    const row = ruleRows(detail(neutral, 940), { indexLtp: 25900 }).find((r) => r.key === "trail")!;
+  it("reads the trailing stop's state from the run when the server sends it there", () => {
+    const run = { ...detail(neutral, 940), trailing: { activated: true, best: 1500, stop_now: 700, generation: 3 } } as OptionRunDetail;
+    const row = ruleRows(run, { indexLtp: 25900 }).find((r) => r.key === "trail")!;
     expect(row.label).toBe("Trailing");
-    expect(row.trailing).toEqual({ startAt: 1500, trailBy: 800, stopNow: 700, active: true });
+    expect(row.trailing).toEqual({ startAt: 1500, trailBy: 800, best: 1500, stopNow: 700, active: true });
+  });
+
+  it("reads it from the rule when that is where it is, and leaves it unknown otherwise", () => {
+    const onRule = ruleRows(detail([rule({ key: "t", role: "trailing_stop", activate_at: 1500, trail_by: 800, activated: false })], 0), { indexLtp: null })[0];
+    expect(onRule.trailing).toEqual({ startAt: 1500, trailBy: 800, best: null, stopNow: null, active: false });
     const plain = ruleRows(detail([rule({ key: "t", role: "trailing_stop", activate_at: 1500, trail_by: 800 })], 0), { indexLtp: null })[0];
-    expect(plain.trailing).toEqual({ startAt: 1500, trailBy: 800, stopNow: null, active: null });
+    expect(plain.trailing).toEqual({ startAt: 1500, trailBy: 800, best: null, stopNow: null, active: null });
+  });
+
+  it("measures a premium rule against the run's own combined premium", () => {
+    // Entered at a credit of 4 points: now 6. The stop is 8 (gte): 2 points away. The target is 2 (lte): 4 points away.
+    const run = detail([
+      rule({ key: "neutral-combined-stop", metric: "combined_premium", operator: "gte", threshold: 8 }),
+      rule({ key: "neutral-combined-target", metric: "combined_premium", role: "profit_target", operator: "lte", threshold: 2 }),
+    ], 100);
+    (run.pnl as { premium: number | null }).premium = 6;
+    const rows = Object.fromEntries(ruleRows(run, { indexLtp: null }).map((r) => [r.key, r]));
+    expect(rows["neutral-combined-stop"].away).toBe(2);
+    expect(rows["neutral-combined-target"].away).toBe(4);
+    (run.pnl as { premium: number | null }).premium = 9;
+    expect(ruleRows(run, { indexLtp: null })[0].away).toBe(-1);
   });
 
   it("leaves a distance empty when the live value is unknown", () => {

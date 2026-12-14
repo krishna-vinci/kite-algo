@@ -55,8 +55,8 @@ export type RuleRow = {
   unit: "inr" | "pts" | "pct" | "index";
   /** How far the live value is from it in that unit (negative once past); null when it cannot be read. */
   away: number | null;
-  /** Trailing stop only: where it starts, how far it trails, where the stop is now. */
-  trailing?: { startAt: number | null; trailBy: number | null; stopNow: number | null; active: boolean | null };
+  /** Trailing stop only: where it starts, how far it trails, the best profit seen, and where the stop is now. */
+  trailing?: { startAt: number | null; trailBy: number | null; best: number | null; stopNow: number | null; active: boolean | null };
 };
 
 function labelOf(rule: ProtectionRule): { label: string; unit: RuleRow["unit"] } {
@@ -76,6 +76,8 @@ function labelOf(rule: ProtectionRule): { label: string; unit: RuleRow["unit"] }
  */
 export function ruleRows(detail: OptionRunDetail, ctx: { indexLtp: number | null }): RuleRow[] {
   const mtm = isNumber(detail.pnl?.mtm) ? detail.pnl.mtm : null;
+  // The run's own combined premium, on the rules' sign convention (shorts count positive).
+  const premium = isNumber(detail.pnl?.premium) ? detail.pnl.premium : null;
   return rules(detail)
     .filter((rule) => isNumber(rule.threshold) || rule.role === "trailing_stop")
     .map((rule) => {
@@ -83,14 +85,18 @@ export function ruleRows(detail: OptionRunDetail, ctx: { indexLtp: number | null
       let away: number | null = null;
       if (isNumber(rule.distance_now)) away = rule.distance_now;
       else if (rule.metric === "strategy_mtm" && mtm != null) away = rule.operator === "lte" ? mtm - rule.threshold : rule.threshold - mtm;
+      else if (rule.metric === "combined_premium" && premium != null) away = rule.operator === "gte" ? rule.threshold - premium : premium - rule.threshold;
       else if (rule.metric === "index_ltp" && ctx.indexLtp != null) away = rule.operator === "lte" ? ctx.indexLtp - rule.threshold : rule.threshold - ctx.indexLtp;
       const row: RuleRow = { key: rule.key, label, threshold: unit === "inr" && rule.role === "hard_stop" ? Math.abs(rule.threshold) : rule.threshold, unit, away };
       if (rule.role === "trailing_stop") {
+        // The live state comes on the run when the server sends it there, otherwise on the rule.
+        const state = detail.trailing ?? rule;
         row.trailing = {
           startAt: isNumber(rule.activate_at) ? rule.activate_at : null,
           trailBy: isNumber(rule.trail_by) ? rule.trail_by : null,
-          stopNow: isNumber(rule.current_stop) ? rule.current_stop : null,
-          active: typeof rule.activated === "boolean" ? rule.activated : null,
+          best: isNumber(state.best) ? state.best : null,
+          stopNow: isNumber(state.stop_now) ? state.stop_now : null,
+          active: typeof state.activated === "boolean" ? state.activated : null,
         };
       }
       return row;
