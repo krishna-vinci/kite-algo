@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 
 import { ThemeToggle } from "@/components/theme-toggle";
+import { LiveBadge } from "@/features/live/live-badge";
 import { IndexStrip } from "@/features/market/components/index-strip";
 import { MarketStatus } from "@/features/market/components/market-status";
 import { usePlatformStatus } from "@/features/platform/hooks/use-platform-queries";
@@ -36,7 +37,7 @@ function IstClock() {
     const timer = window.setInterval(tick, 5_000);
     return () => window.clearInterval(timer);
   }, []);
-  return <span className="hidden min-w-16 text-right text-muted-foreground 2xl:inline">{time}</span>;
+  return <span className="hidden min-w-16 text-right text-muted-foreground min-[2000px]:inline">{time}</span>;
 }
 
 /** One answer to "can strategies trade right now?", linked to the reasons. */
@@ -120,6 +121,7 @@ export function TopBar() {
     <header className="sticky top-0 z-30 flex h-12 items-center justify-between gap-4 border-b bg-background px-4 lg:px-5">
       <IndexStrip />
       <div className="flex shrink-0 items-center gap-3 lg:gap-4">
+        <LiveBadge holiday={closed} />
         <span className="hidden 2xl:block">
           <MarketStatus holiday={closed} />
         </span>

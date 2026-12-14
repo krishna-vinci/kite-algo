@@ -19,10 +19,13 @@ import {
   useOptionSession,
   useStartOptionSession,
 } from "@/features/options/hooks/use-options-queries";
+import { useInstrumentLimit } from "@/features/live/hooks";
+import { pageBudget } from "@/features/live/keys";
 import { useBoxHeight } from "@/features/options/hooks/use-box-height";
 import { useOptionsView } from "@/features/options/hooks/use-options-view";
 import { MAX_WINDOW, WINDOWS, atmIvOf, atmStrikeOf, fitWindow, straddleOf, type ColumnSet } from "@/features/options/lib/chain-model";
 import type { OptionSide, PayoffLeg } from "@/features/options/lib/payoff";
+import { applyPick } from "@/features/options/lib/legs";
 import { asResult } from "@/features/options/lib/view-result";
 import type { OptionUnderlying } from "@/lib/options/types";
 
@@ -42,10 +45,6 @@ export function firstUsefulExpiry(expiries: string[], now: Date): string {
 let legCounter = 0;
 const nextLegId = () => `leg-${Date.now()}-${(legCounter += 1)}`;
 
-function typing(target: EventTarget | null): boolean {
-  return target instanceof HTMLElement && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName));
-}
-
 /** The Options page: header figures, the chain, open interest, the smile and a local trade builder. */
 export function OptionsChainPage() {
   const { view, update } = useOptionsView();
@@ -53,13 +52,13 @@ export function OptionsChainPage() {
   const phone = layout === "phone";
   const now = useNow(30_000);
   const { underlying } = view;
+  const limit = useInstrumentLimit();
   const [columnRef, columnHeight] = useBoxHeight<HTMLDivElement>();
   // Without a window in the URL, show as many strikes as fit the screen (at least 10). A phone scrolls the page.
   const strikeWindow = Math.min(MAX_WINDOW, view.windowSet || phone ? view.window : fitWindow(columnHeight));
   // The OI chart keeps its own size unless the owner chose a window.
   const oiWindow = view.windowSet || phone ? strikeWindow : Math.min(strikeWindow, 10);
 
-  const [sellMode, setSellMode] = useState(false);
   const [legState, setLegState] = useState<{ key: string; legs: PayoffLeg[] }>({ key: "", legs: [] });
 
   const sessionQuery = useOptionSession(underlying);
@@ -97,7 +96,7 @@ export function OptionsChainPage() {
   function addLeg({ row, side, sell }: PickEvent) {
     const contract = row[side];
     if (!contract || row.strike == null || contract.ltp == null) return;
-    const leg: PayoffLeg = {
+    const pick: PayoffLeg = {
       id: nextLegId(),
       optionType: side === "ce" ? "CE" : "PE",
       side: (sell ? "SELL" : "BUY") as OptionSide,
@@ -111,23 +110,12 @@ export function OptionsChainPage() {
       vega: contract.vega,
       iv: contract.iv != null && contract.iv_source !== "expiry_fallback" ? contract.iv : null,
     };
-    setLegState((current) => ({ key: legsKey, legs: [...(current.key === legsKey ? current.legs : []), leg] }));
+    setLegState((current) => ({ key: legsKey, legs: applyPick(current.key === legsKey ? current.legs : [], pick) }));
   }
   const changeLeg = (id: string, patch: Partial<PayoffLeg>) =>
     setLegState((current) => ({ key: legsKey, legs: current.legs.map((leg) => (leg.id === id ? { ...leg, ...patch } : leg)) }));
   const removeLeg = (id: string) => setLegState((current) => ({ key: legsKey, legs: current.legs.filter((leg) => leg.id !== id) }));
   const clearLegs = () => setLegState({ key: legsKey, legs: [] });
-
-  // S flips whether a plain click buys or sells.
-  useEffect(() => {
-    function onKeyDown(event: KeyboardEvent) {
-      if (event.key.toLowerCase() !== "s" || event.ctrlKey || event.metaKey || event.altKey || event.repeat || event.defaultPrevented) return;
-      if (typing(event.target)) return;
-      setSellMode((on) => !on);
-    }
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
 
   const loading = chainQuery.isLoading || sessionQuery.isLoading || expiriesQuery.isLoading || (expiry == null && !sessionQuery.isError);
   const chainResult = { ...asResult(chainQuery, { asOf: chain?.updated_at, stale: chain?.stale, warnings: chain?.warnings }), isLoading: loading };
@@ -156,15 +144,6 @@ export function OptionsChainPage() {
               ))}
             </select>
           </label>
-          <Segmented
-            label="A click adds"
-            value={sellMode ? "sell" : "buy"}
-            onChange={(value) => setSellMode(value === "sell")}
-            options={[
-              { value: "buy", label: "Buy" },
-              { value: "sell", label: "Sell", hint: "S" },
-            ]}
-          />
         </>
       }
     >
@@ -179,8 +158,9 @@ export function OptionsChainPage() {
               atm={chain?.atm_strike ?? null}
               set={view.cols}
               phone={phone}
-              sellMode={sellMode}
               centerKey={`${underlying}:${expiry}:${strikeWindow}`}
+              underlying={underlying}
+              liveContracts={Math.floor(pageBudget(limit) / 2)}
               onPick={addLeg}
             />
           )

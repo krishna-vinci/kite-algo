@@ -6,6 +6,7 @@ import { LeadersLaggards } from "@/features/market/components/leaders-laggards";
 import { Body, Panel, SettingsLink, SkeletonRows, Warnings } from "@/features/market/components/panel";
 import { Segmented } from "@/features/market/components/segmented";
 import { Treemap } from "@/features/market/components/treemap";
+import { useLiveMovers } from "@/features/market/hooks/use-live-movers";
 import { useMovers } from "@/features/market/hooks/use-market-queries";
 import { useThemeName } from "@/features/market/hooks/use-theme-name";
 import { points, shortDate } from "@/features/market/lib/format";
@@ -58,7 +59,9 @@ function Footer({ movers }: Readonly<{ movers: MoversData }>) {
 }
 
 export function MoversPanel({ indexName, view, onView, period, onPeriod, selected, onSelect, compact }: MoversPanelProps) {
-  const movers = useMovers(indexName, period);
+  const baseline = useMovers(indexName, period);
+  const liveData = useLiveMovers(baseline.data, period, indexName);
+  const movers = liveData === baseline.data ? baseline : { ...baseline, data: liveData };
   const theme = useThemeName();
   const weighted = useMemo(() => movers.data?.stocks.some((s) => s.weight_pct != null) ?? true, [movers.data]);
   // keepPreviousData shows the old period while the new one loads; dim it so it is not mistaken for the new one.

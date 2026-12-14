@@ -13,6 +13,7 @@ import {
   fetchVolatility,
 } from "@/features/market/api";
 import type { ChartRange, MarketEnvelope, MarketSource, MoversPeriod } from "@/features/market/types";
+import { useLiveOk } from "@/features/live/hooks";
 import { rangeRequest } from "@/features/market/lib/candles";
 import { pollEvery } from "@/lib/owner/market";
 
@@ -66,11 +67,13 @@ const MINUTE = 60_000;
 
 /** 5 s while the market is open, a minute otherwise. */
 export function useIndices(symbols: string[]) {
+  const live = useLiveOk();
   return toResult(
     useQuery({
       queryKey: marketKeys.indices(symbols),
       queryFn: ({ signal }) => fetchIndices(symbols, signal),
-      refetchInterval: pollEvery(5_000, MINUTE),
+      // Ticks carry the price while they flow; REST then only refreshes the previous close and the day's range.
+      refetchInterval: live ? 30_000 : pollEvery(5_000, MINUTE),
       staleTime: 2_000,
       placeholderData: keepPreviousData,
     }),
@@ -80,11 +83,12 @@ export function useIndices(symbols: string[]) {
 /** Candles on demand; the last bar refreshes every 5 s on intraday intervals while the market is open. */
 export function useCandles(symbol: string, range: ChartRange) {
   const intraday = range !== "1D" && range !== "1M" && range !== "1Y";
+  const live = useLiveOk();
   return toResult(
     useQuery({
       queryKey: marketKeys.candles(symbol, range),
       queryFn: ({ signal }) => fetchCandles({ symbol, ...rangeRequest(range, new Date()) }, signal),
-      refetchInterval: intraday ? pollEvery(5_000, 5 * MINUTE) : 5 * MINUTE,
+      refetchInterval: intraday ? (live ? MINUTE : pollEvery(5_000, 5 * MINUTE)) : 5 * MINUTE,
       staleTime: 2_000,
     }),
   );
@@ -92,11 +96,13 @@ export function useCandles(symbol: string, range: ChartRange) {
 
 /** Today's moves poll every 5 s while the market is open; longer periods change slowly, so every minute. */
 export function useMovers(index: string, period: MoversPeriod = "1D") {
+  const live = useLiveOk();
   return toResult(
     useQuery({
       queryKey: marketKeys.movers(index, period),
       queryFn: ({ signal }) => fetchMovers(index, period, signal),
-      refetchInterval: period === "1D" ? pollEvery(5_000, MINUTE) : MINUTE,
+      // The baseline (weights, previous closes) refreshes every minute while ticks move the tiles in between.
+      refetchInterval: period === "1D" && !live ? pollEvery(5_000, MINUTE) : MINUTE,
       placeholderData: keepPreviousData,
       staleTime: 2_000,
     }),

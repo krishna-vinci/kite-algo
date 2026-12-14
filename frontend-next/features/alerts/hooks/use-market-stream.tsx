@@ -59,13 +59,21 @@ const StreamContext = createContext<AlertsMarketStream | null>(null);
 
 export function AlertsMarketStreamProvider({
   scope,
+  stream: injected,
   children,
 }: {
   scope: string | null;
+  /** For tests: a stream built over a fake socket. */
+  stream?: AlertsMarketStream;
   children: ReactNode;
 }) {
-  const stream = useMemo(() => streamFor(scope), [scope]);
+  const stream = useMemo(() => injected ?? streamFor(scope), [injected, scope]);
   return <StreamContext.Provider value={stream}>{children}</StreamContext.Provider>;
+}
+
+/** The stream when a provider is above, otherwise null: pages that can run without live prices use this. */
+export function useOptionalMarketStream(): AlertsMarketStream | null {
+  return useContext(StreamContext);
 }
 
 function useStream(): AlertsMarketStream {

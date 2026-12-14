@@ -1,6 +1,7 @@
 "use client";
 
 import { AppShell } from "@/components/app-shell";
+import { AlertsMarketStreamProvider } from "@/features/alerts/hooks/use-market-stream";
 import { fetchTradingRuntimeStatus } from "@/features/trading/api";
 import { navigation } from "@/lib/navigation";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
@@ -47,5 +48,12 @@ function AppLayoutContent({ children }: Readonly<{ children: ReactNode }>) {
     };
   }, [pathname, router, searchParams]);
 
-  return <AppShell navigation={navigation} activeHref={pathname || "/dashboard"}>{children}</AppShell>;
+  // One live-price socket for the whole signed-in app: the index strip, chart, movers and chain share it.
+  return (
+    <AlertsMarketStreamProvider scope={null}>
+      <AppShell navigation={navigation} activeHref={pathname || "/dashboard"}>
+        {children}
+      </AppShell>
+    </AlertsMarketStreamProvider>
+  );
 }

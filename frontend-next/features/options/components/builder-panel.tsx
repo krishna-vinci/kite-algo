@@ -92,7 +92,7 @@ export function BuilderPanel({ legs, onChange, onRemove, onClear, spot, atmIv, e
     >
       {legs.length === 0 ? (
         <p className="text-[13px] text-muted-foreground">
-          Pick strikes from the chain to try a trade without placing it. Click a price to buy, Shift-click (or press S first) to sell.
+          Pick strikes from the chain to try a trade without placing it. Hover a price and press B to buy or S to sell; pressing again adds or removes a lot.
         </p>
       ) : (
         <div className={cn("grid min-h-0 gap-x-5 gap-y-3", split && "grid-cols-2")}>

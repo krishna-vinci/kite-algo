@@ -3,7 +3,9 @@
 import { X } from "lucide-react";
 import { useMemo, useState } from "react";
 
-import { CandleChart, type ChartLine } from "@/features/market/components/candle-chart";
+import type { ChartLine } from "@/features/market/components/candle-chart";
+import { LiveCandleChart } from "@/features/market/components/live-candle-chart";
+import { indexKey, stockKey } from "@/features/live/keys";
 import { Panel, Warnings } from "@/features/market/components/panel";
 import { Segmented } from "@/features/market/components/segmented";
 import { useCandles, useIndices, useVolatility } from "@/features/market/hooks/use-market-queries";
@@ -160,7 +162,9 @@ export function ChartPanel({ index, interval, focusSymbol, onIndex, onInterval, 
       ) : bars.length === 0 ? (
         <p className="text-[13px] text-muted-foreground">No candles for {title} on this interval.</p>
       ) : (
-        <CandleChart
+        <LiveCandleChart
+          liveKey={focusSymbol ? stockKey(focusSymbol) : indexKey(option.name)}
+          range={interval}
           bars={bars}
           lines={lines}
           theme={theme}

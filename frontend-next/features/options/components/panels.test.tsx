@@ -88,7 +88,7 @@ describe("IV smile panel", () => {
 });
 
 describe("chain table", () => {
-  const base = { rows: CHAIN.chain, spot: 25921.8, atm: 25900, phone: false, sellMode: false, centerKey: "k", onPick: vi.fn() };
+  const base = { rows: CHAIN.chain, spot: 25921.8, atm: 25900, phone: false, centerKey: "k", underlying: "NIFTY", liveContracts: 0, onPick: vi.fn() };
 
   it("puts calls left, strike centre, puts right, with the price next to the strike", () => {
     renderWithQueryClient(<ChainTable {...base} set="basic" />);
@@ -113,22 +113,47 @@ describe("chain table", () => {
     const grew = screen.getAllByText("+90,000").length + screen.getAllByText("+50,000").length;
     expect(grew).toBeGreaterThan(0);
     expect(screen.getByText("−20,000")).toHaveClass("text-loss");
-    const price = screen.getAllByRole("button", { name: /Add bought 25,900 call at 130\.00/ })[0];
+    const price = screen.getAllByRole("cell", { name: /25,900 call at 130\.00/ })[0];
     expect(price).toHaveAttribute("title", expect.stringContaining("Bid 99.90 x 75 · Ask 100.40 x 150"));
   });
 
-  it("buys on a click and sells on Shift-click, and the other way round in sell mode", async () => {
+  it("adds a leg only from the B and S buttons, not from clicking the price", async () => {
     const onPick = vi.fn();
     const user = (await import("@testing-library/user-event")).default.setup();
-    const { rerender } = renderWithQueryClient(<ChainTable {...base} set="basic" onPick={onPick} />);
-    const button = screen.getByRole("button", { name: /Add bought 25,900 call/ });
-    await user.click(button);
+    renderWithQueryClient(<ChainTable {...base} set="basic" onPick={onPick} />);
+    const cell = screen.getAllByRole("cell", { name: /25,900 call at 130\.00/ })[0];
+    await user.click(cell);
+    expect(onPick).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Buy 25,900 call at 130.00" }));
     expect(onPick).toHaveBeenLastCalledWith(expect.objectContaining({ side: "ce", sell: false }));
-    await user.keyboard("{Shift>}");
-    await user.click(button);
-    await user.keyboard("{/Shift}");
+    await user.click(screen.getByRole("button", { name: "Sell 25,900 put at 110.00" }));
+    expect(onPick).toHaveBeenLastCalledWith(expect.objectContaining({ side: "pe", sell: true }));
+    expect(onPick).toHaveBeenCalledTimes(2);
+  });
+
+  it("takes B and S from the keyboard on a focused price", async () => {
+    const onPick = vi.fn();
+    const user = (await import("@testing-library/user-event")).default.setup();
+    renderWithQueryClient(<ChainTable {...base} set="basic" onPick={onPick} />);
+    const cell = screen.getAllByRole("cell", { name: /25,900 call at 130\.00/ })[0];
+    cell.focus();
+    await user.keyboard("b");
+    expect(onPick).toHaveBeenLastCalledWith(expect.objectContaining({ side: "ce", sell: false }));
+    await user.keyboard("S");
     expect(onPick).toHaveBeenLastCalledWith(expect.objectContaining({ side: "ce", sell: true }));
-    expect(rerender).toBeDefined();
+    await user.keyboard("{Control>}b{/Control}");
+    expect(onPick).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows the buttons for a tapped price on a touch screen", async () => {
+    const { fireEvent } = await import("@testing-library/react");
+    renderWithQueryClient(<ChainTable {...base} set="basic" />);
+    const cell = screen.getAllByRole("cell", { name: /26,000 put at 170\.00/ })[0];
+    const buttons = within(cell).getByRole("button", { name: /Buy 26,000 put/ }).parentElement as HTMLElement;
+    expect(buttons).toHaveClass("hidden");
+    fireEvent.pointerDown(cell, { pointerType: "touch" });
+    expect(buttons).toHaveClass("inline-flex");
+    expect(buttons).not.toHaveClass("hidden");
   });
 
   it("explains OI change in its column header, and labels the spot line in the strike column only", () => {

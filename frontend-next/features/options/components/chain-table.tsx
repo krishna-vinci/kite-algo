@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import {
   atmStrikeOf,
@@ -13,6 +13,9 @@ import {
   type Side,
 } from "@/features/options/lib/chain-model";
 import { arrowPercent, moveClass, num, oiCompact, price, signedOi, whole } from "@/features/market/lib/format";
+import { useLiveQuote } from "@/features/live/hooks";
+import { optionKey } from "@/features/live/keys";
+import { contractKey } from "@/features/options/lib/legs";
 import type { OptionChainRow, OptionContractView } from "@/lib/options/types";
 import { cn } from "@/lib/utils";
 
@@ -28,6 +31,16 @@ const LABELS: Record<ColumnKey, string> = {
   vega: "Vega",
 };
 
+/** Row indexes around the nearest strike that stream live prices: `count` rows, a little more of them above it. */
+export function liveRowRange(rows: OptionChainRow[], atm: number | null, count: number): Set<number> {
+  if (count <= 0 || atm == null) return new Set();
+  const center = rows.findIndex((row) => row.strike != null && Math.abs(row.strike - atm) < 1e-6);
+  if (center < 0) return new Set();
+  const below = Math.floor((count - 1) / 2);
+  const start = Math.max(0, center - below);
+  return new Set(Array.from({ length: Math.min(count, rows.length - start) }, (_, i) => start + i));
+}
+
 /** Hover text for the columns that need it. */
 const HEADER_TIPS: Partial<Record<ColumnKey, string>> = {
   oi_change: "Open interest change since first seen today",
@@ -41,10 +54,12 @@ type ChainTableProps = Readonly<{
   atm: number | null;
   set: ColumnSet;
   phone: boolean;
-  /** When on, a plain click sells and Shift-click buys. */
-  sellMode: boolean;
   /** Changes when the underlying, expiry or window changes: the table re-centres on the nearest strike. */
   centerKey: string;
+  /** The underlying, to name each contract for the live stream. */
+  underlying: string;
+  /** How many contracts per side may stream (what is left of the server's cap). */
+  liveContracts: number;
   onPick: (event: PickEvent) => void;
 }>;
 
@@ -64,12 +79,10 @@ function ivText(contract: OptionContractView | null): string {
   return `${(contract.iv * 100).toFixed(1)}%`;
 }
 
-function tooltip(contract: OptionContractView, sellMode: boolean): string {
-  const quote =
-    contract.bid != null || contract.ask != null
-      ? `Bid ${contract.bid != null ? price(contract.bid) : "–"}${contract.bid_qty != null ? ` x ${whole(contract.bid_qty)}` : ""} · Ask ${contract.ask != null ? price(contract.ask) : "–"}${contract.ask_qty != null ? ` x ${whole(contract.ask_qty)}` : ""}. `
-      : "";
-  return `${quote}${sellMode ? "Click to sell, Shift-click to buy" : "Click to buy, Shift-click to sell"}`;
+function tooltip(contract: OptionContractView): string {
+  const bid = contract.bid != null ? `${price(contract.bid)}${contract.bid_qty != null ? ` x ${whole(contract.bid_qty)}` : ""}` : "–";
+  const ask = contract.ask != null ? `${price(contract.ask)}${contract.ask_qty != null ? ` x ${whole(contract.ask_qty)}` : ""}` : "–";
+  return contract.bid != null || contract.ask != null ? `Bid ${bid} · Ask ${ask}` : "";
 }
 
 function Cell({
@@ -79,7 +92,9 @@ function Cell({
   strike,
   maxOi,
   phone,
-  sellMode,
+  active,
+  liveKey,
+  onTouch,
   onPick,
   itm,
 }: Readonly<{
@@ -89,10 +104,15 @@ function Cell({
   strike: number | null;
   maxOi: number;
   phone: boolean;
-  sellMode: boolean;
+  /** This half of the row is showing its B and S buttons because it was tapped. */
+  active: boolean;
+  /** The contract's live-stream key for rows near the price; the others keep the polled price. */
+  liveKey: string | null;
+  onTouch: () => void;
   onPick: (sell: boolean) => void;
   itm: boolean;
 }>) {
+  const live = useLiveQuote(column === "ltp" ? liveKey : null);
   const base = cn("py-[3px] text-right whitespace-nowrap tabular-nums", phone ? "px-[3px] text-[11px]" : "px-1.5 sm:px-2", itm && "bg-blue-soft");
   if (!contract) return <td className={base} />;
   switch (column) {
@@ -129,21 +149,58 @@ function Cell({
       return <td className={cn(base, "text-muted-foreground")}>{contract.vega == null ? "" : num(contract.vega, 2)}</td>;
     case "ltp": {
       if (contract.ltp == null) return <td className={cn(base, "text-muted-foreground")}>–</td>;
+      const shownPrice = live?.last_price ?? contract.ltp;
+      const shownPct = live?.last_price != null && contract.prev_close ? (live.last_price / contract.prev_close - 1) * 100 : contract.change_pct;
       const name = `${whole(strike)} ${side === "ce" ? "call" : "put"}`;
+      const buttons = "size-[18px] rounded-sm border text-[11px] leading-none font-semibold";
+      const shown = active ? "inline-flex" : "hidden group-focus-within/ltp:inline-flex group-hover/ltp:inline-flex";
+      // The cell itself does nothing; its B and S buttons add a leg. Keyboard: focus the cell and press B or S.
       return (
-        <td className={cn(base, "p-0")}>
-          <button
-            type="button"
-            onClick={(event) => onPick(event.shiftKey ? !sellMode : sellMode)}
-            title={tooltip(contract, sellMode)}
-            aria-label={`${sellMode ? "Add sold" : "Add bought"} ${name} at ${price(contract.ltp)} to the builder`}
-            className={cn("flex w-full items-baseline justify-end gap-1.5 py-[3px] text-right font-medium tabular-nums hover:bg-secondary focus-visible:bg-secondary", phone ? "px-[3px]" : "px-1.5 sm:px-2")}
-          >
-            {price(contract.ltp)}
-            {!phone && contract.change_pct != null ? (
-              <span className={cn("w-[52px] text-[11px] font-normal", moveClass(contract.change_pct))}>{arrowPercent(contract.change_pct, 1)}</span>
+        <td
+          tabIndex={0}
+          title={tooltip(contract) || undefined}
+          aria-label={`${name} at ${price(contract.ltp)}. Press B to buy, S to sell`}
+          onPointerDown={(event) => event.pointerType === "touch" && onTouch()}
+          onKeyDown={(event) => {
+            if (event.ctrlKey || event.metaKey || event.altKey) return;
+            const key = event.key.toLowerCase();
+            if (key === "b" || key === "s") {
+              event.preventDefault();
+              onPick(key === "s");
+            }
+          }}
+          className={cn(base, "group/ltp relative p-0 outline-offset-[-2px] hover:bg-secondary focus-visible:bg-secondary")}
+        >
+          <span className={cn("flex w-full items-baseline justify-end gap-1.5 py-[3px] font-medium", phone ? "px-[3px]" : "px-1.5 sm:px-2")}>
+            {price(shownPrice)}
+            {!phone && shownPct != null ? (
+              <span className={cn("w-[52px] text-[11px] font-normal", moveClass(shownPct))}>{arrowPercent(shownPct, 1)}</span>
             ) : null}
-          </button>
+          </span>
+          <span
+            className={cn(
+              "absolute top-1/2 z-[6] -translate-y-1/2 items-center gap-0.5",
+              "right-0.5",
+              shown,
+            )}
+          >
+            <button
+              type="button"
+              onClick={() => onPick(false)}
+              aria-label={`Buy ${name} at ${price(contract.ltp)}`}
+              className={cn(buttons, "border-gain/60 bg-background text-gain hover:bg-gain hover:text-background")}
+            >
+              B
+            </button>
+            <button
+              type="button"
+              onClick={() => onPick(true)}
+              aria-label={`Sell ${name} at ${price(contract.ltp)}`}
+              className={cn(buttons, "border-loss/60 bg-background text-loss hover:bg-loss hover:text-background")}
+            >
+              S
+            </button>
+          </span>
         </td>
       );
     }
@@ -151,9 +208,11 @@ function Cell({
 }
 
 /** Calls left, strike in the middle, puts right. The nearest strike is highlighted and the spot line sits between two strikes. */
-export function ChainTable({ rows, spot, atm: namedAtm, set, phone, sellMode, centerKey, onPick }: ChainTableProps) {
+export function ChainTable({ rows, spot, atm: namedAtm, set, phone, centerKey, underlying, liveContracts, onPick }: ChainTableProps) {
+  const [touched, setTouched] = useState<string | null>(null);
   const atm = atmStrikeOf(rows, spot, namedAtm);
   const maxOi = maxOpenInterest(rows);
+  const liveRows = liveRowRange(rows, atm, liveContracts);
   const lineAfter = spotLineAfter(rows.map((row) => row.strike), spot);
   const calls = columnsFor(set, "ce", phone);
   const puts = columnsFor(set, "pe", phone);
@@ -217,7 +276,9 @@ export function ChainTable({ rows, spot, atm: namedAtm, set, phone, sellMode, ce
                       strike={row.strike}
                       maxOi={maxOi}
                       phone={phone}
-                      sellMode={sellMode}
+                      liveKey={liveRows.has(index) && row.ce?.tsym ? optionKey(underlying, row.ce.tsym) : null}
+                      active={touched === contractKey(row.strike, "ce")}
+                      onTouch={() => setTouched((current) => (current === contractKey(row.strike, "ce") ? null : contractKey(row.strike, "ce")))}
                       itm={!isAtm && inTheMoney("ce", row.strike, spot)}
                       onPick={(sell) => onPick({ row, side: "ce", sell })}
                     />
@@ -235,7 +296,9 @@ export function ChainTable({ rows, spot, atm: namedAtm, set, phone, sellMode, ce
                       strike={row.strike}
                       maxOi={maxOi}
                       phone={phone}
-                      sellMode={sellMode}
+                      liveKey={liveRows.has(index) && row.pe?.tsym ? optionKey(underlying, row.pe.tsym) : null}
+                      active={touched === contractKey(row.strike, "pe")}
+                      onTouch={() => setTouched((current) => (current === contractKey(row.strike, "pe") ? null : contractKey(row.strike, "pe")))}
                       itm={!isAtm && inTheMoney("pe", row.strike, spot)}
                       onPick={(sell) => onPick({ row, side: "pe", sell })}
                     />

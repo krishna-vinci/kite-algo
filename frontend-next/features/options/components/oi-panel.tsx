@@ -35,7 +35,7 @@ export function OiPanel({ underlying, expiry, window, spot, chartHeight = 270, c
               <p className="text-[13px] text-muted-foreground">No open interest for this expiry yet.</p>
             ) : (
               <>
-                <Sized height={chartHeight} initial={{ w: 420, h: chartHeight }}>{({ w, h }) => <OiChart profile={profile} spot={spot ?? profile.spot ?? null} width={w} height={h} />}</Sized>
+                <Sized height={chartHeight} initial={{ w: 420, h: chartHeight }} className="[scrollbar-gutter:stable]">{({ w, h }) => <OiChart profile={profile} spot={spot ?? profile.spot ?? null} width={w} height={h} />}</Sized>
                 <OiSummary profile={profile} />
                 <p className="text-xs text-muted-foreground" title="Open interest change counts from the first sample the app saw today.">
                   Lighter bar: change since first seen today.

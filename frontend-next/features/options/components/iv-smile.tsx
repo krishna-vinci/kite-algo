@@ -25,8 +25,9 @@ export function IvSmileChart({ smiles, width: W = 420, height: H = 170 }: Readon
 
   return (
     <svg width={W} height={H} viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`Implied volatility by strike for ${names}. ${atmIv != null ? `At the money ${atmIv.toFixed(1)} percent.` : ""}`} className="block">
-      {yTicks.map((tick) => (
-        <g key={tick}>
+      {yTicks.map((tick, i) => (
+        // Keyed by position, not value: the values move with every refresh and would remount the labels.
+        <g key={`y${i}`}>
           <line x1={L} x2={W - R} y1={y(tick)} y2={y(tick)} style={{ stroke: "var(--border-soft)" }} />
           <text x={L - 4} y={y(tick) + 3} textAnchor="end" fontSize={9} style={{ fill: "var(--dim)" }}>
             {share(tick, 0)}
@@ -34,7 +35,7 @@ export function IvSmileChart({ smiles, width: W = 420, height: H = 170 }: Readon
         </g>
       ))}
       {xTicks.map((tick, i) => (
-        <text key={tick} x={x(tick)} y={H - 6} textAnchor={i === 0 ? "start" : i === 2 ? "end" : "middle"} fontSize={9} style={{ fill: "var(--dim)" }}>
+        <text key={`x${i}`} x={x(tick)} y={H - 6} textAnchor={i === 0 ? "start" : i === 2 ? "end" : "middle"} fontSize={9} style={{ fill: "var(--dim)" }}>
           {whole(Math.round(tick))}
         </text>
       ))}

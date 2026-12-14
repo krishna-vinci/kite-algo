@@ -70,8 +70,8 @@ export function PayoffSvg({ view, spot, breakevens, width: W = 420, height: H = 
       <path d={line(view.expiry)} fill="none" strokeWidth={1.8} style={{ stroke: "var(--text)" }} />
       {breakevens
         .filter((b) => b >= view.xMin && b <= view.xMax)
-        .map((b) => (
-          <g key={b}>
+        .map((b, i) => (
+          <g key={`be${i}`}>
             <circle cx={x(b)} cy={zero} r={3} style={{ fill: "var(--bg)", stroke: "var(--text)" }} strokeWidth={1.2} />
             <text x={x(b)} y={zero - 6} textAnchor="middle" fontSize={9} style={{ fill: "var(--text)" }}>
               {whole(b)}
@@ -85,7 +85,7 @@ export function PayoffSvg({ view, spot, breakevens, width: W = 420, height: H = 
         {compact(view.yMin)}
       </text>
       {ticks.map((tick, i) => (
-        <text key={tick} x={x(tick)} y={H - 6} textAnchor={i === 0 ? "start" : i === 2 ? "end" : "middle"} fontSize={9} style={{ fill: "var(--dim)" }}>
+        <text key={`t${i}`} x={x(tick)} y={H - 6} textAnchor={i === 0 ? "start" : i === 2 ? "end" : "middle"} fontSize={9} style={{ fill: "var(--dim)" }}>
           {whole(Math.round(tick))}
         </text>
       ))}

@@ -7,6 +7,8 @@ import type { OiProfile } from "@/lib/options/types";
 const TOP = 6;
 const MIN_ROW = 12;
 const MAX_ROW = 22;
+/** A refresh slides the bars to their new length instead of snapping. */
+const BAR_MOTION = "transition-[x,width] duration-300 ease-out motion-reduce:transition-none";
 
 /**
  * Open interest by strike: calls grow to the left, puts to the right. Today's change is a lighter,
@@ -45,10 +47,11 @@ export function OiChart({ profile, spot, width: W = 420, height = 300 }: Readonl
         return (
           <g key={row.strike}>
             {isPain ? <rect x={0} y={y} width={W} height={ROW} style={{ fill: "var(--accent)", fillOpacity: 0.1 }} /> : null}
-            <rect x={MID - 34 - ce} y={y + 2} width={ce} height={ROW - 4} style={{ fill: "var(--blue)", fillOpacity: 0.55 }} />
-            <rect x={MID + 34} y={y + 2} width={pe} height={ROW - 4} style={{ fill: "var(--dim)", fillOpacity: 0.6 }} />
+            <rect className={BAR_MOTION} x={MID - 34 - ce} y={y + 2} width={ce} height={ROW - 4} style={{ fill: "var(--blue)", fillOpacity: 0.55 }} />
+            <rect className={BAR_MOTION} x={MID + 34} y={y + 2} width={pe} height={ROW - 4} style={{ fill: "var(--dim)", fillOpacity: 0.6 }} />
             {ceChange !== 0 ? (
               <rect
+                className={BAR_MOTION}
                 x={MID - 34 - len(ceChange)}
                 y={y + 4.5}
                 width={len(ceChange)}
@@ -58,6 +61,7 @@ export function OiChart({ profile, spot, width: W = 420, height = 300 }: Readonl
             ) : null}
             {peChange !== 0 ? (
               <rect
+                className={BAR_MOTION}
                 x={MID + 34}
                 y={y + 4.5}
                 width={len(peChange)}

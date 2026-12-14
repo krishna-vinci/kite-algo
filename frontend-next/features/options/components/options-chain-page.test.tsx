@@ -69,7 +69,7 @@ describe("OptionsChainPage", () => {
   it("builds a trade from clicks, shows its payoff, and keeps Launch disabled", async () => {
     const user = userEvent.setup();
     renderWithQueryClient(<OptionsChainPage />);
-    await user.click(await screen.findByRole("button", { name: /Add bought 25,900 call at 130\.00/ }));
+    await user.click(await screen.findByRole("button", { name: /^Buy 25,900 call at 130\.00/ }));
     const builder = screen.getByRole("region", { name: "Builder and payoff" });
     expect(within(builder).getByText("Max profit")).toBeInTheDocument();
     expect(within(builder).getByText("Unlimited")).toBeInTheDocument();
@@ -82,15 +82,22 @@ describe("OptionsChainPage", () => {
     expect(screen.queryByText(/margin/i)).not.toBeInTheDocument();
   });
 
-  it("flips a click to a sell with S", async () => {
+  it("nets B and S on the same contract like a position", async () => {
     const user = userEvent.setup();
     renderWithQueryClient(<OptionsChainPage />);
-    await screen.findByRole("button", { name: /Add bought 25,900 call/ });
-    await user.keyboard("s");
-    await user.click(await screen.findByRole("button", { name: /Add sold 25,900 call at 130\.00/ }));
-    const builder = screen.getByRole("region", { name: "Builder and payoff" });
-    expect(within(builder).getByRole("button", { name: /25,900 call: change to bought/ })).toBeInTheDocument();
-    expect(within(builder).getByText("Net credit")).toBeInTheDocument();
+    const buy = await screen.findByRole("button", { name: /^Buy 25,900 call at 130\.00/ });
+    const sell = screen.getByRole("button", { name: /^Sell 25,900 call at 130\.00/ });
+    const builder = () => screen.getByRole("region", { name: "Builder and payoff" });
+    await user.click(buy);
+    await user.click(buy);
+    expect(within(builder()).getByText("2 lots")).toBeInTheDocument();
+    await user.click(sell);
+    expect(within(builder()).getByText("1 lot")).toBeInTheDocument();
+    await user.click(sell);
+    expect(within(builder()).queryByText(/^\d+ lots?$/)).not.toBeInTheDocument();
+    await user.click(sell);
+    expect(within(builder()).getByRole("button", { name: /25,900 call: change to bought/ })).toBeInTheDocument();
+    expect(within(builder()).getByText("Net credit")).toBeInTheDocument();
   });
 
   it("shows a stale chain with its warning and still shows the rows", async () => {

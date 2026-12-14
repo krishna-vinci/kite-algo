@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { barDate, isIntraday, nextInterval, parseInterval, previousDay, rangeRequest, referenceDay, tickLabel, toChartBars } from "@/features/market/lib/candles";
+import { barDate, isIntraday, nextInterval, parseInterval, previousDay, rangeRequest, referenceDay, tickLabel, toChartBars, mergeTickBar } from "@/features/market/lib/candles";
 import type { Candle } from "@/features/market/types";
 
 const bar = (t: string, o: number | null, h: number, l: number, c: number): Candle => ({ t, o, h, l, c, v: 0 });
@@ -61,5 +61,47 @@ describe("candles", () => {
     expect(rangeRequest("1Y", now)).toEqual({ interval: "1D", from: "2025-12-13" });
     expect(isIntraday("15m")).toBe(true);
     expect(isIntraday("1M")).toBe(false);
+  });
+
+  describe("a tick on the forming candle", () => {
+    // 10:02:30 IST on 14 Dec; the 5 minute candle that holds it starts at 10:00.
+    const last = toChartBars([bar("2026-12-14T10:00:00+05:30", 100, 104, 99, 102)])[0];
+    const at = (clock: string) => `2026-12-14T${clock}+05:30`;
+
+    it("moves the close and stretches the high or low", () => {
+      expect(mergeTickBar(last, { price: 106, at: at("10:02:30") }, "5m")).toEqual({ ...last, high: 106, close: 106 });
+      expect(mergeTickBar(last, { price: 97, at: at("10:04:59") }, "5m")).toEqual({ ...last, low: 97, close: 97 });
+      expect(mergeTickBar(last, { price: 101, at: at("10:01:00") }, "5m")).toEqual({ ...last, close: 101 });
+    });
+
+    it("rolls to a new candle on the interval boundary", () => {
+      const next = mergeTickBar(last, { price: 103, at: at("10:05:00") }, "5m")!;
+      expect(next.time - last.time).toBe(300);
+      expect(next).toMatchObject({ open: 103, high: 103, low: 103, close: 103 });
+      expect(mergeTickBar(last, { price: 103, at: at("10:07:10") }, "5m")!.time - last.time).toBe(300);
+      expect(mergeTickBar(last, { price: 103, at: at("10:01:00") }, "1m")!.time - last.time).toBe(60);
+      expect(mergeTickBar(last, { price: 103, at: at("11:16:00") }, "1h")!.time - last.time).toBe(4500); // 11:15 is the hourly boundary
+    });
+
+    it("aligns hourly candles to 09:15", () => {
+      const nine = toChartBars([bar("2026-12-14T09:15:00+05:30", 1, 2, 1, 2)])[0];
+      expect(mergeTickBar(nine, { price: 3, at: at("10:14:00") }, "1h")).toMatchObject({ time: nine.time, close: 3 });
+      expect(mergeTickBar(nine, { price: 3, at: at("10:15:00") }, "1h")!.time - nine.time).toBe(3600);
+    });
+
+    it("ignores ticks that are old, outside the session, or have no price", () => {
+      expect(mergeTickBar(last, { price: 100, at: at("09:58:00") }, "5m")).toBeNull();
+      expect(mergeTickBar(last, { price: 100, at: at("15:31:00") }, "5m")).toBeNull();
+      expect(mergeTickBar(last, { price: 100, at: at("09:00:00") }, "5m")).toBeNull();
+      expect(mergeTickBar(last, { price: null, at: at("10:02:00") }, "5m")).toBeNull();
+      expect(mergeTickBar(last, { price: 100, at: null }, "5m")).toBeNull();
+      expect(mergeTickBar(null, { price: 100, at: at("10:02:00") }, "5m")).toBeNull();
+    });
+
+    it("keeps one candle per day on the daily ranges and starts a new one the next day", () => {
+      const day = toChartBars([bar("2026-12-14T00:00:00+05:30", 1, 2, 1, 2)])[0];
+      expect(mergeTickBar(day, { price: 5, at: at("14:00:00") }, "1D")).toMatchObject({ time: day.time, high: 5, close: 5 });
+      expect(mergeTickBar(day, { price: 5, at: "2026-12-15T10:00:00+05:30" }, "1M")!.time - day.time).toBe(86_400);
+    });
   });
 });

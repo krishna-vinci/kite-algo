@@ -1,4 +1,4 @@
-import type { MoverSector, MoverStock, MoversPeriod } from "@/features/market/types";
+import type { MoverSector, MoverStock, MoversData, MoversPeriod } from "@/features/market/types";
 
 export type RankedMovers = { leaders: MoverStock[]; laggards: MoverStock[]; maxAbs: number };
 
@@ -41,4 +41,50 @@ export function parseMoversPeriod(value: string | null | undefined): MoversPerio
 /** Treemap colours saturate at this % move: longer periods move further. */
 export function heatCapFor(period: MoversPeriod): number {
   return { "1D": 3, "1W": 5, "1M": 8, "1Y": 25 }[period];
+}
+
+/** The constituents worth a live subscription: the heaviest `count`, since they move the index most. */
+export function heaviest(stocks: MoverStock[], count: number): MoverStock[] {
+  return [...stocks].filter((s) => (s.weight_pct ?? 0) > 0).sort((a, b) => (b.weight_pct ?? 0) - (a.weight_pct ?? 0)).slice(0, Math.max(0, count));
+}
+
+/**
+ * Today's movers with newer prices applied. Each stock with a price moves to `price / prev_close - 1`,
+ * and adds `index_prev_close * weight * move` points (the same rule the server uses); stocks without a
+ * price keep the server's figures. Breadth, sector totals and the residual follow. `indexLtp` is the
+ * index's own newest price when known.
+ */
+export function recomputeMovers(data: MoversData, prices: ReadonlyMap<string, number>, indexLtp?: number | null): MoversData {
+  if (prices.size === 0 && indexLtp == null) return data;
+  const stocks = data.stocks.map((stock) => {
+    const price = prices.get(stock.symbol);
+    if (price == null || !stock.prev_close) return stock;
+    const change_pct = (price / stock.prev_close - 1) * 100;
+    const points = stock.weight_pct != null ? data.index_prev_close * (stock.weight_pct / 100) * (change_pct / 100) : null;
+    return { ...stock, ltp: price, change_pct, points };
+  });
+  const sectors = new Map<string, MoverSector>();
+  for (const stock of stocks) {
+    const entry = sectors.get(stock.sector) ?? { sector: stock.sector, weight_pct: 0, points: 0 };
+    entry.weight_pct += stock.weight_pct ?? 0;
+    entry.points += stock.points ?? 0;
+    sectors.set(stock.sector, entry);
+  }
+  const changes = stocks.map((s) => s.change_pct).filter((c): c is number => c != null);
+  const index_ltp = indexLtp ?? data.index_ltp;
+  const index_change_points = index_ltp - data.index_prev_close;
+  const total = stocks.reduce((sum, s) => sum + (s.points ?? 0), 0);
+  return {
+    ...data,
+    stocks,
+    sectors: [...sectors.values()].sort((a, b) => b.weight_pct - a.weight_pct),
+    breadth: {
+      advancers: changes.filter((c) => c > 0).length,
+      decliners: changes.filter((c) => c < 0).length,
+      unchanged: changes.filter((c) => c === 0).length,
+    },
+    index_ltp,
+    index_change_points,
+    residual_points: index_change_points - total,
+  };
 }

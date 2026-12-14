@@ -5,6 +5,9 @@ import { Popover } from "radix-ui";
 import { useState } from "react";
 
 import { Skeleton } from "@/components/ui/skeleton";
+import { useLiveQuote } from "@/features/live/hooks";
+import { indexKey } from "@/features/live/keys";
+import { liveIndexQuote } from "@/features/live/merge";
 import { flashClass, useFlash } from "@/features/market/hooks/use-flash";
 import { useIndices } from "@/features/market/hooks/use-market-queries";
 import { usePinnedIndices } from "@/features/market/hooks/use-pinned-indices";
@@ -13,7 +16,9 @@ import { ALLOWED_INDICES, STRIP_DEFAULTS, indexLabel } from "@/features/market/l
 import type { IndexQuote } from "@/features/market/types";
 import { cn } from "@/lib/utils";
 
-function Tile({ quote, stale, onRemove, className }: Readonly<{ quote: IndexQuote; stale: boolean; onRemove?: () => void; className?: string }>) {
+function Tile({ quote: baseline, stale, onRemove, className }: Readonly<{ quote: IndexQuote; stale: boolean; onRemove?: () => void; className?: string }>) {
+  // The tick carries the price; the REST row supplies the previous close.
+  const quote = liveIndexQuote(baseline, useLiveQuote(indexKey(baseline.symbol))) ?? baseline;
   const flash = useFlash(quote.ltp);
   const label = indexLabel(quote.symbol);
   const spoken = `${label} ${price(quote.ltp)}, ${quote.change == null ? "change not known" : `${quote.change >= 0 ? "up" : "down"} ${Math.abs(quote.change).toFixed(2)} points, ${Math.abs(quote.change_pct ?? 0).toFixed(2)} percent`}`;

@@ -21,8 +21,10 @@ import type { ThemeName } from "@/features/market/lib/heat-color";
 
 export type ChartLine = { price: number; title: string; tone: "level" | "sigma1" | "sigma2"; dashed?: boolean };
 
-type CandleChartProps = Readonly<{
+export type CandleChartProps = Readonly<{
   bars: ChartBar[];
+  /** The forming candle with the newest tick applied; moves the last bar without reloading the series. */
+  tick?: ChartBar | null;
   lines: ChartLine[];
   theme: ThemeName;
   intraday: boolean;
@@ -34,7 +36,7 @@ type CandleChartProps = Readonly<{
 }>;
 
 /** lightweight-charts candlesticks with horizontal levels. Draws only; data and levels come in as props. */
-export function CandleChart({ bars, lines, theme, intraday, fitKey, visibleBars, label, onHover }: CandleChartProps) {
+export function CandleChart({ bars, tick = null, lines, theme, intraday, fitKey, visibleBars, label, onHover }: CandleChartProps) {
   const host = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const seriesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
@@ -108,6 +110,13 @@ export function CandleChart({ bars, lines, theme, intraday, fitKey, visibleBars,
       chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, bars.length - visibleBars), to: bars.length + 4 });
     }
   }, [bars, fitKey, visibleBars]);
+
+  // A tick only moves or starts the last candle: `update` leaves the rest of the series and the view alone.
+  useEffect(() => {
+    const series = seriesRef.current;
+    if (!series || !tick) return;
+    series.update({ ...tick, time: tick.time as UTCTimestamp });
+  }, [tick, bars]);
 
   useEffect(() => {
     const series = seriesRef.current;

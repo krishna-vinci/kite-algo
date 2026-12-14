@@ -136,3 +136,39 @@ export function referenceDay(daily: Candle[], now: Date, open: boolean): Referen
   }
   return null;
 }
+
+const INTERVAL_SECONDS: Partial<Record<ChartRange, number>> = { "1m": 60, "5m": 300, "15m": 900, "1h": 3600 };
+/** NSE cash session in IST seconds since midnight: 09:15 to 15:30. */
+const OPEN_S = 9 * 3600 + 15 * 60;
+const CLOSE_S = 15 * 3600 + 30 * 60;
+
+/**
+ * The forming candle after a tick, or null when the tick does not belong to the last candle or a new one.
+ * Intraday candles run in steps from 09:15; daily ones are one per IST day. A tick inside the last candle
+ * moves its close and stretches its high or low; the first tick of a later candle starts a new one.
+ * Chart times are IST wall-clock seconds (see `chartTime`).
+ */
+export function mergeTickBar(
+  last: ChartBar | null,
+  tick: { price: number | null | undefined; at: string | null | undefined },
+  range: ChartRange,
+): ChartBar | null {
+  if (!last || tick.price == null || !Number.isFinite(tick.price) || !tick.at) return null;
+  const at = chartTime(tick.at);
+  if (!Number.isFinite(at)) return null;
+  const dayStart = Math.floor(at / 86_400) * 86_400;
+  const intoDay = at - dayStart;
+  let bucket: number;
+  const step = INTERVAL_SECONDS[range];
+  if (step) {
+    if (intoDay < OPEN_S || intoDay >= CLOSE_S) return null;
+    bucket = dayStart + OPEN_S + Math.floor((intoDay - OPEN_S) / step) * step;
+  } else {
+    bucket = dayStart;
+  }
+  if (bucket < last.time) return null;
+  if (bucket === last.time) {
+    return { time: last.time, open: last.open, high: Math.max(last.high, tick.price), low: Math.min(last.low, tick.price), close: tick.price };
+  }
+  return { time: bucket, open: tick.price, high: tick.price, low: tick.price, close: tick.price };
+}

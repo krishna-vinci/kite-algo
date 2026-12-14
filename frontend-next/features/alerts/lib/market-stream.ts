@@ -43,6 +43,8 @@ export type StreamStatus = {
   error: { code: string; message: string; instrument?: string } | null;
   /** Frame types received, for tests and diagnostics. */
   frames: number;
+  /** What the server allows on this connection (from its welcome frame). */
+  maxInstruments: number | null;
   reconnects: number;
 };
 
@@ -84,18 +86,22 @@ export class AlertsMarketStream {
   private quotes = new Map<string, MarketQuote>();
   private quoteListeners = new Map<string, Set<QuoteListener>>();
   private statusListeners = new Set<StatusListener>();
+  private tickListeners = new Set<() => void>();
   private status: StreamStatus = {
     state: "idle",
     runtime: null,
     error: null,
     frames: 0,
     reconnects: 0,
+    maxInstruments: null,
   };
   private diffTimer: ReturnType<typeof setTimeout> | null = null;
   private backoffTimer: ReturnType<typeof setTimeout> | null = null;
   private openTimer: ReturnType<typeof setTimeout> | null = null;
   private attempts = 0;
   private lastMessageAt: number | null = null;
+  private lastTickAt: number | null = null;
+  private lastTickLagMs: number | null = null;
   private destroyed = false;
 
   constructor(options: StreamOptions) {
@@ -167,6 +173,17 @@ export class AlertsMarketStream {
       current.delete(listener);
       if (current.size === 0) this.quoteListeners.delete(instrument);
     };
+  }
+
+  /** Age of the newest tick by its exchange timestamp when it arrived, or null when none carried one. */
+  tickLagMs(): number | null {
+    return this.lastTickLagMs;
+  }
+
+  /** Called on every real tick, for any instrument. Cheap callbacks only (it is a flag check, not a render). */
+  subscribeTicks(listener: () => void): () => void {
+    this.tickListeners.add(listener);
+    return () => this.tickListeners.delete(listener);
   }
 
   subscribeStatus(listener: StatusListener): () => void {
@@ -346,7 +363,11 @@ export class AlertsMarketStream {
     this.status.frames += 1;
     const type = String(frame.type ?? "");
     if (type === "welcome") {
-      this.setStatus({ runtime: (frame.runtime as Record<string, unknown>) ?? null });
+      const limits = frame.limits as { max_instruments?: unknown } | undefined;
+      this.setStatus({
+        runtime: (frame.runtime as Record<string, unknown>) ?? null,
+        maxInstruments: typeof limits?.max_instruments === "number" ? limits.max_instruments : this.status.maxInstruments,
+      });
       return;
     }
     if (type === "quote") {
@@ -388,6 +409,13 @@ export class AlertsMarketStream {
       session_state: (frame.session_state ?? "unknown") as SessionState,
     };
     this.quotes.set(key, quote);
+    if (quote.origin === "tick") {
+      this.lastTickAt = this.options.now?.() ?? Date.now();
+      // How old the exchange says the tick already is when it reaches us. Not every instrument carries a time.
+      const stamped = quote.exchange_timestamp ? Date.parse(quote.exchange_timestamp) : Number.NaN;
+      if (Number.isFinite(stamped)) this.lastTickLagMs = Math.max(0, this.lastTickAt - stamped);
+      for (const listener of this.tickListeners) listener();
+    }
     this.evictIfNeeded();
     this.notifyQuote(key);
   }
@@ -455,7 +483,8 @@ export class AlertsMarketStream {
       next.state !== this.status.state ||
       next.error !== this.status.error ||
       next.reconnects !== this.status.reconnects ||
-      next.runtime !== this.status.runtime;
+      next.runtime !== this.status.runtime ||
+      next.maxInstruments !== this.status.maxInstruments;
     this.status = next;
     if (!changed) return;
     for (const listener of this.statusListeners) {
@@ -467,6 +496,12 @@ export class AlertsMarketStream {
   silenceMs(): number | null {
     if (this.lastMessageAt === null) return null;
     return (this.options.now?.() ?? Date.now()) - this.lastMessageAt;
+  }
+
+  /** Milliseconds since the last real tick (not a snapshot or heartbeat), or null when none has arrived. */
+  tickSilenceMs(): number | null {
+    if (this.lastTickAt === null) return null;
+    return (this.options.now?.() ?? Date.now()) - this.lastTickAt;
   }
 
   /** True when the socket is open but silent for longer than the grace. */
@@ -486,6 +521,7 @@ export class AlertsMarketStream {
     this.quotes.clear();
     this.quoteListeners.clear();
     this.statusListeners.clear();
+    this.tickListeners.clear();
   }
 }
 
