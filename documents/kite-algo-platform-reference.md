@@ -122,8 +122,15 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 - **market-runtime (Go): EXISTS.** Uses `gokiteconnect/v4` (`market-runtime/go.mod:8`).
   - Writes `SET market:tick:{token}` (TTL 900 s) and `PUBLISH market:ticks`, `market:order_updates` and
     `market:status` (every 10 s) (`internal/service/redis.go:47-83`).
-  - Shards: up to 3, with 2800 tokens each. Owner subscriptions have a 90 s lease. The access token is polled from
-    Postgres every 30 s (`internal/config/config.go:34-42`).
+  - Uses at most 3 Kite connections (`MARKET_RUNTIME_MAX_SHARDS`, allowed 1-3); bulk shards use a 2,800-token
+    soft limit. Shard 2 is the priority connection: it carries every `INDICES` token plus tokens held by
+    `MARKET_RUNTIME_PRIORITY_OWNERS` (default `backend:realtime-positions,backend:paper-runtime`), capped at
+    `MARKET_RUNTIME_PRIORITY_SHARD_LIMIT` (default 100). Overflow and other tokens use the remaining bulk shards
+    (1 and 3 at the default/maximum three connections).
+    Owner subscriptions have a 90 s lease, and the access token is polled from Postgres every 30 s
+    (`internal/config/config.go:38-48,59`, `internal/service/service.go:215-268`, `allocator.go:34-50,107-127`).
+  - Every account websocket receives the same order postbacks, so identical order/status/filled/timestamp events
+    are deduplicated for 30 s before publishing (`internal/service/service.go:317-348`).
   - **No auth** on its HTTP or websocket endpoints (`internal/service/http.go:16-113`, `marketwatch_ws.go:20`).
 - **Finance-app tick fan-out: EXISTS.** `MarketDataRuntime` decodes each Redis tick once, updates its normalized
   cache, and exposes `subscribe_ticks()` for in-process consumers; candle aggregation, paper
@@ -151,9 +158,17 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 - **Option chain and Greeks: EXISTS, hybrid always-on/on-demand lifecycle.**
   - An `OptionsSession` per underlying recomputes on its contract ticks at least every configured minimum interval
     (default **1 s**), with the configured cadence (default **5 s**) as the ceiling. Tick-driven computation can be
-    disabled live through the owner settings API. The nearest expiry keeps ATM±12 (recentered every cadence)
-    and far expiries widened to roughly 10-delta,
-    capped at 30 strikes per side (`backend/options/api/market_router.py:19-20`). Expiries refresh every 60 s.
+    disabled live through the owner settings API. Expiries refresh every 60 s.
+  - Subscription tiering streams the nearest `OPTIONS_STREAM_EXPIRIES` (default 2) expiries at
+    `OPTIONS_STREAM_STRIKES` (default 15) strikes each side of ATM. Later expiries are REST-tier: when read, their
+    strikes are fetched through the shared `kite.quote` batcher, refreshed at most every 5 s for 60 s after the read,
+    and chain rows carry `source: rest` plus `age_sec`; streamed rows carry `source: stream`
+    (`options_sessions.py:55-79,196-303,575-609,727-748`, `options_sessions.py:1257-1264`). Live sends force a
+    REST-tier expiry refresh before the existing freshness checks (`backend/app/bootstrap.py:54-70`).
+  - Open or pending option runs, live and paper, pin every leg plus each underlying index through the market-runtime
+    owner `backend:realtime-positions`, independent of protection rules and expiry tiers; the set is refreshed every
+    10 s by default (`backend/app/bootstrap.py:758-815`,
+    `backend/options/market/session_pins.py:130-213`).
   - Owner-chosen `always_on` sessions start at boot (default `NIFTY`). Any of NIFTY, BANKNIFTY, SENSEX, FINNIFTY,
     MIDCPNIFTY and BANKEX starts non-blockingly on its first read; the first read remains unavailable until its first
     snapshot. A session is also started and pinned while an active option-protection owner depends on its underlying,
@@ -182,6 +197,11 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     Worker routes also expose mini-chain, Greeks and strike selection (`backend/options/api/worker_options_router.py`).
     Owner runtime settings are `GET/PUT /api/platform/options-settings`; each PUT is audited and applied live, and
     each session row reports its running reasons (`always_on`, `position`, `strategy`, or `recent_use`).
+  - **Feed health:** `GET /api/platform/status` returns `market_data.exchange_lag_s` (latest NIFTY spot receive
+    time minus exchange time), `market_data.lag_p95_s` (nearest-rank p95 over 60 s), and
+    `market_data.lag_state`: `ok` below 3 s, `behind` from 3-10 s, `stale` above 10 s, or `unknown` without a
+    measurement
+    (`backend/platform/status.py:55-71,74-108,337-360`, `backend/api/routers/platform.py:289-303`).
 - **Calendar: PARTIAL.** Covers NSE CM holidays only (`backend/broker_api/market/nse_calendar_source.py`,
   `exchange_calendar.py`). There are no imported MCX or CDS calendars; MCX is gated on its own clock instead (§5.3,
   `backend/strategies/market_session.py`), and its holidays stay unverified.
@@ -822,13 +842,25 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     If none is available it refuses with `OPTION_SELECTION_LOT_SIZE_UNAVAILABLE`. Fixed in Phase 0 (`391adf0`); it
     used to default to 1.
 - **Ready-made paper structures.** `GET /api/options/ready-made/structures` lists choices.
-  `POST /api/options/ready-made/preview` returns fresh contracts, premium, Greeks, expiry payoff, warnings,
-  the exact stop and optional target, `payload` for a governed `option_structure` proposal and `risk_policy`
-  for the hosted version. The worker options preview accepts the same parameters for the hosted example.
-  The owner creates the version with trade and data capabilities. Naked shorts carry a stop, and admission
-  still applies the owner and platform risk policy (`backend/options/api/market_router.py:78-100`,
-  `backend/options/api/worker_options_router.py:261-285`, `backend/options/strategy/ready_made.py:108`,
-  `backend/strategies/admission.py:389-665`).
+  `POST /api/options/ready-made/preview` accepts the structure plus optional explicit `legs` (1-8 exact contracts
+  sharing one expiry), `exits`, and `tag` (`plan` or `intuition`). Explicit legs replace distance/delta/wing
+  selection; duplicate option-type/strike pairs and calendar legs are refused
+  (`backend/options/strategy/ready_made.py:27-92,159-170`).
+  - The preview returns fresh contracts, family and bias, family-specific exit defaults, the merged `exits`,
+    premium, Greeks, POP, payoff limits/warnings, `defaults`, `margin`, `rules`, and `tag`. Sent exits override
+    defaults and an explicit null disables a rule; neutral-short premium defaults are 100% stop / 50% target, while
+    long-vol uses 30% / 50%, with index and MTM defaults derived from spot, premium and expiry P&L
+    (`ready_made.py:249-335,505-583`).
+  - `rules` are display views carrying `unit` and `distance_now` from the current index/premium/MTM state; the
+    `payload.protection_policy.rules` are the frozen thresholds passed to admission. `tag` is copied into both the
+    result and proposal metadata (`ready_made.py:338-358,538-559`).
+  - `margin` is the read-only Kite basket requirement plus live available balance (source `kite_basket`), cached
+    for 15 s per leg set; a broker/read failure leaves it null and appends a warning. The route runs this network
+    read off the event loop (`ready_made.py:596-651`, `backend/options/api/market_router.py:104-121`).
+  - The worker options preview accepts the same `structure` request for the hosted example. The owner creates the
+    version with trade and data capabilities. Naked shorts carry a stop, and admission still applies the owner and
+    platform risk policy (`backend/options/api/worker_options_router.py:261-286`,
+    `backend/strategies/admission.py:389-665`).
 - **Selected-leg templates.** `backend/options/strategy/compiler.py` also accepts caller-selected legs on the worker
   preview route and emits rules in the enforced vocabulary, including index boundaries and premium or MTM rules.
 - **Option runs** (`backend/options/execution/`):
@@ -906,6 +938,17 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     `combined_premium_change_pct`, `strategy_mtm` in total rupees from actual fills, `open_quantity`, `net_delta`
     and `net_vega`. Credit is positive, debit is negative and a profitable mark gives positive MTM
     (`backend/options/protection/models.py:24-33`, `backend/options/protection/live_metrics.py:20-141`).
+  - A trailing stop is `strategy_mtm`-only: `activate_at` arms it, `trail_by` must be positive, and `best` only
+    ratchets upward from fresh metric snapshots. The exit fires when current MTM is at or below
+    `best - trail_by`. Without a fresh snapshot, trailing rules are skipped; stored state alone cannot arm or fire
+    them. When no precedence is supplied, trailing rules are checked after hard stops and before targets; the
+    canonical order is `emergency_guard`, `hard_stop`, `trailing_stop`, `profit_target`
+    (`backend/options/protection/runtime.py:62-98,113-147`,
+    `backend/options/protection/evaluator.py:54-102`, `backend/options/strategy/models.py:94-98,175-181`).
+  - The ratcheted state is persisted under run metadata `trailing_stops` before any exit claim. Ordinary run
+    saves preserve that key, and only `update_trailing_stops` moves it, so the best value survives a restart
+    (`backend/api/services/protection_runtime.py:821-833`,
+    `backend/options/execution/durable_store.py:65-79,622-650`).
   - Event-driven protection derives the run's index, option-premium, MTM, open-quantity and configured Greeks
     from fresh ticks/fills, then replaces the entire durable snapshot. Each metric records observation time and
     availability; missing/stale live values are never backfilled from older metadata and cannot trigger an exit
