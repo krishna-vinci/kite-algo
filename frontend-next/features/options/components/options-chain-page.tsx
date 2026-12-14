@@ -25,6 +25,7 @@ import { useBoxHeight } from "@/features/options/hooks/use-box-height";
 import { useOptionsView } from "@/features/options/hooks/use-options-view";
 import { MAX_WINDOW, WINDOWS, atmIvOf, atmStrikeOf, fitWindow, straddleOf, type ColumnSet } from "@/features/options/lib/chain-model";
 import type { OptionSide, PayoffLeg } from "@/features/options/lib/payoff";
+import { strikesOf } from "@/features/options/lib/builder-legs";
 import { applyPick } from "@/features/options/lib/legs";
 import { asResult } from "@/features/options/lib/view-result";
 import type { OptionUnderlying } from "@/lib/options/types";
@@ -85,12 +86,14 @@ export function OptionsChainPage() {
   const maxPainQuery = useOptionMaxPain(underlying, expiry);
   const chain = chainQuery.data;
   const rows = useMemo(() => chain?.chain ?? [], [chain]);
+  const pageStrikes = useMemo(() => strikesOf(chain), [chain]);
   const spot = chain?.spot_ltp ?? sessionQuery.data?.spot_ltp ?? null;
   const atm = atmStrikeOf(rows, spot, chain?.atm_strike);
   const atmIv = atmIvOf(rows, atm);
   const straddle = straddleOf(rows, atm);
 
-  const legsKey = `${underlying}:${expiry ?? ""}`;
+  // Legs belong to the underlying; each carries its own expiry.
+  const legsKey = underlying;
   const legs = legState.key === legsKey ? legState.legs : [];
 
   function addLeg({ row, side, sell }: PickEvent) {
@@ -98,6 +101,7 @@ export function OptionsChainPage() {
     if (!contract || row.strike == null || contract.ltp == null) return;
     const pick: PayoffLeg = {
       id: nextLegId(),
+      expiry: expiry ?? undefined,
       optionType: side === "ce" ? "CE" : "PE",
       side: (sell ? "SELL" : "BUY") as OptionSide,
       strike: row.strike,
@@ -112,10 +116,7 @@ export function OptionsChainPage() {
     };
     setLegState((current) => ({ key: legsKey, legs: applyPick(current.key === legsKey ? current.legs : [], pick) }));
   }
-  const changeLeg = (id: string, patch: Partial<PayoffLeg>) =>
-    setLegState((current) => ({ key: legsKey, legs: current.legs.map((leg) => (leg.id === id ? { ...leg, ...patch } : leg)) }));
-  const removeLeg = (id: string) => setLegState((current) => ({ key: legsKey, legs: current.legs.filter((leg) => leg.id !== id) }));
-  const clearLegs = () => setLegState({ key: legsKey, legs: [] });
+  const setLegs = (next: PayoffLeg[]) => setLegState({ key: legsKey, legs: next });
 
   const loading = chainQuery.isLoading || sessionQuery.isLoading || expiriesQuery.isLoading || (expiry == null && !sessionQuery.isError);
   const chainResult = { ...asResult(chainQuery, { asOf: chain?.updated_at, stale: chain?.stale, warnings: chain?.warnings }), isLoading: loading };
@@ -174,7 +175,20 @@ export function OptionsChainPage() {
   const oi = <OiPanel underlying={underlying} expiry={expiry} window={oiWindow} spot={spot} chartHeight={280} className="flex-none" />;
   const smile = <SmilePanel underlying={underlying} expiry={expiry} nextExpiry={nextExpiry} chartHeight={wide ? 280 : 190} className="flex-none" />;
   const builder = (
-    <BuilderPanel legs={legs} onChange={changeLeg} onRemove={removeLeg} onClear={clearLegs} spot={spot} atmIv={atmIv} expiry={expiry} now={now} split={wide} className="flex-none" />
+    <BuilderPanel
+      legs={legs}
+      setLegs={setLegs}
+      underlying={underlying as OptionUnderlying}
+      pageExpiry={expiry}
+      expiries={expiries}
+      pageStrikes={pageStrikes}
+      lotSize={rows.find((row) => row.ce?.lot_size)?.ce?.lot_size ?? null}
+      spot={spot}
+      atmIv={atmIv}
+      now={now}
+      split={wide}
+      className="flex-none"
+    />
   );
 
   const header = (
@@ -213,7 +227,20 @@ export function OptionsChainPage() {
           {chainPanel}
         </div>
         <div className="flex min-h-0 flex-col divide-y overflow-y-auto">
-          {wide ? (
+          <div className="flex shrink-0 items-center gap-2 px-4 py-2">
+            <Segmented
+              label="Right-hand panel"
+              value={view.builder ? "builder" : "market"}
+              onChange={(value) => update({ builder: value === "builder" })}
+              options={[
+                { value: "market", label: "Open interest and IV" },
+                { value: "builder", label: legs.length > 0 ? `Builder (${legs.length})` : "Builder" },
+              ]}
+            />
+          </div>
+          {view.builder ? (
+            builder
+          ) : wide ? (
             <div className="grid shrink-0 grid-cols-2 divide-x">
               {oi}
               {smile}
@@ -224,7 +251,6 @@ export function OptionsChainPage() {
               {smile}
             </>
           )}
-          {builder}
         </div>
       </div>
     </div>

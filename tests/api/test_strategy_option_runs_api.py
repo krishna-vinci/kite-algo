@@ -636,6 +636,7 @@ async def test_list_shape_matches_the_contract(session_factory, monkeypatch):
         "expiry": "2026-11-26",
         "product": "NRML",
         "protective_exit_unresolved": False,
+        "tag": None,
         "coverage": "known",
         "legs": [
             {
@@ -662,6 +663,17 @@ async def test_list_shape_matches_the_contract(session_factory, monkeypatch):
         "repairable": False,
         "protection_owner": None,
     }
+
+
+def test_the_entry_tag_comes_from_the_frozen_plan():
+    from types import SimpleNamespace
+
+    from backend.api.routers.strategy_option_runs import _run_tag
+
+    assert _run_tag(SimpleNamespace(resolved_plan={"tag": "plan"})) == "plan"
+    assert _run_tag(SimpleNamespace(resolved_plan={"tag": "other"})) is None
+    assert _run_tag(SimpleNamespace(resolved_plan={})) is None
+    assert _run_tag(None) is None
 
 
 @pytest.mark.asyncio

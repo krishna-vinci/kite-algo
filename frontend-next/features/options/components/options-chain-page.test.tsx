@@ -24,6 +24,8 @@ vi.mock("@/lib/options/api", () => ({
   fetchOptionMaxPain: vi.fn().mockResolvedValue({ underlying: "NIFTY", expiry: "2030-10-01", value: 25900, updated_at: null }),
   fetchOptionOiProfile: vi.fn(),
   fetchOptionIvSmile: vi.fn(),
+  fetchReadyMadeStructures: vi.fn().mockResolvedValue(["iron_condor", "buy_call"]),
+  previewReadyMade: vi.fn().mockRejectedValue(new Error("no preview in this test")),
 }));
 
 import { fetchOptionChain, fetchOptionIvSmile, fetchOptionOiProfile } from "@/lib/options/api";
@@ -66,23 +68,29 @@ describe("OptionsChainPage", () => {
     await waitFor(() => expect(fetchOptionChain).toHaveBeenCalledWith("NIFTY", "2030-10-01", 10));
   });
 
-  it("builds a trade from clicks, shows its payoff, and keeps Launch disabled", async () => {
+  it("builds a trade from clicks, shows its payoff, and will not launch a custom one", async () => {
+    search = "builder=1";
     const user = userEvent.setup();
     renderWithQueryClient(<OptionsChainPage />);
     await user.click(await screen.findByRole("button", { name: /^Buy 25,900 call at 130\.00/ }));
     const builder = screen.getByRole("region", { name: "Builder and payoff" });
     expect(within(builder).getByText("Max profit")).toBeInTheDocument();
-    expect(within(builder).getByText("Unlimited")).toBeInTheDocument();
+    expect(within(builder).getByText("No limit")).toBeInTheDocument();
     // One lot of 75 bought at 130: the most it can lose is what was paid.
     expect(within(builder).getAllByText("₹9,750").length).toBeGreaterThan(0);
     expect(within(builder).getByRole("img", { name: /Profit and loss at expiry and today/ })).toBeInTheDocument();
-    const launch = within(builder).getByRole("button", { name: "Launch this" });
-    expect(launch).toHaveAttribute("aria-disabled", "true");
-    expect(within(builder).getByRole("tooltip", { hidden: true })).toHaveTextContent("Coming next");
-    expect(screen.queryByText(/margin/i)).not.toBeInTheDocument();
+    // A recognised trade is named; it still needs the plan or intuition tag before it can go.
+    expect(within(builder).getAllByText("Buy a call").length).toBeGreaterThan(0);
+    expect(within(builder).getByText(/Choose Plan or Intuition/)).toBeInTheDocument();
+    // Legs that make no known structure are Custom, and cannot be launched yet.
+    await user.click(screen.getByRole("button", { name: /^Sell 26,000 put at 170\.00/ }));
+    expect(within(builder).getByText("Custom")).toBeInTheDocument();
+    expect(within(builder).getByText(/Custom trades cannot be launched yet/)).toBeInTheDocument();
+    expect(within(builder).getByRole("button", { name: "Trade on practice" })).toBeDisabled();
   });
 
   it("nets B and S on the same contract like a position", async () => {
+    search = "builder=1";
     const user = userEvent.setup();
     renderWithQueryClient(<OptionsChainPage />);
     const buy = await screen.findByRole("button", { name: /^Buy 25,900 call at 130\.00/ });

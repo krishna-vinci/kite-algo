@@ -53,6 +53,8 @@ class OptionRunResponse(BaseModel):
     expiry: str = ""
     product: str = ""
     protective_exit_unresolved: bool = False
+    #: ``plan`` | ``intuition`` | ``None`` - how the owner tagged the entry.
+    tag: Optional[str] = None
     #: Per-run coverage. ``unknown`` means the run's own state could not be read;
     #: the UI must say so rather than render an empty structure.
     coverage: str = "unknown"

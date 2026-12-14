@@ -15,12 +15,15 @@ def replay_option_protection(
 ) -> dict[str, Any]:
     config = normalize_protection_config(protection if protection is not None else run.protection)
     events: list[dict[str, Any]] = []
+    trailing_state: dict[str, Any] | None = None
     for index, snapshot in enumerate(metric_snapshots):
         state = evaluate_option_protection_state(
             run=run,
             protection=config,
             metric_snapshot=snapshot,
+            trailing_state=trailing_state,
         )
+        trailing_state = state.get("trailing_state")
         events.append(
             {
                 "index": index,

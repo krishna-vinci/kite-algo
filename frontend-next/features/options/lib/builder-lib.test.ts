@@ -1,0 +1,251 @@
+import { describe, expect, it } from "vitest";
+
+import { hedgeLegs, legsFromPreview, moveStrike, repriceLegs, shiftLegs, stepStrike, strikeStep, strikesOf, widenLegs } from "@/features/options/lib/builder-legs";
+import { EMPTY_EXITS, draftFromDefaults, levelFromSpot, premiumEquivalent, readExits, ruleFor, visibleExits } from "@/features/options/lib/exits";
+import type { PayoffLeg } from "@/features/options/lib/payoff";
+import { detectStructure, structureList, stepperSupport } from "@/features/options/lib/structures";
+import { buildParams, tileParams, tradeProblem } from "@/features/options/lib/trade";
+import { indexLevelLabels, marginView, popPercent, rewardRisk } from "@/features/options/lib/summary";
+import type { OptionChain } from "@/lib/options/types";
+
+const STRIKES = [25400, 25500, 25600, 25700, 25800, 25900, 26000, 26100, 26200, 26300, 26400];
+const at = () => STRIKES;
+let n = 0;
+const leg = (type: "CE" | "PE", side: "BUY" | "SELL", strike: number, over: Partial<PayoffLeg> = {}): PayoffLeg => ({
+  id: `l${(n += 1)}`, optionType: type, side, strike, premium: 100, lots: 1, lotSize: 75, expiry: "2026-12-17", ...over,
+});
+const condor = () => [leg("CE", "SELL", 26000), leg("CE", "BUY", 26200), leg("PE", "SELL", 25800), leg("PE", "BUY", 25600)];
+
+describe("naming a trade from its legs", () => {
+  it("recognises every ready-made structure", () => {
+    expect(detectStructure(condor()).structure).toBe("iron_condor");
+    expect(detectStructure([leg("CE", "BUY", 25900), leg("CE", "SELL", 26100)]).structure).toBe("bull_call_spread");
+    expect(detectStructure([leg("PE", "BUY", 25900), leg("PE", "SELL", 25700)]).structure).toBe("bear_put_spread");
+    expect(detectStructure([leg("CE", "BUY", 25900)]).structure).toBe("buy_call");
+    expect(detectStructure([leg("PE", "BUY", 25900)]).structure).toBe("buy_put");
+    expect(detectStructure([leg("CE", "BUY", 25900), leg("PE", "BUY", 25900)]).structure).toBe("long_straddle");
+    expect(detectStructure([leg("CE", "BUY", 26100), leg("PE", "BUY", 25700)]).structure).toBe("long_strangle");
+    expect(detectStructure([leg("CE", "SELL", 25900), leg("PE", "SELL", 25900)]).structure).toBe("short_straddle");
+    expect(detectStructure([leg("CE", "SELL", 26100), leg("PE", "SELL", 25700)]).structure).toBe("short_strangle");
+  });
+
+  it("calls anything else custom", () => {
+    expect(detectStructure([]).structure).toBeNull();
+    expect(detectStructure([leg("CE", "SELL", 25900)]).structure).toBeNull();
+    expect(detectStructure([...condor(), leg("CE", "BUY", 26300)]).structure).toBeNull();
+    expect(detectStructure([leg("CE", "BUY", 25900), leg("CE", "SELL", 26100, { lots: 2 })]).structure).toBeNull();
+    expect(detectStructure([leg("CE", "BUY", 25900), leg("CE", "SELL", 26100, { expiry: "2026-12-24" })]).structure).toBeNull();
+    expect(detectStructure([leg("CE", "BUY", 26100), leg("CE", "SELL", 25900)]).structure).toBeNull();
+  });
+
+  it("lists the server's structures in tabs, with unknown names under Others", () => {
+    const list = structureList(["iron_condor", "buy_call", "bear_put_spread", "long_straddle", "calendar_spread"]);
+    expect(list.map((s) => [s.id, s.tab])).toEqual([["iron_condor", "neutral"], ["buy_call", "bullish"], ["bear_put_spread", "bearish"], ["long_straddle", "others"], ["calendar_spread", "others"]]);
+    expect(list[0].family).toBe("neutral_short_premium");
+    expect(structureList(undefined).length).toBeGreaterThanOrEqual(9);
+  });
+
+  it("offers the steppers that fit", () => {
+    expect(stepperSupport("iron_condor")).toEqual({ shift: true, width: true, hedge: true });
+    expect(stepperSupport("bull_call_spread")).toEqual({ shift: true, width: true, hedge: false });
+    expect(stepperSupport("buy_call")).toEqual({ shift: true, width: false, hedge: false });
+    expect(stepperSupport(null)).toEqual({ shift: true, width: false, hedge: false });
+  });
+});
+
+describe("steppers", () => {
+  const strikesOfLegs = (legs: PayoffLeg[]) => legs.map((l) => `${l.optionType}${l.side[0]}${l.strike}`).sort();
+
+  it("Shift moves every strike by one strike", () => {
+    expect(strikesOfLegs(shiftLegs(condor(), 1, at)!)).toEqual(["CEB26300", "CES26100", "PEB25700", "PES25900"]);
+    expect(strikesOfLegs(shiftLegs(condor(), -1, at)!)).toEqual(["CEB26100", "CES25900", "PEB25500", "PES25700"]);
+  });
+
+  it("Width moves the short strikes apart and keeps each wing's distance", () => {
+    const wide = widenLegs(condor(), 1, at)!;
+    expect(strikesOfLegs(wide)).toEqual(["CEB26300", "CES26100", "PEB25500", "PES25700"]);
+    const wider = [leg("CE", "SELL", 26100), leg("CE", "BUY", 26300), leg("PE", "SELL", 25700), leg("PE", "BUY", 25500)];
+    const narrow = widenLegs(wider, -1, at)!;
+    expect(strikesOfLegs(narrow)).toEqual(["CEB26200", "CES26000", "PEB25600", "PES25800"]);
+    expect(detectStructure(narrow).structure).toBe("iron_condor");
+  });
+
+  it("Hedge moves only the wings", () => {
+    expect(strikesOfLegs(hedgeLegs(condor(), 1, at)!)).toEqual(["CEB26300", "CES26000", "PEB25500", "PES25800"]);
+    expect(strikesOfLegs(hedgeLegs(condor(), -1, at)!)).toEqual(["CEB26100", "CES26000", "PEB25700", "PES25800"]);
+    expect(hedgeLegs([leg("CE", "BUY", 25900), leg("CE", "SELL", 26100)], 1, at)).toBeNull();
+  });
+
+  it("refuses a step that leaves the chain or breaks the trade", () => {
+    expect(shiftLegs([leg("CE", "BUY", 26400)], 1, at)).toBeNull();
+    // Short strikes cannot cross.
+    const tight = [leg("CE", "SELL", 25900), leg("CE", "BUY", 26000), leg("PE", "SELL", 25800), leg("PE", "BUY", 25700)];
+    expect(widenLegs(tight, -1, at)).toBeNull();
+    expect(widenLegs(condor(), -1, at)).toBeNull();
+  });
+
+  it("Width on a spread moves the far leg; Width on a straddle makes it a strangle", () => {
+    const bull = [leg("CE", "BUY", 25900), leg("CE", "SELL", 26100)];
+    expect(widenLegs(bull, 1, at)!.find((l) => l.side === "SELL")!.strike).toBe(26200);
+    const straddle = [leg("CE", "SELL", 25900), leg("PE", "SELL", 25900)];
+    expect(detectStructure(widenLegs(straddle, 1, at)!).structure).toBe("short_strangle");
+  });
+
+  it("moves one leg's strike, and counts strikes and their gap", () => {
+    const [first, ...rest] = condor();
+    expect(moveStrike([first, ...rest], first.id, 1, at)![0].strike).toBe(26100);
+    expect(stepStrike(STRIKES, 25900, -2)).toBe(25700);
+    expect(stepStrike(STRIKES, 25900, 10)).toBeNull();
+    expect(stepStrike(STRIKES, 25950, 1)).toBeNull();
+    expect(stepStrike([], 25900, 2, 50)).toBe(26000);
+    expect(strikeStep(STRIKES)).toBe(100);
+    expect(strikeStep([])).toBe(50);
+  });
+});
+
+describe("legs from the server and the chain", () => {
+  it("turns a preview into legs with lots from the quantity", () => {
+    const legs = legsFromPreview(
+      { expiry: "2026-12-17", legs: [{ symbol: "A", strike: 26000, option_type: "CE", side: "SELL", quantity: 150, price: 90 }] },
+      () => 75,
+    );
+    expect(legs[0]).toMatchObject({ strike: 26000, optionType: "CE", side: "SELL", lots: 2, lotSize: 75, premium: 90, expiry: "2026-12-17" });
+  });
+
+  it("prices each leg from its own expiry's chain and flags a missing contract", () => {
+    const contract = (ltp: number) => ({ token: 1, tsym: "X", lot_size: 65, ltp, iv: 0.15, oi: 1, delta: 0.4, gamma: 0.001, theta: -1, vega: 2, rho: null, updated_at: null });
+    const chain = (rows: number[]): OptionChain => ({ underlying: "NIFTY", expiry: "2026-12-17", spot_ltp: 25900, atm_strike: 25900, strikes: rows, chain: rows.map((strike) => ({ strike, ce: contract(strike / 100), pe: contract(strike / 200) })), updated_at: null });
+    const legs = [leg("CE", "BUY", 26000), leg("PE", "SELL", 26500)];
+    const { legs: priced, missing } = repriceLegs(legs, new Map([["2026-12-17", chain([25900, 26000])]]));
+    expect(priced[0]).toMatchObject({ premium: 260, lotSize: 65, iv: 0.15 });
+    expect(priced[1].premium).toBe(100);
+    expect([...missing]).toEqual([legs[1].id]);
+    expect(strikesOf(chain([26000, 25900]))).toEqual([25900, 26000]);
+  });
+});
+
+describe("exit rules", () => {
+  const defaults = { index_lower: 25650, index_upper: 26150, premium_stop_pts: 120, premium_target_pct: 50, mtm_stop_inr: 4000, mtm_target_inr: 2500, trailing: { metric: "strategy_mtm" as const, activate_at_inr: 1500, trail_by_inr: 800 } };
+
+  it("fills the form from the server's defaults, in the unit the server gave", () => {
+    const d = draftFromDefaults(defaults);
+    expect(d).toMatchObject({ indexLower: "25650", indexUpper: "26150", premiumStop: "120", premiumStopUnit: "pts", premiumTarget: "50", premiumTargetUnit: "pct", mtmStop: "4000", mtmTarget: "2500", trailing: true, trailStart: "1500", trailBy: "800" });
+    expect(draftFromDefaults(undefined)).toEqual(EMPTY_EXITS);
+  });
+
+  it("shows each family only what it uses", () => {
+    expect(visibleExits("neutral_short_premium")).toEqual({ index: true, premium: true });
+    expect(visibleExits("long_vol")).toEqual({ index: false, premium: true });
+    expect(visibleExits("directional")).toEqual({ index: true, premium: false });
+  });
+
+  it("turns the form into exits in the unit the owner chose", () => {
+    const read = readExits(draftFromDefaults(defaults), "neutral_short_premium", 25900);
+    expect(read).toEqual({
+      exits: { index_lower: 25650, index_upper: 26150, premium_stop_pts: 120, premium_target_pct: 50, mtm_stop_inr: 4000, mtm_target_inr: 2500, trailing: { metric: "strategy_mtm", activate_at_inr: 1500, trail_by_inr: 800 } },
+    });
+  });
+
+  it("sends nothing for inputs the family does not use, and null trailing when off", () => {
+    const read = readExits({ ...draftFromDefaults(defaults), trailing: false }, "long_vol", 25900);
+    expect(read).toEqual({ exits: { premium_stop_pts: 120, premium_target_pct: 50, mtm_stop_inr: 4000, mtm_target_inr: 2500, trailing: null } });
+    expect(readExits(draftFromDefaults(defaults), "directional", 25900)).toEqual(expect.objectContaining({ exits: expect.not.objectContaining({ premium_stop_pts: expect.anything() }) }));
+  });
+
+  it("names the first thing to correct", () => {
+    const base = draftFromDefaults(defaults);
+    expect(readExits({ ...base, mtmStop: "-5" }, "neutral_short_premium", 25900)).toHaveProperty("problem");
+    expect(readExits({ ...base, indexLower: "26200" }, "neutral_short_premium", 25900)).toHaveProperty("problem");
+    expect(readExits({ ...base, indexUpper: "25800" }, "neutral_short_premium", 25900)).toHaveProperty("problem");
+    expect(readExits({ ...base, indexLower: "abc" }, "neutral_short_premium", 25900)).toHaveProperty("problem");
+    expect(readExits({ ...base, trailStart: "", trailBy: "10" }, "neutral_short_premium", 25900)).toHaveProperty("problem");
+  });
+
+  it("converts an input into points and rupees, and a level into distance", () => {
+    expect(premiumEquivalent("120", "pts", 100, 75)).toEqual({ pts: 120, inr: 9000 });
+    expect(premiumEquivalent("50", "pct", 100, 75)).toEqual({ pts: 50, inr: 3750 });
+    expect(premiumEquivalent("50", "pct", null, 75)).toEqual({ pts: null, inr: null });
+    expect(premiumEquivalent("", "pts", 100, 75)).toEqual({ pts: null, inr: null });
+    const d = levelFromSpot("25650", 25900)!;
+    expect(d.pts).toBe(-250);
+    expect(d.pct).toBeCloseTo(-0.965, 2);
+    expect(levelFromSpot("", 25900)).toBeNull();
+  });
+
+  it("finds the server rule that belongs to an input", () => {
+    const rules = [
+      { key: "neutral-lower-emergency", label: "a", threshold: 1, distance_now: 250 },
+      { key: "neutral-combined-stop", label: "b", threshold: 2, distance_now: 40 },
+      { key: "stop_loss", label: "c", threshold: -3, distance_now: 900 },
+    ];
+    expect(ruleFor(rules, "index_lower")?.distance_now).toBe(250);
+    expect(ruleFor(rules, "premium_stop")?.distance_now).toBe(40);
+    expect(ruleFor(rules, "mtm_stop")?.distance_now).toBe(900);
+    expect(ruleFor(rules, "index_upper")).toBeUndefined();
+    expect(ruleFor(undefined, "mtm_target")).toBeUndefined();
+  });
+});
+
+describe("summary figures", () => {
+  it("reads the profit chance as a percent either way", () => {
+    expect(popPercent(0.62)).toBeCloseTo(62);
+    expect(popPercent(62)).toBe(62);
+    expect(popPercent(null)).toBeNull();
+  });
+  it("works out reward to risk, and margin against what is available", () => {
+    expect(rewardRisk(3000, -6000)).toBe(0.5);
+    expect(rewardRisk(null, -6000)).toBeNull();
+    expect(rewardRisk(3000, 0)).toBeNull();
+    expect(marginView({ required_inr: 120000, available_inr: 100000 })).toEqual({ required: 120000, available: 100000, short: true, shortBy: 20000 });
+    expect(marginView({ required_inr: 80000, available_inr: 100000 })!.short).toBe(false);
+    expect(marginView({ required_inr: 80000, available_inr: null })!.short).toBe(false);
+    expect(marginView(null)).toBeNull();
+  });
+  it("names the index levels by family", () => {
+    expect(indexLevelLabels("neutral_short_premium", "neutral")).toEqual({ lower: "Index lower level", upper: "Index upper level" });
+    expect(indexLevelLabels("directional", "bullish").lower).toMatch(/against/);
+    expect(indexLevelLabels("directional", "bearish").upper).toMatch(/against/);
+  });
+});
+
+describe("what a tile and a launch send", () => {
+  it("asks for the default distance and wing of each tile", () => {
+    expect(tileParams("iron_condor", "NIFTY", "nearest", 1)).toEqual({ structure: "iron_condor", underlying: "NIFTY", expiry: "nearest", lots: 1, distance_strikes: 4, wing_width: 2 });
+    expect(tileParams("short_straddle", "NIFTY", "2026-12-17", 2)).toEqual({ structure: "short_straddle", underlying: "NIFTY", expiry: "2026-12-17", lots: 2 });
+  });
+  it("sends the legs as they are, the exits and the tag", () => {
+    const params = buildParams({ structure: "iron_condor", underlying: "NIFTY", legs: condor(), fallbackExpiry: "2026-12-24", exits: { mtm_stop_inr: 4000 }, tag: "plan" });
+    expect(params).toMatchObject({ structure: "iron_condor", expiry: "2026-12-17", lots: 1, tag: "plan", exits: { mtm_stop_inr: 4000 } });
+    expect(params.legs).toHaveLength(4);
+    expect(params.legs![0]).toEqual({ option_type: "CE", strike: 26000, side: "SELL", lots: 1, expiry: "2026-12-17" });
+  });
+});
+
+describe("when Trade can be pressed", () => {
+  const offer = { execution_modes: ["paper", "live"], live_lanes: ["options"], account_scopes: ["kite:XJJ446"] };
+  const ok = { money: "paper" as const, structure: "iron_condor", tag: "plan" as const, legs: condor(), exitsProblem: null, previewReady: true, amount: 200000, options: offer, practiceScope: "kite:paper" };
+
+  it("is open when everything is in place", () => {
+    expect(tradeProblem(ok)).toBeNull();
+    expect(tradeProblem({ ...ok, money: "live" })).toBeNull();
+  });
+  it("needs legs, a known structure and valid exits", () => {
+    expect(tradeProblem({ ...ok, legs: [] })).toMatch(/Pick a strategy/);
+    expect(tradeProblem({ ...ok, structure: null })).toMatch(/Custom/);
+    expect(tradeProblem({ ...ok, exitsProblem: "MTM stop must be more than zero." })).toMatch(/MTM stop/);
+  });
+  it("needs the plan or intuition tag", () => {
+    expect(tradeProblem({ ...ok, tag: null })).toMatch(/Plan or Intuition/);
+  });
+  it("takes real money only for one lot of a hedged structure the server allows", () => {
+    expect(tradeProblem({ ...ok, money: "live", structure: "short_strangle" })).toMatch(/hedged/);
+    expect(tradeProblem({ ...ok, money: "live", legs: condor().map((l) => ({ ...l, lots: 2 })) })).toMatch(/1 lot/);
+    expect(tradeProblem({ ...ok, money: "live", options: { ...offer, live_lanes: [] } })).toMatch(/not open/);
+    expect(tradeProblem({ ...ok, money: "live", options: undefined })).toMatch(/Checking/);
+  });
+  it("needs the practice account, the money and a preview", () => {
+    expect(tradeProblem({ ...ok, practiceScope: undefined })).toMatch(/practice account/);
+    expect(tradeProblem({ ...ok, amount: 0 })).toMatch(/money/);
+    expect(tradeProblem({ ...ok, previewReady: false })).toMatch(/preview/);
+  });
+});

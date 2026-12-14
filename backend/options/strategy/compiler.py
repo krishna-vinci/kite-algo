@@ -62,6 +62,13 @@ def compile_option_strategy_preview(
     primary_metric = _primary_metric_for_family(family)
     emergency_metric = MetricKind.INDEX_LTP if family == StrategyFamily.NEUTRAL_SHORT_PREMIUM else None
 
+    requested_combined_target = prefs.combined_premium_target
+    if requested_combined_target is None and prefs.combined_premium_target_pct is not None:
+        requested_combined_target = round(abs(entry_points) * prefs.combined_premium_target_pct / 100, 2)
+    requested_combined_stop = prefs.combined_premium_stoploss
+    if requested_combined_stop is None and prefs.combined_premium_stoploss_pct is not None:
+        requested_combined_stop = round(abs(entry_points) * prefs.combined_premium_stoploss_pct / 100, 2)
+
     inputs: Dict[str, RuleInputDescriptor] = {}
     rules: List[NormalizedRule] = []
     warnings: List[str] = []
@@ -88,6 +95,8 @@ def compile_option_strategy_preview(
         recommended: bool,
         help_text: str,
     ) -> Optional[float]:
+        if key in prefs.disabled_inputs:
+            requested_value = default_value = None
         value = requested_value if requested_value is not None else default_value
         if value is None and not recommended and not required:
             source = "empty_optional"
@@ -234,7 +243,7 @@ def compile_option_strategy_preview(
             label="combined premium target",
             unit="premium points",
             group=InputGroup.PRIMARY,
-            requested_value=prefs.combined_premium_target,
+            requested_value=requested_combined_target,
             default_value=combined_target_default,
             required=True,
             recommended=True,
@@ -245,7 +254,7 @@ def compile_option_strategy_preview(
             label="combined premium stoploss",
             unit="premium points",
             group=InputGroup.PRIMARY,
-            requested_value=prefs.combined_premium_stoploss,
+            requested_value=requested_combined_stop,
             default_value=combined_stop_default,
             required=False,
             recommended=False,
@@ -294,7 +303,7 @@ def compile_option_strategy_preview(
             label="combined premium target",
             unit="premium points",
             group=InputGroup.PRIMARY,
-            requested_value=prefs.combined_premium_target,
+            requested_value=requested_combined_target,
             default_value=combined_target_default,
             required=True,
             recommended=True,
@@ -305,7 +314,7 @@ def compile_option_strategy_preview(
             label="combined premium stoploss",
             unit="premium points",
             group=InputGroup.PRIMARY,
-            requested_value=prefs.combined_premium_stoploss,
+            requested_value=requested_combined_stop,
             default_value=combined_stop_default,
             required=True,
             recommended=True,
@@ -395,6 +404,21 @@ def compile_option_strategy_preview(
         if mtm_target_value is not None:
             rules.append(_rule("structure-mtm-target", MetricKind.STRATEGY_MTM, RuleRole.PROFIT_TARGET, "basket MTM target", "gte", float(mtm_target_value), True, inputs["basket_mtm_target"].source))
         warnings.append("Backend marked this structure as MTM-led because raw combined premium can be misleading for mixed long/short baskets.")
+
+    if prefs.trailing_activate_at is not None and prefs.trailing_trail_by is not None:
+        rules.append(
+            NormalizedRule(
+                key="trailing_stop",
+                metric=MetricKind.STRATEGY_MTM,
+                role=RuleRole.TRAILING_STOP,
+                label="trailing stop (₹)",
+                operator="lte",
+                threshold=round(float(prefs.trailing_activate_at), 2),
+                source="user_input",
+                activate_at=round(float(prefs.trailing_activate_at), 2),
+                trail_by=round(float(prefs.trailing_trail_by), 2),
+            )
+        )
 
     if current_spot is None:
         warnings.append("Current spot was unavailable, so any index defaults were left empty or derived conservatively.")

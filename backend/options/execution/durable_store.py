@@ -66,14 +66,16 @@ class DurableOptionRunStore:
         # Alert state is updated independently under the run lock. A lifecycle
         # write based on an earlier read must preserve those broker references.
         if cls._dialect_name(session) == "sqlite":
-            return """json_patch(json_remove(:metadata, '$.backup_stops', '$.backup_stop_exit_started'), json_object(
+            return """json_patch(json_remove(:metadata, '$.backup_stops', '$.backup_stop_exit_started', '$.trailing_stops'), json_object(
                 'backup_stops', json_extract(metadata, '$.backup_stops'),
-                'backup_stop_exit_started', json_extract(metadata, '$.backup_stop_exit_started')
+                'backup_stop_exit_started', json_extract(metadata, '$.backup_stop_exit_started'),
+                'trailing_stops', json_extract(metadata, '$.trailing_stops')
             ))"""
-        return """(CAST(:metadata AS jsonb) - ARRAY['backup_stops', 'backup_stop_exit_started'])
+        return """(CAST(:metadata AS jsonb) - ARRAY['backup_stops', 'backup_stop_exit_started', 'trailing_stops'])
         || jsonb_strip_nulls(jsonb_build_object(
             'backup_stops', metadata -> 'backup_stops',
-            'backup_stop_exit_started', metadata -> 'backup_stop_exit_started'
+            'backup_stop_exit_started', metadata -> 'backup_stop_exit_started',
+            'trailing_stops', metadata -> 'trailing_stops'
         ))"""
 
     @classmethod
@@ -169,6 +171,7 @@ class DurableOptionRunStore:
         # Broker alert references are authored only by the backup-stop service.
         run.metadata.pop("backup_stops", None)
         run.metadata.pop("backup_stop_exit_started", None)
+        run.metadata.pop("trailing_stops", None)
         owns_session = db is None
         session = db or self._session_factory()
         try:
@@ -608,6 +611,42 @@ class DurableOptionRunStore:
             metadata["protection_metric_observations"] = observations
             run.metadata = metadata
             self._update_run_in_session(session, run)
+            session.commit()
+            return run
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    def update_trailing_stops(
+        self, strategy_run_id: str, trailing_state: dict[str, Any]
+    ) -> OptionRunState:
+        """Store the trailing-stop ``best`` values under the run lock.
+
+        Ordinary run saves keep this key as stored (see ``_metadata_write``), so
+        only this method moves it, and a restart reads back the same values.
+        """
+
+        self._require_id(strategy_run_id)
+        session = self._session_factory()
+        try:
+            run = self._get_run_in_session(session, strategy_run_id, for_update=True)
+            run.metadata = {**(run.metadata or {}), "trailing_stops": dict(trailing_state or {})}
+            if self._dialect_name(session) == "sqlite":
+                write = "json_set(metadata, '$.trailing_stops', json(:value))"
+            else:
+                write = "jsonb_set(COALESCE(metadata, '{}'::jsonb), '{trailing_stops}', CAST(:value AS jsonb), true)"
+            session.execute(
+                text(
+                    f"""
+                    UPDATE public.option_run_states
+                    SET metadata = {write}, updated_at = {self._now_expression(session)}
+                    WHERE strategy_run_id = :strategy_run_id
+                    """
+                ),
+                {"strategy_run_id": strategy_run_id, "value": self._to_json(run.metadata["trailing_stops"])},
+            )
             session.commit()
             return run
         except Exception:

@@ -11,7 +11,7 @@ function signedLots(leg: PayoffLeg): number {
  * into a sold one); at zero the leg is gone. The price kept is the one the leg was first added at.
  */
 export function applyPick(legs: PayoffLeg[], pick: PayoffLeg): PayoffLeg[] {
-  const index = legs.findIndex((leg) => leg.strike === pick.strike && leg.optionType === pick.optionType);
+  const index = legs.findIndex((leg) => leg.strike === pick.strike && leg.optionType === pick.optionType && (leg.expiry ?? "") === (pick.expiry ?? ""));
   if (index === -1) return [...legs, { ...pick, lots: 1 }];
   const existing = legs[index];
   const next = signedLots(existing) + (pick.side === "BUY" ? 1 : -1);

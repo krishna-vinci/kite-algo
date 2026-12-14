@@ -4,7 +4,9 @@ import { useQueries, useQuery } from "@tanstack/react-query";
 import { useMemo } from "react";
 
 import { readinessProblems } from "@/features/deck/lib/deck-model";
-import { LIVE_RUN_STATUSES, combine, stopAndTarget, type StopTarget } from "@/features/deck/lib/protection";
+import { fetchIndices } from "@/features/market/api";
+import { INDEX_OF_UNDERLYING } from "@/features/live/keys";
+import { LIVE_RUN_STATUSES, combine, mergeRows, ruleRows, stopAndTarget, type RuleRow, type StopTarget } from "@/features/deck/lib/protection";
 import { fetchOptionRun, fetchOptionRuns } from "@/lib/hosted-strategies/api";
 
 import { fetchAlertsScopes, fetchAlertsWorkflowEvents, fetchAlertsWorkflows } from "@/features/alerts/api";
@@ -95,22 +97,39 @@ export function useAlertFeed(enabled: boolean) {
  * Only called from the Strategies tab, so nothing is fetched while another tab or the closed deck shows.
  * A strategy whose runs cannot be read simply has no entry.
  */
-export function useDeckLimits(strategyIds: string[]): ReadonlyMap<string, StopTarget> {
+export type LimitsView = StopTarget & { rows: RuleRow[] };
+
+/** The index price for a run's underlying, once, when a rule needs it. Null when it cannot be read. */
+async function indexPrice(underlying: string): Promise<number | null> {
+  const name = INDEX_OF_UNDERLYING[underlying];
+  if (!name) return null;
+  try {
+    const { data } = await fetchIndices([name]);
+    return data[0]?.ltp ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function useDeckLimits(strategyIds: string[]): ReadonlyMap<string, LimitsView> {
   const results = useQueries({
     queries: strategyIds.map((id) => ({
       queryKey: ["deck", "limits", id] as const,
-      queryFn: async (): Promise<StopTarget> => {
+      queryFn: async (): Promise<LimitsView> => {
         const list = await fetchOptionRuns(id);
         const open = list.runs.filter((run) => LIVE_RUN_STATUSES.has(run.status));
-        return combine((await Promise.all(open.map((run) => fetchOptionRun(id, run.option_run_id)))).map(stopAndTarget));
+        const details = await Promise.all(open.map((run) => fetchOptionRun(id, run.option_run_id)));
+        const needsIndex = details.some((d) => (d.frozen?.protection_policy as { rules?: { metric?: string }[] } | null)?.rules?.some((r) => r.metric === "index_ltp"));
+        const indexLtp = needsIndex && open[0] ? await indexPrice(open[0].underlying) : null;
+        return { ...combine(details.map(stopAndTarget)), rows: mergeRows(details.map((d) => ruleRows(d, { indexLtp }))) };
       },
       refetchInterval: 10_000,
       retry: false,
     })),
   });
-  const map = new Map<string, StopTarget>();
+  const map = new Map<string, LimitsView>();
   results.forEach((result, i) => {
-    if (result.data && (result.data.stop || result.data.target)) map.set(strategyIds[i], result.data);
+    if (result.data && (result.data.stop || result.data.target || result.data.rows.length > 0)) map.set(strategyIds[i], result.data);
   });
   return map;
 }

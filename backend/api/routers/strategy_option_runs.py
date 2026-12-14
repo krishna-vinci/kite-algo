@@ -552,6 +552,11 @@ def _legs_out(
     return out
 
 
+def _run_tag(plan: Any) -> Optional[str]:
+    tag = (getattr(plan, "resolved_plan", None) or {}).get("tag")
+    return str(tag) if tag in ("plan", "intuition") else None
+
+
 def _option_run_out(row: Mapping[str, Any], reads: _RunReads) -> OptionRunResponse:
     run_id = str(row.get("option_run_id") or "")
     plans = reads.plans(row)
@@ -571,6 +576,7 @@ def _option_run_out(row: Mapping[str, Any], reads: _RunReads) -> OptionRunRespon
         expiry=str(row.get("expiry") or ""),
         product=str(row.get("product") or ""),
         protective_exit_unresolved=bool(row.get("protective_exit_unresolved")),
+        tag=_run_tag(source),
         coverage=str(row.get("coverage") or COVERAGE_UNKNOWN),
         legs=_legs_out(
             row,

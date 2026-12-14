@@ -8,7 +8,7 @@ from typing import Any
 
 from backend.options.execution.models import OptionRunState
 
-from .evaluator import evaluate_option_rules
+from .evaluator import advance_trailing_state, evaluate_option_rules
 from .exit_builder import build_grouped_exit_orders
 from .metrics import derive_protection_metrics
 from .models import SUPPORTED_PROTECTION_METRIC_KEYS
@@ -51,20 +51,27 @@ def normalize_protection_config(protection: Any) -> dict[str, Any]:
         if action != "exit":
             raise ValueError(f"Unsupported option protection action: {action}")
 
-        normalized_rules.append(
-            {
-                "key": raw.get("key") or f"rule_{index + 1}",
-                "metric": metric,
-                "operator": operator,
-                "threshold": threshold,
-                "role": raw.get("role") or "exit",
-                "action": action,
-            }
-        )
+        normalized = {
+            "key": raw.get("key") or f"rule_{index + 1}",
+            "metric": metric,
+            "operator": operator,
+            "threshold": threshold,
+            "role": raw.get("role") or "exit",
+            "action": action,
+        }
+        if normalized["role"] == "trailing_stop":
+            normalized.update(_normalize_trailing(raw, metric, index))
+        normalized_rules.append(normalized)
 
     raw_precedence = protection.get("precedence")
     if raw_precedence is None:
         precedence: list[str] = [str(rule.get("role") or "exit") for rule in normalized_rules]
+        if "trailing_stop" in precedence:
+            # A trailing stop is checked right after the hard stops, ahead of targets.
+            canonical = ["emergency_guard", "hard_stop", "trailing_stop", "profit_target"]
+            precedence = [role for role in canonical if role in precedence] + [
+                role for role in precedence if role not in canonical
+            ]
     else:
         if not isinstance(raw_precedence, list):
             raise ValueError("Protection precedence must be a list")
@@ -73,16 +80,52 @@ def normalize_protection_config(protection: Any) -> dict[str, Any]:
     return {"rules": normalized_rules, "precedence": precedence}
 
 
+def _normalize_trailing(raw: dict[str, Any], metric: str, index: int) -> dict[str, Any]:
+    if metric != "strategy_mtm":
+        raise ValueError(f"Trailing stop at index {index} must use strategy_mtm")
+    values: dict[str, float] = {}
+    for name in ("activate_at", "trail_by"):
+        try:
+            value = float(raw.get(name))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Trailing stop at index {index} needs {name}") from exc
+        if not isfinite(value):
+            raise ValueError(f"Trailing stop at index {index} has invalid {name}")
+        values[name] = value
+    if values["trail_by"] <= 0:
+        raise ValueError(f"Trailing stop at index {index} needs trail_by above zero")
+    # ``threshold`` stays the activation level so the rule keeps its generic shape.
+    return {**values, "operator": "lte", "threshold": values["activate_at"]}
+
+
 def evaluate_option_protection_state(
     *,
     run: OptionRunState,
     protection: dict[str, Any] | None = None,
     metric_snapshot: dict[str, Any] | None = None,
+    trailing_state: dict[str, Any] | None = None,
+    now: str | None = None,
 ) -> dict[str, Any]:
     config = normalize_protection_config(protection if protection is not None else run.protection)
     metrics = derive_protection_metrics(run, metric_snapshot=metric_snapshot)
 
     rules = list(config.get("rules") or [])
+    # Only a live observation may move or fire a trailing stop. Without a
+    # snapshot the metrics can be old metadata, so trailing rules are skipped.
+    previous_trailing = trailing_state
+    if previous_trailing is None:
+        stored = (run.metadata or {}).get("trailing_stops") if isinstance(run.metadata, dict) else None
+        previous_trailing = stored if isinstance(stored, dict) else {}
+    live_observation = metric_snapshot is not None
+    next_trailing = (
+        advance_trailing_state(metrics=metrics, rules=rules, state=previous_trailing, now=now)
+        if live_observation
+        else dict(previous_trailing)
+    )
+    trailing_fields = {
+        "trailing_state": next_trailing,
+        "trailing_changed": next_trailing != previous_trailing,
+    }
     unavailable_metrics = _unavailable_rule_metrics(
         run, rules
     ) if metric_snapshot is None else []
@@ -93,9 +136,15 @@ def evaluate_option_protection_state(
             "metrics": metrics,
             "unavailable_metrics": unavailable_metrics,
             "recommended_exit_orders": [],
+            **trailing_fields,
         }
 
-    matched = evaluate_option_rules(metrics=metrics, rules=rules, precedence=config.get("precedence") or [])
+    matched = evaluate_option_rules(
+        metrics=metrics,
+        rules=rules,
+        precedence=config.get("precedence") or [],
+        trailing_state=next_trailing if live_observation else None,
+    )
     if matched is None:
         return {
             "triggered": False,
@@ -103,6 +152,7 @@ def evaluate_option_protection_state(
             "metrics": metrics,
             "unavailable_metrics": unavailable_metrics,
             "recommended_exit_orders": [],
+            **trailing_fields,
         }
 
     open_quantity = metrics.get("open_quantity")
@@ -122,6 +172,7 @@ def evaluate_option_protection_state(
         "metrics": metrics,
         "unavailable_metrics": unavailable_metrics,
         "recommended_exit_orders": recommended_exit_orders,
+        **trailing_fields,
     }
 
 

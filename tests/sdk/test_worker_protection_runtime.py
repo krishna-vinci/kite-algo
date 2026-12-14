@@ -172,6 +172,10 @@ class _OptionRunStore:
         }
         return self.run
 
+    def update_trailing_stops(self, _option_run_id, trailing_state):
+        self.run.metadata = {**(self.run.metadata or {}), "trailing_stops": dict(trailing_state)}
+        return self.run
+
 
 class _Clock:
     def __init__(self, now: datetime):
@@ -1247,6 +1251,99 @@ class WorkerProtectionRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 }
             ],
         )
+
+
+class TrailingStopRuntimeTests(unittest.IsolatedAsyncioTestCase):
+    """Short 75 at 100; MTM = (100 - price) * 75. Trail arms at 1000 and follows by 500."""
+
+    RULE = {
+        "key": "trailing_stop", "metric": "strategy_mtm", "role": "trailing_stop", "operator": "lte",
+        "threshold": 1000.0, "activate_at": 1000.0, "trail_by": 500.0, "action": "exit",
+    }
+
+    def _runtime(self, clock, prices, *, paper=False, option_store=None):
+        from backend.options.execution.models import OptionRunState
+
+        if option_store is None:
+            option_run = OptionRunState(
+                strategy_run_id="opt_run_abc123", strategy_name="trail", product="NRML", status="entered",
+                legs=[{"leg_id": "plan:1", "transaction_type": "SELL", "tradingsymbol": "NIFTY22500CE",
+                       "quantity": 75, "instrument_token": 101, "price": 100.0}],
+                trades=[{"leg_id": "plan:1", "transaction_type": "SELL", "quantity": 75, "price": 100.0, "phase": "entry"}],
+                protection={"underlying": "NIFTY", "structure_digest": "digest-owned", "rules": [dict(self.RULE)]},
+                metadata={"execution_environment": "paper"} if paper else {},
+            )
+            option_store = _OptionRunStore(option_run)
+        repo = _OwnerRowRepo(owner_policy={"structure_digest": "digest-owned", "rules": [dict(self.RULE)]})
+        repo.runs[0]["runtime_state"]["backend_protection"] = {"enabled": False}
+        repo.runs[0]["execution_mode"] = "paper" if paper else "live"
+        repo.session_factory = None  # every paper fill here is already priced, so it is never opened
+
+        async def index_token(_underlying, _exchange):
+            return 1
+
+        async def read_tick(token):
+            if token == 1:
+                return {"last_price": 22400.0, "received_at": clock.now.isoformat()}
+            price = prices["price"]
+            return None if price is None else {"last_price": price, "received_at": prices.get("at", clock.now.isoformat())}
+
+        structure_exit = AsyncMock(return_value={"submitted": True, "complete": True, "reason": "submitted"})
+        runtime = WorkerProtectionRuntime(
+            repo=repo, pnl_loader=AsyncMock(), exit_submitter=AsyncMock(), structure_exit_submitter=structure_exit,
+            owner_store=_OwnerMirrorStore(), option_run_store=option_store, index_tick_loader=read_tick,
+            option_tick_loader=read_tick, index_token_resolver=index_token, now_fn=clock, squareoff_schedule={},
+        )
+        return runtime, repo, option_store, structure_exit
+
+    async def _drive(self, paper):
+        clock = _Clock(datetime(2026, 4, 25, 12, 1, tzinfo=timezone.utc))
+        prices = {"price": 95.0}  # MTM 375: below activation
+        runtime, repo, store, structure_exit = self._runtime(clock, prices, paper=paper)
+
+        async def tick(price):
+            prices["price"] = price
+            prices.pop("at", None)
+            clock.advance(2.5)
+            return await runtime.evaluate_once()
+
+        await tick(95.0)
+        self.assertNotIn("trailing_stops", store.run.metadata)  # not armed yet
+        await tick(85.0)  # MTM 1125: armed
+        self.assertEqual(store.run.metadata["trailing_stops"]["trailing_stop"]["best"], 1125.0)
+        await tick(80.0)  # MTM 1500
+        await tick(83.0)  # MTM 1275: above 1000, holds, best does not drop
+        self.assertEqual(store.run.metadata["trailing_stops"]["trailing_stop"]["best"], 1500.0)
+        structure_exit.assert_not_awaited()
+
+        # A stale quote omits MTM: nothing moves and nothing fires, even far below the trail level.
+        prices.update({"price": 99.0, "at": "2026-04-25T12:00:00+00:00"})
+        clock.advance(2.5)
+        await runtime.evaluate_once()
+        structure_exit.assert_not_awaited()
+        self.assertEqual(store.run.metadata["trailing_stops"]["trailing_stop"]["best"], 1500.0)
+
+        # Restart: a new runtime on the same durable run keeps best and fires from it.
+        restarted, repo2, _, structure_exit2 = self._runtime(clock, prices, paper=paper, option_store=store)
+        await self._tick_again(restarted, clock, prices, 86.0)  # MTM 1050: above 1000
+        structure_exit2.assert_not_awaited()
+        result = await self._tick_again(restarted, clock, prices, 92.0)  # MTM 600 <= 1500 - 500
+        self.assertEqual(result, {"evaluated": 1, "triggered": 1, "errors": 0})
+        structure_exit2.assert_awaited_once()
+        state = repo2.saved[-1][1]["backend_protection_state"]
+        self.assertEqual(state["triggered_rule"], "option:trailing_stop")
+
+    async def _tick_again(self, runtime, clock, prices, price):
+        prices["price"] = price
+        prices.pop("at", None)
+        clock.advance(2.5)
+        return await runtime.evaluate_once()
+
+    async def test_live_trailing_arms_ratchets_survives_restart_and_fires(self):
+        await self._drive(paper=False)
+
+    async def test_paper_trailing_uses_the_same_logic(self):
+        await self._drive(paper=True)
 
 
 if __name__ == "__main__":

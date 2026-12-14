@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -20,7 +21,9 @@ from backend.market.option_chain_data import (
 )
 from backend.options.market.freshness import OPTION_CHAIN_UNAVAILABLE
 from backend.options.market.service import OptionsMarketService
-from backend.options.strategy.ready_made import READY_MADE_STRUCTURES, ReadyMadeRequest, build_ready_made
+from backend.options.strategy.ready_made import (
+    READY_MADE_STRUCTURES, ReadyMadeRequest, build_ready_made, kite_margin_loader, with_margin,
+)
 
 router = APIRouter(prefix="/api/options", tags=["Options"])
 
@@ -110,8 +113,12 @@ async def ready_made_preview(request: Request, payload: ReadyMadeRequest):
     # An expiry outside the streamed tiers is fetched once through the quote batcher.
     fetch = getattr(manager, "ensure_expiry_data", None)
     if callable(fetch):
-        await fetch(payload.underlying, payload.expiry)
-    return build_ready_made(OptionsMarketService(manager), payload)
+        expiries = {payload.expiry} | {leg.expiry for leg in (payload.legs or []) if getattr(leg, "expiry", None)}
+        for expiry in expiries:
+            await fetch(payload.underlying, expiry)
+    result = build_ready_made(OptionsMarketService(manager), payload)
+    # The broker margin read is a network call: keep it off the event loop.
+    return await asyncio.to_thread(with_margin, result, kite_margin_loader)
 
 
 @router.get("/underlyings/{underlying}/session")

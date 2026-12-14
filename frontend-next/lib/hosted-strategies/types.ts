@@ -756,6 +756,13 @@ export type ProtectionRule = {
   operator: "lte" | "gte" | string;
   threshold: number;
   action: string;
+  /** From the run view, when the server sends them: how far the live value is from the rule, in its own unit. */
+  distance_now?: number | null;
+  /** Trailing stop (role `trailing_stop`): where trailing starts, how far it trails, and where the stop is now. */
+  activate_at?: number | null;
+  trail_by?: number | null;
+  current_stop?: number | null;
+  activated?: boolean | null;
 };
 
 /** What `OptionRunFrozen.protection_policy` holds for a ready-made run. */

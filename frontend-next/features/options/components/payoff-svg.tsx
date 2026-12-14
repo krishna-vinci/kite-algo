@@ -21,7 +21,16 @@ function compact(value: number): string {
 }
 
 /** Profit and loss against the price: at expiry (solid), today (dashed), the σ bands, breakevens and the spot. */
-export function PayoffSvg({ view, spot, breakevens, width: W = 420, height: H = 210 }: Readonly<{ view: PayoffView; spot: number | null; breakevens: number[]; width?: number; height?: number }>) {
+export type IndexLevel = { x: number; label: string };
+
+export function PayoffSvg({
+  view,
+  spot,
+  breakevens,
+  levels = [],
+  width: W = 420,
+  height: H = 210,
+}: Readonly<{ view: PayoffView; spot: number | null; breakevens: number[]; /** Index exit levels, drawn as vertical lines. */ levels?: IndexLevel[]; width?: number; height?: number }>) {
   const id = useId();
   const x = (value: number) => L + ((value - view.xMin) / (view.xMax - view.xMin)) * (W - L - R);
   const y = (value: number) => H - B - ((value - view.yMin) / (view.yMax - view.yMin)) * (H - B - T);
@@ -58,6 +67,16 @@ export function PayoffSvg({ view, spot, breakevens, width: W = 420, height: H = 
       <path d={area} clipPath={`url(#${id}-up)`} style={{ fill: "var(--green)", fillOpacity: 0.16 }} />
       <path d={area} clipPath={`url(#${id}-down)`} style={{ fill: "var(--red)", fillOpacity: 0.16 }} />
       <line x1={L} x2={W - R} y1={zero} y2={zero} style={{ stroke: "var(--muted)" }} strokeWidth={0.8} />
+      {levels
+        .filter((level) => level.x >= view.xMin && level.x <= view.xMax)
+        .map((level, i) => (
+          <g key={`lv${i}`}>
+            <line x1={x(level.x)} x2={x(level.x)} y1={T} y2={H - B} strokeWidth={1.2} strokeDasharray="5 3" style={{ stroke: "var(--red)" }} />
+            <text x={x(level.x) + (x(level.x) > W / 2 ? -3 : 3)} y={T + 20} textAnchor={x(level.x) > W / 2 ? "end" : "start"} fontSize={9} style={{ fill: "var(--red)" }}>
+              {level.label} {whole(level.x)}
+            </text>
+          </g>
+        ))}
       {spot != null ? (
         <g>
           <line x1={x(spot)} x2={x(spot)} y1={T} y2={H - B} strokeDasharray="3 3" style={{ stroke: "var(--text)", strokeOpacity: 0.6 }} />

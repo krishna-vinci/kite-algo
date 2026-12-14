@@ -16,6 +16,14 @@ export function indexKey(name: string): string {
   return name === "SENSEX" ? "BSE:SENSEX" : `NSE:${name}`;
 }
 
+/** The index each option underlying follows. */
+export const INDEX_OF_UNDERLYING: Record<string, string> = {
+  NIFTY: "NIFTY 50",
+  BANKNIFTY: "NIFTY BANK",
+  FINNIFTY: "NIFTY FIN SERVICE",
+  SENSEX: "SENSEX",
+};
+
 export function stockKey(symbol: string): string {
   return `NSE:${symbol}`;
 }

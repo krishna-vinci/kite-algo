@@ -94,7 +94,7 @@ def live_refusal(params):
     """Real money: one lot of a hedged structure, nothing else."""
     if str(params.get("structure") or "").startswith("short_"):
         return "Real money does not take a naked short. Choose a hedged structure."
-    if int(params.get("lots") or 1) != 1:
+    if int(params.get("lots") or 1) != 1 or any(int(leg.get("lots") or 1) != 1 for leg in params.get("legs") or []):
         return "Real money starts with exactly 1 lot."
     return None
 

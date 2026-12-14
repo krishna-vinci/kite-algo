@@ -3,7 +3,7 @@
 import Link from "next/link";
 
 import { useLiveQuote } from "@/features/live/hooks";
-import { indexKey } from "@/features/live/keys";
+import { INDEX_OF_UNDERLYING, indexKey } from "@/features/live/keys";
 import { Segmented } from "@/features/market/components/segmented";
 import { num, share, shortDate, whole } from "@/features/market/lib/format";
 import { UNDERLYING_LABELS, daysLeft, timeToExpiry, msToExpiry } from "@/features/options/lib/chain-model";
@@ -22,16 +22,9 @@ function Figure({ label, value, note }: Readonly<{ label: string; value: string;
   );
 }
 
-const INDEX_NAME: Record<OptionUnderlying, string> = {
-  NIFTY: "NIFTY 50",
-  BANKNIFTY: "NIFTY BANK",
-  FINNIFTY: "NIFTY FIN SERVICE",
-  SENSEX: "SENSEX",
-};
-
 /** The underlying's price, following the live tick. Only this figure re-renders on a tick. */
 function SpotFigure({ underlying, baseline }: Readonly<{ underlying: OptionUnderlying; baseline: number | null }>) {
-  const live = useLiveQuote(indexKey(INDEX_NAME[underlying]));
+  const live = useLiveQuote(indexKey(INDEX_OF_UNDERLYING[underlying]));
   const value = live?.last_price ?? baseline;
   return <Figure label={underlying === "BANKNIFTY" ? "BANK NIFTY" : underlying} value={value != null ? num(value, 2) : "–"} />;
 }
@@ -84,8 +77,8 @@ export function OptionsHeader({ underlying, onUnderlying, expiries, expiry, onEx
             );
           })}
         </div>
-        <Link href="/options/ready-made" className="h-7 rounded-md border px-2.5 text-[13px] leading-[26px] text-muted-foreground hover:text-foreground">
-          Ready-made trades
+        <Link href="/options?builder=1" className="h-7 rounded-md border px-2.5 text-[13px] leading-[26px] text-muted-foreground hover:text-foreground">
+          Strategy builder
         </Link>
       </div>
       <dl className="flex flex-wrap gap-x-7 gap-y-1.5">

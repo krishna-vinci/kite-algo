@@ -381,6 +381,7 @@ def test_ready_made_preview_requires_session_and_prices_exact_rules(monkeypatch)
     from backend.app import middleware
     from tests.support.ready_made_chain import ReadyMadeChain
 
+    monkeypatch.setattr("backend.options.api.market_router.kite_margin_loader", lambda orders: None)
     manager = ReadyMadeChain()
     local_app = FastAPI()
     middleware.setup_middleware(local_app)
@@ -408,8 +409,9 @@ def test_ready_made_preview_requires_session_and_prices_exact_rules(monkeypatch)
     assert preview["breakevens"] == [91, 109]
     assert abs(preview["net_greeks"]["delta"]) < 1e-8
     assert preview["net_greeks"]["vega"] == 0
-    assert [rule["threshold"] for rule in preview["rules"]] == [-10, 40]
-    assert preview["payload"]["protection_policy"]["rules"] == preview["rules"]
+    assert [rule["threshold"] for rule in preview["rules"] if rule["metric"] == "strategy_mtm"] == [-10, 40]
+    frozen = [{k: v for k, v in rule.items() if k not in {"unit", "distance_now"}} for rule in preview["rules"]]
+    assert preview["payload"]["protection_policy"]["rules"] == frozen
     assert preview["risk_policy"]["allowed_structure_families"] == ["iron_condor"]
     assert [leg["selection"]["strike"] for leg in preview["payload"]["legs"]] == [105, 95, 110, 90]
     worker = client.post("/api/algo-workers/worker/options/strategies/preview", json=params)

@@ -25,6 +25,8 @@ export type PayoffLeg = {
   vega?: number | null;
   /** Implied volatility as a decimal (0.14), for the today curve. */
   iv?: number | null;
+  /** The leg's own expiry (YYYY-MM-DD); legs of one trade can differ. */
+  expiry?: string;
 };
 
 export type PayoffPoint = { spot: number; pnl: number };

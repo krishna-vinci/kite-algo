@@ -91,3 +91,9 @@ export async function fetchOptionIvSmile(underlying: string, expiries: string[],
     { signal },
   );
 }
+
+/** The structure names the server can build, in its own order. */
+export async function fetchReadyMadeStructures(signal?: AbortSignal): Promise<string[]> {
+  const body = await apiFetch<{ structures?: string[] }>(`${BASE}/ready-made/structures`, { signal });
+  return Array.isArray(body.structures) ? body.structures : [];
+}

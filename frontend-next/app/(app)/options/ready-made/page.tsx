@@ -1,7 +1,8 @@
-"use client";
+import { redirect } from "next/navigation";
 
-import { ReadyMadePage } from "@/features/options/components/ready-made-page";
+import { readyMadeRedirect } from "@/features/options/lib/redirect";
 
-export default function ReadyMadeOptionsPage() {
-  return <ReadyMadePage />;
+/** The ready-made trades now live in the Options page builder. */
+export default async function ReadyMadeOptionsPage({ searchParams }: Readonly<{ searchParams: Promise<Record<string, string | string[] | undefined>> }>) {
+  redirect(readyMadeRedirect(await searchParams));
 }

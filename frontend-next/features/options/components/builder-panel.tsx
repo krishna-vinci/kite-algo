@@ -1,78 +1,235 @@
 "use client";
 
-import { useId, useMemo } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useMemo, useState } from "react";
 
 import { Panel } from "@/features/market/components/panel";
 import { Sized } from "@/features/options/components/sized";
-import { PayoffSvg } from "@/features/options/components/payoff-svg";
-import { yearsToExpiry, sigmaPoints } from "@/features/options/lib/black-scholes";
+import { ExitsPanel } from "@/features/options/components/exits-panel";
+import { LegsEditor } from "@/features/options/components/legs-editor";
+import { PayoffSvg, type IndexLevel } from "@/features/options/components/payoff-svg";
+import { StrategyPicker } from "@/features/options/components/strategy-picker";
+import { SummaryRow } from "@/features/options/components/summary-row";
+import { TradePanel } from "@/features/options/components/trade-panel";
+import { useBuilderPreview, useLegChains, useReadyMadeStructures } from "@/features/options/hooks/use-options-queries";
+import { legsFromPreview, repriceLegs, strikesOf } from "@/features/options/lib/builder-legs";
+import { draftFromDefaults, readExits, type ExitsDraft } from "@/features/options/lib/exits";
+import { sigmaPoints, yearsToExpiry } from "@/features/options/lib/black-scholes";
 import { computePayoffProfile, type PayoffLeg } from "@/features/options/lib/payoff";
 import { buildPayoffView, netPremium } from "@/features/options/lib/payoff-view";
-import { num, whole } from "@/features/market/lib/format";
+import { PRACTICE, REAL_MONEY, fetchPracticeFunds, realMoneyUnavailable, startOnPractice, startOnRealMoney, type Money, type Started } from "@/features/options/lib/ready-made";
+import { detectStructure, metaOf, structureList } from "@/features/options/lib/structures";
+import { marginView, popPercent, rewardRisk } from "@/features/options/lib/summary";
+import { buildParams, tileParams, tradeProblem } from "@/features/options/lib/trade";
+import { useHostedOptions } from "@/features/strategies/hooks/use-hosted-strategies-queries";
+import { hostedErrorMessage } from "@/features/strategies/lib/format";
+import { inMarketHours } from "@/lib/owner/market";
+import { ownerKeys } from "@/lib/owner/queries";
 import { rupees } from "@/lib/format";
+import { previewReadyMade } from "@/lib/options/api";
+import type { OptionUnderlying, TradeTag } from "@/lib/options/types";
 import { cn } from "@/lib/utils";
+
+function useSettled<T>(value: T, ms: number): T {
+  const [settled, setSettled] = useState(value);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setSettled(value), ms);
+    return () => window.clearTimeout(timer);
+  }, [value, ms]);
+  return settled;
+}
 
 type BuilderProps = Readonly<{
   legs: PayoffLeg[];
-  onChange: (id: string, patch: Partial<PayoffLeg>) => void;
-  onRemove: (id: string) => void;
-  onClear: () => void;
+  setLegs: (legs: PayoffLeg[]) => void;
+  underlying: OptionUnderlying;
+  /** The expiry the chain on screen shows. New tiles fill from it. */
+  pageExpiry: string | null;
+  expiries: string[];
+  /** Strikes of the chain on screen, for legs whose own chain has not loaded. */
+  pageStrikes: number[];
+  lotSize: number | null;
   spot: number | null;
   atmIv: number | null;
-  expiry: string | null;
   now: Date | null;
-  /** Wide screens: legs and figures on the left, the payoff chart on the right. */
+  /** Wide screens: payoff and exits side by side. */
   split?: boolean;
   className?: string;
 }>;
 
-function Figure({ label, value, tone }: Readonly<{ label: string; value: string; tone?: string }>) {
-  return (
-    <div className="min-w-0">
-      <dt className="text-[11px] text-muted-foreground">{label}</dt>
-      <dd className={cn("text-[15px] leading-tight font-semibold tabular-nums", tone)}>{value}</dd>
-    </div>
+/** The builder: pick a ready-made strategy or build legs from the chain, set the exits, read the summary, trade. */
+export function BuilderPanel({ legs, setLegs, underlying, pageExpiry, expiries, pageStrikes, lotSize, spot, atmIv, now, split = false, className }: BuilderProps) {
+  const queryClient = useQueryClient();
+  const options = useHostedOptions();
+  const structuresQuery = useReadyMadeStructures();
+  const tiles = useMemo(() => structureList(structuresQuery.data), [structuresQuery.data]);
+
+  // Each leg is priced from its own expiry's chain.
+  const legExpiries = useMemo(() => [...new Set(legs.map((l) => l.expiry).filter((e): e is string => Boolean(e)))].sort(), [legs]);
+  const chains = useLegChains(underlying, legExpiries);
+  const { legs: priced, missing } = useMemo(() => repriceLegs(legs, chains), [legs, chains]);
+  const strikesFor = (expiry: string | undefined) => {
+    const own = strikesOf(expiry ? chains.get(expiry) : undefined);
+    return own.length > 0 ? own : pageStrikes;
+  };
+
+  const detected = detectStructure(priced);
+  const structure = detected.structure;
+  const meta = metaOf(structure);
+
+  // Exits: the server's suggestion until the owner edits one; then theirs, for this structure.
+  const seedKey = `${structure ?? "custom"}|${underlying}`;
+  const [userExits, setUserExits] = useState<{ key: string; draft: ExitsDraft } | null>(null);
+  const touched = userExits?.key === seedKey;
+  const [tag, setTag] = useState<TradeTag | null>(null);
+  const [money, setMoney] = useState<Money>(PRACTICE);
+  const [practiceMoney, setPracticeMoneyText] = useState("200000");
+  const [realMoney, setRealMoneyText] = useState("");
+  const [confirming, setConfirming] = useState(false);
+  const [started, setStarted] = useState<Started | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState<string | null>(null);
+  const [sent, setSent] = useState<{ strategyId: string; real: boolean } | null>(null);
+  const [filling, setFilling] = useState<string | null>(null);
+  const [fillError, setFillError] = useState<string | null>(null);
+
+  const fallbackExpiry = pageExpiry ?? expiries[0] ?? "";
+  const ready = structure !== null && priced.length > 0 && missing.size === 0 && priced.every((l) => l.expiry);
+
+  // The server's read of what is on screen. Exits are sent only once the owner has edited them, so a suggestion never chases the market.
+  const sentDraft = useSettled(touched ? userExits!.draft : null, 400);
+  const first = readExits(sentDraft ?? draftFromDefaults(undefined), meta?.family, spot);
+  const sentExits = sentDraft && "exits" in first ? first.exits : undefined;
+  const previewParams = useMemo(
+    () => (ready && structure ? buildParams({ structure, underlying, legs: priced, fallbackExpiry, exits: sentExits }) : null),
+    [ready, structure, underlying, priced, fallbackExpiry, sentExits],
   );
-}
+  const preview = useBuilderPreview(previewParams);
+  const serverView = preview.data;
+  const family = serverView?.family ?? meta?.family;
+  const bias = serverView?.bias ?? meta?.bias;
 
-/** A disabled-looking slot for the launcher. It sends nothing and says so on hover or focus. */
-function LaunchSlot() {
-  const tip = useId();
-  return (
-    <span className="group relative inline-flex">
-      <button
-        type="button"
-        aria-disabled="true"
-        aria-describedby={tip}
-        onClick={(event) => event.preventDefault()}
-        className="h-7 cursor-not-allowed rounded-md border px-3 text-[13px] font-medium text-muted-foreground opacity-60"
-      >
-        Launch this
-      </button>
-      <span
-        id={tip}
-        role="tooltip"
-        className="pointer-events-none absolute top-full right-0 z-30 mt-1 hidden rounded-md border bg-popover px-2 py-1 text-xs whitespace-nowrap text-popover-foreground shadow-md group-focus-within:block group-hover:block"
-      >
-        Coming next
-      </span>
-    </span>
-  );
-}
+  const draft = touched ? userExits!.draft : draftFromDefaults(serverView?.defaults);
+  const read = readExits(draft, family, spot);
+  const exitsProblem = "problem" in read ? read.problem : null;
 
-const legName = (leg: PayoffLeg) => `${whole(leg.strike)} ${leg.optionType === "CE" ? "call" : "put"}`;
-
-/** Legs picked from the chain, and what they would do. Local only: nothing here reaches the broker. */
-export function BuilderPanel({ legs, onChange, onRemove, onClear, spot, atmIv, expiry, now, split = false, className }: BuilderProps) {
-  const profile = useMemo(() => computePayoffProfile(legs), [legs]);
-  const years = expiry && now ? yearsToExpiry(expiry, now) : 0;
+  // What the legs come to, worked out here so it moves as you edit; the server adds margin, chance of profit and the rules.
+  const profile = useMemo(() => computePayoffProfile(priced), [priced]);
+  const credit = netPremium(priced);
+  const lead = priced[0];
+  const quantity = lead ? lead.lots * lead.lotSize : null;
+  const combinedPts = lead ? Math.abs(priced.reduce((sum, l) => sum + (l.side === "SELL" ? 1 : -1) * l.premium * l.lots, 0)) / lead.lots : null;
+  const years = lead?.expiry && now ? yearsToExpiry(legExpiries[0] ?? lead.expiry, now) : 0;
   const sigma = spot != null && atmIv != null ? sigmaPoints(spot, atmIv, years) : null;
+  const levels: IndexLevel[] = [
+    ...(Number.isFinite(Number(draft.indexLower)) && draft.indexLower.trim() ? [{ x: Number(draft.indexLower), label: "Lower" }] : []),
+    ...(Number.isFinite(Number(draft.indexUpper)) && draft.indexUpper.trim() ? [{ x: Number(draft.indexUpper), label: "Upper" }] : []),
+  ].filter(() => family !== "long_vol");
   const view = useMemo(
-    () => buildPayoffView(legs, { spot, sigma, years, fallbackVol: atmIv ?? 0.15 }),
-    [legs, spot, sigma, years, atmIv],
+    () => buildPayoffView(priced, { spot, sigma, years, fallbackVol: atmIv ?? 0.15, include: levels.map((l) => l.x) }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [priced, spot, sigma, years, atmIv, draft.indexLower, draft.indexUpper, family],
   );
-  const premium = netPremium(legs);
-  const g = profile.netGreeks;
+  const margin = marginView(serverView?.margin);
+
+  const scope = options.data?.account_scopes.find((item) => item.toLowerCase().includes("paper"));
+  const funds = useQuery({
+    queryKey: ["options", "practice-funds", scope],
+    queryFn: ({ signal }) => fetchPracticeFunds(scope as string, signal),
+    enabled: money === PRACTICE && Boolean(scope),
+    retry: false,
+  });
+  const realUnavailable = realMoneyUnavailable(options.data);
+  const amountText = money === REAL_MONEY ? realMoney : practiceMoney;
+  const fresh = Boolean(serverView) && !preview.isPlaceholderData && !preview.isError;
+  const problem = tradeProblem({
+    money,
+    structure,
+    tag,
+    legs: priced,
+    exitsProblem,
+    previewReady: fresh,
+    amount: Number(amountText),
+    options: options.data,
+    practiceScope: scope,
+  });
+
+  async function fill(id: string) {
+    setFilling(id);
+    setFillError(null);
+    try {
+      const result = await previewReadyMade(tileParams(id, underlying, pageExpiry ?? "nearest", 1));
+      setLegs(legsFromPreview(result, () => lotSize ?? 1));
+      setUserExits(null);
+      setConfirming(false);
+      setSent(null);
+    } catch (error) {
+      setFillError(hostedErrorMessage(error));
+    } finally {
+      setFilling(null);
+    }
+  }
+
+  function edit(next: ExitsDraft) {
+    setConfirming(false);
+    setUserExits({ key: seedKey, draft: next });
+  }
+
+  function changeLegs(next: PayoffLeg[]) {
+    setConfirming(false);
+    setSent(null);
+    setLegs(next);
+  }
+
+  async function trade() {
+    if (problem !== null || !structure || !("exits" in read)) return;
+    const real = money === REAL_MONEY;
+    const params = buildParams({ structure, underlying, legs: priced, fallbackExpiry, exits: read.exits, tag });
+    setBusy(true);
+    setFailure(null);
+    try {
+      const begin = real ? startOnRealMoney : startOnPractice;
+      const id = await begin({
+        name: `${underlying} ${meta?.name.toLowerCase() ?? structure}, ${params.expiry}`,
+        params,
+        preview: serverView!,
+        moneyInr: Number(amountText),
+        accountScope: scope ?? "",
+        marketOpen: inMarketHours(new Date()),
+        started,
+        onStep: setStarted,
+      });
+      setSent({ strategyId: id, real });
+      void queryClient.invalidateQueries({ queryKey: ownerKeys.strategies });
+      void queryClient.invalidateQueries({ queryKey: ["strategies"] });
+    } catch (error) {
+      setFailure(hostedErrorMessage(error));
+    } finally {
+      setBusy(false);
+      setConfirming(false);
+    }
+  }
+
+  const exits = (
+    <ExitsPanel
+      family={family}
+      bias={bias}
+      draft={draft}
+      onChange={edit}
+      rules={serverView?.rules}
+      spot={spot}
+      combinedPremiumPts={combinedPts}
+      quantity={quantity}
+      problem={exitsProblem}
+      suggested={!touched}
+      onReset={() => setUserExits(null)}
+    />
+  );
+  const chart = view ? (
+    <Sized initial={{ w: 420, h: split ? 300 : 210 }} height={split ? 300 : 210} className="overflow-hidden">
+      {({ w, h }) => <PayoffSvg view={view} spot={spot} breakevens={profile.breakevens} levels={levels} width={w} height={h} />}
+    </Sized>
+  ) : null;
 
   return (
     <Panel
@@ -80,105 +237,77 @@ export function BuilderPanel({ legs, onChange, onRemove, onClear, spot, atmIv, e
       label="Builder and payoff"
       className={className}
       actions={
-        <span className="ml-auto flex items-center gap-2">
-          {legs.length > 0 ? (
-            <button type="button" onClick={onClear} className="h-7 rounded-md px-2 text-[13px] text-muted-foreground hover:bg-secondary hover:text-foreground">
-              Clear
-            </button>
-          ) : null}
-          <LaunchSlot />
-        </span>
+        legs.length > 0 ? (
+          <button
+            type="button"
+            onClick={() => {
+              changeLegs([]);
+              setUserExits(null);
+            }}
+            className="ml-auto h-7 rounded-md px-2 text-[13px] text-muted-foreground hover:bg-secondary hover:text-foreground"
+          >
+            Clear
+          </button>
+        ) : null
       }
     >
-      {legs.length === 0 ? (
-        <p className="text-[13px] text-muted-foreground">
-          Pick strikes from the chain to try a trade without placing it. Hover a price and press B to buy or S to sell; pressing again adds or removes a lot.
-        </p>
-      ) : (
-        <div className={cn("grid min-h-0 gap-x-5 gap-y-3", split && "grid-cols-2")}>
-          <div className="flex min-w-0 flex-col gap-3">
-          <ul className="divide-y border-y">
-            {legs.map((leg) => (
-              <li key={leg.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 py-1.5 text-[13px]">
-                <button
-                  type="button"
-                  onClick={() => onChange(leg.id, { side: leg.side === "BUY" ? "SELL" : "BUY" })}
-                  aria-label={`${legName(leg)}: change to ${leg.side === "BUY" ? "sold" : "bought"}`}
-                  className={cn("h-6 w-12 rounded-md border text-xs font-medium", leg.side === "BUY" ? "text-gain" : "text-loss")}
-                >
-                  {leg.side === "BUY" ? "Buy" : "Sell"}
-                </button>
-                <span className="min-w-0 flex-1 tabular-nums">
-                  {legName(leg)} <span className="text-muted-foreground">at {num(leg.premium, 2)}</span>
-                </span>
-                <span className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    aria-label={`${legName(leg)}: one lot less`}
-                    disabled={leg.lots <= 1}
-                    onClick={() => onChange(leg.id, { lots: Math.max(1, leg.lots - 1) })}
-                    className="size-6 rounded-md border disabled:opacity-40"
-                  >
-                    −
-                  </button>
-                  <span className="min-w-12 text-center tabular-nums">
-                    {leg.lots} {leg.lots === 1 ? "lot" : "lots"}
-                  </span>
-                  <button
-                    type="button"
-                    aria-label={`${legName(leg)}: one lot more`}
-                    onClick={() => onChange(leg.id, { lots: leg.lots + 1 })}
-                    className="size-6 rounded-md border"
-                  >
-                    +
-                  </button>
-                </span>
-                <button type="button" onClick={() => onRemove(leg.id)} aria-label={`Remove ${legName(leg)}`} className="text-xs text-muted-foreground underline underline-offset-4 hover:text-foreground">
-                  Remove
-                </button>
-              </li>
-            ))}
-          </ul>
-
-          <dl className="grid grid-cols-3 gap-x-4 gap-y-2 sm:grid-cols-4">
-            <Figure label="Max profit" value={profile.maxProfit === null ? "Unlimited" : rupees(profile.maxProfit, 0)} tone="text-gain" />
-            <Figure label="Max loss" value={profile.maxLoss === null ? "Unlimited" : rupees(Math.abs(profile.maxLoss), 0)} tone="text-loss" />
-            <Figure label={premium >= 0 ? "Net credit" : "Net debit"} value={rupees(Math.abs(premium), 0)} />
-            <Figure label="Breakeven" value={profile.breakevens.length ? profile.breakevens.map((b) => whole(b)).join(", ") : "Never"} />
-          </dl>
-          <dl className="flex flex-wrap gap-x-5 gap-y-0.5 text-xs text-muted-foreground tabular-nums">
-            <div className="flex gap-1.5">
-              <dt>Delta</dt>
-              <dd className="text-foreground">{num(g.delta, 1)}</dd>
-            </div>
-            <div className="flex gap-1.5">
-              <dt>Gamma</dt>
-              <dd className="text-foreground">{num(g.gamma, 3)}</dd>
-            </div>
-            <div className="flex gap-1.5">
-              <dt>Theta</dt>
-              <dd className="text-foreground">{num(g.theta, 1)}</dd>
-            </div>
-            <div className="flex gap-1.5">
-              <dt>Vega</dt>
-              <dd className="text-foreground">{num(g.vega, 1)}</dd>
-            </div>
-          </dl>
-
-          </div>
-          <div className="flex min-w-0 flex-col gap-2">
-          {view ? (
-            <Sized initial={{ w: 420, h: split ? 300 : 210 }} height={split ? 300 : 210} className="overflow-hidden">
-              {({ w, h }) => <PayoffSvg view={view} spot={spot} breakevens={profile.breakevens} width={w} height={h} />}
-            </Sized>
-          ) : null}
-          <p className="text-xs text-muted-foreground">
-            Solid: at expiry. Dashed: today (estimated from each leg&apos;s volatility). Shaded: ±1σ and ±2σ from the at-the-money volatility
-            {sigma != null ? `, ±${whole(sigma)} pts` : ""}.
+      <div className="flex min-h-0 flex-col gap-3.5">
+        <StrategyPicker structures={tiles} active={structure} busy={filling} onPick={(id) => void fill(id)} />
+        {fillError ? (
+          <p role="alert" className="text-xs text-loss">
+            {fillError}
           </p>
-          </div>
-        </div>
-      )}
+        ) : null}
+        <LegsEditor legs={priced} onChange={changeLegs} expiries={expiries} strikesFor={strikesFor} missing={missing} />
+        {priced.length > 0 ? (
+          <>
+            <SummaryRow
+              maxProfit={profile.maxProfit}
+              maxLoss={profile.maxLoss}
+              breakevens={profile.breakevens}
+              pop={popPercent(serverView?.pop)}
+              rewardRisk={rewardRisk(profile.maxProfit, profile.maxLoss)}
+              netPremium={credit}
+              margin={margin}
+              greeks={profile.netGreeks}
+            />
+            <div className={cn("grid gap-x-5 gap-y-3.5", split && "grid-cols-2")}>
+              <div className="flex min-w-0 flex-col gap-1.5">
+                {chart}
+                <p className="text-xs text-muted-foreground">
+                  Solid: at expiry. Dashed: today, estimated from each leg&apos;s volatility. Shaded: ±1σ and ±2σ
+                  {sigma != null ? ` (±${Math.round(sigma).toLocaleString("en-IN")} pts)` : ""}. Red lines: your index exits.
+                </p>
+              </div>
+              {exits}
+            </div>
+            <TradePanel
+              legs={priced}
+              maxLoss={profile.maxLoss}
+              maxLossKnown
+              tag={tag}
+              onTag={setTag}
+              money={money}
+              onMoney={(next) => {
+                setMoney(next);
+                setConfirming(false);
+              }}
+              amount={amountText}
+              onAmount={money === REAL_MONEY ? setRealMoneyText : setPracticeMoneyText}
+              problem={problem}
+              realUnavailable={realUnavailable}
+              confirming={confirming}
+              onTrade={() => (money === REAL_MONEY ? setConfirming(true) : void trade())}
+              onConfirm={() => void trade()}
+              onBack={() => setConfirming(false)}
+              busy={busy}
+              failure={failure}
+              sent={sent}
+              practiceFunds={funds.data ? `Practice account: ${rupees(funds.data.available_funds, 0)} available, ${rupees(funds.data.blocked_funds, 0)} in use` : null}
+            />
+          </>
+        ) : null}
+      </div>
     </Panel>
   );
 }

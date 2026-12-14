@@ -33,14 +33,15 @@ export function sigmaBands(spot: number | null, sigma: number | null): Band[] {
  */
 export function buildPayoffView(
   legs: PayoffLeg[],
-  opts: { spot: number | null; sigma: number | null; years: number; fallbackVol: number; samples?: number },
+  opts: { spot: number | null; sigma: number | null; years: number; fallbackVol: number; samples?: number; include?: number[] },
 ): PayoffView | null {
   if (legs.length === 0) return null;
   const marks = [...legs.map((leg) => leg.strike), ...(opts.spot != null ? [opts.spot] : [])];
   const reach = opts.sigma != null && opts.sigma > 0 ? 2.5 * opts.sigma : (Math.max(...marks) - Math.min(...marks)) * 0.6 + Math.max(...marks) * 0.02;
   const centre = opts.spot ?? marks.reduce((a, b) => a + b, 0) / marks.length;
-  const xMin = Math.max(1, Math.min(Math.min(...marks) - reach * 0.2, centre - reach));
-  const xMax = Math.max(Math.max(...marks) + reach * 0.2, centre + reach);
+  const extra = (opts.include ?? []).filter((v) => Number.isFinite(v) && v > 0);
+  const xMin = Math.max(1, Math.min(Math.min(...marks, ...extra) - reach * 0.2, centre - reach));
+  const xMax = Math.max(Math.max(...marks, ...extra) + reach * 0.2, centre + reach);
   const n = opts.samples ?? 120;
   const xs = Array.from({ length: n + 1 }, (_, i) => xMin + ((xMax - xMin) * i) / n);
   const expiry = xs.map((x) => ({ x, y: totalPayoff(legs, x) }));

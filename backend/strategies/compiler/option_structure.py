@@ -181,6 +181,13 @@ class OptionStructureCompiler(TargetCompiler):
             except ValueError as exc:
                 raise ValidationRefusal("OPTION_PROTECTION_RULE_INVALID", {"message": str(exc)}) from exc
         max_loss = _as_optional_object(payload.get("max_loss"), field="max_loss")
+        run_metadata = _as_optional_object(payload.get("metadata"), field="metadata")
+        tag = None if run_metadata is None else run_metadata.get("tag")
+        if tag is not None and tag not in ("plan", "intuition"):
+            raise ValidationRefusal(
+                "PAYLOAD_INVALID",
+                {"metadata": run_metadata, "message": "metadata.tag must be plan or intuition"},
+            )
 
         resolved_legs: List[Dict[str, Any]] = []
         for index, leg_payload in enumerate(legs_payload):
@@ -256,6 +263,9 @@ class OptionStructureCompiler(TargetCompiler):
         if max_loss is not None:
             logical["max_loss"] = max_loss
             resolved["max_loss"] = max_loss
+        if tag is not None:
+            # Frozen on the plan so the run it creates carries it for the Journal.
+            resolved["tag"] = tag
         return ResolvedPlan(target_kind=self.target_kind, logical=logical, resolved=resolved)
 
     # -- run binding --------------------------------------------------------

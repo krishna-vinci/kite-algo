@@ -4,8 +4,9 @@ import Link from "next/link";
 import { useMemo } from "react";
 
 import { DeckState, TD, TH } from "@/features/deck/components/deck-parts";
-import { useDeckLimits } from "@/features/deck/hooks/use-deck-data";
-import type { Limit, StopTarget } from "@/features/deck/lib/protection";
+import { useDeckLimits, type LimitsView } from "@/features/deck/hooks/use-deck-data";
+import { num } from "@/features/market/lib/format";
+import type { RuleRow } from "@/features/deck/lib/protection";
 import { deckStrategies } from "@/features/deck/lib/deck-model";
 import { FlattenControl } from "@/features/strategies/components/hosted-options-panel";
 import { LIVE_MODE } from "@/features/strategies/lib/modes";
@@ -16,23 +17,48 @@ import { useNow } from "@/lib/owner/queries";
 import type { Portfolio, StrategiesOverview } from "@/lib/owner/types";
 import { cn } from "@/lib/utils";
 
-function LimitText({ name, limit }: Readonly<{ name: string; limit: Limit }>) {
-  const away = limit.away == null ? "" : limit.away < 0 ? " (passed)" : ` (${rupees(limit.away)} away)`;
+function fmt(unit: RuleRow["unit"], value: number): string {
+  if (unit === "inr") return rupees(value);
+  if (unit === "index") return num(value, 0);
+  if (unit === "pct") return `${num(value, 1)}%`;
+  return `${num(value, 1)} pts`;
+}
+
+function awayText(row: RuleRow): string {
+  if (row.away == null) return "";
+  if (row.away < 0) return " (passed)";
+  return row.unit === "inr" ? ` (${rupees(row.away)} away)` : row.unit === "pct" ? ` (${num(row.away, 1)}% away)` : ` (${num(row.away, 0)} pts away)`;
+}
+
+/** One rule: "Stop ₹3,000 (₹1,940 away)", "Index lower 25,650 (250 pts away)", or the trailing stop with where it sits now. */
+function RuleLine({ row }: Readonly<{ row: RuleRow }>) {
+  if (row.trailing) {
+    const t = row.trailing;
+    return (
+      <span className="whitespace-nowrap">
+        Trailing {t.startAt != null ? `from ${rupees(t.startAt)}` : ""}
+        {t.trailBy != null ? `, by ${rupees(t.trailBy)}` : ""}
+        <span className="text-muted-foreground">{t.active === false ? " (not started)" : t.stopNow != null ? `, stop now ${rupees(t.stopNow)}` : ""}</span>
+      </span>
+    );
+  }
   return (
     <span className="whitespace-nowrap">
-      {name} {rupees(limit.amount)}
-      <span className={limit.away != null && limit.away < 0 ? "text-loss" : "text-muted-foreground"}>{away}</span>
+      {row.label} {fmt(row.unit, row.threshold)}
+      <span className={row.away != null && row.away < 0 ? "text-loss" : "text-muted-foreground"}>{awayText(row)}</span>
     </span>
   );
 }
 
-/** "Stop ₹3,000 (₹1,940 away)", "Target ₹2,000 (₹3,200 away)"; nothing when the run has no such rule. */
-function Limits({ limits, className }: Readonly<{ limits: StopTarget | undefined; className?: string }>) {
+/** Every rule of the strategy's open runs with its distance from now; falls back to stop and target when only those are known. */
+function Limits({ limits, className }: Readonly<{ limits: LimitsView | undefined; className?: string }>) {
   if (!limits) return null;
+  const rows: RuleRow[] = limits.rows;
   return (
     <span className={cn("flex flex-col text-xs", className)}>
-      {limits.stop ? <LimitText name="Stop" limit={limits.stop} /> : null}
-      {limits.target ? <LimitText name="Target" limit={limits.target} /> : null}
+      {rows.map((row) => (
+        <RuleLine key={row.key} row={row} />
+      ))}
     </span>
   );
 }
@@ -101,7 +127,7 @@ export function StrategiesTab({ query, portfolio, compact = false }: Readonly<{ 
               <th className={TH}>State</th>
               <th className={cn(TH, "text-right")}>P&amp;L</th>
               <th className={TH}>Holds</th>
-              <th className={TH}>Stop / target</th>
+              <th className={TH}>Exit rules</th>
               <th className={TH}>Last signal</th>
               <th className={TH}>
                 <span className="sr-only">Action</span>

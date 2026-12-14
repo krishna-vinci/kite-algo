@@ -8,6 +8,7 @@ import { fetchOptionRun, fetchOptionRuns, submitFlatten } from "@/lib/hosted-str
 import { fetchTradingRuntimeStatus } from "@/features/trading/api";
 import { renderWithQueryClient } from "@/tests/render-with-query-client";
 
+vi.mock("@/features/market/api", () => ({ fetchIndices: vi.fn().mockResolvedValue({ data: [{ symbol: "NIFTY 50", ltp: 25900 }] }) }));
 vi.mock("@/features/market/hooks/use-layout-mode", () => ({ useLayoutMode: () => "wide" }));
 vi.mock("@/features/trading/api", () => ({ fetchTradingRuntimeStatus: vi.fn() }));
 vi.mock("@/lib/owner/api", () => ({ fetchPortfolio: vi.fn(), fetchStrategiesOverview: vi.fn() }));
@@ -212,6 +213,38 @@ describe("BottomDeck", () => {
     expect(within(idle).queryByText(/Stop|Target/)).not.toBeInTheDocument();
     expect(fetchOptionRun).toHaveBeenCalledTimes(1);
     expect(fetchOptionRun).toHaveBeenCalledWith("s-condor", "r1");
+  });
+
+  it("shows every kind of exit rule with its distance, and the trailing stop's level", async () => {
+    const user = userEvent.setup();
+    window.localStorage.setItem("deck.state", JSON.stringify({ open: true, height: 300 }));
+    const r = (over: Record<string, unknown>) => ({ metric: "strategy_mtm", role: "hard_stop", operator: "lte", threshold: 0, action: "exit", ...over });
+    vi.mocked(fetchOptionRun).mockResolvedValue({
+      run: { underlying: "NIFTY" }, edges: [], refusals: [], greeks: {},
+      frozen: { protection_policy: { rules: [
+        r({ key: "neutral-lower-emergency", metric: "index_ltp", threshold: 25650 }),
+        r({ key: "neutral-upper-emergency", metric: "index_ltp", operator: "gte", threshold: 26150 }),
+        r({ key: "neutral-combined-stop", metric: "combined_premium", operator: "gte", threshold: 120, distance_now: 38 }),
+        r({ key: "neutral-mtm-stop", threshold: -3000 }),
+        r({ key: "neutral-mtm-target", role: "profit_target", operator: "gte", threshold: 2000 }),
+        r({ key: "trail", role: "trailing_stop", activate_at: 1500, trail_by: 800, current_stop: 700, activated: true }),
+      ] }, max_loss: null, expiry_policy: null },
+      pnl: { available: true, reason: null, premium: null, mtm: 940 },
+    } as never);
+    vi.mocked(fetchOptionRuns).mockImplementation((async (id: string) => ({
+      strategy_id: id, coverage: "full", coverage_reason: "",
+      runs: id === "s-condor" ? [{ option_run_id: "r1", status: "entered", underlying: "NIFTY" }] : [],
+    })) as never);
+    renderDeck();
+    await user.click(await screen.findByRole("tab", { name: /Strategies/ }));
+    const panel = await screen.findByRole("tabpanel");
+    const condor = (await within(panel).findByText("Iron condor")).closest("tr") as HTMLElement;
+    expect(await within(condor).findByText(/Index lower 25,650/)).toHaveTextContent("Index lower 25,650 (250 pts away)");
+    expect(within(condor).getByText(/Index upper 26,150/)).toHaveTextContent("(250 pts away)");
+    expect(within(condor).getByText(/Premium stop 120.0 pts/)).toHaveTextContent("(38 pts away)");
+    expect(within(condor).getByText(/Stop ₹3,000/)).toHaveTextContent("Stop ₹3,000 (₹3,940 away)");
+    expect(within(condor).getByText(/Target ₹2,000/)).toHaveTextContent("Target ₹2,000 (₹1,060 away)");
+    expect(within(condor).getByText(/Trailing from ₹1,500/)).toHaveTextContent("Trailing from ₹1,500, by ₹800, stop now ₹700");
   });
 
   it("shows the latest alerts, newest first", async () => {

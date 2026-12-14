@@ -316,3 +316,11 @@ class FrozenProtectionStopTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_a_trailing_stop_alone_is_not_a_loss_guard():
+    from backend.strategies.risk_policy import frozen_protection_stop
+
+    trailing = {"metric": "strategy_mtm", "role": "trailing_stop", "action": "exit"}
+    assert not frozen_protection_stop({"rules": [trailing]})
+    assert frozen_protection_stop({"rules": [trailing, {"metric": "strategy_mtm", "role": "hard_stop"}]})

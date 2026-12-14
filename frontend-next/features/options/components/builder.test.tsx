@@ -1,0 +1,221 @@
+import { screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { useState } from "react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import { BuilderPanel } from "@/features/options/components/builder-panel";
+import { CONFIRM_WORD } from "@/features/options/components/real-money-confirm";
+import { startOnPractice, startOnRealMoney } from "@/features/options/lib/ready-made";
+import { readyMadeRedirect } from "@/features/options/lib/redirect";
+import type { PayoffLeg } from "@/features/options/lib/payoff";
+import { fetchOptionChain, previewReadyMade } from "@/lib/options/api";
+import type { OptionChain, ReadyMadePreview } from "@/lib/options/types";
+import { renderWithQueryClient } from "@/tests/render-with-query-client";
+
+vi.mock("@/lib/options/api", () => ({
+  fetchOptionChain: vi.fn(),
+  fetchReadyMadeStructures: vi.fn().mockResolvedValue(["iron_condor", "bull_call_spread", "buy_call", "bear_put_spread", "short_strangle", "long_straddle"]),
+  previewReadyMade: vi.fn(),
+}));
+vi.mock("@/features/options/lib/ready-made", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/features/options/lib/ready-made")>()),
+  startOnPractice: vi.fn(),
+  startOnRealMoney: vi.fn(),
+  fetchPracticeFunds: vi.fn().mockResolvedValue({ available_funds: 300000, blocked_funds: 0 }),
+}));
+vi.mock("@/features/strategies/hooks/use-hosted-strategies-queries", () => ({
+  useHostedOptions: () => ({
+    data: { execution_modes: ["paper", "live"], live_lanes: ["options"], account_scopes: ["kite:paper-1", "kite:XJJ446"] },
+  }),
+}));
+
+const STRIKES = Array.from({ length: 11 }, (_, i) => 25400 + i * 100);
+const contract = (strike: number, type: "CE" | "PE") => ({
+  token: strike, tsym: `NIFTY${strike}${type}`, lot_size: 75, ltp: Math.max(5, type === "CE" ? 26000 - strike + 40 : strike - 25800 + 40) / 4,
+  iv: 0.14, oi: 1000, delta: type === "CE" ? 0.4 : -0.4, gamma: 0.001, theta: -2, vega: 5, rho: null, updated_at: null,
+});
+const CHAIN: OptionChain = {
+  underlying: "NIFTY", expiry: "2026-12-17", spot_ltp: 25900, atm_strike: 25900, strikes: STRIKES, updated_at: null,
+  chain: STRIKES.map((strike) => ({ strike, ce: contract(strike, "CE"), pe: contract(strike, "PE") })),
+};
+
+const leg = (side: "BUY" | "SELL", type: "CE" | "PE", strike: number) => ({ side, option_type: type, strike, symbol: `N${strike}${type}`, quantity: 75, price: 50 });
+const PREVIEW: ReadyMadePreview = {
+  expiry: "2026-12-17", spot: 25900, updated_at: "now",
+  legs: [leg("SELL", "CE", 26000), leg("BUY", "CE", 26200), leg("SELL", "PE", 25800), leg("BUY", "PE", 25600)],
+  net_premium: { type: "credit", amount_inr: 5000 }, net_greeks: { delta: 0, gamma: 0, theta: 0, vega: 0 },
+  max_loss_inr: 10000, max_profit_inr: 5000, breakevens: [25730, 26070], warnings: [], risk_policy: { naked_permitted: false },
+  family: "neutral_short_premium", bias: "neutral",
+  defaults: { index_lower: 25650, index_upper: 26150, premium_stop_pts: 120, premium_target_pct: 50, mtm_stop_inr: 4000, mtm_target_inr: 2500, trailing: null },
+  rules: [
+    { key: "neutral-lower-emergency", label: "Index lower", threshold: 25650, unit: "index", distance_now: 250 },
+    { key: "neutral-combined-stop", label: "Premium stop", threshold: 120, unit: "pts", distance_now: 38 },
+    { key: "neutral-mtm-stop", label: "MTM stop", threshold: -4000, unit: "inr", distance_now: 1940 },
+  ],
+  margin: { required_inr: 120000, available_inr: 100000, source: "kite_basket" },
+  pop: 0.62,
+};
+
+function Harness({ initial = [] as PayoffLeg[] }) {
+  const [legs, setLegs] = useState<PayoffLeg[]>(initial);
+  return (
+    <BuilderPanel legs={legs} setLegs={setLegs} underlying="NIFTY" pageExpiry="2026-12-17" expiries={["2026-12-17", "2026-12-24"]} pageStrikes={STRIKES} lotSize={75} spot={25900} atmIv={0.14} now={new Date("2026-12-14T06:00:00Z")} />
+  );
+}
+
+async function fillCondor(user: ReturnType<typeof userEvent.setup>) {
+  renderWithQueryClient(<Harness />);
+  await user.click(await screen.findByRole("tab", { name: "Neutral" }));
+  await user.click(await screen.findByRole("button", { name: "Iron condor" }));
+  await screen.findByRole("button", { name: /26,000 call: change to bought/ });
+}
+
+describe("strategy builder", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(fetchOptionChain).mockResolvedValue(CHAIN);
+    vi.mocked(previewReadyMade).mockResolvedValue(PREVIEW);
+    vi.mocked(startOnPractice).mockResolvedValue("hs_practice");
+    vi.mocked(startOnRealMoney).mockResolvedValue("hs_real");
+  });
+
+  it("fills the legs from the server's preview with one click on a tile", async () => {
+    const user = userEvent.setup();
+    await fillCondor(user);
+    expect(previewReadyMade).toHaveBeenCalledWith(
+      { structure: "iron_condor", underlying: "NIFTY", expiry: "2026-12-17", lots: 1, distance_strikes: 4, wing_width: 2 },
+    );
+    expect(screen.getAllByRole("listitem").filter((li) => / (CE|PE)/.test(li.textContent ?? "") && /lot/.test(li.textContent ?? "")).length).toBeGreaterThanOrEqual(4);
+    expect(screen.getByRole("button", { name: "Iron condor", pressed: true })).toBeInTheDocument();
+    expect(screen.getAllByText("Iron condor").length).toBeGreaterThan(0);
+  });
+
+  it("moves every strike with Shift and narrows the shorts with Width, keeping it a condor", async () => {
+    const user = userEvent.setup();
+    await fillCondor(user);
+    await user.click(screen.getByRole("button", { name: "Shift up" }));
+    expect(await screen.findByRole("button", { name: /26,100 call: change to bought/ })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Shift down" }));
+    await user.click(screen.getByRole("button", { name: "Hedge up" }));
+    expect(await screen.findByRole("button", { name: /26,300 call: strike up/ })).toBeInTheDocument();
+    expect(screen.getAllByText("Iron condor").length).toBeGreaterThan(0);
+  });
+
+  it("lets one leg's strike, lots and side change, and calls the result Custom", async () => {
+    const user = userEvent.setup();
+    await fillCondor(user);
+    await user.click(screen.getByRole("button", { name: /26,200 call: one lot more/ }));
+    expect(await screen.findByText("Custom")).toBeInTheDocument();
+    expect(screen.getByText(/Custom trades cannot be launched yet/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /26,200 call: one lot less/ }));
+    await waitFor(() => expect(screen.queryByText("Custom")).not.toBeInTheDocument());
+  });
+
+  it("prefills the exits for the family and shows each one's distance from now", async () => {
+    const user = userEvent.setup();
+    await fillCondor(user);
+    expect(await screen.findByLabelText("Index lower level")).toHaveValue("25650");
+    expect(screen.getByLabelText("Index upper level")).toHaveValue("26150");
+    expect(screen.getByLabelText("Premium stop")).toHaveValue("120");
+    expect(screen.getByLabelText("Premium target")).toHaveValue("50");
+    expect(screen.getByLabelText("MTM stop (₹)")).toHaveValue("4000");
+    expect(screen.getByText("250 pts away")).toBeInTheDocument();
+    expect(screen.getByText("38 pts away")).toBeInTheDocument();
+    expect(screen.getByText("₹1,940 away")).toBeInTheDocument();
+    // The equivalent in other units: 120 points on 75 is ₹9,000; 50% of the premium is points and rupees.
+    expect(screen.getByText("= ₹9,000")).toBeInTheDocument();
+    expect(screen.getByText("−250 pts (−0.97%) from now")).toBeInTheDocument();
+  });
+
+  it("switches a premium exit between points and percent, and shows the trailing inputs when it is on", async () => {
+    const user = userEvent.setup();
+    await fillCondor(user);
+    await user.click(await screen.findByRole("button", { name: "Premium stop: switch to percent" }));
+    expect(screen.getByRole("button", { name: "Premium stop: switch to points" })).toBeInTheDocument();
+    expect(screen.queryByLabelText("Trail by ₹")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("checkbox", { name: "Trail the profit" }));
+    await user.type(screen.getByLabelText("Start trailing at ₹ profit"), "1500");
+    await user.type(screen.getByLabelText("Trail by ₹"), "800");
+    expect(screen.getByLabelText("Trail by ₹")).toHaveValue("800");
+    await user.click(screen.getByRole("button", { name: "Use the suggested rules" }));
+    expect(screen.queryByLabelText("Trail by ₹")).not.toBeInTheDocument();
+  });
+
+  it("shows the summary figures, margin in red when short, and the plan or intuition tag is required to trade", async () => {
+    const user = userEvent.setup();
+    await fillCondor(user);
+    expect(await screen.findByText("62%")).toBeInTheDocument();
+    expect(screen.getByText("Margin needed").closest("div")).toHaveTextContent("₹1,20,000");
+    expect(screen.getByText("Margin needed").closest("div")?.querySelector("dd")).toHaveClass("text-loss");
+    expect(screen.getByText("Short by ₹20,000")).toBeInTheDocument();
+    const trade = screen.getByRole("button", { name: "Trade on practice" });
+    expect(trade).toBeDisabled();
+    expect(screen.getByText("Choose Plan or Intuition first.")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Plan" }));
+    await waitFor(() => expect(trade).toBeEnabled());
+    expect(screen.getByTestId("trade-max-loss")).toHaveTextContent("₹");
+  });
+
+  it("starts on practice with the legs, the exits and the tag, then says so", async () => {
+    const user = userEvent.setup();
+    await fillCondor(user);
+    await user.click(await screen.findByRole("button", { name: "Intuition" }));
+    const trade = screen.getByRole("button", { name: "Trade on practice" });
+    await waitFor(() => expect(trade).toBeEnabled());
+    await user.click(trade);
+    await waitFor(() => expect(startOnPractice).toHaveBeenCalled());
+    const input = vi.mocked(startOnPractice).mock.calls[0][0];
+    expect(input.params).toMatchObject({
+      structure: "iron_condor", underlying: "NIFTY", expiry: "2026-12-17", lots: 1, tag: "intuition",
+      exits: { index_lower: 25650, index_upper: 26150, premium_stop_pts: 120, premium_target_pct: 50, mtm_stop_inr: 4000, mtm_target_inr: 2500, trailing: null },
+    });
+    expect(input.params.legs).toHaveLength(4);
+    expect(input.params.legs?.[0]).toEqual({ option_type: "CE", strike: 26000, side: "SELL", lots: 1, expiry: "2026-12-17" });
+    expect(input.accountScope).toBe("kite:paper-1");
+    expect(await screen.findByText("Started on practice")).toBeInTheDocument();
+    expect(startOnRealMoney).not.toHaveBeenCalled();
+  });
+
+  it("asks for the typed word before real money, then says it was sent for approval", async () => {
+    const user = userEvent.setup();
+    await fillCondor(user);
+    await user.click(await screen.findByRole("button", { name: "Plan" }));
+    await user.click(screen.getByRole("button", { name: "Real money" }));
+    await user.clear(screen.getByLabelText("Real money for it"));
+    await user.type(screen.getByLabelText("Real money for it"), "50000");
+    await user.click(await screen.findByRole("button", { name: "Review and trade with real money" }));
+    const dialog = await screen.findByRole("alertdialog", { name: "Confirm real money" });
+    const confirm = within(dialog).getByRole("button", { name: "Confirm, real money" });
+    expect(confirm).toBeDisabled();
+    expect(startOnRealMoney).not.toHaveBeenCalled();
+    await user.type(within(dialog).getByLabelText(`Type ${CONFIRM_WORD} to confirm`), "real");
+    await user.click(confirm);
+    await waitFor(() => expect(startOnRealMoney).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(startOnRealMoney).mock.calls[0][0]).toMatchObject({ moneyInr: 50000, params: { tag: "plan" } });
+    expect(await screen.findByText("Sent for approval")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Open Approvals" })).toHaveAttribute("href", "/strategies/approvals");
+  });
+
+  it("takes real money only for one lot of a hedged trade", async () => {
+    const user = userEvent.setup();
+    await fillCondor(user);
+    await user.click(await screen.findByRole("button", { name: "Plan" }));
+    await user.click(screen.getByRole("button", { name: "Real money" }));
+    await user.type(screen.getByLabelText("Real money for it"), "50000");
+    const trade = await screen.findByRole("button", { name: "Review and trade with real money" });
+    await waitFor(() => expect(trade).toBeEnabled());
+    for (const name of [/26,000 call: one lot more/, /26,200 call: one lot more/, /25,800 put: one lot more/, /25,600 put: one lot more/]) {
+      await user.click(screen.getByRole("button", { name }));
+    }
+    await waitFor(() => expect(trade).toBeDisabled());
+    expect(screen.getByText("Real money starts with exactly 1 lot.")).toBeInTheDocument();
+  });
+});
+
+describe("the old ready-made address", () => {
+  it("goes to the Options page with the builder open and keeps the other parameters", () => {
+    expect(readyMadeRedirect(undefined)).toBe("/options?builder=1");
+    expect(readyMadeRedirect({ underlying: "BANKNIFTY", expiry: "2026-12-30" })).toBe("/options?underlying=BANKNIFTY&expiry=2026-12-30&builder=1");
+    expect(readyMadeRedirect({ builder: "0", cols: ["oi"], skip: undefined })).toBe("/options?cols=oi&builder=1");
+  });
+});

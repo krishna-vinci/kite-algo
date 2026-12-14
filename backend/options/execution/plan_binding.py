@@ -1549,6 +1549,7 @@ def create_run_from_frozen_plan(
             "worker_run_id": None if worker_run_id is None else str(worker_run_id),
             "plan_id": plan_id,
             "source": "hosted_plan_execution",
+            **({"tag": resolved["tag"]} if resolved.get("tag") else {}),
         },
     )
     return store.create_run(request, db=db)

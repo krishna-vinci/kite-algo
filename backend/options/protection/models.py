@@ -44,6 +44,8 @@ class OptionProtectionRuleModel(BaseModel):
     label: str | None = None
     required: bool | None = None
     source: str | None = None
+    activate_at: float | None = None
+    trail_by: float | None = None
 
 
 class OptionProtectionConfigModel(BaseModel):

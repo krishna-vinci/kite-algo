@@ -822,7 +822,15 @@ class WorkerProtectionRuntime:
             run=option_run,
             protection=protection,
             metric_snapshot=metrics,
+            now=now.isoformat(),
         )
+        if verdict.get("trailing_changed"):
+            # Persist before any exit claim so the ratcheted best survives a restart.
+            await asyncio.to_thread(
+                self._option_run_store().update_trailing_stops,
+                str(option_run.strategy_run_id),
+                verdict.get("trailing_state") or {},
+            )
         try:
             has_open_quantity = float(metrics.get("open_quantity") or 0) > 0
         except (TypeError, ValueError):

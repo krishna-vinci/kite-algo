@@ -139,6 +139,30 @@ class OptionStructureTestCase(unittest.TestCase):
 
 
 class ResolutionTests(OptionStructureTestCase):
+    def test_a_metadata_tag_is_frozen_on_the_plan_and_reaches_the_run_metadata(self):
+        from backend.options.execution.plan_binding import create_run_from_frozen_plan
+        from backend.strategies.compiler.base import ValidationRefusal
+
+        self.option(strike=25000, option_type="CE", token=501)
+        leg = self.leg(strike=25000, option_type="CE", token=501, side="BUY")
+        plan = self.compile(self.payload([leg], metadata={"tag": "intuition"}))
+        self.assertEqual(plan.resolved["tag"], "intuition")
+        self.assertNotIn("tag", self.compile(self.payload([leg])).resolved)  # untagged plans freeze as before
+        with self.assertRaises(ValidationRefusal):
+            self.compile(self.payload([leg], metadata={"tag": "hunch"}))
+
+        class Store:
+            def create_run(self, request, db=None):
+                self.request = request
+                return request
+
+        store = Store()
+        create_run_from_frozen_plan(
+            {"plan_id": "p1", "strategy_id": "s", "resolved_plan": plan.resolved},
+            store=store, strategy_id="s", account_id="a", execution_environment="paper", worker_run_id=None,
+        )
+        self.assertEqual(store.request.metadata["tag"], "intuition")
+
     def test_option_structure_is_a_registered_kind(self):
         from backend.strategies.compiler import compiler_for
 

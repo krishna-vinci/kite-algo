@@ -603,6 +603,9 @@ def frozen_protection_stop(protection_policy: Any) -> bool:
             continue
         metric = str(rule.get("metric") or "").strip()
         action = str(rule.get("action") or "exit").strip().lower()
+        if str(rule.get("role") or "") == "trailing_stop":
+            # A trailing stop only arms after a profit, so it is no loss guard.
+            continue
         if metric in protected_metrics and action == "exit":
             return True
     return False

@@ -135,6 +135,35 @@ export type StartOptionSessionsResponse = {
 };
 
 /** `POST /api/options/ready-made/preview` (`backend/options/strategy/ready_made.py`). */
+/** One leg the builder sends instead of letting the server pick strikes. */
+export type ReadyMadeLeg = {
+  option_type: "CE" | "PE";
+  strike: number;
+  side: "BUY" | "SELL";
+  lots: number;
+  /** YYYY-MM-DD. */
+  expiry: string;
+};
+
+/**
+ * The exit rules the owner can set. Index levels are index prices; premium is the combined premium of the legs,
+ * in points or in percent; MTM is rupees on the whole trade. Every key is optional: the server fills the family's default.
+ */
+export type ExitRules = {
+  index_lower?: number | null;
+  index_upper?: number | null;
+  premium_stop_pts?: number | null;
+  premium_stop_pct?: number | null;
+  premium_target_pts?: number | null;
+  premium_target_pct?: number | null;
+  mtm_stop_inr?: number | null;
+  mtm_target_inr?: number | null;
+  /** Once MTM reaches `activate_at_inr`, close when it falls `trail_by_inr` from its best. */
+  trailing?: { metric: "strategy_mtm"; activate_at_inr: number; trail_by_inr: number } | null;
+};
+
+export type TradeTag = "plan" | "intuition";
+
 export type ReadyMadeParams = {
   structure: string;
   underlying: OptionUnderlying;
@@ -144,6 +173,25 @@ export type ReadyMadeParams = {
   lots: number;
   stop_inr?: number;
   target_inr?: number;
+  legs?: ReadyMadeLeg[];
+  exits?: ExitRules;
+  tag?: TradeTag;
+};
+
+export type StrategyFamily = "directional" | "neutral_short_premium" | "long_vol";
+
+/** One rule the server compiled, with where the market is against it right now. */
+export type PreviewRule = {
+  key: string;
+  label: string;
+  threshold: number;
+  metric?: string;
+  role?: string;
+  operator?: string;
+  /** "inr", "pts", "pct" or "index". */
+  unit?: string;
+  /** How far the live value is from the rule, in the rule's own unit. Null when it cannot be read. */
+  distance_now?: number | null;
 };
 
 export type ReadyMadePreview = {
@@ -164,7 +212,14 @@ export type ReadyMadePreview = {
   max_loss_inr: number | null;
   max_profit_inr: number | null;
   breakevens: number[];
-  rules: { key: string; label: string; threshold: number }[];
+  rules: PreviewRule[];
   warnings: string[];
   risk_policy: Record<string, unknown>;
+  family?: StrategyFamily;
+  bias?: "bullish" | "bearish" | "neutral" | null;
+  /** What the server would use for each exit when the owner sets none. */
+  defaults?: ExitRules;
+  margin?: { required_inr: number; available_inr: number | null; source: string } | null;
+  /** Probability of profit at expiry, 0 to 1 (or a percent: see `popPercent`). */
+  pop?: number | null;
 };
