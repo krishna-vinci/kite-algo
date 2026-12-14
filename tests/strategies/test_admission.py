@@ -1605,6 +1605,22 @@ class StrategyRiskPolicyTests(AdmissionTestCase):
 
     # -- naked exposure -----------------------------------------------------
 
+    def test_live_ready_made_checks_frozen_hedges_and_lots_under_any_ready_made_label(self):
+        self.policy(allocation_inr=1000000.0)
+        self.declare_risk_policy({"naked_permitted": True})
+
+        def plan(legs, label):
+            frozen = self._option_plan(legs, protection_policy=self._index_exit_rule())
+            frozen["resolved_plan"]["structure_id"] = label
+            return frozen
+
+        short, hedge = self._vertical()
+        self._admitted(plan([short, hedge], "long_straddle"))
+        for wrong_hedge in ({**hedge, "option_type": "PE"}, {**hedge, "expiry": "2026-11-05"}):
+            self._refused(plan([short, wrong_hedge], "iron_condor"), "OPTION_NAKED_NOT_PERMITTED")
+        self._refused(plan(self._vertical(unit=150), "iron_condor"), "READY_MADE_LIVE_ONE_LOT_REQUIRED")
+        self._refused(plan([short, hedge, dict(hedge)], "buy_call"), "READY_MADE_LIVE_ONE_LOT_REQUIRED")
+
     def _short_call(self, *, instrument_id="opt-naked-25000CE"):
         return [
             self._option_leg(

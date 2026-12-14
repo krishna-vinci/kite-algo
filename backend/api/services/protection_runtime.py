@@ -22,8 +22,11 @@ from backend.options.protection.live_metrics import (
     open_option_positions,
 )
 from backend.options.protection.runtime import (
+    OPTION_EXIT_PRECEDENCE,
     evaluate_option_protection_state,
     normalize_protection_config as normalize_option_protection_config,
+    option_exit_precedence,
+    option_run_generation,
 )
 from backend.platform.owner_alerts import alert_owner_nowait
 from backend.strategies.execution_snapshot import FINISHED_OPTION_RUN_STATES
@@ -824,12 +827,19 @@ class WorkerProtectionRuntime:
             metric_snapshot=metrics,
             now=now.isoformat(),
         )
-        if verdict.get("trailing_changed"):
-            # Persist before any exit claim so the ratcheted best survives a restart.
-            await asyncio.to_thread(
+        if verdict["trailing_observed"]:
+            # A concurrent evaluator may have raised the peak since our first read.
+            generation = option_run_generation(option_run)
+            committed = await asyncio.to_thread(
                 self._option_run_store().update_trailing_stops,
                 str(option_run.strategy_run_id),
-                verdict.get("trailing_state") or {},
+                verdict["trailing_updates"],
+                generation=generation,
+            )
+            if option_run_generation(committed) != generation or committed.status in FINISHED_OPTION_RUN_STATES:
+                return False
+            verdict = evaluate_option_protection_state(
+                run=committed, protection=protection, metric_snapshot=metrics, now=now.isoformat(),
             )
         try:
             has_open_quantity = float(metrics.get("open_quantity") or 0) > 0
@@ -1143,7 +1153,8 @@ class WorkerProtectionRuntime:
 
         rules: list[dict[str, Any]] = []
         precedence: list[str] = []
-        for source in sources:
+        canonical = False
+        for source_index, source in enumerate(sources):
             raw_rules = source.get("rules") if isinstance(source, dict) else None
             if not isinstance(raw_rules, list):
                 continue
@@ -1155,15 +1166,21 @@ class WorkerProtectionRuntime:
             if not relevant:
                 continue
             normalized = normalize_option_protection_config({"rules": relevant})
-            for rule in normalized["rules"]:
-                if rule not in rules:
-                    rules.append(rule)
+            for index, (raw, rule) in enumerate(zip(relevant, normalized["rules"])):
+                if rule in rules:
+                    continue
+                if not raw.get("key") and any(existing["key"] == rule["key"] for existing in rules):
+                    rule = {**rule, "key": f"rule_{source_index + 1}_{index + 1}"}
+                rules.append(rule)
             for role in normalized["precedence"]:
                 if role not in precedence:
                     precedence.append(role)
+            canonical |= source.get("precedence") == list(OPTION_EXIT_PRECEDENCE)
         if not rules:
             return None
-        return {"rules": rules, "precedence": precedence}
+        if canonical or "trailing_stop" in precedence:
+            precedence = option_exit_precedence(precedence)
+        return normalize_option_protection_config({"rules": rules, "precedence": precedence})
 
     @staticmethod
     def _option_structure_identity(option_run: Any, owner: Dict[str, Any]) -> Optional[Dict[str, Any]]:

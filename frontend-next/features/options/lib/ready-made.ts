@@ -147,7 +147,7 @@ async function startReadyMade(input: StartInput, money: Money): Promise<string> 
       execution_environment: PRACTICE,
     });
   }
-  // The daily run is what enters the next expiry and closes the trade before its own.
+  // Keep daily expiry management. The hosted example stops entering once an explicit basket has a run.
   await saveHostedSchedule(strategyId, {
     version_id,
     execution_mode: money,

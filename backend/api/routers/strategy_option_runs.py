@@ -44,6 +44,7 @@ from backend.api.schemas.strategy_option_runs import (
     OptionRunPnlResponse,
     OptionRunRefusalResponse,
     OptionRunResponse,
+    OptionRunTrailingResponse,
 )
 from backend.api.services.hosted_strategy_authz import authorize_account_scope
 from backend.options.api.market_router import get_options_session_manager
@@ -265,6 +266,7 @@ class _RunReads:
         self._runs: Dict[str, Any] = {}
         self._own_open: Dict[str, Optional[Dict[str, int]]] = {}
         self._owners: Dict[str, Optional[Dict[str, Any]]] = {}
+        self._owner_rows: Dict[str, Dict[str, Any]] = {}
 
     def plans(self, row: Mapping[str, Any]) -> List[Any]:
         run_id = str(row.get("option_run_id") or "")
@@ -358,9 +360,14 @@ class _RunReads:
         elif not isinstance(row, Mapping):
             value = None
         else:
+            self._owner_rows[option_run_id] = dict(row)
             value = _owner_row_out(row)
         self._owners[option_run_id] = value
         return value
+
+    def owner_row(self, option_run_id: str) -> Dict[str, Any]:
+        self.protection_owner(option_run_id)
+        return self._owner_rows.get(option_run_id, {})
 
 
 def _source_plan(row: Mapping[str, Any], plans: List[Any]) -> Any:
@@ -552,8 +559,10 @@ def _legs_out(
     return out
 
 
-def _run_tag(plan: Any) -> Optional[str]:
-    tag = (getattr(plan, "resolved_plan", None) or {}).get("tag")
+def _run_tag(run: Any, entry_plan: Any) -> Optional[str]:
+    tag = (getattr(run, "metadata", None) or {}).get("tag")
+    if tag not in ("plan", "intuition"):
+        tag = (getattr(entry_plan, "resolved_plan", None) or {}).get("tag")
     return str(tag) if tag in ("plan", "intuition") else None
 
 
@@ -561,6 +570,10 @@ def _option_run_out(row: Mapping[str, Any], reads: _RunReads) -> OptionRunRespon
     run_id = str(row.get("option_run_id") or "")
     plans = reads.plans(row)
     source = _source_plan(row, plans)
+    origin_id = str(row.get("originating_plan_id") or "")
+    entry_plan = next((plan for plan in plans if str(plan.plan_id) == origin_id), None)
+    if row.get("originating_phase") not in (None, "entry"):
+        entry_plan = None
     plan_legs = _plan_legs(source)
     plan_id = str(
         getattr(source, "plan_id", "") or row.get("originating_plan_id") or ""
@@ -576,7 +589,7 @@ def _option_run_out(row: Mapping[str, Any], reads: _RunReads) -> OptionRunRespon
         expiry=str(row.get("expiry") or ""),
         product=str(row.get("product") or ""),
         protective_exit_unresolved=bool(row.get("protective_exit_unresolved")),
-        tag=_run_tag(source),
+        tag=_run_tag(reads.durable_run(run_id), entry_plan),
         coverage=str(row.get("coverage") or COVERAGE_UNKNOWN),
         legs=_legs_out(
             row,
@@ -823,6 +836,28 @@ def _pnl(run: Any) -> OptionRunPnlResponse:
     return OptionRunPnlResponse(available=True, reason="", premium=premium, mtm=mtm)
 
 
+def _trailing(run: Any, owner: Dict[str, Any]) -> Optional[OptionRunTrailingResponse]:
+    if run is None:
+        return None
+    from backend.api.services.protection_runtime import WorkerProtectionRuntime
+    from backend.options.protection.evaluator import current_trailing_entry
+    from backend.options.protection.runtime import option_run_generation
+
+    try:
+        config = WorkerProtectionRuntime._option_rule_config(run, owner) or {}
+        generation = option_run_generation(run)
+    except ValueError:
+        return None
+    rule = next((rule for rule in config.get("rules", []) if rule["role"] == "trailing_stop"), None)
+    if rule is None:
+        return None
+    state = current_trailing_entry(rule, (run.metadata or {}).get("trailing_stops") or {}, generation)
+    return OptionRunTrailingResponse(
+        activated=bool(state.get("activated")), best=state.get("best"),
+        stop_now=state.get("stop_level"), generation=generation,
+    )
+
+
 @router.get("/{strategy_id}/option-runs", response_model=OptionRunListResponse)
 async def list_option_runs(
     strategy_id: str,
@@ -910,6 +945,7 @@ async def get_option_run(
         _protection_owner_store(request, session_factory),
     )
     run_out = _option_run_out(row, reads)
+    durable_run = reads.durable_run(str(option_run_id))
     return OptionRunDetailResponse(
         run=run_out,
         edges=[
@@ -923,5 +959,6 @@ async def get_option_run(
         frozen=_frozen(row, reads.plans(row)),
         refusals=_refusals(session_factory, strategy_id=str(strategy_id)),
         greeks=_greeks(row, run_out.legs, request),
-        pnl=_pnl(reads.durable_run(str(option_run_id))),
+        pnl=_pnl(durable_run),
+        trailing=_trailing(durable_run, reads.owner_row(str(option_run_id))),
     )

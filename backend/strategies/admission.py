@@ -58,6 +58,7 @@ ADMISSION_REFUSALS = (
     "STRATEGY_RISK_POLICY_MISSING",
     "OPTION_STRUCTURE_FAMILY_NOT_ALLOWED",
     "OPTION_EXPIRY_POLICY_NOT_ALLOWED",
+    "READY_MADE_LIVE_ONE_LOT_REQUIRED",
     "OPTION_NAKED_NOT_PERMITTED",
     "OPTION_NAKED_REQUIRES_STOP",
     "OPTION_MAX_LOSS_EXCEEDED",
@@ -411,6 +412,7 @@ class AdmissionService:
             frozen_protection_stop,
             operator_risk_policy,
             platform_risk_ceiling,
+            uncovered_ready_made_shorts,
             unhedged_target,
             worst_case_loss_inr,
         )
@@ -429,6 +431,19 @@ class AdmissionService:
             for leg in (resolved.get("legs") or [])
             if isinstance(leg, Mapping)
         ]
+        if execution_environment == "live" and is_option_entry_plan(plan):
+            from backend.options.strategy.ready_made import READY_MADE_STRUCTURES
+
+            if resolved.get("structure_id") in READY_MADE_STRUCTURES:
+                contracts = {(leg["expiry"], leg["option_type"], leg["strike"]) for leg in legs}
+                if len(contracts) != len(legs) or any(not 0 < leg["quantity"] == leg["lot_size"] for leg in legs):
+                    return AdmissionVerdict(False, "READY_MADE_LIVE_ONE_LOT_REQUIRED", detail)
+                uncovered = uncovered_ready_made_shorts(legs)
+                if uncovered:
+                    return AdmissionVerdict(
+                        False, "OPTION_NAKED_NOT_PERMITTED",
+                        {**detail, "uncovered_expiry_types": sorted(uncovered)},
+                    )
         if is_option and declared is None:
             return AdmissionVerdict(
                 False,

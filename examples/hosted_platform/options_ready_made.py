@@ -1,5 +1,5 @@
 """Run once per evaluation on paper or, when the version says live, on real money with the owner approving each entry.
-Enter one structure per expiry and close it near expiry."""
+Enter one structure per expiry, or a single explicit basket, and close it near expiry."""
 
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -92,7 +92,7 @@ def closing_payload(ctx, run, expiry, held=None):
 
 def live_refusal(params):
     """Real money: one lot of a hedged structure, nothing else."""
-    if str(params.get("structure") or "").startswith("short_"):
+    if not params.get("legs") and str(params.get("structure") or "").startswith("short_"):
         return "Real money does not take a naked short. Choose a hedged structure."
     if int(params.get("lots") or 1) != 1 or any(int(leg.get("lots") or 1) != 1 for leg in params.get("legs") or []):
         return "Real money starts with exactly 1 lot."
@@ -181,6 +181,9 @@ def main(ctx):
             exit_run_id = held["option_run_id"]
             payload = closing_payload(ctx, held, expiry)
     else:
+        if params.get("legs") and known_runs:
+            say("The one-shot basket has already been traded.")
+            return 0
         if work.get("coverage") != "known" or any(
             row.get("net_quantity") for row in work.get("positions") or []
         ):
@@ -194,11 +197,7 @@ def main(ctx):
             say(f"Already traded expiry {preview['expiry']}. Waiting for the next one.")
             return 0
         payload = preview["payload"]
-        if live and any(
-            str(leg.get("side") or leg.get("transaction_type") or "").upper() == "SELL" for leg in payload.get("legs") or []
-        ) and not any(
-            str(leg.get("side") or leg.get("transaction_type") or "").upper() == "BUY" for leg in payload.get("legs") or []
-        ):
+        if live and (payload.get("protection_policy") or {}).get("naked"):
             say("Real money does not take a naked short.")
             return 1
 

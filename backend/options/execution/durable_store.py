@@ -620,19 +620,35 @@ class DurableOptionRunStore:
             session.close()
 
     def update_trailing_stops(
-        self, strategy_run_id: str, trailing_state: dict[str, Any]
+        self, strategy_run_id: str, trailing_state: dict[str, Any], *, generation: int,
     ) -> OptionRunState:
-        """Store the trailing-stop ``best`` values under the run lock.
-
-        Ordinary run saves keep this key as stored (see ``_metadata_write``), so
-        only this method moves it, and a restart reads back the same values.
-        """
+        """Merge peaks for the observed generation and return the committed run."""
+        from backend.options.protection.runtime import option_run_generation, trailing_eligible
 
         self._require_id(strategy_run_id)
         session = self._session_factory()
         try:
             run = self._get_run_in_session(session, strategy_run_id, for_update=True)
-            run.metadata = {**(run.metadata or {}), "trailing_stops": dict(trailing_state or {})}
+            if option_run_generation(run) != generation or not trailing_eligible(run):
+                return run
+            stored = (run.metadata or {}).get("trailing_stops") or {}
+            merged = {key: entry for key, entry in stored.items() if entry.get("generation") == generation}
+            for key, incoming in trailing_state.items():
+                if incoming.get("generation") != generation:
+                    continue
+                current = merged.get(key)
+                if current is not None:
+                    best = max(current["best"], incoming["best"])
+                    latest = incoming if incoming["best"] > current["best"] else current
+                    merged[key] = {
+                        **latest, "best": best, "stop_level": round(best - incoming["trail_by"], 6),
+                        "activated": bool(current.get("activated") or incoming.get("activated")),
+                    }
+                else:
+                    merged[key] = incoming
+            if merged == stored:
+                return run
+            run.metadata = {**(run.metadata or {}), "trailing_stops": merged}
             if self._dialect_name(session) == "sqlite":
                 write = "json_set(metadata, '$.trailing_stops', json(:value))"
             else:

@@ -2,7 +2,25 @@
 
 from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from threading import Lock
+from time import monotonic, sleep
+from typing import Any, Callable, TypeVar
+
+
+_T = TypeVar("_T")
+_margin_read_lock = Lock()
+_last_margin_read = float("-inf")
+
+
+def read_kite_margin(read: Callable[[], _T]) -> _T:
+    """Share one broker call per second across the basket margin read path."""
+    global _last_margin_read
+    with _margin_read_lock:
+        delay = _last_margin_read + 1 - monotonic()
+        if delay > 0:
+            sleep(delay)
+        _last_margin_read = monotonic()
+        return read()
 
 
 def finite_amount(value: Any) -> Decimal | None:
@@ -16,7 +34,9 @@ def finite_amount(value: Any) -> Decimal | None:
 def basket_margin(kite: Any, orders: list[dict[str, Any]], *, consider_positions: bool) -> tuple[Decimal, Decimal]:
     """Return the initial requirement and the final margin for a hedge-first basket."""
     orders = sorted(orders, key=lambda order: order["transaction_type"] != "BUY")
-    result = kite.basket_order_margins(orders, consider_positions=consider_positions, mode="compact")
+    result = read_kite_margin(
+        lambda: kite.basket_order_margins(orders, consider_positions=consider_positions, mode="compact")
+    )
     totals = {}
     for key in ("initial", "final"):
         segment = result.get(key) if isinstance(result, Mapping) else None

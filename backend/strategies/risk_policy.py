@@ -611,6 +611,15 @@ def frozen_protection_stop(protection_policy: Any) -> bool:
     return False
 
 
+def uncovered_ready_made_shorts(legs: Sequence[Mapping[str, Any]]) -> set[tuple[str, str]]:
+    """Reserve long quantities against shorts of the same expiry and option type."""
+    net: dict[tuple[str, str], int] = {}
+    for leg in legs:
+        key = (str(leg["expiry"]), str(leg["option_type"]))
+        net[key] = net.get(key, 0) + int(leg["signed_quantity"])
+    return {key for key, quantity in net.items() if quantity < 0}
+
+
 def unhedged_target(plan: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
     """The naked-coverage violation of a frozen target, ignoring its own policy.
 

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import pytest
+from concurrent.futures import Future, ThreadPoolExecutor
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from threading import Event
 
 from tests.support.test_support import install_dependency_stubs
 
@@ -25,8 +27,7 @@ def chain():
 
 
 @pytest.fixture
-def client(chain, monkeypatch):
-    monkeypatch.setattr("backend.options.api.market_router.kite_margin_loader", lambda orders: MARGIN)
+def client(chain):
     app = FastAPI()
     app.include_router(options_market_router)
     app.state.options_session_manager = chain
@@ -37,10 +38,16 @@ def _by_key(preview):
     return {rule["key"]: rule for rule in preview["rules"]}
 
 
-def test_neutral_preview_without_exits_has_family_defaults_and_a_rule_for_each(client):
-    preview = client.post(PATH, json={"structure": "iron_condor", "delta": 0.4, "wing_width": 1}).json()
+def test_neutral_preview_has_defaults_but_only_opted_in_entries_get_family_rules(client):
+    params = {"structure": "iron_condor", "delta": 0.4, "wing_width": 1}
+    legacy = client.post(PATH, json=params).json()
+    assert [(r["key"], r["threshold"]) for r in legacy["rules"]] == [("stop_loss", -5)]
+    target = client.post(PATH, json={**params, "target_inr": 9}).json()
+    assert [(r["key"], r["threshold"]) for r in target["rules"]] == [("stop_loss", -5), ("profit_target", 9)]
+    preview = client.post(PATH, json={**params, "use_family_defaults": True}).json()
     assert preview["family"] == "neutral_short_premium" and preview["bias"] == "neutral"
     defaults = preview["defaults"]
+    assert defaults == legacy["defaults"]
     assert set(defaults) == {
         "index_lower", "index_upper", "premium_stop_pts", "premium_stop_pct",
         "premium_target_pts", "premium_target_pct", "mtm_stop_inr", "mtm_target_inr", "trailing",
@@ -97,11 +104,11 @@ def test_both_units_for_one_premium_rule_is_a_422_and_an_index_exit_through_spot
 
 
 def test_directional_and_long_vol_families(client):
-    call = client.post(PATH, json={"structure": "buy_call"}).json()
+    call = client.post(PATH, json={"structure": "buy_call", "exits": {}}).json()
     assert call["family"] == "directional" and call["bias"] == "bullish"
     assert call["defaults"]["premium_stop_pts"] is None
     assert {r["metric"] for r in call["rules"]} == {"index_ltp", "strategy_mtm"}
-    straddle = client.post(PATH, json={"structure": "long_straddle"}).json()
+    straddle = client.post(PATH, json={"structure": "long_straddle", "exits": {}}).json()
     assert straddle["family"] == "long_vol"
     assert {r["metric"] for r in straddle["rules"]} == {"combined_premium", "strategy_mtm"}
     assert straddle["defaults"]["index_lower"] is None
@@ -139,11 +146,35 @@ def test_explicit_legs_are_used_exactly(client, chain):
     assert preview["expiry"] == expiry
     assert [leg["selection"]["strike"] for leg in preview["payload"]["legs"]] == [105, 110]
     assert [leg["ratio"] for leg in preview["payload"]["legs"]] == [2, 2]
-    assert preview["family"] == "directional"  # the structure name still sets the family
+    assert preview["family"] == "directional"
     assert preview["payload"]["protection_policy"]["naked"] is False
     naked = client.post(PATH, json={"structure": "short_strangle", "legs": [{**legs[0]}]}).json()
     assert naked["payload"]["protection_policy"]["naked"] is True
     assert naked["legs"][0]["role"] == "naked"
+
+
+def test_preview_detects_uncovered_short_quantity_regardless_of_label(client, chain):
+    short, hedge = [{**leg, "expiry": chain.expiry} for leg in _legs()]
+    for wrong_hedge in ({**hedge, "option_type": "PE"}, {**hedge, "lots": 1}):
+        preview = client.post(PATH, json={"structure": "iron_condor", "legs": [short, wrong_hedge]}).json()
+        assert preview["risk_policy"]["naked_permitted"] is True
+        assert preview["legs"][0]["role"] == "naked"
+
+
+def test_explicit_defaults_use_legs_and_omit_thresholds_breached_at_entry(client, chain):
+    legs = [{**leg, "expiry": chain.expiry} for leg in _legs()]
+    spread = client.post(PATH, json={"structure": "long_straddle", "legs": legs, "exits": {}}).json()
+    assert (spread["family"], spread["bias"]) == ("directional", "bearish")
+    assert all(rule["metric"] != "combined_premium" for rule in spread["rules"])
+
+    for row in chain.rows:
+        row["ce"]["ltp"] = row["pe"]["ltp"] = 5
+    condor_legs = [*legs, *[{**leg, "option_type": "PE", "strike": 200 - leg["strike"]} for leg in legs]]
+    even = client.post(PATH, json={"structure": "buy_call", "legs": condor_legs, "exits": {}}).json()
+    assert even["family"] == "neutral_short_premium"
+    assert even["defaults"]["premium_stop_pts"] is None and even["defaults"]["premium_target_pct"] is None
+    assert not any(rule["metric"] == "combined_premium" for rule in even["rules"])
+    assert any("already breached at entry" in warning for warning in even["warnings"])
 
 
 def test_explicit_leg_validation(client, chain):
@@ -169,14 +200,20 @@ def test_tag_lands_in_the_payload_metadata(client):
 
 
 def test_margin_comes_from_the_loader_is_cached_and_degrades_to_null_with_a_warning(chain, monkeypatch):
+    from backend.app import middleware
+
     calls = []
 
-    def loader(orders):
+    def loader(orders, *, account_scope):
+        assert account_scope == "kite:system-test"
         calls.append(orders)
         return MARGIN
 
     monkeypatch.setattr("backend.options.api.market_router.kite_margin_loader", loader)
+    monkeypatch.setattr("backend.options.api.market_router._owner_margin_scope", lambda: "kite:system-test")
+    monkeypatch.setattr(middleware, "get_optional_app_user", lambda _request: {"id": "owner"})
     app = FastAPI()
+    middleware.setup_middleware(app)
     app.include_router(options_market_router)
     app.state.options_session_manager = chain
     client = TestClient(app)
@@ -186,7 +223,7 @@ def test_margin_comes_from_the_loader_is_cached_and_degrades_to_null_with_a_warn
     assert [o["transaction_type"] for o in calls[0]] == ["BUY", "SELL"] or len(calls[0]) == 2
     assert all(o["variety"] == "regular" and o["order_type"] == "MARKET" for o in calls[0])
 
-    def broken(orders):
+    def broken(orders, *, account_scope):
         raise RuntimeError("kite down")
 
     ready_made._MARGIN_CACHE.clear()
@@ -206,13 +243,61 @@ def test_margin_cache_expires_after_fifteen_seconds():
         calls.append(1)
         return MARGIN
 
-    ready_made.with_margin(dict(result), loader, clock=lambda: now[0])
+    ready_made.with_margin(dict(result), loader, account_scope="kite:A", clock=lambda: now[0])
     now[0] = 14.0
-    ready_made.with_margin(dict(result), loader, clock=lambda: now[0])
+    ready_made.with_margin(dict(result), loader, account_scope="kite:A", clock=lambda: now[0])
     assert len(calls) == 1
     now[0] = 16.0
-    ready_made.with_margin(dict(result), loader, clock=lambda: now[0])
+    ready_made.with_margin(dict(result), loader, account_scope="kite:A", clock=lambda: now[0])
     assert len(calls) == 2
+
+
+def test_margin_coalesces_concurrent_reads_shares_broker_limit_and_skips_invalid_cache(chain, monkeypatch):
+    from importlib import import_module
+    from types import SimpleNamespace
+
+    module = import_module("backend.options.execution.basket_margin")
+    now, calls = [100.0], []
+    joined = Event()
+
+    class ObservedFuture(Future):
+        def result(self, timeout=None):
+            joined.set()
+            return super().result(timeout)
+
+    def broker_basket(*_args, **_kwargs):
+        calls.append(("basket", now[0]))
+        return {"final": {"total": 100}}
+
+    def broker_funds():
+        calls.append(("funds", now[0]))
+        balance = float("nan") if len(calls) == 3 else 200
+        return {"equity": {"available": {"live_balance": balance}}}
+
+    kite = SimpleNamespace(basket_order_margins=broker_basket, margins=broker_funds)
+    monkeypatch.setattr(module, "_last_margin_read", float("-inf"))
+    monkeypatch.setattr(module, "monotonic", lambda: now[0])
+    monkeypatch.setattr(module, "sleep", lambda delay: now.__setitem__(0, now[0] + delay))
+    monkeypatch.setattr(ready_made, "Future", ObservedFuture)
+    monkeypatch.setattr("backend.strategies.plan_pipeline._live_kite_for_account", lambda _: kite)
+    result = {"legs": [{"exchange": "NFO", "symbol": "X", "side": "BUY", "quantity": 1}], "warnings": []}
+    module.basket_margin(kite, [{"transaction_type": "BUY"}], consider_positions=False)
+
+    started = Event()
+
+    def loader(orders):
+        started.set()
+        assert joined.wait(5)
+        return ready_made.kite_margin_loader(orders, account_scope="kite:A")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(ready_made.with_margin, dict(result), loader, account_scope="kite:A")
+        assert started.wait(5)
+        second = pool.submit(ready_made.with_margin, dict(result), loader, account_scope="kite:A")
+        assert first.result(timeout=5)["margin"] is second.result(timeout=5)["margin"] is None
+    assert calls == [("basket", 100), ("basket", 101), ("funds", 102)]
+    assert ready_made.with_margin(dict(result), loader, account_scope="kite:A")["margin"]["available_inr"] == 200
+    assert calls[-2:] == [("basket", 103), ("funds", 104)]
 
 
 def test_probability_of_profit_is_a_lognormal_chance_and_null_without_iv(client, chain):

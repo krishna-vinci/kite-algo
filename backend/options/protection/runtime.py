@@ -8,10 +8,18 @@ from typing import Any
 
 from backend.options.execution.models import OptionRunState
 
-from .evaluator import advance_trailing_state, evaluate_option_rules
+from .evaluator import advance_trailing_state, current_trailing_entry, evaluate_option_rules, trailing_state_key
 from .exit_builder import build_grouped_exit_orders
 from .metrics import derive_protection_metrics
 from .models import SUPPORTED_PROTECTION_METRIC_KEYS
+
+OPTION_EXIT_PRECEDENCE = ("emergency_guard", "hard_stop", "trailing_stop", "profit_target")
+
+
+def option_exit_precedence(roles: list[str]) -> list[str]:
+    return [role for role in OPTION_EXIT_PRECEDENCE if role in roles] + [
+        role for role in roles if role not in OPTION_EXIT_PRECEDENCE
+    ]
 
 
 def normalize_protection_config(protection: Any) -> dict[str, Any]:
@@ -27,6 +35,7 @@ def normalize_protection_config(protection: Any) -> dict[str, Any]:
         raise ValueError("Protection rules must be a list")
 
     normalized_rules: list[dict[str, Any]] = []
+    keys: set[str] = set()
     for index, raw in enumerate(raw_rules):
         if not isinstance(raw, dict):
             raise ValueError(f"Protection rule at index {index} must be an object")
@@ -51,8 +60,12 @@ def normalize_protection_config(protection: Any) -> dict[str, Any]:
         if action != "exit":
             raise ValueError(f"Unsupported option protection action: {action}")
 
+        key = str(raw.get("key") or f"rule_{index + 1}")
+        if key in keys:
+            raise ValueError(f"Duplicate protection rule key: {key}")
+        keys.add(key)
         normalized = {
-            "key": raw.get("key") or f"rule_{index + 1}",
+            "key": key,
             "metric": metric,
             "operator": operator,
             "threshold": threshold,
@@ -67,17 +80,21 @@ def normalize_protection_config(protection: Any) -> dict[str, Any]:
     if raw_precedence is None:
         precedence: list[str] = [str(rule.get("role") or "exit") for rule in normalized_rules]
         if "trailing_stop" in precedence:
-            # A trailing stop is checked right after the hard stops, ahead of targets.
-            canonical = ["emergency_guard", "hard_stop", "trailing_stop", "profit_target"]
-            precedence = [role for role in canonical if role in precedence] + [
-                role for role in precedence if role not in canonical
-            ]
+            precedence = option_exit_precedence(precedence)
     else:
         if not isinstance(raw_precedence, list):
             raise ValueError("Protection precedence must be a list")
         precedence = [str(item) for item in raw_precedence]
 
     return {"rules": normalized_rules, "precedence": precedence}
+
+
+def option_run_generation(run: OptionRunState) -> int:
+    return int((run.metadata or {}).get("structure_generation") or 1)
+
+
+def trailing_eligible(run: OptionRunState) -> bool:
+    return run.status == "entered" and not run.pending_legs and not run.failed_legs
 
 
 def _normalize_trailing(raw: dict[str, Any], metric: str, index: int) -> dict[str, Any]:
@@ -116,15 +133,25 @@ def evaluate_option_protection_state(
     if previous_trailing is None:
         stored = (run.metadata or {}).get("trailing_stops") if isinstance(run.metadata, dict) else None
         previous_trailing = stored if isinstance(stored, dict) else {}
-    live_observation = metric_snapshot is not None
+    live_observation = metric_snapshot is not None and trailing_eligible(run)
+    trailing_rules = [rule for rule in rules if rule["role"] == "trailing_stop"]
+    generation = option_run_generation(run) if trailing_rules and live_observation else None
     next_trailing = (
-        advance_trailing_state(metrics=metrics, rules=rules, state=previous_trailing, now=now)
-        if live_observation
+        advance_trailing_state(metrics=metrics, rules=trailing_rules, state=previous_trailing, now=now, generation=generation)
+        if generation is not None
         else dict(previous_trailing)
     )
+    active_trailing = {}
+    if generation is not None:
+        for rule in trailing_rules:
+            entry = current_trailing_entry(rule, next_trailing, generation)
+            if entry:
+                active_trailing[trailing_state_key(rule)] = dict(entry)
     trailing_fields = {
         "trailing_state": next_trailing,
+        "trailing_updates": active_trailing,
         "trailing_changed": next_trailing != previous_trailing,
+        "trailing_observed": generation is not None and metrics.get("strategy_mtm") is not None,
     }
     unavailable_metrics = _unavailable_rule_metrics(
         run, rules
@@ -143,7 +170,7 @@ def evaluate_option_protection_state(
         metrics=metrics,
         rules=rules,
         precedence=config.get("precedence") or [],
-        trailing_state=next_trailing if live_observation else None,
+        trailing_state=active_trailing if live_observation else None,
     )
     if matched is None:
         return {

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import math
 import time
+from concurrent.futures import Future
 from datetime import date, datetime, timezone
+from threading import Lock
 from typing import Any, Callable, Literal, Optional, get_args
 
 from fastapi import HTTPException
@@ -19,10 +21,13 @@ from backend.options.market.freshness import (
 )
 from backend.options.market.greeks import aggregate_run_greeks, build_greeks_view
 from backend.options.market.service import OptionsMarketService
-from backend.strategies.risk_policy import classify_structure_family, worst_case_loss_inr
+from backend.options.protection.runtime import OPTION_EXIT_PRECEDENCE
+from backend.strategies.risk_policy import (
+    classify_structure_family, uncovered_ready_made_shorts, worst_case_loss_inr,
+)
 
-from .compiler import compile_option_strategy_preview
-from .models import SelectedOptionLeg, StrategyProtectionPreferences
+from .compiler import _infer_strategy_shape, compile_option_strategy_preview
+from .models import MetricKind, NormalizedRule, RuleRole, SelectedOptionLeg, StrategyProtectionPreferences
 
 Structure = Literal[
     "long_straddle", "short_straddle", "long_strangle", "short_strangle",
@@ -89,6 +94,7 @@ class ReadyMadeRequest(BaseModel):
     target_inr: float | None = Field(default=None, ge=0.01)
     legs: list[LegRequest] | None = Field(default=None, min_length=1, max_length=8)
     exits: ExitsRequest | None = None
+    use_family_defaults: bool = False
     tag: Literal["plan", "intuition"] | None = None
 
 
@@ -168,24 +174,6 @@ def _explicit_selection(params: ReadyMadeRequest) -> tuple[str, list[dict]]:
     if len(set(keys)) != len(keys):
         raise _refusal("READY_MADE_DUPLICATE_LEG", "Each strike and option type can appear once.")
     return expiries.pop().isoformat(), [{"option_type": leg.option_type, "strike": leg.strike} for leg in legs]
-
-
-def _explicit_roles(sides: list[str], contracts: list[dict]) -> list[str | None]:
-    """Coverage role per leg: a short is covered by a long of the same type at or beyond its strike."""
-    longs = [(c["option_type"], c["strike"]) for c, side in zip(contracts, sides) if side == "BUY"]
-
-    def covered(contract: dict) -> bool:
-        kind, strike = contract["option_type"], contract["strike"]
-        return any(k == kind and (s >= strike if kind == "CE" else s <= strike) for k, s in longs)
-
-    roles: list[str | None] = []
-    any_short = "SELL" in sides
-    for contract, side in zip(contracts, sides):
-        if side == "SELL":
-            roles.append("short" if covered(contract) else "naked")
-        else:
-            roles.append("hedge" if any_short else None)
-    return roles
 
 
 def _strike_step(rows: list[dict]) -> float:
@@ -282,9 +270,11 @@ def _default_exits(
     }
 
 
-def _merge_exits(defaults: dict, params: ReadyMadeRequest) -> dict:
+def _merge_exits(defaults: dict, params: ReadyMadeRequest, *, family_defaults: bool) -> dict:
     """Defaults, overridden by what the owner sent. Null switches a rule off."""
-    merged = dict(defaults)
+    merged = dict(defaults) if family_defaults else dict.fromkeys(defaults)
+    if not family_defaults:
+        merged["mtm_stop_inr"] = defaults["mtm_stop_inr"]
     exits = params.exits
     sent = set(exits.model_fields_set) if exits else set()
     legacy = {"mtm_stop_inr": params.stop_inr, "mtm_target_inr": params.target_inr}
@@ -358,6 +348,37 @@ def _rule_view(rule: Any, current: dict[str, float]) -> tuple[dict, dict]:
     return frozen, {**frozen, "unit": _UNITS[metric], "distance_now": distance}
 
 
+def _omit_breached_defaults(defaults: dict, rules: list[NormalizedRule], current: dict, warnings: list[str]) -> None:
+    for rule in rules:
+        value = current[rule.metric.value]
+        breached = value <= rule.threshold if rule.operator == "lte" else value >= rule.threshold
+        if not breached:
+            continue
+        if rule.metric == MetricKind.INDEX_LTP:
+            keys = ("index_lower" if rule.operator == "lte" else "index_upper",)
+        elif rule.metric == MetricKind.COMBINED_PREMIUM:
+            prefix = "premium_stop" if rule.role == RuleRole.HARD_STOP else "premium_target"
+            keys = (f"{prefix}_pts", f"{prefix}_pct")
+        else:
+            keys = ("mtm_stop_inr" if rule.role == RuleRole.HARD_STOP else "mtm_target_inr",)
+        for key in keys:
+            defaults[key] = None
+        warnings.append(f"Omitted the default {rule.label} because it is already breached at entry.")
+
+
+def _legacy_rules(exits: dict) -> list[NormalizedRule]:
+    rules = [NormalizedRule(
+        key="stop_loss", label="Stop loss (₹)", metric=MetricKind.STRATEGY_MTM,
+        role=RuleRole.HARD_STOP, operator="lte", threshold=-exits["mtm_stop_inr"], source="user_input",
+    )]
+    if exits["mtm_target_inr"] is not None:
+        rules.append(NormalizedRule(
+            key="profit_target", label="Profit target (₹)", metric=MetricKind.STRATEGY_MTM,
+            role=RuleRole.PROFIT_TARGET, operator="gte", threshold=exits["mtm_target_inr"], source="user_input",
+        ))
+    return rules
+
+
 def _check_exit_levels(exits: dict, family: str, spot: float, warnings: list[str]) -> None:
     lower, upper = exits["index_lower"], exits["index_upper"]
     if lower is not None and lower >= spot:
@@ -374,7 +395,6 @@ def _check_exit_levels(exits: dict, family: str, spot: float, warnings: list[str
 
 def build_ready_made(
     market: OptionsMarketService, params: ReadyMadeRequest, *, now: datetime | None = None,
-    margin_loader: "Callable[[list[dict]], dict | None] | None" = None,
 ) -> dict:
     """Price the chosen contracts and return the exact proposal payload and its preview."""
     underlying = params.underlying.upper()
@@ -420,9 +440,7 @@ def build_ready_made(
     structure = params.structure
     if explicit:
         sides = [leg.side for leg in params.legs]
-        roles = _explicit_roles(sides, contracts)
         lots_by_leg = [leg.lots for leg in params.legs]
-        naked = "naked" in roles
     else:
         atm = _finite(chain.get("atm_strike"))
         wide = structure.endswith("strangle") or structure == "iron_condor"
@@ -435,18 +453,13 @@ def build_ready_made(
 
         is_short = structure.startswith("short_") or structure == "iron_condor"
         sides = ["SELL" if is_short else "BUY"] * len(contracts)
-        naked = structure in {"short_straddle", "short_strangle"}
-        roles = ["naked" if naked else "short" if is_short else None] * len(contracts)
         if structure == "iron_condor" or structure.endswith("_spread"):
             wings = [
                 {"option_type": leg["option_type"], "strike": _outer_strike(rows, leg, params.wing_width)}
                 for leg in contracts
             ]
-            if not is_short:
-                roles[0] = "hedge"
             contracts += resolve(wings)
             sides += ["BUY" if is_short else "SELL"] * len(wings)
-            roles += ["hedge" if is_short else "short"] * len(wings)
         lots_by_leg = [1] * len(contracts)
 
     packets = {
@@ -456,7 +469,7 @@ def build_ready_made(
     legs, proposal_legs = [], []
     warnings = ["Premium and expiry payoff estimates use chain prices and exclude charges."]
     exchange = options_exchange_for(underlying)
-    for contract, side, role, leg_lots in zip(contracts, sides, roles, lots_by_leg):
+    for contract, side, leg_lots in zip(contracts, sides, lots_by_leg):
         packet = packets.get(contract["instrument_token"]) or {}
         symbol = contract["tradingsymbol"]
         price = _finite(packet.get("ltp"))
@@ -475,19 +488,28 @@ def build_ready_made(
         quantity = contract["lot_size"] * leg_lots * params.lots
         legs.append({
             "symbol": symbol, "exchange": exchange, "strike": strike, "option_type": kind,
-            "side": side, "role": role, "quantity": quantity, "price": price, "greeks": greeks,
+            "side": side, "expiry": expiry, "quantity": quantity, "price": price, "greeks": greeks,
             "signed_quantity": quantity if side == "BUY" else -quantity, "reference_price": price,
             "token": contract["instrument_token"], "lot_size": contract["lot_size"], "lots": leg_lots,
         })
         # Pin the strikes used to price the rules. The proposal compiler still
         # resolves and validates these contracts against the chain and catalog.
         proposal_leg = {
-            "side": side, "role": role, "selection": {"option_type": kind, "strike": strike},
+            "side": side, "selection": {"option_type": kind, "strike": strike},
             "reference_price": price,
         }
         if explicit:
             proposal_leg["ratio"] = leg_lots
         proposal_legs.append(proposal_leg)
+
+    uncovered = uncovered_ready_made_shorts(legs)
+    naked = bool(uncovered)
+    for leg, proposal_leg in zip(legs, proposal_legs):
+        if leg["side"] == "SELL":
+            role = "naked" if (expiry, leg["option_type"]) in uncovered else "short"
+        else:
+            role = "hedge" if "SELL" in sides else None
+        leg["role"] = proposal_leg["role"] = role
 
     net_greeks = aggregate_run_greeks(
         [(leg["symbol"], leg["signed_quantity"]) for leg in legs],
@@ -511,13 +533,11 @@ def build_ready_made(
         )
         for leg in legs
     ]
-    # The structure name picks the family and defaults even when the legs are explicit.
-    probe = compile_option_strategy_preview(
-        underlying=underlying, template_id=structure, strategy_type=structure,
-        current_spot=spot, legs=selected,
+    template_id = None if explicit else structure
+    _, inferred_family, bias, *_ = _infer_strategy_shape(
+        template_id=template_id, strategy_type=structure, legs=selected,
     )
-    family = probe.inferred_family.value.replace("-", "_")
-    bias = probe.direction_bias
+    family = inferred_family.value.replace("-", "_")
 
     iv = _atm_iv(chain, rows, legs)
     years = _years_to_expiry(expiry, moment)
@@ -532,15 +552,21 @@ def build_ready_made(
         family=family, bias=bias, spot=spot, step=_strike_step(rows), sigma_move=sigma_move,
         entry_points=entry_points, mtm_stop=default_stop, mtm_target=default_target,
     )
-    exits = _merge_exits(defaults, params)
-    _check_exit_levels(exits, family, spot, warnings)
 
-    preview = compile_option_strategy_preview(
-        underlying=underlying, template_id=structure, strategy_type=structure,
-        current_spot=spot, legs=selected, protection_preferences=_preferences(exits),
-    )
-    current = {"index_ltp": spot, "combined_premium": round(entry_points, 6), "strategy_mtm": 0.0}
-    views = [_rule_view(rule, current) for rule in preview.rules]
+    def compile_rules(exits: dict) -> list[NormalizedRule]:
+        return compile_option_strategy_preview(
+            underlying=underlying, template_id=template_id, strategy_type=structure,
+            current_spot=spot, legs=selected, protection_preferences=_preferences(exits),
+        ).rules
+
+    current = {"index_ltp": spot, "combined_premium": round(round(credit, 2) / unit_quantity, 6), "strategy_mtm": 0.0}
+    if explicit:
+        _omit_breached_defaults(defaults, compile_rules(defaults), current, warnings)
+    family_defaults = params.exits is not None or params.use_family_defaults
+    exits = _merge_exits(defaults, params, family_defaults=family_defaults)
+    _check_exit_levels(exits, family, spot, warnings)
+    compiled = compile_rules(exits) if family_defaults else _legacy_rules(exits)
+    views = [_rule_view(rule, current) for rule in compiled]
     rules = [frozen for frozen, _ in views]
     stop = exits["mtm_stop_inr"]
     if loss is not None and stop is not None and stop > loss:
@@ -555,6 +581,8 @@ def build_ready_made(
         "legs": proposal_legs,
         "protection_policy": {"naked": naked, "rules": rules},
     }
+    if family_defaults:
+        payload["protection_policy"]["precedence"] = list(OPTION_EXIT_PRECEDENCE)
     if params.tag:
         payload["metadata"] = {"tag": params.tag}
     result = {
@@ -562,7 +590,7 @@ def build_ready_made(
         "updated_at": chain["updated_at"],
         "family": family, "bias": bias, "tag": params.tag,
         "legs": [
-            {key: value for key, value in leg.items() if key not in {"signed_quantity", "reference_price", "token", "lot_size", "lots"}}
+            {key: value for key, value in leg.items() if key not in {"signed_quantity", "reference_price", "token", "lot_size", "lots", "expiry"}}
             for leg in legs
         ],
         "net_premium": {
@@ -588,12 +616,13 @@ def build_ready_made(
         },
         "payload": payload,
     }
-    if margin_loader is not None:
-        with_margin(result, margin_loader)
     return result
 
 
-_MARGIN_CACHE: dict[str, tuple[float, dict | None, str | None]] = {}
+_MarginKey = tuple[str, tuple[tuple[str, str, str, int], ...]]
+_MARGIN_CACHE: dict[_MarginKey, tuple[float, dict]] = {}
+_MARGIN_IN_FLIGHT: dict[_MarginKey, Future[dict | None]] = {}
+_MARGIN_LOCK = Lock()
 MARGIN_CACHE_SECONDS = 15.0
 
 
@@ -609,43 +638,54 @@ def _margin_orders(result: dict) -> list[dict]:
 
 
 def with_margin(
-    result: dict, loader: Callable[[list[dict]], dict | None], *, clock: Callable[[], float] = time.monotonic,
+    result: dict, loader: Callable[[list[dict]], dict | None], *,
+    account_scope: str, clock: Callable[[], float] = time.monotonic,
 ) -> dict:
-    """Add the broker's basket margin. It only reads; a failure gives null and a warning.
-
-    Answers are kept for 15 seconds per set of legs so a busy builder does not hammer the broker.
-    """
+    """Reuse a finite broker quote or join the in-flight read for this account and basket."""
     orders = _margin_orders(result)
-    key = "|".join(f"{o['tradingsymbol']}:{o['transaction_type']}:{o['quantity']}" for o in sorted(orders, key=lambda o: o["tradingsymbol"]))
-    cached = _MARGIN_CACHE.get(key)
-    if cached and clock() - cached[0] < MARGIN_CACHE_SECONDS:
-        margin, problem = cached[1], cached[2]
-    else:
+    key = (account_scope, tuple(sorted(
+        (order["exchange"], order["tradingsymbol"], order["transaction_type"], order["quantity"]) for order in orders
+    )))
+    with _MARGIN_LOCK:
+        cached = _MARGIN_CACHE.get(key)
+        if cached and clock() - cached[0] < MARGIN_CACHE_SECONDS:
+            result["margin"] = dict(cached[1])
+            return result
+        pending = _MARGIN_IN_FLIGHT.get(key)
+        leader = pending is None
+        if leader:
+            pending = _MARGIN_IN_FLIGHT[key] = Future()
+    if leader:
+        margin = None
         try:
-            margin, problem = loader(orders), None
-            if margin is None:
-                problem = "Margin preview is unavailable."
-        except Exception:  # noqa: BLE001 - the preview never fails because the broker read did
-            margin, problem = None, "Margin preview is unavailable."
-        _MARGIN_CACHE[key] = (clock(), margin, problem)
-        if len(_MARGIN_CACHE) > 64:
-            for stale in [name for name, entry in _MARGIN_CACHE.items() if clock() - entry[0] >= MARGIN_CACHE_SECONDS]:
-                del _MARGIN_CACHE[stale]
-    result["margin"] = margin
-    if problem:
-        result["warnings"] = [*result["warnings"], problem]
+            quote = loader(orders) or {}
+            required, available = _finite(quote.get("required_inr")), _finite(quote.get("available_inr"))
+            if required is not None and required >= 0 and available is not None:
+                margin = {"required_inr": required, "available_inr": available, "source": quote["source"]}
+        except Exception:  # noqa: BLE001 - broker/read failure leaves the rest of the preview available
+            pass
+        finally:
+            with _MARGIN_LOCK:
+                if margin is not None:
+                    _MARGIN_CACHE.pop(key, None)
+                    _MARGIN_CACHE[key] = (clock(), margin)
+                    if len(_MARGIN_CACHE) > 64:
+                        del _MARGIN_CACHE[next(iter(_MARGIN_CACHE))]
+                pending.set_result(margin)
+                del _MARGIN_IN_FLIGHT[key]
+    margin = pending.result()
+    result["margin"] = dict(margin) if margin is not None else None
+    if margin is None:
+        result["warnings"] = [*result["warnings"], "Margin preview is unavailable."]
     return result
 
 
-def kite_margin_loader(orders: list[dict]) -> dict | None:
-    """Kite basket margin and live funds for the system account. Read-only; never places an order."""
-    from backend.app.database import SessionLocal
-    from backend.options.execution.basket_margin import basket_margin, system_kite_client
-    from backend.strategies.plan_pipeline import _live_balance
+def kite_margin_loader(orders: list[dict], *, account_scope: str) -> dict:
+    """Read Kite basket margin and live funds for the authorized account."""
+    from backend.options.execution.basket_margin import basket_margin, read_kite_margin
+    from backend.strategies.plan_pipeline import _live_balance, _live_kite_for_account
 
-    kite = system_kite_client(SessionLocal)
-    if kite is None:
-        return None
+    kite = _live_kite_for_account(account_scope)
     _, final = basket_margin(kite, orders, consider_positions=True)
-    available = _live_balance((kite.margins() or {}).get("equity"))
+    available = _live_balance((read_kite_margin(kite.margins) or {}).get("equity"))
     return {"required_inr": float(final), "available_inr": available, "source": "kite_basket"}

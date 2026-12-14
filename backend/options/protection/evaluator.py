@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from json import dumps
 from math import isfinite
 from typing import Any, Dict, Iterable, Mapping, Optional
 
@@ -57,6 +58,7 @@ def advance_trailing_state(
     rules: Iterable[Any],
     state: Optional[Mapping[str, Any]],
     now: Optional[str] = None,
+    generation: int = 1,
 ) -> Dict[str, Any]:
     """Ratchet each trailing rule's best value from one fresh metric observation.
 
@@ -67,7 +69,6 @@ def advance_trailing_state(
     for rule in rules or []:
         if str(_get_rule_value(rule, "role")) != TRAILING_ROLE:
             continue
-        key = str(_get_rule_value(rule, "key") or TRAILING_ROLE)
         metric = _get_rule_value(rule, "metric")
         metric = metric.value if hasattr(metric, "value") else metric
         value = _number(metrics.get(metric))
@@ -75,26 +76,43 @@ def advance_trailing_state(
         trail_by = _number(_get_rule_value(rule, "trail_by"))
         if value is None or activate_at is None or trail_by is None:
             continue
-        entry = new_state.get(key)
-        entry = dict(entry) if isinstance(entry, Mapping) else {}
+        entry = dict(current_trailing_entry(rule, new_state, generation))
         best = _number(entry.get("best"))
         if best is None:
             if value < activate_at:
                 continue
             best = value
-            entry["activated_at"] = now
+            if now:
+                entry["activated_at"] = now
         else:
             best = max(best, value)
-        entry.update({"best": best, "trail_by": trail_by, "stop_level": round(best - trail_by, 6)})
-        if now:
+        if best != entry.get("best") and now:
             entry["updated_at"] = now
-        new_state[key] = entry
+        entry.update({
+            "generation": generation, "activated": True,
+            "best": best, "trail_by": trail_by, "stop_level": round(best - trail_by, 6),
+        })
+        new_state[trailing_state_key(rule)] = entry
     return new_state
 
 
+def trailing_state_key(rule: Any) -> str:
+    return dumps([
+        _get_rule_value(rule, "key") or TRAILING_ROLE, _get_rule_value(rule, "metric"),
+        _number(_get_rule_value(rule, "activate_at")), _number(_get_rule_value(rule, "trail_by")),
+    ], separators=(",", ":"))
+
+
+def current_trailing_entry(rule: Any, state: Mapping[str, Any], generation: int) -> Mapping[str, Any]:
+    entry = state.get(trailing_state_key(rule))
+    if isinstance(entry, Mapping) and entry.get("generation") == generation:
+        return entry
+    return {}
+
+
 def _trailing_hit(rule: Any, value: Any, state: Mapping[str, Any]) -> bool:
-    entry = state.get(str(_get_rule_value(rule, "key") or TRAILING_ROLE))
-    best = _number(entry.get("best")) if isinstance(entry, Mapping) else None
+    entry = state.get(trailing_state_key(rule))
+    best = _number(entry.get("best")) if isinstance(entry, Mapping) and entry.get("activated") else None
     trail_by = _number(_get_rule_value(rule, "trail_by"))
     current = _number(value)
     if best is None or trail_by is None or current is None:

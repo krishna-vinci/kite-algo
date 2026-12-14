@@ -4,6 +4,7 @@ from backend.broker_api.instruments.instruments_repository import options_exchan
 
 from collections import defaultdict
 from datetime import datetime, timezone
+from math import isfinite
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 if TYPE_CHECKING:  # pragma: no cover - import avoids runtime options-model coupling
@@ -234,30 +235,36 @@ async def _fresh_tick_price(
         price = float(tick.get("last_price"))
     except (TypeError, ValueError):
         return None
-    if price <= 0:
+    if price <= 0 or not isfinite(price):
         return None
-    observed_at = _tick_time(tick)
+    observed_at = _tick_time(tick, "received_at", "exchange_timestamp", "last_trade_time")
     if observed_at is None:
         return None
-    age = (now.astimezone(timezone.utc) - observed_at).total_seconds()
+    moment = now.astimezone(timezone.utc)
+    age = (moment - observed_at).total_seconds()
     if age < 0 or age > max_age_seconds:
         return None
+    if tick.get("exchange_timestamp") is not None:
+        exchanged_at = _tick_time(tick, "exchange_timestamp")
+        if exchanged_at is None or not 0 <= (moment - exchanged_at).total_seconds() <= max_age_seconds:
+            return None
     return price
 
 
-def _tick_time(tick: dict[str, Any]) -> datetime | None:
-    for key in ("received_at", "exchange_timestamp", "last_trade_time"):
+def _tick_time(tick: dict[str, Any], *keys: str) -> datetime | None:
+    for key in keys:
         value = tick.get(key)
         if value is None:
             continue
         if isinstance(value, datetime):
             parsed = value
-        elif isinstance(value, (int, float)):
-            parsed = datetime.fromtimestamp(float(value), tz=timezone.utc)
         else:
             try:
-                parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-            except ValueError:
+                if isinstance(value, (int, float)):
+                    parsed = datetime.fromtimestamp(float(value), tz=timezone.utc)
+                else:
+                    parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            except (ValueError, OverflowError, OSError):
                 continue
         return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
     return None

@@ -180,6 +180,13 @@ class OptionRunPnlResponse(BaseModel):
     mtm: Optional[float] = None
 
 
+class OptionRunTrailingResponse(BaseModel):
+    activated: bool
+    best: Optional[float] = None
+    stop_now: Optional[float] = None
+    generation: int
+
+
 class OptionRunDetailResponse(BaseModel):
     """One option run, plus the evidence around it."""
 
@@ -192,3 +199,4 @@ class OptionRunDetailResponse(BaseModel):
     refusals: List[OptionRunRefusalResponse] = Field(default_factory=list)
     greeks: OptionRunGreeksResponse = Field(default_factory=OptionRunGreeksResponse)
     pnl: OptionRunPnlResponse = Field(default_factory=OptionRunPnlResponse)
+    trailing: Optional[OptionRunTrailingResponse] = None

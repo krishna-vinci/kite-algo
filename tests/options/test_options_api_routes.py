@@ -381,7 +381,7 @@ def test_ready_made_preview_requires_session_and_prices_exact_rules(monkeypatch)
     from backend.app import middleware
     from tests.support.ready_made_chain import ReadyMadeChain
 
-    monkeypatch.setattr("backend.options.api.market_router.kite_margin_loader", lambda orders: None)
+    monkeypatch.setattr("backend.options.api.market_router._owner_margin_scope", lambda: None)
     manager = ReadyMadeChain()
     local_app = FastAPI()
     middleware.setup_middleware(local_app)
@@ -424,6 +424,45 @@ def test_ready_made_preview_requires_session_and_prices_exact_rules(monkeypatch)
     assert debit["max_profit_inr"] is None
     assert debit["breakevens"] == [108]
     assert debit["net_greeks"]["delta"] == 10
+
+
+def test_ready_made_worker_margin_requires_live_funds_authority_and_uses_its_account(monkeypatch):
+    from backend.app import middleware
+    from backend.options.strategy import ready_made
+    from tests.support.ready_made_chain import ReadyMadeChain
+
+    ready_made._MARGIN_CACHE.clear()
+    local_app = FastAPI()
+    middleware.setup_middleware(local_app)
+    monkeypatch.setattr(middleware, "get_optional_app_user", lambda _request: {"id": "owner"})
+    monkeypatch.setattr("backend.options.api.market_router._owner_margin_scope", lambda: "kite:owner")
+    calls = []
+
+    def loader(_orders, *, account_scope):
+        calls.append(account_scope)
+        return {"required_inr": 10, "available_inr": 20 if account_scope == "kite:worker" else 200, "source": "kite_basket"}
+
+    monkeypatch.setattr("backend.options.api.market_router.kite_margin_loader", loader)
+    local_app.include_router(options_market_router)
+    local_app.include_router(worker_options_router)
+    token = _FakeAlgoWorkerRepo().token
+    local_app.dependency_overrides[require_worker_token] = lambda: token
+    local_app.state.options_session_manager = ReadyMadeChain()
+    client = TestClient(local_app)
+    params = {"structure": "buy_call"}
+    worker_path = "/api/algo-workers/worker/options/strategies/preview"
+    assert client.post("/api/options/ready-made/preview", json=params).json()["margin"]["available_inr"] == 200
+    for scope, modes, actions in [
+        ("kite:paper-a", ["paper"], ["funds:read"]),
+        ("kite:owner", ["live"], ["market:read"]),
+        (None, ["live"], ["funds:read"]),
+        ("kite:owner", ["paper"], ["funds:read"]),
+    ]:
+        token.account_scope, token.allowed_modes, token.allowed_actions = scope, modes, actions
+        assert client.post(worker_path, json=params).json()["margin"] is None
+    token.account_scope, token.allowed_modes, token.allowed_actions = "kite:worker", ["live"], ["funds:read"]
+    assert client.post(worker_path, json=params).json()["margin"]["available_inr"] == 20
+    assert calls == ["kite:owner", "kite:worker"]
 
 
 def test_ready_made_refuses_stale_and_missing_quotes():

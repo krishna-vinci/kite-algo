@@ -500,7 +500,11 @@ def _infer_strategy_shape(*, template_id: Optional[str], strategy_type: str, leg
         return structure, StrategyFamily.LONG_VOL, "long_volatility", "Long volatility structure inferred from long call and long put legs.", 0.9, "Backend detected both long call and long put legs without shorts."
 
     bias = "bullish"
-    if long_put and not long_call:
+    if len(legs) == 2 and ((long_call and short_call) or (long_put and short_put)):
+        bought = next(leg for leg in legs if leg.transaction_type == "BUY")
+        sold = next(leg for leg in legs if leg.transaction_type == "SELL")
+        bias = "bullish" if bought.strike < sold.strike else "bearish"
+    elif long_put and not long_call:
         bias = "bearish"
     elif short_call and not short_put:
         bias = "bearish"

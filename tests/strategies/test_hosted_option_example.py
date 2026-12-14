@@ -1106,6 +1106,25 @@ def _flat_work(option_runs):
             "option_runs_coverage": {"coverage": "known"}, "option_runs": option_runs}
 
 
+def test_explicit_ready_made_launch_enters_once_even_if_the_closed_run_changed_expiry():
+    script = _ready_made_script()
+    today = datetime.now(script.IST).date()
+    params = {"structure": "iron_condor", "legs": [{"expiry": (today + timedelta(days=7)).isoformat()}]}
+    run = _Run(statuses=["executed"], owned_work=_flat_work([]), submitted={"execution_request": {"request_id": "r"}})
+    ctx = _live_ctx(script, run, params)
+    ctx.execution_mode = "paper"
+    assert script.main(ctx) == 0
+    assert run.last_payload
+
+    closed = {"option_run_id": "first", "status": "exited", "expiry": (today + timedelta(days=14)).isoformat()}
+    next_run = _Run(statuses=[], owned_work=_flat_work([closed]))
+    next_ctx = _live_ctx(script, next_run, params)
+    next_ctx.execution_mode = "paper"
+    next_ctx.client.options.preview_strategy = lambda _: pytest.fail("One-shot entry must stop before preview")
+    assert script.main(next_ctx) == 0
+    assert not hasattr(next_run, "last_payload")
+
+
 def test_ready_made_live_refuses_naked_short_and_more_than_one_lot(monkeypatch):
     script = _ready_made_script()
     monkeypatch.setattr(script.time, "sleep", lambda _s: None)

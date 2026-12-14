@@ -9,13 +9,14 @@ from sqlalchemy.pool import StaticPool
 
 from backend.options.execution.durable_store import DurableOptionRunStore
 from backend.options.execution.models import OptionRunCreateRequest, OptionRunState
-from backend.options.protection.evaluator import advance_trailing_state, evaluate_option_rules
+from backend.options.protection.evaluator import advance_trailing_state, evaluate_option_rules, trailing_state_key
 from backend.options.protection.runtime import evaluate_option_protection_state, normalize_protection_config
 
 TRAIL = {
     "key": "trailing_stop", "metric": "strategy_mtm", "role": "trailing_stop", "operator": "lte",
     "threshold": 1000.0, "activate_at": 1000.0, "trail_by": 500.0, "action": "exit",
 }
+TRAIL_KEY = trailing_state_key(TRAIL)
 HARD = {"key": "stop", "metric": "strategy_mtm", "role": "hard_stop", "operator": "lte", "threshold": -2000.0}
 TARGET = {"key": "target", "metric": "strategy_mtm", "role": "profit_target", "operator": "gte", "threshold": 5000.0}
 
@@ -36,12 +37,12 @@ def test_trailing_is_inactive_below_activation_and_never_fires():
 
 def test_trailing_activates_then_ratchets_up_only():
     state, hit = _step({}, 1200.0)
-    assert state["trailing_stop"]["best"] == 1200.0 and hit is None
+    assert state[TRAIL_KEY]["best"] == 1200.0 and hit is None
     state, hit = _step(state, 1800.0)
-    assert state["trailing_stop"]["best"] == 1800.0
-    assert state["trailing_stop"]["stop_level"] == 1300.0
+    assert state[TRAIL_KEY]["best"] == 1800.0
+    assert state[TRAIL_KEY]["stop_level"] == 1300.0
     state, hit = _step(state, 1500.0)  # falling back never lowers best
-    assert state["trailing_stop"]["best"] == 1800.0 and hit is None
+    assert state[TRAIL_KEY]["best"] == 1800.0 and hit is None
 
 
 def test_trailing_fires_at_best_minus_trail_and_not_before():
@@ -82,6 +83,23 @@ def test_precedence_is_emergency_hard_trailing_target():
     assert kept["precedence"] == ["trailing_stop"]
 
 
+def test_new_policy_precedence_is_applied_after_merging_sources():
+    from backend.api.services.protection_runtime import WorkerProtectionRuntime
+    from backend.options.protection.runtime import OPTION_EXIT_PRECEDENCE
+
+    emergency = {**HARD, "key": "emergency", "role": "emergency_guard", "metric": "index_ltp"}
+    owner = {"policy": {
+        "protection_policy": {"rules": [TARGET], "precedence": list(OPTION_EXIT_PRECEDENCE)},
+        "rules": [HARD, emergency],
+    }}
+    run = _run()
+    assert WorkerProtectionRuntime._option_rule_config(run, owner)["precedence"] == list(OPTION_EXIT_PRECEDENCE)
+    run.protection = None
+    assert WorkerProtectionRuntime._option_rule_config(run, owner)["precedence"] == [
+        "emergency_guard", "hard_stop", "profit_target",
+    ]
+
+
 def test_trailing_rule_validation():
     with pytest.raises(ValueError, match="needs trail_by"):
         normalize_protection_config({"rules": [{**TRAIL, "trail_by": None}]})
@@ -103,13 +121,13 @@ def _run(metadata=None):
 
 
 def test_state_evaluation_reads_stored_best_and_reports_the_change():
-    run = _run({"trailing_stops": {"trailing_stop": {"best": 1800.0, "trail_by": 500.0, "stop_level": 1300.0}}})
+    run = _run({"trailing_stops": _step({}, 1800.0)[0]})
     ok = evaluate_option_protection_state(run=run, metric_snapshot={"strategy_mtm": 1400.0})
     assert not ok["triggered"] and not ok["trailing_changed"]
     fire = evaluate_option_protection_state(run=run, metric_snapshot={"strategy_mtm": 1300.0})
     assert fire["triggered"] and fire["matched_rule"]["key"] == "trailing_stop"
     up = evaluate_option_protection_state(run=run, metric_snapshot={"strategy_mtm": 2000.0})
-    assert up["trailing_changed"] and up["trailing_state"]["trailing_stop"]["best"] == 2000.0
+    assert up["trailing_changed"] and up["trailing_state"][TRAIL_KEY]["best"] == 2000.0
 
 
 def test_without_a_live_snapshot_trailing_never_fires_or_moves():
@@ -117,6 +135,31 @@ def test_without_a_live_snapshot_trailing_never_fires_or_moves():
     run.metadata["protection_metrics"] = {"strategy_mtm": 100.0}
     verdict = evaluate_option_protection_state(run=run)
     assert not verdict["triggered"] and not verdict["trailing_changed"]
+
+
+def test_trailing_requires_complete_entry_and_resets_for_generation_or_rule_change():
+    run = _run()
+    for status, pending, failed in [("partial_entry", [], []), ("entered", ["b"], []), ("entered", [], ["b"])]:
+        run.status, run.pending_legs, run.failed_legs = status, pending, failed
+        partial = evaluate_option_protection_state(run=run, metric_snapshot={"strategy_mtm": 1800.0})
+        assert not partial["trailing_changed"] and not partial["triggered"]
+    run.failed_legs = []
+    assert not evaluate_option_protection_state(run=run, metric_snapshot={"strategy_mtm": 1050.0})["triggered"]
+
+    run.metadata["trailing_stops"] = _step({}, 1800.0)[0]
+    run.metadata["structure_generation"] = 2
+    new = evaluate_option_protection_state(run=run, metric_snapshot={"strategy_mtm": 1050.0})
+    assert not new["triggered"]
+    assert new["trailing_state"][TRAIL_KEY]["best"] == 1050.0
+    assert new["trailing_state"][TRAIL_KEY]["generation"] == 2
+    run.metadata["trailing_stops"] = new["trailing_state"]
+    changed = {**TRAIL, "activate_at": 2000.0, "trail_by": 50.0}
+    verdict = evaluate_option_protection_state(
+        run=run, protection={"rules": [changed]}, metric_snapshot={"strategy_mtm": 950.0},
+    )
+    assert not verdict["triggered"]
+    with pytest.raises(ValueError, match="Duplicate protection rule key"):
+        normalize_protection_config({"rules": [TRAIL, changed]})
 
 
 @pytest.fixture
@@ -147,11 +190,16 @@ def test_best_survives_stale_saves_and_a_restart(factory):
     ))
     assert "trailing_stops" not in store.get_run(created.strategy_run_id).metadata  # callers cannot seed it
 
+    created.status = "entered"
+    store.save_run(created)
     stale = store.get_run(created.strategy_run_id)  # read before the best is written
-    store.update_trailing_stops(created.strategy_run_id, {"trailing_stop": {"best": 1800.0}})
+    high, low = _step({}, 1800.0)[0], _step({}, 1200.0)[0]
+    store.update_trailing_stops(created.strategy_run_id, high, generation=1)
+    merged = store.update_trailing_stops(created.strategy_run_id, low, generation=1)
+    assert merged.metadata["trailing_stops"] == high
     stale.status = "exiting"
     store.save_run(stale)  # lifecycle write from an older read
 
     reopened = DurableOptionRunStore(session_factory=factory).get_run(created.strategy_run_id)
     assert reopened.status == "exiting"
-    assert reopened.metadata["trailing_stops"] == {"trailing_stop": {"best": 1800.0}}
+    assert reopened.metadata["trailing_stops"] == high

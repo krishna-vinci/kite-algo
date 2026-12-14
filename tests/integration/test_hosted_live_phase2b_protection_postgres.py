@@ -1632,6 +1632,36 @@ def test_concurrent_protection_triggers_place_one_stage(pg):
     assert len(stages) == 2, stages  # one claim + one outcome
 
 
+def test_durable_trailing_peak_rejects_stale_writes_across_position_generations(pg):
+    from backend.options.execution.durable_store import DurableOptionRunStore
+    from backend.options.execution.models import OptionRunCreateRequest
+    from backend.options.protection.evaluator import advance_trailing_state, trailing_state_key
+
+    store = DurableOptionRunStore(session_factory=pg["factory"])
+    run = store.create_run(OptionRunCreateRequest(
+        strategy_name="trail", product="NRML",
+        legs=[{"leg_id": "leg", "tradingsymbol": "NIFTY26OCT30000CE", "transaction_type": "BUY", "quantity": 75}],
+    ))
+    run.status = "entered"
+    store.save_run(run)
+    rule = {"key": "trail", "role": "trailing_stop", "metric": "strategy_mtm", "activate_at": 1000, "trail_by": 500}
+
+    def observation(peak, generation, config=rule):
+        return advance_trailing_state(metrics={"strategy_mtm": peak}, rules=[config], state={}, generation=generation)
+
+    store.update_trailing_stops(run.strategy_run_id, observation(1800, 1), generation=1)
+    changed_rule = {**rule, "trail_by": 600}
+    store.update_trailing_stops(run.strategy_run_id, observation(1600, 1, changed_rule), generation=1)
+    previous = store.update_trailing_stops(run.strategy_run_id, observation(1200, 1), generation=1)
+    assert previous.metadata["trailing_stops"][trailing_state_key(rule)]["best"] == 1800
+    assert previous.metadata["trailing_stops"][trailing_state_key(changed_rule)]["best"] == 1600
+    previous.metadata["structure_generation"] = 2
+    store.save_run(previous)
+    store.update_trailing_stops(run.strategy_run_id, observation(1100, 2), generation=2)
+    newer = store.update_trailing_stops(run.strategy_run_id, observation(2000, 1), generation=1)
+    assert newer.metadata["trailing_stops"] == observation(1100, 2)
+
+
 def test_an_idless_leg_is_named_unknown_and_never_retried_on_a_guess(pg):
     """A leg with NO order reference is recorded, named, and NOT re-sent.
 

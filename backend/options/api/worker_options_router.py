@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from pydantic import ValidationError
 
+from backend.algo_runtime.account_scope import parse_account_scope
 from backend.api.routers.worker_protection import (
     observe_worker_option_protection_timeline_state,
     validate_worker_run_safety_token,
@@ -270,7 +271,17 @@ async def preview_worker_option_strategy(
             ready_made = ReadyMadeRequest.model_validate(payload)
         except ValidationError as exc:
             raise RequestValidationError(exc.errors(), body=payload) from exc
-        return await ready_made_preview(request, ready_made)
+        margin_account = None
+        if (_token.account_scope and "funds:read" in _token.allowed_actions
+                and {"live", "dry_run"}.intersection(_token.allowed_modes)):
+            try:
+                scope = parse_account_scope(_token.account_scope)
+            except ValueError:
+                pass
+            else:
+                if scope.mode == "live":
+                    margin_account = scope.normalized
+        return await ready_made_preview(request, ready_made, margin_account=margin_account)
     try:
         preview = compile_option_strategy_preview(
             underlying=str(payload.get("underlying") or "").upper(),

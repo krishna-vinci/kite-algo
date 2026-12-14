@@ -665,15 +665,23 @@ async def test_list_shape_matches_the_contract(session_factory, monkeypatch):
     }
 
 
-def test_the_entry_tag_comes_from_the_frozen_plan():
-    from types import SimpleNamespace
-
-    from backend.api.routers.strategy_option_runs import _run_tag
-
-    assert _run_tag(SimpleNamespace(resolved_plan={"tag": "plan"})) == "plan"
-    assert _run_tag(SimpleNamespace(resolved_plan={"tag": "other"})) is None
-    assert _run_tag(SimpleNamespace(resolved_plan={})) is None
-    assert _run_tag(None) is None
+@pytest.mark.asyncio
+async def test_adjustment_keeps_the_durable_tag_or_falls_back_to_entry_plan(session_factory, monkeypatch):
+    row = {**_run_row(), "plan_ids": ["plan-entry", "plan-adjust"]}
+    snapshot = _FakeSnapshot([row], {"coverage": "known", "reason": ""})
+    run = _durable_run()
+    run.metadata["tag"] = "intuition"
+    async with _client(session_factory, monkeypatch, snapshot=snapshot, run_store=_FakeRunStore({"opt_run_1": run})) as client:
+        strategy_id = await _create(client)
+        _seed_plan(session_factory, strategy_id=strategy_id, plan_id="plan-entry", option_run_id="opt_run_1",
+                   phase="entry", created_at=datetime(2026, 9, 25, 10),
+                   resolved={**_resolved_plan(structure_digest="entry-digest"), "tag": "plan"})
+        _seed_plan(session_factory, strategy_id=strategy_id, plan_id="plan-adjust", option_run_id="opt_run_1",
+                   phase="adjust", created_at=datetime(2026, 9, 25, 11), resolved=_resolved_plan())
+        path = f"{BASE}/{strategy_id}/option-runs/opt_run_1"
+        assert (await client.get(path)).json()["run"]["tag"] == "intuition"
+        del run.metadata["tag"]
+        assert (await client.get(path)).json()["run"]["tag"] == "plan"
 
 
 @pytest.mark.asyncio
@@ -727,7 +735,8 @@ async def test_detail_shape_matches_the_contract(session_factory, monkeypatch):
         )
         body = (await client.get(f"{BASE}/{strategy_id}/option-runs/opt_run_1")).json()
 
-    assert set(body) == {"run", "edges", "frozen", "refusals", "greeks", "pnl"}
+    assert set(body) == {"run", "edges", "frozen", "refusals", "greeks", "pnl", "trailing"}
+    assert body["trailing"] is None
     assert body["run"]["option_run_id"] == "opt_run_1"
     assert body["run"]["structure_digest"] == HELD_DIGEST
     # Edges are oldest first.
@@ -771,6 +780,31 @@ async def test_detail_shape_matches_the_contract(session_factory, monkeypatch):
         "premium": 4321.5,
         "mtm": -120.25,
     }
+
+
+@pytest.mark.asyncio
+async def test_detail_exposes_current_generation_trailing_state(session_factory, monkeypatch):
+    from backend.options.protection.evaluator import advance_trailing_state
+
+    trail = {"key": "trail", "role": "trailing_stop", "metric": "strategy_mtm", "operator": "lte",
+             "threshold": 1000, "activate_at": 1000, "trail_by": 500}
+    run = _durable_run()
+    run.protection = {"rules": [trail]}
+    run.metadata.update(structure_generation=2, trailing_stops=advance_trailing_state(
+        metrics={"strategy_mtm": 1800}, rules=[trail], state={}, generation=2,
+    ))
+    snapshot = _FakeSnapshot([_run_row()], {"coverage": "known", "reason": ""})
+    async with _client(session_factory, monkeypatch, snapshot=snapshot, run_store=_FakeRunStore({"opt_run_1": run})) as client:
+        strategy_id = await _create(client)
+        _seed_edges(session_factory, strategy_id)
+        path = f"{BASE}/{strategy_id}/option-runs/opt_run_1"
+        assert (await client.get(path)).json()["trailing"] == {
+            "activated": True, "best": 1800, "stop_now": 1300, "generation": 2,
+        }
+        run.metadata["structure_generation"] = 3
+        assert (await client.get(path)).json()["trailing"] == {
+            "activated": False, "best": None, "stop_now": None, "generation": 3,
+        }
 
 
 class _FakeOptionsSessionManager:

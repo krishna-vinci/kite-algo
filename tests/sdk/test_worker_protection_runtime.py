@@ -4,13 +4,14 @@ import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from tests.support.test_support import install_dependency_stubs
 
 install_dependency_stubs()
 
 from backend.api.services.protection_runtime import WorkerProtectionRuntime, submit_worker_protection_exit
+from backend.options.protection.evaluator import advance_trailing_state, trailing_state_key
 
 
 class _Repo:
@@ -172,8 +173,9 @@ class _OptionRunStore:
         }
         return self.run
 
-    def update_trailing_stops(self, _option_run_id, trailing_state):
-        self.run.metadata = {**(self.run.metadata or {}), "trailing_stops": dict(trailing_state)}
+    def update_trailing_stops(self, _option_run_id, trailing_state, *, generation):
+        if trailing_state:
+            self.run.metadata = {**(self.run.metadata or {}), "trailing_stops": dict(trailing_state)}
         return self.run
 
 
@@ -1260,6 +1262,7 @@ class TrailingStopRuntimeTests(unittest.IsolatedAsyncioTestCase):
         "key": "trailing_stop", "metric": "strategy_mtm", "role": "trailing_stop", "operator": "lte",
         "threshold": 1000.0, "activate_at": 1000.0, "trail_by": 500.0, "action": "exit",
     }
+    RULE_KEY = trailing_state_key(RULE)
 
     def _runtime(self, clock, prices, *, paper=False, option_store=None):
         from backend.options.execution.models import OptionRunState
@@ -1286,7 +1289,10 @@ class TrailingStopRuntimeTests(unittest.IsolatedAsyncioTestCase):
             if token == 1:
                 return {"last_price": 22400.0, "received_at": clock.now.isoformat()}
             price = prices["price"]
-            return None if price is None else {"last_price": price, "received_at": prices.get("at", clock.now.isoformat())}
+            return None if price is None else {
+                "last_price": price, "received_at": prices.get("at", clock.now.isoformat()),
+                "exchange_timestamp": prices.get("exchange_at"),
+            }
 
         structure_exit = AsyncMock(return_value={"submitted": True, "complete": True, "reason": "submitted"})
         runtime = WorkerProtectionRuntime(
@@ -1310,10 +1316,10 @@ class TrailingStopRuntimeTests(unittest.IsolatedAsyncioTestCase):
         await tick(95.0)
         self.assertNotIn("trailing_stops", store.run.metadata)  # not armed yet
         await tick(85.0)  # MTM 1125: armed
-        self.assertEqual(store.run.metadata["trailing_stops"]["trailing_stop"]["best"], 1125.0)
+        self.assertEqual(store.run.metadata["trailing_stops"][self.RULE_KEY]["best"], 1125.0)
         await tick(80.0)  # MTM 1500
         await tick(83.0)  # MTM 1275: above 1000, holds, best does not drop
-        self.assertEqual(store.run.metadata["trailing_stops"]["trailing_stop"]["best"], 1500.0)
+        self.assertEqual(store.run.metadata["trailing_stops"][self.RULE_KEY]["best"], 1500.0)
         structure_exit.assert_not_awaited()
 
         # A stale quote omits MTM: nothing moves and nothing fires, even far below the trail level.
@@ -1321,7 +1327,7 @@ class TrailingStopRuntimeTests(unittest.IsolatedAsyncioTestCase):
         clock.advance(2.5)
         await runtime.evaluate_once()
         structure_exit.assert_not_awaited()
-        self.assertEqual(store.run.metadata["trailing_stops"]["trailing_stop"]["best"], 1500.0)
+        self.assertEqual(store.run.metadata["trailing_stops"][self.RULE_KEY]["best"], 1500.0)
 
         # Restart: a new runtime on the same durable run keeps best and fires from it.
         restarted, repo2, _, structure_exit2 = self._runtime(clock, prices, paper=paper, option_store=store)
@@ -1344,6 +1350,30 @@ class TrailingStopRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_paper_trailing_uses_the_same_logic(self):
         await self._drive(paper=True)
+
+    async def test_fresh_receipt_cannot_arm_a_trail_with_a_stale_exchange_timestamp(self):
+        clock = _Clock(datetime(2026, 4, 25, 12, 1, tzinfo=timezone.utc))
+        prices = {"price": 80.0, "exchange_at": "2026-04-25T12:00:30+00:00"}
+        runtime, _, store, submit = self._runtime(clock, prices)
+        await runtime.evaluate_once()
+        self.assertNotIn("strategy_mtm", store.run.metadata["protection_metrics"])
+        self.assertNotIn("trailing_stops", store.run.metadata)
+        submit.assert_not_awaited()
+
+    async def test_exit_decision_uses_the_peak_merged_under_the_run_lock(self):
+        clock = _Clock(datetime(2026, 4, 25, 12, 1, tzinfo=timezone.utc))
+        prices = {"price": 86.0}  # MTM 1050, too high to fire from the observed peak of 1200
+        runtime, _, store, submit = self._runtime(clock, prices)
+        def state(peak):
+            return advance_trailing_state(metrics={"strategy_mtm": peak}, rules=[self.RULE], state={})
+
+        store.run.metadata["trailing_stops"] = state(1200)
+        committed = copy.deepcopy(store.run)
+        committed.metadata["trailing_stops"] = state(1800)
+        store.update_trailing_stops = Mock(return_value=committed)
+        result = await runtime.evaluate_once()
+        self.assertEqual(result, {"evaluated": 1, "triggered": 1, "errors": 0})
+        submit.assert_awaited_once()
 
 
 if __name__ == "__main__":

@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from functools import partial
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from backend.broker_api.instruments.instruments_repository import InstrumentsRepository
 from backend.broker_api.options.options_sessions import OptionsSessionManager
+from backend.broker_api.session.kite_session import get_session_account_id
 from backend.app.database import SessionLocal
 from backend.market.cache import Fetched
 from backend.market.deps import MarketDeps, get_market_deps
@@ -98,10 +100,22 @@ async def preview_ready_made(
     payload: ReadyMadeRequest,
     request: Request,
 ):
-    return await ready_made_preview(request, payload)
+    account = None
+    if getattr(request.state, "app_user", None) is not None:
+        account = await asyncio.to_thread(_owner_margin_scope)
+    return await ready_made_preview(request, payload, margin_account=account)
 
 
-async def ready_made_preview(request: Request, payload: ReadyMadeRequest):
+def _owner_margin_scope() -> str | None:
+    try:
+        with SessionLocal() as session:
+            return get_session_account_id(session, "system")
+    except Exception:
+        logger.warning("Unable to resolve the system account for option margin preview", exc_info=True)
+        return None
+
+
+async def ready_made_preview(request: Request, payload: ReadyMadeRequest, *, margin_account: str | None = None):
     try:
         manager = get_options_session_manager(request)
     except HTTPException as exc:
@@ -117,8 +131,11 @@ async def ready_made_preview(request: Request, payload: ReadyMadeRequest):
         for expiry in expiries:
             await fetch(payload.underlying, expiry)
     result = build_ready_made(OptionsMarketService(manager), payload)
+    if margin_account is None:
+        return result
     # The broker margin read is a network call: keep it off the event loop.
-    return await asyncio.to_thread(with_margin, result, kite_margin_loader)
+    loader = partial(kite_margin_loader, account_scope=margin_account)
+    return await asyncio.to_thread(with_margin, result, loader, account_scope=margin_account)
 
 
 @router.get("/underlyings/{underlying}/session")
