@@ -35,6 +35,8 @@ type Service struct {
 	statusSignals       chan struct{}
 	instruments         *instruments.Store
 	instrumentsMu       sync.RWMutex
+	orderSeenMu         sync.Mutex
+	orderSeen           map[string]time.Time
 }
 
 func New(ctx context.Context, cfg config.Config) (*Service, error) {
@@ -84,7 +86,7 @@ func New(ctx context.Context, cfg config.Config) (*Service, error) {
 	s := &Service{
 		config:              cfg,
 		registry:            NewSubscriptionRegistry(),
-		allocator:           NewShardAllocator(cfg.ShardSoftLimit, cfg.MaxShards),
+		allocator:           NewPriorityShardAllocator(cfg.ShardSoftLimit, cfg.MaxShards, cfg.PriorityShardLimit),
 		publisher:           publisher,
 		tokenStore:          tokenStore,
 		shards:              map[int]*KiteShard{},
@@ -212,7 +214,7 @@ func (s *Service) Status() RuntimeStatus {
 
 func (s *Service) reconcile() error {
 	effective := s.registry.Effective()
-	allocation, err := s.allocator.Reconcile(effective)
+	allocation, err := s.allocator.Reconcile(effective, s.priorityTokens(effective))
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.exhausted = allocation.Exhausted
@@ -239,6 +241,31 @@ func (s *Service) reconcile() error {
 		}
 	}
 	return err
+}
+
+// priorityTokens are the tokens that belong on the priority connection: everything held by a
+// configured priority owner (exact id or prefix) plus every index instrument.
+func (s *Service) priorityTokens(effective OwnerSubscriptions) map[uint32]struct{} {
+	owners := s.config.PriorityOwners
+	held := s.registry.TokensHeldBy(func(owner string) bool {
+		for _, want := range owners {
+			if owner == want || strings.HasPrefix(owner, want) {
+				return true
+			}
+		}
+		return false
+	})
+	s.instrumentsMu.RLock()
+	store := s.instruments
+	s.instrumentsMu.RUnlock()
+	if store != nil {
+		for token := range effective {
+			if meta := store.ByToken(token); meta != nil && meta.Segment == "INDICES" {
+				held[token] = struct{}{}
+			}
+		}
+	}
+	return held
 }
 
 func (s *Service) ensureShardLocked(shardID int) *KiteShard {
@@ -287,7 +314,32 @@ func (s *Service) handleTick(tick kitemodels.Tick, shardID int) {
 	}
 }
 
+// seenOrderUpdate reports whether an identical order update already arrived on another
+// connection: every Kite websocket of the account receives the same order postbacks.
+func (s *Service) seenOrderUpdate(order kiteconnect.Order) bool {
+	key := fmt.Sprintf("%s|%s|%v|%v", order.OrderID, order.Status, order.FilledQuantity, order.ExchangeUpdateTimestamp.Time.UnixNano())
+	now := time.Now()
+	s.orderSeenMu.Lock()
+	defer s.orderSeenMu.Unlock()
+	if s.orderSeen == nil {
+		s.orderSeen = map[string]time.Time{}
+	}
+	for k, at := range s.orderSeen {
+		if now.Sub(at) > 30*time.Second {
+			delete(s.orderSeen, k)
+		}
+	}
+	if _, dup := s.orderSeen[key]; dup {
+		return true
+	}
+	s.orderSeen[key] = now
+	return false
+}
+
 func (s *Service) handleOrderUpdate(order kiteconnect.Order, shardID int) {
+	if s.seenOrderUpdate(order) {
+		return
+	}
 	update := OrderUpdateEnvelope{ShardID: shardID, ReceivedAt: time.Now().UTC(), Order: order}
 	if err := s.publisher.PublishOrderUpdate(context.Background(), update); err != nil {
 		log.Printf("publish order update shard=%d order=%s status=%s: %v", shardID, order.OrderID, order.Status, err)

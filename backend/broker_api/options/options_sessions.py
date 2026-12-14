@@ -53,6 +53,32 @@ TOKEN_CAP = 2500
 #: monthly is inside the tracked window.
 FAR_WINDOW_DELTA_Z = 1.2816
 FAR_WINDOW_MAX = 30
+#: Only the nearest N expiries are streamed (full mode), each ±STRIKES around ATM. Later
+#: expiries are priced from batched REST quotes while someone reads them.
+DEFAULT_STREAM_EXPIRIES = 2
+DEFAULT_STREAM_STRIKES = 15
+REST_REFRESH_SEC = 5.0
+REST_READ_WINDOW_SEC = 60.0
+REST_MAX_KEYS = 500
+REST_FETCH_TIMEOUT_SEC = 8.0
+
+
+def stream_expiries() -> int:
+    """OPTIONS_STREAM_EXPIRIES (default 2): how many nearest expiries are streamed."""
+    try:
+        return max(1, int(os.getenv("OPTIONS_STREAM_EXPIRIES", str(DEFAULT_STREAM_EXPIRIES))))
+    except ValueError:
+        return DEFAULT_STREAM_EXPIRIES
+
+
+def stream_strikes() -> int:
+    """OPTIONS_STREAM_STRIKES (default 15): strikes each side of ATM for streamed expiries."""
+    try:
+        return max(1, int(os.getenv("OPTIONS_STREAM_STRIKES", str(DEFAULT_STREAM_STRIKES))))
+    except ValueError:
+        return DEFAULT_STREAM_STRIKES
+
+
 YEAR_IN_DAYS = 365.0
 MIN_T = 1e-6  # Min time to expiry to avoid zero division
 # NSE/NFO options expire at 15:30 IST (Asia/Kolkata), so time-to-expiry must be
@@ -156,6 +182,125 @@ class OptionsSession:
         self._cache_ts: Dict[Any, datetime] = {}
         self._cache_ttl = timedelta(seconds=60)
         self._max_pain_cache: Dict[str, tuple[float, Optional[float]]] = {}
+
+        # REST-sourced rows for expiries that are not streamed.
+        self._rest_ticks: Dict[int, Dict[str, Any]] = {}
+        self._rest_tokens: Dict[str, Dict[int, str]] = {}
+        self._rest_token_expiry: Dict[int, str] = {}
+        self._rest_read_at: Dict[str, float] = {}
+        self._rest_fetched_at: Dict[str, float] = {}
+        self._rest_task: Optional[asyncio.Task] = None
+        self.streamed_token_count = 0
+        self.rest_token_count = 0
+
+    # -- streamed vs REST tiers -------------------------------------------------------
+
+    def is_streamed(self, expiry_iso: str) -> bool:
+        keys = [e.isoformat() for e in self.expiries]
+        return expiry_iso in keys[: stream_expiries()]
+
+    def _tick(self, token: Any) -> Optional[Dict[str, Any]]:
+        """Latest price packet: the stream, except REST-tier tokens prefer their REST quote."""
+        if token is None:
+            return None
+        token = int(token)
+        rest = self._rest_ticks.get(token)
+        if rest is not None and token in self._rest_token_expiry:
+            return rest
+        return self.manager.market_data.latest_ticks.get(token) or rest
+
+    def _row_source(self, token: Any, tick: Optional[Dict[str, Any]]) -> tuple[str, Optional[float]]:
+        if tick is not None and tick.get("source") == "rest":
+            return "rest", max(0.0, time.monotonic() - float(tick.get("fetched_monotonic") or 0.0))
+        return "stream", None
+
+    def note_read(self, expiry_iso: str) -> None:
+        """Record that someone read ``expiry_iso``; a REST-tier expiry then refreshes at 5 s."""
+        if self.is_streamed(expiry_iso) or expiry_iso not in self._rest_tokens:
+            return
+        self._rest_read_at[expiry_iso] = time.monotonic()
+        self._kick_rest_refresh()
+
+    def _rest_due(self) -> List[str]:
+        now = time.monotonic()
+        return [
+            expiry
+            for expiry, tokens in self._rest_tokens.items()
+            if tokens
+            and now - self._rest_read_at.get(expiry, float("-inf")) <= REST_READ_WINDOW_SEC
+            and now - self._rest_fetched_at.get(expiry, float("-inf")) >= REST_REFRESH_SEC
+        ]
+
+    def _kick_rest_refresh(self) -> None:
+        if self._rest_task is not None and not self._rest_task.done():
+            return
+        if not self._rest_due():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._rest_task = loop.create_task(self._rest_refresh_background())
+
+    async def _rest_refresh_background(self) -> None:
+        try:
+            if await self.refresh_rest(self._rest_due()):
+                self.mark_dirty()
+        except Exception as exc:  # noqa: BLE001 - REST rows are best-effort
+            logger.warning("REST option quotes failed for %s: %s", self.underlying, exc)
+
+    async def refresh_rest(self, expiries: List[str]) -> bool:
+        """Fetch the REST-tier tokens of ``expiries`` in one batched quote; True if updated."""
+        from backend.broker_api.instruments.instruments_repository import options_exchange_for
+
+        exchange = options_exchange_for(self.underlying)
+        keys: Dict[str, int] = {}
+        by_expiry: Dict[str, List[int]] = {}
+        for expiry in expiries:
+            for token, tsym in (self._rest_tokens.get(expiry) or {}).items():
+                if len(keys) >= REST_MAX_KEYS:
+                    break
+                keys[f"{exchange}:{tsym}"] = token
+                by_expiry.setdefault(expiry, []).append(token)
+        if not keys:
+            return False
+        raw = await asyncio.wait_for(self.manager.rest_quote(list(keys)), REST_FETCH_TIMEOUT_SEC)
+        fetched = time.monotonic()
+        for key, token in keys.items():
+            quote = raw.get(key)
+            if not isinstance(quote, dict):
+                continue
+            stamp = quote.get("timestamp") or quote.get("last_trade_time")
+            self._rest_ticks[token] = {
+                "instrument_token": token,
+                "last_price": quote.get("last_price"),
+                "oi": quote.get("oi"),
+                "volume": quote.get("volume_traded", quote.get("volume")),
+                "exchange_timestamp": stamp if isinstance(stamp, datetime) else None,
+                "source": "rest",
+                "fetched_monotonic": fetched,
+            }
+        for expiry in by_expiry:
+            self._rest_fetched_at[expiry] = fetched
+        return True
+
+    async def ensure_expiry_data(self, expiry_iso: str) -> bool:
+        """Make a REST-tier expiry current before a preview or send reads it.
+
+        Streamed expiries need nothing. Otherwise fetches the expiry's strikes through the
+        shared batcher (unless fetched in the last 5 s) and republishes the snapshot.
+        """
+        if self.is_streamed(expiry_iso):
+            return True
+        if not self._rest_tokens.get(expiry_iso):
+            await self._compute_and_publish()  # first sight of the expiry: learn its strikes
+        if not self._rest_tokens.get(expiry_iso):
+            return False
+        self._rest_read_at[expiry_iso] = time.monotonic()
+        if time.monotonic() - self._rest_fetched_at.get(expiry_iso, float("-inf")) >= REST_REFRESH_SEC:
+            await self.refresh_rest([expiry_iso])
+            await self._compute_and_publish()
+        return True
 
     def _dirty_event(self) -> asyncio.Event:
         if self._dirty is None:
@@ -359,6 +504,7 @@ class OptionsSession:
 
         self.desired_tokens = new_desired_tokens
         self.token_ranks = token_ranks
+        self._kick_rest_refresh()
 
         # 3. Assemble and publish snapshot
         snapshot = {
@@ -427,10 +573,13 @@ class OptionsSession:
         new_desired_tokens = {self.spot_token} if self.spot_token else set()
         token_ranks: Dict[int, tuple] = {int(self.spot_token): (0, 0, 0)} if self.spot_token else {}
 
+        rest_tokens: Dict[str, Dict[int, str]] = {}
+        n_streamed = stream_expiries()
         if OPTIONS_SESSIONS_USE_VECTORIZED:
             # --- Vectorized Path ---
             for expiry_index, expiry in enumerate(self.expiries):
                 expiry_str = expiry.isoformat()
+                streamed = expiry_index < n_streamed
                 strikes = self.strikes_by_expiry.get(expiry, [])
                 if not strikes or not spot_ltp:
                     per_expiry_data[expiry_str] = {"forward": None, "sigma_expiry": None, "atm_strike": None, "strikes": [], "rows": []}
@@ -447,16 +596,21 @@ class OptionsSession:
                 forward, ce_atm_ltp, pe_atm_ltp = self._compute_forward(expiry, atm_strike, spot_ltp, strikes=strikes)
                 sigma_expiry = self._compute_sigma(expiry, atm_strike, forward, T, ce_atm_ltp, pe_atm_ltp)
 
-                window_strikes = build_bounded_strike_window(
-                    strikes=strikes,
-                    atm_strike=atm_strike,
-                    window=self._expiry_window(
+                window = (
+                    stream_strikes()
+                    if streamed
+                    else self._expiry_window(
                         expiry_index=expiry_index,
                         strikes=strikes,
                         center=float(forward or spot_ltp),
                         sigma=sigma_expiry,
                         T=T,
-                    ),
+                    )
+                )
+                window_strikes = build_bounded_strike_window(
+                    strikes=strikes,
+                    atm_strike=atm_strike,
+                    window=window,
                 )
                 
                 strikes_key = tuple(sorted(window_strikes))
@@ -476,8 +630,11 @@ class OptionsSession:
                 for inst in option_instruments:
                     inst_by_strike[inst["strike"]][inst["option_type"]] = inst
                     token = int(inst["instrument_token"])
-                    new_desired_tokens.add(token)
-                    token_ranks[token] = (1, distance.get(inst["strike"], FAR_WINDOW_MAX), expiry_index)
+                    if streamed:
+                        new_desired_tokens.add(token)
+                        token_ranks[token] = (1, distance.get(inst["strike"], FAR_WINDOW_MAX), expiry_index)
+                    else:
+                        rest_tokens.setdefault(expiry_str, {})[token] = inst["tradingsymbol"]
 
                 sorted_strikes = sorted(window_strikes)
 
@@ -539,8 +696,9 @@ class OptionsSession:
                         if not inst:
                             continue
 
-                        tick = self.manager.market_data.latest_ticks.get(inst["instrument_token"])
+                        tick = self._tick(inst["instrument_token"])
                         ltp = tick.get("last_price") if tick else None
+                        row_source, row_age = self._row_source(inst["instrument_token"], tick)
 
                         greeks = greeks_by_contract.get((strike, option_type), {})
 
@@ -566,6 +724,8 @@ class OptionsSession:
                             "rho": greeks.get("rho"),
                             "updated_at": exchange_ts.isoformat() if exchange_ts else None,
                             "stale_age_sec": stale_age_sec,
+                            "source": row_source,
+                            "age_sec": row_age,
                         }
                     rows.append(row)
 
@@ -580,7 +740,12 @@ class OptionsSession:
                     "rows": rows,
                     "pcr": pcr,
                     "max_pain": max_pain,
+                    "source": "stream" if streamed else "rest",
                 }
+            self._rest_tokens = rest_tokens
+            self._rest_token_expiry = {t: e for e, toks in rest_tokens.items() for t in toks}
+            self.streamed_token_count = len(new_desired_tokens)
+            self.rest_token_count = len(self._rest_token_expiry)
         else:
             # --- Legacy Path ---
             for expiry in self.expiries:
@@ -801,13 +966,13 @@ class OptionsSession:
         for i, strike in enumerate(sorted_strikes):
             ce_inst = inst_by_strike.get(strike, {}).get("CE")
             if ce_inst:
-                tick = self.manager.market_data.latest_ticks.get(ce_inst["instrument_token"])
+                tick = self._tick(ce_inst["instrument_token"])
                 ltp = tick.get("last_price") if tick else None
                 if ltp is not None:
                     ce_ltp_arr[i] = ltp
             pe_inst = inst_by_strike.get(strike, {}).get("PE")
             if pe_inst:
-                tick = self.manager.market_data.latest_ticks.get(pe_inst["instrument_token"])
+                tick = self._tick(pe_inst["instrument_token"])
                 ltp = tick.get("last_price") if tick else None
                 if ltp is not None:
                     pe_ltp_arr[i] = ltp
@@ -867,7 +1032,6 @@ class OptionsSession:
         when no strike has both prices.
         """
         repo = self.manager.instrument_repo
-        ticks = self.manager.market_data.latest_ticks
         candidates = sorted(
             {float(s) for s in (strikes or [atm_strike])},
             key=lambda s: (abs(s - float(spot_ltp or atm_strike)), s),
@@ -883,7 +1047,7 @@ class OptionsSession:
         )
         prices: Dict[float, Dict[str, Optional[float]]] = {}
         for inst in instruments:
-            tick = ticks.get(inst["instrument_token"])
+            tick = self._tick(inst["instrument_token"])
             price = tick.get("last_price") if tick else None
             prices.setdefault(float(inst["strike"]), {})[inst["option_type"]] = price
 
@@ -960,7 +1124,14 @@ class OptionsSessionManager:
         market_data: MarketDataRuntime,
         instrument_repo: InstrumentsRepository,
         session_factory: Any = None,
+        rest_quote_fn: Optional[Callable[[List[str]], Any]] = None,
     ):
+        self._rest_quote_fn = rest_quote_fn
+        self._last_subscription_counts: tuple = ()
+        try:
+            self._loop: Optional[asyncio.AbstractEventLoop] = asyncio.get_running_loop()
+        except RuntimeError:
+            self._loop = None
         self.market_data = market_data
         self.instrument_repo = instrument_repo
         self.sessions: Dict[str, OptionsSession] = {}
@@ -1082,6 +1253,62 @@ class OptionsSessionManager:
             )
             if after_market_close or idle:
                 await self.stop_session(underlying)
+
+    async def rest_quote(self, keys: List[str]) -> Dict[str, Any]:
+        """Batched ``kite.quote`` through the market package's shared QuoteBatcher."""
+        fn = self._rest_quote_fn
+        if fn is None:
+            from backend.market.deps import get_market_deps
+
+            fn = get_market_deps().kite.quote
+        return await fn(keys)
+
+    def note_expiry_read(self, underlying: str, expiry_iso: str) -> None:
+        """A chain/preview read of an expiry: REST-tier expiries refresh while this is recent."""
+        session = self.sessions.get(str(underlying or "").strip().upper())
+        if session is not None:
+            session.note_read(str(expiry_iso))
+
+    async def ensure_expiry_data(self, underlying: str, expiry: Optional[str]) -> bool:
+        """Fetch a non-streamed expiry's strikes once (via the batcher) before a preview or send.
+
+        ``expiry`` may be an ISO date or a selector (nearest, next_monthly, ...). Never raises:
+        a failed fetch leaves the previous rows and returns False.
+        """
+        session = self.sessions.get(str(underlying or "").strip().upper())
+        if session is None:
+            return False
+        try:
+            from backend.options.market.expiry_selectors import resolve_expiry_selector
+
+            expiry_iso = resolve_expiry_selector(expiry, list(session.expiries)).isoformat()
+            return await session.ensure_expiry_data(expiry_iso)
+        except Exception as exc:  # noqa: BLE001 - the caller's own freshness checks still apply
+            logger.warning("Unable to fetch %s expiry %s: %s", underlying, expiry, exc)
+            return False
+
+    def ensure_expiry_data_blocking(
+        self, underlying: str, expiry: Optional[str], timeout: float = REST_FETCH_TIMEOUT_SEC + 2.0
+    ) -> bool:
+        """``ensure_expiry_data`` for synchronous callers running in a worker thread.
+
+        Returns False without waiting when called on the event loop thread itself (it must
+        not block); the read that follows still triggers the background REST refresh.
+        """
+        loop = self._loop
+        try:
+            asyncio.get_running_loop()
+            return False
+        except RuntimeError:
+            pass
+        if loop is None or not loop.is_running():
+            return False
+        try:
+            future = asyncio.run_coroutine_threadsafe(self.ensure_expiry_data(underlying, expiry), loop)
+            return bool(future.result(timeout))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Blocking expiry fetch failed for %s %s: %s", underlying, expiry, exc)
+            return False
 
     def _on_tick(self, token: int, tick: Dict[str, Any]) -> None:
         for underlying in tuple(self._token_sessions.get(int(token), ())):
@@ -1364,6 +1591,16 @@ class OptionsSessionManager:
                 "options token cap reached: kept %s, dropped %s (far wings first)",
                 len(kept),
                 len(dropped),
+            )
+        streamed_total = len(kept)
+        rest_total = sum(int(getattr(s, "rest_token_count", 0) or 0) for s in self.sessions.values())
+        counts = (streamed_total, rest_total, stream_expiries(), stream_strikes())
+        if counts != self._last_subscription_counts:
+            self._last_subscription_counts = counts
+            logger.info(
+                "options subscriptions: %d streamed (nearest %d expiries, +-%d strikes); "
+                "%d more tokens are REST-only (before tiering ~%d streamed)",
+                streamed_total, counts[2], counts[3], rest_total, streamed_total + rest_total,
             )
         if kept:
             await self.market_data.set_owner_subscriptions(

@@ -60,10 +60,14 @@ def live_option_chain_reader(app: FastAPI):
 
         resolved = plan.get("resolved_plan") or {}
         manager = get_options_session_manager(app)
-        return OptionsMarketService(manager).get_chain(
-            str(resolved.get("underlying") or ""),
-            str(resolved.get("expiry") or ""),
-        )
+        underlying = str(resolved.get("underlying") or "")
+        expiry = str(resolved.get("expiry") or "")
+        # A non-streamed (REST-tier) expiry is fetched through the batcher first; the
+        # freshness checks on the chain still apply to what comes back.
+        fetch = getattr(manager, "ensure_expiry_data_blocking", None)
+        if callable(fetch):
+            fetch(underlying, expiry)
+        return OptionsMarketService(manager).get_chain(underlying, expiry)
 
     return _read
 
@@ -753,6 +757,7 @@ async def _app_lifespan(app: FastAPI):
 
         async def _positions_runtime_subscription_worker():
             owner_id = "backend:realtime-positions"
+            last_pinned: set[int] = set()
             poll_seconds = max(5.0, float(os.getenv("POSITIONS_RUNTIME_SUBS_POLL_SECONDS", "10")))
             set_component_status("positions_runtime_subscriptions", "healthy", detail="Syncing runtime subscriptions for active positions")
             while True:
@@ -784,6 +789,26 @@ async def _app_lifespan(app: FastAPI):
                         subscriptions.update({int(token): "ltp" for token in option_tokens})
                     except Exception:
                         logging.exception("Failed to enumerate option protection runtime subscriptions")
+                    try:
+                        # Every leg of every open or pending option run (live and paper), and
+                        # their underlying index, whatever the protection rules or stream tiers.
+                        from backend.broker_api.instruments.instruments_repository import InstrumentsRepository
+                        from backend.options.market import session_pins
+
+                        pinned_legs = await asyncio.to_thread(session_pins.open_run_legs, SessionLocal)
+                        if pinned_legs.read_failed:
+                            pinned = last_pinned
+                        else:
+                            pinned = await asyncio.to_thread(
+                                session_pins.resolve_pinned_tokens, pinned_legs, InstrumentsRepository()
+                            )
+                            last_pinned = pinned
+                        for token in pinned:
+                            subscriptions.setdefault(int(token), "ltp")
+                    except Exception:
+                        logging.exception("Failed to enumerate open option run legs")
+                        for token in last_pinned:
+                            subscriptions.setdefault(int(token), "ltp")
                     if subscriptions:
                         await market_data_runtime.set_owner_subscriptions(owner_id, subscriptions)
                     else:
@@ -804,6 +829,21 @@ async def _app_lifespan(app: FastAPI):
                     await asyncio.sleep(poll_seconds)
 
         positions_runtime_task = asyncio.create_task(_positions_runtime_subscription_worker())
+
+        async def _feed_lag_sampler():
+            # One NIFTY spot sample every 2 s keeps a 60 s window for the p95 on /api/platform/status.
+            from backend.platform.status import sample_feed_lag
+
+            while True:
+                try:
+                    await sample_feed_lag()
+                    await asyncio.sleep(2.0)
+                except asyncio.CancelledError:
+                    break
+                except Exception:
+                    await asyncio.sleep(2.0)
+
+        feed_lag_task = asyncio.create_task(_feed_lag_sampler())
 
         async def _system_token_watcher():
             poll_seconds = int(os.getenv("SYSTEM_TOKEN_POLL_SEC", "45"))
@@ -1094,6 +1134,16 @@ async def _app_lifespan(app: FastAPI):
             positions_runtime_task.cancel()
             try:
                 await positions_runtime_task
+            except (asyncio.CancelledError, Exception):
+                pass
+    except Exception:
+        pass
+    # Cancel the feed lag sampler
+    try:
+        if 'feed_lag_task' in locals() and feed_lag_task:
+            feed_lag_task.cancel()
+            try:
+                await feed_lag_task
             except (asyncio.CancelledError, Exception):
                 pass
     except Exception:

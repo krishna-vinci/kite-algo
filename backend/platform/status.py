@@ -50,6 +50,114 @@ LIVE_JOB_STATUSES = ("starting", "running", "fencing")
 RUNTIME_HEALTHY = "healthy"
 
 MarketStatusReader = Callable[[], Any]
+SpotTickReader = Callable[[], Any]
+
+#: Feed lag (receive time minus exchange time of the NIFTY spot tick), in seconds.
+LAG_OK_SECONDS = 3.0
+LAG_STALE_SECONDS = 10.0
+LAG_WINDOW_SECONDS = 60.0
+#: The underlying whose spot tick measures the feed.
+LAG_SPOT_UNDERLYING = "NIFTY"
+
+
+def lag_state(lag_s: Optional[float]) -> str:
+    """ok below 3 s, behind from 3 to 10 s, stale above 10 s; unknown without a measurement."""
+    if lag_s is None:
+        return "unknown"
+    if lag_s < LAG_OK_SECONDS:
+        return "ok"
+    if lag_s <= LAG_STALE_SECONDS:
+        return "behind"
+    return "stale"
+
+
+class FeedLagTracker:
+    """Rolling 60 s window of feed-lag samples with a nearest-rank p95."""
+
+    def __init__(self, window_seconds: float = LAG_WINDOW_SECONDS) -> None:
+        self.window = window_seconds
+        self._samples: List[tuple] = []
+
+    def record(self, lag_s: float, at: float) -> None:
+        self._samples.append((at, max(0.0, float(lag_s))))
+        self._trim(at)
+
+    def _trim(self, now: float) -> None:
+        self._samples = [(t, v) for t, v in self._samples if now - t <= self.window]
+
+    def p95(self, now: float) -> Optional[float]:
+        self._trim(now)
+        values = sorted(v for _, v in self._samples)
+        if not values:
+            return None
+        rank = max(1, -(-95 * len(values) // 100))  # ceil(0.95 * n)
+        return values[rank - 1]
+
+
+LAG_TRACKER = FeedLagTracker()
+
+
+def tick_lag_seconds(tick: Optional[Mapping[str, Any]]) -> Optional[float]:
+    """``received_at - exchange_timestamp`` of one tick, or None when either is missing."""
+    if not isinstance(tick, Mapping):
+        return None
+    received = _utc(tick.get("received_at"))
+    exchanged = _utc(tick.get("exchange_timestamp"))
+    if received is None or exchanged is None:
+        return None
+    return max(0.0, (received - exchanged).total_seconds())
+
+
+_spot_token_cache: Dict[str, int] = {}
+
+
+async def redis_spot_tick() -> Optional[Mapping[str, Any]]:
+    """The NIFTY spot tick as the runtime published it (``market:tick:{token}``)."""
+    import asyncio
+
+    from backend.broker_api.core.redis_events import get_redis
+
+    token = _spot_token_cache.get(LAG_SPOT_UNDERLYING)
+    if token is None:
+        from backend.broker_api.instruments.instruments_repository import InstrumentsRepository
+
+        found = await asyncio.to_thread(InstrumentsRepository().get_spot_token, LAG_SPOT_UNDERLYING)
+        if found is None:
+            return None
+        token = _spot_token_cache[LAG_SPOT_UNDERLYING] = int(found)
+    raw = await get_redis().get(f"market:tick:{token}")
+    if raw is None:
+        return None
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode("utf-8")
+    try:
+        payload = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    return payload if isinstance(payload, Mapping) else None
+
+
+async def sample_feed_lag(
+    reader: Optional[SpotTickReader] = None,
+    *,
+    tracker: Optional[FeedLagTracker] = None,
+    monotonic: Optional[float] = None,
+) -> Optional[float]:
+    """Read the spot tick once and record its lag; returns the sample (None if unavailable)."""
+    import time as _time
+
+    read = reader or redis_spot_tick
+    try:
+        tick = read()
+        if inspect.isawaitable(tick):
+            tick = await tick
+    except Exception:  # noqa: BLE001 - a lag sample must never fail status
+        logger.debug("spot tick for lag could not be read", exc_info=True)
+        return None
+    lag = tick_lag_seconds(tick)
+    if lag is not None:
+        (tracker or LAG_TRACKER).record(lag, _time.monotonic() if monotonic is None else monotonic)
+    return lag
 
 
 def _utc(value: Any) -> Optional[datetime]:
@@ -230,6 +338,33 @@ async def market_data_view(
     *,
     reader: Optional[MarketStatusReader] = None,
     now: Optional[datetime] = None,
+    spot_reader: Optional[SpotTickReader] = None,
+    tracker: Optional[FeedLagTracker] = None,
+) -> Dict[str, Any]:
+    """Runtime state plus feed lag (``exchange_lag_s``, ``lag_p95_s``, ``lag_state``).
+
+    The lag block is only measured when ``spot_reader`` is given (production passes the
+    Redis reader); without it the three keys are absent so unit views stay exact.
+    """
+    view = await _market_data_base(reader=reader, now=now)
+    if spot_reader is None:
+        return view
+    import time as _time
+
+    active = tracker or LAG_TRACKER
+    lag = await sample_feed_lag(spot_reader, tracker=active)
+    view.update(
+        exchange_lag_s=lag,
+        lag_p95_s=active.p95(_time.monotonic()),
+        lag_state=lag_state(lag),
+    )
+    return view
+
+
+async def _market_data_base(
+    *,
+    reader: Optional[MarketStatusReader] = None,
+    now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     moment = now or datetime.now(timezone.utc)
     read = reader or redis_market_status
@@ -314,7 +449,11 @@ async def platform_status_view(
     return {
         "mode": "live" if live_enabled and lanes_open else "paper",
         "broker": broker_status_view(session_factory),
-        "market_data": await market_data_view(reader=market_reader, now=moment),
+        "market_data": await market_data_view(
+            reader=market_reader,
+            now=moment,
+            spot_reader=redis_spot_tick if market_reader is None else None,
+        ),
         "strategy_runner": strategy_runner_view(session_factory, now=moment),
         "live": {"enabled": live_enabled, "lanes_open": list(lanes_open)},
         "risk": account_risk_view(session_factory),
@@ -322,6 +461,12 @@ async def platform_status_view(
 
 
 __all__ = [
+    "FeedLagTracker",
+    "LAG_TRACKER",
+    "lag_state",
+    "redis_spot_tick",
+    "sample_feed_lag",
+    "tick_lag_seconds",
     "MARKET_STATUS_KEY",
     "MARKET_TICK_STALE_SECONDS",
     "account_risk_view",

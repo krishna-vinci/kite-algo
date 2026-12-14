@@ -94,3 +94,19 @@ func (r *SubscriptionRegistry) DeleteExpired(ttl time.Duration) []string {
 	}
 	return deleted
 }
+
+// TokensHeldBy returns every token subscribed by an owner for which match is true.
+func (r *SubscriptionRegistry) TokensHeldBy(match func(owner string) bool) map[uint32]struct{} {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	held := map[uint32]struct{}{}
+	for owner, state := range r.owners {
+		if !match(owner) {
+			continue
+		}
+		for token := range state.subscriptions {
+			held[token] = struct{}{}
+		}
+	}
+	return held
+}

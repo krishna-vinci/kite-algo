@@ -187,3 +187,8 @@ func Reload(ctx context.Context, dsn string, old *Store) (*Store, error) {
 	// generation valid if a concurrent reader is still using it.
 	return newStore, nil
 }
+
+// NewStoreFromTokens builds a store from an in-memory token map (tests and tools).
+func NewStoreFromTokens(byToken map[uint32]*InstrumentMeta) *Store {
+	return &Store{byToken: byToken, bySymbol: map[string]*InstrumentMeta{}}
+}

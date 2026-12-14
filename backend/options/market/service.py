@@ -305,6 +305,7 @@ class OptionsMarketService:
 
     def _session_snapshot(self, underlying: str) -> tuple[str, Mapping[str, Any]]:
         normalized = self._normalize_underlying(underlying)
+        self._read_underlying = normalized
         snapshot = self.manager.get_snapshot(normalized)
         if not snapshot:
             raise HTTPException(
@@ -362,6 +363,9 @@ class OptionsMarketService:
             per_expiry = {}
 
         key = selected_expiry.isoformat()
+        touch = getattr(self.manager, "note_expiry_read", None)
+        if callable(touch) and getattr(self, "_read_underlying", None):
+            touch(self._read_underlying, key)  # REST-tier expiries refresh only while read
         expiry_data = per_expiry.get(key)
         if expiry_data is None:
             for existing_key, value in per_expiry.items():
@@ -418,6 +422,8 @@ class OptionsMarketService:
             "vega": payload.get("vega"),
             "rho": payload.get("rho"),
             "updated_at": self._iso_str(payload.get("updated_at")),
+            "source": payload.get("source"),
+            "age_sec": payload.get("age_sec"),
         }
 
     def _contract_maps(self, rows: Sequence[Mapping[str, Any]]) -> dict[str, dict[float, Mapping[str, Any]]]:

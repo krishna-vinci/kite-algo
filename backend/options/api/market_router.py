@@ -107,6 +107,10 @@ async def ready_made_preview(request: Request, payload: ReadyMadeRequest):
             detail={"code": OPTION_CHAIN_UNAVAILABLE, "message": "Option market runtime is unavailable."},
         ) from exc
     await ensure_option_session(manager, payload.underlying)
+    # An expiry outside the streamed tiers is fetched once through the quote batcher.
+    fetch = getattr(manager, "ensure_expiry_data", None)
+    if callable(fetch):
+        await fetch(payload.underlying, payload.expiry)
     return build_ready_made(OptionsMarketService(manager), payload)
 
 

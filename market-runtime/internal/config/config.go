@@ -23,6 +23,10 @@ type Config struct {
 	TickerReconnectMaxRetries int
 	ShutdownTimeout           time.Duration
 	TickKeyTTL                time.Duration
+	// PriorityOwners are owner ids (exact or prefix) whose tokens ride the small
+	// priority connection together with index tokens.
+	PriorityOwners     []string
+	PriorityShardLimit int
 }
 
 func Load() (Config, error) {
@@ -40,6 +44,8 @@ func Load() (Config, error) {
 		TickerReconnectMaxRetries: intEnv("MARKET_RUNTIME_TICKER_RECONNECT_MAX_RETRIES", 50),
 		ShutdownTimeout:           durationSeconds("MARKET_RUNTIME_SHUTDOWN_TIMEOUT_SEC", 10),
 		TickKeyTTL:                durationSeconds("MARKET_RUNTIME_TICK_KEY_TTL_SEC", 900),
+		PriorityOwners:            csvEnv("MARKET_RUNTIME_PRIORITY_OWNERS", "backend:realtime-positions,backend:paper-runtime"),
+		PriorityShardLimit:        intEnv("MARKET_RUNTIME_PRIORITY_SHARD_LIMIT", 100),
 	}
 
 	if cfg.KiteAPIKey == "" {
@@ -103,6 +109,20 @@ func intEnv(key string, fallback int) int {
 		return fallback
 	}
 	return parsed
+}
+
+func csvEnv(key, fallback string) []string {
+	raw := os.Getenv(key)
+	if strings.TrimSpace(raw) == "" {
+		raw = fallback
+	}
+	out := []string{}
+	for _, part := range strings.Split(raw, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
 }
 
 func durationSeconds(key string, fallback int) time.Duration {

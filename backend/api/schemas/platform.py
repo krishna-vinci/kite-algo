@@ -200,6 +200,10 @@ class PlatformMarketDataStatus(BaseModel):
 
     state: Literal["ok", "stale", "down"]
     last_tick_age_s: Optional[float] = None
+    #: NIFTY spot feed lag: receive time minus exchange time (last sample, 60 s p95, state).
+    exchange_lag_s: Optional[float] = None
+    lag_p95_s: Optional[float] = None
+    lag_state: Optional[Literal["ok", "behind", "stale", "unknown"]] = None
 
 
 class PlatformStrategyRunnerStatus(BaseModel):

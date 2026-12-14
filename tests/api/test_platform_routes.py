@@ -611,7 +611,13 @@ async def test_status_says_unknown_rather_than_guessing(
         "state": "unknown",
         "detail": "broker session store unavailable",
     }
-    assert body["market_data"] == {"state": "down", "last_tick_age_s": None}
+    assert body["market_data"] == {
+        "state": "down",
+        "last_tick_age_s": None,
+        "exchange_lag_s": None,
+        "lag_p95_s": None,
+        "lag_state": "unknown",
+    }
     assert body["strategy_runner"] == {"state": "unknown", "last_seen_age_s": None}
     assert body["live"] == {"enabled": True, "lanes_open": []}
     # No cap is configured (the settings store is unreadable), so the risk axis
@@ -805,7 +811,13 @@ async def test_status_survives_an_unreachable_runtime(
     response = await client.get(f"{BASE}/status")
 
     assert response.status_code == 200, response.text
-    assert response.json()["market_data"] == {"state": "down", "last_tick_age_s": None}
+    assert response.json()["market_data"] == {
+        "state": "down",
+        "last_tick_age_s": None,
+        "exchange_lag_s": None,
+        "lag_p95_s": None,
+        "lag_state": "unknown",
+    }
 
 
 # ---------------------------------------------------------------------------
