@@ -17,16 +17,26 @@ import { useNow } from "@/lib/owner/queries";
 import type { Portfolio, StrategiesOverview } from "@/lib/owner/types";
 import { cn } from "@/lib/utils";
 
-function fmt(unit: RuleRow["unit"], value: number): string {
+function fmt(unit: RuleRow["unit"], value: number | string): string {
+  if (unit === "time") return timeText(value);
+  if (typeof value === "string") return value;
   if (unit === "inr") return rupees(value);
   if (unit === "index") return num(value, 0);
   if (unit === "pct") return `${num(value, 1)}%`;
   return `${num(value, 1)} pts`;
 }
 
+/** A time rule's threshold: "15:15" as given, or minutes after midnight. */
+function timeText(value: number | string): string {
+  if (typeof value === "string") return value;
+  const minutes = Math.round(value);
+  return `${String(Math.floor(minutes / 60) % 24).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
+}
+
 function awayText(row: RuleRow): string {
   if (row.away == null) return "";
   if (row.away < 0) return " (passed)";
+  if (row.unit === "time") return ` (${num(row.away, 0)} min away)`;
   return row.unit === "inr" ? ` (${rupees(row.away)} away)` : row.unit === "pct" ? ` (${num(row.away, 1)}% away)` : ` (${num(row.away, 0)} pts away)`;
 }
 
@@ -34,26 +44,28 @@ function awayText(row: RuleRow): string {
 function RuleLine({ row }: Readonly<{ row: RuleRow }>) {
   if (row.trailing) {
     const t = row.trailing;
+    // A percent trailing rule reports its levels in percent; only a legacy rupee rule reports rupees.
+    const show = (v: number) => (row.unit === "pct" ? `${num(v, 1)}%` : rupees(v));
     if (t.active === false) {
       return (
         <span className="whitespace-nowrap">
-          Trailing: <span className="text-muted-foreground">not started{t.startAt != null ? `, starts at ${rupees(t.startAt)} profit` : ""}</span>
+          Trailing: <span className="text-muted-foreground">not started{t.startAt != null ? `, starts at ${show(t.startAt)} ${row.unit === "pct" ? "gain" : "profit"}` : ""}</span>
         </span>
       );
     }
     if (t.stopNow != null) {
       return (
         <span className="whitespace-nowrap">
-          Trailing: stop {rupees(t.stopNow)}
-          {t.best != null ? <span className="text-muted-foreground"> (best {rupees(t.best)})</span> : null}
+          Trailing: stop {show(t.stopNow)}
+          {t.best != null ? <span className="text-muted-foreground"> (best {show(t.best)})</span> : null}
         </span>
       );
     }
     // The server has not said where the stop is: show the rule as set.
     return (
       <span className="whitespace-nowrap">
-        Trailing{t.startAt != null ? ` from ${rupees(t.startAt)}` : ""}
-        {t.trailBy != null ? `, by ${rupees(t.trailBy)}` : ""}
+        Trailing{t.startAt != null ? ` from ${show(t.startAt)}` : ""}
+        {t.trailBy != null ? `, by ${show(t.trailBy)}` : ""}
       </span>
     );
   }
@@ -71,6 +83,15 @@ function Limits({ limits, className }: Readonly<{ limits: LimitsView | undefined
   const rows: RuleRow[] = limits.rows;
   return (
     <span className={cn("flex flex-col text-xs", className)}>
+      {limits.premiumChangePct != null ? (
+        <span className="whitespace-nowrap">
+          Premium{" "}
+          <span className={limits.premiumChangePct >= 0 ? "text-gain" : "text-loss"}>
+            {limits.premiumChangePct >= 0 ? "+" : "−"}
+            {num(Math.abs(limits.premiumChangePct), 1)}%
+          </span>
+        </span>
+      ) : null}
       {rows.map((row) => (
         <RuleLine key={row.key} row={row} />
       ))}

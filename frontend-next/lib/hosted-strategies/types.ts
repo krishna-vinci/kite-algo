@@ -754,7 +754,10 @@ export type ProtectionRule = {
   metric: string;
   role: string;
   operator: "lte" | "gte" | string;
-  threshold: number;
+  /** A number, or "HH:MM" for a time exit. */
+  threshold: number | string;
+  /** "index", "pct", "time" or "inr", when the server says. */
+  unit?: string;
   action: string;
   /** From the run view, when the server sends them: how far the live value is from the rule, in its own unit. */
   distance_now?: number | null;
@@ -808,6 +811,8 @@ export type OptionRunPnl = {
   reason: string | null;
   premium: number | null;
   mtm: number | null;
+  /** Signed change of the net premium since entry, in percent; + is profit. */
+  premium_change_pct?: number | null;
 };
 
 export type OptionRunDetail = {

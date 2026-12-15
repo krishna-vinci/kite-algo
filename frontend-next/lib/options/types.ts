@@ -146,20 +146,20 @@ export type ReadyMadeLeg = {
 };
 
 /**
- * The exit rules the owner can set. Index levels are index prices; premium is the combined premium of the legs,
- * in points or in percent; MTM is rupees on the whole trade. Every key is optional: the server fills the family's default.
+ * The exit rules the owner can set. A strategy exits as a whole: every percent is of the entry net premium of all legs.
+ * Index levels are index prices. Every key is optional on the way in; `null` means "off".
  */
 export type ExitRules = {
   index_lower?: number | null;
   index_upper?: number | null;
-  premium_stop_pts?: number | null;
   premium_stop_pct?: number | null;
-  premium_target_pts?: number | null;
   premium_target_pct?: number | null;
-  mtm_stop_inr?: number | null;
-  mtm_target_inr?: number | null;
-  /** Once MTM reaches `activate_at_inr`, close when it falls `trail_by_inr` from its best. */
-  trailing?: { metric: "strategy_mtm"; activate_at_inr: number; trail_by_inr: number } | null;
+  /** Once the gain reaches `activate_pct`, close when it gives back `giveback_pct` from its best. */
+  trailing_pct?: { activate_pct: number; giveback_pct: number } | null;
+  /** "HH:MM" exchange time, or null to hold overnight. */
+  time_exit?: string | null;
+  /** Hard cap on loss in rupees; null is off. */
+  max_loss_inr?: number | null;
 };
 
 export type TradeTag = "plan" | "intuition";
@@ -178,7 +178,8 @@ export type ReadyMadeParams = {
   tag?: TradeTag;
 };
 
-export type StrategyFamily = "directional" | "neutral_short_premium" | "long_vol";
+/** `neutral_short_premium` is the older name for `neutral`. */
+export type StrategyFamily = "directional" | "neutral" | "neutral_short_premium" | "long_vol";
 
 /** One rule the server compiled, with where the market is against it right now. */
 export type PreviewRule = {
@@ -188,8 +189,10 @@ export type PreviewRule = {
   metric?: string;
   role?: string;
   operator?: string;
-  /** "inr", "pts", "pct" or "index". */
+  /** "index", "pct", "time" or "inr". */
   unit?: string;
+  /** What the rule is worth in rupees when it fires, from the entry premium. Null when it cannot be worked out. */
+  inr_at_trigger?: number | null;
   /** How far the live value is from the rule, in the rule's own unit. Null when it cannot be read. */
   distance_now?: number | null;
 };

@@ -24,6 +24,7 @@ export function marginView(margin: { required_inr: number; available_inr: number
 
 export const FAMILY_NAMES: Record<StrategyFamily, string> = {
   directional: "Directional",
+  neutral: "Neutral, short premium",
   neutral_short_premium: "Neutral, short premium",
   long_vol: "Long volatility",
 };
@@ -32,8 +33,8 @@ export const FAMILY_NAMES: Record<StrategyFamily, string> = {
 export function indexLevelLabels(family: StrategyFamily | undefined, bias: string | null | undefined): { lower: string; upper: string } {
   if (family === "directional") {
     return bias === "bearish"
-      ? { lower: "Index level with the view", upper: "Index level against the view" }
-      : { lower: "Index level against the view", upper: "Index level with the view" };
+      ? { lower: "Index target (with the view)", upper: "Index stop (against the view)" }
+      : { lower: "Index stop (against the view)", upper: "Index target (with the view)" };
   }
-  return { lower: "Index lower level", upper: "Index upper level" };
+  return { lower: "Range lower", upper: "Range upper" };
 }

@@ -23,7 +23,7 @@ function isNumber(value: unknown): value is number {
  * rule (a negative threshold on the run's P&L), the target the `profit_target` rule.
  */
 export function stopAndTarget(detail: OptionRunDetail): StopTarget {
-  const list = rules(detail).filter((rule) => rule.metric === "strategy_mtm" && isNumber(rule.threshold));
+  const list = rules(detail).filter((rule): rule is ProtectionRule & { threshold: number } => rule.metric === "strategy_mtm" && isNumber(rule.threshold));
   const stopRule = list.find((rule) => rule.key === "stop_loss" || rule.role === "hard_stop");
   const targetRule = list.find((rule) => rule.key === "profit_target" || rule.role === "profit_target");
   const mtm = isNumber(detail.pnl?.mtm) ? detail.pnl.mtm : null;
@@ -51,8 +51,8 @@ export type RuleRow = {
   /** "Stop", "Target", "Index lower", "Index upper", "Premium stop", "Premium target", "Trailing", or the server's own label. */
   label: string;
   /** What the rule fires at, already in its unit. */
-  threshold: number;
-  unit: "inr" | "pts" | "pct" | "index";
+  threshold: number | string;
+  unit: "inr" | "pts" | "pct" | "index" | "time";
   /** How far the live value is from it in that unit (negative once past); null when it cannot be read. */
   away: number | null;
   /** Trailing stop only: where it starts, how far it trails, the best profit seen, and where the stop is now. */
@@ -62,7 +62,10 @@ export type RuleRow = {
 function labelOf(rule: ProtectionRule): { label: string; unit: RuleRow["unit"] } {
   const stop = rule.role === "hard_stop";
   const target = rule.role === "profit_target";
-  if (rule.role === "trailing_stop") return { label: "Trailing", unit: "inr" };
+  if (rule.unit === "time" || rule.role === "time_exit") return { label: "Time exit", unit: "time" };
+  if (rule.unit === "pct" && rule.metric !== "index_ltp" && rule.metric !== "strategy_mtm") return { label: stop ? "Premium stop" : target ? "Premium target" : (rule as { label?: string }).label ?? rule.key, unit: "pct" };
+  if (rule.role === "trailing_stop") return { label: "Trailing", unit: rule.unit === "pct" ? "pct" : "inr" };
+  if (rule.key === "max_loss_inr") return { label: "Max loss", unit: "inr" };
   if (rule.metric === "strategy_mtm") return { label: stop ? "Stop" : target ? "Target" : (rule as { label?: string }).label ?? rule.key, unit: "inr" };
   if (rule.metric === "index_ltp") return { label: rule.operator === "lte" ? "Index lower" : "Index upper", unit: "index" };
   if (rule.metric === "combined_premium") return { label: stop ? "Premium stop" : target ? "Premium target" : rule.key, unit: "pts" };
@@ -79,15 +82,17 @@ export function ruleRows(detail: OptionRunDetail, ctx: { indexLtp: number | null
   // The run's own combined premium, on the rules' sign convention (shorts count positive).
   const premium = isNumber(detail.pnl?.premium) ? detail.pnl.premium : null;
   return rules(detail)
-    .filter((rule) => isNumber(rule.threshold) || rule.role === "trailing_stop")
+    .filter((rule) => isNumber(rule.threshold) || rule.role === "trailing_stop" || (rule.unit === "time" && typeof rule.threshold === "string"))
     .map((rule) => {
       const { label, unit } = labelOf(rule);
+      const level = isNumber(rule.threshold) ? rule.threshold : null;
       let away: number | null = null;
       if (isNumber(rule.distance_now)) away = rule.distance_now;
-      else if (rule.metric === "strategy_mtm" && mtm != null) away = rule.operator === "lte" ? mtm - rule.threshold : rule.threshold - mtm;
-      else if (rule.metric === "combined_premium" && premium != null) away = rule.operator === "gte" ? rule.threshold - premium : premium - rule.threshold;
-      else if (rule.metric === "index_ltp" && ctx.indexLtp != null) away = rule.operator === "lte" ? ctx.indexLtp - rule.threshold : rule.threshold - ctx.indexLtp;
-      const row: RuleRow = { key: rule.key, label, threshold: unit === "inr" && rule.role === "hard_stop" ? Math.abs(rule.threshold) : rule.threshold, unit, away };
+      else if (level == null) away = null;
+      else if (rule.metric === "strategy_mtm" && mtm != null) away = rule.operator === "lte" ? mtm - level : level - mtm;
+      else if (rule.metric === "combined_premium" && premium != null) away = rule.operator === "gte" ? level - premium : premium - level;
+      else if (rule.metric === "index_ltp" && ctx.indexLtp != null) away = rule.operator === "lte" ? ctx.indexLtp - level : level - ctx.indexLtp;
+      const row: RuleRow = { key: rule.key, label, threshold: (unit === "inr" || unit === "pct") && rule.role === "hard_stop" && isNumber(rule.threshold) ? Math.abs(rule.threshold) : rule.threshold, unit, away };
       if (rule.role === "trailing_stop") {
         // The live state comes on the run when the server sends it there, otherwise on the rule.
         const state = detail.trailing ?? rule;

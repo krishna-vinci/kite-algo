@@ -228,8 +228,9 @@ describe("BottomDeck", () => {
         r({ key: "neutral-mtm-stop", threshold: -3000 }),
         r({ key: "neutral-mtm-target", role: "profit_target", operator: "gte", threshold: 2000 }),
         r({ key: "trail", role: "trailing_stop", activate_at: 1500, trail_by: 800 }),
+        r({ key: "time-exit", metric: "clock", role: "time_exit", operator: "gte", threshold: "15:15", unit: "time", distance_now: 195 }),
       ] }, max_loss: null, expiry_policy: null },
-      pnl: { available: true, reason: null, premium: 6, mtm: 940 },
+      pnl: { available: true, reason: null, premium: 6, mtm: 940, premium_change_pct: -12.5 },
       trailing: { activated: true, best: 1500, stop_now: 700, generation: 2 },
     } as never);
     vi.mocked(fetchOptionRuns).mockImplementation((async (id: string) => ({
@@ -246,6 +247,33 @@ describe("BottomDeck", () => {
     expect(within(condor).getByText(/Stop ₹3,000/)).toHaveTextContent("Stop ₹3,000 (₹3,940 away)");
     expect(within(condor).getByText(/Target ₹2,000/)).toHaveTextContent("Target ₹2,000 (₹1,060 away)");
     expect(within(condor).getByText(/Trailing: stop ₹700/)).toHaveTextContent("Trailing: stop ₹700 (best ₹1,500)");
+    expect(within(condor).getByText(/Time exit 15:15/)).toHaveTextContent("Time exit 15:15 (195 min away)");
+    expect(within(condor).getByText("−12.5%")).toHaveClass("text-loss");
+  });
+
+  it("shows a percent trailing stop and a negative premium stop in percent", async () => {
+    const user = userEvent.setup();
+    window.localStorage.setItem("deck.state", JSON.stringify({ open: true, height: 300 }));
+    const r = (over: Record<string, unknown>) => ({ metric: "premium_change_pct", role: "hard_stop", operator: "lte", threshold: 0, action: "exit", unit: "pct", ...over });
+    vi.mocked(fetchOptionRun).mockResolvedValue({
+      run: { underlying: "NIFTY" }, edges: [], refusals: [], greeks: {},
+      frozen: { protection_policy: { rules: [
+        r({ key: "premium_stop", threshold: -40, distance_now: 25 }),
+        r({ key: "trailing_stop", role: "trailing_stop", activate_at: 30, trail_by: 15 }),
+      ] }, max_loss: null, expiry_policy: null },
+      pnl: { available: true, reason: null, premium: 6, mtm: 940 },
+      trailing: { activated: true, best: 42, stop_now: 27, generation: 1 },
+    } as never);
+    vi.mocked(fetchOptionRuns).mockImplementation((async (id: string) => ({
+      strategy_id: id, coverage: "full", coverage_reason: "",
+      runs: id === "s-condor" ? [{ option_run_id: "r1", status: "entered", underlying: "NIFTY" }] : [],
+    })) as never);
+    renderDeck();
+    await user.click(await screen.findByRole("tab", { name: /Strategies/ }));
+    const panel = await screen.findByRole("tabpanel");
+    const condor = (await within(panel).findByText("Iron condor")).closest("tr") as HTMLElement;
+    expect(await within(condor).findByText(/Premium stop 40.0%/)).toHaveTextContent("Premium stop 40.0% (25.0% away)");
+    expect(within(condor).getByText(/Trailing: stop/)).toHaveTextContent("Trailing: stop 27.0% (best 42.0%)");
   });
 
   it("says a trailing stop has not started yet", async () => {
