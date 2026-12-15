@@ -72,7 +72,7 @@ export function setPracticeMoney(scope: string, amount: number): Promise<{ chang
 }
 
 /** Steps already saved, so pressing Start again after a failure continues instead of creating a second one. */
-export type Started = { key: string; strategyId: string; versionId?: string; grantKey: string; runKey: string };
+export type Started = { key: string; /** The name the strategy was created with, kept so a retry reuses it. */ name: string; strategyId: string; versionId?: string; grantKey: string; runKey: string };
 
 type StartInput = {
   name: string;
@@ -89,7 +89,7 @@ export function startOnPractice(input: StartInput): Promise<string> {
   return startReadyMade(input, PRACTICE);
 }
 
-/** Real money: a new approval-based live strategy on the live account. It never runs now, and never trades by itself. */
+/** Real money: a new approval-based live strategy on the live account. It never trades by itself: each entry waits for the owner. */
 export function startOnRealMoney(input: StartInput): Promise<string> {
   return startReadyMade({ ...input, accountScope: LIVE_SCOPE }, REAL_MONEY);
 }
@@ -100,7 +100,8 @@ async function startReadyMade(input: StartInput, money: Money): Promise<string> 
   if (live && (params.lots !== 1 || !isLiveStructure(params.structure))) {
     throw new Error("Real money takes one lot of a hedged trade.");
   }
-  const key = JSON.stringify(live ? [money, input.name, params, input.moneyInr] : [input.name, params, input.moneyInr]);
+  // The name (which carries the launch time) is chosen once per press; a retry of the same trade keeps the first one.
+  const key = JSON.stringify(live ? [money, params, input.moneyInr] : [params, input.moneyInr]);
   let started = input.started?.key === key ? input.started : null;
   if (!started) {
     // The paper engine checks the paper account's own cash, so the number the user typed has to land there.
@@ -117,6 +118,7 @@ async function startReadyMade(input: StartInput, money: Money): Promise<string> 
     });
     started = {
       key,
+      name: input.name,
       strategyId: strategy.strategy_id,
       grantKey: newIdempotencyKey("grant"),
       runKey: newIdempotencyKey("launch"),
@@ -163,14 +165,16 @@ async function startReadyMade(input: StartInput, money: Money): Promise<string> 
     stop_offset_min: null,
     enabled: true,
   });
-  if (input.marketOpen && !live) {
+  if (input.marketOpen) {
     await runHostedStrategy(strategyId, {
       version_id,
       params,
-      execution_mode: PRACTICE,
+      execution_mode: money,
       job_kind: OPTIONS_READY_MADE.jobKind,
       idempotency_key: started.runKey,
     });
+    // The schedule stays on: its daily run is what closes the trade near expiry, and the hosted example refuses a second
+    // entry for an explicit basket. For real money the server still asks the owner to approve this entry.
   }
   return strategyId;
 }

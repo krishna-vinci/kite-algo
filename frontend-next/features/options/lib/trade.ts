@@ -57,6 +57,34 @@ export function buildParams({ structure, underlying, legs, fallbackExpiry, exits
   };
 }
 
+/** The IST clock time as HH:mm. */
+function istClock(at: Date): string {
+  return new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit", hour12: false }).format(at);
+}
+
+/**
+ * A strategy name that is new for every launch: the structure, its strikes, the expiry and the IST time it was pressed,
+ * such as "NIFTY bull call spread 25900/26000, 2026-12-22, 09:45". The server refuses a second strategy with the same name.
+ */
+export function launchName(underlying: string, structureName: string, legs: PayoffLeg[], expiry: string, at: Date): string {
+  const strikes = [...new Set(legs.map((l) => l.strike))].sort((a, b) => a - b).join("/");
+  return `${underlying} ${structureName.toLowerCase()}${strikes ? ` ${strikes}` : ""}, ${expiry}, ${istClock(at)}`;
+}
+
+/**
+ * What the server's admission asks the account to hold for the trade: the premium of every leg, bought and sold alike,
+ * times the lot size and the lots. Null with no legs.
+ */
+export function premiumNeeded(legs: PayoffLeg[]): number | null {
+  if (legs.length === 0) return null;
+  return legs.reduce((sum, leg) => sum + Math.abs(leg.premium) * leg.lotSize * leg.lots, 0);
+}
+
+/** The need plus 10%, rounded up to the next 1,000: a starting amount for real money. */
+export function suggestedMoney(need: number): number {
+  return Math.ceil((need * 1.1) / 1000) * 1000;
+}
+
 type GateInput = {
   money: Money;
   structure: string | null;
@@ -65,6 +93,8 @@ type GateInput = {
   exitsProblem: string | null;
   previewReady: boolean;
   amount: number;
+  /** The premium of every leg, from `premiumNeeded`. The amount must cover it. */
+  need?: number | null;
   /** The server's offer, for the real-money checks. */
   options: Parameters<typeof realMoneyUnavailable>[0];
   practiceScope: string | undefined;
@@ -85,6 +115,7 @@ export function tradeProblem(input: GateInput): string | null {
     return "No practice account is available.";
   }
   if (!(input.amount > 0)) return "Enter the money to give it.";
+  if (input.need != null && input.amount < Math.ceil(input.need)) return `Give it at least ₹${Math.ceil(input.need).toLocaleString("en-IN")}.`;
   if (!input.previewReady) return "Waiting for the preview.";
   return null;
 }
