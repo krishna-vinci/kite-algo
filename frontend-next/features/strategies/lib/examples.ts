@@ -110,6 +110,7 @@ export const OPTIONS_READY_MADE: StrategyExample = {
           "long_strangle",
           "short_strangle",
           "iron_condor",
+          "iron_fly",
           "bull_call_spread",
           "bear_put_spread",
           "buy_call",
@@ -150,12 +151,18 @@ export const OPTIONS_READY_MADE: StrategyExample = {
         "default": 1
       },
       "stop_inr": {
-        "type": "number",
+        "type": [
+          "number",
+          "null"
+        ],
         "minimum": 0.01,
         "description": "Maximum MTM loss in rupees to trigger an exit. Defaults from the quoted premium."
       },
       "target_inr": {
-        "type": "number",
+        "type": [
+          "number",
+          "null"
+        ],
         "minimum": 0.01,
         "description": "MTM profit in rupees to trigger an exit."
       },
@@ -254,6 +261,42 @@ export const OPTIONS_READY_MADE: StrategyExample = {
             ],
             "exclusiveMinimum": 0
           },
+          "trailing_pct": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": false,
+            "required": [
+              "activate_pct",
+              "giveback_pct"
+            ],
+            "properties": {
+              "activate_pct": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "giveback_pct": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              }
+            }
+          },
+          "time_exit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$",
+            "description": "NSE trading-day exit time in IST. Null keeps the position eligible to carry."
+          },
+          "max_loss_inr": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "exclusiveMinimum": 0
+          },
           "mtm_stop_inr": {
             "type": [
               "number",
@@ -275,7 +318,6 @@ export const OPTIONS_READY_MADE: StrategyExample = {
             ],
             "additionalProperties": false,
             "required": [
-              "metric",
               "activate_at_inr",
               "trail_by_inr"
             ],
@@ -331,7 +373,8 @@ export const OPTIONS_READY_MADE: StrategyExample = {
             "structure": {
               "enum": [
                 "long_straddle",
-                "short_straddle"
+                "short_straddle",
+                "iron_fly"
               ]
             }
           }
