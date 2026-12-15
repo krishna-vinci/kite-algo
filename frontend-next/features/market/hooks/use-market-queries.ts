@@ -81,14 +81,20 @@ export function useIndices(symbols: string[]) {
 }
 
 /** Candles on demand; the last bar refreshes every 5 s on intraday intervals while the market is open. */
-export function useCandles(symbol: string, range: ChartRange) {
+export function useCandles(symbol: string, range: ChartRange, minPollMs = 0) {
   const intraday = range !== "1D" && range !== "1M" && range !== "1Y";
   const live = useLiveOk();
   return toResult(
     useQuery({
       queryKey: marketKeys.candles(symbol, range),
       queryFn: ({ signal }) => fetchCandles({ symbol, ...rangeRequest(range, new Date()) }, signal),
-      refetchInterval: intraday ? (live ? MINUTE : pollEvery(5_000, 5 * MINUTE)) : 5 * MINUTE,
+      // An empty symbol waits (the straddle panel before it knows its contracts).
+      enabled: symbol !== "",
+      refetchInterval: () => {
+        const base = intraday ? (live ? MINUTE : pollEvery(5_000, 5 * MINUTE)) : 5 * MINUTE;
+        const ms = typeof base === "number" ? base : base();
+        return typeof ms === "number" ? Math.max(minPollMs, ms) : ms;
+      },
       staleTime: 2_000,
     }),
   );

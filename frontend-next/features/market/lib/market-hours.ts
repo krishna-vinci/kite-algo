@@ -36,3 +36,8 @@ export function sessionState(now: Date, holiday: boolean | null = null): Session
   const open = inside && holiday !== true;
   return { open, msToClose: open ? CLOSE_MIN * 60_000 - seconds * 1000 : null };
 }
+
+/** True from 15:30 IST to midnight (the day's session is over). */
+export function pastClose(now: Date): boolean {
+  return istParts(now).seconds >= CLOSE_MIN * 60;
+}

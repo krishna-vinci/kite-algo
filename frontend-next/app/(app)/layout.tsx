@@ -49,6 +49,9 @@ function AppLayoutContent({ children }: Readonly<{ children: ReactNode }>) {
   }, [pathname, router, searchParams]);
 
   // One live-price socket for the whole signed-in app: the index strip, chart, movers and chain share it.
+  if (pathname === "/charts") {
+    return <AlertsMarketStreamProvider scope={null}>{children}</AlertsMarketStreamProvider>;
+  }
   return (
     <AlertsMarketStreamProvider scope={null}>
       <AppShell navigation={navigation} activeHref={pathname || "/dashboard"}>

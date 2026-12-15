@@ -1,7 +1,7 @@
 "use client";
 
 import { X } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 
 import type { ChartLine } from "@/features/market/components/candle-chart";
 import { LiveCandleChart } from "@/features/market/components/live-candle-chart";
@@ -35,6 +35,16 @@ type ChartPanelProps = Readonly<{
   /** A stock picked on the treemap; its candles replace the index until Esc. */
   focusSymbol: string | null;
   onIndex: (key: IndexKey) => void;
+  /** NIFTY and BANK NIFTY side by side. */
+  pair: boolean;
+  onPair: () => void;
+  /** False when the page shows the controls once above a pair of charts. */
+  controls?: boolean;
+  /** The ATM straddle chart under each index chart. */
+  straddle: boolean;
+  onStraddle: (on: boolean) => void;
+  /** Extra controls after the built-in ones (the pop-out link). */
+  extra?: ReactNode;
   onInterval: (interval: ChartRange) => void;
   onClearFocus: () => void;
   /** The server's read of "closed today" (holiday), for the closed note. */
@@ -71,7 +81,78 @@ function levelLines(
   return lines;
 }
 
-export function ChartPanel({ index, interval, focusSymbol, onIndex, onInterval, onClearFocus, holiday }: ChartPanelProps) {
+type IndexChoice = IndexKey | "BOTH";
+
+/** Index (one or both), candle interval and the straddle toggle. Shown once, above one chart or a pair. */
+export function ChartControls({
+  index,
+  pair,
+  onIndex,
+  onPair,
+  interval,
+  onInterval,
+  straddle,
+  onStraddle,
+}: Readonly<{
+  index: IndexKey;
+  pair: boolean;
+  onIndex: (key: IndexKey) => void;
+  onPair: () => void;
+  interval: ChartRange;
+  onInterval: (interval: ChartRange) => void;
+  straddle: boolean;
+  onStraddle: (on: boolean) => void;
+}>) {
+  return (
+    <>
+      <Segmented<IndexChoice>
+        label="Index"
+        value={pair ? "BOTH" : index}
+        onChange={(choice) => (choice === "BOTH" ? onPair() : onIndex(choice))}
+        options={[
+          ...INDEX_OPTIONS.map((o) => ({ value: o.key as IndexChoice, label: o.label, hint: o.hotkey })),
+          { value: "BOTH", label: "Both", hint: "3" },
+        ]}
+      />
+      <Segmented
+        label="Candle interval"
+        value={interval}
+        onChange={onInterval}
+        options={INTERVALS.map((value) => ({ value, label: value }))}
+      />
+      <button
+        type="button"
+        aria-pressed={straddle}
+        onClick={() => onStraddle(!straddle)}
+        className={
+          "inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[13px] whitespace-nowrap " +
+          (straddle ? "bg-card font-medium text-foreground" : "text-muted-foreground hover:text-foreground")
+        }
+      >
+        Options
+        <kbd aria-hidden className="font-sans text-[11px] text-dim">
+          O
+        </kbd>
+      </button>
+    </>
+  );
+}
+
+export function ChartPanel({
+  index,
+  interval,
+  focusSymbol,
+  onIndex,
+  pair,
+  onPair,
+  controls = true,
+  straddle,
+  onStraddle,
+  extra = null,
+  onInterval,
+  onClearFocus,
+  holiday,
+}: ChartPanelProps) {
   const option = indexOption(index);
   const symbol = focusSymbol ?? option.name;
   const theme = useThemeName();
@@ -123,27 +204,29 @@ export function ChartPanel({ index, interval, focusSymbol, onIndex, onInterval, 
               <kbd className="font-sans text-[11px] text-dim">Esc</kbd>
             </button>
           ) : null}
-          <Segmented
-            label="Index"
-            value={index}
-            onChange={onIndex}
-            options={INDEX_OPTIONS.map((o) => ({ value: o.key, label: o.label, hint: o.hotkey }))}
-          />
-          <Segmented
-            label="Candle interval"
-            value={interval}
-            onChange={onInterval}
-            options={INTERVALS.map((value) => ({ value, label: value }))}
-          />
+          {controls ? (
+            <ChartControls
+              index={index}
+              pair={pair && !focusSymbol}
+              onIndex={onIndex}
+              onPair={onPair}
+              interval={interval}
+              onInterval={onInterval}
+              straddle={straddle}
+              onStraddle={onStraddle}
+            />
+          ) : null}
+          {extra}
         </>
       }
-      className="min-h-[320px]"
+      className={straddle && !focusSymbol ? "min-h-[200px]" : "min-h-[320px]"}
     >
-      <div className="flex min-h-5 flex-wrap items-baseline justify-between gap-x-4 text-xs text-muted-foreground">
-        <span>{closedNote ?? (candles.error && !candles.data ? "" : `${intervalName(interval)} candles, IST`)}</span>
+      <div className="@container flex min-h-5 items-baseline justify-between gap-x-4 text-xs whitespace-nowrap text-muted-foreground">
+        <span className="min-w-0 truncate">{closedNote ?? (candles.error && !candles.data ? "" : `${intervalName(interval)} candles, IST`)}</span>
         {shown ? (
-          <span className="tabular-nums" aria-live="off">
-            O {price(shown.open)} · H {price(shown.high)} · L {price(shown.low)} · C {price(shown.close)}
+          <span className="shrink-0 tabular-nums" aria-live="off">
+            <span className="@max-[30rem]:hidden">O {price(shown.open)} · H {price(shown.high)} · L {price(shown.low)} · </span>
+            C {price(shown.close)}
             {shown.close - shown.open !== 0 ? ` (${signed(shown.close - shown.open)})` : ""}
           </span>
         ) : null}

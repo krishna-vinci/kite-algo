@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   BellRing,
   BookOpen,
@@ -9,6 +9,8 @@ import {
   Ellipsis,
   House,
   Layers,
+  PanelLeftClose,
+  PanelLeftOpen,
   Settings,
   ShieldAlert,
   Workflow,
@@ -53,41 +55,90 @@ function NavLink({
   item,
   active,
   onNavigate,
-}: Readonly<{ item: NavigationItem; active: boolean; onNavigate?: () => void }>) {
+  iconOnly = false,
+}: Readonly<{ item: NavigationItem; active: boolean; onNavigate?: () => void; iconOnly?: boolean }>) {
   const Icon = ICONS[item.href] ?? Layers;
   return (
     <Link
       href={item.href}
       onClick={onNavigate}
       aria-current={active ? "page" : undefined}
+      aria-label={iconOnly ? item.label : undefined}
+      title={iconOnly ? item.label : undefined}
       className={cn(
-        "flex min-h-11 items-center gap-3 rounded-md px-3 font-medium transition-colors lg:min-h-9",
+        "relative flex min-h-11 items-center gap-3 rounded-md px-3 font-medium transition-colors lg:min-h-9",
+        iconOnly && "justify-center px-0",
         active
           ? "bg-secondary text-foreground"
           : "text-muted-foreground hover:bg-secondary/60 hover:text-foreground",
       )}
     >
       <Icon className="size-[18px] shrink-0" strokeWidth={1.75} aria-hidden />
-      {item.label}
-      {item.href === "/strategies" ? <ApprovalCount className="ml-auto" /> : null}
+      {iconOnly ? null : item.label}
+      {item.href === "/strategies" ? (
+        <ApprovalCount className={iconOnly ? "absolute -top-1 -right-1 h-4 min-w-4 px-1 text-[10px]" : "ml-auto"} />
+      ) : null}
     </Link>
   );
 }
 
-/** Desktop menu: labelled, grouped by what the owner is doing. */
+const COLLAPSED_KEY = "kite-algo:rail-collapsed";
+
+/** Desktop menu: labelled, grouped by what the owner is doing. Folds to icons to give pages more width. */
 export function LeftRail({ navigation, activeHref }: NavProps) {
+  const [collapsed, setCollapsed] = useState(false);
+  useEffect(() => {
+    try {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- read the saved choice once, after hydration
+      setCollapsed(window.localStorage.getItem(COLLAPSED_KEY) === "1");
+    } catch {
+      // Storage blocked: stay expanded.
+    }
+  }, []);
+  function toggle() {
+    const next = !collapsed;
+    setCollapsed(next);
+    try {
+      window.localStorage.setItem(COLLAPSED_KEY, next ? "1" : "0");
+    } catch {
+      // Storage blocked: the choice lasts until reload.
+    }
+  }
+  const ToggleIcon = collapsed ? PanelLeftOpen : PanelLeftClose;
   return (
-    <aside className="sticky top-0 hidden h-dvh w-[208px] shrink-0 flex-col border-r bg-rail px-3 py-4 lg:flex">
-      <Link href="/dashboard" className="mb-5 px-3 text-base font-semibold tracking-tight">
-        Kite Algo
+    <aside
+      className={cn(
+        "sticky top-0 hidden h-dvh shrink-0 flex-col border-r bg-rail py-4 lg:flex",
+        collapsed ? "w-[56px] px-2" : "w-[208px] px-3",
+      )}
+    >
+      <Link
+        href="/dashboard"
+        aria-label="Kite Algo"
+        className={cn("mb-5 text-base font-semibold tracking-tight", collapsed ? "text-center" : "px-3")}
+      >
+        {collapsed ? "K" : "Kite Algo"}
       </Link>
       <nav aria-label="Primary" className="flex flex-1 flex-col gap-0.5">
         {navigation.map((item, index) => (
           <div key={item.href} className={cn(index > 0 && navigation[index - 1].group !== item.group && "mt-5")}>
-            <NavLink item={item} active={isActive(item, activeHref)} />
+            <NavLink item={item} active={isActive(item, activeHref)} iconOnly={collapsed} />
           </div>
         ))}
       </nav>
+      <button
+        type="button"
+        onClick={toggle}
+        aria-label={collapsed ? "Expand menu" : "Collapse menu"}
+        title={collapsed ? "Expand menu" : "Collapse menu"}
+        className={cn(
+          "flex min-h-9 items-center gap-3 rounded-md text-[13px] text-muted-foreground outline-none hover:bg-secondary/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
+          collapsed ? "justify-center" : "px-3",
+        )}
+      >
+        <ToggleIcon className="size-[18px] shrink-0" strokeWidth={1.75} aria-hidden />
+        {collapsed ? null : "Collapse"}
+      </button>
     </aside>
   );
 }

@@ -2,8 +2,8 @@
 
 import { useState } from "react";
 
-import { ChartPanel } from "@/features/market/components/chart-panel";
 import { EventsPanel } from "@/features/market/components/events-panel";
+import { MarketCharts } from "@/features/market/components/market-charts";
 import { GlobalPanel } from "@/features/market/components/global-panel";
 import { MoversPanel, type MoversView } from "@/features/market/components/movers-panel";
 import { OptionsPanel } from "@/features/market/components/options-panel";
@@ -33,12 +33,17 @@ export function MarketPage() {
 
   function chooseIndex(key: IndexKey) {
     setFocus(null);
-    update({ index: key });
+    update({ index: key, pair: false });
   }
 
   useMarketHotkeys({
     onNifty: () => chooseIndex("NIFTY"),
     onBankNifty: () => chooseIndex("BANKNIFTY"),
+    onBoth: () => {
+      setFocus(null);
+      update({ pair: true });
+    },
+    onStraddle: () => update({ straddle: !view.straddle }),
     onInterval: () => update({ interval: nextInterval(view.interval) }),
     onMoversView: () => setMoversView((current) => (current === "treemap" ? "list" : "treemap")),
     onSigmaMode: () => update({ sigma: view.sigma === "hist" ? "iv" : "hist" }),
@@ -46,14 +51,14 @@ export function MarketPage() {
   });
 
   const chart = (
-    <ChartPanel
-      index={view.index}
-      interval={view.interval}
-      focusSymbol={focus}
-      onIndex={chooseIndex}
-      onInterval={(interval) => update({ interval })}
+    <MarketCharts
+      view={view}
+      update={update}
+      focus={focus}
       onClearFocus={() => setFocus(null)}
       holiday={holiday}
+      stacked={layout === "phone"}
+      popOut
     />
   );
   const movers = (
@@ -73,6 +78,9 @@ export function MarketPage() {
   );
   const options = <OptionsPanel index={option} />;
 
+  // Taller top row when a straddle chart sits under the index chart.
+  const rows = `minmax(0,${view.straddle ? 3.4 : layout === "tabs" ? 1.5 : 1.25}fr) minmax(0,1fr)`;
+
   if (layout === "phone") {
     return (
       <div className="flex flex-col divide-y">
@@ -85,7 +93,7 @@ export function MarketPage() {
   if (layout === "tabs") {
     const panels: Record<BottomTab, React.ReactNode> = { sigma, options, global: <GlobalPanel />, events: <EventsPanel /> };
     return (
-      <div className="grid h-[calc(100dvh-3rem-var(--deck-h,32px))] grid-cols-[minmax(0,1.45fr)_minmax(0,1fr)] grid-rows-[minmax(0,1.5fr)_minmax(0,1fr)]">
+      <div className="grid h-[calc(100dvh-3rem-var(--deck-h,32px))] grid-cols-[minmax(0,1.45fr)_minmax(0,1fr)]" style={{ gridTemplateRows: rows }}>
         <div className="flex min-h-0 flex-col border-r border-b">{chart}</div>
         <div className="flex min-h-0 flex-col border-b">{movers}</div>
         <div className="col-span-2 flex min-h-0 flex-col">
@@ -109,7 +117,7 @@ export function MarketPage() {
   }
 
   return (
-    <div className="grid h-[calc(100dvh-3rem-var(--deck-h,32px))] grid-cols-[minmax(0,1.45fr)_minmax(0,1fr)] grid-rows-[minmax(0,1.25fr)_minmax(0,1fr)]">
+    <div className="grid h-[calc(100dvh-3rem-var(--deck-h,32px))] grid-cols-[minmax(0,1.45fr)_minmax(0,1fr)]" style={{ gridTemplateRows: rows }}>
       <div className="flex min-h-0 flex-col border-r border-b">{chart}</div>
       <div className="flex min-h-0 flex-col border-b">{movers}</div>
       <div className="grid min-h-0 grid-cols-2 border-r">
