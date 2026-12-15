@@ -97,7 +97,11 @@ export function useAlertFeed(enabled: boolean) {
  * Only called from the Strategies tab, so nothing is fetched while another tab or the closed deck shows.
  * A strategy whose runs cannot be read simply has no entry.
  */
-export type LimitsView = StopTarget & { rows: RuleRow[] };
+export type LimitsView = StopTarget & {
+  rows: RuleRow[];
+  /** How far the net premium has moved since entry, in percent (+ is profit), for the first open run that reports it. */
+  premiumChangePct: number | null;
+};
 
 /** The index price for a run's underlying, once, when a rule needs it. Null when it cannot be read. */
 async function indexPrice(underlying: string): Promise<number | null> {
@@ -121,7 +125,8 @@ export function useDeckLimits(strategyIds: string[]): ReadonlyMap<string, Limits
         const details = await Promise.all(open.map((run) => fetchOptionRun(id, run.option_run_id)));
         const needsIndex = details.some((d) => (d.frozen?.protection_policy as { rules?: { metric?: string }[] } | null)?.rules?.some((r) => r.metric === "index_ltp"));
         const indexLtp = needsIndex && open[0] ? await indexPrice(open[0].underlying) : null;
-        return { ...combine(details.map(stopAndTarget)), rows: mergeRows(details.map((d) => ruleRows(d, { indexLtp }))) };
+        const change = details.map((d) => d.pnl?.premium_change_pct).find((v): v is number => typeof v === "number" && Number.isFinite(v));
+        return { ...combine(details.map(stopAndTarget)), rows: mergeRows(details.map((d) => ruleRows(d, { indexLtp }))), premiumChangePct: change ?? null };
       },
       refetchInterval: 10_000,
       retry: false,
@@ -129,7 +134,7 @@ export function useDeckLimits(strategyIds: string[]): ReadonlyMap<string, Limits
   });
   const map = new Map<string, LimitsView>();
   results.forEach((result, i) => {
-    if (result.data && (result.data.stop || result.data.target || result.data.rows.length > 0)) map.set(strategyIds[i], result.data);
+    if (result.data && (result.data.stop || result.data.target || result.data.rows.length > 0 || result.data.premiumChangePct != null)) map.set(strategyIds[i], result.data);
   });
   return map;
 }

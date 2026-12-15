@@ -3,7 +3,7 @@
 import { useId } from "react";
 
 import { num } from "@/features/market/lib/format";
-import { levelFromSpot, premiumEquivalent, ruleFor, visibleExits, type ExitKind, type ExitsDraft } from "@/features/options/lib/exits";
+import { levelFromSpot, pctInr, ruleFor, visibleExits, type ExitKind, type ExitsDraft } from "@/features/options/lib/exits";
 import { FAMILY_NAMES, indexLevelLabels } from "@/features/options/lib/summary";
 import { rupees } from "@/lib/format";
 import type { PreviewRule, StrategyFamily } from "@/lib/options/types";
@@ -16,6 +16,7 @@ export function distanceText(rule: PreviewRule | undefined): string {
   if (d < 0) return "passed";
   if (rule?.unit === "inr") return `${rupees(d, 0)} away`;
   if (rule?.unit === "pct") return `${num(d, 1)}% away`;
+  if (rule?.unit === "time") return `${num(d, 0)} min away`;
   // Premium distances are small numbers of points: keep a decimal below 10.
   return `${num(d, Math.abs(d) < 10 ? 1 : 0)} pts away`;
 }
@@ -23,13 +24,18 @@ export function distanceText(rule: PreviewRule | undefined): string {
 type Props = Readonly<{
   family: StrategyFamily | undefined;
   bias: string | null | undefined;
+  /** "NIFTY": named in the range label. */
+  underlying: string;
   draft: ExitsDraft;
   onChange: (draft: ExitsDraft) => void;
   rules: PreviewRule[] | undefined;
   spot: number | null;
-  /** The legs' combined premium in points, and the quantity of one lot of them. */
-  combinedPremiumPts: number | null;
-  quantity: number | null;
+  /** The entry net premium of all legs in rupees (credit or debit, unsigned): every percent is of this. */
+  premiumInr: number | null;
+  /** Max profit in rupees, for a directional spread's "% of max profit" target; null when unlimited or unknown. */
+  maxProfitInr: number | null;
+  /** One bought option, whose target is a gain on what was paid. */
+  singleLong: boolean;
   problem: string | null;
   /** True while the form still shows the server's suggestion. */
   suggested: boolean;
@@ -79,34 +85,33 @@ function Field({
   );
 }
 
-function UnitToggle({ value, onChange, label }: Readonly<{ value: "pts" | "pct"; onChange: (value: "pts" | "pct") => void; label: string }>) {
-  return (
-    <button
-      type="button"
-      onClick={() => onChange(value === "pts" ? "pct" : "pts")}
-      aria-label={`${label}: switch to ${value === "pts" ? "percent" : "points"}`}
-      className="h-7 shrink-0 rounded-md border px-2 text-xs text-muted-foreground hover:text-foreground"
-    >
-      {value === "pts" ? "pts" : "%"}
-    </button>
-  );
+function Unit({ children }: Readonly<{ children: React.ReactNode }>) {
+  return <span className="shrink-0 text-xs text-muted-foreground">{children}</span>;
 }
 
-/** Exit rules for the trade's family: prefilled from the server, each shown in the other unit and with its distance from now. */
-export function ExitsPanel({ family, bias, draft, onChange, rules, spot, combinedPremiumPts, quantity, problem, suggested, onReset }: Props) {
+/** Exit rules for the trade's family. Every percent is of the entry net premium, with its rupee value beside it. */
+export function ExitsPanel({ family, bias, underlying, draft, onChange, rules, spot, premiumInr, maxProfitInr, singleLong, problem, suggested, onReset }: Props) {
   const show = visibleExits(family);
+  const neutral = family === "neutral" || family === "neutral_short_premium";
+  const directional = family === "directional";
   const labels = indexLevelLabels(family, bias);
   const set = (patch: Partial<ExitsDraft>) => onChange({ ...draft, ...patch });
   const level = (value: string) => {
     const d = levelFromSpot(value, spot);
     return d ? `${d.pts >= 0 ? "+" : "−"}${num(Math.abs(d.pts), 0)} pts (${d.pct >= 0 ? "+" : "−"}${Math.abs(d.pct).toFixed(2)}%) from now` : "";
   };
-  const premium = (value: string, unit: "pts" | "pct") => {
-    const eq = premiumEquivalent(value, unit, combinedPremiumPts, quantity);
-    if (eq.pts == null) return "";
-    return unit === "pct" ? `= ${num(eq.pts, 1)} pts${eq.inr != null ? ` = ${rupees(eq.inr, 0)}` : ""}` : eq.inr != null ? `= ${rupees(eq.inr, 0)}` : "";
+  // The rupees a percent comes to: worked out from what is typed, so it follows the typing; the server's figure only
+  // stands in while the form still shows its suggestion and the legs gave no premium.
+  const inr = (value: string, base: number | null, kind: ExitKind) => {
+    const own = pctInr(value, base);
+    const shown = own ?? (suggested ? ruleFor(rules, kind)?.inr_at_trigger ?? null : null);
+    return shown == null ? "" : `= ${rupees(shown, 0)}`;
   };
   const dist = (kind: ExitKind) => distanceText(ruleFor(rules, kind));
+  const targetBase = directional && !singleLong ? maxProfitInr : premiumInr;
+  const kept = neutral ? "% of credit kept" : "% gain";
+  const stopLabel = neutral ? "Premium stop (% rise in premium)" : "Premium stop (% of what you paid)";
+  const targetLabel = neutral ? "Profit target (% of credit kept)" : directional && !singleLong ? "Premium target (% of max profit)" : directional ? "Premium target (% gain on what you paid)" : "Premium target (% gain)";
 
   return (
     <div className="flex flex-col gap-2.5">
@@ -121,35 +126,26 @@ export function ExitsPanel({ family, bias, draft, onChange, rules, spot, combine
           <span className="ml-auto text-xs text-muted-foreground">Suggested by the app. Edit any of them.</span>
         )}
       </div>
-      <div className="grid grid-cols-2 gap-x-3 gap-y-2 lg:grid-cols-3">
-        {show.index ? (
-          <>
+      <p className="text-xs text-muted-foreground">The strategy exits as a whole. Percents are of the entry net premium{premiumInr != null ? ` (${rupees(premiumInr, 0)})` : ""}.</p>
+      {show.index ? (
+        <div className="flex flex-col gap-1">
+          {neutral ? <span className="text-xs font-medium">Exit if {underlying} leaves the range</span> : null}
+          <div className="grid grid-cols-2 gap-x-3 gap-y-2 lg:grid-cols-3">
             <Field label={labels.lower} value={draft.indexLower} onChange={(indexLower) => set({ indexLower })} hint={level(draft.indexLower)} distance={dist("index_lower")} />
             <Field label={labels.upper} value={draft.indexUpper} onChange={(indexUpper) => set({ indexUpper })} hint={level(draft.indexUpper)} distance={dist("index_upper")} />
-          </>
-        ) : null}
-        {show.premium ? (
-          <>
-            <Field
-              label="Premium stop"
-              value={draft.premiumStop}
-              onChange={(premiumStop) => set({ premiumStop })}
-              unit={<UnitToggle label="Premium stop" value={draft.premiumStopUnit} onChange={(premiumStopUnit) => set({ premiumStopUnit })} />}
-              hint={premium(draft.premiumStop, draft.premiumStopUnit)}
-              distance={dist("premium_stop")}
-            />
-            <Field
-              label="Premium target"
-              value={draft.premiumTarget}
-              onChange={(premiumTarget) => set({ premiumTarget })}
-              unit={<UnitToggle label="Premium target" value={draft.premiumTargetUnit} onChange={(premiumTargetUnit) => set({ premiumTargetUnit })} />}
-              hint={premium(draft.premiumTarget, draft.premiumTargetUnit)}
-              distance={dist("premium_target")}
-            />
-          </>
-        ) : null}
-        <Field label="MTM stop (₹)" value={draft.mtmStop} onChange={(mtmStop) => set({ mtmStop })} hint={draft.mtmStop && quantity ? `= ${num(Number(draft.mtmStop) / quantity, 1)} pts` : ""} distance={dist("mtm_stop")} />
-        <Field label="MTM target (₹)" value={draft.mtmTarget} onChange={(mtmTarget) => set({ mtmTarget })} hint={draft.mtmTarget && quantity ? `= ${num(Number(draft.mtmTarget) / quantity, 1)} pts` : ""} distance={dist("mtm_target")} />
+          </div>
+        </div>
+      ) : null}
+      <div className="grid grid-cols-2 gap-x-3 gap-y-2 lg:grid-cols-3">
+        <Field label={stopLabel} value={draft.premiumStop} onChange={(premiumStop) => set({ premiumStop })} unit={<Unit>%</Unit>} hint={inr(draft.premiumStop, premiumInr, "premium_stop")} distance={dist("premium_stop")} />
+        <Field label={targetLabel} value={draft.premiumTarget} onChange={(premiumTarget) => set({ premiumTarget })} unit={<Unit>%</Unit>} hint={inr(draft.premiumTarget, targetBase, "premium_target")} distance={dist("premium_target")} />
+        <Field
+          label="Max loss (₹)"
+          value={draft.maxLoss}
+          onChange={(maxLoss) => set({ maxLoss })}
+          hint={draft.maxLoss.trim() === "" ? "Empty means no cap" : ""}
+          distance={dist("max_loss")}
+        />
       </div>
       <div className="flex flex-col gap-1.5">
         <label className="flex w-fit items-center gap-2 text-[13px]">
@@ -158,10 +154,33 @@ export function ExitsPanel({ family, bias, draft, onChange, rules, spot, combine
         </label>
         {draft.trailing ? (
           <div className="grid grid-cols-2 gap-x-3">
-            <Field label="Start trailing at ₹ profit" value={draft.trailStart} onChange={(trailStart) => set({ trailStart })} />
-            <Field label="Trail by ₹" value={draft.trailBy} onChange={(trailBy) => set({ trailBy })} hint="Closes when profit falls this far from its best" />
+            <Field label={`Start at (${kept})`} value={draft.trailStart} onChange={(trailStart) => set({ trailStart })} unit={<Unit>%</Unit>} hint={inr(draft.trailStart, premiumInr, "trailing")} distance={dist("trailing")} />
+            <Field label="Give back (%)" value={draft.trailGiveback} onChange={(trailGiveback) => set({ trailGiveback })} unit={<Unit>%</Unit>} hint={[inr(draft.trailGiveback, premiumInr, "trailing"), "Closes when the gain falls this far from its best"].filter(Boolean).join(". ")} />
           </div>
         ) : null}
+      </div>
+      <div className="flex flex-col gap-1.5">
+        <label className="flex w-fit items-center gap-2 text-[13px]">
+          <input type="checkbox" checked={draft.timeExit} onChange={(event) => set({ timeExit: event.target.checked })} className="size-3.5" />
+          Time exit
+        </label>
+        {draft.timeExit ? (
+          <div className="flex items-center gap-2">
+            <label htmlFor="exit-time" className="text-[11px] text-muted-foreground">
+              Close at
+            </label>
+            <input
+              id="exit-time"
+              type="time"
+              value={draft.timeAt}
+              onChange={(event) => set({ timeAt: event.target.value })}
+              className="h-7 rounded-md border bg-transparent px-2 text-[13px] tabular-nums"
+            />
+            <span className="text-[11px] text-muted-foreground">{distanceText(ruleFor(rules, "time_exit"))}</span>
+          </div>
+        ) : (
+          <span className="text-xs text-muted-foreground">Holds overnight until an exit or expiry</span>
+        )}
       </div>
       {problem ? (
         <p role="alert" className="text-xs text-loss">

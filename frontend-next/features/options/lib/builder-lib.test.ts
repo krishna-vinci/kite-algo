@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { hedgeLegs, legsFromPreview, moveStrike, repriceLegs, shiftLegs, stepStrike, strikeStep, strikesOf, widenLegs } from "@/features/options/lib/builder-legs";
-import { EMPTY_EXITS, draftFromDefaults, levelFromSpot, premiumEquivalent, readExits, ruleFor, visibleExits } from "@/features/options/lib/exits";
+import { EMPTY_EXITS, draftFromDefaults, levelFromSpot, pctInr, readExits, ruleFor, visibleExits } from "@/features/options/lib/exits";
 import type { PayoffLeg } from "@/features/options/lib/payoff";
 import { detectStructure, structureList, stepperSupport } from "@/features/options/lib/structures";
 import { buildParams, launchName, premiumNeeded, suggestedMoney, tileParams, tradeProblem } from "@/features/options/lib/trade";
@@ -41,7 +41,7 @@ describe("naming a trade from its legs", () => {
   it("lists the server's structures in tabs, with unknown names under Others", () => {
     const list = structureList(["iron_condor", "buy_call", "bear_put_spread", "long_straddle", "calendar_spread"]);
     expect(list.map((s) => [s.id, s.tab])).toEqual([["iron_condor", "neutral"], ["buy_call", "bullish"], ["bear_put_spread", "bearish"], ["long_straddle", "others"], ["calendar_spread", "others"]]);
-    expect(list[0].family).toBe("neutral_short_premium");
+    expect(list[0].family).toBe("neutral");
     expect(structureList(undefined).length).toBeGreaterThanOrEqual(9);
   });
 
@@ -125,47 +125,64 @@ describe("legs from the server and the chain", () => {
 });
 
 describe("exit rules", () => {
-  const defaults = { index_lower: 25650, index_upper: 26150, premium_stop_pts: 120, premium_target_pct: 50, mtm_stop_inr: 4000, mtm_target_inr: 2500, trailing: { metric: "strategy_mtm" as const, activate_at_inr: 1500, trail_by_inr: 800 } };
+  const defaults = { index_lower: 25650, index_upper: 26150, premium_stop_pct: 100, premium_target_pct: 50, trailing_pct: { activate_pct: 30, giveback_pct: 15 }, time_exit: "15:15", max_loss_inr: null };
+  const OFF = { index_lower: null, index_upper: null, premium_stop_pct: null, premium_target_pct: null, trailing_pct: null, time_exit: null, max_loss_inr: null };
 
-  it("fills the form from the server's defaults, in the unit the server gave", () => {
-    const d = draftFromDefaults(defaults);
-    expect(d).toMatchObject({ indexLower: "25650", indexUpper: "26150", premiumStop: "120", premiumStopUnit: "pts", premiumTarget: "50", premiumTargetUnit: "pct", mtmStop: "4000", mtmTarget: "2500", trailing: true, trailStart: "1500", trailBy: "800" });
+  it("fills the form from the server's defaults, with the time exit on at 15:15 unless the server says null", () => {
+    expect(draftFromDefaults(defaults)).toMatchObject({ indexLower: "25650", indexUpper: "26150", premiumStop: "100", premiumTarget: "50", trailing: true, trailStart: "30", trailGiveback: "15", timeExit: true, timeAt: "15:15", maxLoss: "" });
     expect(draftFromDefaults(undefined)).toEqual(EMPTY_EXITS);
+    expect(EMPTY_EXITS).toMatchObject({ timeExit: true, timeAt: "15:15" });
+    expect(draftFromDefaults({ time_exit: null })).toMatchObject({ timeExit: false, timeAt: "15:15" });
+    expect(draftFromDefaults({ time_exit: "14:30", max_loss_inr: 5000 })).toMatchObject({ timeExit: true, timeAt: "14:30", maxLoss: "5000" });
   });
 
-  it("shows each family only what it uses", () => {
-    expect(visibleExits("neutral_short_premium")).toEqual({ index: true, premium: true });
-    expect(visibleExits("long_vol")).toEqual({ index: false, premium: true });
-    expect(visibleExits("directional")).toEqual({ index: true, premium: false });
+  it("shows index inputs for every family but long vol", () => {
+    expect(visibleExits("neutral")).toEqual({ index: true });
+    expect(visibleExits("directional")).toEqual({ index: true });
+    expect(visibleExits("long_vol")).toEqual({ index: false });
   });
 
-  it("turns the form into exits in the unit the owner chose", () => {
-    const read = readExits(draftFromDefaults(defaults), "neutral_short_premium", 25900);
+  it("turns the form into the percent exits, and sends no old rupee or points fields", () => {
+    const read = readExits(draftFromDefaults(defaults), "neutral", 25900);
     expect(read).toEqual({
-      exits: { index_lower: 25650, index_upper: 26150, premium_stop_pts: 120, premium_target_pct: 50, mtm_stop_inr: 4000, mtm_target_inr: 2500, trailing: { metric: "strategy_mtm", activate_at_inr: 1500, trail_by_inr: 800 } },
+      exits: { index_lower: 25650, index_upper: 26150, premium_stop_pct: 100, premium_target_pct: 50, trailing_pct: { activate_pct: 30, giveback_pct: 15 }, time_exit: "15:15", max_loss_inr: null },
     });
+    const sent = "exits" in read ? Object.keys(read.exits) : [];
+    expect(sent).not.toContain("mtm_stop_inr");
+    expect(sent).not.toContain("premium_stop_pts");
+    expect(JSON.stringify(read)).not.toContain("trail_by_inr");
   });
 
-  it("sends nothing for inputs the family does not use, and null trailing when off", () => {
-    const read = readExits({ ...draftFromDefaults(defaults), trailing: false }, "long_vol", 25900);
-    expect(read).toEqual({ exits: { premium_stop_pts: 120, premium_target_pct: 50, mtm_stop_inr: 4000, mtm_target_inr: 2500, trailing: null } });
-    expect(readExits(draftFromDefaults(defaults), "directional", 25900)).toEqual(expect.objectContaining({ exits: expect.not.objectContaining({ premium_stop_pts: expect.anything() }) }));
+  it("sends null for the time exit when off, null trailing when off and null max loss when empty", () => {
+    const base = draftFromDefaults(defaults);
+    expect(readExits({ ...base, timeExit: false, trailing: false }, "neutral", 25900)).toEqual({ exits: { ...OFF, index_lower: 25650, index_upper: 26150, premium_stop_pct: 100, premium_target_pct: 50 } });
+    expect(readExits({ ...base, maxLoss: "6000" }, "neutral", 25900)).toMatchObject({ exits: { max_loss_inr: 6000 } });
+    expect(readExits({ ...base, maxLoss: "  " }, "neutral", 25900)).toMatchObject({ exits: { max_loss_inr: null } });
+  });
+
+  it("sends no index levels for long vol", () => {
+    const read = readExits({ ...draftFromDefaults(defaults), indexLower: "1", indexUpper: "2" }, "long_vol", 25900);
+    expect(read).toMatchObject({ exits: { index_lower: null, index_upper: null, premium_stop_pct: 100 } });
   });
 
   it("names the first thing to correct", () => {
     const base = draftFromDefaults(defaults);
-    expect(readExits({ ...base, mtmStop: "-5" }, "neutral_short_premium", 25900)).toHaveProperty("problem");
-    expect(readExits({ ...base, indexLower: "26200" }, "neutral_short_premium", 25900)).toHaveProperty("problem");
-    expect(readExits({ ...base, indexUpper: "25800" }, "neutral_short_premium", 25900)).toHaveProperty("problem");
-    expect(readExits({ ...base, indexLower: "abc" }, "neutral_short_premium", 25900)).toHaveProperty("problem");
-    expect(readExits({ ...base, trailStart: "", trailBy: "10" }, "neutral_short_premium", 25900)).toHaveProperty("problem");
+    expect(readExits({ ...base, premiumStop: "-5" }, "neutral", 25900)).toHaveProperty("problem");
+    expect(readExits({ ...base, premiumStop: "150" }, "directional", 25900)).toHaveProperty("problem");
+    expect(readExits({ ...base, premiumStop: "150" }, "neutral", 25900)).toHaveProperty("exits");
+    expect(readExits({ ...base, premiumTarget: "120" }, "neutral", 25900)).toHaveProperty("problem");
+    expect(readExits({ ...base, indexLower: "26200" }, "neutral", 25900)).toHaveProperty("problem");
+    expect(readExits({ ...base, indexUpper: "25800" }, "neutral", 25900)).toHaveProperty("problem");
+    expect(readExits({ ...base, indexLower: "abc" }, "neutral", 25900)).toHaveProperty("problem");
+    expect(readExits({ ...base, trailStart: "", trailGiveback: "10" }, "neutral", 25900)).toHaveProperty("problem");
+    expect(readExits({ ...base, timeAt: "25:99" }, "neutral", 25900)).toHaveProperty("problem");
+    expect(readExits({ ...base, maxLoss: "-1" }, "neutral", 25900)).toHaveProperty("problem");
   });
 
-  it("converts an input into points and rupees, and a level into distance", () => {
-    expect(premiumEquivalent("120", "pts", 100, 75)).toEqual({ pts: 120, inr: 9000 });
-    expect(premiumEquivalent("50", "pct", 100, 75)).toEqual({ pts: 50, inr: 3750 });
-    expect(premiumEquivalent("50", "pct", null, 75)).toEqual({ pts: null, inr: null });
-    expect(premiumEquivalent("", "pts", 100, 75)).toEqual({ pts: null, inr: null });
+  it("works out a percent of the premium in rupees, and a level into distance", () => {
+    expect(pctInr("50", 9000)).toBe(4500);
+    expect(pctInr("50", null)).toBeNull();
+    expect(pctInr("", 9000)).toBeNull();
     const d = levelFromSpot("25650", 25900)!;
     expect(d.pts).toBe(-250);
     expect(d.pct).toBeCloseTo(-0.965, 2);
@@ -175,14 +192,16 @@ describe("exit rules", () => {
   it("finds the server rule that belongs to an input", () => {
     const rules = [
       { key: "neutral-lower-emergency", label: "a", threshold: 1, distance_now: 250 },
-      { key: "neutral-combined-stop", label: "b", threshold: 2, distance_now: 40 },
-      { key: "stop_loss", label: "c", threshold: -3, distance_now: 900 },
+      { key: "x-1", label: "b", threshold: 100, unit: "pct", role: "hard_stop", distance_now: 40 },
+      { key: "x-2", label: "c", threshold: 50, unit: "pct", role: "profit_target", distance_now: 30 },
+      { key: "x-3", label: "d", threshold: 915, unit: "time", distance_now: 90 },
     ];
     expect(ruleFor(rules, "index_lower")?.distance_now).toBe(250);
     expect(ruleFor(rules, "premium_stop")?.distance_now).toBe(40);
-    expect(ruleFor(rules, "mtm_stop")?.distance_now).toBe(900);
+    expect(ruleFor(rules, "premium_target")?.distance_now).toBe(30);
+    expect(ruleFor(rules, "time_exit")?.distance_now).toBe(90);
     expect(ruleFor(rules, "index_upper")).toBeUndefined();
-    expect(ruleFor(undefined, "mtm_target")).toBeUndefined();
+    expect(ruleFor(undefined, "trailing")).toBeUndefined();
   });
 });
 
@@ -203,8 +222,8 @@ describe("summary figures", () => {
     expect(marginView(null)).toBeNull();
   });
   it("names the index levels by family", () => {
-    expect(indexLevelLabels("neutral_short_premium", "neutral")).toEqual({ lower: "Index lower level", upper: "Index upper level" });
-    expect(indexLevelLabels("directional", "bullish").lower).toMatch(/against/);
+    expect(indexLevelLabels("neutral", "neutral")).toEqual({ lower: "Range lower", upper: "Range upper" });
+    expect(indexLevelLabels("directional", "bullish")).toEqual({ lower: "Index stop (against the view)", upper: "Index target (with the view)" });
     expect(indexLevelLabels("directional", "bearish").upper).toMatch(/against/);
   });
 });
@@ -215,8 +234,8 @@ describe("what a tile and a launch send", () => {
     expect(tileParams("short_straddle", "NIFTY", "2026-12-17", 2)).toEqual({ structure: "short_straddle", underlying: "NIFTY", expiry: "2026-12-17", lots: 2 });
   });
   it("sends the legs as they are, the exits and the tag", () => {
-    const params = buildParams({ structure: "iron_condor", underlying: "NIFTY", legs: condor(), fallbackExpiry: "2026-12-24", exits: { mtm_stop_inr: 4000 }, tag: "plan" });
-    expect(params).toMatchObject({ structure: "iron_condor", expiry: "2026-12-17", lots: 1, tag: "plan", exits: { mtm_stop_inr: 4000 } });
+    const params = buildParams({ structure: "iron_condor", underlying: "NIFTY", legs: condor(), fallbackExpiry: "2026-12-24", exits: { premium_stop_pct: 40 }, tag: "plan" });
+    expect(params).toMatchObject({ structure: "iron_condor", expiry: "2026-12-17", lots: 1, tag: "plan", exits: { premium_stop_pct: 40 } });
     expect(params.legs).toHaveLength(4);
     expect(params.legs![0]).toEqual({ option_type: "CE", strike: 26000, side: "SELL", lots: 1, expiry: "2026-12-17" });
   });

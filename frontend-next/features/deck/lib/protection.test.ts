@@ -97,6 +97,29 @@ describe("every rule of a run, with its distance", () => {
     expect(ruleRows(run, { indexLtp: null })[0].away).toBe(-1);
   });
 
+  it("reads percent and time rules by their unit, with the server's distance", () => {
+    const run = detail([
+      rule({ key: "p-stop", metric: "combined_premium_change_pct", threshold: 100, operator: "gte", unit: "pct", distance_now: 38.5 }),
+      rule({ key: "p-time", metric: "clock", role: "time_exit", threshold: "15:15", operator: "gte", unit: "time", distance_now: 195 }),
+    ], 100);
+    const rows = Object.fromEntries(ruleRows(run, { indexLtp: null }).map((r) => [r.key, r]));
+    expect(rows["p-stop"]).toMatchObject({ label: "Premium stop", unit: "pct", threshold: 100, away: 38.5 });
+    expect(rows["p-time"]).toMatchObject({ label: "Time exit", unit: "time", threshold: "15:15", away: 195 });
+  });
+
+  it("shows a negative percent stop as a positive amount, and a percent trailing rule in percent", () => {
+    const run = detail([
+      rule({ key: "premium_stop", metric: "premium_change_pct", threshold: -40, unit: "pct", distance_now: 25 }),
+      rule({ key: "trailing_stop", metric: "premium_change_pct", role: "trailing_stop", unit: "pct", activate_at: 30, trail_by: 15 }),
+      rule({ key: "max_loss_inr", metric: "strategy_mtm", role: "emergency_guard", unit: "inr", threshold: -6000 }),
+    ], 100);
+    (run as { trailing?: unknown }).trailing = { activated: true, best: 42, stop_now: 27 };
+    const rows = Object.fromEntries(ruleRows(run, { indexLtp: null }).map((r) => [r.key, r]));
+    expect(rows.premium_stop).toMatchObject({ label: "Premium stop", unit: "pct", threshold: 40, away: 25 });
+    expect(rows.trailing_stop).toMatchObject({ unit: "pct", trailing: { startAt: 30, trailBy: 15, best: 42, stopNow: 27 } });
+    expect(rows.max_loss_inr).toMatchObject({ label: "Max loss", unit: "inr" });
+  });
+
   it("leaves a distance empty when the live value is unknown", () => {
     const rows = ruleRows(detail(neutral, null), { indexLtp: null });
     expect(rows.find((r) => r.key === "neutral-lower-emergency")!.away).toBeNull();

@@ -50,12 +50,12 @@ const PREVIEW: ReadyMadePreview = {
   legs: [leg("SELL", "CE", 26000), leg("BUY", "CE", 26200), leg("SELL", "PE", 25800), leg("BUY", "PE", 25600)],
   net_premium: { type: "credit", amount_inr: 5000 }, net_greeks: { delta: 0, gamma: 0, theta: 0, vega: 0 },
   max_loss_inr: 10000, max_profit_inr: 5000, breakevens: [25730, 26070], warnings: [], risk_policy: { naked_permitted: false },
-  family: "neutral_short_premium", bias: "neutral",
-  defaults: { index_lower: 25650, index_upper: 26150, premium_stop_pts: 120, premium_target_pct: 50, mtm_stop_inr: 4000, mtm_target_inr: 2500, trailing: null },
+  family: "neutral", bias: "neutral",
+  defaults: { index_lower: 25650, index_upper: 26150, premium_stop_pct: 100, premium_target_pct: 50, trailing_pct: null, time_exit: "15:15", max_loss_inr: null },
   rules: [
     { key: "neutral-lower-emergency", label: "Index lower", threshold: 25650, unit: "index", distance_now: 250 },
-    { key: "neutral-combined-stop", label: "Premium stop", threshold: 120, unit: "pts", distance_now: 38 },
-    { key: "neutral-mtm-stop", label: "MTM stop", threshold: -4000, unit: "inr", distance_now: 1940 },
+    { key: "neutral-premium-stop", label: "Premium stop", threshold: 100, unit: "pct", role: "hard_stop", distance_now: 38.5, inr_at_trigger: 9000 },
+    { key: "neutral-time-exit", label: "Time exit", threshold: 915, unit: "time", distance_now: 195 },
   ],
   margin: { required_inr: 120000, available_inr: 100000, source: "kite_basket" },
   pop: 0.62,
@@ -116,34 +116,43 @@ describe("strategy builder", () => {
     await waitFor(() => expect(screen.queryByText("Custom")).not.toBeInTheDocument());
   });
 
-  it("prefills the exits for the family and shows each one's distance from now", async () => {
+  it("prefills the neutral exits in percent, shows their rupees and distances, and drops the old rupee inputs", async () => {
     const user = userEvent.setup();
     await fillCondor(user);
-    expect(await screen.findByLabelText("Index lower level")).toHaveValue("25650");
-    expect(screen.getByLabelText("Index upper level")).toHaveValue("26150");
-    expect(screen.getByLabelText("Premium stop")).toHaveValue("120");
-    expect(screen.getByLabelText("Premium target")).toHaveValue("50");
-    expect(screen.getByLabelText("MTM stop (₹)")).toHaveValue("4000");
+    expect(await screen.findByLabelText("Range lower")).toHaveValue("25650");
+    expect(screen.getByLabelText("Range upper")).toHaveValue("26150");
+    expect(screen.getByText("Exit if NIFTY leaves the range")).toBeInTheDocument();
+    expect(screen.getByLabelText("Premium stop (% rise in premium)")).toHaveValue("100");
+    expect(screen.getByLabelText("Profit target (% of credit kept)")).toHaveValue("50");
+    expect(screen.getByLabelText("Close at")).toHaveValue("15:15");
+    expect(screen.queryByLabelText(/MTM/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /switch to/ })).not.toBeInTheDocument();
     expect(screen.getByText("250 pts away")).toBeInTheDocument();
-    expect(screen.getByText("38 pts away")).toBeInTheDocument();
-    expect(screen.getByText("₹1,940 away")).toBeInTheDocument();
-    // The equivalent in other units: 120 points on 75 is ₹9,000; 50% of the premium is points and rupees.
-    expect(screen.getByText("= ₹9,000")).toBeInTheDocument();
+    expect(screen.getByText("38.5% away")).toBeInTheDocument();
+    expect(screen.getByText("195 min away")).toBeInTheDocument();
     expect(screen.getByText("−250 pts (−0.97%) from now")).toBeInTheDocument();
+    // The rupees come from the legs on screen: 100% of the entry premium, then 50% of it.
+    const premium = Number(screen.getByText(/^The strategy exits as a whole/).textContent?.match(/₹([\d,]+)/)?.[1].replace(/,/g, ""));
+    expect(premium).toBeGreaterThan(0);
+    expect(screen.getByText(`= ₹${premium.toLocaleString("en-IN")}`)).toBeInTheDocument();
   });
 
-  it("switches a premium exit between points and percent, and shows the trailing inputs when it is on", async () => {
+  it("shows trailing in percent when on, a time exit that can be switched off, and an optional max loss", async () => {
     const user = userEvent.setup();
     await fillCondor(user);
-    await user.click(await screen.findByRole("button", { name: "Premium stop: switch to percent" }));
-    expect(screen.getByRole("button", { name: "Premium stop: switch to points" })).toBeInTheDocument();
-    expect(screen.queryByLabelText("Trail by ₹")).not.toBeInTheDocument();
-    await user.click(screen.getByRole("checkbox", { name: "Trail the profit" }));
-    await user.type(screen.getByLabelText("Start trailing at ₹ profit"), "1500");
-    await user.type(screen.getByLabelText("Trail by ₹"), "800");
-    expect(screen.getByLabelText("Trail by ₹")).toHaveValue("800");
+    expect(screen.queryByLabelText("Give back (%)")).not.toBeInTheDocument();
+    await user.click(await screen.findByRole("checkbox", { name: "Trail the profit" }));
+    await user.type(screen.getByLabelText("Start at (% of credit kept)"), "30");
+    await user.type(screen.getByLabelText("Give back (%)"), "15");
+    expect(screen.getByLabelText("Give back (%)")).toHaveValue("15");
+    await user.click(screen.getByRole("checkbox", { name: "Time exit" }));
+    expect(screen.queryByLabelText("Close at")).not.toBeInTheDocument();
+    expect(screen.getByText("Holds overnight until an exit or expiry")).toBeInTheDocument();
+    expect(screen.getByLabelText("Max loss (₹)")).toHaveValue("");
+    expect(screen.getByText("Empty means no cap")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Use the suggested rules" }));
-    expect(screen.queryByLabelText("Trail by ₹")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Give back (%)")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Close at")).toBeInTheDocument();
   });
 
   it("shows the summary figures, margin in red when short, and the plan or intuition tag is required to trade", async () => {
@@ -172,7 +181,7 @@ describe("strategy builder", () => {
     const input = vi.mocked(startOnPractice).mock.calls[0][0];
     expect(input.params).toMatchObject({
       structure: "iron_condor", underlying: "NIFTY", expiry: "2026-12-17", lots: 1, tag: "intuition",
-      exits: { index_lower: 25650, index_upper: 26150, premium_stop_pts: 120, premium_target_pct: 50, mtm_stop_inr: 4000, mtm_target_inr: 2500, trailing: null },
+      exits: { index_lower: 25650, index_upper: 26150, premium_stop_pct: 100, premium_target_pct: 50, trailing_pct: null, time_exit: "15:15", max_loss_inr: null },
     });
     expect(input.params.legs).toHaveLength(4);
     expect(input.params.legs?.[0]).toEqual({ option_type: "CE", strike: 26000, side: "SELL", lots: 1, expiry: "2026-12-17" });
@@ -284,8 +293,8 @@ describe("preview errors", () => {
     await fillCondor(user);
     expect(await screen.findByText("One trade, closes by its exit rules.")).toBeInTheDocument();
     // Editing an exit asks the server again, and its refusal is shown where the owner is looking.
-    await user.clear(await screen.findByLabelText("MTM stop (₹)"));
-    await user.type(screen.getByLabelText("MTM stop (₹)"), "4500");
+    await user.clear(await screen.findByLabelText("Premium stop (% rise in premium)"));
+    await user.type(screen.getByLabelText("Premium stop (% rise in premium)"), "120");
     expect(await screen.findByText("The lower index exit must be below the current index.")).toBeInTheDocument();
   });
 

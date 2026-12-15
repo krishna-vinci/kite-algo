@@ -25,9 +25,9 @@ const META: Record<string, Omit<StructureMeta, "id" | "name">> = {
   bull_call_spread: { tab: "bullish", family: "directional", bias: "bullish", shape: [[2, 16], [8, 16], [16, 6], [22, 6]] },
   buy_put: { tab: "bearish", family: "directional", bias: "bearish", shape: [[2, 4], [12, 18], [22, 18]] },
   bear_put_spread: { tab: "bearish", family: "directional", bias: "bearish", shape: [[2, 6], [8, 6], [16, 16], [22, 16]] },
-  iron_condor: { tab: "neutral", family: "neutral_short_premium", bias: "neutral", shape: [[2, 17], [6, 17], [9, 6], [15, 6], [18, 17], [22, 17]] },
-  short_straddle: { tab: "neutral", family: "neutral_short_premium", bias: "neutral", shape: [[2, 17], [12, 4], [22, 17]] },
-  short_strangle: { tab: "neutral", family: "neutral_short_premium", bias: "neutral", shape: [[2, 17], [7, 6], [17, 6], [22, 17]] },
+  iron_condor: { tab: "neutral", family: "neutral", bias: "neutral", shape: [[2, 17], [6, 17], [9, 6], [15, 6], [18, 17], [22, 17]] },
+  short_straddle: { tab: "neutral", family: "neutral", bias: "neutral", shape: [[2, 17], [12, 4], [22, 17]] },
+  short_strangle: { tab: "neutral", family: "neutral", bias: "neutral", shape: [[2, 17], [7, 6], [17, 6], [22, 17]] },
   long_straddle: { tab: "others", family: "long_vol", bias: "neutral", shape: [[2, 4], [12, 17], [22, 4]] },
   long_strangle: { tab: "others", family: "long_vol", bias: "neutral", shape: [[2, 4], [8, 14], [16, 14], [22, 4]] },
 };

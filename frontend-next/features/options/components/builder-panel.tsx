@@ -118,8 +118,6 @@ export function BuilderPanel({ legs, setLegs, underlying, pageExpiry, expiries, 
   const profile = useMemo(() => computePayoffProfile(priced), [priced]);
   const credit = netPremium(priced);
   const lead = priced[0];
-  const quantity = lead ? lead.lots * lead.lotSize : null;
-  const combinedPts = lead ? Math.abs(priced.reduce((sum, l) => sum + (l.side === "SELL" ? 1 : -1) * l.premium * l.lots, 0)) / lead.lots : null;
   const years = lead?.expiry && now ? yearsToExpiry(legExpiries[0] ?? lead.expiry, now) : 0;
   const sigma = spot != null && atmIv != null ? sigmaPoints(spot, atmIv, years) : null;
   const levels: IndexLevel[] = [
@@ -223,8 +221,10 @@ export function BuilderPanel({ legs, setLegs, underlying, pageExpiry, expiries, 
       onChange={edit}
       rules={serverView?.rules}
       spot={spot}
-      combinedPremiumPts={combinedPts}
-      quantity={quantity}
+      underlying={underlying}
+      premiumInr={priced.length > 0 ? Math.abs(credit) : null}
+      maxProfitInr={profile.maxProfit}
+      singleLong={priced.length === 1 && lead?.side === "BUY"}
       problem={exitsProblem}
       suggested={!touched}
       onReset={() => setUserExits(null)}
