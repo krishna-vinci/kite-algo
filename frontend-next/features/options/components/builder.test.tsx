@@ -13,6 +13,7 @@ import type { OptionChain, ReadyMadePreview } from "@/lib/options/types";
 import { ApiClientError } from "@/lib/api/client";
 import { distanceText } from "@/features/options/components/exits-panel";
 import { previewErrorMessage } from "@/features/options/lib/preview-error";
+import { inMarketHours } from "@/lib/owner/market";
 import { renderWithQueryClient } from "@/tests/render-with-query-client";
 
 vi.mock("@/lib/options/api", () => ({
@@ -26,6 +27,7 @@ vi.mock("@/features/options/lib/ready-made", async (importOriginal) => ({
   startOnRealMoney: vi.fn(),
   fetchPracticeFunds: vi.fn().mockResolvedValue({ available_funds: 300000, blocked_funds: 0 }),
 }));
+vi.mock("@/lib/owner/market", async (importOriginal) => ({ ...(await importOriginal<typeof import("@/lib/owner/market")>()), inMarketHours: vi.fn().mockReturnValue(true) }));
 vi.mock("@/features/strategies/hooks/use-hosted-strategies-queries", () => ({
   useHostedOptions: () => ({
     data: { execution_modes: ["paper", "live"], live_lanes: ["options"], account_scopes: ["kite:paper-1", "kite:XJJ446"] },
@@ -176,6 +178,8 @@ describe("strategy builder", () => {
     expect(input.params.legs?.[0]).toEqual({ option_type: "CE", strike: 26000, side: "SELL", lots: 1, expiry: "2026-12-17" });
     expect(input.accountScope).toBe("kite:paper-1");
     expect(await screen.findByText("Started on practice")).toBeInTheDocument();
+    // Each launch gets its own name: the structure, its strikes, the expiry and the IST time it was pressed.
+    expect(input.name).toMatch(/^NIFTY iron condor 25600\/25800\/26000\/26200, 2026-12-17, \d\d:\d\d$/);
     expect(startOnRealMoney).not.toHaveBeenCalled();
   });
 
@@ -194,9 +198,50 @@ describe("strategy builder", () => {
     await user.type(within(dialog).getByLabelText(`Type ${CONFIRM_WORD} to confirm`), "real");
     await user.click(confirm);
     await waitFor(() => expect(startOnRealMoney).toHaveBeenCalledTimes(1));
-    expect(vi.mocked(startOnRealMoney).mock.calls[0][0]).toMatchObject({ moneyInr: 50000, params: { tag: "plan" } });
-    expect(await screen.findByText("Sent for approval")).toBeInTheDocument();
+    expect(vi.mocked(startOnRealMoney).mock.calls[0][0]).toMatchObject({ moneyInr: 50000, marketOpen: true, params: { tag: "plan" } });
+    expect(await screen.findByText("Sent. Approve it in Approvals.")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Open Approvals" })).toHaveAttribute("href", "/strategies/approvals");
+  });
+
+  it("tells the owner when a real-money trade will run if the market is closed", async () => {
+    vi.mocked(inMarketHours).mockReturnValue(false);
+    const user = userEvent.setup();
+    await fillCondor(user);
+    await user.click(await screen.findByRole("button", { name: "Plan" }));
+    await user.click(screen.getByRole("button", { name: "Real money" }));
+    await user.click(await screen.findByRole("button", { name: "Review and trade with real money" }));
+    const dialog = await screen.findByRole("alertdialog", { name: "Confirm real money" });
+    await user.type(within(dialog).getByLabelText(`Type ${CONFIRM_WORD} to confirm`), "REAL");
+    await user.click(within(dialog).getByRole("button", { name: "Confirm, real money" }));
+    await waitFor(() => expect(startOnRealMoney).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(startOnRealMoney).mock.calls[0][0].marketOpen).toBe(false);
+    expect(await screen.findByText("Saved. Approve it in Approvals.")).toBeInTheDocument();
+    expect(screen.getByText("Runs at 10:00 on the next trading day, after you approve.")).toBeInTheDocument();
+    vi.mocked(inMarketHours).mockReturnValue(true);
+  });
+
+  it("shows what the trade needs, starts real money from it, and refuses less", async () => {
+    const user = userEvent.setup();
+    await fillCondor(user);
+    // The premium of every leg, bought and sold alike, times the lot size.
+    const priced = (await screen.findAllByRole("listitem")).map((li) => li.textContent ?? "");
+    expect(priced.length).toBeGreaterThan(0);
+    const need = await screen.findByTestId("money-need");
+    expect(need).toHaveTextContent(/^Needs at least ₹[\d,]+ \(the premium of every leg\)\.$/);
+    const amount = Number((need.textContent ?? "").match(/₹([\d,]+)/)![1].replaceAll(",", ""));
+    await user.click(screen.getByRole("button", { name: "Real money" }));
+    const field = screen.getByLabelText("Real money for it") as HTMLInputElement;
+    expect(Number(field.value)).toBe(Math.ceil((amount * 1.1) / 1000) * 1000);
+    expect(Number(field.value) % 1000).toBe(0);
+    await user.clear(field);
+    await user.type(field, String(amount - 1));
+    await user.click(screen.getByRole("button", { name: "Plan" }));
+    expect(await screen.findByText(`Give it at least ₹${amount.toLocaleString("en-IN")}.`)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Review and trade with real money" })).toBeDisabled();
+    // Typing their own amount stops the prefill from coming back.
+    await user.clear(field);
+    await user.type(field, String(amount));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Review and trade with real money" })).toBeEnabled());
   });
 
   it("takes real money only for one lot of a hedged trade", async () => {

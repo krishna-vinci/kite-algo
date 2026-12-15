@@ -6,6 +6,7 @@ import { RealMoneyConfirm } from "@/features/options/components/real-money-confi
 import { Segmented } from "@/features/market/components/segmented";
 import type { PayoffLeg } from "@/features/options/lib/payoff";
 import { PRACTICE, REAL_MONEY, type Money } from "@/features/options/lib/ready-made";
+import { OPTIONS_READY_MADE } from "@/features/strategies/lib/examples";
 import { rupees } from "@/lib/format";
 import type { TradeTag } from "@/lib/options/types";
 
@@ -28,7 +29,9 @@ type Props = Readonly<{
   onBack: () => void;
   busy: boolean;
   failure: string | null;
-  sent: { strategyId: string; real: boolean } | null;
+  /** The premium of every leg: the least the trade must be given. */
+  need: number | null;
+  sent: { strategyId: string; real: boolean; startedNow: boolean } | null;
   practiceFunds: string | null;
 }>;
 
@@ -38,9 +41,17 @@ export function TradePanel(p: Props) {
   if (p.sent) {
     return (
       <div role="status" className="flex flex-col gap-1.5 rounded-lg border p-3">
-        <p className="text-[15px] font-semibold">{p.sent.real ? "Sent for approval" : "Started on practice"}</p>
+        <p className="text-[15px] font-semibold">
+          {p.sent.real ? (p.sent.startedNow ? "Sent. Approve it in Approvals." : "Saved. Approve it in Approvals.") : p.sent.startedNow ? "Started on practice" : "Saved for practice"}
+        </p>
         <p className="text-[13px] text-muted-foreground">
-          {p.sent.real ? "It enters only after you approve it. It also shows in the deck below." : "It runs on practice money and shows in the deck below."}
+          {p.sent.real
+            ? p.sent.startedNow
+              ? "It enters only after you approve it. It also shows in the deck below."
+              : `Runs at ${OPTIONS_READY_MADE.atTime} on the next trading day, after you approve.`
+            : p.sent.startedNow
+              ? "It runs on practice money and shows in the deck below."
+              : `Runs at ${OPTIONS_READY_MADE.atTime} on the next trading day.`}
         </p>
         <div className="flex gap-4 text-[13px]">
           {p.sent.real ? (
@@ -87,6 +98,11 @@ export function TradePanel(p: Props) {
           />
         </label>
       </div>
+      {p.need != null ? (
+        <p className="text-xs text-muted-foreground" data-testid="money-need">
+          Needs at least {rupees(Math.ceil(p.need), 0)} (the premium of every leg).
+        </p>
+      ) : null}
       {p.realUnavailable ? <p className="text-xs text-muted-foreground">{p.realUnavailable}</p> : null}
       {!real && p.practiceFunds ? <p className="text-xs text-muted-foreground">{p.practiceFunds}</p> : null}
       <div className="flex flex-wrap items-end justify-between gap-x-4 gap-y-2">

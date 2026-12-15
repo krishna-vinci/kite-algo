@@ -4,7 +4,7 @@ import { hedgeLegs, legsFromPreview, moveStrike, repriceLegs, shiftLegs, stepStr
 import { EMPTY_EXITS, draftFromDefaults, levelFromSpot, premiumEquivalent, readExits, ruleFor, visibleExits } from "@/features/options/lib/exits";
 import type { PayoffLeg } from "@/features/options/lib/payoff";
 import { detectStructure, structureList, stepperSupport } from "@/features/options/lib/structures";
-import { buildParams, tileParams, tradeProblem } from "@/features/options/lib/trade";
+import { buildParams, launchName, premiumNeeded, suggestedMoney, tileParams, tradeProblem } from "@/features/options/lib/trade";
 import { indexLevelLabels, marginView, popPercent, rewardRisk } from "@/features/options/lib/summary";
 import type { OptionChain } from "@/lib/options/types";
 
@@ -248,5 +248,40 @@ describe("when Trade can be pressed", () => {
     expect(tradeProblem({ ...ok, practiceScope: undefined })).toMatch(/practice account/);
     expect(tradeProblem({ ...ok, amount: 0 })).toMatch(/money/);
     expect(tradeProblem({ ...ok, previewReady: false })).toMatch(/preview/);
+  });
+});
+
+describe("a name for every launch", () => {
+  const spread = [leg("CE", "BUY", 25900), leg("CE", "SELL", 26000)];
+  it("carries the strikes, the expiry and the IST time", () => {
+    expect(launchName("NIFTY", "Bull call spread", spread, "2026-12-22", new Date("2026-12-15T04:15:00Z"))).toBe("NIFTY bull call spread 25900/26000, 2026-12-22, 09:45");
+    expect(launchName("NIFTY", "Iron condor", condor(), "2026-12-17", new Date("2026-12-15T10:05:00Z"))).toBe("NIFTY iron condor 25600/25800/26000/26200, 2026-12-17, 15:35");
+  });
+  it("differs for a second trade on the same expiry", () => {
+    const a = launchName("NIFTY", "Bull call spread", spread, "2026-12-22", new Date("2026-12-15T04:15:00Z"));
+    const b = launchName("NIFTY", "Bull call spread", [leg("CE", "BUY", 26000), leg("CE", "SELL", 26100)], "2026-12-22", new Date("2026-12-15T04:15:00Z"));
+    const c = launchName("NIFTY", "Bull call spread", spread, "2026-12-22", new Date("2026-12-15T04:16:00Z"));
+    expect(new Set([a, b, c]).size).toBe(3);
+  });
+});
+
+describe("the money a trade needs", () => {
+  const live = [leg("CE", "BUY", 25900, { premium: 238.8, lotSize: 65 }), leg("CE", "SELL", 26000, { premium: 187.95, lotSize: 65 })];
+  it("is the premium of every leg, bought and sold alike, times lot size and lots", () => {
+    expect(premiumNeeded(live)).toBeCloseTo(27738.75, 2);
+    expect(premiumNeeded([{ ...live[0], lots: 2 }])).toBeCloseTo(238.8 * 65 * 2, 2);
+    expect(premiumNeeded([])).toBeNull();
+  });
+  it("starts real money at that plus 10%, rounded up to the next 1,000", () => {
+    expect(suggestedMoney(27738.75)).toBe(31000);
+    expect(suggestedMoney(10000)).toBe(11000);
+    expect(suggestedMoney(9090)).toBe(10000);
+  });
+  it("refuses an amount below it, for practice and real money alike", () => {
+    const gate = { money: "paper" as const, structure: "bull_call_spread", tag: "plan" as const, legs: [leg("CE", "BUY", 25900), leg("CE", "SELL", 26000)], exitsProblem: null, previewReady: true, options: { execution_modes: ["paper", "live"], live_lanes: ["options"], account_scopes: ["kite:XJJ446"] }, practiceScope: "kite:paper", need: 27738.75 };
+    expect(tradeProblem({ ...gate, amount: 10000 })).toBe("Give it at least ₹27,739.");
+    expect(tradeProblem({ ...gate, money: "live", amount: 27738 })).toBe("Give it at least ₹27,739.");
+    expect(tradeProblem({ ...gate, amount: 27739 })).toBeNull();
+    expect(tradeProblem({ ...gate, amount: 0 })).toBe("Enter the money to give it.");
   });
 });

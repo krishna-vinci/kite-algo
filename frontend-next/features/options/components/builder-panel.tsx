@@ -20,7 +20,7 @@ import { buildPayoffView, netPremium } from "@/features/options/lib/payoff-view"
 import { PRACTICE, REAL_MONEY, fetchPracticeFunds, realMoneyUnavailable, startOnPractice, startOnRealMoney, type Money, type Started } from "@/features/options/lib/ready-made";
 import { detectStructure, metaOf, structureList } from "@/features/options/lib/structures";
 import { marginView, popPercent, rewardRisk } from "@/features/options/lib/summary";
-import { buildParams, tileParams, tradeProblem } from "@/features/options/lib/trade";
+import { buildParams, launchName, premiumNeeded, suggestedMoney, tileParams, tradeProblem } from "@/features/options/lib/trade";
 import { useHostedOptions } from "@/features/strategies/hooks/use-hosted-strategies-queries";
 import { previewErrorMessage } from "@/features/options/lib/preview-error";
 import { inMarketHours } from "@/lib/owner/market";
@@ -84,12 +84,13 @@ export function BuilderPanel({ legs, setLegs, underlying, pageExpiry, expiries, 
   const [tag, setTag] = useState<TradeTag | null>(null);
   const [money, setMoney] = useState<Money>(PRACTICE);
   const [practiceMoney, setPracticeMoneyText] = useState("200000");
-  const [realMoney, setRealMoneyText] = useState("");
+  // Real money starts from what the trade needs; null until the owner types their own amount.
+  const [realTyped, setRealTyped] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [started, setStarted] = useState<Started | null>(null);
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
-  const [sent, setSent] = useState<{ strategyId: string; real: boolean } | null>(null);
+  const [sent, setSent] = useState<{ strategyId: string; real: boolean; startedNow: boolean } | null>(null);
   const [filling, setFilling] = useState<string | null>(null);
   const [fillError, setFillError] = useState<string | null>(null);
 
@@ -140,7 +141,8 @@ export function BuilderPanel({ legs, setLegs, underlying, pageExpiry, expiries, 
     retry: false,
   });
   const realUnavailable = realMoneyUnavailable(options.data);
-  const amountText = money === REAL_MONEY ? realMoney : practiceMoney;
+  const need = premiumNeeded(priced);
+  const amountText = money === REAL_MONEY ? (realTyped ?? (need != null ? String(suggestedMoney(need)) : "")) : practiceMoney;
   const fresh = Boolean(serverView) && !preview.isPlaceholderData && !preview.isError;
   const problem = tradeProblem({
     money,
@@ -150,6 +152,7 @@ export function BuilderPanel({ legs, setLegs, underlying, pageExpiry, expiries, 
     exitsProblem,
     previewReady: fresh,
     amount: Number(amountText),
+    need,
     options: options.data,
     practiceScope: scope,
   });
@@ -185,21 +188,23 @@ export function BuilderPanel({ legs, setLegs, underlying, pageExpiry, expiries, 
     if (problem !== null || !structure || !("exits" in read)) return;
     const real = money === REAL_MONEY;
     const params = buildParams({ structure, underlying, legs: priced, fallbackExpiry, exits: read.exits, tag });
+    const pressed = new Date();
+    const open = inMarketHours(pressed);
     setBusy(true);
     setFailure(null);
     try {
       const begin = real ? startOnRealMoney : startOnPractice;
       const id = await begin({
-        name: `${underlying} ${meta?.name.toLowerCase() ?? structure}, ${params.expiry}`,
+        name: launchName(underlying, meta?.name ?? structure, priced, params.expiry, pressed),
         params,
         preview: serverView!,
         moneyInr: Number(amountText),
         accountScope: scope ?? "",
-        marketOpen: inMarketHours(new Date()),
+        marketOpen: open,
         started,
         onStep: setStarted,
       });
-      setSent({ strategyId: id, real });
+      setSent({ strategyId: id, real, startedNow: open });
       void queryClient.invalidateQueries({ queryKey: ownerKeys.strategies });
       void queryClient.invalidateQueries({ queryKey: ["strategies"] });
     } catch (error) {
@@ -298,7 +303,8 @@ export function BuilderPanel({ legs, setLegs, underlying, pageExpiry, expiries, 
                 setConfirming(false);
               }}
               amount={amountText}
-              onAmount={money === REAL_MONEY ? setRealMoneyText : setPracticeMoneyText}
+              onAmount={money === REAL_MONEY ? setRealTyped : setPracticeMoneyText}
+              need={need}
               problem={problem}
               realUnavailable={realUnavailable}
               confirming={confirming}
