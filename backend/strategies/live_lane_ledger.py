@@ -31,7 +31,8 @@ into the lane's own durable vocabulary.
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, Mapping, Optional
+from math import isfinite
+from typing import Any, Callable, Dict, Mapping, Optional, Sequence
 
 from backend.app.database import SessionLocal
 
@@ -103,7 +104,7 @@ class LiveLaneLedger:
     # -- entry point --------------------------------------------------------
 
     def record_confirmed_fill(
-        self, *, plan_id: str, step_no: int, filled_total: int
+        self, *, plan_id: str, step_no: int, filled_total: int, price: Optional[float] = None
     ) -> Optional[Dict[str, Any]]:
         """Translate one confirmed fill into its lane's own durable record.
 
@@ -126,7 +127,7 @@ class LiveLaneLedger:
             )
         if lane == "option_structure":
             return self._record_option_trade(
-                parent=parent, spec=spec, filled_total=int(filled_total)
+                parent=parent, spec=spec, filled_total=int(filled_total), price=price
             )
         return None
 
@@ -208,8 +209,53 @@ class LiveLaneLedger:
 
     # -- option structures --------------------------------------------------
 
+    def option_fill_price(
+        self,
+        *,
+        parent: Mapping[str, Any],
+        step_no: int,
+        filled_total: int,
+        fill_rows: Sequence[Mapping[str, Any]],
+    ) -> Optional[float]:
+        """Return the cumulative VWAP from the account-scoped rows used by ingestion."""
+        if not fill_rows or parent.get("lane") != "option_structure":
+            return None
+        spec = self._spec_for(parent, step_no)
+        if spec is None:
+            return None
+
+        from backend.options.protection.staged_exit import StagedStructureExit
+
+        option = _as_dict((spec.detail or {}).get("option"))
+        leg = {
+            "tradingsymbol": spec.tradingsymbol,
+            "transaction_type": spec.side,
+            "product": spec.product,
+            "instrument_token": option.get("broker_token"),
+        }
+        identity_fields = ("tradingsymbol", "transaction_type", "product")
+        if not all(leg[key] for key in identity_fields):
+            return None
+        quantity = 0
+        value = 0.0
+        for row in fill_rows:
+            if not all(row.get(key) for key in identity_fields):
+                continue
+            if not StagedStructureExit._fill_matches_leg(row, leg):
+                continue
+            try:
+                size = int(row["quantity"])
+                price = float(row["price"])
+            except (TypeError, ValueError, KeyError):
+                continue
+            if size > 0 and isfinite(price) and price > 0:
+                quantity += size
+                value += size * price
+        # An incomplete price sample would give the confirmed quantity the wrong basis.
+        return value / quantity if quantity > 0 and quantity == filled_total else None
+
     def _record_option_trade(
-        self, *, parent: Mapping[str, Any], spec: Any, filled_total: int
+        self, *, parent: Mapping[str, Any], spec: Any, filled_total: int, price: Optional[float] = None
     ) -> Optional[Dict[str, Any]]:
         detail = dict(getattr(spec, "detail", {}) or {})
         option = _as_dict(detail.get("option"))
@@ -251,6 +297,7 @@ class LiveLaneLedger:
                         "dedupe_key": dedupe_key,
                         "source": "hosted_live_ingestion",
                         "recorded_at": self._clock().isoformat(),
+                        **({"price": price} if price is not None else {}),
                     }
                 ],
                 dedupe_key="dedupe_key",
@@ -466,6 +513,11 @@ class LiveLaneLedger:
                     return str(next_run.status)
             return status
         if status in EXIT_IN_FLIGHT_STATUSES:
+            from backend.options.execution.entry_abort import EXIT_MARKER
+
+            if (getattr(run, "metadata", None) or {}).get(EXIT_MARKER):
+                # Entry-abort recovery also verifies that no entry order remains open.
+                return status
             if all(open_by_leg.get(str((leg or {}).get("leg_id") or ""), 0) == 0 for leg in legs):
                 store = self._runs()
                 try:

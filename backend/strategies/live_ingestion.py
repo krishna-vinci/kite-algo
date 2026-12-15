@@ -301,12 +301,15 @@ class LiveOutcomeConsumer:
             owned.add(child_order_id)
         return owned
 
-    def _fills_by_order(self, account_id: str, owned: set[str]) -> Dict[str, int]:
+    def _fills_by_order(
+        self, account_id: str, owned: set[str], *, fill_rows: Optional[List[Mapping[str, Any]]] = None
+    ) -> Dict[str, int]:
         """Per-order confirmed fill quantity, deduplicated on the broker trade id.
 
         Never a SUM across accounts: each order's fills are read for THIS
         account only and totalled per order, which is exactly what the terminal
         coverage check compares against the broker's own last-seen quantity.
+        When supplied, ``fill_rows`` receives the same rows that proved the totals.
         """
         if not owned:
             return {}
@@ -314,26 +317,29 @@ class LiveOutcomeConsumer:
             rows = session.execute(
                 text(
                     """
-                    SELECT trade_id, order_id, quantity
+                    SELECT trade_id, order_id, quantity, price, fill_timestamp, transaction_type,
+                           tradingsymbol, instrument_token, product
                     FROM public.order_trade_fills
                     WHERE account_id = :account_id AND order_id = ANY(:order_ids)
                     ORDER BY order_id, fill_timestamp, trade_id
                     """
                 ),
                 {"account_id": account_id, "order_ids": sorted(owned)},
-            ).fetchall()
+            ).mappings().all()
         seen: set[str] = set()
         totals: Dict[str, int] = {}
-        for trade_id, order_id, quantity in rows:
-            key = str(trade_id or "")
+        for row in rows:
+            key = str(row["trade_id"] or "")
             if key and key in seen:
                 continue
             if key:
                 seen.add(key)
-            oid = str(order_id or "")
+            oid = str(row["order_id"] or "")
             if oid not in owned:
                 continue
-            totals[oid] = totals.get(oid, 0) + int(quantity or 0)
+            totals[oid] = totals.get(oid, 0) + int(row["quantity"] or 0)
+            if fill_rows is not None:
+                fill_rows.append(row)
         return totals
 
     def _terminal_statuses(
@@ -570,7 +576,14 @@ class LiveOutcomeConsumer:
         except Exception:  # noqa: BLE001 - an unreadable parent keeps legacy behaviour
             return None
 
-    def _consume_reservation(self, plan_id: str, *, filled: int, step_no: int = 0) -> bool:
+    def _consume_reservation(
+        self,
+        plan_id: str,
+        *,
+        filled: int,
+        step_no: int = 0,
+        fill_rows: Sequence[Mapping[str, Any]] = (),
+    ) -> bool:
         """Consume the capacity ONE leg actually used.
 
         For a plan with a durable parent this records the leg's terminal outcome
@@ -579,22 +592,30 @@ class LiveOutcomeConsumer:
         from legs that have not been submitted yet. A pre-sequence plan keeps the
         original per-plan transition.
         """
-        if step_no and self._parent_execution(plan_id) is not None:
+        parent = self._parent_execution(plan_id) if step_no else None
+        if parent is not None:
             # The lane's OWN domain record comes FIRST: a roll's replacement proof
             # and an option run's own trade are what the lane sizes its next step
             # from, so they must exist before the leg is declared terminal (and
             # before the sequence pass in this same poll could release a dependent
             # leg). A failure here raises: the caller keeps the step finalizing and
             # retries, rather than declaring a fill the lane never learned about.
-            self.lanes.record_confirmed_fill(
-                plan_id=plan_id, step_no=int(step_no), filled_total=int(filled)
+            price = self.lanes.option_fill_price(
+                parent=parent, step_no=step_no, filled_total=filled, fill_rows=fill_rows
             )
+            self.lanes.record_confirmed_fill(
+                plan_id=plan_id, step_no=int(step_no), filled_total=int(filled), price=price
+            )
+            filled_at = None
+            if parent.get("lane") == "option_structure":
+                filled_at = max((row["fill_timestamp"] for row in fill_rows), default=None)
             settled = self.sequence.declare_leg_terminal(
                 plan_id=plan_id,
                 step_no=int(step_no),
                 outcome="filled",
                 filled=int(filled),
                 ordered=int(filled),
+                filled_at=filled_at,
             )
             return settled is not None
         reservation = self.ledger.for_plan(plan_id)
@@ -800,7 +821,8 @@ class LiveOutcomeConsumer:
     ) -> None:
         run_id = self._bound_run(plan_id)
         owned = self._owned_orders(account_id, run_id, orders)
-        fills = self._fills_by_order(account_id, owned)
+        fill_rows: List[Mapping[str, Any]] = []
+        fills = self._fills_by_order(account_id, owned, fill_rows=fill_rows)
         filled_total = sum(int(value) for value in fills.values())
         statuses = self._terminal_statuses(account_id, owned, fills)
         digest = self._evidence_digest(
@@ -821,6 +843,7 @@ class LiveOutcomeConsumer:
                 detail=stored_detail,
                 digest=digest,
                 counts=counts,
+                fill_rows=fill_rows,
             )
             return
 
@@ -850,6 +873,7 @@ class LiveOutcomeConsumer:
                 detail={"cursor": cursor},
                 digest=digest,
                 counts=counts,
+                fill_rows=fill_rows,
             )
             return
 
@@ -1025,6 +1049,7 @@ class LiveOutcomeConsumer:
         detail: Mapping[str, Any],
         digest: str,
         counts: Dict[str, int],
+        fill_rows: Sequence[Mapping[str, Any]] = (),
     ) -> None:
         """Resume a staged finalize. Every confirmed effect is re-verified."""
         cursor = self._cursor_of(detail)
@@ -1054,6 +1079,7 @@ class LiveOutcomeConsumer:
                 cursor=cursor,
                 digest=digest,
                 counts=counts,
+                fill_rows=fill_rows,
             )
             return
         await self._finalize_rejected(
@@ -1082,6 +1108,7 @@ class LiveOutcomeConsumer:
         cursor: Dict[str, Any],
         digest: str,
         counts: Dict[str, int],
+        fill_rows: Sequence[Mapping[str, Any]] = (),
     ) -> None:
         filled = int(cursor.get("filled_quantity") or 0)
 
@@ -1126,9 +1153,13 @@ class LiveOutcomeConsumer:
             from backend.options.protection.backup_stop import backup_stop_enabled
 
             if backup_stop_enabled():
-                consumed = await asyncio.to_thread(self._consume_reservation, plan_id, filled=filled, step_no=step_no)
+                consumed = await asyncio.to_thread(
+                    self._consume_reservation, plan_id, filled=filled, step_no=step_no, fill_rows=fill_rows
+                )
             else:
-                consumed = self._consume_reservation(plan_id, filled=filled, step_no=step_no)
+                consumed = self._consume_reservation(
+                    plan_id, filled=filled, step_no=step_no, fill_rows=fill_rows
+                )
             if not consumed:
                 cursor["blocking"] = "capacity_unconsumed"
                 self._stage(

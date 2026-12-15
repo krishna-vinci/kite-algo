@@ -31,6 +31,7 @@ from typing import Any, Dict, Optional
 #: How long a hedge leg may remain unfilled before the structure stops waiting.
 HEDGE_FILL_TIMEOUT_ENV = "OPTION_HEDGE_FILL_TIMEOUT_SECONDS"
 DEFAULT_HEDGE_FILL_TIMEOUT_SECONDS = 30
+OPTION_SHORT_RELEASE_DEADLINE_SECONDS = 60
 
 #: Outcomes a hedge leg can reach.
 HEDGE_OUTCOMES = ("filled", "partially_filled", "rejected", "cancelled", "timeout", "pending")
@@ -49,6 +50,15 @@ def hedge_fill_timeout_seconds() -> int:
     except (TypeError, ValueError):
         return DEFAULT_HEDGE_FILL_TIMEOUT_SECONDS
     return seconds if seconds > 0 else DEFAULT_HEDGE_FILL_TIMEOUT_SECONDS
+
+
+def short_release_deadline_seconds() -> int:
+    raw = os.environ.get("OPTION_SHORT_RELEASE_DEADLINE_SECONDS", "")
+    try:
+        seconds = int(raw)
+    except ValueError:
+        return OPTION_SHORT_RELEASE_DEADLINE_SECONDS
+    return seconds if seconds > 0 else OPTION_SHORT_RELEASE_DEADLINE_SECONDS
 
 
 @dataclass(frozen=True)

@@ -1028,20 +1028,27 @@ class AutosliceAggregationTests(unittest.IsolatedAsyncioTestCase):
 
             def execute(self, statement, params=None):
                 class _Result:
-                    def fetchall(result):
+                    def mappings(result):
+                        return result
+
+                    def all(result):
                         return [
-                            ("T1", "PARENT", 2),
-                            ("T1", "PARENT", 2),
-                            ("T2", "CHILD-1", 5),
-                            ("T3", "CHILD-2", 3),
+                            {"trade_id": "T1", "order_id": "PARENT", "quantity": 2},
+                            {"trade_id": "T1", "order_id": "PARENT", "quantity": 2},
+                            {"trade_id": "T2", "order_id": "CHILD-1", "quantity": 5},
+                            {"trade_id": "T3", "order_id": "CHILD-2", "quantity": 3},
                         ]
 
                 return _Result()
 
         consumer = LiveOutcomeConsumer(session_factory=lambda: _Session())
-        fills = consumer._fills_by_order("kite:A", {"PARENT", "CHILD-1", "CHILD-2"})
+        fill_rows = []
+        fills = consumer._fills_by_order(
+            "kite:A", {"PARENT", "CHILD-1", "CHILD-2"}, fill_rows=fill_rows
+        )
         self.assertEqual(fills, {"CHILD-1": 5, "CHILD-2": 3, "PARENT": 2})
         self.assertEqual(sum(fills.values()), 10)
+        self.assertEqual([row["trade_id"] for row in fill_rows], ["T1", "T2", "T3"])
 
     def _consumer(self, fills):
         from backend.strategies.live_ingestion import LiveOutcomeConsumer
@@ -1062,7 +1069,7 @@ class AutosliceAggregationTests(unittest.IsolatedAsyncioTestCase):
             def _owned_orders(inner, account_id, run_id, order_ids):
                 return {"PARENT", "CHILD-1", "CHILD-2"}
 
-            def _fills_by_order(inner, account_id, owned):
+            def _fills_by_order(inner, account_id, owned, *, fill_rows=None):
                 return {order_id: fills.get(order_id, 0) for order_id in sorted(owned)}
 
             def _terminal_statuses(inner, account_id, owned, fills):

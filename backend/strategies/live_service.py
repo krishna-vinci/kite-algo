@@ -776,6 +776,12 @@ class LivePlanExecutor:
         counts: Dict[str, int],
         actor: str,
     ) -> None:
+        from backend.options.execution.durable_store import DurableOptionRunStore
+        from backend.options.execution.entry_abort import (
+            ENTRY_RELEASE_ABORT_REASONS,
+            entry_short_stop_reason, is_dependent_entry_short, request_entry_exit,
+        )
+
         plan_id = str(parent["plan_id"])
         specs = {int(spec.step_no): spec for spec in parent["step_spec"]}
         states = self.sequence.step_states(plan_id)
@@ -784,6 +790,16 @@ class LivePlanExecutor:
             spec = specs.get(step_no)
             if spec is None:
                 continue
+            if is_dependent_entry_short(spec):
+                store = DurableOptionRunStore(session_factory=self.session_factory)
+                run_id = spec.detail["option"]["option_run_id"]
+                with self.session_factory() as db:
+                    run = store.get_run_in_session(db, run_id)
+                    reason = entry_short_stop_reason(run, parent, spec, now=self._clock(), session=db)
+                if reason:
+                    request_entry_exit(self.session_factory, store, run_id, reason=reason)
+                    counts["blocked"] += 1
+                    return
             if not prerequisites_met(spec, states):
                 # Ordinary sequencing: the legs this one depends on have not all
                 # filled. Nothing is released and no blocker is recorded, because
@@ -957,6 +973,11 @@ class LivePlanExecutor:
                 LiveEvidenceUnavailable,
                 OptionMarginEvidenceRefusal,
             ) as exc:
+                if (is_dependent_entry_short(spec)
+                        and getattr(exc, "reason_code", None) in ENTRY_RELEASE_ABORT_REASONS):
+                    request_entry_exit(self.session_factory, store, run_id, reason=exc.reason_code)
+                    counts["blocked"] += 1
+                    return
                 self.sequence.record_release_blocker(
                     plan_id=plan_id,
                     step_no=step_no,

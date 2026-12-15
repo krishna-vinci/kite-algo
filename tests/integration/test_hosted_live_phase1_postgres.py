@@ -1303,8 +1303,7 @@ def test_paused_owner_after_takeover_cannot_apply_effects(pg):
     stale = LiveOutcomeConsumer(session_factory=pg["factory"], clock=lambda: fixture.now)
     stale.consumer_id = "stale-owner"
 
-    def _fail_consume(_plan_id, *, filled):
-        _ = filled
+    def _fail_consume(_plan_id, **_kwargs):
         return False
 
     stale._consume_reservation = _fail_consume  # type: ignore[assignment]

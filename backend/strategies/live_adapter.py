@@ -2460,6 +2460,11 @@ class LivePlanAdapter:
         refusal resolves the known-unfilled residual.
         """
         from .live_sequence import LANE_MIS, RULE_IMMEDIATE, RULE_MIS_SQUAREOFF, RULE_ROLL_CLOSE_RELEASED
+        from backend.options.execution.entry_abort import (
+            ENTRY_RELEASE_ABORT_REASONS, EXIT_MARKER, PROTECTION_EXIT, entry_short_stop_reason,
+            is_dependent_entry_short, protection_exit_started, request_entry_exit,
+        )
+        from backend.options.execution.durable_store import DurableOptionRunStore
 
         plan_id = str(plan.get("plan_id") or "")
         step_no = int(spec.step_no)
@@ -2478,10 +2483,13 @@ class LivePlanAdapter:
         quantity = abs(int(spec.quantity))
         side = str(spec.side)
         immediate_mis = spec.lane == LANE_MIS and spec.release_rule == RULE_IMMEDIATE
+        option = (spec.detail or {}).get("option") or {}
+        option_entry = bool(spec.increases_exposure and option.get("phase") == "entry")
+        entry_reply_guard = {"awaiting_reply": True} if option_entry else {}
         reply_guard = (
             {"awaiting_reply": True}
             if plan.get("plan_kind") == "single_instrument" and spec.product in ("CNC", "MIS")
-            else {}
+            else entry_reply_guard
         )
         release_evidence: Dict[str, Any] = {}
         if released_by:
@@ -2620,6 +2628,23 @@ class LivePlanAdapter:
             """), {"plan": plan_id, "key": recovery_key}).first():
                 raise OrderNotSent(409, "SUBMISSION_FENCED")
             self.submissions.fence_placement(db, plan_id=plan_id, step_no=step_no, step_ref=step_ref, claim_id=claim_id)
+            if option_entry:
+                # The submission row is locked. An exit takes the same lock
+                # before fencing sends and recording its transition on the run.
+                run = DurableOptionRunStore(session_factory=self.session_factory).get_run_in_session(
+                    db, option["option_run_id"],
+                )
+                if is_dependent_entry_short(spec):
+                    from backend.strategies.live_sequence import LivePlanSequence
+
+                    parent = LivePlanSequence(session_factory=self.session_factory).get_execution(plan_id, db=db)
+                    reason = entry_short_stop_reason(run, parent or {}, spec, now=self._clock(),
+                                                     session=db, require_confirmed=True)
+                    if reason:
+                        raise OrderNotSent(409, reason)
+                elif (run.status != "entering" or run.metadata.get(EXIT_MARKER)
+                        or protection_exit_started(db, run.strategy_run_id)):
+                    raise OrderNotSent(409, PROTECTION_EXIT)
 
         async def before_send(kite):
             await self._send_preflight(kite, plan, leg, spec, quantity, side, quote, execution_order)
@@ -2640,9 +2665,12 @@ class LivePlanAdapter:
                 return dict(stored or {})
             if not_sent or getattr(exc, "definite_rejection", False):
                 refusal = {}
+                abort_reason = None
                 if not_sent:
                     refusal["not_sent"] = True
                     refusal["message"] = exc.detail
+                    if option_entry and exc.detail in ENTRY_RELEASE_ABORT_REASONS:
+                        abort_reason = refusal["reason_code"] = exc.detail
                     from .corporate_actions import REASON
 
                     if immediate_mis or exc.detail == REASON:
@@ -2660,6 +2688,7 @@ class LivePlanAdapter:
                     plan_id=plan_id,
                     step_no=step_no,
                     state="rejected",
+                    **entry_reply_guard,
                     detail={
                         "delta": delta,
                         "error": str(exc),
@@ -2669,6 +2698,12 @@ class LivePlanAdapter:
                         **({"execution_order": execution_order} if execution_order else {}),
                     },
                 )
+                if abort_reason:
+                    await asyncio.to_thread(
+                        request_entry_exit, self.session_factory,
+                        DurableOptionRunStore(session_factory=self.session_factory), option["option_run_id"],
+                        reason=abort_reason,
+                    )
                 return dict(stored or {})
             stored = self.submissions.record_outcome(
                 plan_id=plan_id,
@@ -2716,6 +2751,7 @@ class LivePlanAdapter:
                 plan_id=plan_id,
                 step_no=step_no,
                 state="rejected",
+                **entry_reply_guard,
                 detail={
                     "delta": delta,
                     "result": result,
@@ -3381,6 +3417,19 @@ class LivePlanAdapter:
                         "states": {str(key): str(value) for key, value in states.items()},
                     },
                 )
+            from backend.options.execution.entry_abort import entry_short_stop_reason, is_dependent_entry_short
+
+            if is_dependent_entry_short(spec):
+                from backend.options.execution.durable_store import DurableOptionRunStore
+                from backend.strategies.live_sequence import LivePlanSequence
+
+                current = LivePlanSequence(session_factory=self.session_factory).get_execution(plan_id, db=session)
+                run_id = spec.detail["option"]["option_run_id"]
+                run = DurableOptionRunStore(session_factory=self.session_factory).get_run_in_session(session, run_id)
+                reason = entry_short_stop_reason(run, current or {}, spec, now=self._clock(),
+                                                 session=session, require_confirmed=True)
+                if reason:
+                    raise LiveRefusal(reason, {"plan_id": plan_id, "step_no": step_no, "option_run_id": run_id})
             # Every exposure-increasing control is re-read HERE, inside the release
             # transaction, against the FRESH persisted authority - never the
             # caller's copy from an earlier pass.
@@ -3636,7 +3685,10 @@ class LivePlanAdapter:
             # this path: transport uncertainty is recorded, not raised.
             self._rewind_release(plan_id=plan_id, step_no=step_no)
             raise
-        return {"state": str(outcome.get("state") or ""), "skipped": False, "released": True}
+        from backend.options.execution.entry_abort import ENTRY_RELEASE_ABORT_REASONS
+
+        aborted = (outcome.get("detail") or {}).get("reason_code") in ENTRY_RELEASE_ABORT_REASONS
+        return {"state": str(outcome.get("state") or ""), "skipped": aborted, "released": not aborted}
 
     @staticmethod
     def _lock_governed_strategy(session: Any, strategy_id: str) -> None:

@@ -48,6 +48,7 @@ available after the child's authority is gone. It never re-grants that authority
 
 from __future__ import annotations
 
+import asyncio
 from backend.broker_api.instruments.instruments_repository import options_exchange_for_symbol
 
 import hashlib
@@ -1385,6 +1386,26 @@ class StagedStructureExit:
                 "orders": [],
             }
         run = self._runs().get_run(str(run.strategy_run_id))
+        if (run.metadata or {}).get("execution_environment") == "live":
+            from backend.options.execution.entry_abort import (
+                ENTRY_STATUSES, EXIT_MARKER, KILL_SWITCH_EXIT, PROTECTION_EXIT,
+                request_entry_exit,
+            )
+
+            marker = run.metadata.get(EXIT_MARKER) or {}
+            if run.status in ENTRY_STATUSES or marker:
+                run_id = str(run.strategy_run_id)
+                fenced = await asyncio.to_thread(
+                    request_entry_exit, self.session_factory, self._runs(), run_id,
+                    reason=marker.get("reason") or PROTECTION_EXIT,
+                )
+                if fenced is None or marker.get("reason") == KILL_SWITCH_EXIT:
+                    return {"submitted": False, "complete": False, "orders": [],
+                            "option_run_id": run_id, "reason": "option_entry_exit_waiting"}
+                run = fenced
+                if run.status == "exited":
+                    return {"submitted": True, "complete": True, "orders": [],
+                            "option_run_id": run_id, "reason": "run_flat"}
         # 2. A stage the platform already committed to and has not resolved is
         #    NEVER re-sent: reconcile it from the platform's own pre-send records.
         unresolved = self.unresolved_stage(run)

@@ -453,10 +453,12 @@ async def recover_interrupted_option_entries(request, session_factory, *, now, n
         submit_owner_exit_stage,
     )
     from backend.options.execution.entry_abort import (
-        ENTRY_STATUSES, EXIT_MARKER, OWNER_LOST, claim_entry_exit, finish_entry_exit,
-        interrupted_entry_candidates, record_entry_exit_notification,
+        ENTRY_STATUSES, EXIT_MARKER, KILL_SWITCH_EXIT, OWNER_LOST, PROTECTION_EXIT, claim_entry_exit,
+        finish_entry_exit, interrupted_entry_candidates, record_entry_exit_notification,
+        request_entry_exit,
     )
     from backend.options.execution.repair import STATE_RESIDUAL
+    from backend.options.protection.staged_exit import StagedStructureExit
     from backend.strategies.live_sequence import LivePlanSequence
     from backend.strategies.service import template_id_for
 
@@ -474,6 +476,12 @@ async def recover_interrupted_option_entries(request, session_factory, *, now, n
         try:
             run = await asyncio.to_thread(store.get_run, option_run_id)
             if run.status in ENTRY_STATUSES:
+                if row["terminal"] and not any(StagedStructureExit.own_open_by_leg(run).values()):
+                    run = await asyncio.to_thread(
+                        claim_entry_exit, session_factory, store, run, reason=PROTECTION_EXIT,
+                    )
+                    result["closed" if run is not None and run.status == "exited" else "stalled"] += 1
+                    continue
                 assessment = await asyncio.to_thread(service.assessment, option_run_id, owner_exit=True)
                 if assessment["state"] != STATE_RESIDUAL:
                     continue
@@ -484,6 +492,16 @@ async def recover_interrupted_option_entries(request, session_factory, *, now, n
                     continue
             marker = run.metadata.get(EXIT_MARKER)
             if run.status != "exiting" or not marker:
+                continue
+            if marker["reason"] == KILL_SWITCH_EXIT:
+                closed = await asyncio.to_thread(finish_entry_exit, session_factory, store, option_run_id)
+                result["closed" if closed else "stalled"] += 1
+                continue
+            run = await asyncio.to_thread(
+                request_entry_exit, session_factory, store, option_run_id, reason=marker["reason"],
+            )
+            if run is None:
+                result["stalled"] += 1
                 continue
             if marker["reason"] == OWNER_LOST and not marker.get("notified"):
                 notified = await notify_option_run(

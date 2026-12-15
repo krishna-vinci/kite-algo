@@ -10,7 +10,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
-COMPOSE=(docker compose -f compose.yml -f compose.worker.yml -f compose.supervisor.yml)
+COMPOSE=(docker compose -f compose.yml -f compose.worker.yml -f compose.supervisor.yml -f compose.backup.yml)
 API=http://127.0.0.1:18777/api
 ORIGIN='Origin: http://127.0.0.1:13000'
 COOKIES="$HOME/.kite-paper.cookies"

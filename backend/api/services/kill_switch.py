@@ -949,6 +949,9 @@ class KillSwitchService:
         if set(closed) != set(LIVE_LANE_KEYS) or any(closed.values()):
             raise KillSwitchRefusal("LIVE_LANES_NOT_CLOSED")
         await asyncio.to_thread(self.store.checkpoint, operation, {"lanes_closed": closed})
+        from backend.options.execution.entry_abort import fence_live_entries_for_kill_switch
+
+        await asyncio.to_thread(fence_live_entries_for_kill_switch, self.session_factory)
         jobs = {row.get("job_id") or row["strategy_id"]: row for row in operation["progress"].get("jobs", [])}
         try:
             strategies = await asyncio.to_thread(self._all_strategies)

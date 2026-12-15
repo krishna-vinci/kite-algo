@@ -157,12 +157,45 @@ def test_two_writers_record_the_same_option_fill_once(pg):
     assert run.trades[0]["dedupe_key"] == f"{plan_id}:1:cumulative:75"
 
 
+@pytest.mark.parametrize("mismatch", [
+    {"tradingsymbol": "NIFTY26OCT25100CE"},
+    {"transaction_type": "SELL"},
+    {"product": "MIS"},
+    {"instrument_token": 102},
+])
+def test_option_fill_price_requires_matching_leg_evidence(mismatch):
+    from backend.strategies.live_lane_ledger import LiveLaneLedger
+
+    spec = SimpleNamespace(
+        step_no=1, side="BUY", product="NRML", tradingsymbol="NIFTY26OCT25000CE",
+        detail={"option": {"broker_token": 101}},
+    )
+    row = {
+        "tradingsymbol": spec.tradingsymbol,
+        "transaction_type": spec.side,
+        "product": spec.product,
+        "instrument_token": 101,
+        "quantity": 25,
+        "price": 100.0,
+    }
+    ledger = LiveLaneLedger(sequence=object())
+    assert ledger.option_fill_price(
+        parent={"lane": "option_structure", "step_spec": [spec]},
+        step_no=1,
+        filled_total=50,
+        fill_rows=[row, {**row, **mismatch}],
+    ) is None
+
+
 def test_a_later_ingested_fill_is_recovered_from_an_uncertain_claim(pg):
     """Uncertain work stays scannable, so the run ledger eventually gets the fill."""
     import asyncio
 
+    from sqlalchemy import text
+
     from backend.options.execution.durable_store import DurableOptionRunStore
     from backend.options.execution.models import OptionRunCreateRequest
+    from backend.options.protection.live_metrics import derive_live_option_protection_metrics
     from backend.strategies.live_ingestion import LiveOutcomeConsumer
     from backend.strategies.live_lane_ledger import LiveLaneLedger
 
@@ -177,21 +210,40 @@ def test_a_later_ingested_fill_is_recovered_from_an_uncertain_claim(pg):
             product="NRML",
             legs=[
                 {
+                    "leg_id": "leg-long",
+                    "tradingsymbol": "NIFTY26OCT24900CE",
+                    "transaction_type": "BUY",
+                    "instrument_token": 101,
+                    "quantity": 65,
+                    "lot_size": 65,
+                },
+                {
                     "leg_id": "leg-short",
                     "tradingsymbol": "NIFTY26OCT25000CE",
                     "transaction_type": "SELL",
-                    "quantity": 75,
-                    "lot_size": 75,
-                }
+                    "instrument_token": 102,
+                    "quantity": 65,
+                    "lot_size": 65,
+                },
             ],
         )
     )
-    spec = SimpleNamespace(
-        step_no=1,
-        side="SELL",
-        tradingsymbol="NIFTY26OCT25000CE",
-        detail={"option": {"option_run_id": run_id, "run_leg_id": "leg-short"}},
-    )
+    specs = [
+        SimpleNamespace(
+            step_no=step_no,
+            side=leg["transaction_type"],
+            product="NRML",
+            tradingsymbol=leg["tradingsymbol"],
+            detail={
+                "option": {
+                    "option_run_id": run_id,
+                    "run_leg_id": leg["leg_id"],
+                    "broker_token": leg["instrument_token"],
+                }
+            },
+        )
+        for step_no, leg in enumerate(store.get_run(run_id).legs, start=1)
+    ]
 
     class _Parent:
         lane = "option_structure"
@@ -204,7 +256,7 @@ def test_a_later_ingested_fill_is_recovered_from_an_uncertain_claim(pg):
                 "plan_id": plan_id,
                 "lane": "option_structure",
                 "strategy_id": "stg-race",
-                "step_spec": [spec],
+                "step_spec": specs,
             }
 
         def record_leg_outcome(self, *, plan_id, step_no, outcome, filled, ordered, **_kwargs):
@@ -218,6 +270,7 @@ def test_a_later_ingested_fill_is_recovered_from_an_uncertain_claim(pg):
             return self.legs.get((str(plan_id), int(step_no)))
 
         def declare_leg_terminal(self, **_kwargs):
+            self.record_leg_outcome(**_kwargs)
             return {"parent": False, "settled": False}
 
     parent = _Parent()
@@ -230,7 +283,7 @@ def test_a_later_ingested_fill_is_recovered_from_an_uncertain_claim(pg):
         "strategy_id": "stg-race",
         "account_id": "kite:test",
         "broker_order_ids": ["O-LATE"],
-        "delta": {"quantity": 75},
+        "delta": {"quantity": 65},
         "detail": {},
         "consumer_token": None,
         "consumer_until": None,
@@ -278,30 +331,11 @@ def test_a_later_ingested_fill_is_recovered_from_an_uncertain_claim(pg):
     )
     consumer._bound_run = lambda _plan_id: run_id
     consumer._pending_rows = lambda: [dict(row)]
-    consumer._parent_execution = lambda _plan_id: {"plan_id": plan_id}
-    consumer._owned_orders = lambda _account, _run, _orders: {"O-LATE"}
-    consumer._fills_by_order = lambda _account, owned: {order: 75 for order in owned}
+    consumer._owned_orders = lambda _account, _run, orders: set(orders)
     consumer._terminal_statuses = lambda _account, owned, _fills: {
         order: "CANCELLED" for order in owned
     }
-    # The claim-to-ledger handoff is the boundary under test; publication and
-    # barrier persistence have their own suites and are stubbed at that seam.
-    def consume_through_lane(plan_id, *, filled, step_no):
-        view = ledger.record_confirmed_fill(
-            plan_id=plan_id, step_no=int(step_no), filled_total=int(filled)
-        )
-        if not view or not store.get_run(run_id).trades:
-            raise RuntimeError(f"lane ledger did not record: {view}")
-        parent.record_leg_outcome(
-            plan_id=plan_id,
-            step_no=step_no,
-            outcome="filled",
-            filled=filled,
-            ordered=filled,
-        )
-        return True
-
-    consumer._consume_reservation = consume_through_lane
+    # Publication and barrier persistence have their own suites.
     consumer._record_barrier_once = lambda **_kwargs: 1
     consumer._barrier_event_version = lambda **_kwargs: 1
 
@@ -309,10 +343,51 @@ def test_a_later_ingested_fill_is_recovered_from_an_uncertain_claim(pg):
         return 1
 
     consumer._publish_attribution = published
+    with factory() as session:
+        session.execute(text("""
+            INSERT INTO public.order_trade_fills
+                (account_id, trade_id, order_id, instrument_token, tradingsymbol,
+                 product, transaction_type, quantity, price, fill_timestamp)
+            VALUES
+                ('kite:test', 'T1', 'O-LATE', 101, 'NIFTY26OCT24900CE', 'NRML', 'BUY', 40, 100, NOW()),
+                ('kite:test', 'T2', 'O-LATE', 101, 'NIFTY26OCT24900CE', 'NRML', 'BUY', 25, 104, NOW()),
+                ('kite:other', 'T3', 'O-LATE', 101, 'NIFTY26OCT24900CE', 'NRML', 'BUY', 65, 250, NOW()),
+                ('kite:test', 'T4', 'O-SHORT', 102, 'NIFTY26OCT25000CE', 'NRML', 'SELL', 65, 63, NOW())
+        """))
+        session.commit()
     counts = asyncio.run(consumer.poll_once())
 
     assert counts["filled"] == 1, (counts, consumer.health(), parent.legs)
-    claim = dict(row)
-    assert claim["state"] == "filled"
+    assert row["state"] == "filled"
     assert parent.legs[(plan_id, 1)]["outcome"] == "filled"
-    assert len(store.get_run(run_id).trades) == 1
+    long_trade, = store.get_run(run_id).trades
+    assert long_trade["quantity"] == 65
+    assert long_trade["price"] == pytest.approx((40 * 100 + 25 * 104) / 65)
+
+    row.update(
+        step_no=2, step_ref=f"live-plan:{plan_id}:step:2", state="pending",
+        broker_order_ids=["O-SHORT"], detail={},
+    )
+    counts = asyncio.run(consumer.poll_once())
+    assert counts["filled"] == 1, (counts, consumer.health(), parent.legs)
+    run = store.get_run(run_id)
+    assert run.trades[1]["price"] == 63.0
+
+    now = datetime.now(timezone.utc)
+
+    async def index_token(_symbol, _exchange):
+        return 1
+
+    async def tick(token):
+        return {"last_price": {1: 24975, 101: 110, 102: 68}[token], "received_at": now.isoformat()}
+
+    metrics, errors = asyncio.run(derive_live_option_protection_metrics(
+        run,
+        index_token_resolver=index_token,
+        index_tick_loader=tick,
+        option_tick_loader=tick,
+        now=now,
+    ))
+    assert errors == {}
+    assert metrics["strategy_mtm"] == pytest.approx(65 * (110 - 68 + 63) - (40 * 100 + 25 * 104))
+    assert metrics["combined_premium"] == -42.0

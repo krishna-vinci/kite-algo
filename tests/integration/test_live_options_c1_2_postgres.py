@@ -2559,8 +2559,11 @@ async def test_a_released_reservation_blocks_the_gated_release_by_name(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("abort", [
+    "owner_lost", "hedge_gone", "writer_race", "protection", "owner_claim", "claim", "kill_switch",
+])
 async def test_an_entry_whose_job_died_after_the_hedge_fill_closes_the_hedge_and_never_sends_the_short(
-    pg, live_env, _margin_boundary
+    pg, live_env, _margin_boundary, monkeypatch, abort,
 ):
     """11 Dec: a restart fenced the job after the hedges filled; the shorts were stranded.
 
@@ -2573,7 +2576,8 @@ async def test_an_entry_whose_job_died_after_the_hedge_fill_closes_the_hedge_and
 
     from backend.options.execution.durable_store import DurableOptionRunStore
     from backend.options.execution.entry_abort import (
-        EXIT_MARKER, OWNER_LOST, claim_entry_exit, interrupted_entry_candidates,
+        EXIT_MARKER, HEDGE_GONE, KILL_SWITCH_EXIT, OWNER_LOST, PROTECTION_EXIT,
+        claim_entry_exit, interrupted_entry_candidates,
     )
     from backend.options.protection.staged_exit import StagedStructureExit
 
@@ -2583,10 +2587,14 @@ async def test_an_entry_whose_job_died_after_the_hedge_fill_closes_the_hedge_and
 
     class _Broker:
         async def handle(self, intent, *, context=None):
+            if abort == "writer_race" and intent.payload["order"]["transaction_type"] == "SELL":
+                record_protection_fill()
+                with pg["factory"].begin() as session:
+                    context["on_claim"](session, "writer-race")
             broker_calls.append(intent)
             return {"result": {"order_id": f"O-{len(broker_calls)}"}}
 
-    app, _executor = _build_app(pg["factory"], _Broker(), clock)
+    app, executor = _build_app(pg["factory"], _Broker(), clock)
     client = await _operator_client(app)
     try:
         attempt = await _prepare_live_attempt(
@@ -2616,6 +2624,108 @@ async def test_an_entry_whose_job_died_after_the_hedge_fill_closes_the_hedge_and
         store = DurableOptionRunStore(session_factory=pg["factory"])
         run = store.get_run(option_run_id)
         assert run.status in ("entering", "partial_entry") and run.trades, run
+        short_no = next(step["step_no"] for step in _claims(pg["factory"], plan["plan_id"])
+                        if step["state"] == "withheld")
+
+        def short_step():
+            return next(step for step in _claims(pg["factory"], plan["plan_id"]) if step["step_no"] == short_no)
+
+        def record_protection_fill():
+            (hedge_trade,) = run.trades
+            store.record_trades_once(option_run_id, [{
+                **hedge_trade, "transaction_type": "SELL", "dedupe_key": "legacy-protection-fill",
+                "source": "hosted_option_protection_ingestion",
+            }], dedupe_key="dedupe_key")
+
+        if abort == "hedge_gone":
+            original_quote = executor._quote_reader
+            with monkeypatch.context() as patch:
+                patch.setattr(executor, "_quote_reader", lambda leg: {
+                    **original_quote(leg), "ltp": 1.0,
+                })
+                assert (await executor.release_sequence())["released"] == 0
+                assert short_step()["detail"]["release_blocked"] == "LIVE_LIMIT_PRICE_BOUND_EXCEEDED"
+            # The legacy protection path sold the hedge while the short was
+            # withheld. The quote has now recovered inside its sell band.
+            record_protection_fill()
+            assert (await executor.release_sequence())["released"] == 0
+            assert store.get_run(option_run_id).status == "exited"
+            reason = HEDGE_GONE
+        elif abort == "writer_race":
+            assert (await executor.release_sequence())["released"] == 0
+            assert store.get_run(option_run_id).status == "exited"
+            reason = HEDGE_GONE
+        elif abort == "kill_switch":
+            from backend.api.services.kill_switch import KILL_SWITCH_CONFIRM, KillSwitchService
+
+            switch = KillSwitchService(
+                session_factory=pg["factory"], repository=None, clock=clock,
+                flatten=None, flatten_status=None,
+            )
+            monkeypatch.setattr(switch, "_all_strategies", lambda: [])
+            monkeypatch.setattr(switch, "_unproven_jobs", lambda *_: [{"state": "waiting_for_job"}])
+            await switch.start(owner="app:admin", reason="test entry fence", confirm=KILL_SWITCH_CONFIRM)
+            assert store.get_run(option_run_id).status == "exiting"
+            reason = KILL_SWITCH_EXIT
+        elif abort == "owner_claim":
+            with pg["factory"].begin() as session:
+                session.execute(text("""
+                    UPDATE public.option_protection_owners SET action_state = 'claimed'
+                    WHERE option_run_id = :run
+                """), {"run": option_run_id})
+            assert (await executor.release_sequence())["released"] == 0
+            assert store.get_run(option_run_id).status == "exiting"
+            reason = PROTECTION_EXIT
+        elif abort in ("protection", "claim"):
+            with pg["factory"].begin() as session:
+                session.execute(text("""
+                    UPDATE public.order_request_steps SET state = :state, detail = CAST(:detail AS jsonb)
+                    WHERE plan_id = :plan AND step_no = :step
+                """), {"plan": plan["plan_id"], "step": short_no,
+                         "state": "pending" if abort == "protection" else "releasing",
+                         "detail": '{}' if abort == "protection" else '{"kite_write_claim_id": "unresolved"}'})
+                if abort == "claim":
+                    session.execute(text("""
+                        INSERT INTO public.kite_write_claims
+                            (claim_id, account_id, exchange, tradingsymbol, product, side,
+                             quantity, purpose, client_order_ref, state, source)
+                        VALUES ('unresolved', :account, 'NFO', :symbol, 'NRML', 'SELL', 75,
+                                'entry', 'entry-claim', 'unknown', 'hosted_adapter')
+                    """), {"account": live_env["account_scope"], "symbol": OPT_SHORT})
+
+            async def close_hedge(**request):
+                assert short_step()["state"] == "rejected"
+                [leg] = request["legs"]
+                assert (leg["transaction_type"], leg["tradingsymbol"], leg["quantity"]) == (
+                    "SELL", "NIFTY30OCT30000CE", 75,
+                )
+                return {"legs": [{"index": 0, "order_id": "PROTECTION-EXIT"}]}
+
+            staged = StagedStructureExit(session_factory=pg["factory"], run_store=store, place_orders=close_hedge)
+            result = await staged.submit(worker_run={
+                "strategy_run_id": attempt["run_id"], "account_scope": live_env["account_scope"],
+            }, trigger={"status": "triggered"})
+            assert store.get_run(option_run_id).status == "exiting"
+            if abort == "claim":
+                assert result["reason"] == "option_entry_exit_waiting", result
+                assert short_step()["state"] == "releasing"
+                with pg["factory"].begin() as session:
+                    session.execute(text("""
+                        UPDATE public.kite_write_claims SET state = 'not_sent' WHERE claim_id = 'unresolved'
+                    """))
+                result = await staged.submit(worker_run={
+                    "strategy_run_id": attempt["run_id"], "account_scope": live_env["account_scope"],
+                }, trigger={"status": "triggered"})
+            assert result["submitted"], result
+            reason = PROTECTION_EXIT
+
+        if abort != "owner_lost":
+            short = short_step()
+            assert short["state"] == "rejected" and not short["broker_order_ids"]
+            assert short["detail"]["not_sent"] and short["detail"]["reason_code"] == reason
+            assert (await executor.release_sequence())["released"] == 0
+            assert len(broker_calls) == 1
+            return
 
         # The job is alive: nothing happens.
         with pg["factory"]() as session:
@@ -2645,8 +2755,9 @@ async def test_an_entry_whose_job_died_after_the_hedge_fill_closes_the_hedge_and
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("abort", ["owner_lost", "deadline"])
 async def test_interrupted_iron_condor_recovery_closes_both_hedges_once(
-    pg, live_env, monkeypatch, started_kite_writer,
+    pg, live_env, monkeypatch, started_kite_writer, abort,
 ):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, Mock
@@ -2659,9 +2770,10 @@ async def test_interrupted_iron_condor_recovery_closes_both_hedges_once(
     from backend.execution.reduction.executor import ReductionExecutor
     from backend.notifications.repository import SqlAlchemyNotificationRepository
     from backend.options.execution.durable_store import DurableOptionRunStore
-    from backend.options.execution.entry_abort import EXIT_MARKER, OWNER_LOST
+    from backend.options.execution.entry_abort import EXIT_MARKER, OWNER_LOST, SHORT_RELEASE_EXPIRED
     from backend.strategies.attribution import StrategyAttributionService
     from backend.strategies.live_ingestion import LiveOutcomeConsumer
+    from backend.strategies.live_readers import LiveEvidenceUnavailable
     from tests.options.test_backup_stop import FakeAlertKite, seed_fake_alert
     from tests.support.market_session_stub import open_session_provider
 
@@ -2815,14 +2927,22 @@ async def test_interrupted_iron_condor_recovery_closes_both_hedges_once(
         await ingestion.ingest_order_book(account, kite.orders())
         assert await ingestion.process_pending_events() == 2
         assert await ingestion.sync_dirty_orders(kite, positions_cache, account_id=account) == 2
-        # Restart before the short releaser sees the hedge fills.
-        with factory.begin() as session:
-            owner = session.execute(text("""
-                UPDATE public.strategy_jobs SET lease_until = :at WHERE run_id = :run RETURNING owner_id
-            """), {"at": clock() - timedelta(minutes=5), "run": attempt["run_id"]}).scalar_one()
-        SqlAlchemyNotificationRepository(factory).upsert_channel(
-            owner, "ops", "ntfy", {"url": "https://example.invalid"}, None, True,
-        )
+        if abort == "owner_lost":
+            # Restart before the short releaser sees the hedge fills.
+            with factory.begin() as session:
+                owner = session.execute(text("""
+                    UPDATE public.strategy_jobs SET lease_until = :at WHERE run_id = :run RETURNING owner_id
+                """), {"at": clock() - timedelta(minutes=5), "run": attempt["run_id"]}).scalar_one()
+            SqlAlchemyNotificationRepository(factory).upsert_channel(
+                owner, "ops", "ntfy", {"url": "https://example.invalid"}, None, True,
+            )
+        else:
+            monkeypatch.setenv("OPTION_SHORT_RELEASE_DEADLINE_SECONDS", "60")
+
+            def unavailable_margin(*_):
+                raise LiveEvidenceUnavailable("LIVE_MARGIN_EVIDENCE_UNAVAILABLE")
+
+            monkeypatch.setattr(executor, "_margin_reader", unavailable_margin)
         assert (await consumer.poll_once())["filled"] == 2
         entering = _option_run(factory, plan_id)
         assert entering["status"] in ("entering", "partial_entry")
@@ -2830,6 +2950,15 @@ async def test_interrupted_iron_condor_recovery_closes_both_hedges_once(
         assert sent_orders() == hedge_orders
         withheld = {row["step_no"] for row in _claims(factory, plan_id) if row["state"] == "withheld"}
         assert len(withheld) == 2
+        if abort == "deadline":
+            blockers = [row["detail"] for row in _claims(factory, plan_id) if row["step_no"] in withheld]
+            assert all(detail.get("release_blocked") == "LIVE_MARGIN_EVIDENCE_UNAVAILABLE"
+                       for detail in blockers), blockers
+            clock.now += timedelta(seconds=61)
+            assert (await executor.release_sequence())["released"] == 0
+            expired = _option_run(factory, plan_id)
+            assert expired["status"] == "exiting"
+            assert expired["metadata"][EXIT_MARKER]["reason"] == SHORT_RELEASE_EXPIRED
 
         monkeypatch.setenv("OPTION_BACKUP_STOP_ENABLED", "true")
         monkeypatch.setattr("backend.options.protection.backup_stop._kite_for_account", lambda _: kite)
@@ -2849,14 +2978,16 @@ async def test_interrupted_iron_condor_recovery_closes_both_hedges_once(
         ).get_run(entering["id"]).orders
         cancelled = [row for row in _claims(factory, plan_id) if row["step_no"] in withheld]
         assert len(cancelled) == 2
+        reason = OWNER_LOST if abort == "owner_lost" else SHORT_RELEASE_EXPIRED
         assert all(row["state"] == "rejected" and not row["broker_order_ids"] and row["detail"]["not_sent"]
-                   and row["detail"]["reason_code"] == OWNER_LOST for row in cancelled), cancelled
+                   and row["detail"]["reason_code"] == reason for row in cancelled), cancelled
 
         assert await recovery.recover_exiting_runs_once() == {"scanned": 1, "closed": 1, "stalled": 0, "errored": 0}
         exited = _option_run(factory, plan_id)
         assert exited["status"] == "exited"
         assert len(exited["trades"]) == 4
-        assert exited["metadata"][EXIT_MARKER]["notified"] is True
+        if abort == "owner_lost":
+            assert exited["metadata"][EXIT_MARKER]["notified"] is True
         assert await recovery.recover_exiting_runs_once() == {"scanned": 0, "closed": 0, "stalled": 0, "errored": 0}
         assert sent_orders() == sorted(hedge_orders + close_orders)
 
@@ -2866,11 +2997,12 @@ async def test_interrupted_iron_condor_recovery_closes_both_hedges_once(
                 WHERE account_id = :account AND applied_to_position
                 ORDER BY tradingsymbol, transaction_type
             """), {"account": account}).all() == sorted(hedge_orders + close_orders)
-            assert session.execute(text("""
-                SELECT e.owner_id, e.occurrence_key, d.status FROM public.signal_events e
-                LEFT JOIN public.deliveries d ON d.event_id = e.id WHERE e.run_id = :run
-            """), {"run": attempt["run_id"]}).all() == [
-                (owner, f"hosted-run:{attempt['run_id']}:interrupted-option-entry:{exited['id']}", "pending"),
-            ]
+            if abort == "owner_lost":
+                assert session.execute(text("""
+                    SELECT e.owner_id, e.occurrence_key, d.status FROM public.signal_events e
+                    LEFT JOIN public.deliveries d ON d.event_id = e.id WHERE e.run_id = :run
+                """), {"run": attempt["run_id"]}).all() == [
+                    (owner, f"hosted-run:{attempt['run_id']}:interrupted-option-entry:{exited['id']}", "pending"),
+                ]
     finally:
         await client.aclose()

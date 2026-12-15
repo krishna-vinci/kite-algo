@@ -1393,6 +1393,7 @@ class LivePlanSequence:
         filled: int,
         ordered: int,
         db: Any = None,
+        filled_at: Optional[datetime] = None,
     ) -> Optional[Dict[str, Any]]:
         """Record ONE leg's terminal outcome on the parent. Never settles.
 
@@ -1414,6 +1415,7 @@ class LivePlanSequence:
                 "filled_quantity": int(filled),
                 "ordered_quantity": int(ordered),
                 "at": self._clock().isoformat(),
+                **({"filled_at": filled_at.isoformat()} if filled_at is not None else {}),
             }
             detail["legs"] = legs
             if row.live_state == PARENT_PLANNED:
@@ -1625,6 +1627,7 @@ class LivePlanSequence:
         filled: int,
         ordered: int,
         db: Any = None,
+        filled_at: Optional[datetime] = None,
     ) -> Optional[Dict[str, Any]]:
         """Record one leg's terminal outcome, then settle the parent if complete.
 
@@ -1641,6 +1644,7 @@ class LivePlanSequence:
             filled=filled,
             ordered=ordered,
             db=db,
+            filled_at=filled_at,
         )
         if parent is None:
             return None
