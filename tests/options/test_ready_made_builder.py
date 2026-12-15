@@ -38,62 +38,95 @@ def _by_key(preview):
     return {rule["key"]: rule for rule in preview["rules"]}
 
 
-def test_neutral_preview_has_defaults_but_only_opted_in_entries_get_family_rules(client):
+def test_neutral_preview_freezes_defaults_but_legacy_entries_keep_mtm_rules(client):
     params = {"structure": "iron_condor", "delta": 0.4, "wing_width": 1}
     legacy = client.post(PATH, json=params).json()
     assert [(r["key"], r["threshold"]) for r in legacy["rules"]] == [("stop_loss", -5)]
+    null_stop = client.post(PATH, json={**params, "stop_inr": None}).json()
+    assert null_stop["rules"] == legacy["rules"]
+    assert null_stop["exits"]["mtm_stop_inr"] == 5
     target = client.post(PATH, json={**params, "target_inr": 9}).json()
     assert [(r["key"], r["threshold"]) for r in target["rules"]] == [("stop_loss", -5), ("profit_target", 9)]
     preview = client.post(PATH, json={**params, "use_family_defaults": True}).json()
     assert preview["family"] == "neutral_short_premium" and preview["bias"] == "neutral"
     defaults = preview["defaults"]
     assert defaults == legacy["defaults"]
-    assert set(defaults) == {
-        "index_lower", "index_upper", "premium_stop_pts", "premium_stop_pct",
-        "premium_target_pts", "premium_target_pct", "mtm_stop_inr", "mtm_target_inr", "trailing",
+    assert defaults == {
+        "index_lower": 90, "index_upper": 110,
+        "premium_stop_pct": 100, "premium_target_pct": 50,
+        "trailing_pct": {"activate_pct": 30, "giveback_pct": 15},
+        "time_exit": "15:15", "max_loss_inr": None,
     }
-    assert defaults["index_lower"] < 100 < defaults["index_upper"]
-    assert defaults["premium_stop_pct"] == 100 and defaults["premium_target_pct"] == 50
-    assert defaults["trailing"] is None and defaults["mtm_stop_inr"] and defaults["mtm_target_inr"]
-    metrics = sorted((rule["metric"], rule["role"]) for rule in preview["rules"])
-    assert metrics == [
-        ("combined_premium", "hard_stop"), ("combined_premium", "profit_target"),
-        ("index_ltp", "emergency_guard"), ("index_ltp", "emergency_guard"),
-        ("strategy_mtm", "hard_stop"), ("strategy_mtm", "profit_target"),
-    ]
-    for rule in preview["rules"]:
-        assert rule["unit"] in {"index", "pts", "inr"} and rule["distance_now"] > 0
-    assert preview["payload"]["protection_policy"]["rules"] == [
-        {k: v for k, v in rule.items() if k not in {"unit", "distance_now"}} for rule in preview["rules"]
-    ]
+    assert preview["exits"] == defaults == preview["payload"]["protection_policy"]["exits"]
+    rules = _by_key(preview)
+    assert {rule["unit"] for rule in rules.values()} == {"index", "pct", "time"}
+    assert rules["premium_stop"]["inr_at_trigger"] == -40
+    assert rules["premium_target"]["inr_at_trigger"] == 20
+    assert rules["trailing_stop"]["inr_at_trigger"] == 6
+    assert rules["neutral-lower-emergency"]["inr_at_trigger"] is None
+    assert rules["time_exit"]["inr_at_trigger"] is None
+    assert all(rules[key]["role"] in {"hard_stop", "emergency_guard"} for key in (
+        "neutral-lower-emergency", "neutral-upper-emergency",
+    ))
+    assert all({"key", "label", "role", "unit", "threshold", "distance_now", "inr_at_trigger",
+                "metric", "operator", "action"} <= set(rule)
+               for rule in rules.values())
     # Unchanged legs and sizing.
     assert [(leg["strike"], leg["side"]) for leg in preview["legs"]] == [
         (105, "SELL"), (95, "SELL"), (110, "BUY"), (90, "BUY"),
     ]
 
 
-def test_percent_premium_stop_maps_to_points_and_rupee_exits_are_used(client):
+def test_percent_stop_uses_fills_and_legacy_point_and_rupee_exits_still_compile(client):
     preview = client.post(PATH, json={
-        "structure": "iron_condor", "delta": 0.4, "wing_width": 1,
+        "structure": "iron_condor", "delta": 0.4, "wing_width": 1, "use_family_defaults": True,
         "exits": {"premium_stop_pct": 50, "premium_target_pts": 1, "mtm_stop_inr": 7, "mtm_target_inr": 9,
                   "index_lower": 96, "index_upper": 104},
     }).json()
-    entry = preview["net_premium"]["points"]  # credit points
     rules = _by_key(preview)
-    assert rules["neutral-combined-stop"]["threshold"] == round(entry + entry * 0.5, 2)
-    assert rules["neutral-combined-stop"]["distance_now"] == round(entry * 0.5, 2)
-    assert rules["neutral-combined-target"]["threshold"] == round(entry - 1, 2)
+    frozen = {rule["key"]: rule for rule in preview["payload"]["protection_policy"]["rules"]}
+    assert (frozen["premium_stop"]["metric"], frozen["premium_stop"]["threshold"]) == ("premium_change_pct", -50)
+    assert rules["premium_stop"]["distance_now"] == 50
+    assert frozen["neutral-combined-target"]["threshold"] == 3
+    assert rules["neutral-combined-target"]["unit"] == "pct"
+    assert rules["neutral-combined-target"]["inr_at_trigger"] == 10
     assert (rules["neutral-mtm-stop"]["threshold"], rules["neutral-mtm-target"]["threshold"]) == (-7, 9)
     assert (rules["neutral-lower-emergency"]["threshold"], rules["neutral-upper-emergency"]["threshold"]) == (96, 104)
-    assert preview["exits"]["premium_stop_pts"] is None  # the percent form replaced the default pair
+    assert preview["exits"]["premium_target_pct"] is None
 
 
 def test_legacy_stop_and_target_still_set_the_mtm_rules_and_null_switches_a_rule_off(client):
     preview = client.post(PATH, json={
         "structure": "iron_condor", "delta": 0.4, "wing_width": 1, "stop_inr": 12, "target_inr": 40,
-        "exits": {"index_lower": None, "index_upper": None, "premium_stop_pct": None, "premium_target_pct": None},
+        "exits": dict.fromkeys({"index_lower", "index_upper", "premium_stop_pct", "premium_target_pct"}),
     }).json()
     assert [(r["key"], r["threshold"]) for r in preview["rules"]] == [("neutral-mtm-stop", -12), ("neutral-mtm-target", 40)]
+
+
+def test_legacy_only_directional_exits_keep_inr_rules_and_no_new_defaults(client):
+    exits = {"mtm_stop_inr": 7, "mtm_target_inr": 9, "trailing": {"activate_at_inr": 30, "trail_by_inr": 10}}
+    preview = client.post(PATH, json={"structure": "bull_call_spread", "exits": exits}).json()
+    assert preview["exits"]["trailing"] == {**exits["trailing"], "metric": "strategy_mtm"}
+    assert preview["exits"]["mtm_stop_inr"] == 7 and preview["exits"]["mtm_target_inr"] == 9
+    assert preview["defaults"]["time_exit"] == "15:15"
+    rules = _by_key(preview)
+    assert {rule["metric"] for rule in rules.values()} == {"index_ltp", "strategy_mtm"}
+    assert rules["trailing_stop"]["inr_at_trigger"] == 20
+    assert not {"time_exit", "trailing_pct"} & preview["exits"].keys()
+
+
+def test_legacy_percentage_with_mtm_fields_keeps_an_absolute_premium_threshold(client):
+    preview = client.post(PATH, json={
+        "structure": "iron_condor", "wing_width": 1,
+        "exits": {"premium_stop_pct": 50, "mtm_stop_inr": None},
+    }).json()
+    rule = _by_key(preview)["neutral-combined-stop"]
+    frozen = next(rule for rule in preview["payload"]["protection_policy"]["rules"] if rule["key"] == "neutral-combined-stop")
+    assert (frozen["metric"], frozen["operator"], frozen["threshold"]) == ("combined_premium", "gte", 6)
+    assert (rule["unit"], rule["threshold"], rule["distance_now"], rule["inr_at_trigger"]) == ("pct", -50, 50, -20)
+    assert preview["exits"]["premium_stop_pct"] == 50
+    assert preview["exits"]["mtm_stop_inr"] is None
+    assert "time_exit" not in _by_key(preview)
 
 
 def test_both_units_for_one_premium_rule_is_a_422_and_an_index_exit_through_spot_is_refused(client):
@@ -103,15 +136,58 @@ def test_both_units_for_one_premium_rule_is_a_422_and_an_index_exit_through_spot
     assert through.status_code == 422 and through.json()["detail"]["code"] == "READY_MADE_EXIT_INVALID"
 
 
-def test_directional_and_long_vol_families(client):
-    call = client.post(PATH, json={"structure": "buy_call", "exits": {}}).json()
-    assert call["family"] == "directional" and call["bias"] == "bullish"
-    assert call["defaults"]["premium_stop_pts"] is None
-    assert {r["metric"] for r in call["rules"]} == {"index_ltp", "strategy_mtm"}
-    straddle = client.post(PATH, json={"structure": "long_straddle", "exits": {}}).json()
-    assert straddle["family"] == "long_vol"
-    assert {r["metric"] for r in straddle["rules"]} == {"combined_premium", "strategy_mtm"}
-    assert straddle["defaults"]["index_lower"] is None
+@pytest.mark.parametrize(("structure", "family", "bias", "stop", "target"), [
+    ("buy_call", "directional", "bullish", 40, 100),
+    ("buy_put", "directional", "bearish", 40, 100),
+    ("bull_call_spread", "directional", "bullish", 40, 50),
+    ("bear_put_spread", "directional", "bearish", 40, 50),
+    ("long_straddle", "long_vol", "long_volatility", 30, 50),
+    ("long_strangle", "long_vol", "long_volatility", 30, 50),
+    ("short_straddle", "neutral_short_premium", "neutral", 100, 50),
+    ("short_strangle", "neutral_short_premium", "neutral", 100, 50),
+    ("iron_fly", "neutral_short_premium", "neutral", 100, 50),
+])
+def test_defaults_for_each_other_structure(client, structure, family, bias, stop, target):
+    response = client.post(PATH, json={"structure": structure, "exits": {}})
+    assert response.status_code == 200, response.text
+    preview = response.json()
+    assert (preview["family"], preview["bias"]) == (family, bias)
+    defaults = preview["defaults"]
+    assert (defaults["premium_stop_pct"], defaults["premium_target_pct"]) == (stop, target)
+    assert defaults["trailing_pct"] == {"activate_pct": 30, "giveback_pct": 15}
+    assert defaults["time_exit"] == "15:15" and defaults["max_loss_inr"] is None
+    index_rules = [rule for rule in preview["rules"] if rule["unit"] == "index"]
+    if family == "long_vol":
+        assert defaults["index_lower"] is None and defaults["index_upper"] is None
+        assert not index_rules
+    elif family == "directional":
+        expected = ["hard_stop", "profit_target"] if bias == "bullish" else ["profit_target", "hard_stop"]
+        assert [rule["role"] for rule in index_rules] == expected
+    else:
+        shorts = {leg["option_type"]: leg["strike"] for leg in preview["legs"] if leg["side"] == "SELL"}
+        assert (defaults["index_lower"], defaults["index_upper"]) == (shorts["PE"] - 5, shorts["CE"] + 5)
+
+
+def test_bull_spread_inr_uses_max_profit_for_target_and_net_debit_for_stop(client):
+    preview = client.post(PATH, json={"structure": "bull_call_spread", "exits": {"max_loss_inr": 28}}).json()
+    rules = _by_key(preview)
+    assert preview["net_premium"]["amount_inr"] == 60
+    assert preview["max_profit_inr"] == 40
+    assert rules["premium_stop"]["inr_at_trigger"] == -24
+    assert rules["premium_target"]["inr_at_trigger"] == 20
+    assert rules["max_loss_inr"]["inr_at_trigger"] == -28
+
+
+def test_explicit_nulls_switch_off_every_v2_rule(client):
+    exits = dict.fromkeys({
+        "index_lower", "index_upper", "premium_stop_pct", "premium_target_pct",
+        "trailing_pct", "time_exit", "max_loss_inr",
+    })
+    preview = client.post(PATH, json={"structure": "buy_call", "exits": exits}).json()
+    assert preview["rules"] == []
+    assert preview["payload"]["protection_policy"]["exits"] == exits
+    for invalid in ("15:60", "24:00", "9:30", 915):
+        assert client.post(PATH, json={"structure": "buy_call", "exits": {"time_exit": invalid}}).status_code == 422
 
 
 def test_trailing_stop_rule_is_compiled_with_activation_distance(client):
@@ -120,10 +196,11 @@ def test_trailing_stop_rule_is_compiled_with_activation_distance(client):
         "exits": {"trailing": {"metric": "strategy_mtm", "activate_at_inr": 30, "trail_by_inr": 10}},
     }).json()
     trailing = _by_key(preview)["trailing_stop"]
-    assert (trailing["role"], trailing["metric"], trailing["activate_at"], trailing["trail_by"]) == (
+    frozen = next(rule for rule in preview["payload"]["protection_policy"]["rules"] if rule["key"] == "trailing_stop")
+    assert (frozen["role"], frozen["metric"], frozen["activate_at"], frozen["trail_by"]) == (
         "trailing_stop", "strategy_mtm", 30, 10)
     assert trailing["distance_now"] == 30 and trailing["unit"] == "inr"
-    assert preview["payload"]["protection_policy"]["rules"][-1]["trail_by"] == 10
+    assert preview["exits"]["trailing"]["trail_by_inr"] == 10
     bad = client.post(PATH, json={"structure": "buy_call", "exits": {"trailing": {"metric": "index_ltp", "activate_at_inr": 1, "trail_by_inr": 1}}})
     assert bad.status_code == 422
 
@@ -161,20 +238,19 @@ def test_preview_detects_uncovered_short_quantity_regardless_of_label(client, ch
         assert preview["legs"][0]["role"] == "naked"
 
 
-def test_explicit_defaults_use_legs_and_omit_thresholds_breached_at_entry(client, chain):
+def test_explicit_defaults_follow_leg_geometry_and_skip_percent_targets_at_zero_entry(client, chain):
     legs = [{**leg, "expiry": chain.expiry} for leg in _legs()]
     spread = client.post(PATH, json={"structure": "long_straddle", "legs": legs, "exits": {}}).json()
     assert (spread["family"], spread["bias"]) == ("directional", "bearish")
-    assert all(rule["metric"] != "combined_premium" for rule in spread["rules"])
+    assert _by_key(spread)["premium_stop"]["threshold"] == -40
 
     for row in chain.rows:
         row["ce"]["ltp"] = row["pe"]["ltp"] = 5
     condor_legs = [*legs, *[{**leg, "option_type": "PE", "strike": 200 - leg["strike"]} for leg in legs]]
     even = client.post(PATH, json={"structure": "buy_call", "legs": condor_legs, "exits": {}}).json()
     assert even["family"] == "neutral_short_premium"
-    assert even["defaults"]["premium_stop_pts"] is None and even["defaults"]["premium_target_pct"] is None
-    assert not any(rule["metric"] == "combined_premium" for rule in even["rules"])
-    assert any("already breached at entry" in warning for warning in even["warnings"])
+    assert even["defaults"]["premium_stop_pct"] is None and even["defaults"]["premium_target_pct"] is None
+    assert {"premium_stop", "premium_target"}.isdisjoint(_by_key(even))
 
 
 def test_explicit_leg_validation(client, chain):

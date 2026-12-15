@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import uuid
 from datetime import datetime, timezone
+from math import isfinite
 from typing import Any, Callable, Dict, Optional
 
 from sqlalchemy import text
@@ -561,6 +562,7 @@ class DurableOptionRunStore:
         *,
         errors: dict[str, str] | None = None,
         observed_at: str | None = None,
+        expected_trades: list[dict] | None = None,
     ) -> OptionRunState:
         """Replace the metric snapshot and persist availability for every metric."""
 
@@ -568,6 +570,8 @@ class DurableOptionRunStore:
         session = self._session_factory()
         try:
             run = self._get_run_in_session(session, strategy_run_id, for_update=True)
+            if expected_trades is not None and (run.trades != expected_trades or run.status in TERMINAL_RUN_STATUSES):
+                return run
             metadata = dict(run.metadata or {})
             snapshot = dict(metrics or {})
             metric_errors = dict(errors or {})
@@ -708,6 +712,56 @@ class DurableOptionRunStore:
                 self._update_run_in_session(session, run)
             session.commit()
             return appended, skipped
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    def record_cumulative_trade(
+        self, strategy_run_id: str, trade: dict, *, cumulative_price: float | None,
+    ) -> tuple[OptionRunState, int, int]:
+        """Append the newly filled part of a live plan step under the run lock."""
+        self._require_id(strategy_run_id)
+        session = self._session_factory()
+        try:
+            run = self._get_run_in_session(session, strategy_run_id, for_update=True)
+            prior = [
+                row for row in run.trades
+                if str(row.get("plan_id") or "") == trade["plan_id"]
+                and int(row.get("step_no") or 0) == trade["step_no"]
+            ]
+            filled_total = trade["filled_total"]
+            recorded = sum(int(row.get("quantity") or 0) for row in prior)
+            if filled_total < recorded:
+                return run, recorded, 0
+            increment = max(0, filled_total - recorded)
+            quantity = increment
+            price = None
+            unpriced = [row for row in prior if row.get("price") is None]
+            if cumulative_price is not None and (increment or unpriced):
+                # Account-scoped cumulative VWAP proves the cost of the unknown
+                # remainder, even when its individual prices never arrived.
+                known = [row for row in prior if row.get("price") is not None]
+                priced_quantity = sum(int(row["quantity"]) for row in known)
+                prior_value = sum(float(row["price"]) * int(row["quantity"]) for row in known)
+                residual = filled_total - priced_quantity
+                if residual:
+                    candidate = (cumulative_price * filled_total - prior_value) / residual
+                    if isfinite(candidate) and candidate > 0:
+                        quantity, price = residual, candidate
+                        run.trades = [row for row in run.trades if row not in unpriced]
+            if quantity:
+                run.trades.append({
+                    **trade, "quantity": quantity, **({"price": price} if price is not None else {}),
+                })
+                snapshot = run.metadata.get("protection_metrics") or {}
+                for key in ("combined_premium", "combined_premium_change_pct", "strategy_mtm",
+                            "premium_change_pct", "max_profit_captured_pct"):
+                    snapshot.pop(key, None)
+                self._update_run_in_session(session, run)
+            session.commit()
+            return run, recorded + increment, increment
         except Exception:
             session.rollback()
             raise

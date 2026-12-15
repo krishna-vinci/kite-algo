@@ -599,6 +599,7 @@ async def test_an_owned_run_with_unreadable_state_is_unknown_not_404(
         "reason": "option_run_unreadable",
         "premium": None,
         "mtm": None,
+        "premium_change_pct": None,
     }
     assert body["greeks"]["available"] is False
     assert body["greeks"]["reason"] == "option_run_unreadable"
@@ -716,7 +717,7 @@ async def test_detail_shape_matches_the_contract(session_factory, monkeypatch):
     snapshot = _FakeSnapshot([_run_row()], {"coverage": "known", "reason": ""})
     runs = {
         "opt_run_1": _durable_run(
-            metrics={"combined_premium": 4321.5, "strategy_mtm": -120.25}
+            metrics={"combined_premium": 4321.5, "strategy_mtm": -120.25, "premium_change_pct": -40}
         )
     }
     async with _client(
@@ -779,6 +780,7 @@ async def test_detail_shape_matches_the_contract(session_factory, monkeypatch):
         "reason": "",
         "premium": 4321.5,
         "mtm": -120.25,
+        "premium_change_pct": -40,
     }
 
 
@@ -905,6 +907,41 @@ async def test_premium_and_mtm_are_a_named_absence_without_metrics(
         "reason": "no_reusable_read",
         "premium": None,
         "mtm": None,
+        "premium_change_pct": None,
+    }
+
+
+@pytest.mark.parametrize(("status", "close_price", "flat", "expected_mtm", "reason"), [
+    ("exited", 105, True, -750, ""),
+    ("exited", None, True, None, "option_fill_prices_unavailable"),
+    ("entered", None, True, None, "option_fill_prices_unavailable"),
+    ("exited", None, False, None, "option_exit_fills_incomplete"),
+])
+@pytest.mark.asyncio
+async def test_run_detail_uses_only_priced_fills_when_closed(
+    session_factory, monkeypatch, status, close_price, flat, expected_mtm, reason,
+):
+    snapshot = _FakeSnapshot([_run_row()], {"coverage": "known", "reason": ""})
+    run = _durable_run(metrics={"combined_premium": 22, "strategy_mtm": 2700, "premium_change_pct": 90})
+    run.status = status
+    run.trades[0]["price"] = 100
+    run.trades[1]["price"] = 10
+    if flat:
+        run.trades.extend([
+            {**run.trades[0], "transaction_type": "BUY", "price": close_price},
+            {**run.trades[1], "transaction_type": "SELL", "price": 10},
+        ])
+    async with _client(
+        session_factory, monkeypatch, snapshot=snapshot, run_store=_FakeRunStore({"opt_run_1": run})
+    ) as client:
+        strategy_id = await _create(client)
+        _seed_edges(session_factory, strategy_id)
+        result = await client.get(f"{BASE}/{strategy_id}/option-runs/opt_run_1")
+    assert result.status_code == 200, result.text
+    assert result.json()["pnl"] == {
+        "available": flat and close_price is not None, "reason": reason, "mtm": expected_mtm,
+        "premium": 95 if expected_mtm is not None else None,
+        "premium_change_pct": pytest.approx(-100 * 5 / 90, abs=1e-6) if expected_mtm is not None else None,
     }
 
 

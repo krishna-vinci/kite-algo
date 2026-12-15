@@ -178,6 +178,7 @@ class OptionRunPnlResponse(BaseModel):
     reason: str = "no_reusable_read"
     premium: Optional[float] = None
     mtm: Optional[float] = None
+    premium_change_pct: Optional[float] = None
 
 
 class OptionRunTrailingResponse(BaseModel):

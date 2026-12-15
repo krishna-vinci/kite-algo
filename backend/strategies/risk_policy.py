@@ -592,6 +592,7 @@ def frozen_protection_stop(protection_policy: Any) -> bool:
         "index_ltp",
         "combined_premium",
         "combined_premium_change_pct",
+        "premium_change_pct",
         "strategy_mtm",
         "net_delta",
     }
@@ -603,8 +604,9 @@ def frozen_protection_stop(protection_policy: Any) -> bool:
             continue
         metric = str(rule.get("metric") or "").strip()
         action = str(rule.get("action") or "exit").strip().lower()
-        if str(rule.get("role") or "") == "trailing_stop":
-            # A trailing stop only arms after a profit, so it is no loss guard.
+        role = str(rule.get("role") or "")
+        if role == "trailing_stop" or (role == "profit_target" and "exits" in protection_policy):
+            # Profit-dependent exits are no loss guard.
             continue
         if metric in protected_metrics and action == "exit":
             return True

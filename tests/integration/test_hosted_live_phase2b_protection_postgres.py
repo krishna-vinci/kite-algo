@@ -286,7 +286,7 @@ def _seed_live_run(
     strategy_id = str(strategy.id)
     run_id = f"run-phase2b-{uuid.uuid4().hex[:10]}"
     token_id = f"tok-phase2b-{uuid.uuid4().hex[:8]}"
-    config = {"enabled": True, "mode": "exposure", "version": 1, "operations": protection}
+    config = {"enabled": bool(protection), "mode": "exposure", "version": 1, "operations": protection}
     if structure is not None:
         config["structure"] = structure
     runtime_state = {"backend_protection": config}
@@ -520,6 +520,7 @@ def _ingest_platform_order_fill(
     symbol: str,
     token: int,
     terminal: bool = True,
+    price: float = 100.0,
 ):
     """The ORDINARY ingestion artifact for a platform protection order's fill.
 
@@ -537,7 +538,7 @@ def _ingest_platform_order_fill(
                 " instrument_token, exchange, tradingsymbol, product, transaction_type, "
                 " quantity, price, fill_timestamp, applied_to_position) "
                 "VALUES (:account, :tid, :oid, :token, 'NFO', :symbol, 'NRML', :side, "
-                " :qty, 100.0, NOW(), true)"
+                " :qty, :price, NOW(), true)"
             ),
             {
                 "account": ACCOUNT,
@@ -547,6 +548,7 @@ def _ingest_platform_order_fill(
                 "symbol": symbol,
                 "side": side,
                 "qty": int(quantity),
+                "price": price,
             },
         )
         session.execute(
@@ -595,6 +597,7 @@ def _seed_option_run(
     legs: list[dict] | None = None,
     quantity: int = 75,
     status: str = "entered",
+    protection: dict | None = None,
 ):
     """The durable option run bound to the worker run, with its OWN entry fills.
 
@@ -630,6 +633,7 @@ def _seed_option_run(
             strategy_name="phase2b-structure",
             product="NRML",
             legs=[{"lot_size": 5, **leg} for leg in legs],
+            protection=protection,
             metadata={
                 "worker_run_id": worker_run_id,
                 "strategy_id": strategy_id,
@@ -646,6 +650,7 @@ def _seed_option_run(
                 "leg_id": str(leg["leg_id"]),
                 "transaction_type": str(leg["transaction_type"]),
                 "quantity": int(leg["quantity"]),
+                **({"price": leg["entry_fill"]} if "entry_fill" in leg else {}),
             }
             for leg in legs
         ],
@@ -2027,7 +2032,7 @@ def _owner_row(factory, option_run_id: str) -> dict:
         )
 
 
-def _claim_owner(factory, option_run, worker_run_id: str) -> None:
+def _claim_owner(factory, option_run, worker_run_id: str, resolved_plan=None) -> None:
     """The S1 entry hook's write, made directly: one ACTIVE owner row at epoch 1."""
     from backend.options.protection.ownership import (
         OptionProtectionOwnerStore,
@@ -2035,7 +2040,7 @@ def _claim_owner(factory, option_run, worker_run_id: str) -> None:
         option_protection_policy_version,
     )
 
-    policy = option_protection_policy_snapshot({})
+    policy = option_protection_policy_snapshot(resolved_plan)
     OptionProtectionOwnerStore(session_factory=factory).claim(
         option_run, worker_run_id, policy, option_protection_policy_version(policy)
     )
@@ -2446,3 +2451,163 @@ def test_an_unreadable_owner_table_refuses_rather_than_falling_back():
     assert run is None
     assert resolution["reason"] == OWNER_UNREADABLE
     assert resolution["worker_run_id"] == "run-some-worker-run"
+
+
+@pytest.mark.parametrize(("case", "structure", "entry", "leg_marks", "spots", "expected_rule"), [
+    ("lower", "iron_condor", (80, 60, 20, 20), (80, 80), (90.01, 90), "neutral-lower-emergency"),
+    ("upper", "iron_condor", (80, 60, 20, 20), (80, 80), (109.99, 110), "neutral-upper-emergency"),
+    ("neutral-target", "iron_condor", (80, 60, 20, 20), (30.01, 30), (100, 100), "premium_target"),
+    ("neutral-trailing", "iron_condor", (80, 60, 20, 20), (50, 64.99, 65), (100, 100, 100), "trailing_stop"),
+    ("debit-stop", "bull_call_spread", (8, 4), (6.41, 6.4), (100, 100), "premium_stop"),
+    ("debit-target", "bull_call_spread", (8, 4), (10.99, 11), (100, 100), "premium_target"),
+    ("long-vol-trailing", "long_straddle", (60, 40), (90, 75.01, 75), (100, 100, 100), "trailing_stop"),
+    ("time", "iron_condor", (80, 60, 20, 20), (None,), (None,), "time_exit"),
+    ("rupee-cap", "iron_condor", (80, 60, 20, 20), (81.99, 82), (100, 100), "max_loss_inr"),
+])
+def test_exitsv2_frozen_preview_triggers_live_staged_exit(
+    pg, monkeypatch, case, structure, entry, leg_marks, spots, expected_rule,
+):
+    from backend.api.routers.strategy_option_runs import _pnl
+    from backend.api.services import protection_runtime
+    from backend.options.execution.durable_store import DurableOptionRunStore
+    from backend.options.market.service import OptionsMarketService
+    from backend.options.strategy.ready_made import ReadyMadeRequest, build_ready_made
+    from tests.support.ready_made_chain import ReadyMadeChain
+
+    factory = pg["factory"]
+    monkeypatch.setattr(protection_runtime, "alert_owner_nowait", lambda **_kwargs: None)
+    chain = ReadyMadeChain()
+    clock = _MoveableClock(datetime(2026, 12, 15, 9, 0, tzinfo=timezone.utc))
+    params = {"structure": structure, "exits": {"time_exit": None}}
+    if structure == "iron_condor":
+        params["wing_width"] = 1
+    if case == "time":
+        params["exits"] = {}
+    if case == "rupee-cap":
+        params["exits"]["max_loss_inr"] = 20
+    preview = build_ready_made(OptionsMarketService(chain), ReadyMadeRequest.model_validate(params), now=chain.now)
+    frozen = {
+        "structure_digest": "exit-v2-preview",
+        "underlying": "NIFTY",
+        "protection_policy": preview["payload"]["protection_policy"],
+    }
+    book = []
+    legs = []
+    for index, (leg, price) in enumerate(zip(preview["legs"], entry, strict=True)):
+        token = chain.symbols[leg["symbol"]][0]
+        book.append({
+            "symbol": leg["symbol"], "token": token, "product": "NRML",
+            "net_quantity": leg["quantity"] if leg["side"] == "BUY" else -leg["quantity"],
+        })
+        legs.append({
+            "leg_id": f"leg-{index}", "tradingsymbol": leg["symbol"], "transaction_type": leg["side"],
+            "quantity": leg["quantity"], "instrument_token": token, "entry_fill": price,
+            "strike": leg["strike"], "option_type": leg["option_type"], "expiry_key": preview["expiry"],
+        })
+
+    seeded = _seed_live_run(factory, legs=book, protection={})
+    option_run = _seed_option_run(
+        factory, worker_run_id=seeded["run_id"], strategy_id=seeded["strategy_id"],
+        legs=legs, protection=frozen,
+    )
+    _claim_owner(factory, option_run, seeded["run_id"], frozen)
+    _set_worker_run_status(factory, seeded["run_id"], "closed")
+    broker = _FakeBrokerBoundary()
+    runtime, _request = _runtime(factory, broker, pnl_legs=[], now_fn=clock)
+    store = DurableOptionRunStore(session_factory=factory)
+
+    def evaluate():
+        result = asyncio.run(runtime.evaluate_once())
+        assert result["errors"] == 0, _protection_state(pg, seeded["run_id"])
+        return result
+
+    assert store.get_run(option_run.strategy_run_id).protection["protection_policy"]["exits"] == preview["exits"]
+
+    tick_prices = {}
+    async def tick(token):
+        if token in tick_prices:
+            return {"last_price": tick_prices[token], "received_at": clock.now}
+
+    async def index_token(*_args):
+        return 1
+
+    runtime.index_tick_loader = runtime.option_tick_loader = tick
+    runtime.index_token_resolver = index_token
+    fill_prices = {leg["tradingsymbol"]: price for leg, price in zip(legs, entry, strict=True)}
+    if case == "time":
+        from backend.app import database
+        from backend.broker_api.market.exchange_calendar import CSV_SCHEMA_VERSION, import_calendar_csv
+        from backend.strategies.market_session import _CALENDAR_DAYS
+
+        monkeypatch.setattr(database, "get_db_connection", pg["engine"].raw_connection)
+        _CALENDAR_DAYS.clear()
+        conn = pg["engine"].raw_connection()
+        try:
+            import_calendar_csv(
+                conn,
+                "session_date,session_type,opens_at,closes_at,verified\n"
+                "2026-12-14,HOLIDAY,,,true\n"
+                "2026-12-15,REGULAR,09:15,15:30,true\n",
+                exchange="NSE", segment="CM", apply=True, parser_version=CSV_SCHEMA_VERSION,
+                source_reference="test fixture", official_source_document_sha256="1" * 64,
+                actor="test", reason="verify option time exit",
+            )
+        finally:
+            conn.close()
+        for day, hour, minute in ((14, 9, 46), (15, 9, 44)):
+            clock.now = clock.now.replace(day=day, hour=hour, minute=minute)
+            result = evaluate()
+            assert result == {"evaluated": 1, "triggered": 0, "errors": 0}
+        clock.now = clock.now.replace(minute=45)
+        option_run.status = "entering"
+        store.save_run(option_run)
+        assert evaluate() == {"evaluated": 1, "triggered": 0, "errors": 0}
+        option_run.status = "entered"
+        store.save_run(option_run)
+        result = evaluate()
+        _CALENDAR_DAYS.clear()
+    else:
+        for index, (mark, spot) in enumerate(zip(leg_marks, spots, strict=True)):
+            prices = (mark, *entry[1:])
+            tick_prices = {1: spot, **{leg["instrument_token"]: price for leg, price in zip(legs, prices, strict=True)}}
+            fill_prices = {leg["tradingsymbol"]: price for leg, price in zip(legs, prices, strict=True)}
+            result = evaluate()
+            if index < len(leg_marks) - 1:
+                assert result == {"evaluated": 1, "triggered": 0, "errors": 0}, result
+                assert not broker.placed
+                clock.advance(10)
+    assert result == {"evaluated": 1, "triggered": 1, "errors": 0}
+    state = _protection_state(pg, seeded["run_id"])
+    assert state["triggered_rule"] == f"option:{expected_rule}", state
+    if any(leg["transaction_type"] == "SELL" for leg in legs):
+        assert _placed_orders(broker) and all(side == "BUY" for _, side, _ in _placed_orders(broker))
+
+    # Real account-scoped reconciliation folds the prices into the durable run
+    # and releases the long legs only once the short fills have been ingested.
+    reported = set()
+    legs_by_symbol = {leg["tradingsymbol"]: leg for leg in legs}
+    for _ in range(2):
+        for order, (symbol, side, quantity) in zip(broker.placed, _placed_orders(broker), strict=True):
+            order_id = order["order_id"]
+            if order_id in reported:
+                continue
+            _ingest_platform_order_fill(
+                factory, order_id=order_id, trade_id=f"{order_id}-filled", quantity=quantity,
+                side=side, symbol=symbol, token=legs_by_symbol[symbol]["instrument_token"],
+                price=fill_prices[symbol],
+            )
+            reported.add(order_id)
+        clock.advance(180)
+        evaluate()
+    assert len(reported) == len(legs) == len(broker.placed)
+    closed = store.get_run(option_run.strategy_run_id)
+    assert closed.status == "exited"
+    owner = _owner_row(factory, option_run.strategy_run_id)
+    assert (owner["state"], owner["action_state"], owner["stage_digest"]) == ("released", "none", None)
+    assert {trade["tradingsymbol"]: trade["price"] for trade in closed.trades if trade.get("stage_fill_id")} == fill_prices
+    expected_mtm = sum(
+        leg["quantity"] * (fill_prices[leg["tradingsymbol"]] - leg["entry_fill"])
+        * (1 if leg["transaction_type"] == "BUY" else -1)
+        for leg in legs
+    )
+    assert _pnl(closed).mtm == pytest.approx(expected_mtm)

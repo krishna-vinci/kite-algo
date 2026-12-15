@@ -391,3 +391,62 @@ def test_a_later_ingested_fill_is_recovered_from_an_uncertain_claim(pg):
     assert errors == {}
     assert metrics["strategy_mtm"] == pytest.approx(65 * (110 - 68 + 63) - (40 * 100 + 25 * 104))
     assert metrics["combined_premium"] == -42.0
+
+
+@pytest.mark.parametrize("priced_partial", [False, True])
+def test_partial_hosted_exit_keeps_each_fills_price_when_final_vwap_arrives(pg, priced_partial):
+    from backend.options.execution.durable_store import DurableOptionRunStore
+    from backend.options.execution.models import OptionRunCreateRequest
+    from backend.strategies.live_lane_ledger import LiveLaneLedger
+
+    factory = pg["factory"]
+    store = DurableOptionRunStore(session_factory=factory)
+    symbol = "NIFTY26OCT25000CE"
+    run = store.create_run(OptionRunCreateRequest(
+        strategy_name="priced-partial-exit", product="NRML",
+        legs=[{"leg_id": "short", "tradingsymbol": symbol, "transaction_type": "SELL", "quantity": 50}],
+    ))
+    run = store.record_trades(run.strategy_run_id, [
+        {"leg_id": "short", "transaction_type": "SELL", "quantity": 50, "price": 100},
+    ])
+    run.status = "exiting"
+    store.save_run(run)
+    store.update_protection_metrics(run.strategy_run_id, {"strategy_mtm": 100})
+    spec = SimpleNamespace(
+        step_no=1, side="BUY", product="NRML", tradingsymbol=symbol,
+        detail={"option": {
+            "option_run_id": run.strategy_run_id, "run_leg_id": "short", "phase": "exit", "broker_token": 101,
+        }},
+    )
+    plan_id = str(uuid.uuid4())
+    parent = {"plan_id": plan_id, "lane": "option_structure", "step_spec": [spec]}
+    sequence = SimpleNamespace(get_execution=lambda _plan_id: parent)
+    ledger = LiveLaneLedger(session_factory=factory, option_runs=store, sequence=sequence)
+    first = {"tradingsymbol": symbol, "transaction_type": "BUY", "product": "NRML",
+             "instrument_token": 101, "quantity": 20, "price": 110}
+    second = {**first, "quantity": 30, "price": 125}
+
+    ledger.record_partial_option_exit(
+        parent=parent, step_no=1, filled_total=20, fill_rows=[{**first, "product": "MIS"}],
+    )
+    assert store.get_run(run.strategy_run_id).trades == run.trades
+    for _ in range(2):
+        ledger.record_partial_option_exit(
+            parent=parent, step_no=1, filled_total=20,
+            fill_rows=[first] if priced_partial else [{**first, "price": None}],
+        )
+    partial = store.get_run(run.strategy_run_id)
+    assert partial.status == "exiting"
+    assert [(trade["quantity"], trade.get("price")) for trade in partial.trades[1:]] == [
+        (20, 110 if priced_partial else None),
+    ]
+    store.update_protection_metrics(run.strategy_run_id, {"strategy_mtm": 100}, expected_trades=run.trades)
+    assert "strategy_mtm" not in store.get_run(run.strategy_run_id).metadata["protection_metrics"]
+    price = ledger.option_fill_price(parent=parent, step_no=1, filled_total=50, fill_rows=[first, second])
+    for _ in range(2):
+        ledger.record_confirmed_fill(plan_id=plan_id, step_no=1, filled_total=50, price=price)
+    ledger.record_partial_option_exit(parent=parent, step_no=1, filled_total=20, fill_rows=[first])
+    final = store.get_run(run.strategy_run_id)
+    assert final.status == "exited"
+    expected = [(20, 110), (30, 125)] if priced_partial else [(50, 119)]
+    assert [(trade["quantity"], trade["price"]) for trade in final.trades[1:]] == expected

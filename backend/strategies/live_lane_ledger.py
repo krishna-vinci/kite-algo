@@ -223,7 +223,11 @@ class LiveLaneLedger:
         spec = self._spec_for(parent, step_no)
         if spec is None:
             return None
+        quantity, price = self._option_fill_evidence(spec, fill_rows)
+        return price if quantity == filled_total else None
 
+    @staticmethod
+    def _option_fill_evidence(spec: Any, fill_rows: Sequence[Mapping[str, Any]]) -> tuple[int, float | None]:
         from backend.options.protection.staged_exit import StagedStructureExit
 
         option = _as_dict((spec.detail or {}).get("option"))
@@ -235,8 +239,9 @@ class LiveLaneLedger:
         }
         identity_fields = ("tradingsymbol", "transaction_type", "product")
         if not all(leg[key] for key in identity_fields):
-            return None
+            return 0, None
         quantity = 0
+        priced_quantity = 0
         value = 0.0
         for row in fill_rows:
             if not all(row.get(key) for key in identity_fields):
@@ -245,17 +250,36 @@ class LiveLaneLedger:
                 continue
             try:
                 size = int(row["quantity"])
+            except (TypeError, ValueError, KeyError):
+                continue
+            if size <= 0:
+                continue
+            quantity += size
+            try:
                 price = float(row["price"])
             except (TypeError, ValueError, KeyError):
                 continue
-            if size > 0 and isfinite(price) and price > 0:
-                quantity += size
+            if isfinite(price) and price > 0:
+                priced_quantity += size
                 value += size * price
-        # An incomplete price sample would give the confirmed quantity the wrong basis.
-        return value / quantity if quantity > 0 and quantity == filled_total else None
+        return quantity, value / quantity if quantity > 0 and priced_quantity == quantity else None
+
+    def record_partial_option_exit(
+        self, *, parent: Mapping[str, Any], step_no: int, filled_total: int,
+        fill_rows: Sequence[Mapping[str, Any]],
+    ) -> None:
+        if parent.get("lane") != "option_structure":
+            return
+        spec = self._spec_for(parent, step_no)
+        if spec is None or _as_dict((spec.detail or {}).get("option")).get("phase") != "exit":
+            return
+        quantity, price = self._option_fill_evidence(spec, fill_rows)
+        if quantity == filled_total and quantity > 0:
+            self._record_option_trade(parent=parent, spec=spec, filled_total=filled_total, price=price, partial=True)
 
     def _record_option_trade(
-        self, *, parent: Mapping[str, Any], spec: Any, filled_total: int, price: Optional[float] = None
+        self, *, parent: Mapping[str, Any], spec: Any, filled_total: int, price: Optional[float] = None,
+        partial: bool = False,
     ) -> Optional[Dict[str, Any]]:
         detail = dict(getattr(spec, "detail", {}) or {})
         option = _as_dict(detail.get("option"))
@@ -272,47 +296,31 @@ class LiveLaneLedger:
             )
         plan_id = str(parent.get("plan_id") or "")
         step_no = int(getattr(spec, "step_no", 0) or 0)
-        store = self._runs()
-        run = store.get_run(run_id)
-        dedupe_key = f"{plan_id}:{step_no}:cumulative:{int(filled_total)}"
-        recorded = sum(
-            int(trade.get("quantity") or 0)
-            for trade in (getattr(run, "trades", []) or [])
-            if str((trade or {}).get("plan_id") or "") == plan_id
-            and int((trade or {}).get("step_no") or 0) == step_no
+        run, recorded, increment = self._runs().record_cumulative_trade(
+            run_id,
+            {
+                "leg_id": leg_id,
+                "tradingsymbol": str(getattr(spec, "tradingsymbol", "") or ""),
+                "transaction_type": str(getattr(spec, "side", "") or "").upper(),
+                "plan_id": plan_id,
+                "step_no": step_no,
+                "filled_total": int(filled_total),
+                "dedupe_key": f"{plan_id}:{step_no}:cumulative:{int(filled_total)}",
+                "source": "hosted_live_ingestion",
+                "recorded_at": self._clock().isoformat(),
+            },
+            cumulative_price=price,
         )
-        increment = int(filled_total) - recorded
-        if increment > 0:
-            appended, _skipped = store.record_trades_once(
-                run_id,
-                [
-                    {
-                        "leg_id": leg_id,
-                        "tradingsymbol": str(getattr(spec, "tradingsymbol", "") or ""),
-                        "transaction_type": str(getattr(spec, "side", "") or "").upper(),
-                        "quantity": int(increment),
-                        "plan_id": plan_id,
-                        "step_no": step_no,
-                        "filled_total": int(filled_total),
-                        "dedupe_key": dedupe_key,
-                        "source": "hosted_live_ingestion",
-                        "recorded_at": self._clock().isoformat(),
-                        **({"price": price} if price is not None else {}),
-                    }
-                ],
-                dedupe_key="dedupe_key",
-            )
-            run = store.get_run(run_id)
-            if not appended:
-                increment = 0
-        status = self._advance_option_run(run)
-        status = self._advance_option_adjust(parent, run, status=status)
+        status = run.status
+        if not partial:
+            status = self._advance_option_run(run)
+            status = self._advance_option_adjust(parent, run, status=status)
         return {
             "lane": "option_structure",
             "option_run_id": run_id,
             "run_leg_id": leg_id,
-            "recorded_quantity": int(recorded + max(increment, 0)),
-            "increment": int(max(increment, 0)),
+            "recorded_quantity": recorded,
+            "increment": increment,
             "option_run_status": status,
             "idempotent": increment <= 0,
         }
@@ -471,6 +479,23 @@ class LiveLaneLedger:
         are the ones the trades PROVE: every entry leg at its intended quantity,
         or every leg flat at the end of an exit.
         """
+        status = run.status
+        if status not in ENTRY_IN_FLIGHT_STATUSES and status not in EXIT_IN_FLIGHT_STATUSES:
+            return status
+        store = self._runs()
+        with self.session_factory() as db:
+            current = store.get_run_in_session(db, run.strategy_run_id, for_update=True)
+            if current.status != status:
+                return status
+            status = self._advance_locked_option_run(current, db)
+            db.commit()
+        if current.status in ENTRY_IN_FLIGHT_STATUSES and status == "entered":
+            from backend.options.protection.backup_stop import place_backup_stops
+
+            place_backup_stops(store.get_run(run.strategy_run_id), session_factory=self.session_factory)
+        return status
+
+    def _advance_locked_option_run(self, run: Any, db: Any) -> str:
         from backend.options.execution.lifecycle import mark_closed, mark_entered
 
         status = str(getattr(run, "status", "") or "")
@@ -506,10 +531,7 @@ class LiveLaneLedger:
                     # The state machine does not allow this transition from here;
                     # the trades are recorded and the status stays as it was.
                     return status
-                if store.save_run_if_status(next_run, allowed_from=(status,)):
-                    from backend.options.protection.backup_stop import place_backup_stops
-
-                    place_backup_stops(next_run, session_factory=self.session_factory)
+                if store.save_run_if_status(next_run, allowed_from=(status,), db=db):
                     return str(next_run.status)
             return status
         if status in EXIT_IN_FLIGHT_STATUSES:
@@ -518,13 +540,13 @@ class LiveLaneLedger:
             if (getattr(run, "metadata", None) or {}).get(EXIT_MARKER):
                 # Entry-abort recovery also verifies that no entry order remains open.
                 return status
-            if all(open_by_leg.get(str((leg or {}).get("leg_id") or ""), 0) == 0 for leg in legs):
+            if not any(open_by_leg.values()):
                 store = self._runs()
                 try:
                     next_run = mark_closed(run)
                 except ValueError:
                     return status
-                if store.save_run_if_status(next_run, allowed_from=(status,)):
+                if store.save_run_if_status(next_run, allowed_from=(status,), db=db):
                     return str(next_run.status)
             return status
         return status

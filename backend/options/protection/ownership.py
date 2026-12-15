@@ -741,7 +741,7 @@ class OptionProtectionOwnerStore:
         return self._view(dict(row or {"option_run_id": option_run_id}))
 
     def release(self, option_run_id: str, db: Any = None) -> Optional[dict[str, Any]]:
-        """Release an owner row for a TERMINAL run. Idempotent.
+        """Release an owner row and clear its active action for a TERMINAL run.
 
         A non-terminal run refuses by name: an operator "stop evaluator" leaves
         the row ``active``, because risk-reducing authority has to survive a
@@ -799,6 +799,8 @@ class OptionProtectionOwnerStore:
                         state = 'released',
                         owner_run_id = NULL,
                         owner_epoch = owner_epoch + 1,
+                        action_state = 'none',
+                        stage_digest = NULL,
                         released_at = {self._now_expression(session)},
                         updated_at = {self._now_expression(session)}
                     WHERE option_run_id = :option_run_id

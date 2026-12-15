@@ -810,14 +810,30 @@ def _greeks(
     )
 
 
-def _pnl(run: Any) -> OptionRunPnlResponse:
+def _pnl(run: Any, session_factory=None) -> OptionRunPnlResponse:
     """Premium / MTM from the run's own protection metrics, or a named absence."""
     if run is None:
         return OptionRunPnlResponse(available=False, reason=OPTION_RUN_UNREADABLE)
-    from backend.options.protection.metrics import derive_protection_metrics
+    from backend.options.protection.live_metrics import open_option_positions
+    from backend.options.protection.metrics import derive_protection_metrics, option_pnl_metrics
 
     try:
-        metrics = derive_protection_metrics(run)
+        has_open_legs = bool(run.trades and open_option_positions(run))
+        realized = run.status in {"exited", "settled"} or bool(run.trades and not has_open_legs)
+        if realized:
+            if not run.trades or has_open_legs:
+                return OptionRunPnlResponse(available=False, reason="option_exit_fills_incomplete")
+            if session_factory is not None and run.metadata.get("execution_environment") == "paper":
+                from backend.options.protection.paper_exit import price_paper_option_trades
+
+                run = price_paper_option_trades(session_factory, run, account_id=str(run.metadata.get("account_id") or ""))
+            metrics, errors = option_pnl_metrics(run, [], {}, require_fill_prices=True)
+            if not metrics:
+                reason = "option_fill_prices_unavailable" if "fill prices" in errors.get("strategy_mtm", "") else "option_exit_fills_incomplete"
+                return OptionRunPnlResponse(available=False, reason=reason)
+        else:
+            metrics = derive_protection_metrics(run)
+            errors = run.metadata.get("protection_metric_errors") or {}
     except Exception:  # noqa: BLE001 - an unreadable metric snapshot is not a value
         logger.exception(
             "option_run_metrics_read_failed",
@@ -826,14 +842,17 @@ def _pnl(run: Any) -> OptionRunPnlResponse:
         return OptionRunPnlResponse(available=False, reason=OPTION_RUN_UNREADABLE)
     premium = _as_float(metrics.get("combined_premium"))
     mtm = _as_float(metrics.get("strategy_mtm"))
+    change = _as_float(metrics.get("premium_change_pct"))
+    if change is None and not realized and "premium_change_pct" not in errors:
+        legacy_change = _as_float(metrics.get("combined_premium_change_pct"))
+        change = -legacy_change if legacy_change is not None else None
+    values = {"premium": premium, "mtm": mtm, "premium_change_pct": change}
     if premium is None or mtm is None:
         # The run carries no recorded premium/MTM snapshot: report the absence by
         # name, keeping whichever single side WAS recorded rather than rounding
         # it to zero.
-        return OptionRunPnlResponse(
-            available=False, reason=NO_REUSABLE_READ, premium=premium, mtm=mtm
-        )
-    return OptionRunPnlResponse(available=True, reason="", premium=premium, mtm=mtm)
+        return OptionRunPnlResponse(available=False, reason=NO_REUSABLE_READ, **values)
+    return OptionRunPnlResponse(available=True, reason="", **values)
 
 
 def _trailing(run: Any, owner: Dict[str, Any]) -> Optional[OptionRunTrailingResponse]:
@@ -959,6 +978,6 @@ async def get_option_run(
         frozen=_frozen(row, reads.plans(row)),
         refusals=_refusals(session_factory, strategy_id=str(strategy_id)),
         greeks=_greeks(row, run_out.legs, request),
-        pnl=_pnl(durable_run),
+        pnl=_pnl(durable_run, session_factory),
         trailing=_trailing(durable_run, reads.owner_row(str(option_run_id))),
     )

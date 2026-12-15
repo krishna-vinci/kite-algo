@@ -117,7 +117,7 @@ def _trailing_hit(rule: Any, value: Any, state: Mapping[str, Any]) -> bool:
     current = _number(value)
     if best is None or trail_by is None or current is None:
         return False
-    return current <= best - trail_by
+    return current <= round(best - trail_by, 6)
 
 
 def _number(value: Any) -> Optional[float]:

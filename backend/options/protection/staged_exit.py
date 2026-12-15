@@ -1231,8 +1231,8 @@ class StagedStructureExit:
         flat = no_working_orders and (not any(broker_net.values()) or (self.run_is_flat(run) and no_broker_shorts))
         return sendable, detail, caps, flat
 
-    def _record_broker_observation(self, run, *, caps, flat):
-        """Persist broker evidence under the run lock without creating fill rows."""
+    def _record_exit_observation(self, run, *, caps, flat_evidence):
+        """Persist the close or sizing evidence under the run lock."""
         from backend.options.execution.lifecycle import mark_closed, mark_exiting, mark_exit_previewed
 
         run_id = str(run.strategy_run_id)
@@ -1247,12 +1247,12 @@ class StagedStructureExit:
                     "source": "hosted_option_protection", "recorded_at": self._clock().isoformat(),
                 })
             status = current.status
-            if flat:
+            if flat_evidence:
                 if status not in ("entered", "cleanup_required"):
                     return False
                 current = mark_closed(mark_exiting(mark_exit_previewed(current)))
                 current.completed_legs = []
-                current.metadata["protection_exit_evidence"] = "broker_positions_flat"
+                current.metadata["protection_exit_evidence"] = flat_evidence
             if not self._runs().save_run_if_status(current, allowed_from=(status,), db=db):
                 return False
             db.commit()
@@ -1481,9 +1481,16 @@ class StagedStructureExit:
                 orders = retry
 
         if not orders:
-            broker_only_flat = self._load_broker_positions is not None and flat and not self.run_is_flat(run)
-            if broker_only_flat or first_cap:
-                if not self._record_broker_observation(run, caps=caps if first_cap else [], flat=broker_only_flat):
+            flat_evidence = None
+            if self._load_broker_positions is not None and flat:
+                if not self.run_is_flat(run):
+                    flat_evidence = "broker_positions_flat"
+                elif run.status in ("entered", "cleanup_required") and any(
+                    trade.get("stage_fill_id") for trade in run.trades
+                ):
+                    flat_evidence = "confirmed_exit_fills"
+            if flat_evidence or first_cap:
+                if not self._record_exit_observation(run, caps=caps if first_cap else [], flat_evidence=flat_evidence):
                     return {
                         "submitted": False, "complete": False, "reason": "option_run_state_changed",
                         "option_run_id": str(run.strategy_run_id), "orders": [],

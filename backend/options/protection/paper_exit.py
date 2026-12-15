@@ -15,7 +15,7 @@ def price_paper_option_trades(session_factory, run, *, account_id):
     """Read the actual VWAP of paper plan fills recorded without a price."""
     unpriced = [
         trade for trade in run.trades
-        if trade.get("phase") in {"entry", "adjust"} and not trade.get("price") and trade.get("order_id")
+        if trade.get("phase") in {"entry", "adjust", "exit"} and not trade.get("price") and trade.get("order_id")
     ]
     if not unpriced:
         return run

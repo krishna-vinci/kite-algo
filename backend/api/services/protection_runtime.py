@@ -27,9 +27,11 @@ from backend.options.protection.runtime import (
     normalize_protection_config as normalize_option_protection_config,
     option_exit_precedence,
     option_run_generation,
+    trailing_eligible,
 )
 from backend.platform.owner_alerts import alert_owner_nowait
 from backend.strategies.execution_snapshot import FINISHED_OPTION_RUN_STATES
+from backend.strategies.market_session import IST, verified_session_window
 
 
 def _utcnow() -> datetime:
@@ -802,6 +804,7 @@ class WorkerProtectionRuntime:
         if option_run.status in FINISHED_OPTION_RUN_STATES:
             # A closed structure has nothing left to protect or measure.
             return False
+        observed_trades = option_run.trades
         is_paper = str(run.get("execution_mode") or "").lower() == "paper"
         if is_paper and option_run.metadata.get("execution_environment") == "paper":
             from backend.options.protection.paper_exit import price_paper_option_trades
@@ -821,6 +824,21 @@ class WorkerProtectionRuntime:
             option_greeks_loader=self.option_greeks_loader,
             now=now,
         )
+        rule_metrics = {rule["metric"] for rule in protection["rules"]}
+        if "max_profit_captured_pct" in rule_metrics and "max_profit_captured_pct" not in metrics:
+            metric_errors.setdefault(
+                "max_profit_captured_pct",
+                metric_errors.get("premium_change_pct") or "maximum profit is unavailable from the filled debit spread",
+            )
+        if trailing_eligible(option_run) and "nse_minutes" in rule_metrics:
+            local = now.astimezone(IST)
+            try:
+                session = await asyncio.to_thread(verified_session_window, "NSE", local.date())
+            except Exception:  # Unverified calendar evidence cannot authorize a timed exit.
+                metric_errors["nse_minutes"] = "NSE trading day could not be verified"
+            else:
+                if session is not None:
+                    metrics["nse_minutes"] = local.hour * 60 + local.minute
         verdict = evaluate_option_protection_state(
             run=option_run,
             protection=protection,
@@ -855,19 +873,25 @@ class WorkerProtectionRuntime:
         if metric_persist_due or bool(
             has_open_quantity and verdict.get("triggered")
         ):
-            await asyncio.to_thread(
+            observed = await asyncio.to_thread(
                 self._option_run_store().update_protection_metrics,
                 str(option_run.strategy_run_id),
                 metrics,
                 errors=metric_errors,
                 observed_at=now.isoformat(),
+                expected_trades=observed_trades,
             )
+            if observed.trades != observed_trades or observed.status in FINISHED_OPTION_RUN_STATES:
+                return False
             self._last_metric_persist[key] = now
         await self._record_option_metric_availability(
             run,
             runtime_state,
             state,
-            metric_errors,
+            {
+                key: reason for key, reason in metric_errors.items()
+                if key in rule_metrics or key not in {"premium_change_pct", "max_profit_captured_pct"}
+            },
             now=now,
         )
         paper_exit = option_run.metadata.get("paper_protection_exit") if is_paper else None

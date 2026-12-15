@@ -27,6 +27,8 @@ def normalize_protection_config(protection: Any) -> dict[str, Any]:
         return {"rules": [], "precedence": []}
     if not isinstance(protection, dict):
         raise ValueError("Protection config must be an object")
+    if "rules" not in protection and isinstance(protection.get("protection_policy"), dict):
+        protection = protection["protection_policy"]
 
     raw_rules = protection.get("rules")
     if raw_rules is None:
@@ -56,6 +58,8 @@ def normalize_protection_config(protection: Any) -> dict[str, Any]:
             raise ValueError(f"Protection rule at index {index} has invalid threshold") from exc
         if not isfinite(threshold):
             raise ValueError(f"Protection rule at index {index} has invalid threshold")
+        if metric == "nse_minutes" and (operator != "gte" or not threshold.is_integer() or not 0 <= threshold < 1440):
+            raise ValueError(f"Time exit at index {index} needs an IST minute of day")
         action = raw.get("action") or "exit"
         if action != "exit":
             raise ValueError(f"Unsupported option protection action: {action}")
@@ -98,8 +102,8 @@ def trailing_eligible(run: OptionRunState) -> bool:
 
 
 def _normalize_trailing(raw: dict[str, Any], metric: str, index: int) -> dict[str, Any]:
-    if metric != "strategy_mtm":
-        raise ValueError(f"Trailing stop at index {index} must use strategy_mtm")
+    if metric not in {"strategy_mtm", "premium_change_pct"}:
+        raise ValueError(f"Trailing stop at index {index} must use strategy_mtm or premium_change_pct")
     values: dict[str, float] = {}
     for name in ("activate_at", "trail_by"):
         try:
@@ -134,6 +138,8 @@ def evaluate_option_protection_state(
         stored = (run.metadata or {}).get("trailing_stops") if isinstance(run.metadata, dict) else None
         previous_trailing = stored if isinstance(stored, dict) else {}
     live_observation = metric_snapshot is not None and trailing_eligible(run)
+    if not live_observation:
+        metrics.pop("nse_minutes", None)
     trailing_rules = [rule for rule in rules if rule["role"] == "trailing_stop"]
     generation = option_run_generation(run) if trailing_rules and live_observation else None
     next_trailing = (
@@ -151,7 +157,9 @@ def evaluate_option_protection_state(
         "trailing_state": next_trailing,
         "trailing_updates": active_trailing,
         "trailing_changed": next_trailing != previous_trailing,
-        "trailing_observed": generation is not None and metrics.get("strategy_mtm") is not None,
+        "trailing_observed": generation is not None and any(
+            metrics.get(rule["metric"]) is not None for rule in trailing_rules
+        ),
     }
     unavailable_metrics = _unavailable_rule_metrics(
         run, rules

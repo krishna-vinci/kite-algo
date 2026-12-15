@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 import time
 from concurrent.futures import Future
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time as wall_time, timezone
 from threading import Lock
 from typing import Any, Callable, Literal, Optional, get_args
 
@@ -21,7 +21,9 @@ from backend.options.market.freshness import (
 )
 from backend.options.market.greeks import aggregate_run_greeks, build_greeks_view
 from backend.options.market.service import OptionsMarketService
+from backend.options.protection.metrics import premium_change_pct
 from backend.options.protection.runtime import OPTION_EXIT_PRECEDENCE
+from backend.strategies.market_session import IST
 from backend.strategies.risk_policy import (
     classify_structure_family, uncovered_ready_made_shorts, worst_case_loss_inr,
 )
@@ -31,7 +33,7 @@ from .models import MetricKind, NormalizedRule, RuleRole, SelectedOptionLeg, Str
 
 Structure = Literal[
     "long_straddle", "short_straddle", "long_strangle", "short_strangle",
-    "iron_condor", "bull_call_spread", "bear_put_spread", "buy_call", "buy_put",
+    "iron_condor", "iron_fly", "bull_call_spread", "bear_put_spread", "buy_call", "buy_put",
 ]
 READY_MADE_STRUCTURES = get_args(Structure)
 GREEKS = ("delta", "gamma", "theta", "vega")
@@ -57,17 +59,30 @@ class TrailingRequest(BaseModel):
     trail_by_inr: float = Field(gt=0)
 
 
-class ExitsRequest(BaseModel):
+class TrailingPctRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    activate_pct: float = Field(gt=0)
+    giveback_pct: float = Field(gt=0)
+
+
+class StrategyExits(BaseModel):
     """Owner exit choices. A field sent as null switches that rule off."""
 
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     index_lower: float | None = Field(default=None, gt=0)
     index_upper: float | None = Field(default=None, gt=0)
-    premium_stop_pts: float | None = Field(default=None, gt=0)
     premium_stop_pct: float | None = Field(default=None, gt=0)
-    premium_target_pts: float | None = Field(default=None, gt=0)
     premium_target_pct: float | None = Field(default=None, gt=0)
+    trailing_pct: TrailingPctRequest | None = None
+    time_exit: str | None = Field(default=None, pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
+    max_loss_inr: float | None = Field(default=None, gt=0)
+
+
+class ExitsRequest(StrategyExits):
+    premium_stop_pts: float | None = Field(default=None, gt=0)
+    premium_target_pts: float | None = Field(default=None, gt=0)
     mtm_stop_inr: float | None = Field(default=None, ge=0.01)
     mtm_target_inr: float | None = Field(default=None, ge=0.01)
     trailing: TrailingRequest | None = None
@@ -77,6 +92,8 @@ class ExitsRequest(BaseModel):
         for name in ("premium_stop", "premium_target"):
             if getattr(self, f"{name}_pts") is not None and getattr(self, f"{name}_pct") is not None:
                 raise ValueError(f"Give {name} in points or percent, not both.")
+        if self.trailing is not None and self.trailing_pct is not None:
+            raise ValueError("Give trailing in rupees or percent, not both.")
         return self
 
 
@@ -107,8 +124,8 @@ def _selection_inputs(params: ReadyMadeRequest) -> list[dict]:
     structure = params.structure
     if params.delta is not None and params.distance_strikes is not None:
         raise _refusal("READY_MADE_INVALID_DISTANCE", "Choose strike distance or delta.")
-    if structure.endswith("straddle") and (params.delta is not None or params.distance_strikes):
-        raise _refusal("READY_MADE_INVALID_DISTANCE", "A straddle uses the at-the-money strike.")
+    if (structure.endswith("straddle") or structure == "iron_fly") and (params.delta is not None or params.distance_strikes):
+        raise _refusal("READY_MADE_INVALID_DISTANCE", "This structure uses the at-the-money strike.")
 
     wide = structure.endswith("strangle") or structure == "iron_condor"
     distance = params.distance_strikes if params.distance_strikes is not None else int(wide)
@@ -235,162 +252,183 @@ def _round_step(value: float, step: float, *, up: bool) -> float:
 
 
 def _default_exits(
-    *, family: str, bias: str, spot: float, step: float, sigma_move: float, entry_points: float,
-    mtm_stop: float, mtm_target: float | None,
-) -> dict:
-    """Suggested exits for the family, in the same keys the request takes."""
-    reach = max(sigma_move, 0.005 * spot)
-    near = max(0.5 * sigma_move, 0.004 * spot)
+    *, family: str, bias: str, spot: float, step: float, sigma_move: float,
+    legs: list[dict], credit: float, debit_spread: bool,
+) -> StrategyExits:
     lower = upper = None
-    if family == "neutral_short_premium":
-        down, up = reach, reach
-    elif family == "directional":
-        down, up = (near, reach) if bias == "bullish" else (reach, near)
-    else:
-        down = up = None
-    if down is not None:
-        lower = _round_step(spot - down, step, up=False)
-        upper = _round_step(spot + up, step, up=True)
-        lower, upper = (lower - step if lower >= spot else lower), (upper + step if upper <= spot else upper)
     stop_pct = target_pct = None
     if family == "neutral_short_premium":
-        stop_pct, target_pct = 100.0, 50.0
-    elif family == "long_vol":
+        short_put = min(leg["strike"] for leg in legs if leg["side"] == "SELL" and leg["option_type"] == "PE")
+        short_call = max(leg["strike"] for leg in legs if leg["side"] == "SELL" and leg["option_type"] == "CE")
+        lower = min(short_put, _round_step(spot, step, up=True)) - step
+        upper = max(short_call, _round_step(spot, step, up=False)) + step
+        if credit:
+            stop_pct, target_pct = 100.0, 50.0
+    elif family == "directional":
+        reach = max(sigma_move, 0.005 * spot)
+        near = max(0.5 * sigma_move, 0.004 * spot)
+        down, up = (near, reach) if bias == "bullish" else (reach, near)
+        lower = _round_step(spot - down, step, up=False)
+        upper = _round_step(spot + up, step, up=True)
+        if credit:
+            stop_pct, target_pct = 40.0, 50.0 if debit_spread else 100.0
+    elif family == "long_vol" and credit:
         stop_pct, target_pct = 30.0, 50.0
-    size = abs(entry_points)
-
-    def points(pct: float | None) -> float | None:
-        return None if pct is None else round(size * pct / 100, 2)
-
-    return {
-        "index_lower": lower, "index_upper": upper,
-        "premium_stop_pts": points(stop_pct), "premium_stop_pct": stop_pct,
-        "premium_target_pts": points(target_pct), "premium_target_pct": target_pct,
-        "mtm_stop_inr": mtm_stop, "mtm_target_inr": mtm_target, "trailing": None,
-    }
+    return StrategyExits(
+        index_lower=lower if lower is not None and lower > 0 else None, index_upper=upper,
+        premium_stop_pct=stop_pct, premium_target_pct=target_pct,
+        trailing_pct=TrailingPctRequest(activate_pct=30, giveback_pct=15), time_exit="15:15",
+    )
 
 
-def _merge_exits(defaults: dict, params: ReadyMadeRequest, *, family_defaults: bool) -> dict:
-    """Defaults, overridden by what the owner sent. Null switches a rule off."""
-    merged = dict(defaults) if family_defaults else dict.fromkeys(defaults)
-    if not family_defaults:
-        merged["mtm_stop_inr"] = defaults["mtm_stop_inr"]
-    exits = params.exits
-    sent = set(exits.model_fields_set) if exits else set()
-    legacy = {"mtm_stop_inr": params.stop_inr, "mtm_target_inr": params.target_inr}
-    for key, value in legacy.items():
-        if value is not None and key not in sent:
-            merged[key] = value
-    if exits is None:
-        return merged
-    for key in ("index_lower", "index_upper", "mtm_stop_inr", "mtm_target_inr"):
-        if key in sent:
-            merged[key] = getattr(exits, key)
+_LEGACY_EXIT_FIELDS = {"premium_stop_pts", "premium_target_pts", "mtm_stop_inr", "mtm_target_inr", "trailing"}
+_V2_EXIT_FIELDS = {"trailing_pct", "time_exit", "max_loss_inr"}
+
+
+def _merge_exits(defaults: dict, params: ReadyMadeRequest) -> ExitsRequest:
+    merged = dict(defaults)
+    sent = params.exits.model_dump(exclude_unset=True) if params.exits is not None else {}
+    for name in ("stop_inr", "target_inr"):
+        value = getattr(params, name)
+        if value is not None:
+            merged[f"mtm_{name}"] = value
     for name in ("premium_stop", "premium_target"):
-        if sent & {f"{name}_pts", f"{name}_pct"}:
-            merged[f"{name}_pts"] = getattr(exits, f"{name}_pts")
-            merged[f"{name}_pct"] = getattr(exits, f"{name}_pct")
+        if sent.keys() & {f"{name}_pts", f"{name}_pct"}:
+            merged[f"{name}_pts"] = None
+            merged[f"{name}_pct"] = None
     if "trailing" in sent:
-        trail = exits.trailing
-        merged["trailing"] = None if trail is None else {
-            "metric": trail.metric, "activate_at_inr": trail.activate_at_inr, "trail_by_inr": trail.trail_by_inr,
-        }
-    return merged
+        merged["trailing_pct"] = None
+    merged.update(sent)
+    return ExitsRequest.model_validate(merged)
 
 
-def _preferences(exits: dict) -> StrategyProtectionPreferences:
-    trailing = exits.get("trailing")
+def _preferences(exits: ExitsRequest, *, legacy: bool = False) -> StrategyProtectionPreferences:
+    trailing = exits.trailing
     prefs = {
-        "index_lower_boundary": exits["index_lower"],
-        "index_upper_boundary": exits["index_upper"],
-        "combined_premium_stoploss": exits["premium_stop_pts"],
-        "combined_premium_stoploss_pct": None if exits["premium_stop_pts"] is not None else exits["premium_stop_pct"],
-        "combined_premium_target": exits["premium_target_pts"],
-        "combined_premium_target_pct": None if exits["premium_target_pts"] is not None else exits["premium_target_pct"],
-        "basket_mtm_stoploss": exits["mtm_stop_inr"],
-        "basket_mtm_target": exits["mtm_target_inr"],
-        "trailing_activate_at": trailing["activate_at_inr"] if trailing else None,
-        "trailing_trail_by": trailing["trail_by_inr"] if trailing else None,
+        "index_lower_boundary": exits.index_lower,
+        "index_upper_boundary": exits.index_upper,
+        "combined_premium_stoploss": exits.premium_stop_pts,
+        "combined_premium_target": exits.premium_target_pts,
+        "basket_mtm_stoploss": exits.mtm_stop_inr,
+        "basket_mtm_target": exits.mtm_target_inr,
     }
-    disabled = [
-        name for name, value, pct in (
-            ("index_lower_boundary", prefs["index_lower_boundary"], None),
-            ("index_upper_boundary", prefs["index_upper_boundary"], None),
-            ("combined_premium_stoploss", prefs["combined_premium_stoploss"], prefs["combined_premium_stoploss_pct"]),
-            ("combined_premium_target", prefs["combined_premium_target"], prefs["combined_premium_target_pct"]),
-            ("basket_mtm_stoploss", prefs["basket_mtm_stoploss"], None),
-            ("basket_mtm_target", prefs["basket_mtm_target"], None),
-        ) if value is None and pct is None
-    ]
-    return StrategyProtectionPreferences(**prefs, disabled_inputs=disabled)
+    disabled = [name for name, value in prefs.items() if value is None]
+    stop_pct = exits.premium_stop_pct if legacy else None
+    target_pct = exits.premium_target_pct if legacy else None
+    if stop_pct is not None and "combined_premium_stoploss" in disabled:
+        disabled.remove("combined_premium_stoploss")
+    if target_pct is not None and "combined_premium_target" in disabled:
+        disabled.remove("combined_premium_target")
+    return StrategyProtectionPreferences(
+        **prefs,
+        disabled_inputs=disabled,
+        combined_premium_stoploss_pct=stop_pct,
+        combined_premium_target_pct=target_pct,
+        trailing_activate_at=trailing.activate_at_inr if trailing else None,
+        trailing_trail_by=trailing.trail_by_inr if trailing else None,
+    )
 
 
-_UNITS = {"index_ltp": "index", "combined_premium": "pts", "strategy_mtm": "inr"}
-
-
-def _rule_view(rule: Any, current: dict[str, float]) -> tuple[dict, dict]:
-    """The rule as the proposal freezes it, and with its unit and distance from now."""
-    metric, role = rule.metric.value, rule.role.value
+def _frozen_rule(rule: NormalizedRule) -> dict:
     frozen = {
-        "key": rule.key, "label": rule.label, "metric": metric, "role": role,
+        "key": rule.key, "label": rule.label, "metric": rule.metric.value, "role": rule.role.value,
         "operator": rule.operator, "threshold": rule.threshold, "action": "exit",
     }
     if rule.activate_at is not None:
         frozen.update(activate_at=rule.activate_at, trail_by=rule.trail_by)
-    now_value = current.get(metric)
+    return frozen
+
+
+def _whole_strategy_rules(exits: ExitsRequest, *, debit_spread: bool) -> list[dict]:
+    rules = []
+
+    def add(key, label, metric, role, operator, threshold, **extra):
+        rules.append(dict(
+            key=key, label=label, metric=metric, role=role, operator=operator,
+            threshold=threshold, action="exit", **extra,
+        ))
+
+    if exits.premium_stop_pct is not None:
+        add("premium_stop", "Premium stop", "premium_change_pct", "hard_stop", "lte", -exits.premium_stop_pct)
+    if exits.premium_target_pct is not None:
+        metric = "max_profit_captured_pct" if debit_spread else "premium_change_pct"
+        label = "Maximum profit target" if debit_spread else "Premium target"
+        add("premium_target", label, metric, "profit_target", "gte", exits.premium_target_pct)
+    if exits.trailing_pct is not None:
+        activation = exits.trailing_pct.activate_pct
+        add("trailing_stop", "Premium trailing stop", "premium_change_pct", "trailing_stop", "lte",
+            activation, activate_at=activation, trail_by=exits.trailing_pct.giveback_pct)
+    if exits.time_exit is not None:
+        cutoff = wall_time.fromisoformat(exits.time_exit)
+        add("time_exit", "Time exit (IST)", "nse_minutes", "hard_stop", "gte", cutoff.hour * 60 + cutoff.minute)
+    if exits.max_loss_inr is not None:
+        add("max_loss_inr", "Maximum loss", "strategy_mtm", "emergency_guard", "lte", -exits.max_loss_inr)
+    return rules
+
+
+def _rule_view(
+    rule: dict, *, spot: float, credit: float, quantity: int, profit: float | None, now: datetime,
+) -> dict:
+    metric = rule["metric"]
+    threshold = rule["threshold"]
+    inr = None
+    display_threshold = threshold
+    downward = rule["operator"] == "lte"
+    at_trigger = rule["activate_at"] - rule["trail_by"] if rule["role"] == "trailing_stop" else threshold
+    if metric == "index_ltp":
+        unit, current = "index", spot
+    elif metric == "nse_minutes":
+        local = now.astimezone(IST)
+        unit, current = "time", local.hour * 60 + local.minute
+        display_threshold = f"{int(threshold) // 60:02d}:{int(threshold) % 60:02d}"
+    elif metric == "strategy_mtm":
+        unit, current, inr = "inr", 0.0, at_trigger
+    elif metric == "combined_premium":
+        # Legacy point rules still trigger on their absolute mark. Display the
+        # equivalent signed P&L as a percentage of the quoted entry premium.
+        inr = credit - threshold * quantity
+        unit, current = "pct", 0.0
+        display_threshold = premium_change_pct(inr, credit)
+        downward = not downward
+    else:
+        unit, current = "pct", 0.0
+        basis = profit if metric == "max_profit_captured_pct" else abs(credit)
+        if basis:
+            inr = at_trigger * basis / 100
     distance = None
-    if now_value is not None:
-        if role == "trailing_stop":
-            gap = rule.threshold - now_value  # how far MTM is from arming the trail
-        else:
-            gap = now_value - rule.threshold if rule.operator == "lte" else rule.threshold - now_value
-        distance = round(gap, 2)
-    return frozen, {**frozen, "unit": _UNITS[metric], "distance_now": distance}
+    if display_threshold is not None:
+        distance = threshold - current if metric == "nse_minutes" else display_threshold - current
+        if downward and rule["role"] != "trailing_stop":
+            distance = -distance
+    return {
+        **rule, "unit": unit,
+        "threshold": round(display_threshold, 6) if isinstance(display_threshold, (int, float)) else display_threshold,
+        "distance_now": None if distance is None else round(distance, 2),
+        "inr_at_trigger": None if inr is None else round(inr, 2),
+    }
 
 
-def _omit_breached_defaults(defaults: dict, rules: list[NormalizedRule], current: dict, warnings: list[str]) -> None:
-    for rule in rules:
-        value = current[rule.metric.value]
-        breached = value <= rule.threshold if rule.operator == "lte" else value >= rule.threshold
-        if not breached:
-            continue
-        if rule.metric == MetricKind.INDEX_LTP:
-            keys = ("index_lower" if rule.operator == "lte" else "index_upper",)
-        elif rule.metric == MetricKind.COMBINED_PREMIUM:
-            prefix = "premium_stop" if rule.role == RuleRole.HARD_STOP else "premium_target"
-            keys = (f"{prefix}_pts", f"{prefix}_pct")
-        else:
-            keys = ("mtm_stop_inr" if rule.role == RuleRole.HARD_STOP else "mtm_target_inr",)
-        for key in keys:
-            defaults[key] = None
-        warnings.append(f"Omitted the default {rule.label} because it is already breached at entry.")
-
-
-def _legacy_rules(exits: dict) -> list[NormalizedRule]:
-    rules = [NormalizedRule(
-        key="stop_loss", label="Stop loss (₹)", metric=MetricKind.STRATEGY_MTM,
-        role=RuleRole.HARD_STOP, operator="lte", threshold=-exits["mtm_stop_inr"], source="user_input",
-    )]
-    if exits["mtm_target_inr"] is not None:
+def _legacy_rules(exits: ExitsRequest) -> list[NormalizedRule]:
+    rules = []
+    if exits.mtm_stop_inr is not None:
+        rules.append(NormalizedRule(
+            key="stop_loss", label="Stop loss (₹)", metric=MetricKind.STRATEGY_MTM,
+            role=RuleRole.HARD_STOP, operator="lte", threshold=-exits.mtm_stop_inr, source="user_input",
+        ))
+    if exits.mtm_target_inr is not None:
         rules.append(NormalizedRule(
             key="profit_target", label="Profit target (₹)", metric=MetricKind.STRATEGY_MTM,
-            role=RuleRole.PROFIT_TARGET, operator="gte", threshold=exits["mtm_target_inr"], source="user_input",
+            role=RuleRole.PROFIT_TARGET, operator="gte", threshold=exits.mtm_target_inr, source="user_input",
         ))
     return rules
 
 
-def _check_exit_levels(exits: dict, family: str, spot: float, warnings: list[str]) -> None:
-    lower, upper = exits["index_lower"], exits["index_upper"]
+def _check_exit_levels(exits: ExitsRequest, spot: float) -> None:
+    lower, upper = exits.index_lower, exits.index_upper
     if lower is not None and lower >= spot:
         raise _refusal("READY_MADE_EXIT_INVALID", "The lower index exit must be below the current index.")
     if upper is not None and upper <= spot:
         raise _refusal("READY_MADE_EXIT_INVALID", "The upper index exit must be above the current index.")
-    if family == "long_vol" and (lower is not None or upper is not None):
-        warnings.append("Index exits do not apply to long volatility structures and were ignored.")
-    if family == "directional" and any(
-        exits[key] is not None for key in ("premium_stop_pts", "premium_stop_pct", "premium_target_pts", "premium_target_pct")
-    ):
-        warnings.append("Premium exits do not apply to directional structures and were ignored.")
 
 
 def build_ready_made(
@@ -444,16 +482,16 @@ def build_ready_made(
     else:
         atm = _finite(chain.get("atm_strike"))
         wide = structure.endswith("strangle") or structure == "iron_condor"
-        if structure.endswith("straddle") and contracts[0]["strike"] != contracts[1]["strike"]:
+        if (structure.endswith("straddle") or structure == "iron_fly") and contracts[0]["strike"] != contracts[1]["strike"]:
             raise _refusal("SELECTION_POLICY_UNRESOLVABLE", "Both straddle contracts must share a strike.")
         if wide and (
             atm is None or not contracts[1]["strike"] < atm < contracts[0]["strike"]
         ):
             raise _refusal("SELECTION_POLICY_UNRESOLVABLE", "Select a put below ATM and a call above ATM.")
 
-        is_short = structure.startswith("short_") or structure == "iron_condor"
+        is_short = structure.startswith("short_") or structure in {"iron_condor", "iron_fly"}
         sides = ["SELL" if is_short else "BUY"] * len(contracts)
-        if structure == "iron_condor" or structure.endswith("_spread"):
+        if structure in {"iron_condor", "iron_fly"} or structure.endswith("_spread"):
             wings = [
                 {"option_type": leg["option_type"], "strike": _outer_strike(rows, leg, params.wing_width)}
                 for leg in contracts
@@ -521,8 +559,6 @@ def build_ready_made(
     if naked:
         warnings.append("Unhedged shorts can lose more than the stop amount if prices gap.")
     unit_quantity = min(leg["quantity"] for leg in legs)
-    entry_points = credit / unit_quantity
-    premium = abs(credit) or sum(leg["quantity"] * leg["price"] for leg in legs)
 
     selected = [
         SelectedOptionLeg(
@@ -542,36 +578,95 @@ def build_ready_made(
     iv = _atm_iv(chain, rows, legs)
     years = _years_to_expiry(expiry, moment)
     sigma_move = spot * (iv or 0.15) * math.sqrt(years)
-    default_stop = premium if naked else premium / 2
-    if loss:
-        default_stop = min(default_stop, loss / 2)
-    default_stop = max(0.01, round(default_stop, 2))
-    target = premium * (0.5 if credit > 0 else 1.0)
-    default_target = round(min(target, profit) if profit else target, 2) or None
+    step = _strike_step(rows)
+    risk_family = classify_structure_family(legs)
+    debit_spread = risk_family == "vertical_spread" and credit < 0
     defaults = _default_exits(
-        family=family, bias=bias, spot=spot, step=_strike_step(rows), sigma_move=sigma_move,
-        entry_points=entry_points, mtm_stop=default_stop, mtm_target=default_target,
+        family=family, bias=bias, spot=spot, step=step, sigma_move=sigma_move,
+        legs=legs, credit=round(credit, 8), debit_spread=debit_spread,
     )
+    family_defaults = params.exits is not None or params.use_family_defaults
+    sent = params.exits.model_fields_set if params.exits is not None else set()
+    legacy_inputs = bool(sent & _LEGACY_EXIT_FIELDS or params.model_fields_set & {"stop_inr", "target_inr"})
+    use_v2 = family_defaults and (params.use_family_defaults or bool(sent & _V2_EXIT_FIELDS) or not legacy_inputs)
 
-    def compile_rules(exits: dict) -> list[NormalizedRule]:
+    def compile_rules(exits: ExitsRequest) -> list[NormalizedRule]:
         return compile_option_strategy_preview(
             underlying=underlying, template_id=template_id, strategy_type=structure,
-            current_spot=spot, legs=selected, protection_preferences=_preferences(exits),
+            current_spot=spot, legs=selected, protection_preferences=_preferences(exits, legacy=not use_v2),
         ).rules
 
-    current = {"index_ltp": spot, "combined_premium": round(round(credit, 2) / unit_quantity, 6), "strategy_mtm": 0.0}
-    if explicit:
-        _omit_breached_defaults(defaults, compile_rules(defaults), current, warnings)
-    family_defaults = params.exits is not None or params.use_family_defaults
-    exits = _merge_exits(defaults, params, family_defaults=family_defaults)
-    _check_exit_levels(exits, family, spot, warnings)
-    compiled = compile_rules(exits) if family_defaults else _legacy_rules(exits)
-    views = [_rule_view(rule, current) for rule in compiled]
-    rules = [frozen for frozen, _ in views]
-    stop = exits["mtm_stop_inr"]
+    if use_v2:
+        effective_defaults = defaults.model_dump()
+    else:
+        premium = abs(credit) or sum(leg["quantity"] * leg["price"] for leg in legs)
+        default_stop = premium if naked else premium / 2
+        if loss:
+            default_stop = min(default_stop, loss / 2)
+        effective_defaults = {"mtm_stop_inr": max(0.01, round(default_stop, 2))}
+        if family_defaults:
+            target = premium * (0.5 if credit > 0 else 1.0)
+            effective_defaults["mtm_target_inr"] = round(min(target, profit) if profit else target, 2) or None
+            if family == "neutral_short_premium":
+                reach = max(sigma_move, 0.005 * spot)
+                effective_defaults.update(
+                    index_lower=_round_step(spot - reach, step, up=False),
+                    index_upper=_round_step(spot + reach, step, up=True),
+                )
+            elif family == "directional":
+                effective_defaults.update(index_lower=defaults.index_lower, index_upper=defaults.index_upper)
+            if family in {"neutral_short_premium", "long_vol"}:
+                stop_pct = 100 if family == "neutral_short_premium" else 30
+                entry_points = abs(credit) / unit_quantity
+                effective_defaults.update(
+                    premium_stop_pts=round(entry_points * stop_pct / 100, 2) or None,
+                    premium_target_pts=round(entry_points * 0.5, 2) or None,
+                )
+            if explicit:
+                current = {"index_ltp": spot, "combined_premium": round(credit, 2) / unit_quantity, "strategy_mtm": 0.0}
+                for rule in compile_rules(ExitsRequest.model_validate(effective_defaults)):
+                    value = current[rule.metric.value]
+                    if (value <= rule.threshold if rule.operator == "lte" else value >= rule.threshold):
+                        if rule.metric == MetricKind.INDEX_LTP:
+                            key = "index_lower" if rule.operator == "lte" else "index_upper"
+                        elif rule.metric == MetricKind.COMBINED_PREMIUM:
+                            key = "premium_stop_pts" if rule.role == RuleRole.HARD_STOP else "premium_target_pts"
+                        else:
+                            key = "mtm_stop_inr" if rule.role == RuleRole.HARD_STOP else "mtm_target_inr"
+                        effective_defaults[key] = None
+                        warnings.append(f"Omitted the default {rule.label} because it is already breached at entry.")
+    exits = _merge_exits(effective_defaults, params)
+    _check_exit_levels(exits, spot)
+    if family_defaults:
+        rules = [_frozen_rule(rule) for rule in compile_rules(exits)]
+    else:
+        rules = [_frozen_rule(rule) for rule in _legacy_rules(exits)]
+    if use_v2:
+        for rule in rules:
+            if rule["metric"] == "index_ltp":
+                rule["threshold"] = exits.index_lower if rule["operator"] == "lte" else exits.index_upper
+        # Explicit index levels can also be used for long-vol baskets.
+        if family == "long_vol":
+            for key, level, operator in (
+                ("index_lower", exits.index_lower, "lte"), ("index_upper", exits.index_upper, "gte"),
+            ):
+                if level is not None:
+                    rules.append(dict(key=key, label=key.replace("_", " "), metric="index_ltp",
+                                      role="hard_stop", operator=operator, threshold=level, action="exit"))
+        rules.extend(_whole_strategy_rules(exits, debit_spread=debit_spread))
+    elif family == "long_vol" and (exits.index_lower is not None or exits.index_upper is not None):
+        warnings.append("Index exits do not apply to long volatility structures and were ignored.")
+    elif family == "directional" and any(
+        value is not None for value in (exits.premium_stop_pts, exits.premium_target_pts, exits.premium_stop_pct, exits.premium_target_pct)
+    ):
+        warnings.append("Premium exits do not apply to directional structures and were ignored.")
+    strategy_exits = exits.model_dump(
+        include=set(StrategyExits.model_fields) if use_v2 else set(ExitsRequest.model_fields) - _V2_EXIT_FIELDS,
+    )
+    stop = exits.mtm_stop_inr
     if loss is not None and stop is not None and stop > loss:
         warnings.append("The stop exceeds the estimated maximum loss at expiry.")
-    if profit is not None and exits["mtm_target_inr"] is not None and exits["mtm_target_inr"] > profit:
+    if profit is not None and exits.mtm_target_inr is not None and exits.mtm_target_inr > profit:
         warnings.append("The target exceeds the estimated maximum profit at expiry.")
 
     payload = {
@@ -581,6 +676,8 @@ def build_ready_made(
         "legs": proposal_legs,
         "protection_policy": {"naked": naked, "rules": rules},
     }
+    if use_v2:
+        payload["protection_policy"]["exits"] = strategy_exits
     if family_defaults:
         payload["protection_policy"]["precedence"] = list(OPTION_EXIT_PRECEDENCE)
     if params.tag:
@@ -604,13 +701,14 @@ def build_ready_made(
         "breakevens": _breakevens(legs, credit),
         "pop": _probability_of_profit(legs, credit, spot, iv, years),
         "atm_iv": None if iv is None else round(iv, 4),
-        "defaults": defaults,
-        "exits": exits,
-        "rules": [view for _, view in views],
+        "defaults": defaults.model_dump(),
+        "exits": strategy_exits,
+        "rules": [_rule_view(rule, spot=spot, credit=credit, quantity=unit_quantity, profit=profit, now=moment)
+                  for rule in rules],
         "margin": None,
         "warnings": warnings,
         "risk_policy": {
-            "allowed_structure_families": [classify_structure_family(legs)],
+            "allowed_structure_families": [risk_family],
             "expiry_policy": ["exit_before_cutoff"],
             "naked_permitted": naked,
         },

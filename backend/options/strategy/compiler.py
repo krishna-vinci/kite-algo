@@ -27,6 +27,7 @@ _TEMPLATE_HINTS: Dict[str, Tuple[str, StrategyFamily, str, str]] = {
     "long_straddle": ("long_straddle", StrategyFamily.LONG_VOL, "long_volatility", "Long volatility structure managed with combined premium expansion."),
     "long_strangle": ("long_strangle", StrategyFamily.LONG_VOL, "long_volatility", "Long volatility structure with lower entry premium than a straddle."),
     "iron_condor": ("iron_condor", StrategyFamily.NEUTRAL_SHORT_PREMIUM, "neutral", "Defined-risk neutral short premium structure."),
+    "iron_fly": ("iron_fly", StrategyFamily.NEUTRAL_SHORT_PREMIUM, "neutral", "Defined-risk neutral short premium structure."),
 }
 
 

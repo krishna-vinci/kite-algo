@@ -25,6 +25,9 @@ SUPPORTED_PROTECTION_METRIC_KEYS = {
     "index_ltp",
     "combined_premium",
     "combined_premium_change_pct",
+    "premium_change_pct",
+    "max_profit_captured_pct",
+    "nse_minutes",
     "strategy_mtm",
     "open_quantity",
     "net_delta",
@@ -68,6 +71,8 @@ class OptionProtectionMetricSnapshotModel(BaseModel):
     index_ltp: float | None = None
     combined_premium: float | None = None
     combined_premium_change_pct: float | None = None
+    premium_change_pct: float | None = None
+    max_profit_captured_pct: float | None = None
     strategy_mtm: float | None = None
     open_quantity: float | int | None = None
     net_delta: float | None = None

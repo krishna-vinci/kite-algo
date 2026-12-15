@@ -162,7 +162,7 @@ class _OptionRunStore:
         return self.run
 
     def update_protection_metrics(
-        self, _option_run_id, metrics, *, errors=None, observed_at=None
+        self, _option_run_id, metrics, *, errors=None, observed_at=None, expected_trades=None
     ):
         self.metric_updates += 1
         self.run.metadata = {

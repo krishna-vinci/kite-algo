@@ -878,6 +878,12 @@ class LiveOutcomeConsumer:
             return
 
         if filled_total > 0:
+            if step_no:
+                parent = self._parent_execution(plan_id)
+                if parent is not None:
+                    self.lanes.record_partial_option_exit(
+                        parent=parent, step_no=step_no, filled_total=filled_total, fill_rows=fill_rows,
+                    )
             if statuses is None:
                 # Residual work and its capacity are both retained. A partial
                 # fill that did not increase renews nothing.

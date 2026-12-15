@@ -395,7 +395,8 @@ def test_ready_made_preview_requires_session_and_prices_exact_rules(monkeypatch)
     assert client.post(path, json=params).status_code == 401
 
     monkeypatch.setattr(middleware, "get_optional_app_user", lambda _request: {"id": "owner"})
-    assert len(client.get("/api/options/ready-made/structures").json()["structures"]) == 9
+    structures = client.get("/api/options/ready-made/structures").json()["structures"]
+    assert len(structures) == 10 and "iron_fly" in structures
     response = client.post(path, json=params)
     assert response.status_code == 200, response.json()
     preview = response.json()
@@ -410,7 +411,7 @@ def test_ready_made_preview_requires_session_and_prices_exact_rules(monkeypatch)
     assert abs(preview["net_greeks"]["delta"]) < 1e-8
     assert preview["net_greeks"]["vega"] == 0
     assert [rule["threshold"] for rule in preview["rules"] if rule["metric"] == "strategy_mtm"] == [-10, 40]
-    frozen = [{k: v for k, v in rule.items() if k not in {"unit", "distance_now"}} for rule in preview["rules"]]
+    frozen = [{k: v for k, v in rule.items() if k not in {"unit", "distance_now", "inr_at_trigger"}} for rule in preview["rules"]]
     assert preview["payload"]["protection_policy"]["rules"] == frozen
     assert preview["risk_policy"]["allowed_structure_families"] == ["iron_condor"]
     assert [leg["selection"]["strike"] for leg in preview["payload"]["legs"]] == [105, 95, 110, 90]
@@ -424,6 +425,13 @@ def test_ready_made_preview_requires_session_and_prices_exact_rules(monkeypatch)
     assert debit["max_profit_inr"] is None
     assert debit["breakevens"] == [108]
     assert debit["net_greeks"]["delta"] == 10
+
+    fly = client.post(path, json={"structure": "iron_fly", "exits": {}}).json()
+    assert [(leg["strike"], leg["side"]) for leg in fly["legs"]] == [
+        (100, "SELL"), (100, "SELL"), (110, "BUY"), (90, "BUY"),
+    ]
+    assert fly["risk_policy"]["allowed_structure_families"] == ["iron_butterfly"]
+    assert fly["defaults"]["index_lower"] == 95 and fly["defaults"]["index_upper"] == 105
 
 
 def test_ready_made_worker_margin_requires_live_funds_authority_and_uses_its_account(monkeypatch):

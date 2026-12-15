@@ -1,6 +1,8 @@
 import asyncio
 from datetime import datetime, timezone
 
+import pytest
+
 from backend.options.execution.models import OptionRunState
 from backend.options.protection.live_metrics import derive_live_option_protection_metrics
 from backend.options.protection.evaluator import evaluate_option_rules
@@ -473,3 +475,103 @@ def test_metric_unavailable_since_is_exposed_in_protection_status():
     assert snapshot["metric_unavailable_since"] == "2026-09-27T04:00:00+00:00"
     assert snapshot["triggered"] is False
 
+
+
+def test_staged_exit_marks_include_priced_closed_legs():
+    run = _option_run()
+    run.status = "exiting"
+    for leg in run.legs:
+        leg["quantity"] = 20
+    run.trades = [
+        {"leg_id": "short_ce", "transaction_type": "SELL", "quantity": 20, "price": 80},
+        {"leg_id": "long_pe", "transaction_type": "BUY", "quantity": 20, "price": 100},
+        {"leg_id": "short_ce", "transaction_type": "BUY", "quantity": 20, "price": 135.1},
+    ]
+    now = datetime(2026, 12, 15, 9, 0, tzinfo=timezone.utc)
+
+    async def spot_token(*_):
+        return 1
+
+    async def tick(token):
+        if token == 101:
+            raise AssertionError("A closed leg needs no tick")
+        return {"last_price": {1: 22000, 102: 168.9}[token], "received_at": now}
+
+    metrics, errors = asyncio.run(derive_live_option_protection_metrics(
+        run, index_token_resolver=spot_token, index_tick_loader=tick, option_tick_loader=tick, now=now,
+    ))
+    assert errors == {}
+    assert metrics["strategy_mtm"] == 276
+    assert metrics["combined_premium"] == -33.8
+    assert metrics["premium_change_pct"] == 69
+    assert metrics["combined_premium_change_pct"] == -69
+
+    del run.trades[-1]["price"]
+    metrics, errors = asyncio.run(derive_live_option_protection_metrics(
+        run, index_token_resolver=spot_token, index_tick_loader=tick, option_tick_loader=tick, now=now,
+    ))
+    assert "strategy_mtm" not in metrics
+    assert "confirmed option exit fill prices" in errors["strategy_mtm"]
+    assert errors["premium_change_pct"] == errors["max_profit_captured_pct"] == errors["strategy_mtm"]
+
+
+@pytest.mark.parametrize(("case", "metric", "role", "operator", "threshold", "before", "at"), [
+    ("neutral_lower", "index_ltp", "hard_stop", "lte", 90, 90.01, 90),
+    ("neutral_upper", "index_ltp", "hard_stop", "gte", 110, 109.99, 110),
+    ("neutral_profit", "premium_change_pct", "profit_target", "gte", 50, 49.99, 50),
+    ("neutral_trailing", "premium_change_pct", "trailing_stop", "lte", 30, 15.01, 15),
+    ("debit_stop", "premium_change_pct", "hard_stop", "lte", -40, -39.99, -40),
+    ("debit_max_profit", "max_profit_captured_pct", "profit_target", "gte", 50, 49.99, 50),
+    ("long_vol_trailing", "premium_change_pct", "trailing_stop", "lte", 30, 15.01, 15),
+    ("time_exit", "nse_minutes", "hard_stop", "gte", 915, 914, 915),
+    ("max_loss", "strategy_mtm", "emergency_guard", "lte", -276, -275.99, -276),
+])
+def test_whole_strategy_thresholds_recommend_a_short_first_exit(case, metric, role, operator, threshold, before, at):
+    run = _option_run()
+    run.status = "entered"
+    rule = dict(key=case, metric=metric, role=role, operator=operator, threshold=threshold)
+    trailing_state = None
+    if role == "trailing_stop":
+        rule.update(activate_at=30, trail_by=15)
+        armed = evaluate_option_protection_state(
+            run=run, protection={"rules": [rule]}, metric_snapshot={metric: 30, "open_quantity": 150},
+        )
+        assert not armed["triggered"]
+        trailing_state = armed["trailing_state"]
+    for value in (before, at):
+        verdict = evaluate_option_protection_state(
+            run=run, protection={"rules": [rule]}, trailing_state=trailing_state,
+            metric_snapshot={metric: value, "open_quantity": 150},
+        )
+        assert verdict["triggered"] == (value == at)
+    assert verdict["matched_rule"]["key"] == case
+    # The staged adapter's recommendation starts with the short close.
+    assert verdict["recommended_exit_orders"][0]["transaction_type"] == "BUY"
+
+
+@pytest.mark.parametrize(("side", "entry", "mark", "threshold"), [
+    ("SELL", 100, 200, -100),
+    ("BUY", 36.5, 21.9, -40),
+])
+def test_premium_stop_uses_actual_credit_or_debit(side, entry, mark, threshold):
+    now = datetime(2026, 12, 15, 9, 0, tzinfo=timezone.utc)
+    run = _option_run()
+    run.status = "entered"
+    run.legs = [{**run.legs[0], "transaction_type": side}]
+    run.trades = [{"leg_id": "short_ce", "transaction_type": side, "quantity": 75, "price": entry}]
+
+    async def spot_token(*_):
+        return None
+
+    async def tick(_):
+        return {"last_price": mark, "received_at": now}
+
+    metrics, _errors = asyncio.run(derive_live_option_protection_metrics(
+        run, index_token_resolver=spot_token, index_tick_loader=tick, option_tick_loader=tick, now=now,
+    ))
+    assert metrics["premium_change_pct"] == threshold
+    verdict = evaluate_option_protection_state(
+        run=run, metric_snapshot=metrics,
+        protection={"rules": [{"metric": "premium_change_pct", "operator": "lte", "threshold": threshold}]},
+    )
+    assert verdict["triggered"]

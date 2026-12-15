@@ -846,14 +846,29 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   sharing one expiry), `exits`, and `tag` (`plan` or `intuition`). Explicit legs replace distance/delta/wing
   selection; duplicate option-type/strike pairs and calendar legs are refused
   (`backend/options/strategy/ready_made.py:27-92,159-170`).
-  - The preview returns fresh contracts, family and bias, family-specific exit defaults, the merged `exits`,
-    premium, Greeks, POP, payoff limits/warnings, `defaults`, `margin`, `rules`, and `tag`. Sent exits override
-    defaults and an explicit null disables a rule; neutral-short premium defaults are 100% stop / 50% target, while
-    long-vol uses 30% / 50%, with index and MTM defaults derived from spot, premium and expiry P&L
-    (`ready_made.py:249-335,505-583`).
-  - `rules` are display views carrying `unit` and `distance_now` from the current index/premium/MTM state; the
-    `payload.protection_policy.rules` are the frozen thresholds passed to admission. `tag` is copied into both the
-    result and proposal metadata (`ready_made.py:338-358,538-559`).
+  - `defaults` and the merged `exits` carry `index_lower`, `index_upper`, `premium_stop_pct`,
+    `premium_target_pct`, `trailing_pct` (`activate_pct` and `giveback_pct`), `time_exit`, and `max_loss_inr`.
+    An explicit null disables the corresponding rule. An `exits` object opts into the new family defaults
+    unless it supplies legacy point or INR fields without a v2-only field or `use_family_defaults: true`.
+    Legacy-only requests retain their prior family rules and return the legacy fields in `preview.exits`.
+    Top-level stop and target aliases count as legacy inputs. Requests that omit both `exits` and
+    `use_family_defaults` use the legacy MTM policy. A null top-level `stop_inr` retains the legacy default.
+    `defaults` always uses the new shape
+    (`backend/options/strategy/ready_made.py:593`).
+  - Neutral short-premium baskets (condor, iron fly, short straddle or strangle) stop outside either short
+    strike, stop on a 100% premium loss, and target 50% of entry credit. Directional debit baskets have one
+    adverse index stop and one favorable index target, a 40% debit loss stop, and a target of 50% of maximum
+    profit for a debit spread or 100% gain on the debit for a single long. Long-volatility straddles and
+    strangles default to a 30% loss stop and 50% gain target. Each family defaults to a 30% premium trailing
+    activation and a 15-percentage-point giveback, an exit at 15:15 IST, and a null optional INR loss cap.
+  - Preview `rules` include the rule's `metric`, `operator`, and `action` alongside its key, label, role, unit,
+    threshold, distance and signed `inr_at_trigger` estimate. For a percentage trail, that estimate is the
+    activation percentage minus the giveback percentage, multiplied by absolute quoted entry premium and divided
+    by 100. An INR trail uses the same subtraction in rupees. The threshold and distance describe activation.
+    Index and time rules return null for `inr_at_trigger`. Legacy point thresholds are displayed as a percentage
+    of entry premium. Their frozen rule still evaluates the absolute mark in points. The compiler freezes v2 `protection_policy.exits`
+    and executable `protection_policy.rules` into the plan and option run. `tag` is copied into the result and proposal metadata
+    (`ready_made.py:368`, `backend/options/execution/plan_binding.py:1539`).
   - `margin` is the read-only Kite basket requirement plus live available balance (source `kite_basket`), cached
     for 15 s per leg set; a broker/read failure leaves it null and appends a warning. The route runs this network
     read off the event loop (`ready_made.py:596-651`, `backend/options/api/market_router.py:104-121`).
@@ -939,17 +954,31 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     entries use that same cutoff. Clean worker completion removes the stale heartbeat while leaving the square-off
     clock and price protection active.
 - **Option rule vocabulary: EXISTS for paper and live owner runs.**
-  - Rules use `index_ltp` in index points, signed `combined_premium` in points per minimum-quantity unit,
-    `combined_premium_change_pct`, `strategy_mtm` in total rupees from actual fills, `open_quantity`, `net_delta`
-    and `net_vega`. Credit is positive, debit is negative and a profitable mark gives positive MTM
-    (`backend/options/protection/models.py:24-33`, `backend/options/protection/live_metrics.py:20-141`).
-  - A trailing stop is `strategy_mtm`-only: `activate_at` arms it, `trail_by` must be positive, and `best` only
-    ratchets upward from fresh metric snapshots. The exit fires when current MTM is at or below
+  - Rules use `index_ltp`, signed `combined_premium` in points per entered basket unit, `strategy_mtm` in rupees,
+    `premium_change_pct`, `max_profit_captured_pct`, `open_quantity`, `net_delta`, and `net_vega`. The premium
+    metric combines the priced closes already executed with the marks of the remaining legs. The same fills and
+    marks drive whole-run MTM. Live staged fills carry their account-scoped execution prices. Hosted partial exits
+    record confirmed quantities under the run lock, and a later complete price sample can value the unpriced
+    remainder. `premium_change_pct` is signed profit
+    divided by absolute filled entry credit or debit. A debit spread target uses the expiry payoff and actual entry
+    fills to determine maximum profit. Frozen `combined_premium_change_pct` rules retain their loss-positive sign
+    (`backend/options/protection/metrics.py:95`, `live_metrics.py`, `staged_exit.py`,
+    `backend/strategies/live_ingestion.py:879`, `backend/options/execution/durable_store.py:721`).
+  - The option-run detail endpoint reports `pnl.premium`, `pnl.mtm`, and profit-positive
+    `pnl.premium_change_pct`. A closed run returns realized P&L when its own priced fills prove the entire close.
+    Missing fill quantities or prices return an unavailable result with a reason
+    (`backend/api/routers/strategy_option_runs.py:813`).
+  - A trailing stop tracks `premium_change_pct` or legacy `strategy_mtm`. `activate_at` arms it, `trail_by` must
+    be positive, and `best` only ratchets upward from fresh snapshots. The exit fires when its metric is at or below
     `best - trail_by`. Without a fresh snapshot, trailing rules are skipped; stored state alone cannot arm or fire
     them. When no precedence is supplied, trailing rules are checked after hard stops and before targets; the
     canonical order is `emergency_guard`, `hard_stop`, `trailing_stop`, `profit_target`
     (`backend/options/protection/runtime.py:62-98,113-147`,
     `backend/options/protection/evaluator.py:54-102`, `backend/options/strategy/models.py:94-98,175-181`).
+  - On a verified NSE trading day the watchdog evaluates `time_exit` for entered runs at or after the frozen
+    IST cutoff, including when there are no ticks. A null cutoff allows the basket to carry subject to its
+    other protection and expiry rules (`backend/api/services/protection_runtime.py`,
+    `backend/strategies/market_session.py`).
   - The ratcheted state is persisted under run metadata `trailing_stops` before any exit claim. Ordinary run
     saves preserve that key, and only `update_trailing_stops` moves it, so the best value survives a restart
     (`backend/api/services/protection_runtime.py:821-833`,
@@ -961,7 +990,9 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   - A triggered owner-run verdict both **blocks** increases (`OPTION_ADJUSTMENT_PROTECTION_ACTIVE`,
     `OPTIONS_PROTECTION_TRIGGERED`) and submits the run's short-first staged exit. Confirmed fills and terminal order
     states are read in account-scoped batches; cancelled/rejected unfilled remainders receive a new fenced attempt,
-    while hedges remain held until every short is proven closed (`staged_exit.py`).
+    while hedges remain held until every short is proven closed. Once staged fills prove the live run is flat
+    and no stage order remains working, the run moves to `exited`. The same transaction releases protection
+    ownership, clears the action state and removes the active stage reference (`staged_exit.py`, `ownership.py:743`).
   - Paper owner protection reads account-scoped paper order receipts and actual fill prices, claims the option run's
     exit transition, and releases ownership after confirmed flat. It can act after the hosted worker closes
     (`backend/options/protection/paper_exit.py:14`, `backend/api/services/protection_runtime.py:127-158,679-850`).

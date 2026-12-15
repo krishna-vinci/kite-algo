@@ -1410,12 +1410,15 @@ def test_interval_downgrade_preserves_history_and_disables_schedule(interval_sch
     assert _scalar(disposable_db, "SELECT COUNT(*) FROM strategy_schedule_occurrences") == 1
 
 
-@pytest.mark.parametrize(("structure", "mark_move", "trigger"), [
-    ("iron_condor", 1, "stop_loss"),
-    ("short_straddle", 9, "stop_loss"),
-    ("iron_condor", -1, "profit_target"),
+@pytest.mark.parametrize(("structure", "mark_move", "trigger", "exits"), [
+    ("iron_condor", 1, "stop_loss", None),
+    ("short_straddle", 9, "stop_loss", None),
+    ("iron_condor", -1, "profit_target", None),
+    ("iron_condor", 1, "max_loss_inr", {"max_loss_inr": 40, "time_exit": None}),
 ])
-def test_ready_made_protection_closes_paper_shorts_first(disposable_db, paper_env, monkeypatch, structure, mark_move, trigger):
+def test_ready_made_protection_closes_paper_shorts_first(
+    disposable_db, paper_env, monkeypatch, structure, mark_move, trigger, exits,
+):
     from types import SimpleNamespace
 
     from backend.api.repositories.algo_worker_repo import SqlAlchemyAlgoWorkerRepository
@@ -1453,7 +1456,7 @@ def test_ready_made_protection_closes_paper_shorts_first(disposable_db, paper_en
         """, params)
 
     preview = build_ready_made(market, ReadyMadeRequest(
-        structure=structure, wing_width=1, lots=2, target_inr=35 if trigger == "profit_target" else None,
+        structure=structure, wing_width=1, lots=2, target_inr=35 if trigger == "profit_target" else None, exits=exits,
     ))
     with sf.begin() as session:
         session.add(HostedStrategy(
@@ -1478,8 +1481,17 @@ def test_ready_made_protection_closes_paper_shorts_first(disposable_db, paper_en
     ))
     assert proposed["plan"], proposed
     plan = proposed["plan"]
-    actual_rules = plan["resolved_plan"]["protection_policy"]["rules"]
-    assert actual_rules == preview["rules"]
+    preview_policy = preview["payload"]["protection_policy"]
+    resolved_policy = plan["resolved_plan"]["protection_policy"]
+    assert resolved_policy["rules"] == preview_policy["rules"]
+    if exits is None:
+        assert preview["rules"] == [
+            {**rule, "unit": "inr", "distance_now": abs(rule["threshold"]), "inr_at_trigger": rule["threshold"]}
+            for rule in preview_policy["rules"]
+        ]
+    else:
+        assert resolved_policy["exits"] == preview_policy["exits"] == preview["exits"]
+        assert {key: resolved_policy["exits"][key] for key in exits} == exits
     assert [(leg["tradingsymbol"], leg["quantity"]) for leg in plan["resolved_plan"]["legs"]] == [
         (leg["symbol"], leg["quantity"]) for leg in preview["legs"]
     ]
@@ -1506,7 +1518,9 @@ def test_ready_made_protection_closes_paper_shorts_first(disposable_db, paper_en
 
     option_run_id = _scalar(sf, "SELECT option_run_id FROM public.strategy_plan_option_runs")
     option_runs = DurableOptionRunStore(session_factory=sf)
-    assert option_runs.get_run(option_run_id).status == "entered"
+    entered = option_runs.get_run(option_run_id)
+    assert entered.status == "entered"
+    assert entered.protection["protection_policy"] == resolved_policy
     repo = SqlAlchemyAlgoWorkerRepository(session_factory=sf)
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
         algo_worker_repository=repo, paper_runtime_service=paper,

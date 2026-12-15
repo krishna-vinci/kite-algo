@@ -943,20 +943,16 @@ async def test_live_options_resize_roll_and_protective_exit_end_to_end(
         )
         assert broker_calls[0].payload["order"]["order_type"] == "MARKET"
 
-        # The run's own fills now prove it flat, so the platform's terminal write
-        # closes it - and the owner row is released in the SAME transaction (the
-        # B2.4 terminal hook), which is the continuity this slice owns. This is
-        # the store's own status write, the one production performs when a
-        # structure closes.
+        # The last staged fill closes the durable run and releases the owner.
         from backend.options.execution.durable_store import DurableOptionRunStore
 
         runs = DurableOptionRunStore(session_factory=pg["factory"])
         closed = runs.get_run(run_id)
-        assert str(closed.status) == "entered", closed.status
-        closed.status = "exited"
-        runs.save_run(closed)
-        assert runs.get_run(run_id).status == "exited"
-        assert _owner_row(pg["factory"], run_id)["state"] == "released"
+        assert closed.status == "exited", closed.status
+        assert closed.metadata["protection_exit_evidence"] == "confirmed_exit_fills"
+        released_owner = _owner_row(pg["factory"], run_id)
+        assert released_owner["state"] == "released"
+        assert released_owner["owner_run_id"] is None
         assert _owner_row_count(pg["factory"], run_id) == 1
         if not backup_enabled:
             assert all(method == "ORDER" for method, _, _ in kite.events)
