@@ -1,5 +1,5 @@
 import { orderState } from "@/features/portfolio/order-text";
-import { dockRows } from "@/features/strategies/lib/v2-model";
+import { dockRows, needsYou } from "@/features/strategies/lib/v2-model";
 import type { CheckView } from "@/features/platform/lib/readiness";
 import type { StrategyRowV2 } from "@/lib/owner/strategies-v2";
 import type { Portfolio, PortfolioOrder, PortfolioPosition } from "@/lib/owner/types";
@@ -92,7 +92,7 @@ export function summarize({
   accountDayPnl?: number | null;
   strategies?: StrategyRowV2[];
 }): DeckSummary {
-  const needing = strategies?.filter((row) => row.tab !== "archived" && row.needs_action != null && row.needs_action.code !== "APPROVAL_WAITING");
+  const needing = strategies?.filter((row) => needsYou(row));
   return {
     totalPnl: portfolio ? todayPnl(accountDayPnl, portfolio.positions) : null,
     openPositions: portfolio ? portfolio.positions.filter(isOpenPosition).length : null,
@@ -120,7 +120,7 @@ export function tabInfo(input: {
     },
     strategies: {
       count: rows?.length ?? null,
-      attention: (rows ?? []).some((row) => row.needs_action != null),
+      attention: (rows ?? []).some(needsYou),
     },
     alerts: { count: input.alerts?.length ?? null, attention: false },
   };

@@ -33,3 +33,11 @@ def reason_text(reason, *, fallback="The app recorded a problem with this run.")
     if "MISSED" in upper and ("DOWN" in upper or "OFFLINE" in upper):
         return _REASONS["RUNNER_DOWN"]
     return fallback
+
+
+_MISSED = {_REASONS["RUNNER_DOWN"], _REASONS["SLOT_MISSED"]}
+
+
+def is_missed_run(reason) -> bool:
+    """True when the reason only says a scheduled run was missed."""
+    return reason_text(reason, fallback="") in _MISSED

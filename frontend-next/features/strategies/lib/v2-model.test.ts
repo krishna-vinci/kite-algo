@@ -9,14 +9,16 @@ import {
   nearestExitText,
   rowActions,
   sortRows,
-  stateLine,
+  rowDetail,
+  outcomeShort,
+  needsYou,
   stateView,
   stripFigures,
   tabCounts,
 } from "@/features/strategies/lib/v2-model";
 import { codeRowV2, leg, lowerRule, strategyRowV2 } from "@/tests/strategy-v2";
 
-const done = strategyRowV2({ strategy_id: "done", tab: "done", state: "done", holdings: [], holds_text: "", outcome_text: "Closed by target, +₹331", nearest_exit: null, pnl: { today: 331, total: 331, realized: 331, unrealized: 0, as_of: null } });
+const done = strategyRowV2({ strategy_id: "done", tab: "done", state: "done", holdings: [], holds_text: "", outcome_text: "Target +₹331", nearest_exit: null, pnl: { today: 331, total: 331, realized: 331, unrealized: 0, as_of: null } });
 const waiting = strategyRowV2({
   strategy_id: "wait",
   state: "waiting_approval",
@@ -70,18 +72,34 @@ describe("summary strip", () => {
 });
 
 describe("state words", () => {
-  it("names a paused strategy that still holds something, and the rest in plain words", () => {
-    expect(stateView({ ...strategyRowV2(), schedule_enabled: false }).label).toBe("Holding, paused");
+  it("uses one short word per state", () => {
+    expect(stateView(strategyRowV2()).label).toBe("Holding");
+    expect(stateView(strategyRowV2({ state: "done" })).label).toBe("Done");
     expect(stateView(strategyRowV2({ state: "exiting" }))).toEqual({ label: "Exiting", tone: "wait" });
     expect(stateView(strategyRowV2({ state: "error" })).tone).toBe("red");
-    expect(stateView(waiting).label).toBe("Waiting for your approval");
+    expect(stateView(waiting).label).toBe("Waiting");
   });
 
-  it("joins the next run and the last event for scheduled rows only", () => {
-    const scheduled = codeRowV2({ tab: "scheduled", state: "scheduled" });
-    expect(stateLine(scheduled)).toBe("Next run tomorrow 09:30. Last run 09:30: no order needed, holding 6");
-    expect(stateLine(codeRowV2())).toBe("Last run 09:30: no order needed, holding 6");
-    expect(stateLine(done)).toBe("The option trade entered. All legs are filled.");
+  it("keeps the sentences for the tooltip: next run for scheduled rows, what needs you, details", () => {
+    const scheduled = codeRowV2({ tab: "scheduled", state: "scheduled", holdings: [] });
+    expect(rowDetail(scheduled)).toBe("Next run tomorrow 09:30.\nLast run 09:30: no order needed, holding 6");
+    expect(rowDetail(codeRowV2())).toContain("Holds: 6 NIFTYBEES");
+    expect(rowDetail(codeRowV2({ needs_action: { code: "EXIT_STUCK", text: "The exit has not finished." } }))).toContain("Needs you: The exit has not finished.");
+  });
+
+  it("gives a finished row one short outcome, or none", () => {
+    expect(outcomeShort({ outcome_text: "Target +₹331", raw_error: null })).toBe("Target +₹331");
+    expect(outcomeShort({ outcome_text: "Closed", raw_error: null })).toBe("Closed");
+    expect(outcomeShort({ outcome_text: "Finished.", raw_error: null })).toBe("");
+    expect(outcomeShort({ outcome_text: "The broker rejected the order.", raw_error: "ORDER_REJECTED" })).toBe("Stopped");
+  });
+
+  it("counts only a real need: never an approval, a finished or an archived row", () => {
+    const stuck = { code: "EXIT_STUCK", text: "x" };
+    expect(needsYou({ tab: "active", needs_action: stuck })).toBe(true);
+    expect(needsYou({ tab: "done", needs_action: stuck })).toBe(false);
+    expect(needsYou({ tab: "archived", needs_action: stuck })).toBe(false);
+    expect(needsYou({ tab: "active", needs_action: { code: "APPROVAL_WAITING", text: "x" } })).toBe(false);
   });
 
   it("writes the nearest exit as its label, level and distance", () => {

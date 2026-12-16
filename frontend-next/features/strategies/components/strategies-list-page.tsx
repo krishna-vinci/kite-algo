@@ -27,7 +27,8 @@ import {
   nearestExitText,
   rowActions,
   sortRows,
-  stateLine,
+  outcomeShort,
+  rowDetail,
   stateView,
   stripFigures,
   tabCounts,
@@ -176,7 +177,6 @@ function RowActions({ row, handlers }: Readonly<{ row: StrategyRowV2; handlers: 
           Exit now
         </Button>
       ) : null}
-      {actions.exiting ? <span className="text-xs text-dim">Exiting</span> : null}
       {actions.pause ? (
         <Button
           size="sm"
@@ -244,9 +244,9 @@ function ListRow({
 }: Readonly<{ row: StrategyRowV2; selected: boolean; onSelect: (checked: boolean) => void; handlers: RowHandlers }>) {
   const view = stateView(row);
   const done = row.tab === "done";
-  const line = stateLine(row);
-  const exit = done || row.tab === "archived" ? "" : nearestExitText(row.nearest_exit);
-  const needs = row.needs_action && row.needs_action.code !== "APPROVAL_WAITING" ? row.needs_action : null;
+  // Only something held has an exit ahead of it.
+  const exit = done || row.tab === "archived" || row.holdings.length === 0 ? "" : nearestExitText(row.nearest_exit);
+  const outcome = done ? outcomeShort(row) : "";
   const approval = row.pending_approval;
   return (
     <li
@@ -271,28 +271,17 @@ function ListRow({
           <TypeChip kind={row.type} />
           <ModeChip mode={row.mode} />
         </div>
-        {row.holds_text ? <p className="mt-1 text-xs text-muted-foreground">Holds: {row.holds_text}</p> : null}
       </div>
 
-      <div className={cn("col-span-2 col-start-2 row-start-2 min-w-0", AT_WIDE)}>
-        {done ? (
-          <StateLabel tone="off">{row.outcome_text ?? "Done"}</StateLabel>
-        ) : (
-          <StateLabel tone={view.tone}>{view.label}</StateLabel>
-        )}
-        {approval ? (
-          <p className="mt-0.5 text-xs text-muted-foreground">
-            {approval.summary}
-            {approval.max_loss_inr != null ? ` Most you can lose: ${rupees(approval.max_loss_inr)}.` : ""}
-          </p>
-        ) : null}
-        {needs ? <p className="mt-0.5 text-xs font-medium text-loss">Needs you: {needs.text}</p> : null}
-        {line ? <p className="mt-0.5 text-xs text-muted-foreground">{line}</p> : null}
-        {row.raw_error ? (
-          <details className="mt-1 text-xs text-muted-foreground">
-            <summary className="w-fit cursor-pointer text-dim hover:text-foreground">details</summary>
-            <pre className="mt-1 rounded bg-secondary/60 px-2 py-1.5 font-mono whitespace-pre-wrap break-words">{row.raw_error}</pre>
-          </details>
+      <div
+        className={cn("col-span-2 col-start-2 row-start-2 flex min-w-0 flex-wrap items-center gap-x-2", AT_WIDE)}
+        title={rowDetail(row)}
+        data-testid={`state-${row.strategy_id}`}
+      >
+        <StateLabel tone={view.tone}>{view.label}</StateLabel>
+        {outcome ? <span className="text-[13px] text-muted-foreground">{outcome}</span> : null}
+        {approval?.max_loss_inr != null ? (
+          <span className="text-xs text-muted-foreground">Max loss {rupees(approval.max_loss_inr)}</span>
         ) : null}
       </div>
 
@@ -510,7 +499,7 @@ export function StrategiesListPage() {
                 <div aria-hidden className={cn(ROW_GRID, "hidden border-b px-2 py-1.5 text-xs text-dim @4xl:grid")}>
                   <span />
                   <span>Strategy</span>
-                  <span>State and last event</span>
+                  <span>State</span>
                   <span className="text-right">P&amp;L today</span>
                   <span>Nearest exit</span>
                   <span />

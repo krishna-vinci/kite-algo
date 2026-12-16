@@ -347,9 +347,123 @@ def test_v2_done_outcome_text_names_the_trigger_and_rounded_rupee_result():
     from backend.platform.strategy_overview import _close_text
 
     run = SimpleNamespace(metadata={"paper_protection_exit": "trailing_stop"})
-    assert _close_text({}, run, {"total": 578.0}) == "Closed by trailing stop, +₹578"
-    assert _close_text({}, run, {"total": -185.0}) == "Closed by trailing stop, −₹185"
+    assert _close_text({}, run, {"total": 578.0}) == "Trailing stop +₹578"
+    assert _close_text({}, run, {"total": -185.0}) == "Trailing stop −₹185"
     assert _close_text(
         {"backend_protection_state": {"triggered_rule": "option:index_lower_boundary"}},
         None, {"total": 100.0},
-    ) == "Closed by range break, +₹100"
+    ) == "Range break +₹100"
+
+
+# --- Strategies overview truth rules (closed / flat option runs) -------------------------------------
+
+LEGS = [
+    {"leg_id": "buy", "exchange": "NFO", "tradingsymbol": "NIFTY26D2225750CE", "quantity": 65, "lot_size": 65,
+     "strike": 25750, "option_type": "CE"},
+    {"leg_id": "sell", "exchange": "NFO", "tradingsymbol": "NIFTY26D2225850CE", "quantity": 65, "lot_size": 65,
+     "strike": 25850, "option_type": "CE"},
+]
+OPEN = [
+    {"leg_id": "buy", "transaction_type": "BUY", "quantity": 65, "price": 190},
+    {"leg_id": "sell", "transaction_type": "SELL", "quantity": 65, "price": 120},
+]
+CLOSED = OPEN + [
+    {"leg_id": "buy", "transaction_type": "SELL", "quantity": 65, "price": 200},
+    {"leg_id": "sell", "transaction_type": "BUY", "quantity": 65, "price": 110},
+]
+TIME_EXIT = {"expiry": "2026-12-22", "rules": [
+    {"key": "time_exit", "metric": "nse_minutes", "operator": "gte", "threshold": 11 * 60},
+]}
+
+
+def _option_row(session_factory, monkeypatch, *, status, trades, broker_open=(), fresh=True, last_error=None,
+                one_off=True, env="live", increment=0, extra=None):
+    from types import SimpleNamespace
+
+    from backend.options.execution.models import OptionRunState
+    from backend.platform import strategy_overview as module
+
+    with session_factory.begin() as session:
+        _strategy(session, "hs_o", "NIFTY bull call spread 25750/25850", env)
+        session.add(StrategyJob(
+            id="job-o", strategy_id="hs_o", version_id="v", owner_id=OWNER, account_scope=ACCOUNT,
+            job_kind="finite", execution_mode=env, status="stopped", attempt=1, occurrence_key="manual:o:1",
+            max_duration_s=900, progress_deadline_s=300, last_error=last_error, created_at=NOW, updated_at=NOW,
+            params_snapshot={"structure": "bull_call_spread", "underlying": "NIFTY", "legs": LEGS if one_off else None},
+        ))
+    run = OptionRunState(
+        strategy_run_id="opt_run_o", product="NRML", status=status, legs=[dict(leg) for leg in LEGS],
+        protection=TIME_EXIT, trades=[dict(trade) for trade in trades], **(extra or {}),
+    )
+    link = SimpleNamespace(option_run_id="opt_run_o", execution_environment=env)
+    monkeypatch.setattr(module, "linked_runs", lambda *a, **k: {"hs_o": [(link, run)]})
+    view = module.BrokerView(fresh, broker_open)
+    monkeypatch.setattr(module, "broker_exposure", lambda *a, **k: {ACCOUNT: view})
+    monkeypatch.setattr(module, "broker_flat_coordinates", lambda *a, **k: {})
+    late = NOW + timedelta(hours=increment)
+    return module.overview(session_factory, OWNER, next_run=lambda _s: None, ticks={}, now=late)["strategies"][0]
+
+
+def test_closed_run_with_ledger_residue_and_flat_broker_is_done_with_an_incident(session_factory, monkeypatch):
+    # The bug: a closed spread whose ledger kept one leg open showed Error + "cannot account" + Exit now.
+    residue = OPEN + [{"leg_id": "sell", "transaction_type": "BUY", "quantity": 65, "price": 110}]
+    row = _option_row(session_factory, monkeypatch, status="exited", trades=residue)
+    assert (row["tab"], row["state"]) == ("done", "done")
+    assert row["needs_action"] is None and row["holdings"] == [] and row["holds_text"] == ""
+    assert row["nearest_exit"] is None
+    assert row["incident"]["code"] == "LEDGER_RESIDUE" and "NIFTY26D2225750CE" in row["incident"]["text"]
+
+
+def test_residue_on_a_live_run_is_flat_when_a_fresh_broker_shows_nothing_open(session_factory, monkeypatch):
+    row = _option_row(session_factory, monkeypatch, status="entered", trades=OPEN)
+    assert (row["tab"], row["state"], row["holdings"], row["needs_action"]) == ("done", "done", [], None)
+    assert row["incident"] is not None
+
+
+def test_stale_broker_view_keeps_the_ledger_holding_without_an_error(session_factory, monkeypatch):
+    row = _option_row(session_factory, monkeypatch, status="entered", trades=OPEN, fresh=False)
+    assert (row["tab"], row["state"]) == ("active", "holding")
+    assert len(row["holdings"]) == 2 and row["needs_action"] is None and row["incident"] is None
+
+
+def test_broker_exposure_the_run_cannot_account_for_needs_action(session_factory, monkeypatch):
+    row = _option_row(
+        session_factory, monkeypatch, status="exited", trades=OPEN,
+        broker_open={("NFO", "NIFTY26D2225750CE", "NRML")},
+    )
+    assert row["state"] == "error" and row["needs_action"]["code"] == "POSITION_UNACCOUNTED"
+    assert [item["symbol"] for item in row["holdings"]] == ["NIFTY26D2225750CE"]
+
+
+def test_flat_run_stored_as_exiting_shows_done(session_factory, monkeypatch):
+    row = _option_row(session_factory, monkeypatch, status="exiting", trades=CLOSED)
+    assert (row["tab"], row["state"], row["needs_action"], row["holdings"]) == ("done", "done", None, [])
+    assert row["outcome_text"]
+
+
+def test_holding_run_is_exiting_and_still_shows_its_holdings(session_factory, monkeypatch):
+    row = _option_row(session_factory, monkeypatch, status="exiting", trades=OPEN, fresh=False)
+    assert (row["tab"], row["state"]) == ("active", "exiting") and len(row["holdings"]) == 2
+
+
+def test_missed_scheduled_run_of_a_one_off_trade_is_not_shown(session_factory, monkeypatch):
+    row = _option_row(session_factory, monkeypatch, status="exited", trades=CLOSED, last_error="MISFIRE")
+    assert row["raw_error"] is None
+    assert "missed" not in (row["last_event_text"] or "").lower()
+    assert "missed" not in (row["outcome_text"] or "").lower()
+
+
+def test_overdue_clock_exit_is_not_the_nearest_exit(session_factory, monkeypatch):
+    # 11:00 IST exit, "now" is 12:30 IST.
+    held = _option_row(session_factory, monkeypatch, status="entered", trades=OPEN, fresh=False)
+    assert len(held["holdings"]) == 2 and held["nearest_exit"] is None
+
+
+def test_upcoming_exit_shows_while_holding(session_factory, monkeypatch):
+    ahead = _option_row(session_factory, monkeypatch, status="entered", trades=OPEN, fresh=False, increment=-3)
+    assert ahead["nearest_exit"]["rule"] == "time_exit" and ahead["nearest_exit"]["distance"] > 0
+
+
+def test_flat_run_has_no_nearest_exit(session_factory, monkeypatch):
+    flat = _option_row(session_factory, monkeypatch, status="exited", trades=CLOSED, increment=-3)
+    assert flat["holdings"] == [] and flat["nearest_exit"] is None

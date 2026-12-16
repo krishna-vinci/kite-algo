@@ -3,7 +3,7 @@
  * what its state says, which buttons it gets and why one is off. No React in here.
  */
 
-import { units } from "@/lib/format";
+import { rupees, units } from "@/lib/format";
 import type {
   ExitRuleView,
   StrategyHolding,
@@ -34,6 +34,11 @@ export function filterRows(rows: StrategyRowV2[], mode: ModeFilter, kind: KindFi
   });
 }
 
+/** A real need: not an approval (those have their own buttons), not an archived or finished row. */
+export function needsYou(row: Pick<StrategyRowV2, "tab" | "needs_action">): boolean {
+  return row.tab !== "archived" && row.tab !== "done" && row.needs_action != null && row.needs_action.code !== "APPROVAL_WAITING";
+}
+
 export function tabCounts(rows: StrategyRowV2[]): Record<StrategyTab, number> {
   const counts: Record<StrategyTab, number> = { active: 0, scheduled: 0, paused: 0, done: 0, archived: 0 };
   for (const row of rows) counts[row.tab] += 1;
@@ -42,7 +47,7 @@ export function tabCounts(rows: StrategyRowV2[]): Record<StrategyTab, number> {
 
 /** Rows with a stuck action come first (an approval is answered from the strip), then real money, then the biggest mover. */
 export function sortRows(rows: StrategyRowV2[]): StrategyRowV2[] {
-  const rank = (row: StrategyRowV2) => (row.needs_action && row.needs_action.code !== "APPROVAL_WAITING" ? 0 : 1);
+  const rank = (row: StrategyRowV2) => (needsYou(row) ? 0 : 1);
   return [...rows].sort(
     (a, b) =>
       rank(a) - rank(b) ||
@@ -85,9 +90,7 @@ export function stripFigures(rows: StrategyRowV2[], mode: ModeFilter): Strip {
     unknown,
     holding: inScope.filter((row) => row.holdings.length > 0).length,
     approvals: rows.filter((row) => row.tab !== "archived" && row.pending_approval != null).length,
-    needsAction: rows.filter(
-      (row) => row.tab !== "archived" && row.needs_action != null && row.needs_action.code !== "APPROVAL_WAITING",
-    ).length,
+    needsAction: rows.filter(needsYou).length,
   };
 }
 
@@ -95,9 +98,9 @@ export type Tone = "ok" | "wait" | "red" | "off";
 
 const STATE_LABEL: Record<StrategyState, { label: string; tone: Tone }> = {
   holding: { label: "Holding", tone: "ok" },
-  entering: { label: "Entering, sending orders", tone: "ok" },
+  entering: { label: "Entering", tone: "ok" },
   exiting: { label: "Exiting", tone: "wait" },
-  waiting_approval: { label: "Waiting for your approval", tone: "wait" },
+  waiting_approval: { label: "Waiting", tone: "wait" },
   running: { label: "Running", tone: "ok" },
   scheduled: { label: "Scheduled", tone: "off" },
   paused: { label: "Paused", tone: "off" },
@@ -105,23 +108,34 @@ const STATE_LABEL: Record<StrategyState, { label: string; tone: Tone }> = {
   error: { label: "Error", tone: "red" },
 };
 
-export function stateView(row: Pick<StrategyRowV2, "state" | "schedule_enabled" | "holdings">): { label: string; tone: Tone } {
-  const base = STATE_LABEL[row.state] ?? { label: "Unknown", tone: "off" as const };
-  // A paused strategy that still holds something keeps its rules running.
-  if (row.state === "holding" && row.schedule_enabled === false) return { label: "Holding, paused", tone: "ok" };
-  return base;
+export function stateView(row: Pick<StrategyRowV2, "state">): { label: string; tone: Tone } {
+  return STATE_LABEL[row.state] ?? { label: "Unknown", tone: "off" };
 }
 
 function sentence(text: string | null | undefined): string {
   return (text ?? "").trim();
 }
 
-/** The line under the state: when it runs next, then what happened last. */
-export function stateLine(row: StrategyRowV2): string {
-  if (row.tab === "done") return sentence(row.last_event_text);
+/** The sentences a row used to print. They now live in a tooltip: state, next run, last event, what needs you. */
+export function rowDetail(row: StrategyRowV2): string {
+  const needs = row.needs_action && row.needs_action.code !== "APPROVAL_WAITING" ? `Needs you: ${sentence(row.needs_action.text)}` : "";
+  const approval = row.pending_approval
+    ? `${sentence(row.pending_approval.summary)}${row.pending_approval.max_loss_inr != null ? ` Most you can lose: ${rupees(row.pending_approval.max_loss_inr)}.` : ""}`
+    : "";
+  const holds = row.holdings.length > 0 ? `Holds: ${sentence(row.holds_text)}` : "";
   const next = row.tab === "scheduled" || row.tab === "paused" ? sentence(row.next_run_text) : "";
-  const last = sentence(row.last_event_text) || sentence(row.state_text);
-  return [next, last].filter(Boolean).join(" ");
+  const incident = row.incident ? sentence(row.incident.text) : "";
+  const raw = row.raw_error ? `Details: ${sentence(row.raw_error)}` : "";
+  return [needs, approval, holds, next, sentence(row.last_event_text) || sentence(row.state_text), incident, raw]
+    .filter(Boolean)
+    .join("\n");
+}
+
+/** A finished row's one short outcome: "Target +₹331", "Closed", or "Stopped" when it ended on an error. */
+export function outcomeShort(row: Pick<StrategyRowV2, "outcome_text" | "raw_error">): string {
+  const text = sentence(row.outcome_text);
+  if (/^[A-Za-z ]{1,24}( [+−-]₹[\d,.]+)?$/.test(text) && !/^Finished/.test(text)) return text;
+  return row.raw_error ? "Stopped" : "";
 }
 
 /** "Range lower 25,733" or "Target ₹330": the level in the unit the rule uses. */
@@ -204,7 +218,7 @@ export function dockRows(rows: StrategyRowV2[]): StrategyRowV2[] {
     .sort(
       (a, b) =>
         Number(isLive(b)) - Number(isLive(a)) ||
-        Number(b.needs_action != null) - Number(a.needs_action != null) ||
+        Number(needsYou(b)) - Number(needsYou(a)) ||
         a.name.localeCompare(b.name),
     );
 }

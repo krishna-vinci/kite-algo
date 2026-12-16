@@ -40,7 +40,7 @@ const waiting = strategyRowV2({
   needs_action: { code: "APPROVAL_WAITING", text: "Waiting." },
 });
 const paused = codeRowV2({ strategy_id: "hs_paused", name: "intraday-check-live", tab: "paused", state: "paused", holdings: [], holds_text: "", schedule_enabled: false, pnl: { today: 0, total: 0, realized: 0, unrealized: 0, as_of: null }, raw_error: "Request: refused. OPTION_EXPIRY_CUTOFF_PASSED", state_text: "", last_event_text: "Stopped on 11 Dec." });
-const done = strategyRowV2({ strategy_id: "hs_done", name: "NIFTY bull call spread 26000/26100", tab: "done", state: "done", holdings: [], holds_text: "", nearest_exit: null, pnl: { today: 331, total: 331, realized: 331, unrealized: 0, as_of: null }, outcome_text: "Closed by target, +₹331", last_event_text: "Entered 10:06, closed 10:48, 42 min" });
+const done = strategyRowV2({ strategy_id: "hs_done", name: "NIFTY bull call spread 26000/26100", tab: "done", state: "done", holdings: [], holds_text: "", nearest_exit: null, pnl: { today: 331, total: 331, realized: 331, unrealized: 0, as_of: null }, outcome_text: "Target +₹331", last_event_text: "Entered 10:06, closed 10:48, 42 min" });
 const practice = codeRowV2({ strategy_id: "hs_paper", name: "nifty-trend-paper-4", mode: "paper" });
 
 function renderPage() {
@@ -71,7 +71,44 @@ describe("Strategies page", () => {
     expect(within(condor).getByText("Options trade")).toBeInTheDocument();
     expect(within(condor).getByText("Real money")).toBeInTheDocument();
     expect(within(condor).getByText("Range lower 25,733, 45 pts away")).toBeInTheDocument();
-    expect(within(condor).getByText(/Holds: Iron condor/)).toBeInTheDocument();
+    expect(within(condor).getByText("Holding")).toBeInTheDocument();
+    expect(within(condor).queryByText(/Holds:/)).not.toBeInTheDocument();
+    expect(screen.getByTestId("state-hs_condor")).toHaveAttribute("title", expect.stringContaining("Holds: Iron condor"));
+  });
+
+  it("renders each state as one short word with no sentences in the row", async () => {
+    const user = userEvent.setup();
+    const sentence = "The strategy is closing its positions.";
+    const exiting = strategyRowV2({ strategy_id: "hs_exiting", name: "Exiting trade", state: "exiting", state_text: sentence });
+    const error = codeRowV2({ strategy_id: "hs_error", name: "Errored trade", state: "error", needs_action: { code: "EXIT_STUCK", text: "The exit has not finished." }, last_event_text: "The broker rejected the order." });
+    const flat = strategyRowV2({
+      strategy_id: "hs_flat", name: "Closed spread", tab: "done", state: "done", holdings: [], holds_text: "", nearest_exit: null,
+      needs_action: null, outcome_text: "Time exit −₹172.25", last_event_text: "The option trade is closed.",
+    });
+    vi.mocked(fetchStrategiesOverviewV2).mockResolvedValue({ strategies: [strategyRowV2(), exiting, error, flat] });
+    renderPage();
+    const holding = await screen.findByTestId("strategy-hs_condor");
+    expect(within(holding).getByText("Holding")).toBeInTheDocument();
+    expect(within(holding).getByText("Range lower 25,733, 45 pts away")).toBeInTheDocument();
+    expect(within(holding).getByRole("button", { name: /Exit NIFTY iron condor.* now/ })).toBeInTheDocument();
+    expect(within(holding).queryByText(/entered|Managed until/i)).not.toBeInTheDocument();
+
+    const stuck = screen.getByTestId("strategy-hs_exiting");
+    expect(within(stuck).getByText("Exiting")).toBeInTheDocument();
+    expect(within(stuck).queryByText(sentence)).not.toBeInTheDocument();
+
+    const broken = screen.getByTestId("strategy-hs_error");
+    expect(within(broken).getByText("Error")).toBeInTheDocument();
+    expect(within(broken).queryByText(/Needs you|rejected/)).not.toBeInTheDocument();
+    expect(screen.getByTestId("state-hs_error")).toHaveAttribute("title", expect.stringContaining("Needs you: The exit has not finished."));
+
+    await user.click(screen.getByRole("tab", { name: /Done/ }));
+    const finished = screen.getByTestId("strategy-hs_flat");
+    expect(within(finished).getByText("Done")).toBeInTheDocument();
+    expect(within(finished).getByText("Time exit −₹172.25")).toBeInTheDocument();
+    expect(within(finished).queryByText(/Holds|closed\./)).not.toBeInTheDocument();
+    expect(within(finished).queryByRole("button", { name: /Exit|Pause/ })).not.toBeInTheDocument();
+    expect(within(finished).getByText("–")).toBeInTheDocument();
   });
 
   it("filters by money and kind, and the counts follow", async () => {
@@ -94,7 +131,9 @@ describe("Strategies page", () => {
     vi.mocked(rejectExecutionRequest).mockResolvedValue({} as never);
     renderPage();
     const row = await screen.findByTestId("strategy-hs_wait");
-    expect(within(row).getByText(/Most you can lose: ₹3,120/)).toBeInTheDocument();
+    expect(within(row).getByText("Waiting")).toBeInTheDocument();
+    expect(within(row).getByText("Max loss ₹3,120")).toBeInTheDocument();
+    expect(screen.getByTestId("state-hs_wait")).toHaveAttribute("title", expect.stringContaining("Buys 25900 CE"));
     expect(within(row).queryByRole("button", { name: /Exit/ })).not.toBeInTheDocument();
     await user.click(within(row).getByRole("button", { name: "Approve NIFTY bull call spread 25900/26000" }));
     await waitFor(() => expect(approveExecutionRequest).toHaveBeenCalledWith("hs_wait", "req_1"));
@@ -160,16 +199,19 @@ describe("Strategies page", () => {
     await waitFor(() => expect(bulkStrategies).toHaveBeenCalledWith("archive", ["hs_paused"]));
   });
 
-  it("keeps the raw error behind a details fold and shows a finished trade's outcome", async () => {
+  it("keeps sentences in a tooltip and shows a finished trade's one short outcome", async () => {
     const user = userEvent.setup();
     renderPage();
     await user.click(await screen.findByRole("tab", { name: /Paused/ }));
     const row = screen.getByTestId("strategy-hs_paused");
-    expect(within(row).getByText("details")).toBeInTheDocument();
-    expect(within(row).getByText(/OPTION_EXPIRY_CUTOFF_PASSED/)).not.toBeVisible();
+    expect(within(row).queryByText("details")).not.toBeInTheDocument();
+    expect(within(row).queryByText(/OPTION_EXPIRY_CUTOFF_PASSED|Stopped on/)).not.toBeInTheDocument();
+    expect(screen.getByTestId("state-hs_paused")).toHaveAttribute("title", expect.stringContaining("OPTION_EXPIRY_CUTOFF_PASSED"));
     await user.click(screen.getByRole("tab", { name: /Done/ }));
     const finished = screen.getByTestId("strategy-hs_done");
-    expect(within(finished).getByText("Closed by target, +₹331")).toBeInTheDocument();
+    expect(within(finished).getByText("Done")).toBeInTheDocument();
+    expect(within(finished).getByText("Target +₹331")).toBeInTheDocument();
+    expect(within(finished).queryByText(/Entered 10:06/)).not.toBeInTheDocument();
     expect(within(finished).getByRole("link", { name: "Journal entry" })).toHaveAttribute("href", "/journal");
     expect(within(finished).queryByRole("button", { name: /Exit/ })).not.toBeInTheDocument();
   });

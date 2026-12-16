@@ -79,6 +79,10 @@ describe("P&L today", () => {
     expect(summarize({ portfolio: p, problems: [], accountDayPnl: 77 }).totalPnl).toBe(77);
     expect(summarize({ portfolio: p, problems: [], accountDayPnl: null }).totalPnl).toBe(350);
   });
+  it("does not count a finished row that still carries a stale need", () => {
+    const stale = strategyRowV2({ strategy_id: "f", tab: "done", state: "done", holdings: [], needs_action: { code: "POSITION_UNACCOUNTED", text: "x" } });
+    expect(summarize({ portfolio: portfolio({}), problems: [], strategies: [stale] }).needsAction).toBe(0);
+  });
   it("counts active strategies and those that need the owner, but not an approval", () => {
     const summary = summarize({
       portfolio: portfolio({}),

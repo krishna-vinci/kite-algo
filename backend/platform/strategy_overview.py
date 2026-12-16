@@ -11,7 +11,7 @@ from backend.options.protection.policy_edit import number, option_rule_views, ru
 from backend.options.protection.staged_exit import StagedStructureExit, known_run_legs, unresolved_stage_claim
 from backend.options.strategy.ready_made import READY_MADE_STRUCTURES
 from backend.platform.owner_views import _last_log_lines, _latest_per_strategy
-from backend.platform.reason_text import reason_text
+from backend.platform.reason_text import is_missed_run, reason_text
 from backend.platform.strategy_pnl import StrategyPnlContext, get_strategy_pnl, mark, pnl_context
 from backend.strategies.attribution_models import (
     OptionProtectionOwner, OrderRequestStep, StrategyPlan, StrategyPlanOptionRun,
@@ -87,6 +87,39 @@ def broker_flat_coordinates(db, accounts, now):
     return flat
 
 
+class BrokerView:
+    """What the account's latest broker reconciliation says is open, by contract."""
+
+    def __init__(self, fresh=False, open_coordinates=()):
+        self.fresh = fresh
+        self.open = set(open_coordinates)
+
+
+def broker_exposure(db, accounts, now):
+    """Per account: is the broker reconciliation fresh, and which contracts it shows as open."""
+    views = defaultdict(BrokerView)
+    if accounts and db.bind.dialect.name == "postgresql":
+        query = text("""
+            SELECT account_id, exchange, tradingsymbol, product, net_quantity, last_reconciled_at
+            FROM public.account_positions WHERE account_id IN :accounts
+        """).bindparams(bindparam("accounts", expanding=True))
+        for account, exchange, symbol, product, quantity, seen in db.execute(query, {"accounts": sorted(accounts)}):
+            if quantity:
+                views[account].open.add((exchange, symbol, product))
+            if seen is not None and 0 <= (now - seen).total_seconds() <= 300:
+                views[account].fresh = True
+    return views
+
+
+def _flat_rule(broker, live):
+    """Is a leg flat? The broker never shows it open and, for a closed run or a fresh broker view, that settles it."""
+    def flat(coordinate, terminal):
+        if coordinate in broker.open:
+            return False
+        return terminal or (live and broker.fresh)
+    return flat
+
+
 def covered_option_coordinates(runs, broker_flat):
     covered = set()
     for link, run in runs:
@@ -100,16 +133,24 @@ def covered_option_coordinates(runs, broker_flat):
     return covered
 
 
-def _option_holdings(runs, ticks, broker_flat):
+def _option_holdings(runs, ticks, broker_flat, *, broker=None, residue=None):
+    """Held legs. With `broker`, a leg whose run is closed (or the fresh broker shows flat) is not held;
+    its ledger leftover goes to `residue` as an incident note."""
     holdings, covered = [], covered_option_coordinates(runs, broker_flat)
     for link, run in runs:
         net = StagedStructureExit.own_open_by_leg(run)
         legs = known_run_legs(run)
+        is_flat = _flat_rule(broker, link.execution_environment == "live") if broker is not None else None
         for leg in legs:
             quantity = net.get(str(leg.get("leg_id")), 0)
+            coordinate = _contract(leg, run)
+            if is_flat is not None and is_flat(coordinate, run.status in _TERMINAL):
+                covered.add(coordinate)
+                if quantity and residue is not None:
+                    residue.append((run.strategy_run_id, leg.get("tradingsymbol"), quantity))
+                continue
             if not quantity:
                 continue
-            coordinate = _contract(leg, run)
             covered.add(coordinate)
             prices = [
                 (number(fill.get("price") or fill.get("average_price")), abs(int(fill["quantity"])))
@@ -224,7 +265,10 @@ def _nearest(views):
             level = int(view["level"][:2]) * 60 + int(view["level"][3:])
         distance = view["distance"]
         return (distance > 0, view["armed"] is False, distance / max(abs(level), 1))
-    return min((view for view in views if view and view["distance"] is not None), key=rank, default=None)
+    # An overdue clock rule is stale ("578 min past the exit"), never the nearest exit.
+    return min((view for view in views if view and view["distance"] is not None
+                and not (view.get("unit") == "time" and view["distance"] < 0)),
+               key=rank, default=None)
 
 
 def _next_text(params, run, schedule, next_run, one_off):
@@ -249,16 +293,16 @@ def _close_text(runtime, run, pnl):
         triggered = str(run.metadata.get("paper_protection_exit") or triggered)
     label = "Closed"
     for words, name in (
-        (("max_loss",), "max loss cap"), (("trailing",), "trailing stop"),
-        (("time_exit",), "time exit"), (("index_lower", "index_upper"), "range break"),
-        (("target",), "target"), (("stop",), "stop loss"), (("owner",), "owner exit"),
+        (("max_loss",), "Max loss"), (("trailing",), "Trailing stop"),
+        (("time_exit",), "Time exit"), (("index_lower", "index_upper"), "Range break"),
+        (("target",), "Target"), (("stop",), "Stop loss"), (("owner",), "Owner exit"),
     ):
         if any(word in triggered for word in words):
-            label = f"Closed by {name}"
+            label = name
             break
-    if pnl["total"] is not None:
+    if pnl["total"]:
         value = pnl["total"]
-        label += f", {'−' if value < 0 else '+'}₹{abs(value):,.2f}".rstrip("0").rstrip(".")
+        label += f" {'−' if value < 0 else '+'}₹{abs(value):,.2f}".rstrip("0").rstrip(".")
     return label
 
 
@@ -336,6 +380,8 @@ def overview(session_factory, owner, *, next_run, ticks, now):
         )):
             books[(row.strategy_id, row.execution_environment)].append(row)
         runs = linked_runs(db, session_factory, ids)
+        accounts = {row.default_account_scope for row in strategies}
+        broker = broker_exposure(db, accounts, now) if runs else {}
         owner_rows = {row.option_run_id: row for row in db.scalars(select(OptionProtectionOwner).where(
             OptionProtectionOwner.strategy_id.in_(ids),
         ))}
@@ -356,7 +402,7 @@ def overview(session_factory, owner, *, next_run, ticks, now):
     try:
         return {"strategies": [
             _view(strategy, schedules, latest_job, latest_request, occurrences, logs, requests_by_strategy, unknown,
-                  active, books, runs, owner_rows, runtimes, plans, broker_flat, next_run, ticks, now)
+                  active, books, runs, owner_rows, runtimes, plans, broker_flat, broker, next_run, ticks, now)
             for strategy in strategies
         ]}
     finally:
@@ -364,14 +410,18 @@ def overview(session_factory, owner, *, next_run, ticks, now):
 
 
 def _view(strategy, schedules, jobs, requests, occurrences, logs, approvals, unknown, active, books,
-          runs, owner_rows, runtimes, plans, broker_flat, next_run, ticks, now):
+          runs, owner_rows, runtimes, plans, broker_flat, broker, next_run, ticks, now):
     sid, mode = strategy.id, strategy.default_execution_mode
     key = sid, mode
     schedule, job, request, occurrence = schedules.get(sid), jobs.get(sid), requests.get(sid), occurrences.get(sid)
     pnl = get_strategy_pnl(sid, mode)
     averages = pnl_context.get().averages.get(key, {})
     selected = [(link, run) for link, run in runs.get(sid, []) if link.execution_environment == mode]
-    holdings, covered = _option_holdings(selected, ticks, broker_flat.get(strategy.default_account_scope, set()))
+    residue = []
+    holdings, covered = _option_holdings(
+        selected, ticks, broker_flat.get(strategy.default_account_scope, set()),
+        broker=broker.get(strategy.default_account_scope, BrokerView()) if selected else None, residue=residue,
+    )
     book = [row for row in books[key] if (row.exchange, row.tradingsymbol, row.product) not in covered]
     for row in book:
         holdings.append(_holding(
@@ -411,6 +461,12 @@ def _view(strategy, schedules, jobs, requests, occurrences, logs, approvals, unk
     runtime = runtimes.get(runtime_id, {})
     raw = (request.refusal_code if request else None) or (job.last_error if job else None)
     last_line = logs.get(job.id) if job else None
+    if one_off:
+        # A one-off builder trade has no schedule, so a "missed run" note is noise.
+        raw = None if is_missed_run(raw) else raw
+        last_line = None if is_missed_run(last_line) else last_line
+        if occurrence and is_missed_run(occurrence.skip_reason):
+            occurrence = None
     working_exit = runtime.get("backend_protection_state") or {}
     working_reason = working_exit.get("exit_submission_status")
     if not raw and working_reason in {"stage_fills_pending", "stage_send_unknown", "staged_exit_failed"}:
@@ -420,7 +476,7 @@ def _view(strategy, schedules, jobs, requests, occurrences, logs, approvals, unk
         or request and request.status == "refused"
         or run and run.status in {"cleanup_required", "partial_entry"}
     )
-    exiting = bool(run and run.status not in _TERMINAL and (
+    exiting = bool(run and run.status not in _TERMINAL and holdings and (
         run.status in {"exit_previewed", "exiting", "partial_exit"}
         or owner_row and owner_row.state == "active" and owner_row.action_state != "none"
         or working_exit.get("exit_claim_id") or working_exit.get("triggered_rule")
@@ -428,26 +484,29 @@ def _view(strategy, schedules, jobs, requests, occurrences, logs, approvals, unk
     since = _timestamp((stage or {}).get("recorded_at") or working_exit.get("exit_claimed_at"))
     if since is None and owner_row:
         since = _timestamp(owner_row.updated_at)
+    status = run.status if run else None
+    if exiting:
+        status = "exiting"
+    elif run and not holdings and status in {"exiting", "partial_exit", "exit_previewed"}:
+        status = "exited"  # flat at the broker and in the ledger: the exit is over, whatever the stored status says
+    run_flat = bool(run and not holdings and (
+        status in _TERMINAL or run.trades and status not in {"entering", "adjusting", "exiting"}
+    ))
+    finished = run_flat
     code = None
     if pending_row:
         code = "APPROVAL_WAITING"
-    elif key in unknown or stage and stage.get("state") == "unknown":
+    elif (key in unknown or stage and stage.get("state") == "unknown") and not run_flat:
         code = "ORDER_OUTCOME_UNKNOWN"
     elif exiting and holdings and since and (now - since).total_seconds() >= 30:
         code = "EXIT_STUCK"
     elif any(row.unresolved_reason or row.identity_kind == "raw" for row in book) or (
-        holdings and (raw == "BROKER_POSITION_ABSENT" or run and run.status in _TERMINAL)
+        holdings and run and run.status in _TERMINAL
     ):
         code = "POSITION_UNACCOUNTED"
     elif holdings and failed:
         code = "FAILED_WITH_OPEN_POSITION"
 
-    status = run.status if run else None
-    if exiting:
-        status = "exiting"
-    finished = bool(run and (
-        run.status in _TERMINAL or run.trades and not holdings and status not in {"entering", "adjusting", "exiting"}
-    ))
     tab, state = _status(strategy, schedule, status, holdings, sid in active, approval, code, failed, one_off, finished)
     if strategy.archived_at is not None:
         code = None
@@ -463,6 +522,13 @@ def _view(strategy, schedules, jobs, requests, occurrences, logs, approvals, unk
         last_event = reason_text(last_line, fallback="The strategy evaluated its rules.")
     else:
         last_event = None
+    incident = None
+    if residue and not holdings:
+        incident = {
+            "code": "LEDGER_RESIDUE",
+            "text": "The run's ledger shows " + ", ".join(f"{qty:+d} {sym}" for _, sym, qty in residue[:4])
+            + " but the broker shows no position. Check the journal.",
+        }
     triggers = []
     if holdings:
         triggers = [view for link, option in selected if link.option_run_id in open_ids
@@ -477,6 +543,7 @@ def _view(strategy, schedules, jobs, requests, occurrences, logs, approvals, unk
             if state == "holding" and schedule_enabled is False else _STATE_TEXT[state]
         ),
         "needs_action": {"code": code, "text": _ACTION_TEXT[code]} if code else None,
+        "incident": incident,
         "holds_text": _short_holdings(holdings, run, shape), "holdings": holdings, "pnl": pnl,
         "nearest_exit": _nearest(triggers),
         "next_run_text": _next_text(params, run, schedule, next_run, one_off),

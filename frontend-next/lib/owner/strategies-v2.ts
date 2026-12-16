@@ -93,6 +93,8 @@ export type StrategyRowV2 = {
   holdings: StrategyHolding[];
   pnl: StrategyPnl;
   nearest_exit: ExitRuleView | null;
+  /** The ledger shows something the broker does not: a note for the journal, never an error. */
+  incident?: { code: string; text: string } | null;
   next_run_text: string | null;
   outcome_text: string | null;
   last_event_text: string | null;
