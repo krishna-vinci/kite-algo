@@ -9,7 +9,10 @@ from datetime import datetime, timezone, timedelta
 from typing import List, Dict, Any, Optional
 from kiteconnect import KiteConnect
 
+from backend.market.envelope import MarketSourceUnavailable
+
 from .candle_storage import CandleStorage, IST
+from .historical_limiter import get_historical_limiter, is_kite_too_many_requests
 
 logger = logging.getLogger(__name__)
 
@@ -194,20 +197,23 @@ class CandleIngestion:
         target_from = from_date.astimezone(IST)
         
         # Fetch in reverse chronological order (most recent first)
+        limiter = get_historical_limiter()
         while current_to > target_from:
             current_from = max(current_to - timedelta(days=max_days), target_from)
             
             try:
                 logger.debug(f"Fetching chunk: {instrument_token}|{interval} from {current_from} to {current_to}")
                 
-                records = await asyncio.to_thread(
-                    self.kite.historical_data,
-                    instrument_token,
-                    current_from,
-                    current_to,
-                    interval,
-                    continuous=False,
-                    oi=True
+                records = await limiter.run_async(
+                    lambda: asyncio.to_thread(
+                        self.kite.historical_data,
+                        instrument_token,
+                        current_from,
+                        current_to,
+                        interval,
+                        continuous=False,
+                        oi=True
+                    )
                 )
                 
                 if records:
@@ -220,7 +226,15 @@ class CandleIngestion:
                 # Rate limiting: Kite allows ~3 requests/second
                 await asyncio.sleep(0.35)
                 
+            except MarketSourceUnavailable:
+                raise
             except Exception as e:
+                if is_kite_too_many_requests(e):
+                    logger.error(
+                        f"Historical data still rate limited after one retry for "
+                        f"{instrument_token}|{interval}: {e}"
+                    )
+                    raise
                 logger.error(
                     f"Error fetching chunk for {instrument_token}|{interval} "
                     f"from {current_from} to {current_to}: {e}",
