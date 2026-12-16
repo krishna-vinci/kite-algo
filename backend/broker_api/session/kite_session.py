@@ -4,7 +4,8 @@ import logging
 import os
 from datetime import datetime
 from threading import Lock
-from typing import Optional
+from time import monotonic
+from typing import Callable, Optional
 
 from fastapi import Depends, HTTPException, Request
 from kiteconnect import KiteConnect
@@ -18,6 +19,9 @@ from .kite_auth import API_KEY
 logger = logging.getLogger(__name__)
 
 KITE_HTTP_TIMEOUT_SECONDS = max(3, int(os.getenv("KITE_HTTP_TIMEOUT_SECONDS", "7")))
+_expiry_log_lock = Lock()
+_last_expiry_log = float("-inf")
+_system_expiry_handler: Callable[[str], None] | None = None
 
 
 class KiteSession(Base):
@@ -33,7 +37,22 @@ def get_kite_session_id(request: Request) -> Optional[str]:
     return request.headers.get("x-session-id") or request.cookies.get("kite_session_id")
 
 
-def _handle_session_expiry(session_id: Optional[str]) -> None:
+def set_system_expiry_handler(handler: Callable[[str], None] | None) -> None:
+    global _system_expiry_handler
+    _system_expiry_handler = handler
+
+
+def _handle_session_expiry(session_id: Optional[str], access_token: str) -> None:
+    global _last_expiry_log
+    handler = _system_expiry_handler
+    if session_id == "system" and handler is not None:
+        handler(access_token)
+
+    with _expiry_log_lock:
+        now = monotonic()
+        if now - _last_expiry_log < 30.0:
+            return
+        _last_expiry_log = now
     logger.warning(
         "Kite session expiry hook triggered",
         extra={"kite_session_id": session_id or "unknown"},
@@ -50,7 +69,7 @@ def build_kite_client(access_token: str, *, session_id: Optional[str] = None) ->
     kite.set_access_token(access_token)
 
     try:
-        kite.set_session_expiry_hook(lambda: _handle_session_expiry(session_id))
+        kite.set_session_expiry_hook(lambda: _handle_session_expiry(session_id, access_token))
     except Exception:
         logger.debug("Unable to register Kite session expiry hook", exc_info=True)
 

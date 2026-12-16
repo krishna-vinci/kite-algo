@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
+from threading import Lock
 from time import monotonic
 from typing import Any
 
@@ -26,7 +27,8 @@ from backend.strategies.market_session import IST, session_state
 
 
 logger = logging.getLogger(__name__)
-BROKER_PROBE_INTERVAL_S = 300.0
+BROKER_PROBE_INTERVAL_S = 60.0
+BROKER_TOKEN_EXPIRED = "System Kite access token expired (TokenException)"
 REFRESH_INTERVAL_S = 10.0
 MAX_GATE_AGE_S = 120.0
 BACKUP_MARKER = Path("/backup-status/LAST_SUCCESS")
@@ -59,6 +61,7 @@ class _BrokerProbe:
 
 
 _broker_probe: _BrokerProbe | None = None
+_broker_probe_lock = Lock()
 _cache: tuple[Readiness, float] | None = None
 _cache_lock = asyncio.Lock()
 _last_entry_open: bool | None = None
@@ -216,6 +219,8 @@ async def _broker(now: datetime, readers: Readers) -> tuple[str, float | None, s
         return "down", age, probe.detail
     if age is None or age > 600:
         return "down", age, "Broker profile probe is older than 10 minutes"
+    if age > 180 and (await readers.nse_session(now))["open"]:
+        return "down", age, "Broker profile probe is older than 3 minutes during the NSE session"
     if not probe.user_id or probe.user_id != await readers.system_user_id():
         return "down", age, "Broker profile does not match the system session"
     return "ok", age, probe.detail
@@ -342,15 +347,26 @@ async def evaluate(*, now: datetime | None = None, readers: Readers | None = Non
 
 def record_broker_probe(*, ok: bool, user_id: str | None, detail: str, at: datetime) -> None:
     global _broker_probe, _cache
-    previous = _broker_probe
-    _broker_probe = _BrokerProbe(ok, user_id, detail, at)
-    _cache = None
+    with _broker_probe_lock:
+        previous = _broker_probe
+        if previous is not None and (
+            at < previous.at or detail == previous.detail == BROKER_TOKEN_EXPIRED
+        ):
+            return
+        _broker_probe = _BrokerProbe(ok, user_id, detail, at)
+        _cache = None
     if previous is not None and previous.ok and not ok:
         alert_owner_nowait(
             key=f"readiness:broker:{at.astimezone(IST):%Y-%m-%d}",
             title="Broker profile probe failed",
             message=detail,
         )
+
+
+def record_broker_token_expired() -> None:
+    record_broker_probe(
+        ok=False, user_id=None, detail=BROKER_TOKEN_EXPIRED, at=datetime.now(timezone.utc)
+    )
 
 
 def _record_gate_state(opened: bool, failing: list[str], at: datetime) -> None:
@@ -384,13 +400,14 @@ async def current(*, max_age_s: float = REFRESH_INTERVAL_S) -> Readiness:
                 probe = _broker_probe
                 started = monotonic()
                 snapshot = await evaluate()
-                if probe is _broker_probe:
-                    break
+                with _broker_probe_lock:
+                    if probe is _broker_probe:
+                        _cache = (snapshot, started)
+                        break
         except Exception:
             _cache = None
             _record_gate_state(False, ["readiness"], datetime.now(timezone.utc))
             raise
-        _cache = (snapshot, started)
         _record_gate_state(snapshot.entry_open, snapshot.failing, snapshot.checked_at)
         return snapshot
 

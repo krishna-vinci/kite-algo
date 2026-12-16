@@ -1,0 +1,202 @@
+import asyncio
+from datetime import datetime, timezone
+from threading import Event
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from backend.broker_api.session import kite_session, token_recovery
+from backend.platform import trading_readiness
+
+
+OLD_TOKEN = "fake-expired-token"
+NEW_TOKEN = "fake-replacement-token"
+
+
+class FakeKite:
+    def __init__(self, **kwargs):
+        pass
+
+    def set_access_token(self, token):
+        self.access_token = token
+
+    def set_session_expiry_hook(self, hook):
+        self.session_expiry_hook = hook
+
+    def profile(self):
+        if self.access_token == OLD_TOKEN:
+            self.session_expiry_hook()
+            raise token_recovery.TokenException("fake secret omitted from recovery logs")
+        return {"user_id": "A"}
+
+
+@pytest.fixture
+def broker(monkeypatch, tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'sessions.db'}")
+    kite_session.KiteSession.__table__.create(engine)
+    factory = sessionmaker(bind=engine)
+    with factory() as db:
+        for session_id, token, user in (
+            ("system", OLD_TOKEN, "A"), ("same-user", OLD_TOKEN, "A"), ("other-user", "other", "B"),
+        ):
+            kite_session.upsert_kite_session(db, session_id, token, broker_user_id=user)
+        db.commit()
+
+    clock = Mock(return_value=1000.0)
+    monkeypatch.setattr(kite_session, "API_KEY", "fake-key")
+    monkeypatch.setattr(kite_session, "KiteConnect", FakeKite)
+    monkeypatch.setattr(kite_session, "_system_expiry_handler", None)
+    monkeypatch.setattr(kite_session, "_last_expiry_log", float("-inf"))
+    monkeypatch.setattr(kite_session, "monotonic", clock)
+    monkeypatch.setattr(token_recovery, "SessionLocal", factory)
+    monkeypatch.setattr(token_recovery, "monotonic", clock)
+    monkeypatch.setattr(token_recovery, "set_component_status", Mock())
+    metadata = {}
+    monkeypatch.setattr(token_recovery, "get_meta", lambda: metadata.copy())
+    monkeypatch.setattr(token_recovery, "set_meta", metadata.__setitem__)
+    monkeypatch.setattr(trading_readiness, "_broker_probe", None)
+    monkeypatch.setattr(trading_readiness, "_cache", None)
+    monkeypatch.setattr(trading_readiness, "alert_owner_nowait", Mock())
+    trading_readiness.record_broker_probe(
+        ok=True, user_id="A", detail="Broker profile verified", at=datetime.now(timezone.utc),
+    )
+    try:
+        yield factory, clock, metadata
+    finally:
+        engine.dispose()
+
+
+async def fire_expiry(client, count=1):
+    def fire():
+        for _ in range(count):
+            with pytest.raises(token_recovery.TokenException):
+                client.profile()
+
+    await asyncio.to_thread(fire)
+
+
+async def broker_status():
+    inputs = trading_readiness.Readers(system_user_id=AsyncMock(return_value="A"))
+    return (await trading_readiness._broker(datetime.now(timezone.utc), inputs))[0]
+
+
+@pytest.mark.asyncio
+async def test_system_expiry_closes_broker_until_verified_rotation(broker, monkeypatch):
+    factory, _, metadata = broker
+    login_started, finish_login = Event(), Event()
+
+    def login():
+        login_started.set()
+        assert finish_login.wait(3)
+        return kite_session.build_kite_client(NEW_TOKEN), NEW_TOKEN
+
+    login_headless = Mock(side_effect=login)
+    monkeypatch.setattr(token_recovery, "login_headless", login_headless)
+    wake_order_runtime = Mock()
+    recovery = token_recovery.TokenRecovery(daily_login_ready=lambda: True, on_rotation=wake_order_runtime)
+    recovery.start(OLD_TOKEN)
+    old_client = kite_session.build_kite_client(OLD_TOKEN, session_id="system")
+    try:
+        await fire_expiry(kite_session.build_kite_client(OLD_TOKEN, session_id="other-user"))
+        assert await broker_status() == "ok"
+        await fire_expiry(old_client, 50)
+        assert await asyncio.to_thread(login_started.wait, 2)
+        assert await broker_status() == "down"
+        await fire_expiry(old_client, 50)
+        finish_login.set()
+        await recovery._task
+        await fire_expiry(old_client)
+        assert await broker_status() == "ok"
+    finally:
+        finish_login.set()
+        await recovery.stop()
+
+    login_headless.assert_called_once()
+    wake_order_runtime.assert_called_once()
+    with factory() as db:
+        assert kite_session.get_system_access_token(db) == NEW_TOKEN
+        assert {
+            row.session_id: row.access_token for row in db.query(kite_session.KiteSession)
+        } == {"system": NEW_TOKEN, "same-user": NEW_TOKEN, "other-user": "other"}
+    assert metadata["daily_broker_login"]["mode"] == "token_recovery"
+    assert metadata["daily_broker_login"]["token_suffix"] == NEW_TOKEN[-6:]
+    assert await broker_status() == "ok"
+
+
+@pytest.mark.asyncio
+async def test_recovery_cooldown_and_three_failures_pause_until_daily_login(broker, monkeypatch, caplog):
+    _, clock, metadata = broker
+    login_headless = Mock(side_effect=RuntimeError("do-not-log-this-secret"))
+    monkeypatch.setattr(token_recovery, "login_headless", login_headless)
+    recovery = token_recovery.TokenRecovery(daily_login_ready=lambda: True, on_rotation=Mock())
+    recovery.start(OLD_TOKEN)
+    client = kite_session.build_kite_client(OLD_TOKEN, session_id="system")
+    try:
+        await fire_expiry(client, 50)
+        await recovery._task
+        assert login_headless.call_count == 1
+        assert caplog.text.count("Kite session expiry hook triggered") == 1
+        for seconds in (29, 30, 119, 120, 239, 240, 360):
+            clock.return_value = 1000 + seconds
+            await fire_expiry(client)
+            await recovery._task
+            assert login_headless.call_count == min(3, 1 + seconds // 120)
+            if seconds <= 30:
+                assert caplog.text.count("Kite session expiry hook triggered") == 1 + seconds // 30
+
+        token_recovery.set_component_status.assert_called_with("broker_bootstrap", "degraded", detail=(
+            "Kite token recovery failed (RuntimeError), attempt 3 of 3. "
+            "Automatic recovery paused until the next daily login"
+        ))
+        assert "do-not-log-this-secret" not in caplog.text
+        assert await broker_status() == "down"
+
+        metadata["daily_broker_login"] = {
+            "mode": "daily_scheduler", "status": "healthy", "last_success_at": "daily-login",
+        }
+        recovery.observe_system_token(OLD_TOKEN)
+        await fire_expiry(client)
+        await recovery._task
+        assert login_headless.call_count == 4
+    finally:
+        await recovery.stop()
+
+
+@pytest.mark.parametrize("scenario", ["unconfirmed_expiry", "wrong_account", "concurrent_rotation"])
+@pytest.mark.asyncio
+async def test_recovery_preserves_session_when_refresh_preconditions_fail(broker, monkeypatch, scenario):
+    factory, _, _ = broker
+    replacement = Mock()
+    replacement.profile.return_value = {"user_id": "B" if scenario == "wrong_account" else "A"}
+    login_headless = Mock(return_value=(replacement, NEW_TOKEN))
+    monkeypatch.setattr(token_recovery, "login_headless", login_headless)
+    expected_token = OLD_TOKEN
+    if scenario == "unconfirmed_expiry":
+        probe = Mock()
+        probe.profile.side_effect = ConnectionError("fake transport failure")
+        monkeypatch.setattr(token_recovery, "build_kite_client", Mock(return_value=probe))
+    elif scenario == "concurrent_rotation":
+        expected_token = "fake-intervening-token"
+
+        def rotate_during_login():
+            with factory() as db:
+                kite_session.rotate_broker_access_token(db, expected_token, broker_user_id="A")
+                db.commit()
+            return replacement, NEW_TOKEN
+
+        login_headless.side_effect = rotate_during_login
+
+    recovery = token_recovery.TokenRecovery(daily_login_ready=lambda: True, on_rotation=Mock())
+    recovery.start(OLD_TOKEN)
+    try:
+        await fire_expiry(kite_session.build_kite_client(OLD_TOKEN, session_id="system"))
+        await recovery._task
+    finally:
+        await recovery.stop()
+
+    assert login_headless.call_count == (0 if scenario == "unconfirmed_expiry" else 1)
+    with factory() as db:
+        assert kite_session.get_system_access_token(db) == expected_token
+    assert await broker_status() == "down"

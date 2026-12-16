@@ -27,7 +27,7 @@ def isolated_state(monkeypatch):
 
 @pytest.fixture
 def readers():
-    readiness.record_broker_probe(ok=True, user_id="A", detail="profile verified", at=ago(600))
+    readiness.record_broker_probe(ok=True, user_id="A", detail="profile verified", at=ago(180))
     return readiness.Readers(
         redis_ping=AsyncMock(return_value=True),
         system_user_id=AsyncMock(return_value="A"),
@@ -151,6 +151,7 @@ async def test_calendar_warns_inside_twenty_days_and_never_gates(readers, end, s
 
 @pytest.mark.asyncio
 async def test_closed_nse_session_skips_ticks(readers):
+    readiness.record_broker_probe(ok=True, user_id="A", detail="profile verified", at=NOW)
     readers.nse_session.return_value = {"open": False, "reason": "after_close"}
     readers.market_status.return_value = None
 
@@ -159,6 +160,19 @@ async def test_closed_nse_session_skips_ticks(readers):
     assert result.entry_open
     assert result.checks["ticks"].status == "skipped"
     readers.market_status.assert_not_awaited()
+
+
+@pytest.mark.parametrize("age, session_open, expected", [(200, True, "down"), (600, False, "ok"), (601, False, "down")])
+@pytest.mark.asyncio
+async def test_broker_profile_freshness_depends_on_nse_session(readers, monkeypatch, age, session_open, expected):
+    monkeypatch.setattr(readiness, "_broker_probe", None)
+    readiness.record_broker_probe(ok=True, user_id="A", detail="profile verified", at=ago(age))
+    readers.nse_session.return_value = {"open": session_open, "reason": "open" if session_open else "after_close"}
+
+    result = await readiness.evaluate(now=NOW, readers=readers)
+
+    assert result.checks["broker"].status == expected
+    assert readiness.BROKER_PROBE_INTERVAL_S == 60
 
 
 @pytest.mark.asyncio
@@ -216,12 +230,16 @@ async def test_broker_and_gate_alert_once_on_closing(readers, monkeypatch):
     monkeypatch.setattr(readiness, "evaluate", lambda: original(now=NOW))
 
     assert (await readiness.entry_gate())[0]
-    readiness.record_broker_probe(ok=False, user_id=None, detail="profile failed", at=NOW)
+    await asyncio.to_thread(readiness.record_broker_token_expired)
     assert not readiness.entry_gate_cached()[0]
-    assert not (await readiness.entry_gate())[0]
+    opened, evidence = await readiness.entry_gate()
+    assert not opened
+    assert evidence["checks"]["broker"]["status"] == "down"
+    assert "TokenException" in evidence["checks"]["broker"]["detail"]
     assert not (await readiness.entry_gate())[0]
     assert [alert["key"] for alert in alerts] == [
-        "readiness:broker:2026-12-07", "readiness:gate:broker:2026-12-07-10",
+        "readiness:broker:" + datetime.now(readiness.IST).date().isoformat(),
+        "readiness:gate:broker:2026-12-07-10",
     ]
 
 

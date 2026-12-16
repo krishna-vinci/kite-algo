@@ -37,6 +37,7 @@ from backend.broker_api.orders.order_runtime import order_loop_interval, order_s
 from backend.broker_api.orders.writer import connect_writer_database, kite_writer
 from backend.broker_api.session.kite_auth import API_KEY, login_headless
 from backend.broker_api.session.kite_session import KiteSession, build_kite_client, get_system_access_token, make_account_id, rotate_broker_access_token
+from backend.broker_api.session.token_recovery import TokenRecovery
 from backend.broker_api.orders.market_runtime_client import MarketDataRuntime, market_runtime_enabled
 from backend.platform.order_alerts import OrderAlertListener, feed_broker_order_book, order_alerts_enabled
 from backend.broker_api.options.options_greeks import prewarm_options_engine
@@ -497,17 +498,20 @@ async def _order_runtime_worker(app: FastAPI, writer_changed: asyncio.Event) -> 
 
 @asynccontextmanager
 async def combined_lifespan(app: FastAPI):
+    writer_changed = asyncio.Event()
+    token_recovery = TokenRecovery(daily_login_ready=daily_token_ready.is_set, on_rotation=writer_changed.set)
     try:
-        async with _app_lifespan(app):
+        async with _app_lifespan(app, writer_changed, token_recovery):
             yield
     finally:
+        await token_recovery.stop()
         await stop_reduction_recovery(app)
         await kite_writer.stop()
         set_component_status("kite_writer", "stopped", detail="Kite writer stopped")
 
 
 @asynccontextmanager
-async def _app_lifespan(app: FastAPI):
+async def _app_lifespan(app: FastAPI, writer_changed: asyncio.Event, token_recovery: TokenRecovery):
     global market_data_runtime
     # Perform headless login at startup and store the KiteConnect instance
     token_watcher_task = None
@@ -536,7 +540,6 @@ async def _app_lifespan(app: FastAPI):
     try:
         # Ensure the schema is applied before any other database operations
         run_schema_migrations()
-        writer_changed = asyncio.Event()
         ownership = None
 
         def on_writer_ownership(owned: bool) -> None:
@@ -627,6 +630,8 @@ async def _app_lifespan(app: FastAPI):
                     db.close()
             except Exception:
                 pass
+
+        token_recovery.start(at)
 
         app.state.journal_service = JournalService()
         journal_runtime_worker = JournalRuntimeWorker(service=app.state.journal_service)
@@ -858,6 +863,7 @@ async def _app_lifespan(app: FastAPI):
                         new_token = get_system_access_token(_db)
                     finally:
                         _db.close()
+                    token_recovery.observe_system_token(new_token)
                     if new_token and new_token != last_token:
                         old_fp = (last_token[-6:] if isinstance(last_token, str) else "")
                         new_fp = (new_token[-6:] if isinstance(new_token, str) else "")
