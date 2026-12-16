@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import date, timedelta
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from backend.market.deps import get_market_deps
 from backend.options.api.market_router import get_options_session_manager, router as market_router
 from tests.options.test_options_execution_routes import OPTIONS, _client as _worker_client
 
@@ -49,6 +51,47 @@ class _FakeManager:
 
     def get_watchlist(self):
         return [{"underlying": self._snapshot.get("underlying", "NIFTY"), "is_running": True}] if self._snapshot else []
+
+
+class _StartingManager(_FakeManager):
+    """Starts the session inside ensure_session, mirroring the live manager."""
+
+    def __init__(self, snapshot: dict):
+        super().__init__(None)
+        self._ready_snapshot = snapshot
+        self.ensure_calls: list[str] = []
+
+    async def ensure_session(self, underlying: str) -> bool:
+        self.ensure_calls.append(underlying)
+        await asyncio.sleep(0)
+        self._snapshot = self._ready_snapshot
+        return True
+
+
+class _NeverReadyManager(_FakeManager):
+    def __init__(self):
+        super().__init__(None)
+
+    async def ensure_session(self, _underlying: str) -> bool:
+        await asyncio.Event().wait()
+        return False
+
+
+class _OfflineDeps:
+    """Minimal market deps so route tests never open Redis or Kite."""
+
+    class _Cache:
+        async def get_or_fetch(self, *_args, **_kwargs):
+            raise RuntimeError("offline")
+
+        async def merge_baseline(self, *_args, **_kwargs):
+            return {}, True
+
+    def __init__(self):
+        self.cache = self._Cache()
+
+    async def is_market_open(self) -> bool:
+        return False
 
 
 def _build_snapshot() -> dict:
@@ -134,6 +177,15 @@ def _client(snapshot: dict | None):
     return client
 
 
+def _client_for(manager):
+    app = FastAPI()
+    app.include_router(market_router)
+    app.dependency_overrides[get_options_session_manager] = lambda: manager
+    app.dependency_overrides[get_market_deps] = lambda: _OfflineDeps()
+    client, _ = _worker_client(app)
+    return client
+
+
 def test_market_session_route_returns_snapshot_packet():
     response = _client(_build_snapshot()).get("/api/options/underlyings/NIFTY/session")
     assert response.status_code == 200
@@ -194,6 +246,41 @@ def test_market_chain_route_uses_selector_consistently():
     assert body["underlying"] == "NIFTY"
     assert body["expiry"] == _NEAREST_EXPIRY_ISO
     assert isinstance(body["chain"], list)
+
+
+def test_market_session_scoped_routes_await_ensure_on_first_call():
+    paths = [
+        "/api/options/underlyings/NIFTY/session",
+        "/api/options/underlyings/NIFTY/expiries",
+        "/api/options/underlyings/NIFTY/chain?expiry=nearest",
+        "/api/options/underlyings/NIFTY/analytics/oi-profile?expiry=nearest",
+        "/api/options/underlyings/NIFTY/analytics/pcr?expiry=nearest",
+        "/api/options/underlyings/NIFTY/analytics/max-pain?expiry=nearest",
+    ]
+    for path in paths:
+        manager = _StartingManager(_build_snapshot())
+        response = _client_for(manager).get(path)
+        assert response.status_code == 200, (path, response.text)
+        assert manager.ensure_calls == ["NIFTY"], path
+
+
+def test_market_chain_route_bounds_a_stuck_session_start(monkeypatch):
+    import backend.options.api.market_router as market_router_module
+
+    monkeypatch.setattr(market_router_module, "OPTION_SESSION_READY_TIMEOUT_S", 0.05)
+    response = _client_for(_NeverReadyManager()).get("/api/options/underlyings/NIFTY/chain")
+    assert response.status_code == 404
+    detail = response.json()["detail"]
+    assert detail["code"] == "OPTION_SESSION_NOT_FOUND"
+    assert detail["retry_after_s"] == 2
+
+
+def test_market_chain_route_keeps_the_unavailable_runtime_error():
+    app = FastAPI()
+    app.include_router(market_router)
+    response = TestClient(app).get("/api/options/underlyings/NIFTY/chain")
+    assert response.status_code == 503
+    assert response.json()["detail"] == "Market runtime not available"
 
 
 def test_market_mini_chain_route_with_window_2():

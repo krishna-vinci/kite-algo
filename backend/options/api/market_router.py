@@ -78,6 +78,63 @@ async def ensure_option_session(manager, underlying: str) -> bool:
         return False
 
 
+#: A first read for an underlying with no session waits this long for its start.
+OPTION_SESSION_READY_TIMEOUT_S = 8.0
+OPTION_SESSION_RETRY_AFTER_S = 2
+
+_SESSION_ENSURE_TASKS: set[asyncio.Task] = set()
+
+
+async def _ensure_option_session_ready(manager, underlying: str) -> bool:
+    """Start the session if needed, waiting at most ``OPTION_SESSION_READY_TIMEOUT_S``.
+
+    Returns ``True`` when the ensure is still pending at the deadline. The task
+    is left running so a slow start finishes in the background instead of being
+    cancelled half-way through ``OptionsSession.start``.
+    """
+    task = asyncio.create_task(ensure_option_session(manager, underlying))
+    _SESSION_ENSURE_TASKS.add(task)
+
+    def _finished(done: asyncio.Task) -> None:
+        _SESSION_ENSURE_TASKS.discard(done)
+        if not done.cancelled():
+            done.exception()
+
+    task.add_done_callback(_finished)
+    done, _ = await asyncio.wait((task,), timeout=OPTION_SESSION_READY_TIMEOUT_S)
+    if done:
+        return False
+    logger.info(
+        "Option session for %s not ready within %.1fs; continuing without waiting",
+        underlying,
+        OPTION_SESSION_READY_TIMEOUT_S,
+    )
+    return True
+
+
+def _with_session_retry_after(exc: HTTPException) -> HTTPException:
+    if not isinstance(exc.detail, dict):
+        return exc
+    return HTTPException(
+        status_code=exc.status_code,
+        detail={**exc.detail, "retry_after_s": OPTION_SESSION_RETRY_AFTER_S},
+        headers=exc.headers,
+    )
+
+
+async def _session_scoped_read(manager, underlying: str, read):
+    """Wait for the option session, then run one synchronous session-scoped read."""
+    timed_out = await _ensure_option_session_ready(manager, underlying)
+    try:
+        return read()
+    except HTTPException as exc:
+        if timed_out and exc.status_code in (404, 503):
+            retryable = _with_session_retry_after(exc)
+            if retryable is not exc:
+                raise retryable from exc
+        raise
+
+
 @router.post("/sessions")
 async def start_option_sessions(
     payload: OptionsSessionsStartPayload,
@@ -143,7 +200,9 @@ async def get_option_session(
     underlying: str,
     manager=Depends(get_options_session_manager),
 ):
-    return OptionsMarketService(manager).get_session(underlying)
+    return await _session_scoped_read(
+        manager, underlying, lambda: OptionsMarketService(manager).get_session(underlying)
+    )
 
 
 @router.get("/underlyings/{underlying}/expiries")
@@ -151,7 +210,9 @@ async def list_option_expiries(
     underlying: str,
     manager=Depends(get_options_session_manager),
 ):
-    return OptionsMarketService(manager).list_expiries(underlying)
+    return await _session_scoped_read(
+        manager, underlying, lambda: OptionsMarketService(manager).list_expiries(underlying)
+    )
 
 
 @router.get("/underlyings/{underlying}/chain")
@@ -162,7 +223,9 @@ async def get_option_chain(
     manager=Depends(get_options_session_manager),
     deps: MarketDeps = Depends(get_market_deps),
 ):
-    chain = OptionsMarketService(manager).get_chain(underlying, expiry)
+    chain = await _session_scoped_read(
+        manager, underlying, lambda: OptionsMarketService(manager).get_chain(underlying, expiry)
+    )
     # OI change, volume, change %, bid/ask for the strikes around ATM (batched Kite quotes).
     return await enrich_chain(deps, chain["underlying"], chain, window)
 
@@ -175,7 +238,9 @@ async def get_option_oi_profile(
     manager=Depends(get_options_session_manager),
     deps: MarketDeps = Depends(get_market_deps),
 ):
-    chain = OptionsMarketService(manager).get_chain(underlying, expiry)
+    chain = await _session_scoped_read(
+        manager, underlying, lambda: OptionsMarketService(manager).get_chain(underlying, expiry)
+    )
     return await build_oi_profile(deps, chain["underlying"], chain, window)
 
 
@@ -217,7 +282,9 @@ async def get_option_pcr(
     expiry: str | None = None,
     manager=Depends(get_options_session_manager),
 ):
-    return OptionsMarketService(manager).get_pcr(underlying, expiry)
+    return await _session_scoped_read(
+        manager, underlying, lambda: OptionsMarketService(manager).get_pcr(underlying, expiry)
+    )
 
 
 @router.get("/underlyings/{underlying}/analytics/max-pain")
@@ -226,4 +293,6 @@ async def get_option_max_pain(
     expiry: str | None = None,
     manager=Depends(get_options_session_manager),
 ):
-    return OptionsMarketService(manager).get_max_pain(underlying, expiry)
+    return await _session_scoped_read(
+        manager, underlying, lambda: OptionsMarketService(manager).get_max_pain(underlying, expiry)
+    )
