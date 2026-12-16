@@ -490,17 +490,17 @@ export async function resolveDeadSubmission(
 export async function fetchOptionExit(
   strategyId: string,
   optionRunId: string,
+  signal?: AbortSignal,
 ): Promise<OptionExitAssessment> {
   return apiFetch<OptionExitAssessment>(
     `${BASE}/${encodeURIComponent(strategyId)}/option-runs/${encodeURIComponent(optionRunId)}/exit`,
+    { signal },
   );
 }
 
 /**
- * Submit the owner-authorized discretionary exit for one stage, pinned to
- * the digest read from `fetchOptionExit`. A run may need more than one call
- * to this route to fully exit: hedges are released only after every short is
- * proven closed by confirmed fills, so `accepted` is not `complete`.
+ * Authorize the complete option-run exit using the digest from `fetchOptionExit`.
+ * The server advances the stages. Read their progress through the GET route.
  */
 export async function submitOptionExit(
   strategyId: string,

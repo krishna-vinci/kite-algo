@@ -445,6 +445,9 @@ describe("hosted options panel: dead-submission disposition", () => {
 describe("hosted options panel: exit structure (B2.6b S2)", () => {
   function exitAssessment(overrides: Partial<OptionExitAssessment> = {}): OptionExitAssessment {
     return {
+      stage: "closing shorts",
+      action_id: null,
+      needs_action: null,
       adjust_owner_state: "finished",
       protective_stage_state: "resolved",
       state: "residual",
@@ -476,7 +479,7 @@ describe("hosted options panel: exit structure (B2.6b S2)", () => {
     );
     // Wait for the assessment to load (the close plan renders) before the
     // caller clicks confirm, so the button is not still disabled mid-fetch.
-    await screen.findByText(/orders for this step/i);
+    await screen.findByText(/first orders/i);
     await waitFor(() => expect(screen.getByRole("button", { name: /^confirm$/i })).toBeEnabled());
     return user;
   }
@@ -500,9 +503,7 @@ describe("hosted options panel: exit structure (B2.6b S2)", () => {
         reason: "owner_exit",
       }),
     );
-    expect(await screen.findByTestId("option-exit-structure-complete-message")).toHaveTextContent(
-      /run closed/i,
-    );
+    expect(await screen.findByRole("status")).toHaveTextContent(/closing shorts/i);
   });
 
   it("shows a 409 OPTION_RUN_ADJUST_IN_FLIGHT refusal inline and re-reads the assessment", async () => {
@@ -522,7 +523,7 @@ describe("hosted options panel: exit structure (B2.6b S2)", () => {
     await waitFor(() => expect(fetchOptionExit).toHaveBeenCalledTimes(2));
   });
 
-  it("'accepted' shows the multi-stage message, not an exited run", async () => {
+  it("shows progress from the GET after the single exit POST", async () => {
     const run = optionRun({ repairable: false });
     vi.mocked(fetchOptionExit).mockResolvedValue(exitAssessment());
     vi.mocked(submitOptionExit).mockResolvedValue({
@@ -535,10 +536,9 @@ describe("hosted options panel: exit structure (B2.6b S2)", () => {
     const user = await openExitDialog(run);
     await user.click(screen.getByRole("button", { name: /^confirm$/i }));
 
-    const stageMessage = await screen.findByTestId("option-exit-structure-stage-message");
-    expect(stageMessage).toHaveTextContent(/stays open/i);
-    expect(screen.queryByTestId("option-exit-structure-complete-message")).not.toBeInTheDocument();
-    expect(screen.queryByText(/run closed/i)).not.toBeInTheDocument();
+    expect(await screen.findByRole("status")).toHaveTextContent(/closing shorts/i);
+    expect(submitOptionExit).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("button", { name: /^confirm$/i })).not.toBeInTheDocument();
   });
 });
 

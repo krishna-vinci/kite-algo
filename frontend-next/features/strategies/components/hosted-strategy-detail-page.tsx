@@ -2,11 +2,11 @@
 
 import Link from "next/link";
 import { useState } from "react";
-import { ChevronLeftIcon, ShieldPlusIcon } from "lucide-react";
+import { ShieldPlusIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { ModeChip } from "@/components/shared/mode-chip";
-import { LoadError, LoadingRows, PageHeader, Section, Surface } from "@/components/shared/page";
+import { LoadError, LoadingRows, Section, Surface } from "@/components/shared/page";
 import { UrlTabs, type UrlTab } from "@/components/shared/url-tabs";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -22,6 +22,8 @@ import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import { HostedAuthorizationPanel } from "@/features/strategies/components/hosted-authorization-panel";
+import { EditExitsSheet } from "@/features/strategies/components/edit-exits-sheet";
+import { ExitNowDialog } from "@/features/strategies/components/exit-now-dialog";
 import { HostedExecutionRequestsPanel } from "@/features/strategies/components/hosted-execution-requests-panel";
 import {
   CancelPendingWorkControl,
@@ -30,8 +32,12 @@ import {
 } from "@/features/strategies/components/hosted-options-panel";
 import { HostedSchedulePanel } from "@/features/strategies/components/hosted-schedule-panel";
 import { RunNow } from "@/features/strategies/components/run-now-dialog";
+import { OptionsOverview } from "@/features/strategies/components/options-overview";
+import { StrategyDetailHeader } from "@/features/strategies/components/strategy-detail-header";
 import { StrategyOverviewTab } from "@/features/strategies/components/strategy-overview-tab";
 import { StatusLabel } from "@/features/strategies/components/strategy-row";
+import { TimelineFeed } from "@/features/strategies/components/timeline-feed";
+import { PerformancePanel } from "@/features/journal/components/performance-panel";
 import {
   useCreateHostedVersion,
   useHostedJobs,
@@ -42,6 +48,8 @@ import {
   useStopHostedJob,
   useUpdateHostedStrategy,
 } from "@/features/strategies/hooks/use-hosted-strategies-queries";
+import { useStrategiesV2 } from "@/features/strategies/hooks/use-strategies-v2";
+import { useStrategyTimeline } from "@/features/strategies/hooks/use-strategy-timeline";
 import { hostedErrorMessage, jobStatusLabel, jobStatusTone } from "@/features/strategies/lib/format";
 import { LIVE_MODE } from "@/features/strategies/lib/modes";
 import { ACTIVE_RUN, strategyStatus } from "@/features/strategies/lib/overview";
@@ -277,11 +285,16 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
   const optionsQuery = useHostedOptions();
   const optionRuns = useOptionRuns(strategyId);
   const overview = useStrategiesOverview();
+  const v2 = useStrategiesV2();
+  const timeline = useStrategyTimeline(strategyId);
+  const [exiting, setExiting] = useState(false);
+  const [editing, setEditing] = useState(false);
 
   const strategy = strategyQuery.data;
   const versions = versionsQuery.data?.versions ?? [];
   const jobs = jobsQuery.data?.jobs ?? [];
   const row = overview.data?.strategies.find((item) => item.strategy_id === strategyId);
+  const live = v2.data?.strategies.find((item) => item.strategy_id === strategyId);
   const status = row ? strategyStatus(row, now) : null;
   const activeJob = jobs.find((job) => ACTIVE_RUN.has(job.status));
 
@@ -303,33 +316,60 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
     );
   }
 
-  const live = strategy.default_execution_mode === LIVE_MODE;
+  const isLive = strategy.default_execution_mode === LIVE_MODE;
   const usesOptions =
     (optionRuns.data?.runs.length ?? 0) > 0 ||
     optionRuns.data?.coverage === "unknown" ||
     (row?.option_runs_needing_owner ?? 0) > 0;
+  const runControl = activeJob ? (
+    <StopRun strategyId={strategyId} job={activeJob} />
+  ) : (
+    <RunNow strategy={strategy} versions={versions} jobs={jobs} />
+  );
 
   const tabs: UrlTab[] = [
     {
       value: "overview",
       label: "Overview",
-      content: row ? (
-        <StrategyOverviewTab strategy={row} />
-      ) : overview.isLoading ? (
-        <Surface>
-          <LoadingRows />
-        </Surface>
-      ) : (
-        <Surface>
-          <LoadError what="what it holds" onRetry={() => void overview.refetch()} />
-        </Surface>
-      ),
+      content:
+        live && live.type === "options_trade" && live.holdings.length > 0 ? (
+          <OptionsOverview row={live} onEdit={() => setEditing(true)} />
+        ) : row ? (
+          <div className="flex flex-col gap-8">
+            <StrategyOverviewTab strategy={row} />
+            <Section title="Latest" action={<Link href="?tab=activity" replace scroll={false} className="text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline">All events</Link>}>
+              <TimelineFeed events={timeline.events} loading={timeline.isLoading} error={timeline.isError} onRetry={timeline.refetch} limit={3} />
+            </Section>
+          </div>
+        ) : overview.isLoading ? (
+          <Surface>
+            <LoadingRows />
+          </Surface>
+        ) : (
+          <Surface>
+            <LoadError what="what it holds" onRetry={() => void overview.refetch()} />
+          </Surface>
+        ),
+    },
+    {
+      value: "performance",
+      label: "Performance",
+      content: <PerformancePanel strategyId={strategyId} mode={strategy.default_execution_mode} />,
     },
     {
       value: "activity",
-      label: "Activity",
+      label: "Timeline",
       content: (
         <div className="flex flex-col gap-8">
+          <Section title="What happened" note="in plain words, newest first">
+            <TimelineFeed
+              events={timeline.events}
+              loading={timeline.isLoading}
+              error={timeline.isError}
+              onRetry={timeline.refetch}
+              emptyText="Nothing has happened yet. It shows here after the first request or run."
+            />
+          </Section>
           <Section title="Runs">
             {jobsQuery.isLoading ? (
               <Surface>
@@ -368,6 +408,12 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
       label: "Advanced",
       content: (
         <div className="flex flex-col gap-8">
+          <Section title="Close everything it holds" note="step by step, with progress">
+            <div className="flex flex-wrap items-center gap-3">
+              <FlattenControl strategyId={strategyId} strategyName={strategy.name} live={isLive} />
+              <OnOff strategy={strategy} />
+            </div>
+          </Section>
           {usesOptions ? (
             <Section title="Options positions">
               <HostedOptionsPanel strategyId={strategyId} />
@@ -385,32 +431,26 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
 
   return (
     <div className="flex flex-col gap-6">
-      <div>
-        <Link
-          href="/strategies"
-          className="mb-2 inline-flex items-center gap-1 text-muted-foreground hover:text-foreground"
-        >
-          <ChevronLeftIcon className="size-4" aria-hidden />
-          Strategies
-        </Link>
-        <PageHeader
-          title={strategy.name}
-          badge={<ModeChip mode={strategy.default_execution_mode} />}
-          description={strategy.description}
-          actions={
-            <>
-              {activeJob ? (
-                <StopRun strategyId={strategyId} job={activeJob} />
-              ) : (
-                <RunNow strategy={strategy} versions={versions} jobs={jobs} />
-              )}
-              <OnOff strategy={strategy} />
-              <FlattenControl strategyId={strategyId} strategyName={strategy.name} live={live} />
-            </>
-          }
-        />
-      </div>
-      {status ? (
+      <StrategyDetailHeader
+        name={strategy.name}
+        description={strategy.description}
+        mode={strategy.default_execution_mode}
+        row={live}
+        loading={v2.isLoading}
+        failed={!live && !v2.isLoading}
+        onRetry={() => void v2.refetch()}
+        onExit={() => setExiting(true)}
+        onEdit={() => setEditing(true)}
+        runControl={runControl}
+        fallbackActions={
+          <>
+            {runControl}
+            <OnOff strategy={strategy} />
+            <FlattenControl strategyId={strategyId} strategyName={strategy.name} live={isLive} />
+          </>
+        }
+      />
+      {status && (!live || status.kind === "attention" || status.kind === "waiting") ? (
         <p className="flex flex-wrap items-center gap-x-3 gap-y-1">
           <StatusLabel kind={status.kind} label={status.label} />
           <span className="text-muted-foreground">{status.sentence}</span>
@@ -422,6 +462,8 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
         </p>
       ) : null}
       <UrlTabs tabs={tabs} label="Strategy" />
+      <ExitNowDialog row={exiting ? (live ?? null) : null} onOpenChange={(open) => !open && setExiting(false)} />
+      <EditExitsSheet row={editing ? (live ?? null) : null} onOpenChange={(open) => !open && setEditing(false)} />
     </div>
   );
 }

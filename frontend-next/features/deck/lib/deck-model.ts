@@ -1,14 +1,15 @@
 import { orderState } from "@/features/portfolio/order-text";
-import { ACTIVE_RUN, strategyStatus, type OverviewStatus } from "@/features/strategies/lib/overview";
+import { dockRows } from "@/features/strategies/lib/v2-model";
 import type { CheckView } from "@/features/platform/lib/readiness";
-import type { Portfolio, PortfolioOrder, PortfolioPosition, StrategyOverview } from "@/lib/owner/types";
+import type { StrategyRowV2 } from "@/lib/owner/strategies-v2";
+import type { Portfolio, PortfolioOrder, PortfolioPosition } from "@/lib/owner/types";
 
 export type DeckTab = "positions" | "orders" | "strategies" | "alerts";
 
 export const DECK_TABS: { value: DeckTab; label: string; key: string }[] = [
-  { value: "positions", label: "Positions", key: "1" },
-  { value: "orders", label: "Orders", key: "2" },
-  { value: "strategies", label: "Strategies", key: "3" },
+  { value: "strategies", label: "Strategies", key: "1" },
+  { value: "positions", label: "Positions", key: "2" },
+  { value: "orders", label: "Orders", key: "3" },
   { value: "alerts", label: "Alerts", key: "4" },
 ];
 
@@ -73,6 +74,10 @@ export type DeckSummary = {
   totalPnl: number | null;
   openPositions: number | null;
   workingOrders: number | null;
+  /** Strategies holding or running something now. Null until the strategies have loaded. */
+  activeStrategies: number | null;
+  /** Strategies with a real problem or a stuck action. */
+  needsAction: number | null;
   problems: DeckProblem[];
 };
 
@@ -80,21 +85,22 @@ export function summarize({
   portfolio,
   problems,
   accountDayPnl,
+  strategies,
 }: {
   portfolio: Portfolio | undefined;
   problems: DeckProblem[];
   accountDayPnl?: number | null;
+  strategies?: StrategyRowV2[];
 }): DeckSummary {
+  const needing = strategies?.filter((row) => row.tab !== "archived" && row.needs_action != null && row.needs_action.code !== "APPROVAL_WAITING");
   return {
     totalPnl: portfolio ? todayPnl(accountDayPnl, portfolio.positions) : null,
     openPositions: portfolio ? portfolio.positions.filter(isOpenPosition).length : null,
     workingOrders: portfolio ? portfolio.orders.filter(isWorkingOrder).length : null,
+    activeStrategies: strategies ? dockRows(strategies).length : null,
+    needsAction: needing ? needing.length : null,
     problems,
   };
-}
-
-export function isRecoveryRequired(strategy: StrategyOverview): boolean {
-  return strategy.last_run?.status === "recovery_required";
 }
 
 export type TabInfo = { count: number | null; attention: boolean };
@@ -102,11 +108,10 @@ export type TabInfo = { count: number | null; attention: boolean };
 /** Each tab's count is the number of rows it shows; the dot says a row needs the owner. */
 export function tabInfo(input: {
   portfolio: Portfolio | undefined;
-  strategies: StrategyOverview[] | undefined;
+  strategies: StrategyRowV2[] | undefined;
   alerts: unknown[] | undefined;
-  now: Date;
 }): Record<DeckTab, TabInfo> {
-  const rows = input.strategies ? deckStrategies(input.strategies, input.now) : undefined;
+  const rows = input.strategies ? dockRows(input.strategies) : undefined;
   return {
     positions: { count: input.portfolio?.positions.length ?? null, attention: false },
     orders: {
@@ -115,36 +120,8 @@ export function tabInfo(input: {
     },
     strategies: {
       count: rows?.length ?? null,
-      attention: (rows ?? []).some(({ strategy, status }) => status.kind === "attention" || isRecoveryRequired(strategy)),
+      attention: (rows ?? []).some((row) => row.needs_action != null),
     },
     alerts: { count: input.alerts?.length ?? null, attention: false },
   };
-}
-
-const URGENCY: Record<OverviewStatus["kind"], number> = { attention: 0, waiting: 1, running: 2, scheduled: 3, idle: 4, off: 5 };
-
-export type DeckStrategy = { strategy: StrategyOverview; status: OverviewStatus };
-
-/**
- * Strategies worth a row: running now, holding something, waiting for the owner, needing a check
- * after a stop, or a live strategy that is scheduled. Old failed runs and idle paper ones stay out.
- */
-export function deckStrategies(strategies: StrategyOverview[], now: Date): DeckStrategy[] {
-  return strategies
-    .map((strategy) => ({ strategy, status: strategyStatus(strategy, now) }))
-    .filter(
-      ({ strategy, status }) =>
-        strategy.holding.length > 0 ||
-        isRecoveryRequired(strategy) ||
-        status.kind === "running" ||
-        status.kind === "waiting" ||
-        Boolean(strategy.last_run && ACTIVE_RUN.has(strategy.last_run.status)) ||
-        (status.kind === "scheduled" && strategy.mode === "live"),
-    )
-    .sort(
-      (a, b) =>
-        URGENCY[a.status.kind] - URGENCY[b.status.kind] ||
-        Number(b.strategy.holding.length > 0) - Number(a.strategy.holding.length > 0) ||
-        a.strategy.name.localeCompare(b.strategy.name),
-    );
 }

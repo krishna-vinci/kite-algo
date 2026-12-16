@@ -1,7 +1,7 @@
 "use client";
 
-import { HostedStrategiesListPage } from "@/features/strategies/components/hosted-strategies-list-page";
+import { StrategiesListPage } from "@/features/strategies/components/strategies-list-page";
 
 export default function StrategiesPage() {
-  return <HostedStrategiesListPage />;
+  return <StrategiesListPage />;
 }

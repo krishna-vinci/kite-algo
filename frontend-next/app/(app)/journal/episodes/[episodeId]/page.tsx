@@ -2,7 +2,7 @@
 
 import { plainWord } from "@/lib/format";
 import { useStrategyName } from "@/components/journal/strategy-name";
-import { Suspense, useEffect, useRef, useState } from "react";
+import { Suspense, use, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 
@@ -336,8 +336,9 @@ function NotesPanel({ initialNotes, environmentId, episodeId, onSaved }: NotesPa
 // Main detail content
 // ---------------------------------------------------------------------------
 
+/** Next 16 hands a route's params over as a promise. Reading them as a plain object gave /episodes/undefined. */
 type EpisodeDetailPageProps = {
-  params: { episodeId: string };
+  params: Promise<{ episodeId: string }>;
 };
 
 export default function JournalEpisodeDetailPage(props: EpisodeDetailPageProps) {
@@ -353,6 +354,7 @@ export default function JournalEpisodeDetailPage(props: EpisodeDetailPageProps) 
 }
 
 function EpisodeDetailContent({ params }: EpisodeDetailPageProps) {
+  const { episodeId } = use(params);
   const searchParams = useSearchParams();
   const workspace = useOptionalJournalWorkspace();
   const [period, setPeriod] = useState<AnalysisPeriod>("month");
@@ -363,7 +365,7 @@ function EpisodeDetailContent({ params }: EpisodeDetailPageProps) {
     workspace?.selectedEnvironmentId ||
     "";
 
-  const requestKey = environmentId ? `${params.episodeId}:${environmentId}` : "";
+  const requestKey = environmentId ? `${episodeId}:${environmentId}` : "";
 
   const [detail, setDetail] = useState<JournalV2EpisodeDetailResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -378,7 +380,7 @@ function EpisodeDetailContent({ params }: EpisodeDetailPageProps) {
 
     fetchEpisodeDetail({
       environment_id: environmentId,
-      episode_id: params.episodeId,
+      episode_id: episodeId,
     })
       .then((res) => {
         if (!cancelled) {
@@ -592,7 +594,7 @@ function EpisodeDetailContent({ params }: EpisodeDetailPageProps) {
               <NotesPanel
                 initialNotes={notes}
                 environmentId={environmentId}
-                episodeId={params.episodeId}
+                episodeId={episodeId}
                 onSaved={(saved) => setNotes(saved)}
               />
             )}

@@ -994,6 +994,9 @@ export type OptionExitCloseLeg = {
 };
 
 export type OptionExitAssessment = {
+  stage: "closing shorts" | "selling hedges" | "done";
+  action_id: string | null;
+  needs_action: string | null;
   adjust_owner_state: OptionAdjustOwnerState;
   protective_stage_state: OptionProtectiveStageState;
   state: OptionExitState;
@@ -1010,10 +1013,8 @@ export type OptionExitActionPayload = {
 };
 
 /**
- * The first POST returns exactly one accepted stage; hedges stay until every
- * short is proven closed. `complete` means the run's own fills are flat and
- * it is exited. `blocked` is not a 409 — it is a named refusal in the normal
- * response envelope.
+ * One POST authorizes the entire exit. The GET assessment reports progress while
+ * the server proves the short fills and releases the hedges.
  */
 export type OptionExitActionResult = {
   status: OwnerActionStatus;
@@ -1022,6 +1023,8 @@ export type OptionExitActionResult = {
   items: OptionExitCloseLeg[];
   refusal?: string | null;
   audit_id?: string | null;
+  message?: string | null;
+  needs_action?: string | null;
 };
 
 // ---------------------------------------------------------------------------

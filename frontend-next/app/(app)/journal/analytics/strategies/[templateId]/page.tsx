@@ -1,5 +1,6 @@
 "use client";
 
+import { percentOf } from "@/lib/journal/format";
 import { StrategyName } from "@/components/journal/strategy-name";
 import Link from "next/link";
 import { useParams, useSearchParams } from "next/navigation";
@@ -86,7 +87,7 @@ function PerformanceMetrics({ m }: { m: AnalyticsMetrics }) {
       </MetricSection>
 
       <MetricSection title="Win / Loss">
-        <MetricRow label="Win rate" value={m.win_rate !== null ? `${Number(m.win_rate).toFixed(1)}%` : "—"} />
+        <MetricRow label="Win rate" value={m.win_rate !== null ? percentOf(m.win_rate) : "—"} />
         <MetricRow label="Wins / Losses" value={`${m.win_count}W · ${m.loss_count}L`} />
         <MetricRow label="Average win" value={<span className="text-[var(--green)]">{fmtCcy(m.average_win)}</span>} />
         <MetricRow label="Average loss" value={<span className="text-[var(--red)]">{fmtCcy(m.average_loss)}</span>} />
@@ -253,7 +254,7 @@ export default function JournalStrategyDeepDivePage() {
           <div className="rounded-lg border border-border/60 bg-background/40 px-3 py-1.5 text-center">
             <p className="text-xs text-muted-foreground">Win rate</p>
             <p className="mt-0.5 text-sm font-semibold tabular-nums">
-              {data.metrics.win_rate !== null ? `${Number(data.metrics.win_rate).toFixed(1)}%` : "—"}
+              {data.metrics.win_rate !== null ? percentOf(data.metrics.win_rate) : "—"}
             </p>
           </div>
           <div className="rounded-lg border border-border/60 bg-background/40 px-3 py-1.5 text-center">

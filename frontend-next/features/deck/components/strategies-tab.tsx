@@ -1,226 +1,215 @@
 "use client";
 
 import Link from "next/link";
-import { useMemo } from "react";
+import { ChevronRightIcon } from "lucide-react";
+import { useMemo, useState } from "react";
 
-import { DeckState, TD, TH } from "@/features/deck/components/deck-parts";
-import { useDeckLimits, type LimitsView } from "@/features/deck/hooks/use-deck-data";
-import { num } from "@/features/market/lib/format";
-import type { RuleRow } from "@/features/deck/lib/protection";
-import { deckStrategies } from "@/features/deck/lib/deck-model";
-import { FlattenControl } from "@/features/strategies/components/hosted-options-panel";
-import { LIVE_MODE } from "@/features/strategies/lib/modes";
-import { holdingText, runMessage, strategyResult } from "@/features/strategies/lib/overview";
-import { dayAndTime, gainClass, rupees, signedRupees } from "@/lib/format";
-import { portfolioPrices } from "@/lib/owner/prices";
-import { useNow } from "@/lib/owner/queries";
-import type { Portfolio, StrategiesOverview } from "@/lib/owner/types";
+import { ModeChip } from "@/components/shared/mode-chip";
+import { Button } from "@/components/ui/button";
+import { DeckState } from "@/features/deck/components/deck-parts";
+import { EditExitsSheet } from "@/features/strategies/components/edit-exits-sheet";
+import { ExitNowDialog } from "@/features/strategies/components/exit-now-dialog";
+import { PositionTable } from "@/features/strategies/components/options-overview";
+import { Pnl, StateLabel, TypeChip } from "@/features/strategies/components/strategy-parts";
+import { dockRows, nearestExitText, rowActions, stateView } from "@/features/strategies/lib/v2-model";
+import { units } from "@/lib/format";
+import type { StrategiesOverviewV2, StrategyRowV2 } from "@/lib/owner/strategies-v2";
+import type { Portfolio, PortfolioPosition } from "@/lib/owner/types";
 import { cn } from "@/lib/utils";
 
-function fmt(unit: RuleRow["unit"], value: number | string): string {
-  if (unit === "time") return timeText(value);
-  if (typeof value === "string") return value;
-  if (unit === "inr") return rupees(value);
-  if (unit === "index") return num(value, 0);
-  if (unit === "pct") return `${num(value, 1)}%`;
-  return `${num(value, 1)} pts`;
+type Query = { data: StrategiesOverviewV2 | undefined; isLoading: boolean; error: unknown; refetch: () => unknown };
+
+// A wide dock is one grid; a narrow one (a phone, or a small laptop window) stacks each row. It follows the dock's own width.
+const GRID =
+  "grid grid-cols-[28px_minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 @4xl:grid-cols-[28px_minmax(0,1.4fr)_86px_86px_minmax(0,1.1fr)_minmax(0,0.8fr)_220px]";
+const AT_WIDE = "@4xl:col-auto @4xl:row-auto";
+
+function manualPositions(portfolio: Portfolio | undefined): PortfolioPosition[] {
+  return (portfolio?.positions ?? []).filter((position) => position.quantity !== 0 && position.strategies.length === 0);
 }
 
-/** A time rule's threshold: "15:15" as given, or minutes after midnight. */
-function timeText(value: number | string): string {
-  if (typeof value === "string") return value;
-  const minutes = Math.round(value);
-  return `${String(Math.floor(minutes / 60) % 24).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
+function sum(values: (number | null | undefined)[]): number | null {
+  const known = values.filter((value): value is number => typeof value === "number" && Number.isFinite(value));
+  return known.length === 0 ? null : known.reduce((total, value) => total + value, 0);
 }
 
-function awayText(row: RuleRow): string {
-  if (row.away == null) return "";
-  if (row.away < 0) return " (passed)";
-  if (row.unit === "time") return ` (${num(row.away, 0)} min away)`;
-  return row.unit === "inr" ? ` (${rupees(row.away)} away)` : row.unit === "pct" ? ` (${num(row.away, 1)}% away)` : ` (${num(row.away, 0)} pts away)`;
+function Label({ children }: Readonly<{ children: string }>) {
+  return <span className="text-xs text-dim @4xl:hidden">{children}</span>;
 }
 
-/** One rule: "Stop ₹3,000 (₹1,940 away)", "Index lower 25,650 (250 pts away)", or the trailing stop with where it sits now. */
-function RuleLine({ row }: Readonly<{ row: RuleRow }>) {
-  if (row.trailing) {
-    const t = row.trailing;
-    // A percent trailing rule reports its levels in percent; only a legacy rupee rule reports rupees.
-    const show = (v: number) => (row.unit === "pct" ? `${num(v, 1)}%` : rupees(v));
-    if (t.active === false) {
-      return (
-        <span className="whitespace-nowrap">
-          Trailing: <span className="text-muted-foreground">not started{t.startAt != null ? `, starts at ${show(t.startAt)} ${row.unit === "pct" ? "gain" : "profit"}` : ""}</span>
-        </span>
-      );
-    }
-    if (t.stopNow != null) {
-      return (
-        <span className="whitespace-nowrap">
-          Trailing: stop {show(t.stopNow)}
-          {t.best != null ? <span className="text-muted-foreground"> (best {show(t.best)})</span> : null}
-        </span>
-      );
-    }
-    // The server has not said where the stop is: show the rule as set.
-    return (
-      <span className="whitespace-nowrap">
-        Trailing{t.startAt != null ? ` from ${show(t.startAt)}` : ""}
-        {t.trailBy != null ? `, by ${show(t.trailBy)}` : ""}
-      </span>
-    );
-  }
+function DockRow({
+  row,
+  expanded,
+  onToggle,
+  onExit,
+  onEdit,
+}: Readonly<{ row: StrategyRowV2; expanded: boolean; onToggle: () => void; onExit: () => void; onEdit: () => void }>) {
+  const view = stateView(row);
+  const actions = rowActions(row);
+  const href = `/strategies/${encodeURIComponent(row.strategy_id)}`;
+  const exit = nearestExitText(row.nearest_exit);
   return (
-    <span className="whitespace-nowrap">
-      {row.label} {fmt(row.unit, row.threshold)}
-      <span className={row.away != null && row.away < 0 ? "text-loss" : "text-muted-foreground"}>{awayText(row)}</span>
-    </span>
-  );
-}
-
-/** Every rule of the strategy's open runs with its distance from now; falls back to stop and target when only those are known. */
-function Limits({ limits, className }: Readonly<{ limits: LimitsView | undefined; className?: string }>) {
-  if (!limits) return null;
-  const rows: RuleRow[] = limits.rows;
-  return (
-    <span className={cn("flex flex-col text-xs", className)}>
-      {limits.premiumChangePct != null ? (
-        <span className="whitespace-nowrap">
-          Premium{" "}
-          <span className={limits.premiumChangePct >= 0 ? "text-gain" : "text-loss"}>
-            {limits.premiumChangePct >= 0 ? "+" : "−"}
-            {num(Math.abs(limits.premiumChangePct), 1)}%
+    <>
+      <li className={cn("border-b px-4 py-2 lg:px-5", GRID)} data-testid={`dock-${row.strategy_id}`}>
+        <div className="col-start-1 row-start-1 @4xl:col-auto @4xl:row-auto">
+          <button
+            type="button"
+            aria-expanded={expanded}
+            aria-label={`Show legs of ${row.name}`}
+            onClick={onToggle}
+            className="inline-flex size-6 items-center justify-center rounded text-muted-foreground hover:bg-secondary hover:text-foreground"
+          >
+            <ChevronRightIcon className={cn("size-3.5 transition-transform", expanded && "rotate-90")} aria-hidden />
+          </button>
+        </div>
+        <div className="col-start-2 row-start-1 min-w-0 @4xl:col-auto @4xl:row-auto">
+          <Link href={href} className="text-[13px] font-medium break-words hover:underline">
+            {row.name}
+          </Link>{" "}
+          <span className="inline-flex items-center gap-1.5 align-middle">
+            <TypeChip kind={row.type} />
+            <ModeChip mode={row.mode} />
           </span>
-        </span>
+        </div>
+        <div className={cn("col-start-3 row-start-1 text-right text-[13px] tabular-nums", AT_WIDE)}>
+          <Pnl value={row.pnl.today} />
+          <Label> today</Label>
+        </div>
+        <div className={cn("col-start-3 row-start-2 text-right text-[13px] tabular-nums", AT_WIDE)}>
+          <Pnl value={row.pnl.total} />
+          <Label> total</Label>
+        </div>
+        <div className={cn("col-span-2 col-start-2 row-start-3 min-w-0 text-[13px] text-muted-foreground empty:hidden", AT_WIDE)}>{exit}</div>
+        <div className={cn("col-start-2 row-start-2 text-[13px]", AT_WIDE)}>
+          <StateLabel tone={view.tone}>{view.label}</StateLabel>
+        </div>
+        <div className={cn("col-span-2 col-start-2 row-start-4 mt-1 flex flex-wrap gap-1.5 @4xl:mt-0 @4xl:justify-end", AT_WIDE)}>
+          {actions.edit === "exits" ? (
+            <Button size="sm" variant="outline" onClick={onEdit} aria-label={`Edit exits of ${row.name}`}>
+              Edit
+            </Button>
+          ) : actions.edit === "settings" ? (
+            <Button size="sm" variant="outline" asChild>
+              <Link href={`${href}?tab=schedule`} aria-label={`Edit settings of ${row.name}`}>
+                Edit
+              </Link>
+            </Button>
+          ) : null}
+          {actions.exit || actions.exiting ? (
+            <Button
+              size="sm"
+              variant="outline"
+              className="border-loss text-loss hover:text-loss"
+              onClick={onExit}
+              disabled={actions.exiting}
+              aria-label={`Exit ${row.name} now`}
+            >
+              Exit now
+            </Button>
+          ) : null}
+          <Button size="sm" variant="outline" asChild>
+            <Link href={href}>Open</Link>
+          </Button>
+        </div>
+      </li>
+      {expanded ? (
+        <li className="border-b bg-secondary/30 px-4 py-2 pl-14 lg:px-5 lg:pl-14">
+          {row.holdings.length > 0 ? (
+            <div className="max-w-[560px]">
+              <PositionTable row={row} />
+            </div>
+          ) : (
+            <p className="py-1 text-[13px] text-muted-foreground">It holds nothing right now.</p>
+          )}
+        </li>
       ) : null}
-      {rows.map((row) => (
-        <RuleLine key={row.key} row={row} />
-      ))}
-    </span>
+    </>
   );
 }
 
-type Query = { data: StrategiesOverview | undefined; isLoading: boolean; error: unknown; refetch: () => unknown };
+function ManualRow({ positions }: Readonly<{ positions: PortfolioPosition[] }>) {
+  const names = positions.slice(0, 3).map((position) => `${position.symbol} ${units(position.quantity)}`);
+  return (
+    <li className={cn("border-b px-4 py-2 lg:px-5", GRID)} data-testid="dock-manual">
+      <span className="col-start-1 row-start-1 @4xl:col-auto @4xl:row-auto" />
+      <div className="col-start-2 row-start-1 min-w-0 @4xl:col-auto @4xl:row-auto">
+        <span className="text-[13px] font-medium">Not from a strategy</span>
+        <p className="text-xs text-muted-foreground">
+          {positions.length} {positions.length === 1 ? "position" : "positions"} bought by hand in Kite: {names.join(", ")}
+          {positions.length > 3 ? ` and ${positions.length - 3} more` : ""}. No exit rules from this app.
+        </p>
+      </div>
+      <div className={cn("col-start-3 row-start-1 text-right text-[13px] tabular-nums", AT_WIDE)}>
+        <Pnl value={sum(positions.map((position) => position.day_pnl))} />
+        <Label> today</Label>
+      </div>
+      <div className={cn("col-start-3 row-start-2 text-right text-[13px] tabular-nums", AT_WIDE)}>
+        <Pnl value={sum(positions.map((position) => position.pnl))} />
+        <Label> total</Label>
+      </div>
+      <div className={cn("hidden @4xl:block", AT_WIDE)}>–</div>
+      <div className={cn("col-start-2 row-start-2 text-[13px] text-dim", AT_WIDE)}>Manual</div>
+      <div className={cn("col-span-2 col-start-2 row-start-3 mt-1 flex @4xl:mt-0 @4xl:justify-end", AT_WIDE)}>
+        <Button size="sm" variant="outline" asChild>
+          <Link href="/portfolio">Open in Portfolio</Link>
+        </Button>
+      </div>
+    </li>
+  );
+}
 
 /**
- * Running and holding strategies. Exit is the strategy page's own "Sell everything it holds"
- * control (FlattenControl, with its type-the-name confirmation), shown only for a strategy that
- * holds something. Stop and target are not in the overview data, so they are not shown here.
+ * One row per active strategy: result, nearest exit, state, and the buttons that matter (Edit, Exit now, Open).
+ * Legs show only when a row is opened. Positions bought by hand in Kite sit in one "Not from a strategy" row.
  */
-export function StrategiesTab({ query, portfolio, compact = false }: Readonly<{ query: Query; portfolio: Portfolio | undefined; compact?: boolean }>) {
-  const now = useNow();
-  const rows = useMemo(() => deckStrategies(query.data?.strategies ?? [], now), [query.data, now]);
-  const prices = useMemo(() => portfolioPrices(portfolio), [portfolio]);
-  const limits = useDeckLimits(useMemo(() => rows.filter(({ strategy, status }) => strategy.holding.length > 0 || status.kind === "running").map(({ strategy }) => strategy.strategy_id), [rows]));
+export function StrategiesTab({ query, portfolio }: Readonly<{ query: Query; portfolio: Portfolio | undefined; compact?: boolean }>) {
+  const rows = useMemo(() => dockRows(query.data?.strategies ?? []), [query.data]);
+  const manual = useMemo(() => manualPositions(portfolio), [portfolio]);
+  const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
+  const [exiting, setExiting] = useState<string | null>(null);
+  const [editing, setEditing] = useState<string | null>(null);
+  const all = query.data?.strategies ?? [];
+
+  function toggle(id: string) {
+    const next = new Set(open);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    setOpen(next);
+  }
+
   return (
-    <DeckState query={query} empty={() => rows.length === 0} emptyText="No strategies running or holding anything">
-      {() =>
-        compact ? (
-          <ul>
-            {rows.map(({ strategy, status }) => {
-              const result = strategyResult(strategy, prices);
-              const live = strategy.mode === LIVE_MODE;
-              const recovery = strategy.last_run?.status === "recovery_required";
-              return (
-                <li key={strategy.strategy_id} className="border-b px-3 py-2">
-                  <div className="flex items-baseline justify-between gap-3">
-                    <span className="min-w-0 truncate text-[13px] font-medium">
-                      <Link href={`/strategies/${encodeURIComponent(strategy.strategy_id)}`}>{strategy.name}</Link>
-                      {live ? (
-                        <span className="ml-2 rounded-sm border border-live-border bg-live-soft px-1.5 py-px text-xs font-medium text-live">Real money</span>
-                      ) : (
-                        <span className="ml-2 text-xs font-normal text-muted-foreground">Paper</span>
-                      )}
-                    </span>
-                    <span className={cn("shrink-0 text-[13px] font-medium tabular-nums", result ? gainClass(result.value) : "text-muted-foreground")}>
-                      {result ? `${signedRupees(result.value)}${result.complete ? "" : "*"}` : "–"}
-                    </span>
-                  </div>
-                  <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
-                    <Link href={status.href} className={cn("font-medium", status.kind === "attention" || recovery ? "text-loss" : "text-foreground")}>
-                      {status.label}
-                    </Link>
-                    <span className="text-muted-foreground">{holdingText(strategy)}</span>
-                    <Limits limits={limits.get(strategy.strategy_id)} className="basis-full" />
-                    <span className="ml-auto">
-                      {strategy.holding.length > 0 ? (
-                        <FlattenControl strategyId={strategy.strategy_id} strategyName={strategy.name} live={live} />
-                      ) : (
-                        <Link href={`/strategies/${encodeURIComponent(strategy.strategy_id)}`} className="underline underline-offset-4">
-                          Open
-                        </Link>
-                      )}
-                    </span>
-                  </div>
-                </li>
-              );
-            })}
-          </ul>
-        ) : (
-        <table className="w-full border-separate border-spacing-0">
-          <thead>
-            <tr>
-              <th className={TH}>Strategy</th>
-              <th className={TH}>State</th>
-              <th className={cn(TH, "text-right")}>P&amp;L</th>
-              <th className={TH}>Holds</th>
-              <th className={TH}>Exit rules</th>
-              <th className={TH}>Last signal</th>
-              <th className={TH}>
-                <span className="sr-only">Action</span>
-              </th>
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map(({ strategy, status }) => {
-              const result = strategyResult(strategy, prices);
-              const live = strategy.mode === LIVE_MODE;
-              const recovery = strategy.last_run?.status === "recovery_required";
-              const signal = runMessage(strategy.last_run?.last_line) ?? status.sentence;
-              const when = strategy.last_run?.started_at ?? null;
-              return (
-                <tr key={strategy.strategy_id} className="border-t">
-                  <td className={cn(TD, "font-medium")}>
-                    <Link href={`/strategies/${encodeURIComponent(strategy.strategy_id)}`} className="hover:underline hover:underline-offset-4">
-                      {strategy.name}
-                    </Link>
-                    {live ? (
-                      <span className="ml-2 rounded-sm border border-live-border bg-live-soft px-1.5 py-px text-xs font-medium text-live">Real money</span>
-                    ) : (
-                      <span className="ml-2 text-xs text-muted-foreground">Paper</span>
-                    )}
-                  </td>
-                  <td className={cn(TD, status.kind === "attention" || recovery ? "font-medium text-loss" : "text-foreground")}>
-                    <Link href={status.href} className="hover:underline hover:underline-offset-4">
-                      {status.label}
-                    </Link>
-                  </td>
-                  <td className={cn(TD, "text-right font-medium", result ? gainClass(result.value) : "text-muted-foreground")}>
-                    {result ? `${signedRupees(result.value)}${result.complete ? "" : "*"}` : "–"}
-                  </td>
-                  <td className={TD}>{holdingText(strategy)}</td>
-                  <td className={TD}>
-                    <Limits limits={limits.get(strategy.strategy_id)} />
-                  </td>
-                  <td className={cn(TD, "max-w-[15rem] truncate text-muted-foreground")} title={signal}>
-                    {signal}
-                    {when ? <span className="ml-2 text-xs">{dayAndTime(when, now)}</span> : null}
-                  </td>
-                  <td className={cn(TD, "text-right")}>
-                    {strategy.holding.length > 0 ? (
-                      <FlattenControl strategyId={strategy.strategy_id} strategyName={strategy.name} live={live} />
-                    ) : (
-                      <Link href={`/strategies/${encodeURIComponent(strategy.strategy_id)}`} className="text-[13px] underline underline-offset-4 hover:text-foreground">
-                        Open
-                      </Link>
-                    )}
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-        )
-      }
-    </DeckState>
+    <div className="@container">
+      <DeckState query={query} empty={() => false} emptyText="">
+        {() => (
+          <>
+            <div aria-hidden className={cn(GRID, "hidden border-b px-4 py-1.5 text-xs text-dim lg:px-5 @4xl:grid")}>
+              <span />
+              <span>Strategy</span>
+              <span className="text-right">P&amp;L today</span>
+              <span className="text-right">Total</span>
+              <span>Nearest exit</span>
+              <span>State</span>
+              <span />
+            </div>
+            {rows.length === 0 ? <p className="border-b p-3 text-[13px] text-muted-foreground">No active strategies.</p> : null}
+            <ul aria-label="Active strategies">
+              {rows.map((row) => (
+                <DockRow
+                  key={row.strategy_id}
+                  row={row}
+                  expanded={open.has(row.strategy_id)}
+                  onToggle={() => toggle(row.strategy_id)}
+                  onExit={() => setExiting(row.strategy_id)}
+                  onEdit={() => setEditing(row.strategy_id)}
+                />
+              ))}
+              {manual.length > 0 ? <ManualRow positions={manual} /> : null}
+            </ul>
+          </>
+        )}
+      </DeckState>
+      <ExitNowDialog row={all.find((row) => row.strategy_id === exiting) ?? null} onOpenChange={(next) => !next && setExiting(null)} />
+      <EditExitsSheet row={all.find((row) => row.strategy_id === editing) ?? null} onOpenChange={(next) => !next && setEditing(null)} />
+    </div>
   );
 }

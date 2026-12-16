@@ -489,11 +489,14 @@ export function useOptionExitAssessment(
   strategyId: string | null,
   optionRunId: string | null,
   enabled = true,
+  tracking = false,
 ) {
   return useQuery({
     queryKey: hostedKeys.optionExit(strategyId ?? "", optionRunId ?? ""),
-    queryFn: () => fetchOptionExit(strategyId as string, optionRunId as string),
+    queryFn: ({ signal }) => fetchOptionExit(strategyId as string, optionRunId as string, signal),
     enabled: Boolean(strategyId && optionRunId) && enabled,
+    refetchInterval: ({ state: { data } }) =>
+      enabled && data?.stage !== "done" && (tracking || data?.action_id) ? 1_000 : false,
   });
 }
 

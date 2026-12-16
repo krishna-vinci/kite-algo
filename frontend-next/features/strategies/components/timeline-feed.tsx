@@ -1,0 +1,60 @@
+"use client";
+
+import { LoadError, LoadingRows } from "@/components/shared/page";
+import { eventTimeLabel, type TimelineEvent, type TimelineTone } from "@/features/strategies/lib/timeline";
+import { useNow } from "@/lib/owner/queries";
+import { cn } from "@/lib/utils";
+
+const DOT: Record<TimelineTone, string> = {
+  ok: "bg-gain",
+  warn: "bg-warn",
+  blue: "bg-blue",
+  dim: "bg-dim",
+};
+
+/** What happened, newest first, in plain words. Order ids are folded away under "ids". */
+export function TimelineFeed({
+  events,
+  loading,
+  error,
+  onRetry,
+  limit,
+  emptyText = "Nothing has happened yet.",
+}: Readonly<{
+  events: TimelineEvent[];
+  loading: boolean;
+  error: boolean;
+  onRetry?: () => void;
+  limit?: number;
+  emptyText?: string;
+}>) {
+  const now = useNow();
+  if (loading) return <LoadingRows rows={3} />;
+  if (error) return <LoadError what="the timeline" onRetry={onRetry} />;
+  if (events.length === 0) return <p className="py-3 text-muted-foreground">{emptyText}</p>;
+  const shown = limit ? events.slice(0, limit) : events;
+  return (
+    <ul>
+      {shown.map((event) => (
+        <li
+          key={event.key}
+          className="relative grid grid-cols-[76px_14px_minmax(0,1fr)] gap-x-2 py-2 before:absolute before:top-0 before:bottom-0 before:left-[83px] before:w-px before:bg-border first:before:top-[18px] last:before:bottom-[calc(100%-18px)]"
+        >
+          <time dateTime={event.at} className="pt-0.5 text-xs text-dim tabular-nums">
+            {eventTimeLabel(event.at, now)}
+          </time>
+          <span aria-hidden className={cn("relative z-[1] mt-1.5 -ml-px size-[9px] rounded-full", DOT[event.tone])} />
+          <div className="min-w-0 break-words">
+            {event.text}
+            {event.ids ? (
+              <details className="mt-1 text-xs text-muted-foreground">
+                <summary className="w-fit cursor-pointer text-dim hover:text-foreground">ids</summary>
+                <pre className="mt-1 rounded bg-secondary/60 px-2 py-1.5 font-mono whitespace-pre-wrap break-words">{event.ids}</pre>
+              </details>
+            ) : null}
+          </div>
+        </li>
+      ))}
+    </ul>
+  );
+}

@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 
-import { deckStrategies, todayPnl, totalDayPnl, isWorkingOrder, readinessProblems, sortOrders, sortPositions, summarize, tabForKey, tabInfo } from "@/features/deck/lib/deck-model";
-import type { Portfolio, PortfolioOrder, PortfolioPosition, StrategyOverview } from "@/lib/owner/types";
+import { dockRows } from "@/features/strategies/lib/v2-model";
+import { todayPnl, totalDayPnl, isWorkingOrder, readinessProblems, sortOrders, sortPositions, summarize, tabForKey, tabInfo } from "@/features/deck/lib/deck-model";
+import type { Portfolio, PortfolioOrder, PortfolioPosition } from "@/lib/owner/types";
+import { codeRowV2, strategyRowV2 } from "@/tests/strategy-v2";
 
 function order(id: string, status: string, placed: string, over: Partial<PortfolioOrder> = {}): PortfolioOrder {
   return {
@@ -16,13 +18,6 @@ function position(symbol: string, quantity: number, pnl: number, day_pnl?: numbe
 
 function portfolio(over: Partial<Portfolio>): Portfolio {
   return { as_of: "", stale: false, funds: { available: 0, opening: 0, collateral: 0, used: 0 }, holdings: [], mutual_funds: { available: true, stale: false, as_of: null, holdings: [], sips: [], orders: [] }, positions: [], orders: [], ...over };
-}
-
-function strategy(id: string, over: Partial<StrategyOverview> = {}): StrategyOverview {
-  return {
-    strategy_id: id, name: id, description: null, enabled: true, mode: "live", approval: "auto", created_at: null, last_run: null, last_request: null,
-    awaiting_approval: 0, unresolved: 0, option_runs_needing_owner: 0, schedule: null, holding: [], fills: null, realized_pnl: null, ...over,
-  };
 }
 
 describe("deck summary", () => {
@@ -58,14 +53,13 @@ describe("deck summary", () => {
   });
 
   it("counts the rows each tab shows and flags the ones that need the owner", () => {
-    const now = new Date("2026-12-14T06:00:00Z");
-    const recovery = strategy("s1", { last_run: { job_id: "j", strategy_id: "s1", status: "recovery_required", execution_mode: "live", scheduled: false, replacement_blocked: true, started_at: null, finished_at: null, last_line: null } });
-    const info = tabInfo({ portfolio: p, strategies: [recovery, strategy("idle", { enabled: false })], alerts: undefined, now });
+    const stuck = strategyRowV2({ strategy_id: "s1", needs_action: { code: "EXIT_STUCK", text: "The exit is stuck." } });
+    const info = tabInfo({ portfolio: p, strategies: [stuck, codeRowV2({ strategy_id: "idle", tab: "paused", state: "paused", holdings: [] })], alerts: undefined });
     expect(info.positions).toEqual({ count: 3, attention: false });
     expect(info.orders).toEqual({ count: 4, attention: true });
     expect(info.strategies).toEqual({ count: 1, attention: true });
     expect(info.alerts).toEqual({ count: null, attention: false });
-    expect(tabInfo({ portfolio: undefined, strategies: undefined, alerts: [], now }).alerts.count).toBe(0);
+    expect(tabInfo({ portfolio: undefined, strategies: undefined, alerts: [] }).alerts.count).toBe(0);
   });
 });
 
@@ -85,6 +79,19 @@ describe("P&L today", () => {
     expect(summarize({ portfolio: p, problems: [], accountDayPnl: 77 }).totalPnl).toBe(77);
     expect(summarize({ portfolio: p, problems: [], accountDayPnl: null }).totalPnl).toBe(350);
   });
+  it("counts active strategies and those that need the owner, but not an approval", () => {
+    const summary = summarize({
+      portfolio: portfolio({}),
+      problems: [],
+      strategies: [
+        strategyRowV2({ strategy_id: "a", needs_action: { code: "EXIT_STUCK", text: "x" } }),
+        codeRowV2({ strategy_id: "b", needs_action: { code: "APPROVAL_WAITING", text: "x" } }),
+      ],
+    });
+    expect(summary.activeStrategies).toBe(2);
+    expect(summary.needsAction).toBe(1);
+    expect(summarize({ portfolio: undefined, problems: [] }).activeStrategies).toBeNull();
+  });
 });
 
 describe("deck ordering", () => {
@@ -103,22 +110,18 @@ describe("deck ordering", () => {
     expect(sortPositions([position("A", 1, 100), position("B", 1, -900), position("C", 1, 400)]).map((x) => x.symbol)).toEqual(["B", "C", "A"]);
   });
 
-  it("puts strategies needing a check first and skips idle ones and old failures", () => {
-    const now = new Date("2026-12-14T06:00:00Z");
-    const rows = deckStrategies(
-      [
-        strategy("quiet", { enabled: false }),
-        strategy("holds", { holding: [{ symbol: "X", exchange: "NSE", product: "CNC", quantity: 5, average_price: 10 }] }),
-        strategy("old-failure", { last_run: { job_id: "j", strategy_id: "old-failure", status: "failed", execution_mode: "live", scheduled: false, replacement_blocked: false, started_at: null, finished_at: null, last_line: null } }),
-        strategy("broken", { last_run: { job_id: "j", strategy_id: "broken", status: "recovery_required", execution_mode: "live", scheduled: false, replacement_blocked: true, started_at: null, finished_at: null, last_line: null } }),
-      ],
-      now,
-    );
-    expect(rows.map((r) => r.strategy.strategy_id)).toEqual(["broken", "holds"]);
+  it("lists the strategies holding or running something, real money first, and leaves out the rest", () => {
+    const rows = dockRows([
+      codeRowV2({ strategy_id: "paper", mode: "paper" }),
+      codeRowV2({ strategy_id: "quiet", tab: "scheduled", state: "scheduled", holdings: [] }),
+      strategyRowV2({ strategy_id: "live" }),
+      strategyRowV2({ strategy_id: "waiting", state: "waiting_approval", holdings: [] }),
+    ]);
+    expect(rows.map((row) => row.strategy_id)).toEqual(["live", "paper"]);
   });
 
   it("switches tabs by number", () => {
-    expect(tabForKey("3")).toBe("strategies");
+    expect(tabForKey("1")).toBe("strategies");
     expect(tabForKey("9")).toBeNull();
   });
 });

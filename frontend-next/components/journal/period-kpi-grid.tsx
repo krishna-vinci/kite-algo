@@ -1,5 +1,6 @@
 "use client";
 
+import { percentOf } from "@/lib/journal/format";
 import { useStrategyName } from "@/components/journal/strategy-name";
 import { Badge } from "@/components/ui/badge";
 import { MetricValue } from "@/components/shared/metric-value";
@@ -20,12 +21,6 @@ function fmtNum(v: string | number | null | undefined, dp = 2): string | null {
     minimumFractionDigits: dp,
     maximumFractionDigits: dp,
   });
-}
-
-function fmtPct(v: string | number | null | undefined): string | null {
-  const n = Number(v);
-  if (v === null || v === undefined || v === "" || isNaN(n)) return null;
-  return `${n.toFixed(1)}%`;
 }
 
 function fmtRatio(v: string | number | null | undefined): string | null {
@@ -87,7 +82,7 @@ export function PeriodKpiGrid({ metrics }: { metrics: AnalyticsMetrics }) {
 
       <JournalKpiCard label="Win rate">
         <span className="text-base font-semibold tabular-nums">
-          <MetricValue value={fmtPct(metrics.win_rate)} />
+          <MetricValue value={percentOf(metrics.win_rate)} />
         </span>
       </JournalKpiCard>
     </div>
@@ -122,7 +117,7 @@ export function PeriodKpiGridExtended({ metrics }: { metrics: AnalyticsMetrics }
 
       <JournalKpiCard label="Win rate">
         <span className="text-base font-semibold tabular-nums">
-          <MetricValue value={fmtPct(metrics.win_rate)} />
+          <MetricValue value={percentOf(metrics.win_rate)} />
         </span>
       </JournalKpiCard>
 
@@ -183,7 +178,7 @@ export function StrategySummaryTable({
                   {item.episode_count}
                 </td>
                 <td className="py-1.5 pr-4 text-right tabular-nums">
-                  <MetricValue value={fmtPct(item.metrics.win_rate)} />
+                  <MetricValue value={percentOf(item.metrics.win_rate)} />
                 </td>
                 <td className="py-1.5 pr-4 text-right">
                   <PnlBadge value={item.metrics.net_pnl} />

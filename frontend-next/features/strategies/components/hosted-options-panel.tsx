@@ -11,6 +11,7 @@
  * coverage says so explicitly instead of going quiet.
  */
 
+import { OwnerExitProgress, optionExitReady } from "@/features/strategies/components/exit-now-dialog";
 import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { ChevronDownIcon, ChevronRightIcon, Loader2Icon } from "lucide-react";
@@ -374,7 +375,7 @@ export function ResolveDeadSubmissionDialog({
       open={open}
       onOpenChange={(openState) => {
         onOpenChange(openState);
-        if (!openState) reset();
+        if (!openState) setActionError(null);
       }}
     >
       <DialogContent>
@@ -648,15 +649,6 @@ function OptionRunRepairPanel({
 // Exit structure (B2.6b S2 — single-run governed exit, design §2)
 // ---------------------------------------------------------------------------
 
-/** True while a new owner-exit submission would be refused before it is sent. */
-function exitBlocked(assessment: OptionExitAssessment): boolean {
-  return (
-    assessment.adjust_owner_state !== "finished" ||
-    assessment.protective_stage_state !== "resolved" ||
-    assessment.state === "ambiguous"
-  );
-}
-
 function OptionExitClosePlanTable({ legs }: Readonly<{ legs: OptionExitAssessment["close_plan"] }>) {
   if (legs.length === 0) {
     return <p className="text-xs text-muted-foreground">Its fills show nothing left to close.</p>;
@@ -685,65 +677,32 @@ function OptionExitClosePlanTable({ legs }: Readonly<{ legs: OptionExitAssessmen
   );
 }
 
-/**
- * Governed exit of this run's own confirmed fills (design §2). The engine
- * enforces short-first closure and proof-before-hedge-release; a POST here is
- * exactly one accepted stage, never the whole exit. `accepted` keeps the run
- * open, `complete` means it is exited, and `blocked` (either a named refusal
- * in the response or a 409) is shown as actionable text, not silence.
- */
 function OptionRunExitPanel({
   strategyId,
   optionRunId,
 }: Readonly<{ strategyId: string; optionRunId: string }>) {
   const [open, setOpen] = useState(false);
-  const assessmentQuery = useOptionExitAssessment(strategyId, optionRunId, open);
+  const [submitted, setSubmitted] = useState(false);
+  const assessmentQuery = useOptionExitAssessment(strategyId, optionRunId, open, submitted);
   const mutation = useSubmitOptionExit(strategyId, optionRunId);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [stage, setStage] = useState<"complete" | "accepted" | null>(null);
 
   const assessment = assessmentQuery.data;
-  const blocked = assessment ? exitBlocked(assessment) : true;
-  const canContinue = stage === "accepted" && Boolean(assessment) && !blocked && (assessment?.close_plan.length ?? 0) > 0;
-
-  function reset() {
-    setActionError(null);
-    setStage(null);
-  }
-
-  async function runExit(evidenceDigest: string) {
-    setActionError(null);
-    try {
-      const result = await mutation.mutateAsync({ evidence_digest: evidenceDigest, reason: "owner_exit" });
-      if (result.status === "complete") {
-        setStage("complete");
-        toast.success("Run closed.");
-      } else if (result.status === "accepted") {
-        setStage("accepted");
-        toast.success("Sent. This run stays open until every step is done.");
-      } else {
-        setStage(null);
-        setActionError(result.refusal ? withRefusalCopy(result.refusal) : "This exit could not be sent.");
-      }
-    } catch (error) {
-      setStage(null);
-      setActionError(hostedErrorMessage(error));
-    } finally {
-      void assessmentQuery.refetch();
-    }
-  }
+  const tracking = submitted || Boolean(assessment?.action_id) || assessment?.stage === "done";
 
   async function confirmExit() {
-    if (!assessment) return;
-    await runExit(assessment.evidence_digest);
-  }
-
-  async function continueExit() {
-    const fresh = await assessmentQuery.refetch();
-    const data = fresh.data;
-    if (!data) return;
-    if (exitBlocked(data)) return;
-    await runExit(data.evidence_digest);
+    if (!assessment || tracking || !optionExitReady(assessment) || mutation.isPending) return;
+    setActionError(null);
+    try {
+      const result = await mutation.mutateAsync({ evidence_digest: assessment.evidence_digest, reason: "owner_exit" });
+      if (result.action_id) setSubmitted(true);
+      if (result.status === "blocked") {
+        setActionError(result.refusal ? withRefusalCopy(result.refusal) : "The exit needs your attention.");
+      }
+    } catch (error) {
+      setActionError(hostedErrorMessage(error));
+      void assessmentQuery.refetch();
+    }
   }
 
   return (
@@ -764,14 +723,14 @@ function OptionRunExitPanel({
         open={open}
         onOpenChange={(openState) => {
           setOpen(openState);
-          if (!openState) reset();
+          if (!openState) setActionError(null);
         }}
       >
         <DialogContent className="sm:max-w-2xl">
           <DialogHeader>
             <DialogTitle>Close this options position?</DialogTitle>
             <DialogDescription>
-              This sends real orders to Kite. Sold options are bought back first. The protective options stay until then.
+              One confirmation starts the entire exit. The app confirms the short fills before it sells the hedges.
             </DialogDescription>
           </DialogHeader>
           {assessmentQuery.isLoading ? (
@@ -811,30 +770,14 @@ function OptionRunExitPanel({
                   ))}
                 </ul>
               ) : null}
-              <div>
-                <h5 className="text-xs font-medium">Orders for this step (sold options first)</h5>
-                <OptionExitClosePlanTable legs={assessment.close_plan} />
-              </div>
-              <p className="text-xs text-muted-foreground">
-                This closes in steps. Confirming sends only this step, not the whole exit.
-              </p>
-              {stage === "accepted" ? (
-                <Alert data-testid="option-exit-structure-stage-message">
-                  <AlertTitle>Step sent</AlertTitle>
-                  <AlertDescription>
-                    This run stays open until every step is done.
-                    {canContinue
-                      ? " The next step is ready."
-                      : " Waiting before the next step is ready."}
-                  </AlertDescription>
-                </Alert>
-              ) : null}
-              {stage === "complete" ? (
-                <Alert data-testid="option-exit-structure-complete-message">
-                  <AlertTitle>Run closed</AlertTitle>
-                  <AlertDescription>Its fills show nothing left. It is closed.</AlertDescription>
-                </Alert>
-              ) : null}
+              {tracking ? (
+                <OwnerExitProgress assessment={assessment} />
+              ) : (
+                <div>
+                  <h5 className="text-xs font-medium">First orders</h5>
+                  <OptionExitClosePlanTable legs={assessment.close_plan} />
+                </div>
+              )}
             </>
           )}
           {actionError ? (
@@ -846,21 +789,16 @@ function OptionRunExitPanel({
             <Button variant="outline" onClick={() => setOpen(false)}>
               Close
             </Button>
-            {stage === "accepted" ? (
-              <Button onClick={continueExit} disabled={!canContinue || mutation.isPending} data-testid="option-exit-structure-continue">
-                {mutation.isPending ? <Loader2Icon className="size-3 animate-spin" aria-hidden /> : null}
-                Continue closing
-              </Button>
-            ) : (
+            {!tracking ? (
               <Button
-                onClick={confirmExit}
-                disabled={!assessment || blocked || mutation.isPending || stage === "complete"}
+                onClick={() => void confirmExit()}
+                disabled={!optionExitReady(assessment) || assessmentQuery.isError || mutation.isPending}
                 data-testid="option-exit-structure-confirm"
               >
                 {mutation.isPending ? <Loader2Icon className="size-3 animate-spin" aria-hidden /> : null}
                 Confirm
               </Button>
-            )}
+            ) : null}
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -1363,7 +1301,7 @@ export function FlattenControl({
         open={open}
         onOpenChange={(openState) => {
           setOpen(openState);
-          if (!openState) reset();
+          if (!openState) setActionError(null);
         }}
       >
         <DialogContent className="sm:max-w-2xl">

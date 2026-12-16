@@ -1,5 +1,6 @@
 "use client";
 
+import { percentOf } from "@/lib/journal/format";
 import { useSearchParams, useRouter } from "next/navigation";
 import { useCallback } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -143,11 +144,7 @@ function WeekRow({
         </span>
         <span className="hidden w-14 text-muted-foreground sm:block">
           <MetricValue
-            value={
-              metrics.win_rate !== null && metrics.win_rate !== undefined
-                ? `${Number(metrics.win_rate).toFixed(0)}%`
-                : null
-            }
+            value={metrics.win_rate !== null && metrics.win_rate !== undefined ? percentOf(metrics.win_rate, 0) : null}
           />
         </span>
         <PnlBadge value={metrics.net_pnl} className="w-20 justify-end text-xs" />

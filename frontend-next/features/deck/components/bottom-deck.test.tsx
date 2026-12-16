@@ -3,15 +3,17 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { BottomDeck } from "@/features/deck/components/bottom-deck";
-import { fetchPortfolio, fetchStrategiesOverview } from "@/lib/owner/api";
-import { fetchOptionRun, fetchOptionRuns, submitFlatten } from "@/lib/hosted-strategies/api";
+import { fetchPortfolio } from "@/lib/owner/api";
+import { fetchOptionExit, submitFlatten, submitOptionExit } from "@/lib/hosted-strategies/api";
+import { fetchOptionExits, fetchStrategiesOverviewV2 } from "@/lib/owner/strategies-v2";
 import { fetchTradingRuntimeStatus } from "@/features/trading/api";
 import { renderWithQueryClient } from "@/tests/render-with-query-client";
+import { codeRowV2, lowerRule, strategyRowV2 } from "@/tests/strategy-v2";
 
 vi.mock("@/features/market/api", () => ({ fetchIndices: vi.fn().mockResolvedValue({ data: [{ symbol: "NIFTY 50", ltp: 25900 }] }) }));
 vi.mock("@/features/market/hooks/use-layout-mode", () => ({ useLayoutMode: () => "wide" }));
 vi.mock("@/features/trading/api", () => ({ fetchTradingRuntimeStatus: vi.fn() }));
-vi.mock("@/lib/owner/api", () => ({ fetchPortfolio: vi.fn(), fetchStrategiesOverview: vi.fn() }));
+vi.mock("@/lib/owner/api", () => ({ fetchPortfolio: vi.fn() }));
 vi.mock("@/lib/platform/api", () => ({
   fetchTradingReadiness: vi.fn().mockResolvedValue({
     entry_open: true,
@@ -31,8 +33,13 @@ vi.mock("@/features/alerts/api", () => ({
 vi.mock("@/lib/hosted-strategies/api", () => ({
   submitFlatten: vi.fn(),
   fetchFlattenStatus: vi.fn().mockResolvedValue(null),
-  fetchOptionRuns: vi.fn(),
-  fetchOptionRun: vi.fn(),
+  fetchOptionExit: vi.fn(),
+  submitOptionExit: vi.fn(),
+}));
+vi.mock("@/lib/owner/strategies-v2", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/owner/strategies-v2")>()),
+  fetchStrategiesOverviewV2: vi.fn(),
+  fetchOptionExits: vi.fn(),
 }));
 
 const order = (id: string, status: string, placed: string, symbol: string, message: string | null = null) => ({
@@ -54,11 +61,6 @@ const portfolio = {
   ],
 };
 
-const strategyRow = (id: string, name: string, holding: unknown[]) => ({
-  strategy_id: id, name, description: null, enabled: true, mode: "live", approval: "auto", created_at: null, last_run: null, last_request: null,
-  awaiting_approval: 0, unresolved: 0, option_runs_needing_owner: 0, schedule: null, holding, fills: null, realized_pnl: null,
-});
-
 function renderDeck() {
   return renderWithQueryClient(<BottomDeck />);
 }
@@ -69,25 +71,26 @@ describe("BottomDeck", () => {
     vi.clearAllMocks();
     vi.mocked(fetchTradingRuntimeStatus).mockResolvedValue({ appAuthenticated: true } as never);
     vi.mocked(fetchPortfolio).mockResolvedValue(portfolio as never);
-    vi.mocked(fetchOptionRuns).mockImplementation((async (id: string) => ({
-      strategy_id: id, coverage: "full", coverage_reason: "",
-      runs: id === "s-condor" ? [{ option_run_id: "r1", status: "entered" }, { option_run_id: "r0", status: "exited" }] : [],
-    })) as never);
-    vi.mocked(fetchOptionRun).mockResolvedValue({
-      run: {}, edges: [], refusals: [], greeks: {},
-      frozen: { protection_policy: { naked: false, rules: [
-        { key: "stop_loss", metric: "strategy_mtm", role: "hard_stop", operator: "lte", threshold: -3000, action: "exit" },
-        { key: "profit_target", metric: "strategy_mtm", role: "profit_target", operator: "gte", threshold: 2000, action: "exit" },
-      ] }, max_loss: null, expiry_policy: null },
-      pnl: { available: true, reason: null, premium: null, mtm: 940 },
-    } as never);
-    vi.mocked(fetchStrategiesOverview).mockResolvedValue({
+    vi.mocked(fetchStrategiesOverviewV2).mockResolvedValue({
       strategies: [
-        strategyRow("s-condor", "Iron condor", [{ symbol: "NIFTY24DEC25000CE", exchange: "NFO", product: "NRML", quantity: -75, average_price: 120 }]),
-        { ...strategyRow("s-idle", "Waiting strategy", []), last_run: { job_id: "j1", strategy_id: "s-idle", status: "running", execution_mode: "live", scheduled: true, replacement_blocked: false, started_at: "2026-12-14T04:00:00Z", finished_at: null, last_line: null } },
+        strategyRowV2({ strategy_id: "s-condor", name: "Iron condor" }),
+        codeRowV2({ strategy_id: "s-trend", name: "Trend code", mode: "paper", state: "running", holdings: [] }),
+        strategyRowV2({ strategy_id: "s-done", name: "Finished spread", tab: "done", state: "done", holdings: [], nearest_exit: null }),
       ],
-      recent_runs: [],
-    } as never);
+    });
+    vi.mocked(fetchOptionExits).mockResolvedValue({
+      strategy_id: "s-condor",
+      run_id: "opt_run_1",
+      evidence_digest: "digest-1",
+      exits: { index_lower: 25733, index_upper: 25836, premium_stop_pct: null, premium_target_pct: null, trailing_pct: null, time_exit: null, max_loss_inr: null },
+      rules: [lowerRule],
+    });
+    vi.mocked(fetchOptionExit).mockResolvedValue({
+      stage: "closing shorts", action_id: null, needs_action: null, adjust_owner_state: "finished",
+      protective_stage_state: "resolved", state: "residual", evidence_digest: "exit-digest",
+      close_plan: [{ tradingsymbol: "NIFTY26D2226000CE", transaction_type: "BUY", quantity: 65 }],
+    });
+    vi.mocked(submitOptionExit).mockResolvedValue({ status: "accepted", action_id: "a1", evidence_digest: "exit-digest", items: [] });
   });
 
   it("stays hidden until the owner is signed in", async () => {
@@ -97,12 +100,12 @@ describe("BottomDeck", () => {
     expect(screen.queryByTestId("bottom-deck")).not.toBeInTheDocument();
   });
 
-  it("summarises P&L, positions, working orders and problems on the collapsed line", async () => {
+  it("summarises P&L, active strategies, working orders and problems on the collapsed line", async () => {
     renderDeck();
     // The account day P&L from /api/platform/status wins over the sum of positions.
     expect(await screen.findByText("−₹820")).toBeInTheDocument();
     const bar = screen.getByRole("button", { name: "Open the deck" });
-    expect(bar).toHaveTextContent(/2\s*positions/);
+    expect(bar).toHaveTextContent(/2\s*active strategies/);
     expect(bar).toHaveTextContent(/1\s*working order/);
     // The same two failed checks the top bar counts.
     expect(await screen.findByLabelText(/2 problems: Live prices have stopped, An order has been open for too long/)).toBeInTheDocument();
@@ -123,6 +126,7 @@ describe("BottomDeck", () => {
     expect(within(orders).getByRole("img", { name: "needs you" })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: /Positions/ })).toHaveTextContent("2");
     expect(within(screen.getByRole("tab", { name: /Positions/ })).queryByRole("img")).not.toBeInTheDocument();
+    // Strategies counts the rows the dock shows: the finished one is left out.
     await waitFor(() => expect(screen.getByRole("tab", { name: /Strategies/ })).toHaveTextContent("2"));
   });
 
@@ -147,11 +151,12 @@ describe("BottomDeck", () => {
     const user = userEvent.setup();
     window.localStorage.setItem("deck.state", JSON.stringify({ open: true, height: 300 }));
     renderDeck();
-    const tab = await screen.findByRole("tab", { name: /Positions/ });
+    const tab = await screen.findByRole("tab", { name: /Strategies/ });
+    expect(tab).toHaveAttribute("aria-selected", "true");
     tab.focus();
-    await user.keyboard("2");
-    expect(screen.getByRole("tab", { name: /Orders/ })).toHaveAttribute("aria-selected", "true");
     await user.keyboard("3");
+    expect(screen.getByRole("tab", { name: /Orders/ })).toHaveAttribute("aria-selected", "true");
+    await user.keyboard("1");
     expect(screen.getByRole("tab", { name: /Strategies/ })).toHaveAttribute("aria-selected", "true");
   });
 
@@ -168,132 +173,99 @@ describe("BottomDeck", () => {
     expect(JSON.parse(window.localStorage.getItem("deck.state") ?? "{}").height).toBe(160);
   });
 
-  it("offers Exit only where the strategy page already has it, and never on a raw position", async () => {
+  it("never offers Exit on a raw Kite position", async () => {
     const user = userEvent.setup();
     window.localStorage.setItem("deck.state", JSON.stringify({ open: true, height: 300 }));
     renderDeck();
-    await screen.findByRole("tab", { name: /Positions/ });
+    await user.click(await screen.findByRole("tab", { name: /Positions/ }));
     const positions = await screen.findByRole("tabpanel");
     expect(await within(positions).findByText("Iron condor")).toBeInTheDocument();
     expect(within(positions).queryByRole("button")).not.toBeInTheDocument();
     expect(within(positions).getByText("Not from a strategy")).toBeInTheDocument();
-
-    await user.click(screen.getByRole("tab", { name: /Strategies/ }));
-    const panel = await screen.findByRole("tabpanel");
-    const condor = (await within(panel).findByText("Iron condor")).closest("tr") as HTMLElement;
-    expect(within(condor).getByRole("button", { name: "Sell everything it holds" })).toBeInTheDocument();
-    const idle = within(panel).getByText("Waiting strategy").closest("tr") as HTMLElement;
-    expect(within(idle).queryByRole("button")).not.toBeInTheDocument();
-    expect(within(idle).getByRole("link", { name: "Open" })).toHaveAttribute("href", "/strategies/s-idle");
-
-    // Opening the existing confirmation sends nothing.
-    await user.click(within(condor).getByRole("button", { name: "Sell everything it holds" }));
-    expect(await screen.findByText("Sell everything this strategy holds?")).toBeInTheDocument();
-    expect(submitFlatten).not.toHaveBeenCalled();
   });
 
   it("shows the day P&L per position", async () => {
+    const user = userEvent.setup();
     window.localStorage.setItem("deck.state", JSON.stringify({ open: true, height: 300 }));
     renderDeck();
+    await user.click(await screen.findByRole("tab", { name: /Positions/ }));
     const panel = await screen.findByRole("tabpanel");
     expect(await within(panel).findByText("Day P&L")).toBeInTheDocument();
     expect(within(panel).getByText("+₹600")).toBeInTheDocument();
   });
 
-  it("shows stop and target with the rupees left, from the open runs only, and nothing for a strategy without them", async () => {
-    const user = userEvent.setup();
+  it("lists one row per active strategy with its result, nearest exit and state", async () => {
     window.localStorage.setItem("deck.state", JSON.stringify({ open: true, height: 300 }));
     renderDeck();
-    await user.click(await screen.findByRole("tab", { name: /Strategies/ }));
-    const panel = await screen.findByRole("tabpanel");
-    const condor = (await within(panel).findByText("Iron condor")).closest("tr") as HTMLElement;
-    expect(await within(condor).findByText(/Stop ₹3,000/)).toHaveTextContent("Stop ₹3,000 (₹3,940 away)");
-    expect(within(condor).getByText(/Target ₹2,000/)).toHaveTextContent("Target ₹2,000 (₹1,060 away)");
-    const idle = within(panel).getByText("Waiting strategy").closest("tr") as HTMLElement;
-    expect(within(idle).queryByText(/Stop|Target/)).not.toBeInTheDocument();
-    expect(fetchOptionRun).toHaveBeenCalledTimes(1);
-    expect(fetchOptionRun).toHaveBeenCalledWith("s-condor", "r1");
+    const list = await screen.findByRole("list", { name: "Active strategies" });
+    const condor = within(list).getByTestId("dock-s-condor");
+    expect(within(condor).getByRole("link", { name: "Iron condor" })).toHaveAttribute("href", "/strategies/s-condor");
+    expect(within(condor).getByText("Options trade")).toBeInTheDocument();
+    expect(within(condor).getByText("Real money")).toBeInTheDocument();
+    expect(within(condor).getAllByText("+₹208").length).toBe(2);
+    expect(within(condor).getByText("Range lower 25,733, 45 pts away")).toBeInTheDocument();
+    expect(within(condor).getByText("Holding")).toBeInTheDocument();
+    // A strategy that is not active is not a row; the manual position is one row of its own.
+    expect(within(list).queryByText("Finished spread")).not.toBeInTheDocument();
+    expect(within(list).getByTestId("dock-manual")).toHaveTextContent(/1 position bought by hand in Kite: SBIN 10/);
+    expect(within(list).getByRole("link", { name: "Open in Portfolio" })).toHaveAttribute("href", "/portfolio");
   });
 
-  it("shows every kind of exit rule with its distance, and the trailing stop's level", async () => {
+  it("shows the legs only when a row is opened", async () => {
     const user = userEvent.setup();
     window.localStorage.setItem("deck.state", JSON.stringify({ open: true, height: 300 }));
-    const r = (over: Record<string, unknown>) => ({ metric: "strategy_mtm", role: "hard_stop", operator: "lte", threshold: 0, action: "exit", ...over });
-    vi.mocked(fetchOptionRun).mockResolvedValue({
-      run: { underlying: "NIFTY" }, edges: [], refusals: [], greeks: {},
-      frozen: { protection_policy: { rules: [
-        r({ key: "neutral-lower-emergency", metric: "index_ltp", threshold: 25650 }),
-        r({ key: "neutral-upper-emergency", metric: "index_ltp", operator: "gte", threshold: 26150 }),
-        r({ key: "neutral-combined-stop", metric: "combined_premium", operator: "gte", threshold: 120, distance_now: 38 }),
-        r({ key: "neutral-mtm-stop", threshold: -3000 }),
-        r({ key: "neutral-mtm-target", role: "profit_target", operator: "gte", threshold: 2000 }),
-        r({ key: "trail", role: "trailing_stop", activate_at: 1500, trail_by: 800 }),
-        r({ key: "time-exit", metric: "clock", role: "time_exit", operator: "gte", threshold: "15:15", unit: "time", distance_now: 195 }),
-      ] }, max_loss: null, expiry_policy: null },
-      pnl: { available: true, reason: null, premium: 6, mtm: 940, premium_change_pct: -12.5 },
-      trailing: { activated: true, best: 1500, stop_now: 700, generation: 2 },
-    } as never);
-    vi.mocked(fetchOptionRuns).mockImplementation((async (id: string) => ({
-      strategy_id: id, coverage: "full", coverage_reason: "",
-      runs: id === "s-condor" ? [{ option_run_id: "r1", status: "entered", underlying: "NIFTY" }] : [],
-    })) as never);
     renderDeck();
-    await user.click(await screen.findByRole("tab", { name: /Strategies/ }));
-    const panel = await screen.findByRole("tabpanel");
-    const condor = (await within(panel).findByText("Iron condor")).closest("tr") as HTMLElement;
-    expect(await within(condor).findByText(/Index lower 25,650/)).toHaveTextContent("Index lower 25,650 (250 pts away)");
-    expect(within(condor).getByText(/Index upper 26,150/)).toHaveTextContent("(250 pts away)");
-    expect(within(condor).getByText(/Premium stop 120.0 pts/)).toHaveTextContent("(38 pts away)");
-    expect(within(condor).getByText(/Stop ₹3,000/)).toHaveTextContent("Stop ₹3,000 (₹3,940 away)");
-    expect(within(condor).getByText(/Target ₹2,000/)).toHaveTextContent("Target ₹2,000 (₹1,060 away)");
-    expect(within(condor).getByText(/Trailing: stop ₹700/)).toHaveTextContent("Trailing: stop ₹700 (best ₹1,500)");
-    expect(within(condor).getByText(/Time exit 15:15/)).toHaveTextContent("Time exit 15:15 (195 min away)");
-    expect(within(condor).getByText("−12.5%")).toHaveClass("text-loss");
+    const condor = await screen.findByTestId("dock-s-condor");
+    expect(screen.queryByText("Sold 26000 CE")).not.toBeInTheDocument();
+    await user.click(within(condor).getByRole("button", { name: "Show legs of Iron condor" }));
+    expect(await screen.findByText("Sold 26000 CE")).toBeInTheDocument();
+    expect(screen.getByText("Bought 25500 PE")).toBeInTheDocument();
   });
 
-  it("shows a percent trailing stop and a negative premium stop in percent", async () => {
+  it("confirms Exit now before sending anything, then exits through the owner exit", async () => {
     const user = userEvent.setup();
     window.localStorage.setItem("deck.state", JSON.stringify({ open: true, height: 300 }));
-    const r = (over: Record<string, unknown>) => ({ metric: "premium_change_pct", role: "hard_stop", operator: "lte", threshold: 0, action: "exit", unit: "pct", ...over });
-    vi.mocked(fetchOptionRun).mockResolvedValue({
-      run: { underlying: "NIFTY" }, edges: [], refusals: [], greeks: {},
-      frozen: { protection_policy: { rules: [
-        r({ key: "premium_stop", threshold: -40, distance_now: 25 }),
-        r({ key: "trailing_stop", role: "trailing_stop", activate_at: 30, trail_by: 15 }),
-      ] }, max_loss: null, expiry_policy: null },
-      pnl: { available: true, reason: null, premium: 6, mtm: 940 },
-      trailing: { activated: true, best: 42, stop_now: 27, generation: 1 },
-    } as never);
-    vi.mocked(fetchOptionRuns).mockImplementation((async (id: string) => ({
-      strategy_id: id, coverage: "full", coverage_reason: "",
-      runs: id === "s-condor" ? [{ option_run_id: "r1", status: "entered", underlying: "NIFTY" }] : [],
-    })) as never);
     renderDeck();
-    await user.click(await screen.findByRole("tab", { name: /Strategies/ }));
-    const panel = await screen.findByRole("tabpanel");
-    const condor = (await within(panel).findByText("Iron condor")).closest("tr") as HTMLElement;
-    expect(await within(condor).findByText(/Premium stop 40.0%/)).toHaveTextContent("Premium stop 40.0% (25.0% away)");
-    expect(within(condor).getByText(/Trailing: stop/)).toHaveTextContent("Trailing: stop 27.0% (best 42.0%)");
+    await user.click(await screen.findByRole("button", { name: "Exit Iron condor now" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("Exit Iron condor now?")).toBeInTheDocument();
+    expect(within(dialog).getAllByText("Buy back").length).toBe(2);
+    expect(submitOptionExit).not.toHaveBeenCalled();
+    expect(submitFlatten).not.toHaveBeenCalled();
+    await user.click(within(dialog).getByRole("button", { name: "Exit now" }));
+    await waitFor(() => expect(submitOptionExit).toHaveBeenCalledWith("s-condor", "opt_run_1", { evidence_digest: "exit-digest", reason: "owner_exit" }));
   });
 
-  it("says a trailing stop has not started yet", async () => {
+  it("closes the confirmation with Escape without sending", async () => {
     const user = userEvent.setup();
     window.localStorage.setItem("deck.state", JSON.stringify({ open: true, height: 300 }));
-    vi.mocked(fetchOptionRun).mockResolvedValue({
-      run: { underlying: "NIFTY" }, edges: [], refusals: [], greeks: {},
-      frozen: { protection_policy: { rules: [{ key: "trailing_stop", metric: "strategy_mtm", role: "trailing_stop", operator: "lte", threshold: 1500, action: "exit", activate_at: 1500, trail_by: 800 }] }, max_loss: null, expiry_policy: null },
-      pnl: { available: true, reason: null, premium: null, mtm: 200 },
-      trailing: { activated: false, best: null, stop_now: null, generation: 0 },
-    } as never);
-    vi.mocked(fetchOptionRuns).mockImplementation((async (id: string) => ({
-      strategy_id: id, coverage: "full", coverage_reason: "",
-      runs: id === "s-condor" ? [{ option_run_id: "r1", status: "entered", underlying: "NIFTY" }] : [],
-    })) as never);
     renderDeck();
-    await user.click(await screen.findByRole("tab", { name: /Strategies/ }));
-    const panel = await screen.findByRole("tabpanel");
-    const condor = (await within(panel).findByText("Iron condor")).closest("tr") as HTMLElement;
-    expect(await within(condor).findByText(/Trailing:/)).toHaveTextContent("Trailing: not started, starts at ₹1,500 profit");
+    await user.click(await screen.findByRole("button", { name: "Exit Iron condor now" }));
+    await screen.findByRole("dialog");
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(submitOptionExit).not.toHaveBeenCalled();
+  });
+
+  it("opens the exit rules to edit from the dock", async () => {
+    const user = userEvent.setup();
+    window.localStorage.setItem("deck.state", JSON.stringify({ open: true, height: 300 }));
+    renderDeck();
+    await user.click(await screen.findByRole("button", { name: "Edit exits of Iron condor" }));
+    const sheet = await screen.findByRole("dialog");
+    expect(within(sheet).getByText("Edit exits")).toBeInTheDocument();
+    expect(await within(sheet).findByLabelText(/Range lower/)).toHaveValue(25733);
+  });
+
+  it("says so when no strategy is active and when the strategies cannot be read", async () => {
+    window.localStorage.setItem("deck.state", JSON.stringify({ open: true, height: 300 }));
+    vi.mocked(fetchStrategiesOverviewV2).mockResolvedValue({ strategies: [codeRowV2({ tab: "paused", state: "paused", holdings: [] })] });
+    const first = renderDeck();
+    expect(await screen.findByText("No active strategies.")).toBeInTheDocument();
+    first.unmount();
+    vi.mocked(fetchStrategiesOverviewV2).mockRejectedValue(new Error("down"));
+    renderDeck();
+    expect(await screen.findByRole("button", { name: "Retry" })).toBeInTheDocument();
   });
 
   it("shows the latest alerts, newest first", async () => {

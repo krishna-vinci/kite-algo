@@ -1,0 +1,179 @@
+"use client";
+
+import Link from "next/link";
+import { ChevronLeftIcon } from "lucide-react";
+import { toast } from "sonner";
+
+import { ModeChip } from "@/components/shared/mode-chip";
+import { PageHeader } from "@/components/shared/page";
+import { Button } from "@/components/ui/button";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Pnl, StateLabel, TypeChip } from "@/features/strategies/components/strategy-parts";
+import { useArchiveActions, usePauseResume } from "@/features/strategies/hooks/use-strategies-v2";
+import { hostedErrorMessage } from "@/features/strategies/lib/format";
+import { rowActions, stateView } from "@/features/strategies/lib/v2-model";
+import type { StrategyRowV2 } from "@/lib/owner/strategies-v2";
+import type { ReactNode } from "react";
+
+/**
+ * The top of a strategy page: name and chips, P&L today and total, and the actions that matter:
+ * Exit now, Pause or Resume, Edit exits, Run now, Archive. `fallbackActions` show when the live figures cannot be read,
+ * so the owner is never left without a way to stop or switch it off.
+ */
+export function StrategyDetailHeader({
+  name,
+  description,
+  mode,
+  row,
+  loading,
+  failed,
+  onRetry,
+  onExit,
+  onEdit,
+  runControl,
+  fallbackActions,
+}: Readonly<{
+  name: string;
+  description: string | null | undefined;
+  mode: string;
+  row: StrategyRowV2 | undefined;
+  loading: boolean;
+  failed: boolean;
+  onRetry: () => void;
+  onExit: () => void;
+  onEdit: () => void;
+  /** Run now, or Stop this run while one is going. Code strategies only. */
+  runControl: ReactNode;
+  fallbackActions: ReactNode;
+}>) {
+  const pause = usePauseResume();
+  const archive = useArchiveActions();
+  const actions = row ? rowActions(row) : null;
+  const view = row ? stateView(row) : null;
+
+  async function togglePause() {
+    if (!row || !actions?.pause) return;
+    const enabled = actions.pause === "resume";
+    try {
+      await pause.mutateAsync({ strategyId: row.strategy_id, enabled });
+      toast.success(
+        enabled ? `Resumed ${row.name}.` : `Paused ${row.name}. ${row.holdings.length > 0 ? "Its exit rules keep running." : "It will not run until you resume it."}`,
+      );
+    } catch (error) {
+      toast.error(hostedErrorMessage(error));
+    }
+  }
+
+  async function toggleArchive() {
+    if (!row || !actions) return;
+    if (row.tab === "archived") {
+      try {
+        await archive.unarchive.mutateAsync(row.strategy_id);
+        toast.success(`Unarchived ${row.name}. Its schedule stays off until you turn it on.`);
+      } catch (error) {
+        toast.error(hostedErrorMessage(error));
+      }
+      return;
+    }
+    if (!actions.archive.enabled) {
+      toast.error(actions.archive.reason ?? "Exit first.");
+      return;
+    }
+    try {
+      await archive.archive.mutateAsync(row.strategy_id);
+      toast.success(`Archived ${row.name}. Find it under Archived on the Strategies page.`);
+    } catch (error) {
+      toast.error(hostedErrorMessage(error));
+    }
+  }
+
+  return (
+    <div className="flex flex-col gap-3">
+      <div>
+        <Link href="/strategies" className="mb-2 inline-flex items-center gap-1 text-muted-foreground hover:text-foreground">
+          <ChevronLeftIcon className="size-4" aria-hidden />
+          Strategies
+          {row ? <span className="text-dim"> / {row.type === "options_trade" ? "Options trade" : "Code"}</span> : null}
+        </Link>
+        <PageHeader
+          title={name}
+          badge={
+            <span className="flex flex-wrap items-center gap-1.5">
+              {row ? <TypeChip kind={row.type} /> : null}
+              <ModeChip mode={mode} />
+              {view ? <StateLabel tone={view.tone} className="ml-1.5">{view.label}</StateLabel> : null}
+            </span>
+          }
+          description={row?.next_run_text || description}
+          actions={
+            loading ? (
+              <Skeleton className="h-12 w-52" />
+            ) : row ? (
+              <dl className="flex gap-7" aria-label="Result so far">
+                <div>
+                  <dt className="text-xs text-muted-foreground">P&amp;L today</dt>
+                  <dd className="text-xl font-semibold">
+                    <Pnl value={row.pnl.today} />
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-xs text-muted-foreground">Total</dt>
+                  <dd className="text-xl font-semibold">
+                    <Pnl value={row.pnl.total} />
+                  </dd>
+                </div>
+              </dl>
+            ) : null
+          }
+        />
+      </div>
+
+      {row && actions ? (
+        <div className="flex flex-wrap gap-2">
+          {actions.exit || actions.exiting ? (
+            <Button variant="outline" className="border-loss text-loss hover:text-loss" onClick={onExit} disabled={actions.exiting}>
+              {actions.exiting ? "Exiting" : "Exit now"}
+            </Button>
+          ) : null}
+          {actions.pause ? (
+            <Button variant="outline" onClick={() => void togglePause()} disabled={pause.isPending}>
+              {actions.pause === "pause" ? "Pause" : "Resume"}
+            </Button>
+          ) : null}
+          {actions.edit === "exits" ? (
+            <Button variant="outline" onClick={onEdit}>
+              Edit exits
+            </Button>
+          ) : null}
+          {actions.edit === "settings" ? (
+            <Button variant="outline" asChild>
+              <Link href="?tab=schedule" scroll={false}>
+                Edit settings
+              </Link>
+            </Button>
+          ) : null}
+          {row.type === "code" ? runControl : null}
+          <Button
+            variant="outline"
+            aria-disabled={row.tab !== "archived" && !actions.archive.enabled ? true : undefined}
+            title={row.tab !== "archived" ? actions.archive.reason : undefined}
+            className={row.tab !== "archived" && !actions.archive.enabled ? "opacity-50" : undefined}
+            onClick={() => void toggleArchive()}
+          >
+            {row.tab === "archived" ? "Unarchive" : "Archive"}
+          </Button>
+        </div>
+      ) : failed ? (
+        <div className="flex flex-wrap items-center gap-2">
+          <p role="alert" className="text-sm text-muted-foreground">
+            <span className="font-medium text-loss">Could not load its live figures.</span> The controls below still work.
+          </p>
+          <Button size="sm" variant="outline" onClick={onRetry}>
+            Try again
+          </Button>
+          {fallbackActions}
+        </div>
+      ) : null}
+    </div>
+  );
+}

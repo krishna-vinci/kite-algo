@@ -12,7 +12,6 @@ import { useAlertFeed, useDeckPortfolio, useDeckSession, useDeckSignals } from "
 import { useDeckState } from "@/features/deck/hooks/use-deck-state";
 import { DECK_TABS, summarize, tabForKey, tabInfo, type DeckProblem, type DeckSummary, type DeckTab, type TabInfo } from "@/features/deck/lib/deck-model";
 import { COLLAPSED_PX, clampHeight } from "@/features/deck/lib/deck-state";
-import { useNow } from "@/lib/owner/queries";
 import { useLayoutMode } from "@/features/market/hooks/use-layout-mode";
 import { gainClass, signedRupees } from "@/lib/format";
 import { cn } from "@/lib/utils";
@@ -52,13 +51,19 @@ function SummaryLine({ summary, stale }: Readonly<{ summary: DeckSummary; stale:
         </span>
       </span>
       <span className="tabular-nums text-muted-foreground">
-        {n(summary.openPositions)} <span className="max-sm:hidden">{summary.openPositions === 1 ? "position" : "positions"}</span>
-        <span className="sm:hidden">pos</span>
+        {n(summary.activeStrategies)} <span className="max-sm:hidden">{summary.activeStrategies === 1 ? "active strategy" : "active strategies"}</span>
+        <span className="sm:hidden">active</span>
       </span>
       <span className="tabular-nums text-muted-foreground">
         {n(summary.workingOrders)} <span className="max-sm:hidden">{summary.workingOrders === 1 ? "working order" : "working orders"}</span>
         <span className="sm:hidden">open</span>
       </span>
+      {summary.needsAction ? (
+        <span className="font-medium text-loss tabular-nums">
+          {summary.needsAction} <span className="max-sm:hidden">{summary.needsAction === 1 ? "needs you" : "need you"}</span>
+          <span className="sm:hidden">!</span>
+        </span>
+      ) : null}
       {stale ? <span className="text-xs text-warn max-sm:hidden">Prices may be old</span> : null}
     </span>
   );
@@ -96,7 +101,7 @@ function Tabs({ tab, onTab, info }: Readonly<{ tab: DeckTab; onTab: (tab: DeckTa
 function DeckBody() {
   const phone = useLayoutMode() === "phone";
   const [state, setState] = useDeckState();
-  const [tab, setTab] = useState<DeckTab>("positions");
+  const [tab, setTab] = useState<DeckTab>("strategies");
   const [drag, setDrag] = useState<number | null>(null);
   const root = useRef<HTMLDivElement>(null);
   const open = state.open;
@@ -104,9 +109,8 @@ function DeckBody() {
   const portfolio = useDeckPortfolio();
   const signals = useDeckSignals();
   const alerts = useAlertFeed(open && tab === "alerts");
-  const summary = summarize({ portfolio: portfolio.data, problems: signals.problems, accountDayPnl: signals.accountDayPnl });
-  const now = useNow();
-  const info = tabInfo({ portfolio: portfolio.data, strategies: signals.strategies.data?.strategies, alerts: alerts.data, now });
+  const summary = summarize({ portfolio: portfolio.data, problems: signals.problems, accountDayPnl: signals.accountDayPnl, strategies: signals.strategies.data?.strategies });
+  const info = tabInfo({ portfolio: portfolio.data, strategies: signals.strategies.data?.strategies, alerts: alerts.data });
 
   const viewport = typeof window === "undefined" ? 900 : window.innerHeight;
   const height = clampHeight(drag ?? state.height, viewport);
