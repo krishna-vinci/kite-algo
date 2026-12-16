@@ -127,7 +127,7 @@ Everything is tracked per strategy, not as one global account view.
 | 0c | Full suite once, 12 MIS phase-2a failures, tidy run B | Claude + sol62 | after 15:30 today |
 | 1 | Backend: C1-C7 + journal per-run model, auto exit reasons, daily review | sol62 | 17-18 Dec |
 | 2 | Build strategies page, dock, journal from the approved mock | Sonnet | 17-19 Dec |
-| 3 | First CNC code strategy with real money | sol62 + Claude live test | 19 Dec |
+| 3 | CNC code strategy: real round trip ALREADY proven by nifty-trend-live (8-10 Dec, real BUY/SELL NIFTYBEES, attribution + reconcile clean; documents/research/cnc-readiness-2026-12-16.md). Left: one approval-based run (approve within 120 s) and a ~₹5,000 size | sol62 + Claude live test | 19 Dec |
 | 4 | Intraday loop for code strategies + one live run | sol62 | next week |
 | 5 | Backtest on past candles + better editor | sol62 + Sonnet | after 4 |
 
