@@ -43,6 +43,7 @@ from backend.platform.order_alerts import OrderAlertListener, feed_broker_order_
 from backend.broker_api.options.options_greeks import prewarm_options_engine
 from backend.shared.runtime_stats import run_stats_sampler
 from backend.app.database import DATABASE_URL, SessionLocal, database as async_db, get_db_connection
+from backend.app.log_throttle import ThrottledFailureLog
 from backend.journaling.runtime import JournalRuntimeWorker
 from backend.journaling.service import JournalService
 from backend.app.monitor import heartbeat, set_component_status, set_meta
@@ -420,6 +421,7 @@ async def _recover_writer(conn) -> None:
 async def _order_runtime_worker(app: FastAPI, writer_changed: asyncio.Event) -> None:
     last_reconcile = last_order_book_poll = float("-inf")
     owner_token = cached_token = kite_client = None
+    order_book_poll_log = ThrottledFailureLog("REST order book poll")
     try:
         book_interval = max(1.0, float(os.getenv("ORDER_ALERT_POLL_SECONDS", "5")))
     except ValueError:
@@ -459,9 +461,10 @@ async def _order_runtime_worker(app: FastAPI, writer_changed: asyncio.Event) -> 
                     try:
                         orders = await asyncio.to_thread(kite_client.orders)
                         await order_event_runtime.ingest_order_book(account_id, orders)
-                    except Exception:
-                        logging.warning("REST order book poll failed", exc_info=True)
+                    except Exception as exc:
+                        order_book_poll_log.failure(exc)
                     else:
+                        order_book_poll_log.success()
                         listener = getattr(app.state, "order_alert_listener", None)
                         if listener is not None:
                             feed_broker_order_book(listener, orders)
