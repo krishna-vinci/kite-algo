@@ -50,7 +50,8 @@ plans.
     by the code, but no test proves it.
   - Option index, premium, MTM and configured Greek stops depend on fresh market observations.
   - No local freeze-quantity data. Supported derivative reductions use Kite autoslice.
-  - **No real live order has been placed yet.** Everything live has been proven with a fake broker only.
+  - **Live proof is options only.** Options have real-money evidence from 15-16 Dec (hedged options).
+    Stocks CNC/MIS and futures are still fake-broker only.
 
 ---
 
@@ -84,7 +85,7 @@ plans.
 | position subscription sync | 10 s | bootstrap.py:463-504 |
 | system token watcher | 30–60 s | bootstrap.py:506-534 |
 | account ingest | 60 s | background.py:51-54 |
-| trading readiness | 10 s refresh, 5 min broker profile probe | `backend/app/background.py:40-64` |
+| trading readiness | 10 s refresh, 1 min broker profile probe | `backend/app/background.py:39-62` |
 | **worker protection** | **250 ms tick debounce and order updates; 5 s watchdog** | background.py:123-221, api/services/protection_scheduler.py |
 | stale-run recovery | 30 s | background.py:167 |
 | exiting-run recovery | 10 s | background.py:191 |
@@ -209,9 +210,21 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 ## 3. Broker integration
 
 - **Login: EXISTS, headless only.** Uses `KITE_USER_ID`, `KITE_PASSWORD` and a TOTP secret
-  (`backend/broker_api/session/kite_auth.py:17-172`). There is one `system` session.
-  - The app **will not boot without Kite** (`bootstrap.py:307-372,718-729`).
-  - The access token is stored in plain text (`kite_session.py:24`).
+  (`backend/broker_api/session/kite_auth.py:17-183`). There is one `system` session.
+  - The app **will not boot without Kite** (`bootstrap.py:567-634,984-995`).
+  - The access token is stored in plain text (`kite_session.py:27-33`).
+- **Mid-session token recovery: EXISTS** (commit `1c26b8c`). When a system Kite call fails with `TokenException`,
+  the expiry hook marks broker readiness down and starts one background recovery
+  (`backend/broker_api/session/kite_session.py:40-59,72`, `backend/broker_api/session/token_recovery.py:46-105`).
+  Recovery is single-flight, retries at most every 120 s and pauses after 3 failures until the next daily login.
+  It confirms the stored token is dead, logs in headless, verifies the same broker user, rotates the token in
+  Postgres and wakes the order worker (`token_recovery.py:107-186`, `backend/app/bootstrap.py:499-507,634,857-866`).
+  The expiry hook log is limited to one line every 30 s.
+- **Broker readiness** (`backend/platform/trading_readiness.py:30-31,213-226,348-371`,
+  `backend/app/background.py:39-50`). The broker profile probe runs every 60 s. On `TokenException` the check is
+  marked down immediately with the token-expired detail. A probe older than 180 s is down during the NSE session;
+  outside it the limit is 600 s. A healthy probe must match the stored user ID to the system session. A change
+  from healthy to down alerts the owner.
 - **Kite writer: EXISTS.** `run_kite_write_action` sends order placement, basket legs, order updates and cancellations, and GTT writes
   through the finance-app writer (`backend/broker_api/orders/service.py`).
   - The app holds `pg_try_advisory_lock(hashtext('kite-writer'))` on a dedicated PostgreSQL session. It starts
@@ -398,7 +411,7 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   - The source file is read-only after a hash check.
   - The image carries the SDK plus pandas, numpy and numba (`Dockerfile.supervisor`).
 - **Lease, heartbeat and progress.**
-  - Lease 120 s, heartbeat 30 s, progress poll 5 s (`supervisor.py:98-101`).
+  - Lease 120 s, heartbeat 30 s, progress poll 5 s (`supervisor.py:140-147,253-258`).
   - A child is stale after `progress_deadline_s` plus a 30 s grace.
   - Reaching `max_duration_s` means a fail-closed fence (`:961-1007`).
   - The child token expires at `max_duration_s` + 300 s (`hosted_lifecycle.py:476`).
@@ -410,9 +423,10 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   and, when true, follows the stop with the governed strategy flatten, reporting both outcomes.
 - **Concurrency: EXISTS.** A cycle supervises up to `concurrency` children at once (default 3,
   `HOSTED_SUPERVISOR_CONCURRENCY`). Each child keeps its own lease, heartbeat, progress and stop handling.
-  The loop polls the queue on the progress interval even at capacity and refills available slots. Its health
-  snapshot records each discovery result (`supervisor.py`, `HostedSupervisor._supervise_concurrent`).
-  A child's failure remains its own outcome, and supervision continues for siblings (`_supervise_safe`).
+  The loop waits with a `progress_poll_s` timeout (default 5 s), so it rediscovers queued jobs even while every
+  slot is busy and refills a freed slot (`supervisor.py:983-1038`). Each real discovery records health through
+  `_discover_with_health` (`supervisor.py:410-422`). A job already scheduled is never started twice. A child's
+  failure remains its own outcome, and supervision continues for siblings (`_supervise_safe`).
   `compose.supervisor.yml` still pins one runner container, and no production run has yet exercised more than one child.
 - **Logs: EXISTS (streamed + post-termination).** The runner streams new child stdout to the lifecycle API about
   every 5 s or 16 KiB while the child runs, then drains the remainder at exit; shipments are bounded per request
@@ -725,18 +739,26 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   | `options` | `option_structure` |
 
   - Single, MIS and futures take **one leg** (`LIVE_PLAN_COMPOUND_UNSUPPORTED`).
-- **Quotes** for exposure increases and bounded LIMIT orders must be ≤5 s old. Deferred dispatch
+- **Quotes** for exposure increases and bounded LIMIT orders must be ≤5 s old. For exposure increases the live
+  quote reader returns best bid and ask from the market-runtime depth alongside LTP
+  (`backend/strategies/live_readers.py:279-284`, `backend/strategies/live_service.py:965-967`). Deferred dispatch
   awaits the live quote reader before freshness validation (`backend/strategies/live_adapter.py`).
 - **Order types.**
-  - Gated dependent legs use a **bounded LIMIT** (`live_limit_orders.py`): drift is 0.5%
+  - Gated dependent legs use a **bounded LIMIT** (`live_limit_orders.py:101-114`): drift is 0.5%
     (`LIVE_OPTION_LIMIT_MAX_DRIFT_PCT` / `LIVE_STAGED_BUY_MAX_PRICE_DRIFT_PCT`), passive tick rounding, and a 10 s
     timeout (`LIVE_GATED_LIMIT_TIMEOUT_SECONDS`).
-  - Exposure increases with a visible touch submit a bounded LIMIT at the touch or refuse `touch_outside_band`.
-    Gated increases fall back to LTP when their book side is absent. A hedge-gated option entry shares confirmed
-    hedge price improvement across its dependent quantity and records the credit, hedge reference and confirmed
-    average fill (`live_limit_orders.py`).
+  - Exposure-increasing gated legs price at the visible book touch and refuse `touch_outside_band` when that touch
+    is outside the approved band instead of resting a LIMIT. Reductions keep the band clamp. When the required
+    book side is absent, a gated increase falls back to LTP under the same band
+    (`live_limit_orders.py:392-520`, `live_adapter.py:2213-2224`).
+  - A hedge-gated option entry credits the confirmed hedge fill improvement to its dependent short, split across
+    the dependent quantity, so the structure's net premium stays inside the approved band. The step records the
+    net band credit and each hedge's reference and confirmed average fill (`live_limit_orders.py:240-324,432-458`,
+    `live_adapter.py:2215-2244,3445-3461`).
   - The timeout is swept by the 15 s consumer, so a LIMIT can live longer than 10 s.
-  - Immediate increases without a visible touch, immediate reductions, and protective legs use MARKET.
+  - Only gated legs are banded. Immediate option entry legs are not re-priced against the frozen plan price.
+    Immediate increases without a gating rule, immediate reductions, and protective legs use MARKET
+    (`live_adapter.py:2136-2158,2592-2596`).
 - **Staged CNC financing** (`financing.py`): increases are authorised only against confirmed reductions, and funds
   are read under the account lock.
 - **Ingestion, ledger and repair.** `live_ingestion.py` handles broker fills through the barrier, attribution and
@@ -998,6 +1020,11 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     while hedges remain held until every short is proven closed. Once staged fills prove the live run is flat
     and no stage order remains working, the run moves to `exited`. The same transaction releases protection
     ownership, clears the action state and removes the active stage reference (`staged_exit.py`, `ownership.py:743`).
+  - Live staged-exit retries are fenced (`stage_fills_pending`). Before another close leg is sent, the engine
+    checks earlier submitted or partial stages on the same coordinate, even when the new digest or size differs.
+    The prior attempt must be terminal at the broker and every filled quantity must be recorded on the run's own
+    trades. Missing or unreadable evidence keeps the stage fenced. A zero-fill rejection still retries after its
+    backoff, and a partial fill shrinks the retry (`backend/options/protection/staged_exit.py:939-1009,1564-1589`).
   - Paper owner protection reads account-scoped paper order receipts and actual fill prices, claims the option run's
     exit transition, and releases ownership after confirmed flat. It can act after the hosted worker closes
     (`backend/options/protection/paper_exit.py:14`, `backend/api/services/protection_runtime.py:127-158,679-850`).
@@ -1158,12 +1185,14 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
 | Equity signal, delivery | `single_instrument` CNC / cnc | EXISTS | EXISTS (fake broker only), one leg | **Needs intraday.** Only a run-now loop, not proven | Position % rules |
 | Intraday equity | `single_instrument` MIS / mis | EXISTS | EXISTS (fake broker only), one leg | Needs intraday (same gap) | % rules plus MIS square-off |
 | Futures (NFO, MCX) | `target_futures` / futures | EXISTS | EXISTS (fake broker only), one leg, `near`/`next`/`far` contract selector, roll state machine | `market_session` schedules cover the 09:00-23:30 MCX window (23:55 outside US DST); holidays honoured once imported, else `not_verified_holiday` | % rules; freeze refused only if declared |
-| Options | `option_structure` / options | EXISTS, including ready-made entries | EXISTS (fake broker only): hedge gate, LIMIT, roll, repair | Needs intraday (same gap) | Fresh index, premium, MTM and configured Greek rules; staged exit |
+| Options | `option_structure` / options | EXISTS, including ready-made entries | EXISTS, real-money proven 15-16 Dec (hedged options); hedge gate, LIMIT, roll, repair | Needs intraday (same gap) | Fresh index, premium, MTM and configured Greek rules; staged exit |
 | Order bundle | `intent_bundle` | EXISTS | MISSING | — | — |
 
 ## 12. Known gaps, ranked by production risk
 
-1. **No real broker round trip yet.** Every live claim is fake-broker proven (C2 not started).
+1. **Real-money coverage is options only.** Options have real-money evidence (15-16 Dec: owner exit, index stop,
+   kill switch, time exit, premium stop after restart, premium target, trailing, max loss cap, network drop, token
+   expiry, rollback drill). Stocks CNC/MIS and futures are still fake-broker only.
 2. **Freeze limits.** The catalog has no freeze quantities. Existing F&O exits and the reduction executor use
    Kite autoslice. The executor stops on a broker slice-count or size refusal.
 3. **Position Greeks remain unavailable.** There is no rupee rule in the generic runtime; option index, premium and
@@ -1195,6 +1224,12 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
     - Risk policy is API-only.
     - No inbound Telegram commands.
     - The writer enforces shared rolling-minute and IST daily limits. There is no cap per plan.
+12. **Owner Exit needs a second request for hedges (fix in progress).** One Exit request closes the short stage.
+    The withheld hedge releases only after a second request.
+13. **Journal is per leg, not per run (fix in progress).** The journal projects instrument-level episodes, so a
+    hedged option run can show as separate leg cards instead of one trade.
+14. **Host `DOCKER-USER` rules do not block app traffic.** Tailscale's forward chain bypasses `DOCKER-USER`
+    iptables rules. Use the app container's network namespace for network-drop tests.
 
 ## 13. Corrections to earlier claims (2026-09-26 session)
 
