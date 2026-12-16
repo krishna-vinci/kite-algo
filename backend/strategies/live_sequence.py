@@ -998,6 +998,7 @@ def build_option_steps(ctx: LaneContext) -> List[StepSpec]:
                     },
                     **({"roll": roll_detail} if roll_detail else {}),
                     "release": rule_detail,
+                    **({"reference_price": price} if phase == "entry" and price > 0 else {}),
                 },
                 **_instrument_fields(leg),
             )

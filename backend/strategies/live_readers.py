@@ -203,7 +203,7 @@ def attributed_position_reader(
     return _reader
 
 
-async def live_quote_for_leg(leg: Mapping[str, Any]) -> Dict[str, Any]:
+async def live_quote_for_leg(leg: Mapping[str, Any], *, include_depth: bool = True) -> Dict[str, Any]:
     """A fresh market-runtime quote for the EXACT frozen leg, in adapter shape.
 
     The response is matched back to the frozen instrument (token first, symbol
@@ -276,9 +276,12 @@ async def live_quote_for_leg(leg: Mapping[str, Any]) -> Dict[str, Any]:
         raise LiveEvidenceUnavailable(
             "LIVE_QUOTE_MISSING", {"instrument_id": str(leg.get("instrument_id") or "")}
         )
+    depth = (quote.get("depth") or {}) if include_depth else {}
     return {
         "instrument_id": str(leg.get("instrument_id") or ""),
         "ltp": float(ltp),
+        "bid": max((level["price"] for level in depth.get("buy", ()) if level["price"] > 0), default=None),
+        "ask": min((level["price"] for level in depth.get("sell", ()) if level["price"] > 0), default=None),
         "as_of": quote.get("received_at") or datetime.now(timezone.utc),
         "source": "market_runtime",
         "is_stale": bool(quote.get("is_stale")),

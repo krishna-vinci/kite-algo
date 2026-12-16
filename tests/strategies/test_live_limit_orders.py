@@ -26,6 +26,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from backend.options.execution.durable_store import DurableOptionRunStore
 from backend.strategies.live_adapter import LivePlanAdapter, LiveRefusal
 from backend.strategies.live_limit_orders import (
     LIVE_LIMIT_PRICE_BOUND_EXCEEDED,
@@ -36,11 +37,13 @@ from backend.strategies.live_limit_orders import (
     gated_limit_timeout_seconds,
     is_gated_limit_release_rule,
     is_gated_limit_step,
+    option_entry_net_band_evidence,
     option_limit_max_drift_pct,
     round_toward_passive,
     staged_buy_max_price_drift_pct,
 )
 from backend.strategies.live_sequence import (
+    LivePlanSequence,
     RELEASE_RULES,
     RULE_HEDGE_FILL_GATE,
     RULE_HEDGE_RELEASE_WITHHELD,
@@ -257,9 +260,9 @@ class DerivationTests(unittest.TestCase):
         self.assertEqual(buy["price"], 100.5)
         self.assertEqual(buy["price"], buy["bound_price_inr"])
 
-        sell = derive_bounded_limit("SELL", 100.0, {"bid": 70.0, "ltp": 70.0}, 0.005, 0.05)
-        self.assertEqual(sell["price"], 99.5)
-        self.assertEqual(sell["price"], sell["bound_price_inr"])
+        sell = derive_bounded_limit("SELL", 148.55, {"bid": 146.5, "ltp": 146.55}, 0.005, 0.05)
+        self.assertEqual(sell["bound_price_inr"], 147.80725)
+        self.assertEqual(sell["price"], 147.85)
 
     def test_an_absent_book_side_uses_the_fresh_ltp_as_reference(self):
         buy = derive_bounded_limit("BUY", 100.0, {"ltp": 100.0}, 0.005, 0.05)
@@ -276,8 +279,15 @@ class DerivationTests(unittest.TestCase):
         self.assertEqual(bound.exception.reason_code, LIVE_LIMIT_PRICE_BOUND_EXCEEDED)
 
         with self.assertRaises(LimitOrderRefusal) as sell_bound:
-            derive_bounded_limit("SELL", 1500.0, {"ltp": 1480.0}, 0.005, 0.05)
+            derive_bounded_limit("SELL", 148.55, {"bid": None, "ltp": 146.55}, 0.005, 0.05)
         self.assertEqual(sell_bound.exception.reason_code, LIVE_LIMIT_PRICE_BOUND_EXCEEDED)
+
+    def test_buy_credit_uses_the_frozen_drift_allowance(self):
+        buy = derive_bounded_limit(
+            "BUY", 100.0, {"ask": 110.0}, 0.005, 0.01, net_band_credit_inr=2.5,
+        )
+        self.assertEqual(buy["bound_price_inr"], 103.0)
+        self.assertEqual(buy["price"], 103.0)
 
     def test_an_unknown_tick_refuses_rather_than_guessing_a_grid(self):
         with self.assertRaises(LimitOrderRefusal) as refusal:
@@ -475,6 +485,183 @@ class GatedDispatchTests(unittest.TestCase):
                     )
                 self.assertEqual(refusal.exception.reason_code, expected)
                 self.assertEqual(broker.intents, [], "a refused leg reached the broker")
+
+
+@pytest.fixture
+def hedged_entry():
+    hedge = _spec(
+        step_no=1, lane="option_structure", release_rule=RULE_IMMEDIATE, depends_on=(),
+        quantity=75, notional_inr=196.05 * 75,
+        detail={"option": {"phase": "entry", "option_run_id": "option-run", "run_leg_id": "hedge"}},
+    )
+    short = _spec(
+        side="SELL", lane="option_structure", release_rule=RULE_HEDGE_FILL_GATE,
+        quantity=75, notional_inr=148.55 * 75,
+        detail={"reference_price": 148.55, "option": {"phase": "entry", "option_run_id": "option-run"}},
+    )
+    parent = {
+        "plan_id": "plan-1", "step_spec": [hedge, short],
+        "detail": {"legs": {"1": {"outcome": "filled", "filled_quantity": 75}}},
+    }
+    fill = {
+        "source": "hosted_live_ingestion", "plan_id": "plan-1", "step_no": 1,
+        "leg_id": "hedge", "transaction_type": "BUY", "price": 193.55, "quantity": 75,
+    }
+    return parent, short, fill
+
+
+@pytest.mark.parametrize("increases,bid,price", [
+    (True, 146.00, None),
+    (True, 147.50, 147.50),
+    (False, 146.00, 147.00),
+])
+def test_sell_dispatch_checks_touch_only_for_entry(monkeypatch, increases, bid, price):
+    monkeypatch.setenv("LIVE_OPTION_LIMIT_MAX_DRIFT_PCT", "0.02")
+    broker = _FakeBroker()
+    release_rule = RULE_HEDGE_FILL_GATE if increases else RULE_HEDGE_RELEASE_WITHHELD
+    spec = replace(_spec(
+        side="SELL", lane="option_structure", release_rule=release_rule,
+        detail={"reference_price": 150.0},
+    ), increases_exposure=increases)
+    dispatch = _adapter(broker=broker).dispatch_step(
+        {"plan_id": "plan-1", "plan_kind": "option_structure"}, spec,
+        binding={}, account_id="kite:A", strategy_id="stg-A", quote=_quote(ltp=148.0, bid=bid),
+    )
+    if price is None:
+        with pytest.raises(LiveRefusal) as refusal:
+            asyncio.run(dispatch)
+        assert refusal.value.reason_code == LIVE_LIMIT_PRICE_BOUND_EXCEEDED
+        assert isinstance(refusal.value.__cause__, LimitOrderRefusal)
+        assert refusal.value.detail["reason"] == "touch_outside_band"
+        assert refusal.value.detail["bid"] == 146.0
+        assert refusal.value.detail["bound_price_inr"] == 147.0
+        assert broker.intents == []
+    else:
+        assert asyncio.run(dispatch)["state"] == "pending"
+        [placed] = broker.intents_of("place_order")
+        assert placed.payload["order"]["order_type"] == "LIMIT"
+        assert placed.payload["order"]["price"] == price
+
+
+def test_first_hedge_refuses_outside_touch_before_claiming(monkeypatch, hedged_entry):
+    parent, _, _ = hedged_entry
+    broker = _FakeBroker()
+    adapter = _adapter(broker=broker)
+    sequence = Mock()
+    begin_run = Mock()
+    monkeypatch.delenv("LIVE_OPTION_LIMIT_MAX_DRIFT_PCT", raising=False)
+    monkeypatch.setattr(adapter, "_check_binding", Mock(return_value={}))
+    monkeypatch.setattr(adapter, "_check_authority", Mock())
+    monkeypatch.setattr(adapter, "_check_approval", Mock())
+    monkeypatch.setattr(adapter, "_check_reservation", Mock(return_value={"reserved_notional_inr": 30000}))
+    monkeypatch.setattr(adapter, "_check_admission", Mock(return_value={}))
+    monkeypatch.setattr(adapter, "_check_lane_preconditions", Mock(return_value={}))
+    monkeypatch.setattr(adapter, "_begin_option_run", begin_run)
+
+    with pytest.raises(LiveRefusal) as refusal:
+        asyncio.run(adapter.submit(
+            {"plan_id": "plan-1", "plan_kind": "option_structure", "resolved_plan": {"legs": [{}, {}]}},
+            actor="test", run_binding={}, evaluation_authority={}, lane="option_structure",
+            step_specs=parent["step_spec"], sequence=sequence,
+            quote_reader=lambda leg: _quote(ltp=196.50, ask=198.00),
+        ))
+    assert refusal.value.reason_code == LIVE_LIMIT_PRICE_BOUND_EXCEEDED
+    assert refusal.value.detail["reason"] == "touch_outside_band"
+    assert refusal.value.detail["ask"] == 198.0
+    assert refusal.value.detail["bound_price_inr"] == 197.03025
+    begin_run.assert_not_called()
+    sequence.materialize.assert_not_called()
+    assert broker.intents == []
+
+
+@pytest.mark.parametrize("fill_price,ltp,bid,credit,bound,limit", [
+    (193.55, 146.55, 146.50, 2.50, 145.31975, 146.50),
+    (193.55, 146.55, 145.30, 2.50, 145.31975, None),
+    (193.55, 146.55, None, 2.50, 145.31975, 145.85),
+    (193.55, 145.30, None, 2.50, 145.31975, None),
+    (198.00, 146.55, None, 0.0, 147.80725, None),
+    (None, 146.55, None, None, 147.80725, None),
+])
+def test_entry_release_uses_confirmed_hedge_price(
+    hedged_entry, monkeypatch, fill_price, ltp, bid, credit, bound, limit,
+):
+    parent, short, fill = hedged_entry
+    fill["price"] = fill_price
+    broker = _FakeBroker()
+    submissions = _FakeSubmissions([{"plan_id": "plan-1", "step_no": 2, "state": "withheld"}])
+    row = submissions.rows[("plan-1", 2)]
+    submissions.get = Mock(side_effect=lambda **kwargs: dict(row))
+    submissions._dialect = Mock(return_value="postgresql")
+    adapter = _adapter(broker=broker, submissions=submissions)
+    session = Mock()
+    result = Mock(rowcount=1)
+    result.first.return_value = None
+    session.scalar.return_value = None
+
+    def execute(statement, params=None):
+        sql = str(statement)
+        if "SET state = 'releasing'" in sql:
+            row["state"] = "releasing"
+        if "SET state = 'withheld'" in sql:
+            row["state"] = "withheld"
+        return result
+
+    session.execute.side_effect = execute
+    monkeypatch.delenv("LIVE_OPTION_LIMIT_MAX_DRIFT_PCT", raising=False)
+    monkeypatch.setattr(adapter, "session_factory", lambda: session)
+    monkeypatch.setattr(adapter, "barrier", Mock())
+    monkeypatch.setattr(adapter, "_step_states", lambda *args: {1: "filled", 2: "withheld"})
+    monkeypatch.setattr(adapter, "_check_authority", Mock())
+    monkeypatch.setattr(adapter, "_approval_pin_state", lambda plan: ({}, [], {}))
+    monkeypatch.setattr(adapter, "_check_approval_binding", Mock())
+    monkeypatch.setattr(adapter, "_check_reservation", lambda plan: {"reserved_notional_inr": 30000})
+    monkeypatch.setattr(adapter, "_check_admission", Mock())
+    monkeypatch.setattr(LivePlanSequence, "get_execution", lambda *args, **kwargs: parent)
+    run = SimpleNamespace(strategy_run_id="option-run", status="entering", metadata={}, trades=[fill])
+    monkeypatch.setattr(DurableOptionRunStore, "get_run_in_session", lambda *args: run)
+
+    release = adapter.release_step(
+        {"plan_id": "plan-1", "account_id": "kite:A", "plan_kind": "option_structure"}, short,
+        binding={"strategy_run_id": "run-1"}, authority={}, quote=_quote(ltp=ltp, bid=bid),
+        parent=parent, all_specs=parent["step_spec"],
+    )
+    if limit is None:
+        with pytest.raises(LiveRefusal) as refusal:
+            asyncio.run(release)
+        assert refusal.value.reason_code == LIVE_LIMIT_PRICE_BOUND_EXCEEDED
+        assert broker.intents == []
+        assert row["state"] == "withheld"
+        evidence = refusal.value.detail
+        assert evidence["reason"] == (
+            "touch_outside_band" if bid is not None else "ltp_below_the_frozen_sell_band"
+        )
+    else:
+        assert asyncio.run(release)["state"] == "pending"
+        [placed] = broker.intents_of("place_order")
+        assert placed.payload["order"]["order_type"] == "LIMIT"
+        assert placed.payload["order"]["price"] == limit
+        evidence = row["detail"]["execution_order"]
+
+    assert evidence["bound_price_inr"] == bound
+    assert evidence.get("net_band_credit_inr") == credit
+    if credit is not None:
+        [hedge] = evidence["net_band_hedges"]
+        assert hedge["reference_price_inr"] == 196.05
+        assert hedge["avg_fill_price_inr"] == fill_price
+
+
+def test_entry_credit_scales_with_quantity_without_reuse(hedged_entry):
+    parent, short, fill = hedged_entry
+    short = replace(short, quantity=25)
+    parent["step_spec"][1] = short
+    assert option_entry_net_band_evidence(short, parent, [fill])["net_band_credit_inr"] == 7.50
+
+    sibling = replace(short, step_no=3, quantity=50)
+    parent["step_spec"].append(sibling)
+    for dependent in (short, sibling):
+        evidence = option_entry_net_band_evidence(dependent, parent, [fill])
+        assert evidence["net_band_credit_inr"] == 2.50
+    assert option_entry_net_band_evidence(short, parent, [{**fill, "plan_id": "other"}]) == {}
 
 
 @pytest.mark.parametrize("net,reason", [

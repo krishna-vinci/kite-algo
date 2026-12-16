@@ -894,6 +894,36 @@ def test_freed_slot_claims_more_work(tmp_path):
     assert api._index >= 2
 
 
+def test_poll_fills_an_idle_slot_before_the_first_child_exits(tmp_path, monkeypatch):
+    first_started = threading.Event()
+    second_started = threading.Event()
+    api = FakeApi()
+
+    def list_jobs(**kwargs):
+        jobs = [_queued("hsj_1")]
+        if first_started.is_set():
+            jobs.append(_queued("hsj_2"))
+        return jobs
+
+    def supervise(entry):
+        job_id = entry["job_id"]
+        if job_id == "hsj_1":
+            first_started.set()
+            return {"job_id": job_id, "saw_second_start": second_started.wait(timeout=2.0)}
+        second_started.set()
+        return {"job_id": job_id}
+
+    sup = _HarnessSupervisor(_config(tmp_path, concurrency=2, progress_poll_s=0.01), api=api)
+    monkeypatch.setattr(api, "list_jobs", list_jobs)
+    monkeypatch.setattr(sup, "_supervise", supervise)
+
+    result = sup.run_once()
+
+    assert result["count"] == 2
+    by_job = {row["job_id"]: row for row in result["results"]}
+    assert by_job["hsj_1"]["saw_second_start"] is True
+
+
 # ---------------------------------------------------------------------------
 # live log streaming
 # ---------------------------------------------------------------------------

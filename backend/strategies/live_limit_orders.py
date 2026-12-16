@@ -14,10 +14,9 @@ The derivation (design ``Bounded LIMIT orders``):
   reference and the same band still applies;
 * the price is rounded toward the PASSIVE side to the broker tick (a BUY floors,
   a SELL ceils), so rounding can never move it across the band;
-* the derived price is never allowed outside the band. A book side beyond the
-  band is clamped to the band (a passive, bounded order the platform timeout
-  owns); a one-sided book whose LTP is ALREADY outside the band has no in-band
-  price to send, so it refuses ``LIVE_LIMIT_PRICE_BOUND_EXCEEDED``.
+* a touch outside the band refuses an exposure increase. Callers that allow
+  passive orders clamp the touch to the edge. An out-of-band LTP also refuses
+  when the relevant book side is absent.
 """
 
 from __future__ import annotations
@@ -25,7 +24,10 @@ from __future__ import annotations
 import math
 import os
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
-from typing import Any, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Mapping, Optional, Sequence
+
+if TYPE_CHECKING:
+    from .live_sequence import StepSpec
 
 # -- named refusals ----------------------------------------------------------
 
@@ -198,6 +200,12 @@ def quote_reference_ltp(quote: Optional[Mapping[str, Any]]) -> Optional[float]:
     return _positive_number(quote.get("ltp", quote.get("last_price")))
 
 
+def quote_book_touch(side: str, quote: Optional[Mapping[str, Any]]) -> Optional[float]:
+    book = quote or {}
+    key = "ask" if side == "BUY" else "bid"
+    return _positive_number(book.get(key, book.get(f"{key}_price")))
+
+
 def frozen_reference_price(
     *,
     detail: Optional[Mapping[str, Any]] = None,
@@ -227,6 +235,93 @@ def frozen_reference_price(
         return abs(float(notional_inr or 0.0)) / float(ordered)
     except (TypeError, ValueError):
         return 0.0
+
+
+def is_hedge_gated_option_entry(spec: StepSpec) -> bool:
+    from .live_sequence import RULE_HEDGE_FILL_GATE
+
+    return (
+        spec.lane == "option_structure"
+        and spec.increases_exposure
+        and spec.release_rule == RULE_HEDGE_FILL_GATE
+        and bool(spec.depends_on)
+        and (spec.detail.get("option") or {}).get("phase") == "entry"
+    )
+
+
+def option_entry_net_band_evidence(
+    spec: StepSpec, parent: Mapping[str, Any], trades: Sequence[Mapping[str, Any]],
+) -> dict:
+    """Allocate confirmed hedge savings across the entry's dependent quantity."""
+    option = spec.detail.get("option") or {}
+    run_id = option.get("option_run_id")
+    plan_id = str(parent.get("plan_id") or "")
+    steps = {step.step_no: step for step in parent.get("step_spec") or []}
+    if not run_id or not plan_id or spec.step_no not in steps:
+        return {}
+    # The option entry graph gates every dependent short on the same hedge set.
+    # Divide once across the whole dependent quantity so no sibling can reuse a
+    # hedge's improvement, even if it releases on a later pass.
+    dependent_quantity = sum(
+        step.quantity for step in steps.values()
+        if is_hedge_gated_option_entry(step)
+        and (step.detail.get("option") or {}).get("option_run_id") == run_id
+    )
+    if dependent_quantity <= 0:
+        return {}
+
+    outcomes = (parent.get("detail") or {}).get("legs") or {}
+    hedges = []
+    improvement = Decimal(0)
+    for step_no in sorted(set(spec.depends_on)):
+        hedge = steps.get(step_no)
+        outcome = outcomes.get(str(step_no)) or {}
+        if (hedge is None or hedge.lane != spec.lane or not hedge.increases_exposure
+                or hedge.side not in ("BUY", "SELL") or hedge.quantity <= 0
+                or outcome.get("outcome") != "filled"
+                or outcome.get("filled_quantity") != hedge.quantity):
+            return {}
+        hedge_option = hedge.detail.get("option") or {}
+        leg_id = hedge_option.get("run_leg_id")
+        if (not leg_id or hedge_option.get("phase") != "entry"
+                or hedge_option.get("option_run_id") != run_id):
+            return {}
+        reference = _positive_number(frozen_reference_price(
+            detail=hedge.detail, notional_inr=hedge.notional_inr, quantity=hedge.quantity,
+        ))
+        if reference is None:
+            return {}
+
+        filled_quantity = 0
+        fill_value = Decimal(0)
+        for trade in trades:
+            if (trade.get("source") != "hosted_live_ingestion"
+                    or str(trade.get("plan_id") or "") != plan_id
+                    or trade.get("step_no") != step_no or trade.get("leg_id") != leg_id
+                    or trade.get("transaction_type") != hedge.side):
+                continue
+            quantity = trade.get("quantity")
+            price = _positive_number(trade.get("price"))
+            if type(quantity) is not int or quantity <= 0 or price is None:
+                return {}
+            filled_quantity += quantity
+            fill_value += Decimal(str(price)) * quantity
+        if filled_quantity != hedge.quantity:
+            return {}
+
+        frozen_value = Decimal(str(reference)) * filled_quantity
+        improvement += frozen_value - fill_value if hedge.side == "BUY" else fill_value - frozen_value
+        hedges.append({
+            "step_no": step_no,
+            "filled_quantity": filled_quantity,
+            "reference_price_inr": reference,
+            "avg_fill_price_inr": float(fill_value / filled_quantity),
+        })
+
+    return {
+        "net_band_credit_inr": float(max(Decimal(0), improvement) / dependent_quantity),
+        "net_band_hedges": hedges,
+    }
 
 
 def round_toward_passive(price: Any, side: Any, tick_size: Any) -> float:
@@ -268,7 +363,7 @@ def _coerce_drift(raw: Any) -> float:
     return value
 
 
-def _bounded(value: float, drift: float, direction: str) -> float:
+def _bounded(value: float, drift: float, direction: str, credit: float = 0.0) -> float:
     """``value * (1 +/- drift)`` computed on the decimal grid.
 
     ``100.0 * 1.005`` is ``100.49999999999999`` in binary floating point, which
@@ -276,8 +371,13 @@ def _bounded(value: float, drift: float, direction: str) -> float:
     computed exactly.
     """
     d_value = Decimal(str(value))
-    d_rate = Decimal(1) + Decimal(str(drift)) if direction == "BUY" else Decimal(1) - Decimal(str(drift))
-    return float(d_value * d_rate)
+    d_drift = Decimal(str(drift))
+    d_credit = Decimal(str(credit))
+    if direction == "BUY":
+        # Keep the drift allowance on the frozen price so a BUY cannot spend
+        # more than the already realized improvement.
+        return float(d_value * (1 + d_drift) + d_credit)
+    return float(max(Decimal(0), d_value - d_credit) * (1 - d_drift))
 
 
 def derive_bounded_limit(
@@ -289,6 +389,8 @@ def derive_bounded_limit(
     *,
     tick_source: str = "",
     environ: Optional[Mapping[str, str]] = None,
+    net_band_credit_inr: float = 0.0,
+    refuse_outside_band: bool = False,
 ) -> dict:
     """Derive one gated leg's bounded LIMIT price, or refuse by name.
 
@@ -324,14 +426,15 @@ def derive_bounded_limit(
 
     book_quote = dict(quote or {})
     ltp = _positive_number(book_quote.get("ltp", book_quote.get("last_price")))
-    bid = _positive_number(book_quote.get("bid", book_quote.get("bid_price")))
-    ask = _positive_number(book_quote.get("ask", book_quote.get("ask_price")))
+    bid = quote_book_touch("SELL", book_quote)
+    ask = quote_book_touch("BUY", book_quote)
     as_of = book_quote.get("as_of")
     as_of_iso = (
         as_of.isoformat() if hasattr(as_of, "isoformat") else (str(as_of) if as_of else None)
     )
 
-    bound = _bounded(reference, drift, direction)
+    credit = _positive_number(net_band_credit_inr) or 0.0
+    bound = _bounded(reference, drift, direction, credit)
     if bound < 0.0:
         bound = 0.0
 
@@ -339,11 +442,24 @@ def derive_bounded_limit(
     if book_side is not None:
         source = "ask" if direction == "BUY" else "bid"
         raw = min(book_side, bound) if direction == "BUY" else max(book_side, bound)
+        if refuse_outside_band and raw != book_side:
+            raise LimitOrderRefusal(
+                LIVE_LIMIT_PRICE_BOUND_EXCEEDED,
+                {
+                    "side": direction,
+                    "reference_price_inr": reference,
+                    "bound_price_inr": bound,
+                    source: book_side,
+                    "ltp": ltp,
+                    "max_drift_pct": drift,
+                    "reason": "touch_outside_band",
+                    **({"net_band_credit_inr": credit} if credit else {}),
+                },
+            )
     else:
         # The required side of the book is absent: the fresh LTP stands in as the
         # reference, and the SAME band still applies. A one-sided book whose LTP
-        # is already outside the band offers no in-band price at all, so this is
-        # the one place the derivation refuses rather than clamps.
+        # is already outside the band offers no in-band price to send.
         if ltp is None:
             raise LimitOrderRefusal(
                 LIVE_LIMIT_PRICE_UNAVAILABLE,

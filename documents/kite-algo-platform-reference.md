@@ -409,10 +409,11 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   cancel orders** (`strategies.py:3199-3203`); `POST .../jobs/{job}/stop` takes ``flatten: bool`` (default false)
   and, when true, follows the stop with the governed strategy flatten, reporting both outcomes.
 - **Concurrency: EXISTS.** A cycle supervises up to `concurrency` children at once (default 3,
-  `HOSTED_SUPERVISOR_CONCURRENCY`), each keeping its own lease/heartbeat/progress/stop handling, and a freed
-  slot claims more queued work (`supervisor.py:811-937`). A child's failure is its own outcome and tears down
-  neither its siblings nor the loop (`supervisor.py:860-876`). `compose.supervisor.yml` still pins one runner
-  container, and no production run has yet exercised more than one child.
+  `HOSTED_SUPERVISOR_CONCURRENCY`). Each child keeps its own lease, heartbeat, progress and stop handling.
+  The loop polls the queue on the progress interval even at capacity and refills available slots. Its health
+  snapshot records each discovery result (`supervisor.py`, `HostedSupervisor._supervise_concurrent`).
+  A child's failure remains its own outcome, and supervision continues for siblings (`_supervise_safe`).
+  `compose.supervisor.yml` still pins one runner container, and no production run has yet exercised more than one child.
 - **Logs: EXISTS (streamed + post-termination).** The runner streams new child stdout to the lifecycle API about
   every 5 s or 16 KiB while the child runs, then drains the remainder at exit; shipments are bounded per request
   and idempotent by byte offset so the final shipment never duplicates a live one (`supervisor.py:448-508`). The
@@ -730,8 +731,12 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   - Gated dependent legs use a **bounded LIMIT** (`live_limit_orders.py`): drift is 0.5%
     (`LIVE_OPTION_LIMIT_MAX_DRIFT_PCT` / `LIVE_STAGED_BUY_MAX_PRICE_DRIFT_PCT`), passive tick rounding, and a 10 s
     timeout (`LIVE_GATED_LIMIT_TIMEOUT_SECONDS`).
+  - Exposure increases with a visible touch submit a bounded LIMIT at the touch or refuse `touch_outside_band`.
+    Gated increases fall back to LTP when their book side is absent. A hedge-gated option entry shares confirmed
+    hedge price improvement across its dependent quantity and records the credit, hedge reference and confirmed
+    average fill (`live_limit_orders.py`).
   - The timeout is swept by the 15 s consumer, so a LIMIT can live longer than 10 s.
-  - **Immediate and protective legs are MARKET** (`live_adapter.py:2110-2112`).
+  - Immediate increases without a visible touch, immediate reductions, and protective legs use MARKET.
 - **Staged CNC financing** (`financing.py`): increases are authorised only against confirmed reductions, and funds
   are read under the account lock.
 - **Ingestion, ledger and repair.** `live_ingestion.py` handles broker fills through the barrier, attribution and

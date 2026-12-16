@@ -23,6 +23,7 @@ from __future__ import annotations
 import logging
 import os
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from sqlalchemy import text
@@ -961,7 +962,9 @@ class LivePlanExecutor:
                     if staged_gate
                     else None,
                     session_id=session_id_reader(account_id),
-                    quote_reader=self._quote_reader or live_quote_for_leg,
+                    quote_reader=self._quote_reader or partial(
+                        live_quote_for_leg, include_depth=spec.increases_exposure
+                    ),
                     all_specs=list(parent["step_spec"]),
                     parent=parent,
                     governed_authority_check=release_check,

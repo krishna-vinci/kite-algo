@@ -407,6 +407,20 @@ class HostedSupervisor:
     def discover(self) -> List[Dict[str, Any]]:
         return self.api.list_jobs(status="queued", limit=50)
 
+    def _discover_with_health(self) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, str]]]:
+        try:
+            jobs = self.discover()
+        except SupervisorApiError as exc:
+            denied = int(exc.status_code or 0) in (401, 403)
+            failure = "api_denied" if denied else "api_error"
+            self._record_health(failure, auth_failed=denied)
+            return [], {"status": failure, "reason": f"http_{exc.status_code}"}
+        except SupervisorTransportError as exc:
+            self._record_health("api_unreachable")
+            return [], {"status": "api_unreachable", "reason": str(exc)[:200]}
+        self._record_health(None)
+        return jobs, None
+
     def _scan_child_jobs(self, proc_root: Path = Path("/proc")) -> Optional[set[str]]:
         """Read job IDs from hosted source paths, including children of an older runner."""
         child_uid = self.config.child_uid if self.config.child_uid is not None else os.geteuid()
@@ -931,41 +945,19 @@ class HostedSupervisor:
         queue is drained. A single supervised job keeps the historical
         single-result shape; several return an aggregate ``results`` list.
         """
-        try:
-            jobs = self.discover()
-        except SupervisorApiError as exc:
-            # 401/403 is permanent (the credential will not heal itself) and is
-            # reported as such so the container healthcheck can say so instead of
-            # merely "unreachable".
-            denied = int(getattr(exc, "status_code", 0) or 0) in (401, 403)
-            self._record_health(
-                "api_denied" if denied else "api_error",
-                auth_failed=denied,
-            )
-            return {
-                "status": "api_denied" if denied else "api_error",
-                "reason": f"http_{getattr(exc, 'status_code', 'unknown')}",
-            }
-        except SupervisorTransportError as exc:
-            self._record_health("api_unreachable", auth_failed=False)
-            return {"status": "api_unreachable", "reason": str(exc)[:200]}
+        jobs, failure = self._discover_with_health()
+        if failure is not None:
+            return failure
         if job_id is not None:
             jobs = [entry for entry in jobs if str(entry.get("job_id")) == job_id]
             if not jobs:
                 return {"status": "not_found", "job_id": job_id}
-            result = self._supervise_safe(jobs[0])
-            # A failed CHILD is the job's outcome, not the supervisor's: the loop
-            # itself reached the control plane and did its work, so it stays
-            # healthy.
-            self._record_health(None)
-            return result
+            return self._supervise_safe(jobs[0])
         self._recover_orphans()
         if not jobs:
-            self._record_health(None)
             return {"status": "idle"}
         limit = max(1, int(self.config.concurrency if max_children is None else max_children))
         results = self._supervise_concurrent(jobs, limit=limit)
-        self._record_health(None)
         if len(results) == 1:
             return results[0]
         return {"status": "supervised", "count": len(results), "results": results}
@@ -1015,10 +1007,6 @@ class HostedSupervisor:
             return None
 
         def _refill(pool: ThreadPoolExecutor, *, respect_stop: bool) -> None:
-            # Keep every free slot busy; once the known queue is drained, ask the
-            # control plane for more. Discovery runs at most once per freed slot,
-            # so an idle slot never spins on the API.
-            #
             # The first batch is always started: a stop request observed between
             # cycles must still terminate the child the loop owns rather than
             # silently dropping the attempt. Later refills -- and any discovery
@@ -1029,24 +1017,24 @@ class HostedSupervisor:
                     return
                 entry = _next_candidate()
                 if entry is None:
-                    try:
-                        discovered = self.discover()
-                    except (SupervisorApiError, SupervisorTransportError):
-                        return
-                    pending.extend(discovered)
-                    entry = _next_candidate()
-                    if entry is None:
-                        return
+                    return
                 futures[pool.submit(self._supervise_safe, entry)] = str(entry.get("job_id"))
 
         with ThreadPoolExecutor(max_workers=limit, thread_name_prefix="hosted-child") as pool:
             _refill(pool, respect_stop=False)
             while futures:
-                done, _ = wait(list(futures), return_when=FIRST_COMPLETED)
+                done, _ = wait(
+                    list(futures), timeout=self.config.progress_poll_s, return_when=FIRST_COMPLETED,
+                )
                 for future in done:
                     futures.pop(future, None)
                     results.append(future.result())
                 _refill(pool, respect_stop=True)
+                if not self._stopping and (not done or len(futures) < limit):
+                    discovered, failure = self._discover_with_health()
+                    if failure is None:
+                        pending[:] = discovered
+                        _refill(pool, respect_stop=True)
         return results
 
     def _supervise(self, entry: Dict[str, Any]) -> Dict[str, Any]:

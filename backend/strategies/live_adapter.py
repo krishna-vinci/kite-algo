@@ -82,8 +82,11 @@ from .live_limit_orders import (
     frozen_reference_price,
     gated_limit_timeout_seconds,
     is_gated_limit_step,
+    is_hedge_gated_option_entry,
     option_approval_max_drift_pct,
+    option_entry_net_band_evidence,
     option_limit_max_drift_pct,
+    quote_book_touch,
     quote_reference_ltp,
     staged_buy_max_price_drift_pct,
 )
@@ -1974,6 +1977,24 @@ class LivePlanAdapter:
             except OrderNotSent as exc:
                 raise LiveRefusal("MIS_ENTRY_CUTOFF_PASSED", exc.detail) from exc
 
+        ready = [
+            spec for spec in specs
+            if not spec.depends_on and spec.quantity and str(spec.release_rule) == RULE_IMMEDIATE
+        ]
+        ready_prices = {}
+        for spec in ready:
+            if not spec.increases_exposure:
+                continue
+            leg = self._leg_view(spec)
+            step_quote = await self._step_quote(plan, leg, quote if len(specs) == 1 else None, quote_reader)
+            # A pricing refusal here leaves the whole entry unsent, including
+            # when there are several immediate hedge legs.
+            order = self._bounded_execution_order(
+                plan, spec, leg=leg, side=spec.side, quantity=spec.quantity,
+                quote=step_quote, session_id=session_id,
+            )
+            ready_prices[spec.step_no] = (step_quote, order)
+
         if resolved_lane == LANE_OPTION_STRUCTURE and any(int(spec.quantity) for spec in specs):
             # The durable RUN must never read as "created" while orders are in
             # flight, so its transition is taken BEFORE the first submission. It is
@@ -2028,18 +2049,12 @@ class LivePlanAdapter:
         finally:
             claim_session.close()
 
-        ready = [
-            spec
-            for spec in specs
-            if not spec.depends_on
-            and spec.quantity
-            and str(spec.release_rule) == RULE_IMMEDIATE
-        ]
         if ready:
             # The parent leaves ``planned`` as soon as a leg is actually sent; a
             # plan whose every leg is withheld stays ``planned`` and in flight.
             sequence.mark_executing(plan_id=plan_id)
         for spec in ready:
+            step_quote, order = ready_prices.get(spec.step_no, (quote if len(specs) == 1 else None, None))
             await self.dispatch_step(
                 plan,
                 spec,
@@ -2048,9 +2063,10 @@ class LivePlanAdapter:
                 strategy_id=strategy_id,
                 actor=actor,
                 session_id=session_id,
-                quote=quote if len(specs) == 1 else None,
+                quote=step_quote,
                 quote_reader=quote_reader,
                 send_guard=check_mis_cutoff if mis_entry is spec else None,
+                **({"execution_order": order} if order is not None else {}),
                 **({"recovery_key": recovery_key} if recovery_key else {}),
             )
         return self._submission_view(plan_id, specs)
@@ -2117,7 +2133,7 @@ class LivePlanAdapter:
             )
         return tick, "catalog"
 
-    def _gated_execution_order(
+    def _bounded_execution_order(
         self,
         plan: Mapping[str, Any],
         spec: Any,
@@ -2127,22 +2143,18 @@ class LivePlanAdapter:
         quantity: int,
         quote: Optional[Mapping[str, Any]],
         session_id: Optional[str],
+        net_band_evidence: Optional[Mapping[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
-        """The bounded-LIMIT ``execution_order`` block for a GATED leg, or ``None``.
-
-        ``None`` means the leg is not gated (an immediate leg, or a MIS
-        square-off released by the platform clock): it keeps its current
-        behaviour. A gated leg is always a LIMIT, and the whole derivation is
-        recorded so the durable step detail carries the frozen reference, the
-        observed quote, the chosen price, the band and the tick source.
-        """
+        """Price a gated leg or an immediate increase with a visible touch."""
         rule = str(getattr(spec, "release_rule", "") or "")
-        if not is_gated_limit_step(lane=str(getattr(spec, "lane", "") or ""), spec=spec):
+        lane = str(getattr(spec, "lane", "") or "")
+        if not (is_gated_limit_step(lane=lane, spec=spec)
+                or (lane == "option_structure" and spec.increases_exposure
+                    and quote_book_touch(side, quote) is not None)):
             return None
         plan_id = str(plan.get("plan_id") or "")
         step_no = int(getattr(spec, "step_no", 0) or 0)
         ordered = abs(int(quantity or 0))
-        lane = str(getattr(spec, "lane", "") or "")
         detail = dict(getattr(spec, "detail", {}) or {})
         reference = frozen_reference_price(
             detail=detail,
@@ -2150,6 +2162,7 @@ class LivePlanAdapter:
             quantity=ordered,
         )
         reference_source = "frozen_plan" if reference > 0.0 else ""
+        net_band = dict(net_band_evidence or {}) if reference_source == "frozen_plan" else {}
         if reference <= 0.0:
             # A RELEASE step is built from the run's OWN legs (``_removal_leg``),
             # and those carry no frozen plan price: the structure they close was
@@ -2193,8 +2206,8 @@ class LivePlanAdapter:
             if lane == "option_structure"
             else staged_buy_max_price_drift_pct()
         )
-        tick, tick_source = self._tick_for_step(plan, leg)
         try:
+            tick, tick_source = self._tick_for_step(plan, leg)
             derived = derive_bounded_limit(
                 side,
                 reference,
@@ -2202,14 +2215,21 @@ class LivePlanAdapter:
                 max_drift,
                 tick,
                 tick_source=tick_source,
+                net_band_credit_inr=net_band.get("net_band_credit_inr", 0.0),
+                refuse_outside_band=spec.increases_exposure,
             )
         except LimitOrderRefusal as exc:
             raise LiveRefusal(
                 exc.reason_code,
-                {"plan_id": plan_id, "step_no": step_no, "lane": lane, "release_rule": rule, **exc.detail},
+                {"plan_id": plan_id, "step_no": step_no, "lane": lane, "release_rule": rule, **exc.detail, **net_band},
             ) from exc
+        except LiveRefusal as exc:
+            if not net_band:
+                raise
+            raise LiveRefusal(exc.reason_code, {**exc.detail, **net_band}) from exc
         return {
             **derived,
+            **net_band,
             "lane": lane,
             "release_rule": rule,
             "reference_price_source": reference_source,
@@ -2451,6 +2471,7 @@ class LivePlanAdapter:
         send_guard: Optional[Callable[[], None]] = None,
         recovery_key: Optional[str] = None,
         execution_order: Optional[Mapping[str, Any]] = None,
+        net_band_evidence: Optional[Mapping[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Send ONE already-claimed step through the existing intent handler.
 
@@ -2539,12 +2560,9 @@ class LivePlanAdapter:
                 "LIVE_INTENT_HANDLER_MISSING", {"plan_id": plan_id, "step_ref": step_ref}
             )
 
-        # A GATED dependent leg is a bounded platform-side LIMIT, never a MARKET
-        # order: the price is derived here, at release time, inside the band
-        # frozen with the plan, and a price outside that band is a named refusal
-        # rather than a widened bound. Non-gated legs keep their current
-        # behaviour.
-        execution_order = execution_order or self._gated_execution_order(
+        # Price dependent releases from the quote validated above. Immediate
+        # increases can carry a price already checked before materialization.
+        execution_order = execution_order or self._bounded_execution_order(
             plan,
             spec,
             leg=leg,
@@ -2552,6 +2570,7 @@ class LivePlanAdapter:
             quantity=quantity,
             quote=quote,
             session_id=session_id,
+            net_band_evidence=net_band_evidence,
         )
 
         from backend.algo_runtime.models import OrderIntent
@@ -3419,17 +3438,23 @@ class LivePlanAdapter:
                 )
             from backend.options.execution.entry_abort import entry_short_stop_reason, is_dependent_entry_short
 
-            if is_dependent_entry_short(spec):
+            entry_short = is_dependent_entry_short(spec)
+            hedge_gated_entry = is_hedge_gated_option_entry(spec)
+            net_band_evidence = {}
+            if entry_short or hedge_gated_entry:
                 from backend.options.execution.durable_store import DurableOptionRunStore
                 from backend.strategies.live_sequence import LivePlanSequence
 
                 current = LivePlanSequence(session_factory=self.session_factory).get_execution(plan_id, db=session)
                 run_id = spec.detail["option"]["option_run_id"]
                 run = DurableOptionRunStore(session_factory=self.session_factory).get_run_in_session(session, run_id)
-                reason = entry_short_stop_reason(run, current or {}, spec, now=self._clock(),
-                                                 session=session, require_confirmed=True)
-                if reason:
-                    raise LiveRefusal(reason, {"plan_id": plan_id, "step_no": step_no, "option_run_id": run_id})
+                if entry_short:
+                    reason = entry_short_stop_reason(run, current or {}, spec, now=self._clock(),
+                                                     session=session, require_confirmed=True)
+                    if reason:
+                        raise LiveRefusal(reason, {"plan_id": plan_id, "step_no": step_no, "option_run_id": run_id})
+                if hedge_gated_entry:
+                    net_band_evidence = option_entry_net_band_evidence(spec, current or {}, run.trades)
             # Every exposure-increasing control is re-read HERE, inside the release
             # transaction, against the FRESH persisted authority - never the
             # caller's copy from an earlier pass.
@@ -3530,7 +3555,7 @@ class LivePlanAdapter:
                     quote=quote,
                     quote_reader=quote_reader,
                 )
-                staged_order = self._gated_execution_order(
+                staged_order = self._bounded_execution_order(
                     plan, spec, leg=self._leg_view(spec), side=spec.side,
                     quantity=spec.quantity, quote=validated_quote, session_id=session_id,
                 )
@@ -3671,6 +3696,7 @@ class LivePlanAdapter:
                 quote_reader=quote_reader,
                 authority=authority,
                 released_by="live-sequence",
+                **({"net_band_evidence": net_band_evidence} if net_band_evidence else {}),
                 **({"execution_order": staged_order} if staged_order is not None else {}),
                 extra_evidence=(
                     {**exposure_proof, "staged_funding_gate": staged_detail}

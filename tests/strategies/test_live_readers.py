@@ -20,7 +20,9 @@ def test_resolved_leg_quotes_by_broker_token(monkeypatch):
             return {
                 "quotes": [
                     {"instrument_token": 424961, "tradingsymbol": "ITC", "symbol": "NSE:ITC",
-                     "last_price": 266.0, "received_at": "2026-09-28T09:33:58+00:00"}
+                     "last_price": 266.0, "received_at": "2026-09-28T09:33:58+00:00",
+                     "depth": {"buy": [{"price": 265.8}, {"price": 265.9}, {"price": 0}],
+                               "sell": [{"price": 266.2}, {"price": 0}, {"price": 266.1}]}}
                 ],
                 "missing": [],
             }
@@ -39,6 +41,12 @@ def test_resolved_leg_quotes_by_broker_token(monkeypatch):
 
     assert seen == [([], [424961])]
     assert quote["ltp"] == 266.0
+    assert quote["bid"] == 265.9
+    assert quote["ask"] == 266.1
+
+    reduction_quote = asyncio.run(live_quote_for_leg(leg, include_depth=False))
+    assert reduction_quote["bid"] is None
+    assert reduction_quote["ask"] is None
 
 
 def test_leg_without_token_resolves_exchange_qualified_symbol(monkeypatch):
@@ -59,3 +67,5 @@ def test_leg_without_token_resolves_exchange_qualified_symbol(monkeypatch):
 
     assert seen == [["NSE:ITC"]]
     assert quote["ltp"] == 266.0
+    assert quote["bid"] is None
+    assert quote["ask"] is None
