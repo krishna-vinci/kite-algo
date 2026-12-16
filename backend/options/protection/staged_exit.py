@@ -15,9 +15,8 @@ SERVER-SIDE evidence only:
   aggregate projection, which mixes structures that share a contract);
 * the existing ``build_structure_exit_orders`` rule (shorts close first; a hedge
   is released only once EVERY short the run holds is PROVEN fully closed);
-* the run's own durable stage records and the ordinary ingestion facts
-  (``live_order_intents`` / ``order_trade_fills`` / ``order_state_projection``)
-  for what has already been sent and what has actually filled;
+* the run's own durable stage records, Kite write claims and the ordinary
+  ingestion facts for what has already been sent and what has actually filled;
 * fresh Kite net positions for live automatic stages, to cap each close and
   confirm that no short remains on the structure's coordinates before a hedge sells.
 
@@ -32,10 +31,9 @@ Four properties matter, and each is asserted by tests:
    ``sending`` claim that is reconciled from the platform's pre-send records; the
    stage is never re-sent, and a changed evidence digest can never turn the same
    stage into a second, larger order.
-3. **Only OUTSTANDING quantity is netted.** A partially filled order counts only
-   its unfilled remainder, and a rejected one counts nothing, because the run's
-   own position already reflects what filled. This is what prevents an oversized
-   close on a restart.
+3. **Only OUTSTANDING quantity is netted.** A working order counts its unfilled
+   remainder. Retrying a live leg requires terminal broker evidence and the
+   corresponding fills in the run's own position.
 4. **Own fills come from ordinary ingestion.** Confirmed trades for the platform's
    protection orders are read from ``order_trade_fills`` and recorded against the
    run's own leg ids, idempotently per trade. No second ledger, and no test-only
@@ -60,6 +58,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequ
 from sqlalchemy import text
 
 from backend.app.database import SessionLocal
+from backend.broker_api.orders.admission import TERMINAL_ORDER_STATUSES
 from backend.broker_api.orders.projection_status import DERIVED_ORDER_STATUSES
 from backend.execution.reduction.metadata import MetadataMissing
 from backend.execution.reduction.models import BrokerPosition
@@ -937,6 +936,78 @@ class StagedStructureExit:
             **observation,
         }
 
+    def _stage_fills_accounted(self, run: Any, stage: Mapping[str, Any]) -> bool:
+        """Prove terminality and fill accounting against the same run snapshot as sizing."""
+        try:
+            legs = stage["legs"]
+            refs = [leg["client_order_ref"] for leg in legs]
+            if not refs or not all(refs) or len(refs) != len(set(refs)) or not stage.get("account_id"):
+                return False
+            not_sent = {
+                row["client_order_ref"] for row in stage.get("leg_outcomes", []) if row.get("state") == "not_sent"
+            }
+            if stage.get("source") == "owner_reduction_executor":
+                # These physical receipts are only acknowledged once the executor settles its claims.
+                return all(
+                    (leg["client_order_ref"] in not_sent and not leg.get("order_id"))
+                    or (bool(leg["physical_orders"]) and all(
+                        self._run_has_stage_fills(run, leg, [order["order_id"]], order["filled_quantity"])
+                        for order in leg["physical_orders"]
+                    ))
+                    for leg in legs
+                )
+            with self.session_factory() as session:
+                evidence = session.execute(text("""
+                    SELECT ref, c.state, c.broker_status, c.broker_order_id, c.filled_quantity, c.autoslice,
+                           ARRAY(SELECT o.broker_order_id FROM public.kite_write_claim_orders o
+                                 WHERE o.claim_id = c.claim_id AND o.account_id = c.account_id) AS child_ids,
+                           i.broker_order_id AS intent_order_id, p.latest_status, p.terminal,
+                           p.last_seen_filled_quantity
+                      FROM unnest(CAST(:refs AS text[])) AS submitted(ref)
+                      LEFT JOIN public.kite_write_claims c ON c.account_id = :account AND c.client_order_ref = ref
+                      LEFT JOIN public.live_order_intents i ON i.account_id = :account AND i.client_order_ref = ref
+                      LEFT JOIN public.order_state_projection p
+                        ON p.account_id = i.account_id AND p.order_id = i.broker_order_id
+                """), {"account": stage["account_id"], "refs": refs}).mappings().all()
+            by_ref = {row["ref"]: row for row in evidence}
+            for leg in legs:
+                ref, order_id = leg["client_order_ref"], leg.get("order_id")
+                if not order_id:
+                    if ref in not_sent:
+                        continue
+                    return False
+                row = by_ref[ref]
+                if row["state"] is not None:
+                    if row["state"] != "terminal" or row["broker_order_id"] != order_id:
+                        return False
+                    # An autoslice claim reaches terminal only once its physical children do.
+                    order_ids = row["child_ids"] if row["autoslice"] else [order_id]
+                    if not row["autoslice"] and row["broker_status"] not in TERMINAL_ORDER_STATUSES:
+                        return False
+                    filled = row["filled_quantity"]
+                else:
+                    # Older intents can have broker evidence without an admission claim.
+                    if (row["intent_order_id"] != order_id or not row["terminal"]
+                            or row["latest_status"] not in TERMINAL_ORDER_STATUSES):
+                        return False
+                    order_ids, filled = [order_id], row["last_seen_filled_quantity"]
+                if not self._run_has_stage_fills(run, leg, order_ids, filled):
+                    return False
+            return True
+        except Exception:  # missing or unreadable proof keeps the stage fenced
+            return False
+
+    def _run_has_stage_fills(self, run, leg, order_ids, filled) -> bool:
+        if not order_ids or not all(order_ids) or type(filled) is not int or filled < 0:
+            return False
+        accounted = sum(
+            int(trade["quantity"]) for trade in run.trades
+            if trade.get("order_id") in order_ids and trade.get("leg_id") == leg.get("leg_id")
+            and str(trade.get("transaction_type") or "").upper() == leg.get("transaction_type")
+            and self._fill_matches_leg(trade, leg)
+        )
+        return accounted == filled
+
     # -- evidence -----------------------------------------------------------
 
     @staticmethod
@@ -1052,10 +1123,9 @@ class StagedStructureExit:
                 for row in fills.get(order_id, [])
                 if str(row.get("transaction_type") or "").upper() in ("", side)
             )
-            # A terminal order has no working remainder. Its confirmed fills are
-            # already reflected in the run's own position; any unfilled remainder
-            # is therefore still exposure and must be picked up by a new fenced
-            # stage. Missing projection evidence stays conservatively working.
+            # A terminal order has no working remainder. Before submitting another
+            # close, verify separately that its fills have reached the run's trades.
+            # Missing projection evidence stays conservatively working.
             if terminal_statuses.get(order_id, "").endswith("|TERMINAL"):
                 continue
             outstanding = max(0, requested - filled)
@@ -1480,6 +1550,44 @@ class StagedStructureExit:
             if retry:
                 orders = retry
 
+        digest = _digest({
+            "option_run_id": str(run.strategy_run_id), "orders": orders, "detail": detail,
+        }) if orders else ""
+        recorded: Dict[str, Dict[str, Any]] = {}
+        for row in records:
+            stage_digest = str(row["stage_digest"])
+            prior = recorded.get(stage_digest, {})
+            # A delayed receipt for an older attempt cannot supersede a newer attempt.
+            if int(row.get("attempt") or 1) >= int(prior.get("attempt") or 1):
+                recorded[stage_digest] = row
+        previous = recorded.get(digest)
+        owner_reduction = getattr(self._place_orders, "owner_reduction", False) is True
+        live_exit = (
+            self._load_broker_positions is not None or owner_reduction
+            or (run.metadata or {}).get("execution_environment") == "live"
+        )
+        if live_exit and (orders or not flat):
+            # A changed size or basket can change the digest while still retrying
+            # a leg. Check those attempts as well as an exact digest match.
+            coordinates = {self._coordinate(order) for order in orders}
+            for stage in reversed(list(recorded.values())):
+                if stage.get("state") not in (STAGE_SUBMITTED, STAGE_PARTIAL):
+                    continue
+                if orders and stage["stage_digest"] != digest and not any(
+                    self._coordinate(leg) in coordinates for leg in stage.get("legs", [])
+                ):
+                    continue
+                if not self._stage_fills_accounted(run, stage):
+                    return {
+                        "submitted": False,
+                        "complete": False,
+                        "reason": "stage_fills_pending",
+                        "stage_digest": stage["stage_digest"],
+                        "option_run_id": str(run.strategy_run_id),
+                        "orders": orders,
+                        "detail": detail,
+                    }
+
         if not orders:
             flat_evidence = None
             if self._load_broker_positions is not None and flat:
@@ -1508,27 +1616,12 @@ class StagedStructureExit:
                 "detail": {**detail, "broker_position_caps": caps} if caps else detail,
                 "ingested_fills": int(ingested.get("recorded") or 0),
             }
-        evidence = {
-            "option_run_id": str(run.strategy_run_id),
-            "orders": orders,
-            "detail": detail,
-        }
-        digest = _digest(evidence)
         if caps:
             detail = {**detail, "broker_position_caps": caps}
         # The ATTEMPT number is derived from the run's own durable records for this
-        # evidence: an unresolved claim (or the first attempt) keeps it stable, and
-        # only a settled "nothing was placed" outcome advances it, which is what
-        # lets a refused leg be tried again without ever colliding with the
-        # platform's unique client reference of the attempt that already happened.
-        attempt = 1 + max(
-            (
-                int(row.get("attempt") or 1)
-                for row in self.stage_records(run)
-                if str(row.get("stage_digest")) == digest
-            ),
-            default=0,
-        )
+        # evidence. A settled attempt can leave a remainder; a fresh reference
+        # lets the next attempt close it without colliding with the prior order.
+        attempt = 1 + int(previous.get("attempt") or 1) if previous else 1
         # The exit builder's rows carry the CONTRACT, so the claim resolves the
         # run's own leg id BY SYMBOL. Resolve against ``known_run_legs`` - the
         # held legs and the generations a roll released - because a released leg
@@ -1555,19 +1648,8 @@ class StagedStructureExit:
                 symbol: str(meta.get("leg_id") or "") for symbol, meta in run_legs.items()
             },
         )
-        recorded = {
-            str(row.get("stage_digest")): dict(row) for row in self.stage_records(run)
-        }
-        previous = recorded.get(digest)
         if previous is not None:
             previous_state = str(previous.get("state") or "")
-            if previous_state in (STAGE_SUBMITTED, STAGE_PARTIAL):
-                # ``plan_exit`` subtracts every non-terminal working remainder.
-                # Reaching this branch with orders still owed therefore means the
-                # previous acknowledged attempt is terminal and left exposure;
-                # fence a new attempt even when the evidence digest is unchanged
-                # (for example, a zero-fill rejection).
-                detail = {**detail, "retry_after": previous_state}
             if previous_state == STAGE_UNKNOWN:
                 # An attempted send whose outcome is unknown is NEVER re-sent.
                 return {
@@ -1580,9 +1662,6 @@ class StagedStructureExit:
                     "leg_outcomes": list(previous.get("leg_outcomes") or []),
                     "detail": detail,
                 }
-            # Anything else - a REJECTED stage, or one the platform proved never
-            # reached the order path - placed NOTHING, so a later pass may try
-            # again under fresh evidence instead of treating it as submitted.
             if previous_state == STAGE_REJECTED and _resolved_within(previous, retry_backoff_s):
                 # Same evidence, rejected moments ago: retrying on every pass only grows the run's record.
                 return {
@@ -1594,8 +1673,7 @@ class StagedStructureExit:
                     "orders": orders,
                     "detail": detail,
                 }
-            if previous_state not in (STAGE_SUBMITTED, STAGE_PARTIAL):
-                detail = {**detail, "retry_after": previous_state}
+            detail = {**detail, "retry_after": previous_state}
         if self._place_orders is None:
             return {
                 "submitted": False,
@@ -1625,8 +1703,7 @@ class StagedStructureExit:
             ).isoformat(),
             "claim_digest": _digest(legs),
             "recorded_at": self._clock().isoformat(),
-            "source": "owner_reduction_executor" if getattr(self._place_orders, "owner_reduction", False) is True
-                      else "hosted_option_protection",
+            "source": "owner_reduction_executor" if owner_reduction else "hosted_option_protection",
         }
         if caps:
             claim["broker_position_caps"] = caps

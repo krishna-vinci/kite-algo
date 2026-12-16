@@ -1,6 +1,11 @@
 from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock, MagicMock, Mock
 
-from backend.options.protection.staged_exit import _resolved_within
+import pytest
+
+from backend.execution.reduction.models import BrokerPosition
+from backend.options.execution.models import OptionRunState
+from backend.options.protection.staged_exit import StagedStructureExit, _resolved_within
 
 
 def _at(seconds_ago):
@@ -14,3 +19,170 @@ def test_a_rejected_stage_waits_only_inside_the_backoff_window():
     assert not _resolved_within(_at(5), 0)
     # A record without a readable time never blocks a retry.
     assert not _resolved_within({}, 30)
+
+
+@pytest.fixture
+def live_exit():
+    symbol = "NIFTY26D2225800CE"
+    coordinate = ("NFO", symbol, "NRML")
+    run = OptionRunState(
+        status="entered",
+        strategy_run_id="opt_run_test",
+        product="NRML",
+        metadata={"execution_environment": "live"},
+        legs=[{
+            "leg_id": "hedge", "tradingsymbol": symbol, "instrument_token": 1234,
+            "transaction_type": "BUY", "exchange": "NFO", "product": "NRML", "lot_size": 5,
+        }],
+        trades=[{"leg_id": "hedge", "transaction_type": "BUY", "quantity": 65}],
+    )
+    store = Mock()
+    store.get_run.return_value = store.get_run_in_session.return_value = run
+    store.claim_stage.return_value = (True, None)
+    store.record_orders.side_effect = lambda _, rows: run.orders.extend(rows)
+
+    def record_trades_once(_, rows, *, dedupe_key):
+        recorded = {trade.get(dedupe_key) for trade in run.trades}
+        appended = [row for row in rows if row[dedupe_key] not in recorded]
+        run.trades.extend(appended)
+        return appended, []
+
+    store.record_trades_once.side_effect = record_trades_once
+    store.save_run_if_status.return_value = True
+    session = MagicMock()
+    claim_rows = session.__enter__.return_value.execute.return_value.mappings.return_value
+    place_orders = AsyncMock(return_value={"legs": [{"index": 0, "order_id": "close-1"}]})
+
+    def positions(net):
+        return {coordinate: BrokerPosition("NFO", symbol, 1234, "NRML", net, 130, 130 - net)}
+
+    load_positions = AsyncMock(return_value=positions(130))
+    staged = StagedStructureExit(
+        session_factory=lambda: session, run_store=store, place_orders=place_orders,
+        load_broker_positions=load_positions,
+    )
+    staged.resolve_run_for_worker_run = Mock(return_value=(run, {}))
+    staged.order_fills = Mock(return_value={})
+    staged.order_terminal_status = Mock(return_value={})
+
+    async def submit():
+        return await staged.submit(
+            worker_run={"strategy_run_id": "worker-test", "account_scope": "kite:test"},
+            trigger={"status": "triggered"},
+        )
+
+    async def previous_attempt(status, filled, *, broker_net=65):
+        first = await submit()
+        assert first["submitted"] and not first["complete"], first
+        assert place_orders.call_args.kwargs["legs"][0]["quantity"] == 65
+        ref = run.orders[-1]["legs"][0]["client_order_ref"]
+        claim_rows.all.return_value = [{
+            "ref": ref, "state": "working" if status == "OPEN" else "terminal",
+            "broker_status": status, "filled_quantity": filled, "broker_order_id": "close-1",
+            "autoslice": False,
+        }]
+        staged.order_terminal_status.return_value = {
+            "close-1": status if status == "OPEN" else f"{status}|TERMINAL",
+        }
+        load_positions.return_value = positions(broker_net)
+        place_orders.reset_mock()
+        place_orders.return_value = {"legs": [{"index": 0, "order_id": "close-2"}]}
+        store.claim_stage.reset_mock()
+        return first["stage_digest"]
+
+    def ingest_fills(*quantities):
+        staged.order_fills.return_value = {"close-1": [{
+            "trade_id": f"fill-{index}", "quantity": quantity, "transaction_type": "SELL",
+            "tradingsymbol": symbol, "instrument_token": 1234, "product": "NRML",
+        } for index, quantity in enumerate(quantities)]}
+
+    return submit, previous_attempt, place_orders, store, ingest_fills, claim_rows
+
+
+@pytest.mark.asyncio
+async def test_complete_close_waits_for_its_fill_even_with_another_broker_lot(live_exit):
+    submit, previous_attempt, place_orders, store, ingest_fill, _ = live_exit
+    digest = await previous_attempt("COMPLETE", 65)
+
+    waiting = await submit()
+    assert (waiting["submitted"], waiting["complete"], waiting["reason"]) == (False, False, "stage_fills_pending")
+    assert waiting["stage_digest"] == digest
+    assert waiting["orders"][0]["quantity"] == 65
+    place_orders.assert_not_called()
+    store.claim_stage.assert_not_called()
+
+    ingest_fill(65)
+    finished = await submit()
+    assert finished["submitted"] and finished["complete"] and finished["orders"] == []
+    assert store.save_run_if_status.call_args.args[0].status == "exited"
+    place_orders.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["REJECTED", "CANCELLED"])
+async def test_terminal_zero_fill_retries_same_digest(live_exit, status):
+    submit, previous_attempt, place_orders, store, _, _ = live_exit
+    digest = await previous_attempt(status, 0, broker_net=130)
+
+    result = await submit()
+
+    assert result["submitted"] and result["stage_digest"] == digest
+    assert store.claim_stage.call_args.args[1]["attempt"] == 2
+    assert place_orders.call_args.kwargs["legs"][0]["quantity"] == 65
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unreadable", [False, True], ids=["open", "unreadable"])
+async def test_unsettled_close_waits(live_exit, unreadable):
+    submit, previous_attempt, place_orders, store, _, claim_rows = live_exit
+    digest = await previous_attempt("COMPLETE" if unreadable else "OPEN", 0, broker_net=130)
+    if unreadable:
+        claim_rows.all.side_effect = RuntimeError("claim evidence unavailable")
+
+    result = await submit()
+
+    assert (result["submitted"], result["complete"], result["reason"]) == (False, False, "stage_fills_pending")
+    assert result["stage_digest"] == digest
+    place_orders.assert_not_called()
+    store.claim_stage.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_close_retries_only_its_accounted_remainder(live_exit):
+    submit, previous_attempt, place_orders, _, ingest_fill, _ = live_exit
+    digest = await previous_attempt("CANCELLED", 30, broker_net=100)
+    ingest_fill(20)
+
+    waiting = await submit()
+    assert waiting["reason"] == "stage_fills_pending"
+    assert waiting["orders"][0]["quantity"] == 45
+    place_orders.assert_not_called()
+
+    ingest_fill(20, 10)
+    result = await submit()
+
+    assert result["submitted"] and result["stage_digest"] != digest
+    assert place_orders.call_args.kwargs["legs"][0]["quantity"] == 35
+
+
+@pytest.mark.asyncio
+async def test_late_receipt_for_old_attempt_cannot_clear_newer_pending_fills(live_exit):
+    submit, previous_attempt, place_orders, store, _, claim_rows = live_exit
+    digest = await previous_attempt("CANCELLED", 0, broker_net=130)
+    assert (await submit())["submitted"]
+    place_orders.reset_mock()
+
+    run = store.get_run.return_value
+    first, second = run.orders
+    run.orders.append(first)
+    claim_rows.all.return_value.append({
+        "ref": second["legs"][0]["client_order_ref"], "state": "terminal",
+        "broker_status": "COMPLETE", "filled_quantity": 65, "broker_order_id": "close-2",
+        "autoslice": False,
+    })
+
+    result = await submit()
+
+    assert result["reason"] == "stage_fills_pending"
+    assert result["stage_digest"] == digest
+    place_orders.assert_not_called()
