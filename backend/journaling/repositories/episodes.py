@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from contextlib import nullcontext
 from datetime import datetime
 import json
 
@@ -23,12 +24,12 @@ class JournalEpisodeRepository(JournalBaseRepository):
                 )
             """), {"run": run_id, "account": account, "mode": mode}).scalar_one()
 
-    def repair_fill_episodes(self) -> None:
+    def repair_fill_episodes(self, *, db=None) -> None:
         """Fold projected fills by the same book ownership used by the owner view."""
         # Imported here: the order package loads the journal while it starts.
         from backend.strategies import conversion, corporate_actions
 
-        with self.unit_of_work() as db:
+        with (self.unit_of_work() if db is None else nullcontext(db)) as db:
             db.execute(text("SELECT pg_advisory_xact_lock(hashtext('journal_fill_episodes'))"))
             rows = db.execute(text("""
                 WITH ledger AS (
@@ -46,6 +47,7 @@ class JournalEpisodeRepository(JournalBaseRepository):
                 )
                 SELECT f.id, f.intent_id, f.episode_id, f.environment_id,
                        COALESCE(i.execution_context_id, e.execution_context_id) AS context_id,
+                       f.run_id, e.execution_context_id AS episode_context_id,
                        f.position_effect, f.fill_timestamp AS projected_at,
                        f.quantity AS projected_quantity, f.price AS projected_price,
                        f.side AS projected_side, f.gross_cash_flow AS projected_cash_flow,
@@ -69,6 +71,19 @@ class JournalEpisodeRepository(JournalBaseRepository):
                 account: store.resolve_owned_orders(account_id=account, db=db)[0]
                 for account in {row["account"] for row in rows if row["mode"] == "live"}
             }
+            corrections = {account: store.live_trade_reassignments(db, account) for account in owners}
+            contexts = {
+                (row.environment_id, row.external_run_id): row.id
+                for row in db.execute(text("""
+                    SELECT DISTINCT ON (environment_id, external_run_id) id, environment_id, external_run_id
+                    FROM public.journal_execution_contexts
+                    ORDER BY environment_id, external_run_id, created_at, id
+                """))
+            }
+            journal_runs = dict(db.execute(text("""
+                SELECT DISTINCT ON (source_key) source_key, run_id FROM public.journal_source_links
+                WHERE source_type = 'live_order' ORDER BY source_key, linked_at DESC, id DESC
+            """)).tuples().all())
             bindings = {
                 (row.account_id, row.execution_environment, row.strategy_run_id): row.strategy_id
                 for row in db.execute(text("""
@@ -87,6 +102,15 @@ class JournalEpisodeRepository(JournalBaseRepository):
             for row in rows:
                 account, mode = row["account"], row["mode"]
                 run = owners[account].get(row["order_id"]) if mode == "live" else row["paper_run"]
+                correction = corrections.get(account, {}).get(row["trade_id"]) if mode == "live" else None
+                if correction:
+                    run = correction["to_worker_run_id"]
+                    target_context = contexts.get((row["environment_id"], run), row["context_id"])
+                    row = {
+                        **row, "context_id": target_context,
+                        "reassigned": target_context != row["episode_context_id"],
+                        "target_run_id": journal_runs.get(run, row["run_id"]),
+                    }
                 strategy = bindings.get((account, mode, run))
                 if mode == "paper" and not strategy:
                     continue
@@ -148,8 +172,10 @@ class JournalEpisodeRepository(JournalBaseRepository):
             for old_id, new_id in moved_episodes.items():
                 db.execute(text("""
                     UPDATE public.journal_episodes e
-                    SET status = 'cancelled', metadata_json = metadata_json ||
-                        jsonb_build_object('superseded_by', CAST(:new_id AS uuid)), updated_at = NOW()
+                    SET status = 'cancelled', closed_at = COALESCE(closed_at, opened_at),
+                        metadata_json = metadata_json ||
+                        jsonb_build_object('superseded_by', CAST(:new_id AS uuid), 'close_reason', 'superseded'),
+                        updated_at = NOW()
                     WHERE e.id = :old_id AND NOT EXISTS (
                         SELECT 1 FROM public.journal_execution_facts WHERE episode_id = e.id
                     )
@@ -174,12 +200,13 @@ class JournalEpisodeRepository(JournalBaseRepository):
         """), {"episodes": [str(item) for item in candidates],
                "fills": [fill["id"] for fill, _, _ in fills]}).scalars()) if candidates else set()
         existing = next(
-            (fill for fill, _, _ in fills if fill["episode_id"] in eligible),
+            (fill for fill, _, _ in fills if fill["episode_id"] in eligible and not fill.get("reassigned")),
             None,
         )
         params = {
             "environment": opening["environment_id"], "context": opening["context_id"],
             "opened": opened_at, "closed": closed_at, "status": status, "positions": json.dumps(position_map),
+            "reason": "stale_intraday" if status == "cancelled" else None,
         }
         if existing is None:
             episode_id = db.execute(text("""
@@ -187,7 +214,8 @@ class JournalEpisodeRepository(JournalBaseRepository):
                     (environment_id, execution_context_id, episode_seq, status, opened_at, closed_at, metadata_json)
                 SELECT :environment, :context, COALESCE(MAX(episode_seq), 0) + 1,
                        :status, :opened, :closed,
-                       jsonb_build_object('net_quantity_by_instrument', CAST(:positions AS jsonb))
+                       jsonb_strip_nulls(jsonb_build_object('net_quantity_by_instrument', CAST(:positions AS jsonb),
+                           'close_reason', CAST(:reason AS text)))
                 FROM public.journal_episodes WHERE execution_context_id = :context
                 RETURNING id
             """), params).scalar_one()
@@ -200,7 +228,8 @@ class JournalEpisodeRepository(JournalBaseRepository):
                     UPDATE public.journal_episodes
                     SET status = :status, opened_at = :opened, closed_at = :closed,
                         metadata_json = (metadata_json - 'close_reason') ||
-                            jsonb_build_object('net_quantity_by_instrument', CAST(:positions AS jsonb)),
+                            jsonb_strip_nulls(jsonb_build_object('net_quantity_by_instrument', CAST(:positions AS jsonb),
+                                'close_reason', CAST(:reason AS text))),
                         updated_at = NOW()
                     WHERE id = :episode
                 """), {**params, "episode": episode_id})
@@ -217,6 +246,7 @@ class JournalEpisodeRepository(JournalBaseRepository):
                 and fill["projected_quantity"] == fill["quantity"]
                 and fill["projected_price"] == fill["price"]
                 and fill["projected_cash_flow"] == cash_flow
+                and fill.get("target_run_id", fill["run_id"]) == fill["run_id"]
             )
             if fill["episode_id"] and fill["episode_id"] != episode_id:
                 moved_episodes[fill["episode_id"]] = episode_id
@@ -225,19 +255,21 @@ class JournalEpisodeRepository(JournalBaseRepository):
                 "at": fill["fill_timestamp"], "effect": effect,
                 "previous_qty": net_qty - delta, "next_qty": net_qty,
                 "source_key": fill["source_key"], "environment": fill["environment_id"],
+                "context": fill["context_id"],
+                "run_id": fill.get("target_run_id", fill["run_id"]),
                 "side": fill["side"], "quantity": fill["quantity"], "price": fill["price"], "cash_flow": cash_flow,
             }
             if not fact_matches:
                 db.execute(text("""
                     UPDATE public.journal_execution_facts
-                    SET episode_id = :episode, fill_timestamp = :at, position_effect = :effect,
+                    SET episode_id = :episode, run_id = :run_id, fill_timestamp = :at, position_effect = :effect,
                         side = :side, quantity = :quantity, price = :price, gross_cash_flow = :cash_flow,
                         payload_json = payload_json || jsonb_build_object('episode_id', CAST(:episode AS uuid))
                     WHERE id = :id
                 """), params)
                 db.execute(text("""
                     UPDATE public.journal_execution_intents
-                    SET episode_id = :episode, requested_at = :at, resolved_at = :at,
+                    SET episode_id = :episode, execution_context_id = :context, requested_at = :at, resolved_at = :at,
                         result_json = result_json || jsonb_build_object(
                             'position_effect', CAST(:effect AS text), 'previous_qty', CAST(:previous_qty AS integer),
                             'next_qty', CAST(:next_qty AS integer))

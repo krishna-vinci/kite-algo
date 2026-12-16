@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 from datetime import date
+from typing import Literal
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
+from backend.api.routers.journal import JournalEnvironment, strategy_journal
+from backend.api.routers.strategies import require_strategy_owner
 from backend.app.auth import require_app_user
 from backend.journaling.analytics_service import AnalyticsService
 from backend.journaling.models import (
@@ -14,9 +17,25 @@ from backend.journaling.models import (
     PaperLiveComparisonResponse,
     StrategyDeepDiveResponse,
 )
+from backend.journaling.strategy_journal import StrategyJournal
 
 
 router = APIRouter(tags=["Analytics"])
+
+
+@router.get("/analytics/strategies")
+def get_strategy_comparison(
+    environment: JournalEnvironment,
+    start: date = Query(..., alias="from"),
+    end: date = Query(..., alias="to"),
+    group: Literal["strategy", "template"] = "strategy",
+    owner: str = Depends(require_strategy_owner),
+    service: StrategyJournal = Depends(strategy_journal),
+):
+    try:
+        return service.performance(owner=owner, environment=environment, start=start, end=end, group=group)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 def get_analytics_service(request: Request) -> AnalyticsService:

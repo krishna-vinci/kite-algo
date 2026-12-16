@@ -137,6 +137,46 @@ class LiveJournalProjectorTests(unittest.TestCase):
         self.assertEqual(fact.charges_status, "unavailable")
         journal_service.record_v2_execution_fill.assert_called_once()
 
+    def test_reassigned_fill_projects_to_the_target_run_with_original_provenance(self):
+        repository = Mock()
+        repository.list_unprojected_live_fills.return_value = [
+            {
+                "account_id": "kite:AB1234",
+                "trade_id": "1325330",
+                "order_id": "261216150351646",
+                "exchange": "NFO",
+                "tradingsymbol": "NIFTY26DEC25800CE",
+                "instrument_token": 25800,
+                "product": "NRML",
+                "transaction_type": "SELL",
+                "quantity": 65,
+                "price": Decimal("170.30"),
+                "fill_timestamp": "2026-12-16T04:03:00+00:00",
+                "payload_json": {},
+                "reassignment": {
+                    "to_worker_run_id": "strategy-run-target",
+                    "reason": "duplicate staged exit filled against the target run's lot",
+                },
+            }
+        ]
+        repository.find_live_order_intent.return_value = {
+            "strategy_run_id": "strategy-run-original",
+            "cost_contract_json": {"brokerage": "20.00", "charges_status": "broker_quoted"},
+        }
+        repository.ensure_live_strategy_run_for_intent.return_value = "44444444-4444-4444-8444-444444444444"
+        journal_service = Mock()
+
+        result = LiveJournalProjector(repository=repository, journal_service=journal_service).project(batch_size=10)
+
+        self.assertEqual(result["projected"], 1)
+        intent = repository.ensure_live_strategy_run_for_intent.call_args.kwargs["intent"]
+        self.assertEqual(intent["strategy_run_id"], "strategy-run-target")
+        self.assertEqual(intent["cost_contract_json"], {"brokerage": "20.00", "charges_status": "broker_quoted"})
+        v2_call = journal_service.record_v2_execution_fill.call_args.kwargs
+        self.assertEqual(v2_call["external_run_id"], "strategy-run-target")
+        self.assertEqual(v2_call["payload"]["resolution"], "audited_reassignment")
+        self.assertEqual(v2_call["payload"]["broker_fill"]["trade_id"], "1325330")
+
 
 if __name__ == "__main__":
     unittest.main()

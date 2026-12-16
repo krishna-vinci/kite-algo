@@ -72,6 +72,13 @@ class JournalRuntimeWorker:
             cursor["last_run_refresh_at"] = now.isoformat()
             result["runs_refreshed"] = True
 
+        from .strategy_journal import StrategyJournal, review_refresh_due
+
+        last_review_refresh = self._parse_dt(cursor.get("last_review_refresh_at"))
+        if review_refresh_due(now, last_review_refresh, self.run_refresh_interval):
+            StrategyJournal(self.service.repository.session_factory).maintain(now=now, previous=last_review_refresh)
+            cursor["last_review_refresh_at"] = now.isoformat()
+
         cursor["last_tick_at"] = now.isoformat()
         self.save_state(cursor)
         result["cursor_after"] = dict(cursor)

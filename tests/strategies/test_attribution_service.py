@@ -354,6 +354,51 @@ class RecomputePublishTests(StoreTestCase):
         self.assertFalse(hasattr(self.store, "publish_external_snapshot"))
         self.assertFalse(hasattr(self.store, "compute_source_version"))
 
+    def test_deferred_publish_leaves_commit_to_the_caller_transaction(self):
+        rows = [{
+            "identity_kind": "canonical", "identity_key": "uuid-a",
+            "canonical_instrument_id": "uuid-a", "instrument_token": 738561,
+            "exchange": "NSE", "tradingsymbol": "RELIANCE", "product": "CNC",
+            "net_quantity": 100, "unresolved_reason": None,
+        }]
+        with self.assertRaises(ValueError):
+            self.store.recompute_publish(
+                account_id="kite:A", strategy_id="stg-1", execution_environment="live",
+                resolve_and_fold=self._pipeline(rows, "a" * 64), commit=False,
+            )
+        session = self.factory()
+        try:
+            self.store.recompute_publish(
+                account_id="kite:A", strategy_id="stg-1", execution_environment="live",
+                resolve_and_fold=self._pipeline(rows, "a" * 64), db=session, commit=False,
+            )
+            self.assertEqual(session.execute(text(
+                "SELECT net_quantity FROM strategy_position_projection WHERE strategy_id='stg-1'"
+            )).scalar(), 100)
+            session.rollback()
+        finally:
+            session.close()
+        with self.factory() as fresh:
+            self.assertEqual(fresh.execute(text(
+                "SELECT count(*) FROM strategy_position_projection WHERE strategy_id='stg-1'"
+            )).scalar(), 0)
+            self.assertEqual(fresh.execute(text(
+                "SELECT count(*) FROM strategy_projection_state WHERE strategy_id='stg-1'"
+            )).scalar(), 0)
+        session = self.factory()
+        try:
+            self.store.recompute_publish(
+                account_id="kite:A", strategy_id="stg-1", execution_environment="live",
+                resolve_and_fold=self._pipeline(rows, "a" * 64), db=session, commit=False,
+            )
+            session.commit()
+        finally:
+            session.close()
+        with self.factory() as fresh:
+            self.assertEqual(fresh.execute(text(
+                "SELECT net_quantity FROM strategy_position_projection WHERE strategy_id='stg-1'"
+            )).scalar(), 100)
+
 
 class ServiceTests(StoreTestCase):
     def _service(self, live_facts=(), paper_facts=(), owned=None, conflicts=(), identity_resolver=None):

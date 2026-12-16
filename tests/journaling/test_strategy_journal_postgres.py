@@ -1,0 +1,496 @@
+"""Journal v3 replay on scratch PostgreSQL. Run with ATTRIBUTION_PG_URL set."""
+
+import asyncio
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+import json
+
+import pytest
+from sqlalchemy import text
+
+from tests.integration.test_durable_strategy_attribution_postgres import (
+    _exec, _rows, _scalar, disposable_db, seed_binding, seed_fill, seed_generation, seed_intent,
+    seed_paper_account, seed_paper_order, seed_paper_trade, seed_run, seed_strategy, seed_token,
+)
+from backend.journaling.fill_reassignment import ReassignmentConflict, reassign_live_fill
+from backend.journaling.live_projector import LiveJournalProjector
+from backend.journaling.repository import JournalRepository
+from backend.journaling.strategy_journal import StrategyJournal, load_trades
+from backend.journaling.strategy_pnl import strategy_pnl
+from backend.options.execution.plan_binding import option_run_ledger_consistent
+from backend.strategies.attribution import SqlAttributionStore, StrategyAttributionService
+
+
+DAY = date(2026, 12, 16)
+NOW = datetime(2026, 12, 16, 10, 5, tzinfo=timezone.utc)
+OWNER = "app:o"
+SYMBOL = "NIFTY26DEC25800CE"
+
+
+def _seed_strategy(sf, name, *, account="kite:A", mode="live"):
+    seed_strategy(sf, sid=name, account=account)
+    seed_token(sf, token_id=f"t-{name}", account_scope=account)
+    seed_run(sf, run_id=f"r-{name}", token_id=f"t-{name}", account=account, mode=mode)
+    seed_binding(sf, run_id=f"r-{name}", sid=name, account=account, env=mode)
+
+
+def _option(sf, sid, generation, lot=65):
+    resolved_legs = [
+        {"broker_symbol": SYMBOL, "side": "BUY", "option_type": "CE", "strike": 25800, "quantity": lot, "reference_price": 100},
+        {"broker_symbol": "NIFTY26DEC25900CE", "side": "SELL", "option_type": "CE", "strike": 25900, "quantity": lot},
+    ]
+    plan = _scalar(sf, "SELECT gen_random_uuid()")
+    _exec(sf, """
+        INSERT INTO public.strategy_plans (
+            plan_id, proposal_id, strategy_id, account_id, evaluation_id, evaluation_kind, strategy_run_id, target_kind,
+            payload, payload_sha256, proposal_status, plan_kind, plan_hash, logical_plan, resolved_plan,
+            pinned_catalog_generation
+        ) VALUES (
+            :plan, gen_random_uuid(), :sid, 'kite:A', :sid, 'run_now', :worker, 'option_structure', '{}', 'test',
+            'validated', 'option_structure', 'test', '{}', CAST(:resolved AS jsonb), :generation
+        )
+    """, {"plan": plan, "sid": sid, "worker": f"r-{sid}", "generation": generation,
+          "resolved": json.dumps({"underlying": "NIFTY", "legs": resolved_legs})})
+    legs = [{
+        "leg_id": "hedge", "tradingsymbol": SYMBOL, "transaction_type": "BUY", "exchange": "NFO",
+        "instrument_token": 25800, "quantity": lot,
+    }]
+    _exec(sf, """
+        INSERT INTO public.option_run_states (strategy_run_id, strategy_name, product, status, legs)
+        VALUES (:run, :sid, 'NRML', 'entered', CAST(:legs AS jsonb))
+    """, {"run": f"opt-{sid}", "sid": sid, "legs": json.dumps(legs)})
+    _exec(sf, """
+        INSERT INTO public.strategy_plan_option_runs (
+            plan_id, option_run_id, worker_run_id, strategy_id, account_id, execution_environment, phase
+        ) VALUES (:plan, :run, :worker, :sid, 'kite:A', 'live', 'entry')
+    """, {"plan": plan, "run": f"opt-{sid}", "worker": f"r-{sid}", "sid": sid})
+    return plan
+
+
+def _option_fill(sf, sid, number, side, *, minute, price, order=None, token=25800, leg="hedge", qty=65):
+    order_id = order or number
+    symbol = SYMBOL if token == 25800 else "NIFTY26DEC25900CE"
+    at = datetime(2026, 12, 16, 4, minute, tzinfo=timezone.utc).isoformat()
+    seed_intent(sf, order_id=order_id, run_id=f"r-{sid}")
+    seed_fill(sf, order_id=order_id, trade_id=number, exchange="NFO", symbol=symbol,
+              token=token, product="NRML", side=side, qty=qty, at=at)
+    _exec(sf, "UPDATE public.order_trade_fills SET price = :price WHERE trade_id = :trade",
+          {"price": price, "trade": number})
+    _exec(sf, """
+        UPDATE public.option_run_states SET trades = trades || CAST(:trade AS jsonb) WHERE strategy_run_id = :run
+    """, {"run": f"opt-{sid}", "trade": json.dumps([{
+        "order_id": order_id, "trade_id": number, "tradingsymbol": symbol, "quantity": qty,
+        "price": price, "transaction_type": side, "leg_id": leg, "recorded_at": at,
+    }])})
+
+
+def _publish_live_book(sf, sid):
+    service = StrategyAttributionService(SqlAttributionStore(session_factory=sf))
+    return asyncio.run(service.publish(account_id="kite:A", strategy_id=sid, execution_environment="live"))
+
+
+def _open_positions(sf, sid):
+    service = StrategyAttributionService(SqlAttributionStore(session_factory=sf))
+    return asyncio.run(service.open_positions(account_id="kite:A", strategy_id=sid, execution_environment="live"))
+
+
+def _v2_fact_owner(sf, trade_id):
+    rows = _rows(sf, """
+        SELECT f.run_id::text AS fact_run_id, c.external_run_id
+        FROM public.journal_execution_facts f
+        JOIN public.journal_episodes ep ON ep.id = f.episode_id
+        JOIN public.journal_execution_contexts c ON c.id = ep.execution_context_id
+        WHERE f.source_fact_key = :source_key
+    """, {"source_key": f"kite:A:{trade_id}"})
+    assert len(rows) == 1
+    return {"fact_run_id": rows[0][0], "external_run_id": rows[0][1]}
+
+
+def test_dec16_reassignment_corrects_both_books_and_keeps_provenance(disposable_db):
+    sf = disposable_db
+    for sid in ("B", "C"):
+        _seed_strategy(sf, sid)
+    gen = seed_generation(sf, published_at="2026-12-16T03:00:00Z")
+    _option(sf, "B", gen)
+    _option(sf, "C", gen)
+    _option_fill(sf, "B", "b-buy", "BUY", minute=0, price=100)
+    _option_fill(sf, "C", "c-buy", "BUY", minute=1, price=170.75)
+    _option_fill(sf, "B", "b-sell", "SELL", minute=2, price=110)
+    _option_fill(sf, "B", "1325330", "SELL", minute=3, price=170.30, order="261216150351646")
+    duplicate = _scalar(sf, "SELECT trades -> -1 FROM public.option_run_states WHERE strategy_run_id = 'opt-B'")
+    # Before the audited correction the attribution books disagree with the broker.
+    _publish_live_book(sf, "B")
+    _publish_live_book(sf, "C")
+    assert [row["net_quantity"] for row in _open_positions(sf, "B")] == [-65]
+    assert [row["net_quantity"] for row in _open_positions(sf, "C")] == [65]
+    repo = JournalRepository(sf)
+    projector = LiveJournalProjector(repository=repo)
+    projector.project()
+    c_fact_run = _v2_fact_owner(sf, "c-buy")["fact_run_id"]
+    b_fact_run = _v2_fact_owner(sf, "1325330")["fact_run_id"]
+    assert b_fact_run != c_fact_run
+    assert _v2_fact_owner(sf, "1325330")["external_run_id"] == "r-B"
+    journal = StrategyJournal(sf, clock=lambda: NOW)
+    with sf() as db, db.begin():
+        journal.refresh_review(db, owner=OWNER, environment="live", day=DAY, now=NOW)
+    before = journal.day(owner=OWNER, environment="live", day=DAY)
+    initial_ids = {trade["strategy_id"]: trade["id"] for trade in before["trades"]}
+    assert before["summary"]["closed"] == 0
+    _exec(sf, "UPDATE public.journal_episodes SET notes = 'Owner note' WHERE id = :episode",
+          {"episode": initial_ids["C"]})
+    params = {
+        "trade_id": "1325330", "order_id": "261216150351646",
+        "from_option_run_id": "opt-B", "to_option_run_id": "opt-C", "to_leg_id": "hedge",
+        "actor": OWNER, "reason": "Duplicate close consumed C's hedge",
+    }
+    with pytest.raises(LookupError):
+        reassign_live_fill(sf, **{**params, "actor": "app:foreign"}, dry_run=False)
+    assert reassign_live_fill(sf, **params)["dry_run"]
+    assert _scalar(sf, "SELECT count(*) FROM public.journal_fill_reassignments") == 0
+    audit = reassign_live_fill(sf, **params, dry_run=False)
+    assert reassign_live_fill(sf, **params, dry_run=False) == audit
+    with pytest.raises(ReassignmentConflict):
+        reassign_live_fill(sf, **{**params, "reason": "a different correction"}, dry_run=False)
+    _exec(sf, """
+        UPDATE public.option_run_states SET trades = trades || CAST(:trade AS JSONB)
+        WHERE strategy_run_id = 'opt-B'
+    """, {"trade": json.dumps([duplicate])})
+    assert _scalar(sf, "SELECT jsonb_array_length(trades) FROM public.option_run_states WHERE strategy_run_id = 'opt-B'") == 2
+    assert _scalar(sf, "SELECT jsonb_array_length(trades) FROM public.option_run_states WHERE strategy_run_id = 'opt-C'") == 2
+    assert _open_positions(sf, "B") == [] and _open_positions(sf, "C") == []
+    assert _scalar(sf, """
+        SELECT strategy_run_id FROM public.live_order_intents WHERE broker_order_id = '261216150351646'
+    """) == "r-B"
+    corrected_fact = _v2_fact_owner(sf, "1325330")
+    assert corrected_fact["external_run_id"] == "r-C"
+    assert corrected_fact["fact_run_id"] == c_fact_run
+    projector.project()
+    projector.project()
+    after = journal.day(owner=OWNER, environment="live", day=DAY)
+    trades = {trade["strategy_id"]: trade for trade in after["trades"]}
+    assert {sid: trade["id"] for sid, trade in trades.items()} == initial_ids
+    assert trades["C"]["notes"][0]["text"] == "Owner note"
+    c_fill = trades["C"]["legs"][0]["fills"][-1]
+    assert c_fill["order_id"] == "261216150351646" and c_fill["reassignment_id"] == audit["reassignment_id"]
+    assert trades["C"]["pnl"]["gross"] == Decimal("-29.25")
+    assert trades["B"]["pnl"]["gross"] == Decimal("650")
+    assert after["summary"]["win_rate"] == 0.5
+    assert after["incidents"][0]["kind"] == "repair"
+    assert strategy_pnl("C", "live", session_factory=sf, now=NOW)["today"] == Decimal("-29.25")
+    comparison = journal.performance(owner=OWNER, environment="live", start=DAY, end=DAY, group="template")
+    assert len(comparison["rows"]) == 1
+    assert comparison["rows"][0]["metrics"]["trades"] == 2
+    assert comparison["account_total"]["net"] == Decimal("620.75")
+    assert comparison["account_total"]["max_drawdown"] == Decimal("29.25")
+
+
+def test_code_replay_crossing_fill_practice_and_late_review(disposable_db):
+    sf = disposable_db
+    _seed_strategy(sf, "code", account="kite:paper-a", mode="paper")
+    seed_paper_account(sf)
+    seed_run(sf, run_id="r-code-next", token_id="t-code", account="kite:paper-a", mode="paper")
+    seed_binding(sf, run_id="r-code-next", sid="code", account="kite:paper-a", env="paper")
+    for trade_id, side, qty, run, price, minute in (
+        ("first", "buy", 2, "r-code", 100, 0),
+        ("cross", "sell", 3, "r-code-next", 110, 1),
+    ):
+        seed_paper_order(sf, order_id=trade_id, run_id=run)
+        seed_paper_trade(sf, order_id=trade_id, trade_id=trade_id, side=side, qty=qty,
+                         at=f"2026-12-16T04:0{minute}:00+00:00")
+        _exec(sf, "UPDATE public.paper_trades SET price = :price WHERE trade_id = :trade", {"trade": trade_id, "price": price})
+    _exec(sf, """
+        INSERT INTO public.paper_positions (account_scope, instrument_token, product, net_quantity, average_price, updated_at)
+        VALUES ('kite:paper-a', 738561, 'CNC', -1, 110, '2026-12-16T04:02:00Z')
+    """)
+    service = StrategyJournal(sf, clock=lambda: NOW)
+    with sf() as db, db.begin():
+        service.refresh_review(db, owner=OWNER, environment="paper", day=DAY, now=NOW)
+    day = service.day(owner=OWNER, environment="paper", day=DAY)
+    assert day["review"]["status"] == "final"
+    assert day["summary"]["closed"] == 1 and day["summary"]["open"] == 1
+    assert day["trades"][0]["legs"][0]["fills"][-1]["quantity"] == 2
+    assert day["trades"][1]["legs"][0]["fills"][0]["quantity"] == 1
+    first_ids = [trade["id"] for trade in day["trades"]]
+    seed_paper_order(sf, order_id="cover", run_id="r-code-next")
+    seed_paper_trade(sf, order_id="cover", trade_id="cover", side="buy", qty=1, at="2026-12-16T04:03:00Z")
+    with sf() as db, db.begin():
+        service.refresh_review(db, owner=OWNER, environment="paper", day=DAY, now=NOW + timedelta(minutes=1))
+    day = service.day(owner=OWNER, environment="paper", day=DAY)
+    assert [trade["id"] for trade in day["trades"]] == first_ids
+    assert day["summary"]["closed"] == 2 and day["summary"]["net"] == Decimal(30)
+    assert "Closed trades 2" in day["review"]["text"]
+    assert service.performance(owner=OWNER, strategy_id="code", environment="live", start=DAY, end=DAY)["metrics"]["trades"] == 0
+
+
+def _protection_metric_snapshot(sf, option_run_id, observed_at, mtm, index):
+    metadata = {
+        "protection_metrics": {"strategy_mtm": mtm, "index_ltp": index},
+        "protection_metric_observations": {
+            "strategy_mtm": {"available": True, "observed_at": observed_at},
+            "index_ltp": {"available": True, "observed_at": observed_at},
+        },
+    }
+    _exec(sf, """
+        UPDATE public.option_run_states SET metadata = metadata || CAST(:metadata AS jsonb)
+        WHERE strategy_run_id = :run
+    """, {"metadata": json.dumps(metadata), "run": option_run_id})
+
+
+def test_overnight_code_pnl_today_is_the_change_since_prior_close(disposable_db):
+    sf = disposable_db
+    _seed_strategy(sf, "code", account="kite:paper-a", mode="paper")
+    seed_paper_account(sf)
+    seed_paper_order(sf, scope="kite:paper-a", order_id="buy-y", run_id="r-code")
+    seed_paper_trade(sf, scope="kite:paper-a", order_id="buy-y", trade_id="buy-y", side="buy", qty=2,
+                     at="2026-12-15T04:00:00+00:00")
+    _exec(sf, "UPDATE public.paper_trades SET price = 90 WHERE trade_id = 'buy-y'")
+    _exec(sf, """
+        INSERT INTO public.paper_positions
+            (account_scope, instrument_token, product, net_quantity, average_price, unrealized_pnl, updated_at)
+        VALUES ('kite:paper-a', 738561, 'CNC', 2, 90, 40, '2026-12-16T05:00:00Z')
+    """)
+    _exec(sf, """
+        INSERT INTO public.journal_v3_position_observations
+            (environment, account_id, instrument_token, product, observed_at, quantity, mark)
+        VALUES ('paper', 'kite:paper-a', 738561, 'CNC', '2026-12-15T10:00:00Z', 2, 100)
+    """)
+    pnl = strategy_pnl("code", "paper", session_factory=sf, now=NOW)
+    assert pnl["total"] == Decimal("40")
+    assert pnl["today"] == Decimal("20")
+    assert pnl["realized"] == Decimal("0")
+    assert pnl["unrealized"] == Decimal("40")
+    assert pnl["as_of"] == datetime(2026, 12, 16, 5, 0, tzinfo=timezone.utc)
+
+
+def test_trigger_evidence_metrics_and_incidents(disposable_db):
+    sf = disposable_db
+    _seed_strategy(sf, "opt")
+    gen = seed_generation(sf, published_at="2026-12-16T03:00:00Z")
+    plan = _option(sf, "opt", gen)
+    _option_fill(sf, "opt", "entry", "BUY", minute=0, price=100.4)
+    _exec(sf, """
+        INSERT INTO public.strategy_plan_execution_events
+            (plan_id, step_no, event, broker_order_id, filled_quantity, actor_id, detail)
+        VALUES (:plan, 1, 'filled', 'entry', 65, 'test', '{}'::jsonb)
+    """, {"plan": plan})
+    _protection_metric_snapshot(sf, "opt-opt", "2026-12-16T04:01:00+00:00", 20, 25712)
+    _protection_metric_snapshot(sf, "opt-opt", "2026-12-16T04:02:00+00:00", -46, 25730)
+    _protection_metric_snapshot(sf, "opt-opt", "2026-12-16T04:04:00+00:00", 300, 25746)
+    state = {
+        "status": "triggered",
+        "triggered_rule": "option:premium_target",
+        "exit_claim_id": "claim-1",
+        "exit_claimed_at": "2026-12-16T04:04:00+00:00",
+        "details": {
+            "option_rule": {
+                "key": "premium_target", "label": "Premium target", "metric": "premium_change_pct",
+                "role": "profit_target", "operator": "gte", "threshold": 5.0,
+            },
+            "option_metrics": {"premium_change_pct": 6.53},
+            "option_run_id": "opt-opt",
+        },
+    }
+    _exec(sf, """
+        UPDATE public.algo_worker_runs SET runtime_state_json = CAST(:state AS jsonb)
+        WHERE strategy_run_id = 'r-opt'
+    """, {"state": json.dumps({"backend_protection": {"rules": []}, "backend_protection_state": state})})
+    orders = [
+        {"stage_digest": "stage-1", "attempt": 1, "state": "rejected", "reason": "price_outside_band",
+         "resolved_at": "2026-12-16T04:03:30+00:00"},
+        {"stage_digest": "stage-1", "attempt": 2, "state": "rejected", "reason": "price_outside_band",
+         "resolved_at": "2026-12-16T04:03:40+00:00"},
+    ]
+    _exec(sf, """
+        UPDATE public.option_run_states SET orders = CAST(:orders AS jsonb), status = 'exited'
+        WHERE strategy_run_id = 'opt-opt'
+    """, {"orders": json.dumps(orders)})
+    _option_fill(sf, "opt", "exit", "SELL", minute=5, price=105.0)
+
+    day = StrategyJournal(sf, clock=lambda: NOW).day(owner=OWNER, environment="live", day=DAY)
+    assert len(day["trades"]) == 1
+    trade = day["trades"][0]
+    assert trade["status"] == "closed"
+    assert trade["exit"] == {
+        "reason": "target", "rule": "premium_target", "level": 5.0, "value": 6.53,
+        "unit": "percent", "triggered_at": datetime(2026, 12, 16, 4, 4, tzinfo=timezone.utc),
+    }
+    assert trade["max_gain"] == Decimal("300")
+    assert trade["max_drawdown"] == Decimal("66")
+    assert trade["index"] == {
+        "symbol": "NIFTY", "entry": Decimal("25712"), "exit": Decimal("25746"), "move": Decimal("34"),
+    }
+    assert trade["slippage"] == Decimal("-26")
+    groups = {(incident["kind"], incident["reason"]): incident["count"] for incident in day["incidents"]}
+    assert groups[("stage_refusal", "price_outside_band")] == 2
+    assert groups[("retry", "option_exit_stage")] == 1
+    assert {incident["kind"] for incident in trade["incidents"]} == {"stage_refusal", "retry"}
+
+
+def _seed_paper_round_trip(sf, prefix, *, side_at, sell_at, qty=2, buy_price=100, sell_price=110):
+    seed_paper_order(sf, scope="kite:paper-a", order_id=f"{prefix}-buy", run_id="r-review")
+    seed_paper_order(sf, scope="kite:paper-a", order_id=f"{prefix}-sell", run_id="r-review")
+    seed_paper_trade(sf, scope="kite:paper-a", order_id=f"{prefix}-buy", trade_id=f"{prefix}-buy",
+                     side="buy", qty=qty, at=side_at)
+    seed_paper_trade(sf, scope="kite:paper-a", order_id=f"{prefix}-sell", trade_id=f"{prefix}-sell",
+                     side="sell", qty=qty, at=sell_at)
+    _exec(sf, "UPDATE public.paper_trades SET price = :price WHERE trade_id = :trade",
+          {"price": buy_price, "trade": f"{prefix}-buy"})
+    _exec(sf, "UPDATE public.paper_trades SET price = :price WHERE trade_id = :trade",
+          {"price": sell_price, "trade": f"{prefix}-sell"})
+
+
+def test_daily_review_after_close_late_fill_refresh_and_archive(disposable_db):
+    sf = disposable_db
+    _seed_strategy(sf, "review", account="kite:paper-a", mode="paper")
+    seed_paper_account(sf)
+    _seed_paper_round_trip(
+        sf, "prior", side_at="2026-12-15T04:00:00+00:00", sell_at="2026-12-15T04:10:00+00:00",
+        qty=1, buy_price=100, sell_price=110,
+    )
+    _seed_paper_round_trip(
+        sf, "one", side_at="2026-12-16T04:00:00+00:00", sell_at="2026-12-16T04:10:00+00:00",
+    )
+    _exec(sf, """
+        INSERT INTO public.exchange_calendar_source_documents
+            (source_document_id, exchange, segment, official_source_reference,
+             official_source_document_sha256, canonical_csv_sha256, parser_version,
+             calendar_version, actor, reason)
+        VALUES (1, 'NSE', 'CM', 'ref', repeat('a', 64), repeat('b', 64), 'test', 1, 'test', 'test')
+    """)
+    _exec(sf, """
+        INSERT INTO public.exchange_calendar_sessions
+            (exchange, segment, session_date, calendar_version, session_type, verified, source_document_id)
+        VALUES ('NSE', 'CM', DATE '2026-12-16', 1, 'REGULAR', TRUE, 1)
+    """)
+    service = StrategyJournal(sf, clock=lambda: datetime(2026, 12, 16, 10, 5, tzinfo=timezone.utc))
+    service.maintain(now=service.clock(), previous=datetime(2026, 12, 16, 9, 50, tzinfo=timezone.utc))
+    day = service.day(owner=OWNER, environment="paper", day=DAY)
+    assert day["review"]["status"] == "final"
+    assert "Closed trades 1" in day["review"]["text"]
+
+    _seed_paper_round_trip(
+        sf, "two", side_at="2026-12-16T04:20:00+00:00", sell_at="2026-12-16T04:30:00+00:00",
+        qty=1, buy_price=100, sell_price=105,
+    )
+    later = datetime(2026, 12, 16, 10, 7, tzinfo=timezone.utc)
+    service = StrategyJournal(sf, clock=lambda: later)
+    service.maintain(now=later, previous=datetime(2026, 12, 16, 10, 5, tzinfo=timezone.utc))
+    day = service.day(owner=OWNER, environment="paper", day=DAY)
+    assert "Closed trades 2" in day["review"]["text"]
+
+    prior_day = date(2026, 12, 15)
+    prior = service.day(owner=OWNER, environment="paper", day=prior_day)
+    assert len(prior["trades"]) == 1
+    archived_id = prior["trades"][0]["id"]
+    assert service.archive(
+        owner=OWNER, environment="paper", trade_id=archived_id, reason="September test run",
+    ) == {"trade_id": archived_id, "status": "archived"}
+    assert service.day(owner=OWNER, environment="paper", day=prior_day)["trades"] == []
+
+
+def test_reassignment_keeps_source_and_target_option_ledgers_consistent(disposable_db):
+    sf = disposable_db
+    for sid in ("B", "C"):
+        _seed_strategy(sf, sid)
+    gen = seed_generation(sf, published_at="2026-12-16T03:00:00Z")
+    plan_b = _option(sf, "B", gen)
+    plan_c = _option(sf, "C", gen)
+    _option_fill(sf, "C", "c-buy", "BUY", minute=1, price=100)
+    _option_fill(sf, "B", "1325330", "SELL", minute=3, price=110, order="261216150351646")
+    _exec(sf, """
+        UPDATE public.option_run_states
+        SET trades = jsonb_set(trades, '{0}', (trades -> 0) || CAST(:extra AS jsonb))
+        WHERE strategy_run_id = 'opt-B'
+    """, {"extra": json.dumps({"plan_id": str(plan_b), "step_no": 1})})
+    _exec(sf, """
+        INSERT INTO public.order_request_steps
+            (submission_id, plan_id, step_no, step_ref, strategy_id, account_id,
+             execution_environment, state, broker_order_ids)
+        VALUES ('sub-B', :plan, 1, 'step-1', 'B', 'kite:A', 'live', 'filled',
+                CAST('["261216150351646"]' AS jsonb))
+    """, {"plan": plan_b})
+    for plan, side, order_id in ((plan_b, "SELL", "261216150351646"), (plan_c, "BUY", "c-buy")):
+        _exec(sf, """
+            INSERT INTO public.strategy_plan_execution_events
+                (plan_id, step_no, event, filled_quantity, actor_id, detail)
+            VALUES (:plan, 1, 'submitted', NULL, 'test', CAST(:detail AS jsonb))
+        """, {"plan": plan, "detail": json.dumps({"side": side})})
+        _exec(sf, """
+            INSERT INTO public.strategy_plan_execution_events
+                (plan_id, step_no, event, broker_order_id, filled_quantity, actor_id, detail)
+            VALUES (:plan, 1, 'filled', :order_id, 65, 'test', CAST(:detail AS jsonb))
+        """, {"plan": plan, "order_id": order_id, "detail": json.dumps({"tradingsymbol": SYMBOL})})
+
+    def consistent(run_id, plan_id):
+        with sf() as db:
+            run = db.execute(
+                text("SELECT * FROM public.option_run_states WHERE strategy_run_id = :run"), {"run": run_id}
+            ).mappings().one()
+            return option_run_ledger_consistent(run, [plan_id], session=db)
+
+    assert consistent("opt-B", plan_b) is True
+    assert consistent("opt-C", plan_c) is True
+    reassign_live_fill(sf, **{
+        "trade_id": "1325330", "order_id": "261216150351646",
+        "from_option_run_id": "opt-B", "to_option_run_id": "opt-C", "to_leg_id": "hedge",
+        "actor": OWNER, "reason": "Duplicate close consumed C's hedge", "dry_run": False,
+    })
+    with sf() as db:
+        trades_b = db.execute(text(
+            "SELECT trades FROM public.option_run_states WHERE strategy_run_id = 'opt-B'"
+        )).scalar()
+        trades_c = db.execute(text(
+            "SELECT trades FROM public.option_run_states WHERE strategy_run_id = 'opt-C'"
+        )).scalar()
+    assert trades_b == []
+    assert [trade["order_id"] for trade in trades_c] == ["c-buy", "261216150351646"]
+    assert consistent("opt-B", plan_b) is True
+    assert consistent("opt-C", plan_c) is True
+
+
+def test_open_requires_broker_reconciled_nonzero_position(disposable_db):
+    sf = disposable_db
+    _seed_strategy(sf, "code", account="kite:paper-a", mode="paper")
+    seed_paper_account(sf)
+    seed_paper_order(sf, scope="kite:paper-a", order_id="open-buy", run_id="r-code")
+    seed_paper_trade(sf, scope="kite:paper-a", order_id="open-buy", trade_id="open-buy", side="buy",
+                     qty=2, at="2026-12-16T04:00:00+00:00")
+    journal = StrategyJournal(sf, clock=lambda: NOW)
+
+    def trade_view():
+        return journal.day(owner=OWNER, environment="paper", day=DAY)["trades"][0]
+
+    trade = trade_view()
+    assert trade["status"] == "unreconciled"
+    assert trade["reconciliation_reason"] == "missing_position_evidence"
+
+    _exec(sf, """
+        INSERT INTO public.paper_positions
+            (account_scope, instrument_token, product, net_quantity, average_price, unrealized_pnl, updated_at)
+        VALUES ('kite:paper-a', 738561, 'CNC', 0, 0, 0, '2026-12-16T04:30:00Z')
+    """)
+    trade = trade_view()
+    assert trade["status"] == "cancelled"
+    assert trade["reconciliation_reason"] == "broker_flat_missing_exit_fill"
+    assert trade["closed_at"] == datetime(2026, 12, 16, 4, 30, tzinfo=timezone.utc)
+
+    _exec(sf, """
+        UPDATE public.paper_positions
+        SET net_quantity = 2, average_price = 100, unrealized_pnl = 20, updated_at = '2026-12-16T04:40:00Z'
+        WHERE account_scope = 'kite:paper-a' AND instrument_token = 738561 AND product = 'CNC'
+    """)
+    trade = trade_view()
+    assert trade["status"] == "open"
+    assert trade["reconciliation_reason"] == "reconciled_position"
+    assert trade["pnl"]["unrealized"] == Decimal("20")
+
+    # An unclosed intraday bucket from an earlier day is cancelled, never open.
+    seed_paper_order(sf, scope="kite:paper-a", order_id="mis-buy", product="MIS", run_id="r-code")
+    seed_paper_trade(sf, scope="kite:paper-a", order_id="mis-buy", trade_id="mis-buy", side="buy",
+                     qty=1, at="2026-12-15T10:00:00+00:00")
+    _exec(sf, "UPDATE public.paper_trades SET price = 100 WHERE trade_id = 'mis-buy'")
+    with sf() as db:
+        trades, _ = load_trades(db, environment="paper", strategy_id="code", cutoff=NOW)
+    stale = next(item for item in trades if any(leg["product"] == "MIS" for leg in item["legs"]))
+    assert stale["status"] == "cancelled"
+    assert stale["reconciliation_reason"] == "stale_intraday"

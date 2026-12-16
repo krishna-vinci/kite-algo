@@ -508,10 +508,13 @@ class JournalRepository:
 
             store = SqlAttributionStore(self.session_factory)
             owners = {}
+            corrections = {}
             for account in {row["account_id"] for row in rows}:
                 owners[account], _ = store.resolve_owned_orders(account_id=account, db=db)
+                corrections[account] = store.live_trade_reassignments(db, account)
             return [
-                {**row, "owner_run_id": owners[row["account_id"]].get(row["order_id"])}
+                {**row, "owner_run_id": owners[row["account_id"]].get(row["order_id"]),
+                 "reassignment": corrections[row["account_id"]].get(row["trade_id"])}
                 for row in rows
             ]
         finally:
@@ -1790,6 +1793,10 @@ class JournalRepository:
             db.close()
 
     def get_strategy_template(self, template_id: str) -> JournalStrategyTemplate | None:
+        try:
+            UUID(str(template_id))
+        except ValueError:
+            return None
         db = self.session_factory()
         try:
             row = db.execute(

@@ -750,6 +750,19 @@ class SqlAttributionStore:
 
     # ------------------------------------------------------------ fact sources
 
+    @staticmethod
+    def live_trade_reassignments(db: Any, account_id: str) -> Dict[str, Dict[str, Any]]:
+        if db.get_bind().dialect.name != "postgresql" or not db.scalar(
+            text("SELECT to_regclass('public.journal_fill_reassignments')")
+        ):
+            return {}
+        return {
+            row["trade_id"]: dict(row)
+            for row in db.execute(text("""
+                SELECT * FROM public.journal_fill_reassignments WHERE account_id = :account
+            """), {"account": account_id}).mappings()
+        }
+
     def iter_live_trade_facts(
         self,
         *,
@@ -764,18 +777,19 @@ class SqlAttributionStore:
         real fill. Facts are deduplicated by the durable broker fill identity
         ``(account_id, trade_id)``.
         """
-        if not owned_orders:
-            return []
         owns_db = db is None
         session = db or self.session_factory()
         try:
+            corrections = self.live_trade_reassignments(session, account_id)
+            if not owned_orders and not corrections:
+                return []
             # ``= ANY(:array)`` is PostgreSQL; other dialects (the SQLite test
             # database) need an expanding IN list. Both read the same rows.
             if session.bind.dialect.name == "postgresql":
                 ownership_predicate = "otf.order_id = ANY(:owned_order_ids)"
                 params: Dict[str, Any] = {
                     "account_id": account_id,
-                    "owned_order_ids": list(owned_orders),
+                    "owned_order_ids": list(set(owned_orders) | {row["order_id"] for row in corrections.values()}),
                 }
                 statement = text(
                     f"""
@@ -826,7 +840,8 @@ class SqlAttributionStore:
             if not trade_id or trade_id in seen:
                 continue
             seen.add(trade_id)
-            run_id = owned_orders.get(order_id)
+            correction = corrections.get(trade_id)
+            run_id = correction["to_worker_run_id"] if correction else owned_orders.get(order_id)
             if not run_id or run_id not in bound_run_ids:
                 continue
             facts.append(
@@ -1034,6 +1049,7 @@ class SqlAttributionStore:
         resolve_and_fold: Callable[[Any, Set[str]], Tuple[List[Dict[str, Any]], str]],
         on_before_commit: Optional[Callable[[], None]] = None,
         db: Optional[Any] = None,
+        commit: bool = True,
     ) -> Dict[str, Any]:
         """The single supported publication path.
 
@@ -1051,6 +1067,8 @@ class SqlAttributionStore:
         If a caller supplies its transaction, this method commits or rolls it
         back with the projection. The caller still owns closing the session.
         """
+        if not commit and db is None:
+            raise ValueError("deferred publication requires a caller transaction")
         session = db if db is not None else self.session_factory()
         try:
             self._lock_projection(session, account_id, strategy_id, execution_environment)
@@ -1082,7 +1100,8 @@ class SqlAttributionStore:
                     state.last_rebuild_at = rebuilt_at
                 if on_before_commit is not None:
                     on_before_commit()
-                session.commit()
+                if commit:
+                    session.commit()
                 return {
                     "projection_version": int(state.projection_version or 0),
                     "content_sha256": content_sha256,
@@ -1136,7 +1155,8 @@ class SqlAttributionStore:
             session.flush()
             if on_before_commit is not None:
                 on_before_commit()
-            session.commit()
+            if commit:
+                session.commit()
             return {
                 "projection_version": projection_version,
                 "content_sha256": content_sha256,
@@ -1227,6 +1247,15 @@ class StrategyAttributionService:
             strategy_id=strategy_id,
             execution_environment=execution_environment,
         )
+
+    def publish_reassigned_live_books(self, db: Any, *, account_id: str, strategy_ids: Iterable[str]) -> None:
+        """Publish both corrected books in the caller's fill reassignment transaction."""
+        for strategy_id in sorted(set(strategy_ids)):
+            pipeline, _ = self._snapshot_pipeline(account_id, strategy_id, "live")
+            self.store.recompute_publish(
+                account_id=account_id, strategy_id=strategy_id, execution_environment="live",
+                resolve_and_fold=pipeline, db=db, commit=False,
+            )
 
     async def rebuild(self, *, account_id: str, strategy_id: str, execution_environment: str) -> Dict[str, Any]:
         """Identical to :meth:`publish` — full recompute IS the V1 model."""

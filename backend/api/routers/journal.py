@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 from datetime import date
-from typing import Any, Optional
+from typing import Any, Literal, Optional
+from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Query, Request
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel, Field, field_validator
 
+from backend.api.routers.strategies import _strategies_db, require_strategy_owner
+from backend.api.services.csrf import enforce_same_origin
 from backend.app.auth import require_app_user
+from backend.journaling.fill_reassignment import ReassignmentConflict, reassign_live_fill
 from backend.journaling.models import (
     JournalV2DailyResponse,
     JournalV2EpisodeDetailResponse,
@@ -15,9 +19,80 @@ from backend.journaling.models import (
     MetricPeriod,
 )
 from backend.journaling.service import JournalService
+from backend.journaling.strategy_journal import StrategyJournal
 
 
 router = APIRouter(tags=["Trading Journal"])
+
+JournalEnvironment = Literal["live", "paper"]
+
+
+def strategy_journal(session_factory: Any = Depends(_strategies_db)) -> StrategyJournal:
+    return StrategyJournal(session_factory)
+
+
+class ReassignFillRequest(BaseModel):
+    order_id: str = Field(min_length=1, max_length=128)
+    from_option_run_id: str = Field(min_length=1, max_length=128)
+    to_option_run_id: str = Field(min_length=1, max_length=128)
+    to_leg_id: str = Field(min_length=1, max_length=128)
+    reason: str = Field(min_length=1, max_length=1000)
+    dry_run: bool = True
+
+    @field_validator("order_id", "from_option_run_id", "to_option_run_id", "to_leg_id", "reason")
+    @classmethod
+    def require_text(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Required text must be nonempty")
+        return value.strip()
+
+
+@router.get("/journal/v3/day")
+def get_v3_day(
+    environment: JournalEnvironment,
+    day: date = Query(..., alias="date"),
+    owner: str = Depends(require_strategy_owner),
+    service: StrategyJournal = Depends(strategy_journal),
+):
+    return service.day(owner=owner, environment=environment, day=day)
+
+
+@router.post("/journal/fills/{trade_id}/reassign")
+def reassign_fill(
+    trade_id: str, payload: ReassignFillRequest, request: Request,
+    owner: str = Depends(require_strategy_owner),
+    session_factory: Any = Depends(_strategies_db),
+):
+    enforce_same_origin(request)
+    try:
+        return reassign_live_fill(session_factory, trade_id=trade_id, actor=owner, **payload.model_dump())
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ReassignmentConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+class ArchiveTradeRequest(BaseModel):
+    reason: str = Field(min_length=1, max_length=1000)
+
+
+@router.post("/journal/v3/trades/{trade_id}/archive")
+def archive_trade(
+    trade_id: UUID, payload: ArchiveTradeRequest, environment: JournalEnvironment, request: Request,
+    owner: str = Depends(require_strategy_owner),
+    service: StrategyJournal = Depends(strategy_journal),
+):
+    enforce_same_origin(request)
+    if not payload.reason.strip():
+        raise HTTPException(status_code=422, detail="An archive reason is required")
+    try:
+        return service.archive(owner=owner, environment=environment, trade_id=str(trade_id), reason=payload.reason.strip())
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 def get_journal_service(request: Request) -> JournalService:
@@ -135,6 +210,7 @@ def get_v2_period(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.get("/journal/episodes")
 @router.get("/journal/v2/episodes")
 def list_v2_episodes(
     request: Request,

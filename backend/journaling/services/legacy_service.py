@@ -615,6 +615,7 @@ class JournalService:
             episode
             for episode in episodes
             if episode.opened_at < day_end_utc and (episode.closed_at is None or episode.closed_at >= day_end_utc)
+            and str(getattr(episode.status, "value", episode.status)) not in {"cancelled", "archived"}
         ]
         episode_ids = [str(episode.id) for episode in [*closed_episodes, *open_episodes] if getattr(episode, "id", None) is not None]
         facts_by_episode = self.repository.list_execution_facts_for_episodes(episode_ids)

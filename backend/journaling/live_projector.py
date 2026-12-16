@@ -59,9 +59,16 @@ class LiveJournalProjector:
         external_exit = 0
         for fill in self.repository.list_unprojected_live_fills(batch_size=batch_size):
             intent = self.repository.find_live_order_intent(account_id=str(fill["account_id"]), order_id=str(fill["order_id"]))
+            correction = fill.pop("reassignment", None)
+            original_contract = (intent or {}).get("cost_contract_json")
+            if correction:
+                intent = {
+                    "account_id": fill["account_id"], "strategy_run_id": correction["to_worker_run_id"],
+                    "cost_contract_json": original_contract,
+                }
             if not intent and fill.get("owner_run_id"):
                 intent = {"account_id": fill["account_id"], "strategy_run_id": fill["owner_run_id"]}
-            resolution = "live_intent"
+            resolution = "audited_reassignment" if correction else "live_intent"
             if intent:
                 run_id = self.repository.ensure_live_strategy_run_for_intent(intent=intent)
                 source_type = SourceType.LIVE_FILL

@@ -929,12 +929,14 @@ def option_run_ledger_consistent(
 ) -> bool:
     """Whether run trades account for every fill in the named plans' trails.
 
-    The comparison is by paper order id, so a repeated reader cannot mistake a
+    The comparison is by physical order id, so a repeated reader cannot mistake a
     second copy of a trade for payment of the same fill. A missing, unreadable,
     wrong-symbol or wrong-side trade is inconsistent; this reader never repairs
     the ledger or invents evidence.
     """
     wanted = [str(plan_id) for plan_id in (plan_ids or []) if str(plan_id or "")]
+    if not wanted:
+        return True
     try:
         raw_trades = (
             getattr(run, "trades", None)
@@ -952,19 +954,20 @@ def option_run_ledger_consistent(
         params = {f"plan{index}": plan_id for index, plan_id in enumerate(wanted)}
         rows = session.execute(
             text(
-                "SELECT plan_id, step_no, event, paper_order_id, filled_quantity, detail "
+                "SELECT plan_id, step_no, event, COALESCE(paper_order_id, broker_order_id) AS physical_order_id, "
+                "filled_quantity, detail "
                 f"FROM strategy_plan_execution_events WHERE plan_id IN ({placeholders}) "
                 "ORDER BY created_at, id"
             ),
             params,
         ).all()
+        run_id = getattr(run, "strategy_run_id", None) or (run.get("strategy_run_id") if isinstance(run, Mapping) else None)
+        adjusted_steps, adjusted_orders = _reassigned_option_step_fills(session, run_id, wanted)
     except Exception:
         return False
-    if not wanted:
-        return True
 
     sides: dict[tuple[str, int], str] = {}
-    expected: dict[str, dict[str, Any]] = {}
+    expected = dict(adjusted_orders)
     fill_rows: list[tuple[str, int, str, str, int, Mapping[str, Any]]] = []
     # Scan submissions first: two rows written in one transaction can share
     # created_at, and id is not an execution-order key.
@@ -985,6 +988,8 @@ def option_run_ledger_consistent(
             (str(row[0] or ""), int(row[1] or 0), event, str(row[3] or ""), int(row[4] or 0), row[5] or {})
         )
     for plan_id, step_no, event, order_id, filled, raw_detail in fill_rows:
+        if (plan_id, step_no) in adjusted_steps:
+            continue
         try:
             filled = int(filled or 0)
         except (TypeError, ValueError):
@@ -1029,6 +1034,39 @@ def option_run_ledger_consistent(
         if row["tradingsymbol"] != symbol or row["transaction_type"] != side:
             return False
     return all(actual.get(order_id) == evidence for order_id, evidence in expected.items())
+
+
+def _reassigned_option_step_fills(session, run_id, plan_ids):
+    if not run_id or _dialect_name(session) != "postgresql" or not session.execute(
+        text("SELECT to_regclass('public.journal_fill_reassignments')")
+    ).scalar():
+        return set(), {}
+    rows = session.execute(text("""
+        WITH steps AS (
+            SELECT DISTINCT account_id, evidence -> 'source_step' AS step
+            FROM public.journal_fill_reassignments
+            WHERE from_option_run_id = :run
+              AND evidence #>> '{source_step,plan_id}' = ANY(:plans)
+        )
+        SELECT s.step ->> 'plan_id' AS plan_id, CAST(s.step ->> 'step_no' AS integer) AS step_no,
+               f.order_id, upper(f.tradingsymbol) AS tradingsymbol,
+               upper(f.transaction_type) AS transaction_type, coalesce(sum(f.quantity), 0) AS quantity
+        FROM steps s
+        LEFT JOIN public.order_trade_fills f ON f.account_id = s.account_id
+          AND jsonb_exists(s.step -> 'order_ids', f.order_id)
+          AND NOT EXISTS (
+              SELECT 1 FROM public.journal_fill_reassignments r
+              WHERE r.account_id = f.account_id AND r.trade_id = f.trade_id AND r.from_option_run_id = :run
+          )
+        GROUP BY s.step, f.order_id, f.tradingsymbol, f.transaction_type
+    """), {"run": run_id, "plans": plan_ids}).mappings().all()
+    return (
+        {(row["plan_id"], row["step_no"]) for row in rows},
+        {row["order_id"]: {
+            "quantity": row["quantity"], "tradingsymbol": row["tradingsymbol"],
+            "transaction_type": row["transaction_type"],
+        } for row in rows if row["order_id"]},
+    )
 
 
 def option_plan_execution_state(plan_id: str, *, session: Any) -> Dict[str, Any]:
