@@ -8,12 +8,13 @@ strategy would act on), not an owner.
 from __future__ import annotations
 
 from enum import Enum
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional, Union
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from backend.api.schemas.execution_requests import OptionRequestMargin
+from backend.options.strategy.ready_made import StrategyExits
 
 
 class StrategyCreateKind(str, Enum):
@@ -1173,3 +1174,126 @@ class SourceReadinessResponse(BaseModel):
     entrypoint: SourceEntrypointResponse
     imports: SourceImportResponse
     messages: List[str] = Field(default_factory=list)
+
+
+class StrategyActionResult(BaseModel):
+    strategy_id: str
+    archived_at: datetime | None
+    schedule_enabled: bool | None
+
+    @field_validator("archived_at")
+    @classmethod
+    def _archive_timezone(cls, value):
+        return value.replace(tzinfo=timezone.utc) if value is not None and value.tzinfo is None else value
+
+
+class StrategyBulkRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["archive", "pause", "resume"]
+    strategy_ids: list[str] = Field(max_length=100)
+
+
+class StrategyBulkItem(StrategyActionResult):
+    ok: bool
+    status: int
+    code: str | None = None
+    message: str | None = None
+
+
+class StrategyBulkResponse(BaseModel):
+    results: list[StrategyBulkItem]
+
+
+class StrategyExitRule(BaseModel):
+    rule: str
+    label: str
+    level: float | str
+    live_value: float | str | None
+    distance: float | None
+    distance_text: str
+    unit: str
+    operator: Literal["gte", "lte"]
+    activation: float | None
+    giveback: float | None
+    best: float | None
+    armed: bool | None
+
+
+class OptionExitEditRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    evidence_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    exits: StrategyExits
+
+
+class OptionExitEditResponse(BaseModel):
+    strategy_id: str
+    run_id: str
+    evidence_digest: str
+    exits: StrategyExits
+    rules: list[StrategyExitRule]
+
+
+class StrategyHolding(BaseModel):
+    symbol: str
+    exchange: str
+    product: str
+    quantity: int
+    average_price: float | None
+    live_price: float | None
+    pnl: float | None
+    run_id: str | None
+    strike: float | None = None
+    option_type: str | None = None
+    expiry: str | None = None
+    lot_size: int | None = None
+
+
+class StrategyPnl(BaseModel):
+    today: float | None
+    total: float | None
+    realized: float | None
+    unrealized: float | None
+    as_of: datetime
+
+
+class StrategyNeedsAction(BaseModel):
+    code: Literal[
+        "APPROVAL_WAITING", "EXIT_STUCK", "ORDER_OUTCOME_UNKNOWN",
+        "POSITION_UNACCOUNTED", "FAILED_WITH_OPEN_POSITION",
+    ]
+    text: str
+
+
+class StrategyPendingApproval(BaseModel):
+    request_id: str
+    summary: str
+    max_loss_inr: float | None
+
+
+class StrategyOverviewRow(StrategyActionResult):
+    name: str
+    type: Literal["options_trade", "code"]
+    template_key: str | None
+    mode: Literal["live", "paper", "dry_run"]
+    tab: Literal["active", "scheduled", "paused", "done", "archived"]
+    state: Literal["holding", "entering", "exiting", "waiting_approval", "running", "scheduled", "paused", "done", "error"]
+    state_text: str
+    needs_action: StrategyNeedsAction | None
+    holds_text: str
+    holdings: list[StrategyHolding]
+    pnl: StrategyPnl
+    nearest_exit: StrategyExitRule | None
+    next_run_text: str | None
+    outcome_text: str | None
+    last_event_text: str | None
+    raw_error: str | None
+    pending_approval: StrategyPendingApproval | None
+    option_run_id: str | None
+    has_active_job: bool
+    option_spot: float | None
+
+
+class StrategyOverviewResponse(BaseModel):
+    strategies: list[StrategyOverviewRow]

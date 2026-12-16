@@ -217,3 +217,21 @@ async def test_owner_hedge_stage_requires_terminal_short_receipt_even_after_trad
     assert (await submit("owner-action"))["submitted"]
     place_orders.assert_awaited_once()
     assert [leg["leg_id"] for leg in place_orders.call_args.kwargs["legs"]] == ["hedge"]
+
+
+@pytest.mark.asyncio
+async def test_broker_flat_and_run_flat_finish_before_a_reattributed_fill_can_replay(live_exit):
+    submit, previous_attempt, place_orders, store, ingest_fill, _ = live_exit
+    await previous_attempt("COMPLETE", 65, broker_net=0)
+    run = store.get_run.return_value
+    # This run was already closed by another accounted receipt. The stage's own
+    # broker fill is now assigned to the other run that held the shared contract.
+    run.trades.append({"leg_id": "hedge", "transaction_type": "SELL", "quantity": 65, "order_id": "other-close"})
+    ingest_fill(65)
+    result = await submit()
+    assert result["complete"] and result["reason"] == "run_flat"
+    saved = store.save_run_if_status.call_args.args[0]
+    assert saved.status == "exited"
+    assert saved.metadata["protection_exit_evidence"] == "broker_and_ledger_flat"
+    store.record_trades_once.assert_not_called()
+    place_orders.assert_not_awaited()

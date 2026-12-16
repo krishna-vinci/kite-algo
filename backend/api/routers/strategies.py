@@ -33,6 +33,8 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
 from pydantic import ValidationError
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from backend.strategies.proposals import plan_invalidation_state
 from backend.api.schemas.proposals import (
@@ -64,6 +66,8 @@ from backend.api.schemas.strategies import (
     ExecutionRequestDecisionResponse,
     ExecutionRequestListResponse,
     ExecutionRequestRow,
+    OptionExitEditRequest,
+    OptionExitEditResponse,
     OptionSettlementEvidenceRow,
     OptionSettlementResponse,
     OptionRunRepairActionRequest,
@@ -113,7 +117,11 @@ from backend.api.schemas.strategies import (
     StopJobRequest,
     StopJobResponse,
     StopJobFlattenView,
+    StrategyActionResult,
+    StrategyBulkRequest,
+    StrategyBulkResponse,
     StrategyListResponse,
+    StrategyOverviewResponse,
     StrategyResponse,
     StrategyUpdateRequest,
     VersionCreateRequest,
@@ -533,6 +541,126 @@ async def list_strategies(
     )
 
 
+@router.get("/overview", response_model=StrategyOverviewResponse)
+async def get_strategy_overview(
+    request: Request,
+    owner: str = Depends(require_strategy_owner),
+    session_factory: Any = Depends(_strategies_db),
+):
+    from backend.platform.strategy_overview import overview
+    from backend.strategies.scheduling import next_occurrence
+
+    now = datetime.now(timezone.utc)
+    market = getattr(request.app.state, "market_data_runtime", None)
+
+    def next_run(schedule):
+        following = next_occurrence(_schedule_mapping(schedule), now=now)
+        return following.due_at if following is not None else None
+
+    return await asyncio.to_thread(
+        overview, session_factory, owner, next_run=next_run,
+        ticks=dict(getattr(market, "latest_ticks", {})), now=now,
+    )
+
+
+@router.post("/bulk", response_model=StrategyBulkResponse)
+def bulk_strategy_action(
+    payload: StrategyBulkRequest,
+    request: Request,
+    owner: str = Depends(require_strategy_owner),
+    repo: SqlAlchemyStrategyRepository = Depends(_repository),
+    session_factory: Any = Depends(_strategies_db),
+):
+    from backend.platform.strategy_archive import archive_strategy
+
+    enforce_same_origin(request)
+    results = []
+    for strategy_id in dict.fromkeys(payload.strategy_ids):
+        try:
+            if payload.action == "archive":
+                data = archive_strategy(session_factory, owner, strategy_id, archive=True)
+            else:
+                row, schedule = _change_schedule_enabled(repo, owner, strategy_id, payload.action == "resume")
+                data = {"strategy_id": strategy_id, "archived_at": row.archived_at, "schedule_enabled": schedule.enabled}
+            results.append({**data, "ok": True, "status": 200})
+        except HTTPException as exc:
+            if isinstance(exc.detail, dict):
+                code = exc.detail.get("code") or exc.detail.get("rejection_reason")
+                message = exc.detail.get("message") or str(code)
+            else:
+                code = {
+                    "Strategy not found": "STRATEGY_NOT_FOUND",
+                    "Schedule not found": "SCHEDULE_NOT_FOUND",
+                }.get(exc.detail, exc.detail if str(exc.detail).isupper() else "SCHEDULE_CHANGE_REFUSED")
+                message = str(exc.detail)
+            results.append({
+                "strategy_id": strategy_id, "ok": False, "status": exc.status_code, "code": code,
+                "message": message, "archived_at": None, "schedule_enabled": None,
+            })
+    return {"results": results}
+
+
+@router.post("/{strategy_id}/archive", response_model=StrategyActionResult)
+@router.post("/{strategy_id}/unarchive", response_model=StrategyActionResult)
+def set_strategy_archived(
+    strategy_id: str,
+    request: Request,
+    owner: str = Depends(require_strategy_owner),
+    session_factory: Any = Depends(_strategies_db),
+):
+    from backend.platform.strategy_archive import archive_strategy
+
+    enforce_same_origin(request)
+    return archive_strategy(session_factory, owner, strategy_id, archive=request.url.path.endswith("/archive"))
+
+
+def _option_exits_for_owner(session_factory, owner, strategy_id, run_id, *, edit=None):
+    from backend.options.protection.policy_edit import option_exits
+    from backend.strategies.attribution_models import StrategyPlanOptionRun
+    from backend.strategies.models import HostedStrategy
+
+    with session_factory() as db:
+        link = db.scalar(select(StrategyPlanOptionRun).join(
+            HostedStrategy, HostedStrategy.id == StrategyPlanOptionRun.strategy_id,
+        ).where(
+            HostedStrategy.id == strategy_id, HostedStrategy.owner_id == owner,
+            StrategyPlanOptionRun.option_run_id == run_id, StrategyPlanOptionRun.phase == "entry",
+        ))
+        if link is None:
+            raise HTTPException(404, detail={"code": "OPTION_RUN_NOT_FOUND", "message": "The option run was not found."})
+        authorize_account_scope(link.account_id)
+        view = option_exits(
+            session_factory, db, strategy_id=strategy_id, run_id=run_id,
+            now=datetime.now(timezone.utc), actor=owner, edit=edit,
+        )
+        if edit is not None:
+            db.commit()
+        return view
+
+
+@router.get("/{strategy_id}/option-runs/{run_id}/exits", response_model=OptionExitEditResponse)
+def get_option_run_exits(
+    strategy_id: str,
+    run_id: str,
+    owner: str = Depends(require_strategy_owner),
+    session_factory: Any = Depends(_strategies_db),
+):
+    return _option_exits_for_owner(session_factory, owner, strategy_id, run_id)
+
+
+@router.put("/{strategy_id}/option-runs/{run_id}/exits", response_model=OptionExitEditResponse)
+def put_option_run_exits(
+    strategy_id: str,
+    run_id: str,
+    payload: OptionExitEditRequest,
+    request: Request,
+    owner: str = Depends(require_strategy_owner),
+    session_factory: Any = Depends(_strategies_db),
+):
+    enforce_same_origin(request)
+    return _option_exits_for_owner(session_factory, owner, strategy_id, run_id, edit=payload)
+
+
 @router.get("/options", response_model=HostedStrategyOptionsResponse)
 async def get_hosted_options(owner: str = Depends(require_strategy_owner)):
     """Server-authorized selection options for configuring a hosted strategy.
@@ -790,11 +918,20 @@ async def set_hosted_schedule_enabled(
     disabled or stopped strategy cannot be started by a schedule.
     """
     enforce_same_origin(request)
-    _owned_strategy(repo, owner, strategy_id)
+    _, row = _change_schedule_enabled(repo, owner, strategy_id, payload.enabled)
+    return _schedule_out(row, repo=repo)
+
+
+def _change_schedule_enabled(repo, owner, strategy_id, enabled):
+    strategy = _owned_strategy(repo, owner, strategy_id)
+    if enabled and strategy.archived_at is not None:
+        raise HTTPException(409, detail={
+            "code": "STRATEGY_ARCHIVED", "message": "Unarchive the strategy before resuming its schedule.",
+        })
     existing = repo.get_schedule(strategy_id)
     if existing is None:
         raise HTTPException(status_code=404, detail="Schedule not found")
-    if payload.enabled:
+    if enabled:
         # Enabling is a launch-capability decision, so it re-checks exactly what
         # a launch would: deployment mode availability, then account/mode
         # authorization (never only at create/edit time).
@@ -819,13 +956,13 @@ async def set_hosted_schedule_enabled(
             )
     try:
         row = repo.set_schedule_enabled(
-            strategy_id, owner_id=owner, enabled=payload.enabled, actor=owner
+            strategy_id, owner_id=owner, enabled=enabled, actor=owner
         )
     except StrategyNotFound as exc:
         raise HTTPException(status_code=404, detail="Schedule not found") from exc
     except StrategyDisabled as exc:
         raise HTTPException(status_code=409, detail="STRATEGY_DISABLED") from exc
-    return _schedule_out(row, repo=repo)
+    return strategy, row
 
 
 @router.get(
@@ -885,6 +1022,12 @@ async def update_strategy(
         row = repo.update_strategy(owner, strategy_id, **fields)
     except service.StrategyValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except IntegrityError as exc:
+        if "ck_hosted_strategies_archived_disabled" not in str(exc.orig):
+            raise
+        raise HTTPException(409, detail={
+            "code": "STRATEGY_ARCHIVED", "message": "Unarchive the strategy before enabling it.",
+        }) from exc
     except StrategyIdentityError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     if row is None:

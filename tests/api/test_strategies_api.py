@@ -424,3 +424,218 @@ async def test_hosted_options_expose_only_authorized_account_scopes(session_fact
     assert set(body["execution_modes"]) == {"paper", "dry_run"}
     assert "live" not in body["account_scopes"]
     assert body["stale_exit_policies"]
+
+
+async def _add_daily_schedule(client, strategy_id):
+    version = await client.post(f"{BASE}/{strategy_id}/versions", json={"source": "print('ready')\n"})
+    response = await client.put(f"{BASE}/{strategy_id}/schedule", json={
+        "version_id": version.json()["version_id"], "execution_mode": "paper", "job_kind": "finite",
+        "schedule_kind": "daily", "at_time": "10:00", "params": {},
+    })
+    assert response.status_code == 200, response.text
+
+
+@pytest.mark.asyncio
+async def test_overview_and_archive_lifecycle(session_factory, monkeypatch):
+    async with _client(session_factory, monkeypatch) as client:
+        strategy = await _create(client)
+        sid = strategy["strategy_id"]
+        await _add_daily_schedule(client, sid)
+        rows = (await client.get(f"{BASE}/overview")).json()["strategies"]
+        assert [(row["strategy_id"], row["tab"], row["type"]) for row in rows] == [(sid, "scheduled", "code")]
+        archived = await client.post(f"{BASE}/{sid}/archive")
+        assert archived.status_code == 200
+        assert archived.json()["archived_at"] and not archived.json()["schedule_enabled"]
+        assert (await client.post(f"{BASE}/{sid}/archive")).json() == archived.json()
+        rows = (await client.get(f"{BASE}/overview")).json()["strategies"]
+        assert rows[0]["tab"] == "archived"
+        resp = await client.post(f"{BASE}/{sid}/schedule/enabled", json={"enabled": True})
+        assert resp.status_code == 409 and resp.json()["detail"]["code"] == "STRATEGY_ARCHIVED"
+        resp = await client.patch(f"{BASE}/{sid}", json={"status": "active"})
+        assert resp.status_code == 409 and resp.json()["detail"]["code"] == "STRATEGY_ARCHIVED"
+        restored = await client.post(f"{BASE}/{sid}/unarchive")
+        assert restored.json() == {"strategy_id": sid, "archived_at": None, "schedule_enabled": False}
+        assert (await client.post(f"{BASE}/{sid}/schedule/enabled", json={"enabled": True})).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_bulk_actions_keep_independent_results(session_factory, monkeypatch):
+    from backend.strategies.attribution_models import StrategyPositionProjection
+
+    async with _client(session_factory, monkeypatch) as client:
+        sid = (await _create(client))["strategy_id"]
+        other = (await _create(client, name="Flat strategy"))["strategy_id"]
+        await _add_daily_schedule(client, sid)
+        with session_factory.begin() as db:
+            db.add(StrategyPositionProjection(
+                account_id="kite:paper", strategy_id=sid, execution_environment="paper",
+                identity_kind="raw", identity_key="test", product="CNC", instrument_token=1,
+                exchange="NSE", tradingsymbol="NIFTYBEES", net_quantity=1, projection_version=1,
+            ))
+        for action, enabled in [("pause", False), ("resume", True)]:
+            response = await client.post(f"{BASE}/bulk", json={"action": action, "strategy_ids": [sid, other]})
+            assert response.status_code == 200
+            success, missing = response.json()["results"]
+            assert success["ok"] and success["schedule_enabled"] is enabled
+            assert not missing["ok"] and missing["code"] == "SCHEDULE_NOT_FOUND"
+        response = await client.post(f"{BASE}/bulk", json={
+            "action": "archive", "strategy_ids": [sid, other, "foreign", other],
+        })
+        assert response.status_code == 200
+        assert [(r["ok"], r["code"]) for r in response.json()["results"]] == [
+            (False, "STRATEGY_HOLDS_POSITIONS"), (True, None), (False, "STRATEGY_NOT_FOUND"),
+        ]
+
+
+@pytest.mark.asyncio
+async def test_archive_refuses_a_queued_job(session_factory, monkeypatch):
+    async with _client(session_factory, monkeypatch) as client:
+        sid = (await _create(client))["strategy_id"]
+        version = await client.post(f"{BASE}/{sid}/versions", json={"source": "print('ready')\n"})
+        job = await client.post(f"{BASE}/{sid}/jobs", json={
+            "version_id": version.json()["version_id"], "idempotency_key": "queued-test",
+        })
+        assert job.status_code == 200, job.text
+        response = await client.post(f"{BASE}/{sid}/archive")
+        assert response.status_code == 409 and response.json()["detail"]["code"] == "STRATEGY_JOB_ACTIVE"
+
+
+@pytest.mark.asyncio
+async def test_edit_exits_audit_stale_digest_and_live_protection_reload(session_factory, monkeypatch):
+    from datetime import datetime, timezone
+    from unittest.mock import AsyncMock
+
+    from sqlalchemy import text
+
+    from backend.api.services import protection_runtime
+    from backend.options.execution.durable_store import DurableOptionRunStore
+    from backend.options.execution.models import OptionRunState
+    from backend.options.protection.evaluator import trailing_state_key
+    from backend.options.protection.ownership import OptionProtectionOwnerStore
+    from backend.options.strategy.ready_made import ExitsRequest, _whole_strategy_rules
+    from backend.strategies.attribution_models import StrategyPlanOptionRun
+
+    async with _client(session_factory, monkeypatch) as client:
+        sid = (await _create(client))["strategy_id"]
+        run_id, worker_id = "opt_run_test", "worker_test"
+        block = {"rules": _whole_strategy_rules(ExitsRequest(
+            max_loss_inr=100, trailing_pct={"activate_pct": 30, "giveback_pct": 15},
+        ), debit_spread=False)}
+        trail = trailing_state_key(block["rules"][0])
+        peak = {"generation": 1, "best": 22, "activated": False, "trail_by": 15, "stop_level": 7}
+        now = datetime.now(timezone.utc)
+        run = OptionRunState(
+            strategy_run_id=run_id, strategy_name="One-off", product="NRML", status="entered",
+            legs=[{"leg_id": "leg", "tradingsymbol": "NIFTYTEST", "instrument_token": 100,
+                   "transaction_type": "BUY", "quantity": 65, "lot_size": 65, "exchange": "NFO", "strike": 25500}],
+            trades=[{"leg_id": "leg", "transaction_type": "BUY", "quantity": 65, "price": 10}],
+            completed_legs=["leg"],
+            protection={"structure_id": "buy_call", "structure_digest": "structure", "underlying": "NIFTY",
+                        "expiry": "2026-12-22", "protection_policy": block},
+            metadata={"strategy_id": sid, "account_id": "kite:paper", "execution_environment": "paper",
+                      "protection_metrics": {"strategy_mtm": -40, "index_ltp": 25700, "premium_change_pct": -6},
+                      "protection_metric_observations": {
+                          "index_ltp": {"available": True, "observed_at": now.isoformat()},
+                      }},
+        )
+        with session_factory.begin() as db:
+            db.execute(text("ATTACH DATABASE ':memory:' AS public"))
+            db.execute(text("""
+                CREATE TABLE public.option_run_states (
+                    strategy_run_id TEXT PRIMARY KEY, strategy_name TEXT, product TEXT, status TEXT, legs TEXT,
+                    protection TEXT, metadata TEXT, orders TEXT, trades TEXT, completed_legs TEXT,
+                    failed_legs TEXT, pending_legs TEXT, updated_at TIMESTAMP
+                )
+            """))
+            db.execute(text("CREATE TABLE public.option_protection_owners AS SELECT * FROM main.option_protection_owners"))
+            db.execute(text("CREATE TABLE public.option_protection_owner_events AS SELECT * FROM main.option_protection_owner_events"))
+            db.execute(text("""
+                CREATE TABLE public.algo_worker_runs (strategy_run_id TEXT, runtime_state_json TEXT)
+            """))
+            db.add(StrategyPlanOptionRun(
+                plan_id="plan-test", option_run_id=run_id, worker_run_id=worker_id, strategy_id=sid,
+                account_id="kite:paper", execution_environment="paper", phase="entry",
+            ))
+            db.execute(text("""
+                INSERT INTO public.option_run_states
+                VALUES (:run_id, '', 'NRML', 'entered', '[]', '{}', '{"trailing_stops":{}}', '[]',
+                        '[]', '[]', '[]', '[]', CURRENT_TIMESTAMP)
+            """), {"run_id": run_id})
+        store = DurableOptionRunStore(session_factory=session_factory)
+        owners = OptionProtectionOwnerStore(session_factory=session_factory)
+        store.save_run(run)
+        store.update_trailing_stops(run_id, {trail: peak}, generation=1)
+        owners.claim(run, worker_id, run.protection)
+
+        url = f"{BASE}/{sid}/option-runs/{run_id}/exits"
+        first = (await client.get(url)).json()
+        assert first["exits"]["max_loss_inr"] == 100
+        assert next(rule for rule in first["rules"] if rule["rule"] == "trailing_stop")["best"] == 22
+
+        # Use a real store for the loop's rule reads and a stub only at the
+        # quote, runtime-persistence and order boundaries.
+        async def metrics(*args, **kwargs):
+            return {"strategy_mtm": -40, "index_ltp": 25700, "open_quantity": 65}, {}
+
+        monkeypatch.setattr(protection_runtime, "derive_live_option_protection_metrics", metrics)
+        fake_order = AsyncMock(return_value={"submitted": True, "complete": True})
+        runtime = protection_runtime.WorkerProtectionRuntime(
+            repo=object(), pnl_loader=AsyncMock(), exit_submitter=AsyncMock(), option_run_store=store,
+            owner_store=owners, structure_exit_submitter=fake_order,
+        )
+        monkeypatch.setattr(runtime, "_persist_state", AsyncMock(return_value={}))
+        # Reuse the live evaluator path without any real broker or quote I/O.
+        worker = {"strategy_run_id": worker_id, "account_scope": "kite:paper", "execution_mode": "dry_run"}
+
+        async def protection_pass():
+            return await runtime._evaluate_option_owner_run(worker, {}, {}, owners.read(run_id), now=now)
+
+        assert await protection_pass() is False
+        fake_order.assert_not_awaited()
+
+        invalid = await client.put(url, json={"evidence_digest": first["evidence_digest"], "exits": {
+            **first["exits"], "index_lower": 25701,
+        }})
+        assert invalid.status_code == 422 and invalid.json()["detail"]["code"] == "READY_MADE_EXIT_INVALID"
+
+        edited = await client.put(url, json={"evidence_digest": first["evidence_digest"], "exits": {
+            **first["exits"], "max_loss_inr": 30,
+        }})
+        assert edited.status_code == 200, edited.text
+        changed = edited.json()
+        assert changed["evidence_digest"] != first["evidence_digest"]
+        assert next(rule for rule in changed["rules"] if rule["rule"] == "max_loss_inr")["distance"] == -10
+        assert store.get_run(run_id).metadata["trailing_stops"][trail] == peak
+        audit = store.get_run(run_id).metadata["exit_policy_edit_history"][-1]
+        assert audit["actor"] == "app:admin" and audit["old"] == block
+        assert audit["new"]["exits"]["max_loss_inr"] == 30
+
+        stale = await client.put(url, json={"evidence_digest": first["evidence_digest"], "exits": first["exits"]})
+        assert stale.status_code == 409 and stale.json()["detail"]["code"] == "OPTION_EXITS_STALE"
+
+        edited_again = await client.put(url, json={"evidence_digest": changed["evidence_digest"], "exits": {
+            **changed["exits"], "trailing_pct": {"activate_pct": 35, "giveback_pct": 15},
+        }})
+        assert edited_again.status_code == 200
+        assert next(rule for rule in edited_again.json()["rules"] if rule["rule"] == "trailing_stop")["best"] is None
+        assert await protection_pass() is True
+        assert fake_order.await_args.args[1]["details"]["option_rule"]["threshold"] == -30
+
+        ranged = await client.put(url, json={"evidence_digest": edited_again.json()["evidence_digest"], "exits": {
+            **edited_again.json()["exits"], "index_lower": 25600, "index_upper": 25800,
+        }})
+        assert ranged.status_code == 200, ranged.text
+        rules = {rule["rule"]: rule for rule in ranged.json()["rules"]}
+        assert rules["index_lower_boundary"]["distance"] == 100
+        assert rules["index_lower_boundary"]["live_value"] == 25700
+        assert rules["index_upper_boundary"]["distance"] == 100
+        assert ranged.json()["exits"]["index_lower"] == 25600
+        assert ranged.json()["exits"]["index_upper"] == 25800
+
+        view = (await client.get(f"{BASE}/overview")).json()["strategies"][0]
+        assert view["state"] == "holding" and view["template_key"] == "nifty_buy_call"
+        assert view["option_run_id"] == run_id
+        assert view["holds_text"] == "Buy call, 1 lot"
+        assert view["holdings"][0]["quantity"] == 65
+        assert view["nearest_exit"]["rule"] == "max_loss_inr"
+        assert view["nearest_exit"]["distance"] == -10

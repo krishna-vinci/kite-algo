@@ -386,6 +386,21 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   - option runs, settlement, repair and rolls: `:1259-1693`
   - Owner actions are in `strategy_owner_actions.py` and option runs in `strategy_option_runs.py`.
   - The supervisor lifecycle is in `backend/api/routers/hosted_lifecycle.py`.
+  - `GET /api/strategies/overview` powers the Strategies list, detail header and dock. It reports
+    positions from the strategy book and option-run ledgers, exit distances from protection metrics,
+    and only actionable owner alerts (`backend/platform/strategy_overview.py`). The overview reads
+    gross strategy P&L through `backend/platform/strategy_pnl.py:get_strategy_pnl`.
+  - Archive and unarchive require a flat book and no active jobs or unresolved execution work.
+    Archiving disables the hosted definition and schedule in one transaction. Unarchive makes the
+    definition runnable and leaves the schedule off. Pause and resume use schedule enablement.
+    Existing position protection continues when a schedule is paused.
+  - The option exit editor saves the run policy and protection owner policy in one transaction.
+    The editor checks the read digest, validates the exits, and records the owner, timestamp and
+    old and new policy on the option run (`backend/options/protection/policy_edit.py`).
+  - Staged live option exits finalize an entered run when fresh broker positions and the run's
+    ledger both prove it flat. The stage receipt can refer to a fill reassigned to another run
+    (`backend/options/protection/staged_exit.py`).
+  - See [Strategies v2 API](plans/api/strategies-v2.md) for request and response examples.
 - **UI** (`frontend-next/features/strategies/components/*`):
   - A composer with a source textarea, readiness check, a schema field builder, capabilities and job kind.
   - A params form generated from the schema (`hosted-params-editor.tsx`).

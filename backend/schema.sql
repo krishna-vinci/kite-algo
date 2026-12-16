@@ -2295,6 +2295,7 @@ CREATE TABLE IF NOT EXISTS public.hosted_strategies (
     stale_exit_policy TEXT NOT NULL,
     authorization_mode TEXT NOT NULL DEFAULT 'approval_based',
     status TEXT NOT NULL DEFAULT 'active',
+    archived_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     CONSTRAINT uq_hosted_strategies_owner_name UNIQUE (owner_id, name),
@@ -2308,7 +2309,9 @@ CREATE TABLE IF NOT EXISTS public.hosted_strategies (
     CONSTRAINT ck_hosted_strategies_stale_policy CHECK (stale_exit_policy IN ('none', 'exit_on_worker_stale')),
     CONSTRAINT ck_hosted_strategies_authorization_mode
         CHECK (authorization_mode IN ('approval_based', 'autonomous')),
-    CONSTRAINT ck_hosted_strategies_status CHECK (status IN ('active', 'disabled'))
+    CONSTRAINT ck_hosted_strategies_status CHECK (status IN ('active', 'disabled')),
+    CONSTRAINT ck_hosted_strategies_archived_disabled
+        CHECK (archived_at IS NULL OR status = 'disabled')
 );
 CREATE INDEX IF NOT EXISTS idx_hosted_strategies_owner
     ON public.hosted_strategies (owner_id);

@@ -1321,6 +1321,19 @@ class StagedStructureExit:
         flat = no_working_orders and (not any(broker_net.values()) or (self.run_is_flat(run) and no_broker_shorts))
         return sendable, detail, caps, flat
 
+    def _broker_and_ledger_flat(self, run, positions):
+        legs = self.known_run_legs(run)
+        if not legs or any(self.outstanding_by_symbol(run)):
+            return False
+        for leg in legs:
+            row = positions.get(self._coordinate(leg, run.product))
+            if row is not None and (
+                row.quantity != 0
+                or leg.get("instrument_token") and row.instrument_token != leg["instrument_token"]
+            ):
+                return False
+        return True
+
     def _record_exit_observation(self, run, *, caps, flat_evidence):
         """Persist the close or sizing evidence under the run lock."""
         from backend.options.execution.lifecycle import mark_closed, mark_exiting, mark_exit_previewed
@@ -1469,6 +1482,26 @@ class StagedStructureExit:
             return {"submitted": False, "complete": False, "reason": refusal, "orders": []}
         if self._load_broker_positions is not None and run.status in ("exited", "settled"):
             return {"submitted": True, "complete": True, "reason": "run_flat", "orders": []}
+        # A repaired stage can retain its receipts after an audited fill moves
+        # to another run. Prove the close before ingestion can replay that fill.
+        if (
+            self._load_broker_positions is not None
+            and run.status == "entered"
+            and run.trades
+            and not any(self.own_open_by_leg(run).values())
+            and self.unresolved_stage(run) is None
+        ):
+            try:
+                positions = await self._load_broker_positions(account_id)
+                if self._broker_and_ledger_flat(run, positions):
+                    closed = self._record_exit_observation(run, caps=[], flat_evidence="broker_and_ledger_flat")
+                    return {
+                        "submitted": closed, "complete": closed, "orders": [],
+                        "option_run_id": str(run.strategy_run_id),
+                        "reason": "run_flat" if closed else "option_run_state_changed",
+                    }
+            except PositionsUnavailable:
+                pass
         # 1. Translate the fills ordinary ingestion already confirmed for OUR
         #    protection orders onto this run, so the proof below is real evidence.
         try:

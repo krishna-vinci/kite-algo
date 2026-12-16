@@ -350,9 +350,12 @@ def trade_results(fills: Iterable[daily_loss.FillFact], *, rounded=True) -> Dict
     }
 
 
-def strategy_fills(session_factory: Callable[[], Any], strategy: Any) -> List[daily_loss.FillFact]:
+def strategy_fills(
+    session_factory: Callable[[], Any], strategy: Any, *, environment: str | None = None,
+) -> List[daily_loss.FillFact]:
     """The fills the strategy's own book is built from, in its configured mode."""
-    account, environment = str(strategy.default_account_scope), str(strategy.default_execution_mode)
+    account = str(strategy.default_account_scope)
+    environment = environment or str(strategy.default_execution_mode)
     store = SqlAttributionStore(session_factory)
     with session_factory() as session:
         runs = store.bound_run_ids(

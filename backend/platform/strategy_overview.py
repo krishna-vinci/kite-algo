@@ -1,0 +1,493 @@
+"""Owner-facing Strategies rows shared by the list, detail header and dock."""
+
+from collections import defaultdict
+from datetime import date, datetime, timezone
+import json
+
+from sqlalchemy import bindparam, select, text
+
+from backend.options.execution.durable_store import DurableOptionRunStore
+from backend.options.protection.policy_edit import number, option_rule_views, rule_view
+from backend.options.protection.staged_exit import StagedStructureExit, known_run_legs, unresolved_stage_claim
+from backend.options.strategy.ready_made import READY_MADE_STRUCTURES
+from backend.platform.owner_views import _last_log_lines, _latest_per_strategy
+from backend.platform.reason_text import reason_text
+from backend.platform.strategy_pnl import StrategyPnlContext, get_strategy_pnl, mark, pnl_context
+from backend.strategies.attribution_models import (
+    OptionProtectionOwner, OrderRequestStep, StrategyPlan, StrategyPlanOptionRun,
+    StrategyPositionProjection, StrategyScheduleOccurrence,
+)
+from backend.strategies.market_session import IST
+from backend.strategies.models import HostedExecutionRequest, HostedStrategy, HostedStrategySchedule, StrategyJob
+from backend.strategies.risk_policy import worst_case_loss_inr
+
+_STATE_TEXT = {
+    "holding": "The strategy is holding open positions.",
+    "entering": "The strategy is entering the trade.",
+    "exiting": "The strategy is closing its positions.",
+    "waiting_approval": "This trade is waiting for your approval.",
+    "running": "The strategy is running.",
+    "scheduled": "The strategy is scheduled.",
+    "paused": "The schedule is paused.",
+    "done": "The strategy has finished.",
+    "error": "The strategy needs attention.",
+}
+_ACTION_TEXT = {
+    "APPROVAL_WAITING": _STATE_TEXT["waiting_approval"],
+    "EXIT_STUCK": "The exit has not finished. Check the remaining positions.",
+    "ORDER_OUTCOME_UNKNOWN": "The broker has not confirmed the outcome of an order.",
+    "POSITION_UNACCOUNTED": "The app cannot account for an open position.",
+    "FAILED_WITH_OPEN_POSITION": "The run failed while the strategy still holds positions.",
+}
+_TERMINAL = {"exited", "settled"}
+
+
+def linked_runs(db, factory, ids, *, lock=False):
+    store = DurableOptionRunStore(session_factory=factory)
+    grouped = defaultdict(list)
+    links = db.scalars(select(StrategyPlanOptionRun).where(
+        StrategyPlanOptionRun.strategy_id.in_(ids), StrategyPlanOptionRun.phase == "entry",
+    ).order_by(StrategyPlanOptionRun.created_at.desc(), StrategyPlanOptionRun.option_run_id)).all()
+    # Archive locks runs in stable order before deciding there is no exposure.
+    if lock:
+        links.sort(key=lambda row: row.option_run_id)
+    for link in links:
+        grouped[link.strategy_id].append((
+            link, store.get_run_in_session(db, link.option_run_id, for_update=lock),
+        ))
+    return grouped
+
+
+def _timestamp(value):
+    if not value:
+        return None
+    try:
+        value = datetime.fromisoformat(value) if isinstance(value, str) else value
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def _contract(leg, run):
+    return (leg.get("exchange"), leg.get("tradingsymbol"), leg.get("product") or run.product)
+
+
+def broker_flat_coordinates(db, accounts, now):
+    """Explicit flat coordinates from the account's recent broker reconciliation."""
+    flat = defaultdict(set)
+    if accounts and db.bind.dialect.name == "postgresql":
+        query = text("""
+            SELECT account_id, exchange, tradingsymbol, product, last_reconciled_at
+            FROM public.account_positions
+            WHERE account_id IN :accounts AND net_quantity = 0 AND last_reconciled_at IS NOT NULL
+        """).bindparams(bindparam("accounts", expanding=True))
+        for account, exchange, symbol, product, seen in db.execute(query, {"accounts": sorted(accounts)}):
+            if 0 <= (now - seen).total_seconds() <= 300:
+                flat[account].add((exchange, symbol, product))
+    return flat
+
+
+def covered_option_coordinates(runs, broker_flat):
+    covered = set()
+    for link, run in runs:
+        ledger = StagedStructureExit.own_open_by_leg(run)
+        for leg in known_run_legs(run):
+            coordinate = _contract(leg, run)
+            if ledger.get(str(leg.get("leg_id"))) != 0:
+                continue
+            if link.execution_environment != "live" or coordinate in broker_flat:
+                covered.add(coordinate)
+    return covered
+
+
+def _option_holdings(runs, ticks, broker_flat):
+    holdings, covered = [], covered_option_coordinates(runs, broker_flat)
+    for link, run in runs:
+        net = StagedStructureExit.own_open_by_leg(run)
+        legs = known_run_legs(run)
+        for leg in legs:
+            quantity = net.get(str(leg.get("leg_id")), 0)
+            if not quantity:
+                continue
+            coordinate = _contract(leg, run)
+            covered.add(coordinate)
+            prices = [
+                (number(fill.get("price") or fill.get("average_price")), abs(int(fill["quantity"])))
+                for fill in run.trades if fill.get("leg_id") == leg.get("leg_id")
+                and fill.get("transaction_type") == ("BUY" if quantity > 0 else "SELL")
+            ]
+            average = None
+            if prices and all(price is not None for price, _ in prices):
+                volume = sum(qty for _, qty in prices)
+                if volume:
+                    average = round(sum(price * qty for price, qty in prices) / volume, 4)
+            item = _holding(*coordinate, quantity, average, mark(ticks, leg.get("instrument_token")), link.option_run_id)
+            meta = leg.get("metadata") or {}
+            item.update(
+                strike=number(leg.get("strike") or meta.get("strike")),
+                option_type=leg.get("option_type") or meta.get("option_type"),
+                expiry=leg.get("expiry_key") or meta.get("expiry_key"),
+                lot_size=leg.get("lot_size"),
+            )
+            holdings.append(item)
+    return holdings, covered
+
+
+def _holding(exchange, symbol, product, quantity, average, price, run_id=None):
+    return {
+        "exchange": exchange, "symbol": symbol, "product": product, "quantity": quantity,
+        "average_price": average, "live_price": price, "run_id": run_id,
+        "pnl": round(quantity * (price - average), 2) if price is not None and average is not None else None,
+    }
+
+
+def _template(params, run, plan):
+    protection = (run.protection or {}) if run else {}
+    payload = (plan.payload or {}) if plan else {}
+    shape = params.get("structure") or protection.get("structure_id") or payload.get("structure_id")
+    if shape not in READY_MADE_STRUCTURES:
+        return None, None
+    underlying = params.get("underlying") or protection.get("underlying") or payload.get("underlying")
+    return shape, f"{str(underlying).lower()}_{shape}" if underlying else shape
+
+
+def _short_holdings(holdings, run, shape):
+    if not holdings:
+        return ""
+    if shape and run and all(item["run_id"] == run.strategy_run_id for item in holdings):
+        lots = []
+        strikes = []
+        for leg in run.legs:
+            meta = leg.get("metadata") or {}
+            strike = number(leg.get("strike") or meta.get("strike"))
+            if strike:
+                strikes.append(strike)
+            size = int(leg.get("lot_size") or 0)
+            held = next((item["quantity"] for item in holdings if item["symbol"] == leg.get("tradingsymbol")), 0)
+            if size and held:
+                lots.append(abs(held) // size)
+        name = shape.replace("_", " ").capitalize()
+        if len(strikes) > 1 and min(strikes) != max(strikes):
+            name += f" {min(strikes):g}–{max(strikes):g}"
+        if lots and min(lots) == max(lots) and len(lots) == len(run.legs):
+            return f"{name}, {lots[0]} {'lot' if lots[0] == 1 else 'lots'}"
+        return f"{name}, {len(holdings)} open legs"
+    preview = ", ".join(f"{abs(row['quantity'])} {row['symbol']}" for row in holdings[:2])
+    return preview if len(holdings) <= 2 else f"{preview} + {len(holdings) - 2} more"
+
+
+def _code_rule_views(runtime, holdings):
+    config = runtime.get("backend_protection") or {}
+    state = runtime.get("backend_protection_state") or {}
+    rules = []
+    for position in config.get("positions") or []:
+        symbol = position.get("tradingsymbol") or position.get("symbol")
+        held = next((row for row in holdings if row["symbol"] == symbol and row["product"] == position["product"]), None)
+        price, cost = (held or {}).get("live_price"), number(position.get("entry_price"))
+        pct = None
+        if price is not None and cost and held:
+            pct = 100 * (price - cost) / cost * (1 if held["quantity"] > 0 else -1)
+        token = position.get("instrument_token")
+        key = f"token:{token}:{position['product']}" if token else f"symbol:{symbol}:{position['product']}"
+        pstate = (state.get("position_states") or {}).get(key) or {}
+        best = number(pstate.get("best_pnl_pct"))
+        for field, label, op, multiplier in (
+            ("stoploss_pct", "Stop loss", "lte", -1), ("target_pct", "Profit target", "gte", 1),
+            ("trailing_stoploss_pct", "Trailing stop", "lte", -1),
+        ):
+            level = number(position.get(field))
+            if level is None or (field == "trailing_stoploss_pct" and best is None):
+                continue
+            threshold = level * multiplier if field != "trailing_stoploss_pct" else best - level
+            rules.append(rule_view(
+                dict(key=field, label=f"{symbol} {label.lower()}", metric="pnl_pct", threshold=threshold, operator=op),
+                {"pnl_pct": pct},
+            ))
+    basket = config.get("basket") or {}
+    for field, label, op, multiplier in (
+        ("stoploss_pct", "Basket stop loss", "lte", -1), ("target_pct", "Basket target", "gte", 1),
+    ):
+        level = number(basket.get(field))
+        if level is not None:
+            rules.append(rule_view(
+                dict(key=field, label=label, metric="pnl_pct", threshold=level * multiplier, operator=op),
+                {"pnl_pct": state.get("current_basket_pnl_pct")},
+            ))
+    return rules
+
+
+def _nearest(views):
+    # Compare fractional distance to each level across unlike units.
+    def rank(view):
+        level = number(view["level"])
+        if level is None:
+            level = int(view["level"][:2]) * 60 + int(view["level"][3:])
+        distance = view["distance"]
+        return (distance > 0, view["armed"] is False, distance / max(abs(level), 1))
+    return min((view for view in views if view and view["distance"] is not None), key=rank, default=None)
+
+
+def _next_text(params, run, schedule, next_run, one_off):
+    if one_off:
+        expiry = ((run.protection or {}).get("expiry") if run else None) or params.get("expiry")
+        try:
+            parsed = date.fromisoformat(str(expiry))
+        except ValueError:
+            return None
+        return f"Managed until {parsed.day} {parsed:%b} expiry. Closes by its rules."
+    if schedule is not None and schedule.enabled and schedule.manual_paused_at is None:
+        following = next_run(schedule)
+        if following is not None:
+            local = following.astimezone(IST)
+            return f"Next run {local.day} {local:%b} at {local:%H:%M} IST."
+    return None
+
+
+def _close_text(runtime, run, pnl):
+    triggered = str((runtime.get("backend_protection_state") or {}).get("triggered_rule") or "")
+    if run is not None:
+        triggered = str(run.metadata.get("paper_protection_exit") or triggered)
+    label = "Closed"
+    for words, name in (
+        (("max_loss",), "max loss cap"), (("trailing",), "trailing stop"),
+        (("time_exit",), "time exit"), (("index_lower", "index_upper"), "range break"),
+        (("target",), "target"), (("stop",), "stop loss"), (("owner",), "owner exit"),
+    ):
+        if any(word in triggered for word in words):
+            label = f"Closed by {name}"
+            break
+    if pnl["total"] is not None:
+        value = pnl["total"]
+        label += f", {'−' if value < 0 else '+'}₹{abs(value):,.2f}".rstrip("0").rstrip(".")
+    return label
+
+
+def _status(strategy, schedule, option_status, holdings, job_active, pending, action, failed, one_off, finished):
+    if strategy.archived_at is not None:
+        return "archived", "done"
+    if pending:
+        return "active", "waiting_approval"
+    if option_status in {"exiting", "partial_exit", "exit_previewed"}:
+        return "active", "exiting"
+    if option_status in {"entering", "partial_entry", "adjusting"}:
+        return "active", "entering"
+    if action:
+        return "active", "error"
+    if holdings:
+        return "active", "holding"
+    if job_active:
+        return "active", "running"
+    if one_off and (finished or failed):
+        return "done", "done"
+    if strategy.status != "active" or (
+        schedule is not None and (not schedule.enabled or schedule.manual_paused_at is not None)
+    ):
+        return "paused", "paused"
+    if schedule is not None:
+        return "scheduled", "scheduled"
+    return "done", "done"
+
+
+def _runtimes(db, ids):
+    if not ids:
+        return {}
+    query = text(
+        "SELECT strategy_run_id, runtime_state_json FROM public.algo_worker_runs WHERE strategy_run_id IN :ids"
+    ).bindparams(bindparam("ids", expanding=True))
+    return {
+        row_id: json.loads(state) if isinstance(state, str) else state or {}
+        for row_id, state in db.execute(query, {"ids": sorted(ids)})
+    }
+
+
+def overview(session_factory, owner, *, next_run, ticks, now):
+    with session_factory() as db:
+        strategies = db.scalars(select(HostedStrategy).where(
+            HostedStrategy.owner_id == owner,
+        ).order_by(HostedStrategy.created_at.desc(), HostedStrategy.id)).all()
+        ids = [row.id for row in strategies]
+        if not ids:
+            return {"strategies": []}
+        schedules = {row.strategy_id: row for row in db.scalars(select(HostedStrategySchedule).where(
+            HostedStrategySchedule.strategy_id.in_(ids),
+        ))}
+        latest_job = _latest_per_strategy(db, StrategyJob, StrategyJob.created_at, ids)
+        latest_request = _latest_per_strategy(db, HostedExecutionRequest, HostedExecutionRequest.created_at, ids)
+        occurrences = _latest_per_strategy(db, StrategyScheduleOccurrence, StrategyScheduleOccurrence.due_at, ids)
+        logs = _last_log_lines(db, (job.id for job in latest_job.values()))
+        requests = db.scalars(select(HostedExecutionRequest).where(
+            HostedExecutionRequest.strategy_id.in_(ids),
+            HostedExecutionRequest.status.in_(("awaiting_approval", "dispatch_unresolved")),
+        ).order_by(HostedExecutionRequest.created_at, HostedExecutionRequest.request_id)).all()
+        requests_by_strategy = {}
+        unknown = {(row.strategy_id, row.execution_environment) for row in requests if row.status == "dispatch_unresolved"}
+        for row in requests:
+            if row.status == "awaiting_approval":
+                requests_by_strategy.setdefault((row.strategy_id, row.execution_environment), row)
+        unknown.update(db.execute(select(OrderRequestStep.strategy_id, OrderRequestStep.execution_environment).where(
+            OrderRequestStep.strategy_id.in_(ids), OrderRequestStep.state == "uncertain",
+        )).all())
+        active = set(db.scalars(select(StrategyJob.strategy_id).where(
+            StrategyJob.strategy_id.in_(ids), StrategyJob.status.in_(("queued", "starting", "running", "fencing")),
+        )))
+        books = defaultdict(list)
+        for row in db.scalars(select(StrategyPositionProjection).where(
+            StrategyPositionProjection.strategy_id.in_(ids), StrategyPositionProjection.net_quantity != 0,
+        )):
+            books[(row.strategy_id, row.execution_environment)].append(row)
+        runs = linked_runs(db, session_factory, ids)
+        owner_rows = {row.option_run_id: row for row in db.scalars(select(OptionProtectionOwner).where(
+            OptionProtectionOwner.strategy_id.in_(ids),
+        ))}
+        runtime_ids = {row.run_id for row in latest_job.values() if row.run_id}
+        runtime_ids.update(row.owner_run_id for row in owner_rows.values() if row.owner_run_id)
+        runtime_ids.update(
+            record["worker_run_id"] for options in runs.values() for _, run in options
+            for record in run.orders if record.get("worker_run_id")
+        )
+        runtimes = _runtimes(db, runtime_ids)
+        plans = {row.plan_id: row for row in db.scalars(select(StrategyPlan).where(StrategyPlan.plan_id.in_({
+            row.plan_id for row in [*latest_request.values(), *requests_by_strategy.values()]
+        })))}
+        broker_flat = broker_flat_coordinates(db, {row.default_account_scope for row in strategies}, now) if runs else {}
+
+
+    token = pnl_context.set(StrategyPnlContext(session_factory, ticks, now))
+    try:
+        return {"strategies": [
+            _view(strategy, schedules, latest_job, latest_request, occurrences, logs, requests_by_strategy, unknown,
+                  active, books, runs, owner_rows, runtimes, plans, broker_flat, next_run, ticks, now)
+            for strategy in strategies
+        ]}
+    finally:
+        pnl_context.reset(token)
+
+
+def _view(strategy, schedules, jobs, requests, occurrences, logs, approvals, unknown, active, books,
+          runs, owner_rows, runtimes, plans, broker_flat, next_run, ticks, now):
+    sid, mode = strategy.id, strategy.default_execution_mode
+    key = sid, mode
+    schedule, job, request, occurrence = schedules.get(sid), jobs.get(sid), requests.get(sid), occurrences.get(sid)
+    pnl = get_strategy_pnl(sid, mode)
+    averages = pnl_context.get().averages.get(key, {})
+    selected = [(link, run) for link, run in runs.get(sid, []) if link.execution_environment == mode]
+    holdings, covered = _option_holdings(selected, ticks, broker_flat.get(strategy.default_account_scope, set()))
+    book = [row for row in books[key] if (row.exchange, row.tradingsymbol, row.product) not in covered]
+    for row in book:
+        holdings.append(_holding(
+            row.exchange, row.tradingsymbol, row.product, int(row.net_quantity),
+            averages.get((row.instrument_token, row.product)), mark(ticks, row.instrument_token),
+        ))
+    open_ids = {row["run_id"] for row in holdings}
+    run = next((run for link, run in selected if link.option_run_id in open_ids or run.status in {
+        "entering", "adjusting", "partial_entry", "exiting", "partial_exit",
+    }), selected[0][1] if selected else None)
+    pending_row = approvals.get(key)
+    plan_request = pending_row or request
+    plan = plans.get(plan_request.plan_id) if plan_request else None
+    params = {**(job.params_snapshot or {} if job else {}), **(schedule.params_snapshot or {} if schedule else {})}
+    shape, template_key = _template(params, run, plan)
+    one_off = bool(shape and params.get("legs"))
+    approval = None
+    if pending_row:
+        resolved = (plan.resolved_plan or {}) if plan else {}
+        legs = resolved.get("legs") or []
+        maximum_loss = worst_case_loss_inr(legs) if shape and legs else None
+        description = [
+            f"{str(leg.get('side') or '').capitalize()} {leg['quantity']} {float(leg['strike']):g} {leg['option_type']}"
+            for leg in legs if leg.get("strike") and leg.get("side") and leg.get("option_type") and leg.get("quantity")
+        ]
+        approval = {
+            "request_id": pending_row.request_id,
+            "summary": ", ".join(description) or strategy.name,
+            "max_loss_inr": round(maximum_loss, 2) if maximum_loss is not None else None,
+        }
+    stage = unresolved_stage_claim(run.orders) if run and run.status not in _TERMINAL else None
+    owner_row = owner_rows.get(run.strategy_run_id) if run else None
+    stage_worker = next((
+        record["worker_run_id"] for record in reversed(run.orders) if record.get("worker_run_id")
+    ), None) if run else None
+    runtime_id = (owner_row.owner_run_id if owner_row else None) or stage_worker or (job.run_id if job else None)
+    runtime = runtimes.get(runtime_id, {})
+    raw = (request.refusal_code if request else None) or (job.last_error if job else None)
+    last_line = logs.get(job.id) if job else None
+    working_exit = runtime.get("backend_protection_state") or {}
+    working_reason = working_exit.get("exit_submission_status")
+    if not raw and working_reason in {"stage_fills_pending", "stage_send_unknown", "staged_exit_failed"}:
+        raw = working_reason
+    failed = bool(
+        job and job.status in {"failed", "hung", "recovery_required"}
+        or request and request.status == "refused"
+        or run and run.status in {"cleanup_required", "partial_entry"}
+    )
+    exiting = bool(run and run.status not in _TERMINAL and (
+        run.status in {"exit_previewed", "exiting", "partial_exit"}
+        or owner_row and owner_row.state == "active" and owner_row.action_state != "none"
+        or working_exit.get("exit_claim_id") or working_exit.get("triggered_rule")
+    ))
+    since = _timestamp((stage or {}).get("recorded_at") or working_exit.get("exit_claimed_at"))
+    if since is None and owner_row:
+        since = _timestamp(owner_row.updated_at)
+    code = None
+    if pending_row:
+        code = "APPROVAL_WAITING"
+    elif key in unknown or stage and stage.get("state") == "unknown":
+        code = "ORDER_OUTCOME_UNKNOWN"
+    elif exiting and holdings and since and (now - since).total_seconds() >= 30:
+        code = "EXIT_STUCK"
+    elif any(row.unresolved_reason or row.identity_kind == "raw" for row in book) or (
+        holdings and (raw == "BROKER_POSITION_ABSENT" or run and run.status in _TERMINAL)
+    ):
+        code = "POSITION_UNACCOUNTED"
+    elif holdings and failed:
+        code = "FAILED_WITH_OPEN_POSITION"
+
+    status = run.status if run else None
+    if exiting:
+        status = "exiting"
+    finished = bool(run and (
+        run.status in _TERMINAL or run.trades and not holdings and status not in {"entering", "adjusting", "exiting"}
+    ))
+    tab, state = _status(strategy, schedule, status, holdings, sid in active, approval, code, failed, one_off, finished)
+    if strategy.archived_at is not None:
+        code = None
+    if raw:
+        last_event = reason_text(raw)
+    elif finished:
+        last_event = "The option trade is closed."
+    elif run and status == "entered":
+        last_event = reason_text("is entered. All legs are filled")
+    elif occurrence and occurrence.status == "skipped":
+        last_event = reason_text(occurrence.skip_reason, fallback="The scheduled run was skipped.")
+    elif last_line:
+        last_event = reason_text(last_line, fallback="The strategy evaluated its rules.")
+    else:
+        last_event = None
+    triggers = []
+    if holdings:
+        triggers = [view for link, option in selected if link.option_run_id in open_ids
+                    for view in option_rule_views(option, now)]
+        triggers.extend(_code_rule_views(runtime, holdings))
+    schedule_enabled = bool(schedule.enabled and schedule.manual_paused_at is None) if schedule is not None else None
+    return {
+        "strategy_id": sid, "name": strategy.name, "type": "options_trade" if shape else "code",
+        "template_key": template_key, "mode": mode, "tab": tab, "state": state,
+        "state_text": "The strategy is archived." if tab == "archived" else (
+            "The strategy is holding open positions and its schedule is paused."
+            if state == "holding" and schedule_enabled is False else _STATE_TEXT[state]
+        ),
+        "needs_action": {"code": code, "text": _ACTION_TEXT[code]} if code else None,
+        "holds_text": _short_holdings(holdings, run, shape), "holdings": holdings, "pnl": pnl,
+        "nearest_exit": _nearest(triggers),
+        "next_run_text": _next_text(params, run, schedule, next_run, one_off),
+        "outcome_text": (
+            _close_text(runtime, run, pnl) if finished else (
+                reason_text(raw, fallback="The run ended without an open position.") if raw else "Finished."
+            )
+        ) if tab in {"done", "archived"} else None,
+        "last_event_text": last_event, "raw_error": raw, "pending_approval": approval,
+        "schedule_enabled": schedule_enabled,
+        "archived_at": _timestamp(strategy.archived_at), "option_run_id": run.strategy_run_id if run else None,
+        "has_active_job": sid in active,
+        "option_spot": number((run.metadata.get("protection_metrics") or {}).get("index_ltp")) if run else None,
+    }

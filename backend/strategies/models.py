@@ -64,6 +64,7 @@ class HostedStrategy(Base):
     progress_deadline_s = Column(Integer, nullable=False)
     stale_exit_policy = Column(Text, nullable=False)
     status = Column(Text, nullable=False, default="active")
+    archived_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
@@ -95,6 +96,9 @@ class HostedStrategy(Base):
             name="ck_hosted_strategies_stale_policy",
         ),
         CheckConstraint("status IN ('active', 'disabled')", name="ck_hosted_strategies_status"),
+        CheckConstraint(
+            "archived_at IS NULL OR status = 'disabled'", name="ck_hosted_strategies_archived_disabled"
+        ),
         Index("idx_hosted_strategies_owner", "owner_id"),
     )
 

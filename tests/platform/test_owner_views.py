@@ -230,3 +230,111 @@ def test_overview_reports_one_row_per_strategy(session_factory, monkeypatch):
     view = owner_views.strategies_overview(OWNER, session_factory=session_factory, next_run=lambda _s: None)
     live = next(row for row in view["strategies"] if row["strategy_id"] == "hs_1")
     assert (live["fills"], live["realized_pnl"], live["holding"][0]["average_price"]) == (2, None, None)
+
+
+def test_v2_pnl_uses_average_cost_and_last_close_for_a_carried_book(session_factory, monkeypatch):
+    from backend.platform import strategy_pnl
+
+    with session_factory.begin() as session:
+        _strategy(session)
+        _book(session, 1)
+    # Two bought yesterday at 100. One sold today at 112 and one remains at 115.
+    monkeypatch.setattr(
+        strategy_pnl, "strategy_fills",
+        lambda *_args, **_kwargs: [_fill(2, 100, -1440), _fill(-1, 112, 1)],
+    )
+    context = strategy_pnl.StrategyPnlContext(
+        session_factory, {BEES: {"last_price": 115, "ohlc": {"close": 110}}}, NOW,
+    )
+    token = strategy_pnl.pnl_context.set(context)
+    try:
+        assert strategy_pnl.get_strategy_pnl("hs_1", "live") == {
+            "today": 7, "total": 27, "realized": 12, "unrealized": 15, "as_of": NOW,
+        }
+    finally:
+        strategy_pnl.pnl_context.reset(token)
+
+
+def test_v2_option_overview_does_not_report_flat_run_legs():
+    from types import SimpleNamespace
+
+    from backend.options.execution.models import OptionRunState
+    from backend.platform.strategy_overview import _next_text, _option_holdings
+
+    coordinate = ("NFO", "NIFTY_TEST", "NRML")
+    run = OptionRunState(
+        strategy_run_id="opt_run_test", product="NRML", status="entered",
+        protection={"expiry": "2026-12-22"},
+        legs=[{"leg_id": "hedge", "exchange": "NFO", "tradingsymbol": "NIFTY_TEST", "quantity": 65}],
+        completed_legs=["hedge"],
+        trades=[
+            {"leg_id": "hedge", "transaction_type": "BUY", "quantity": 65},
+            {"leg_id": "hedge", "transaction_type": "SELL", "quantity": 65},
+        ],
+    )
+    link = SimpleNamespace(option_run_id=run.strategy_run_id, execution_environment="live")
+    holdings, covered = _option_holdings([(link, run)], {}, {coordinate})
+    assert holdings == [] and covered == {coordinate}
+    assert _next_text({}, run, None, lambda _: None, True) == "Managed until 22 Dec expiry. Closes by its rules."
+
+
+def test_v2_overview_marks_only_a_failure_with_an_open_position(session_factory, monkeypatch):
+    from backend.platform import strategy_overview, strategy_pnl
+
+    with session_factory.begin() as session:
+        _strategy(session, "hs_hold", "Holding", "live")
+        _strategy(session, "hs_flat", "Flat", "live")
+        _book(session, 1, strategy_id="hs_hold")
+        for strategy_id in ("hs_hold", "hs_flat"):
+            session.add(
+                StrategyJob(
+                    id=f"job-{strategy_id}", strategy_id=strategy_id, version_id="v", owner_id=OWNER,
+                    account_scope=ACCOUNT, job_kind="finite", execution_mode="live", status="failed",
+                    attempt=1, occurrence_key=f"manual:{strategy_id}:1", max_duration_s=900,
+                    progress_deadline_s=300, last_error="HOSTED_ATTEMPT_STOPPED",
+                    created_at=NOW, updated_at=NOW,
+                )
+            )
+    monkeypatch.setattr(
+        strategy_pnl, "strategy_fills",
+        lambda _factory, strategy, environment=None: [_fill(1, 100, 1)] if strategy.id == "hs_hold" else [],
+    )
+    rows = {
+        row["strategy_id"]: row
+        for row in strategy_overview.overview(
+            session_factory, OWNER, next_run=lambda _s: None,
+            ticks={BEES: {"last_price": 110, "ohlc": {"close": 105}}}, now=NOW,
+        )["strategies"]
+    }
+
+    holding = rows["hs_hold"]
+    assert (holding["type"], holding["template_key"]) == ("code", None)
+    assert (holding["tab"], holding["state"]) == ("active", "error")
+    assert holding["needs_action"] == {
+        "code": "FAILED_WITH_OPEN_POSITION",
+        "text": "The run failed while the strategy still holds positions.",
+    }
+    assert holding["holds_text"] == "1 NIFTYBEES"
+    assert (holding["pnl"]["today"], holding["pnl"]["total"]) == (10.0, 10.0)
+    assert holding["last_event_text"] == "The strategy run stopped before it could finish."
+    assert holding["raw_error"] == "HOSTED_ATTEMPT_STOPPED"
+
+    flat = rows["hs_flat"]
+    assert (flat["tab"], flat["state"]) == ("done", "done")
+    assert flat["needs_action"] is None
+    assert flat["holds_text"] == "" and flat["holdings"] == []
+    assert flat["outcome_text"] == "The strategy run stopped before it could finish."
+
+
+def test_v2_done_outcome_text_names_the_trigger_and_rounded_rupee_result():
+    from types import SimpleNamespace
+
+    from backend.platform.strategy_overview import _close_text
+
+    run = SimpleNamespace(metadata={"paper_protection_exit": "trailing_stop"})
+    assert _close_text({}, run, {"total": 578.0}) == "Closed by trailing stop, +₹578"
+    assert _close_text({}, run, {"total": -185.0}) == "Closed by trailing stop, −₹185"
+    assert _close_text(
+        {"backend_protection_state": {"triggered_rule": "option:index_lower_boundary"}},
+        None, {"total": 100.0},
+    ) == "Closed by range break, +₹100"
