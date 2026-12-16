@@ -152,10 +152,10 @@ def interrupted_entry_candidates(session, *, now):
     """), {"expired_before": now - timedelta(seconds=30), "terminal_states": list(STEP_TERMINAL)}).mappings().all()
 
 
-def claim_entry_exit(session_factory, store, observed, *, reason, now=None):
+def claim_entry_exit(session_factory, store, observed, *, reason, now=None, on_claim=None):
     """Fence entries before closing. A releaser that already won keeps its claim."""
     return _fence_entry(session_factory, store, observed.strategy_run_id,
-                        reason=reason, observed=observed, now=now)
+                        reason=reason, observed=observed, now=now, on_claim=on_claim)
 
 
 def request_entry_exit(session_factory, store, option_run_id, *, reason):
@@ -163,7 +163,7 @@ def request_entry_exit(session_factory, store, option_run_id, *, reason):
     return _fence_entry(session_factory, store, option_run_id, reason=reason)
 
 
-def _fence_entry(session_factory, store, option_run_id, *, reason, observed=None, now=None):
+def _fence_entry(session_factory, store, option_run_id, *, reason, observed=None, now=None, on_claim=None):
     sequence = LivePlanSequence(session_factory=session_factory)
     with session_factory() as session:
         binding = session.scalar(select(StrategyPlanOptionRun).where(
@@ -211,10 +211,12 @@ def _fence_entry(session_factory, store, option_run_id, *, reason, observed=None
             next_run = replace(next_run, metadata={**run.metadata, EXIT_MARKER: marker})
             if not store.save_run_if_status(next_run, allowed_from=(run.status,), db=session):
                 return None
+            if on_claim is not None:
+                on_claim(session, next_run)
         session.commit()
-    if ready and cancelled:
+    if ready and (cancelled or marker["reason"] == OWNER_EXIT):
         sequence.settle_parent_if_complete(plan_id=marker["plan_id"], actor_id="option-entry-exit")
-    return next_run if ready else None
+    return next_run if ready or on_claim is not None else None
 
 
 def fence_live_entries_for_kill_switch(session_factory):

@@ -6,6 +6,7 @@ from dataclasses import replace
 
 from sqlalchemy import text
 
+from backend.options.execution.durable_store import OWNER_EXIT_ACTION, owner_exit_stage_refusal
 from backend.options.execution.lifecycle import mark_closed, mark_exit_previewed, mark_exiting
 
 from .staged_exit import STAGE_SUBMITTED, STAGE_UNKNOWN, StagedStructureExit
@@ -51,13 +52,20 @@ class PaperProtectionExit(StagedStructureExit):
             return {"submitted": False, "complete": False, **detail}
         if run.metadata.get("execution_environment") != "paper":
             return {"submitted": False, "complete": False, "reason": "option_run_mode_mismatch"}
+        refusal = owner_exit_stage_refusal(run, None)
+        if refusal:
+            return {"submitted": False, "complete": False, "reason": refusal}
         status = run.status
+        if status in ("exited", "settled"):
+            return {"submitted": True, "complete": True, "reason": "run_flat", "orders": []}
         if status in {"entered", "cleanup_required"}:
             owned = mark_exiting(mark_exit_previewed(run))
             owned.metadata["paper_protection_exit"] = trigger.get("triggered_rule") or "protection"
             if not await asyncio.to_thread(self._runs().save_run_if_status, owned, allowed_from=(status,)):
                 return {"submitted": False, "complete": False, "reason": "option_run_state_changed"}
-        elif status != "exiting" or not run.metadata.get("paper_protection_exit"):
+        elif status != "exiting" or not (
+            run.metadata.get("paper_protection_exit") or run.metadata.get(OWNER_EXIT_ACTION)
+        ):
             return {"submitted": False, "complete": False, "reason": "option_run_not_available_for_protection"}
 
         result = await super().submit(

@@ -595,6 +595,7 @@ def _strategies_session_factory(app: FastAPI):
 
 def start_reduction_recovery(app: FastAPI):
     from backend.app.database import SessionLocal
+    from backend.api.services.option_run_repair import OwnerExitRecovery
     from backend.api.routers.worker_shared import _load_live_kite_for_account
     from backend.broker_api.orders.service import OrdersService
     from backend.execution.reduction.executor import ReductionExecutor
@@ -610,10 +611,13 @@ def start_reduction_recovery(app: FastAPI):
     )
     app.state.reduction_executor = executor
     app.state.account_close_service = AccountCloseService(executor)
+    request = SimpleNamespace(app=app)
+    app.state.owner_exit_recovery = OwnerExitRecovery(request, _strategies_session_factory(app))
     app.state.reduction_metadata_task = asyncio.create_task(executor.warm_metadata(), name="reduction-metadata")
     app.state.reduction_recovery_task = asyncio.create_task(
         recovery_loop(executor, app.state.account_close_service,
-                      _kill_switch_service(SimpleNamespace(app=app), SessionLocal)), name="reduction-recovery",
+                      _kill_switch_service(request, SessionLocal),
+                      owner_exit=app.state.owner_exit_recovery), name="reduction-recovery",
     )
 
 

@@ -457,6 +457,7 @@ async def recover_interrupted_option_entries(request, session_factory, *, now, n
         finish_entry_exit, interrupted_entry_candidates, record_entry_exit_notification,
         request_entry_exit,
     )
+    from backend.options.execution.durable_store import OWNER_EXIT_ACTION
     from backend.options.execution.repair import STATE_RESIDUAL
     from backend.options.protection.staged_exit import StagedStructureExit
     from backend.strategies.live_sequence import LivePlanSequence
@@ -475,6 +476,8 @@ async def recover_interrupted_option_entries(request, session_factory, *, now, n
         option_run_id = row["strategy_run_id"]
         try:
             run = await asyncio.to_thread(store.get_run, option_run_id)
+            if run.metadata.get(OWNER_EXIT_ACTION):
+                continue
             if run.status in ENTRY_STATUSES:
                 if row["terminal"] and not any(StagedStructureExit.own_open_by_leg(run).values()):
                     run = await asyncio.to_thread(

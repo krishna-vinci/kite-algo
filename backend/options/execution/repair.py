@@ -28,6 +28,7 @@ import json
 from dataclasses import replace
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
+from .durable_store import OWNER_EXIT_ACTION
 from .lifecycle import mark_cleanup_required, mark_closed, mark_exit_previewed, mark_exiting, transition_to
 from .models import OptionRunState, OptionRunStatus
 from .plan_binding import PLAN_EXECUTION_FINISHED, PLAN_EXECUTION_UNKNOWN
@@ -190,6 +191,7 @@ def assess_option_run_repair(
     """
     option_run_id = str(getattr(run, "strategy_run_id", "") or "")
     status = str(getattr(run, "status", "") or "").strip().lower()
+    action = (run.metadata.get(OWNER_EXIT_ACTION) or {}) if owner_exit else {}
     # The run's own legs INCLUDING the generations a roll released and recorded
     # in its metadata (``StagedStructureExit.known_run_legs``). After a roll the
     # held legs are the new generation, but the OLD generation's confirmed fills
@@ -225,6 +227,10 @@ def assess_option_run_repair(
         outstanding_sell = _sorted_quantities(sell)
         shorts_proven_closed, _proven = staged_exit.short_closure_state(run)
         is_flat = bool(staged_exit.run_is_flat(run))
+        if owner_exit and run.metadata.get("execution_environment") == "live":
+            shorts_proven_closed = shorts_proven_closed and not staged_exit.owner_terminal_pending(run, side="BUY")
+            if is_flat and unresolved is None and staged_exit.owner_terminal_pending(run):
+                reasons.append(REASON_PROTECTIVE_STAGE_UNRESOLVED)
     except Exception as exc:  # noqa: BLE001 - an unreadable book is never "flat"
         unreadable.append({"stage": "own_fills", "error": type(exc).__name__})
 
@@ -270,6 +276,8 @@ def assess_option_run_repair(
                 unreadable.append({"stage": "plan_exit", "error": type(exc).__name__})
             else:
                 close_plan = [dict(order or {}) for order in (orders or [])]
+                if owner_exit and not shorts_proven_closed:
+                    close_plan = [order for order in close_plan if order["transaction_type"] != "SELL"]
                 close_detail = dict(detail or {})
                 if not close_plan and not owner_exit:
                     # Open legs but no permitted bounded action: the platform will
@@ -373,6 +381,7 @@ def assess_option_run_repair(
             }
         ),
         "close_plan": close_plan,
+        **({"action_id": action["action_id"]} if action else {}),
     }
     return {
         "option_run_id": option_run_id,
@@ -384,6 +393,7 @@ def assess_option_run_repair(
         "evidence": evidence,
         "close_plan": close_plan,
         "detail": close_detail,
+        "owner_exit_action": action,
         "withheld_hedges": (
             withheld_hedges
             if withheld_hedges

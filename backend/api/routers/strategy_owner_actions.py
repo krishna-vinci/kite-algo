@@ -533,11 +533,8 @@ async def exit_option_run(
 ):
     """Owner-authorized discretionary exit of ONE option run.
 
-    The server alone decides what the run holds, and the run's own transition is
-    the ownership token: exactly one caller takes ``entered`` / ``exiting`` and
-    submits ONE stage of the derived close plan. Nothing is submitted when a gate
-    refuses, and the run is never marked ``exited`` merely because a broker
-    accepted a stage - completion is the run's own fills proving it flat.
+    The server claims one action for the whole run. It advances through the
+    short close and hedge release as each stage's fills are confirmed.
     """
     enforce_same_origin(request)
     try:
@@ -568,6 +565,8 @@ async def exit_option_run(
         ],
         refusal=payload_out.get("refusal"),
         audit_id=payload_out.get("audit_id"),
+        message=payload_out.get("message"),
+        needs_action=payload_out.get("needs_action"),
         submission=dict(payload_out.get("submission") or {}),
     )
 

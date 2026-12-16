@@ -13,7 +13,7 @@ cannot read its evidence refuses by name.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -168,6 +168,9 @@ class OptionRunExitResponse(BaseModel):
     #: The run's own durable status (``entered``, ``exiting``, ...).
     status: str
     state: str
+    stage: Literal["closing shorts", "selling hedges", "done"]
+    action_id: Optional[str] = None
+    needs_action: Optional[str] = None
     reason_code: Optional[str] = None
     reasons: List[str] = Field(default_factory=list)
     #: The adjust takeover rule's word for a run an adjust owns; ``finished``
@@ -224,7 +227,7 @@ class OptionRunExitItemResponse(BaseModel):
 class OptionRunExitActionResponse(BaseModel):
     """``POST .../option-runs/{option_run_id}/exit`` (§5).
 
-    ``status`` is ``accepted`` for one submitted stage, ``complete`` when the
+    ``status`` is ``accepted`` while the server advances the exit, ``complete`` when the
     run's own fills are flat (and the run is ``exited``), and ``blocked`` when a
     stage could not be submitted - ``refusal`` then names why, and the run is
     left in the durable state the refusal describes.
@@ -241,6 +244,8 @@ class OptionRunExitActionResponse(BaseModel):
     items: List[OptionRunExitItemResponse] = Field(default_factory=list)
     refusal: Optional[str] = None
     audit_id: Optional[str] = None
+    message: Optional[str] = None
+    needs_action: Optional[str] = None
     submission: Dict[str, Any] = Field(default_factory=dict)
 
 

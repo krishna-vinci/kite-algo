@@ -30,7 +30,11 @@ closure admits the hedge release) needs the ordinary fill reads, so it lives in
 
 from __future__ import annotations
 
+import asyncio
 import os
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -146,6 +150,17 @@ def session_factory():
                 product TEXT,
                 fill_timestamp TEXT DEFAULT CURRENT_TIMESTAMP,
                 PRIMARY KEY (account_id, order_id, trade_id)
+            )
+            """
+        )
+        cursor.execute(
+            """
+            CREATE TABLE public.order_state_projection (
+                account_id TEXT NOT NULL,
+                order_id TEXT NOT NULL,
+                latest_status TEXT NOT NULL,
+                terminal BOOLEAN NOT NULL,
+                PRIMARY KEY (account_id, order_id)
             )
             """
         )
@@ -997,3 +1012,276 @@ async def test_a_foreign_strategy_is_never_reachable(session_factory, monkeypatc
         ):
             response = await client.get(url)
             assert response.status_code == 404, response.text
+
+
+class _CondorBroker:
+    """Reduction receipts with independently controlled trade ingestion."""
+
+    owner_reduction = True
+
+    def __init__(self, session_factory, failure=None):
+        self.session_factory = session_factory
+        self.failure = failure
+        self.calls = []
+        self.hedges_sent = asyncio.Event()
+
+    async def __call__(self, *, legs, **_):
+        self.calls.extend(legs)
+        outcomes = []
+        for index, leg in enumerate(legs):
+            if self.failure and index == 1:
+                outcomes.append({"index": index, "state": self.failure, "error": (
+                    "BROKER_REJECTED" if self.failure == "not_sent" else "BROKER_OUTCOME_UNKNOWN"
+                )})
+                continue
+            receipt = {"order_id": leg["leg_id"], "quantity": 75, "filled_quantity": 75}
+            outcomes.append({"index": index, "state": "accepted", "order_id": leg["leg_id"],
+                             "physical_orders": [receipt]})
+        if legs[0]["transaction_type"] == "SELL":
+            self.hedges_sent.set()
+        return {"legs": outcomes}
+
+    def ingest_fill(self, leg):
+        with self.session_factory.begin() as session:
+            session.execute(text("""
+                INSERT INTO public.order_trade_fills
+                    (account_id, order_id, trade_id, quantity, price, transaction_type, tradingsymbol, product)
+                VALUES (:account, :leg_id, :leg_id, 75, 100, :transaction_type, :tradingsymbol, 'NRML')
+            """), {**leg, "account": ACCOUNT})
+            session.execute(text("""
+                INSERT INTO public.order_state_projection (account_id, order_id, latest_status, terminal)
+                VALUES (:account, :leg_id, 'COMPLETE', TRUE)
+            """), {**leg, "account": ACCOUNT})
+
+
+async def _start_condor_exit(client, session_factory):
+    strategy_id = await _strategy(client)
+    short, hedge = _legs()
+    legs = [
+        short, hedge,
+        {**short, "leg_id": "leg_short_put", "tradingsymbol": "NIFTY26NOV22000PE"},
+        {**hedge, "leg_id": "leg_hedge_call", "tradingsymbol": "NIFTY26NOV23000CE"},
+    ]
+    legs = [{**leg, "lot_size": 75} for leg in legs]
+    run_id = _seed_run(session_factory, strategy_id=strategy_id, environment="live",
+                       legs=legs, trades=[dict(leg) for leg in legs])
+    url = _exit_url(strategy_id, run_id)
+    preview = (await client.get(url)).json()
+    assert preview["stage"] == "closing shorts"
+    response = await client.post(url, json={"evidence_digest": preview["evidence_digest"], "reason": "exit condor"})
+    assert response.status_code == 200, response.text
+    return url, run_id, response.json()
+
+
+@pytest.mark.asyncio
+async def test_one_owner_post_closes_condor_after_restart(session_factory, monkeypatch):
+    from sqlalchemy import select
+
+    from backend.api.services.option_run_repair import OwnerExitRecovery
+    from backend.execution.reduction.recovery import recovery_loop
+    from backend.options.execution.durable_store import OWNER_EXIT_ACTION
+    from backend.options.protection.staged_exit import StagedStructureExit
+    from backend.strategies.attribution_models import StrategyProposalJournal
+
+    store = DurableOptionRunStore(session_factory=session_factory)
+    broker = _CondorBroker(session_factory)
+    app = _app(session_factory, monkeypatch, AppUser(username="admin", role="admin"), run_store=store)
+    app.state.option_owner_exit_live_boundary = broker
+    app.state.owner_exit_recovery = OwnerExitRecovery(SimpleNamespace(app=app), session_factory)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        url, run_id, action = await _start_condor_exit(client, session_factory)
+    assert action["status"] == "accepted", action
+    assert "automatically" in action["message"]
+    assert [leg["transaction_type"] for leg in broker.calls] == ["BUY", "BUY"]
+    broker.ingest_fill(broker.calls[0])
+
+    # Startup has only the durable action and the ingested broker evidence.
+    restarted = _app(session_factory, monkeypatch, AppUser(username="admin", role="admin"),
+                     run_store=DurableOptionRunStore(session_factory=session_factory))
+    restarted.state.option_owner_exit_live_boundary = broker
+    recovery = OwnerExitRecovery(SimpleNamespace(app=restarted), session_factory)
+    worker = asyncio.create_task(recovery_loop(SimpleNamespace(recover=AsyncMock(return_value={})),
+                                               owner_exit=recovery))
+
+    async def wait_for_run(predicate):
+        async with asyncio.timeout(3):
+            while not predicate(store.get_run(run_id)):
+                await asyncio.sleep(0.01)
+
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=restarted), base_url="http://test") as resumed:
+            await wait_for_run(lambda run: len(run.trades) == 5)
+            assert (await resumed.get(url)).json()["stage"] == "closing shorts"
+            assert len(broker.calls) == 2
+
+            broker.ingest_fill(broker.calls[1])
+            await asyncio.wait_for(broker.hedges_sent.wait(), timeout=3)
+            assert [leg["transaction_type"] for leg in broker.calls] == ["BUY", "BUY", "SELL", "SELL"]
+            selling = (await resumed.get(url)).json()
+            assert selling["stage"] == "selling hedges"
+            assert selling["action_id"] == action["action_id"]
+
+            for leg in broker.calls[2:]:
+                broker.ingest_fill(leg)
+            await wait_for_run(lambda run: run.status == "exited")
+            done = (await resumed.get(url)).json()
+            assert done["stage"] == "done"
+            assert done["needs_action"] is None
+            assert done["action_id"] == action["action_id"]
+            finished = store.get_run(run_id).metadata[OWNER_EXIT_ACTION]
+            assert finished["state"] == "done"
+            assert datetime.fromisoformat(finished["finished_at"]) >= datetime.fromisoformat(finished["started_at"])
+            positions = AsyncMock(return_value={})
+            protection = StagedStructureExit(session_factory=session_factory, run_store=store,
+                                             load_broker_positions=positions, place_orders=broker)
+            closed = await protection.submit(worker_run={"strategy_run_id": WORKER_RUN, "account_scope": ACCOUNT},
+                                             trigger={"status": "triggered"})
+            assert closed["complete"] and closed["reason"] == "run_flat"
+            positions.assert_not_awaited()
+            stages = _stage_claims(session_factory, run_id)
+            assert len(stages) == 2
+            assert {stage["action_id"] for stage in stages} == {action["action_id"]}
+            assert len(broker.calls) == 4
+            with session_factory() as session:
+                journal = session.scalars(select(StrategyProposalJournal).where(
+                    StrategyProposalJournal.reason_code == "owner_exit",
+                )).one()
+                assert journal.detail["evidence"]["action_id"] == action["action_id"]
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("side", "failure", "reason"), [
+    ("BUY", "not_sent", "BROKER_REJECTED"),
+    ("BUY", "unknown", "stage_send_unknown"),
+    ("SELL", "not_sent", "BROKER_REJECTED"),
+])
+async def test_owner_exit_surfaces_a_stalled_stage_without_resending(
+    session_factory, monkeypatch, side, failure, reason
+):
+    from backend.api.services.option_run_repair import OwnerExitRecovery
+    from backend.options.execution.durable_store import OWNER_EXIT_ACTION
+
+    alert = Mock()
+    monkeypatch.setattr("backend.platform.owner_alerts.alert_owner_nowait", alert)
+    store = DurableOptionRunStore(session_factory=session_factory)
+    broker = _CondorBroker(session_factory, failure if side == "BUY" else None)
+    app = _app(session_factory, monkeypatch, AppUser(username="admin", role="admin"), run_store=store)
+    app.state.option_owner_exit_live_boundary = broker
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        url, run_id, action = await _start_condor_exit(client, session_factory)
+        broker.ingest_fill(broker.calls[0])
+        now = datetime.now(timezone.utc)
+        recovery = OwnerExitRecovery(SimpleNamespace(app=app), session_factory, clock=lambda: now)
+
+        async def advance():
+            await recovery.poll()
+            await asyncio.gather(*tuple(recovery.tasks.values()))
+
+        if side == "SELL":
+            broker.ingest_fill(broker.calls[1])
+            broker.failure = failure
+            await advance()
+            broker.ingest_fill(broker.calls[2])
+            now = datetime.now(timezone.utc)
+        await advance()
+        assert (await client.get(url)).json()["needs_action"] is None
+        now += timedelta(seconds=31)
+        await advance()
+        await advance()
+        status = (await client.get(url)).json()
+        assert status["stage"] == ("closing shorts" if side == "BUY" else "selling hedges")
+        assert status["action_id"] == action["action_id"]
+        assert status["needs_action"] == reason
+        stalled = store.get_run(run_id)
+        assert stalled.status == "exiting"
+        assert stalled.metadata[OWNER_EXIT_ACTION]["state"] == "stalled"
+        assert stalled.metadata[OWNER_EXIT_ACTION]["finished_at"] == now.isoformat()
+        assert store.pending_owner_exits() == []
+        expected_sides = ["BUY", "BUY"] if side == "BUY" else ["BUY", "BUY", "SELL", "SELL"]
+        assert [leg["transaction_type"] for leg in broker.calls] == expected_sides
+        assert alert.call_count == 1
+        if failure == "unknown":
+            from backend.options.protection.staged_exit import StagedStructureExit
+
+            protection = StagedStructureExit(session_factory=session_factory, run_store=store, place_orders=broker)
+            result = await protection.submit(
+                worker_run={"strategy_run_id": WORKER_RUN, "account_scope": ACCOUNT}, trigger={"status": "triggered"},
+            )
+            assert result["reason"] == "stage_send_unknown"
+            assert len(broker.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_premium_stop_takes_over_stalled_owner_hedge_after_fill_proof(session_factory, monkeypatch):
+    from backend.api.services import protection_runtime
+    from backend.api.services.option_run_repair import OwnerExitRecovery
+    from backend.execution.reduction.models import BrokerPosition
+    from backend.options.execution.durable_store import OWNER_EXIT_ACTION
+    from backend.options.protection.staged_exit import StagedStructureExit
+
+    monkeypatch.setattr("backend.platform.owner_alerts.alert_owner_nowait", Mock())
+    store = DurableOptionRunStore(session_factory=session_factory)
+    broker = _CondorBroker(session_factory)
+    app = _app(session_factory, monkeypatch, AppUser(username="admin", role="admin"), run_store=store)
+    app.state.option_owner_exit_live_boundary = broker
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        _, run_id, _ = await _start_condor_exit(client, session_factory)
+
+    for leg in broker.calls:
+        broker.ingest_fill(leg)
+    broker.failure = "not_sent"
+    now = datetime.now(timezone.utc)
+    recovery = OwnerExitRecovery(SimpleNamespace(app=app), session_factory, clock=lambda: now)
+    await recovery.schedule(run_id)
+    accepted, refused = broker.calls[2:]
+
+    book = {
+        ("NFO", leg["tradingsymbol"], "NRML"): BrokerPosition("NFO", leg["tradingsymbol"], 1, "NRML", 75, 75, 0)
+        for leg in (accepted, refused)
+    }
+    positions = AsyncMock(side_effect=lambda _: dict(book))
+    engine = StagedStructureExit(session_factory=session_factory, run_store=store, load_broker_positions=positions,
+                                 place_orders=broker)
+    worker = {"strategy_run_id": WORKER_RUN, "account_scope": ACCOUNT, "execution_mode": "live"}
+    assert (await engine.submit(worker_run=worker, trigger={"status": "triggered"}))["reason"] == "owner_exit_in_progress"
+    positions.assert_not_awaited()
+    now = datetime.now(timezone.utc) + timedelta(seconds=31)
+    await recovery.schedule(run_id)
+    assert store.get_run(run_id).metadata[OWNER_EXIT_ACTION]["state"] == "stalled"
+    broker.failure = None
+
+    monkeypatch.setattr(protection_runtime, "derive_live_option_protection_metrics",
+                        AsyncMock(return_value=({"open_quantity": 75, "premium_change_pct": -55}, {})))
+    runtime = protection_runtime.WorkerProtectionRuntime(
+        repo=SimpleNamespace(session_factory=session_factory), pnl_loader=AsyncMock(), exit_submitter=AsyncMock(),
+        option_run_store=store, owner_store=Mock(), structure_exit_submitter=lambda run, trigger: engine.submit(
+            worker_run=run, trigger=trigger,
+        ),
+    )
+    persist = AsyncMock(return_value={})
+    monkeypatch.setattr(runtime, "_persist_state", persist)
+    owner = {"option_run_id": run_id, "owner_epoch": 1, "policy": {"rules": [
+        {"key": "premium_stop", "role": "hard_stop", "metric": "premium_change_pct",
+         "operator": "lte", "threshold": -50},
+    ]}}
+
+    assert not await runtime._evaluate_option_owner_run(worker, {}, {}, owner, now=now)
+    state = persist.await_args.args[3]
+    assert state["triggered_rule"] == "option:premium_stop"
+    assert state["structure_exit"]["reason"] == "stage_fills_pending"
+    assert len(broker.calls) == 4
+
+    broker.ingest_fill(accepted)
+    book.pop(("NFO", accepted["tradingsymbol"], "NRML"))
+    assert await runtime._evaluate_option_owner_run(worker, {}, state, owner, now=now)
+    assert len(broker.calls) == 5
+    assert broker.calls[-1]["leg_id"] == refused["leg_id"]
+    broker.ingest_fill(broker.calls[-1])
+    book.clear()
+    state = persist.await_args.args[3]
+    assert await runtime._evaluate_option_owner_run(worker, {}, state, owner, now=now)
+    assert store.get_run(run_id).status == "exited"
+    assert len(broker.calls) == 5

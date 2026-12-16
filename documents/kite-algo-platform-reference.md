@@ -802,7 +802,7 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 | --- | --- | --- | --- |
 | Cancel pending | EXISTS | EXISTS | Reductions and protective legs cannot be cancelled |
 | Dead-submission disposition | EXISTS | EXISTS | |
-| Option owner exit | EXISTS | EXISTS | Via `option_run_repair.py`. Live legs carry the frozen Kite `broker_token` as `instrument_token`; a leg without one is resolved by exchange and symbol from the current instrument catalog (`reduction/metadata.py` `resolve_by_symbol`), else `INSTRUMENT_METADATA_MISSING`. A live run still `entering` with fills exits through the interrupted-entry path (`options/execution/entry_abort.py`). |
+| Option owner exit | EXISTS | EXISTS | One POST authorizes the whole structure exit. Both stages carry the same `action_id`. GET reports `closing shorts`, `selling hedges`, or `done`, and reports `needs_action` when progress stalls. Live legs use the frozen Kite token or resolve it from the instrument catalog. An exit during live entry fences unsent entry legs (`option_run_repair.py`, `entry_abort.py`). |
 | Interrupted live option entry | EXISTS | n/a | Runtime recovery (`runtime_recovery.py` `recover_interrupted_option_entries`) closes confirmed fills after a job dies or the entry release deadline expires. Entry-abort fencing records a named terminal `rejected` outcome with `not_sent=true` on proven-unsent steps. A broker-backed or unresolved entry claim stays with reconciliation before staged exit can close the hedge. |
 | Margin on live option approval | EXISTS | n/a | Live option entry requests store Kite basket margin (`basket_order_margins`, positions considered) in `decision_evidence.margin`: required, final, available, checked time, source `kite_basket` or `unavailable`. Shown on the approvals inbox. Paper option fills reprice the whole open paper option book with Kite basket margin (positions not considered); each leg records `margin_in_use` and `margin_source` (`kite_basket` or `estimate` when no Kite session). |
 | Flatten | EXISTS | EXISTS | Live non-option books use the attributed reduction executor and durable attempts. The request returns in progress after ten seconds while the status route reports each book. Live owner option exits account for every physical child and keep hedges until shorts are settled. Paper uses the governed plan path (`owner_actions.py`, `option_run_repair.py`). |
@@ -932,6 +932,14 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   steps moves to `exited` (`live_service.py`, `live_adapter.py`, `options/execution/entry_abort.py`).
 - **Staged exit**: shorts close first, and the stage is made durable before the send
   (`backend/options/protection/staged_exit.py`, `exit_builder.py:50`).
+  An owner exit stores its authorization with the journal entry before submission and links each stage
+  to that action. The existing reduction recovery worker checks active owner exits every second, resumes
+  them after an app restart, and runs one indexed-status candidate query every 15 seconds while idle.
+  Protection defers during an active owner exit and can take over once the action is stalled or failed.
+  Live hedge release still requires terminal short receipts and their fills on the owning run.
+  After 30 seconds a stalled action records its reason and uses the existing owner alert path.
+  A flat run records completion, and unknown sends remain fenced during any takeover
+  (`backend/api/services/option_run_repair.py`, `backend/execution/reduction/recovery.py`).
 - **Live exit sizing.** Staged protection and owner reductions cap closes at fresh Kite net quantities.
   Hosted non-CNC reductions recheck the matching Kite position before sending and refuse if the full
   requested quantity is unavailable (`backend/strategies/live_adapter.py`).

@@ -10,12 +10,16 @@ here leaves the router with the two handlers and their response mapping.
 
 from __future__ import annotations
 
+import asyncio
+import logging
+from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 from uuid import uuid4
 
 from fastapi import HTTPException
 
 from backend.api.services.hosted_strategy_authz import authorize_account_scope
+from backend.options.execution.durable_store import OWNER_EXIT_ACTION, active_owner_exit
 from backend.options.execution.entry_abort import (
     ENTRY_STATUSES, EXIT_MARKER, OWNER_EXIT, claim_entry_exit, finish_entry_exit,
 )
@@ -443,6 +447,7 @@ REASON_EXIT_LIVE_UNAVAILABLE = "OPTION_OWNER_EXIT_LIVE_UNAVAILABLE"
 OWNER_EXIT_ENTRY_SURFACE = "hosted_option_owner_exit"
 OWNER_EXIT_SOURCE = "owner_discretionary_exit"
 OWNER_EXIT_STRATEGY_NAME = "option_structure_owner_exit"
+OWNER_EXIT_TIMEOUT_SECONDS = 30
 
 
 def owner_exit_attribution_run_id(session_factory: Any, run: Any) -> Optional[str]:
@@ -518,13 +523,9 @@ async def require_owner_exit_boundary(
 ) -> Any:
     """The broker boundary one owner-exit stage will be sent through.
 
-    Fail closed BEFORE the run moves: a stage is only ever submitted through a
-    boundary the platform can actually reach. Paper (and ``dry_run``) needs the
-    configured paper runtime; ``live`` needs the platform's own broker session
-    for the run's account (the same session loader backend protection uses), or
-    the injected owner-exit boundary in tests. Missing either is the named
-    refusal ``OPTION_OWNER_EXIT_LIVE_UNAVAILABLE`` rather than a claimed stage
-    that could never be sent.
+    Paper uses the configured paper runtime. Live uses the reduction executor,
+    which checks the system broker session and the run's account before a send.
+    An unavailable boundary refuses before the action is claimed.
     """
     environment = str(scope.get("execution_environment") or "")
     state = _app_state(request)
@@ -560,6 +561,7 @@ async def submit_owner_exit_stage(
     run: Any,
     scope: Mapping[str, Any],
     boundary: Any,
+    action_id: str | None = None,
 ) -> Dict[str, Any]:
     """Submit ONE owner-exit stage through the staged structure exit engine.
 
@@ -593,7 +595,7 @@ async def submit_owner_exit_stage(
             ),
             "account_scope": str(scope.get("account_id") or ""),
             **({"owner_exit_option_run_id": str(run.strategy_run_id)}
-               if getattr(boundary, "owner_reduction", False) is True else {}),
+               if action_id or getattr(boundary, "owner_reduction", False) is True else {}),
             "metadata": metadata,
             "runtime_state": {
                 "backend_protection": {
@@ -604,6 +606,7 @@ async def submit_owner_exit_stage(
             },
         },
         trigger={"status": "triggered"},
+        action_id=action_id,
     )
 
 
@@ -618,107 +621,113 @@ async def run_owner_exit(
     actor: str,
     evidence_digest: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """One owner-authorized discretionary exit of ONE run: gate, take, submit, audit.
-
-    The route and the flatten orchestration (B2.6b S3) both call THIS function, so
-    there is exactly one implementation of the S2 exit: the same gates, the same
-    run CAS, the same staged submitter and the same audit. A route supplies the
-    digest the owner read; flatten omits it, and the digest is then taken from the
-    assessment read here rather than invented.
-
-    The run's own transition is the ownership token: exactly one caller takes
-    ``entered`` / ``exiting`` and submits ONE stage of the derived close plan.
-    Nothing is submitted when a gate refuses, and the run is never marked
-    ``exited`` merely because a broker accepted a stage - completion is the run's
-    own fills proving it flat.
-
-    Refusals are raised as ``OptionRunRepairRefusal`` (the caller maps them to the
-    §5 names) or ``HTTPException`` (a boundary the platform cannot reach, so no
-    stage may be claimed).
-    """
-    scope = option_run_repair_scope(
-        repo, str(actor), strategy_id, option_run_id, session_factory
-    )
+    """Authorize one durable action, then drive its current stage."""
+    scope = option_run_repair_scope(repo, str(actor), strategy_id, option_run_id, session_factory)
     service = build_option_run_repair_service(request, session_factory)
-    # The specific gates are asked on a fresh read BEFORE the transition: an
-    # unresolved stage or an unfinished adjust outranks "your evidence is stale"
-    # as the explanation, and nothing has moved yet either way.
+    observed_run = service.run(option_run_id)
     observed = service.assessment(option_run_id, owner_exit=True)
     owner_exit_gates(observed)
-    pinned_digest = str(evidence_digest or observed.get("evidence_digest") or "")
-    observed_run = service.run(option_run_id)
     next_run, assessment = service.plan(
         option_run_id=option_run_id,
         action=ACTION_OWNER_EXIT,
-        evidence_digest=pinned_digest,
+        evidence_digest=str(evidence_digest or observed["evidence_digest"]),
         owner_exit=True,
     )
-    state = str(assessment.get("state") or "")
-    observed_status = str(assessment.get("status") or "")
-    # Everything that can refuse happens BEFORE the run moves: an unavailable
-    # live boundary must never leave a claimed stage that nothing can send.
+    store = option_run_store(request, session_factory)
+    state = assessment["state"]
+    action = observed_run.metadata.get(OWNER_EXIT_ACTION)
     boundary = None
-    if state == STATE_RESIDUAL:
+    job_audit = None
+    if state == STATE_RESIDUAL and (action is None or active_owner_exit(observed_run)):
         boundary = await require_owner_exit_boundary(request, scope=scope, run=next_run)
-    if state == STATE_FLAT and observed_status in TERMINAL_RUN_STATUSES:
-        # Already past the exit: report it complete, do not write the same
-        # terminal status again.
-        committed = next_run
-    elif scope["execution_environment"] == "live" and observed_status in ENTRY_STATUSES and (
-        observed_status == "entering" or state == STATE_RESIDUAL
-    ):
-        import asyncio
 
-        committed = await asyncio.to_thread(
-            claim_entry_exit, session_factory, option_run_store(request, session_factory),
-            observed_run, reason=OWNER_EXIT,
-        )
+    if action is None:
+        action = {
+            "action_id": str(uuid4()),
+            "started_at": datetime.now(timezone.utc).isoformat(),
+            "state": "active",
+            **{key: scope[key] for key in ("strategy_id", "owner_id", "account_id", "execution_environment")},
+        }
+
+        def authorize(session, run):
+            nonlocal job_audit
+            if run.status in TERMINAL_RUN_STATUSES:
+                action.update(state="done", finished_at=datetime.now(timezone.utc).isoformat())
+            action["audit_id"], job_audit = record_owner_exit_audit(
+                session_factory, repo, db=session, strategy_id=str(strategy_id), run=run,
+                action_id=action["action_id"], assessment=assessment, reason=reason, actor=actor,
+            )
+            store.write_owner_exit_action(session, run, action)
+
+        if scope["execution_environment"] == "live" and observed_run.status in ENTRY_STATUSES and (
+            observed_run.status == "entering" or state == STATE_RESIDUAL
+        ):
+            committed = await asyncio.to_thread(
+                claim_entry_exit, session_factory, store, observed_run, reason=OWNER_EXIT, on_claim=authorize,
+            )
+        else:
+            with session_factory() as session:
+                current = store.get_run_in_session(session, option_run_id, for_update=True)
+                committed = None
+                if current == observed_run and assessment["status"] == current.status:
+                    if current.status in TERMINAL_RUN_STATUSES or store.save_run_if_status(
+                        next_run, allowed_from=(current.status,), db=session,
+                    ):
+                        authorize(session, next_run)
+                        session.commit()
+                        committed = next_run
         if committed is None:
             raise OptionRunRepairRefusal(
                 REASON_STATE_CHANGED,
-                {"option_run_id": option_run_id, "observed_status": observed_status,
-                 "message": "Entry orders are still settling or the run moved. Re-inspect the run."},
+                {"option_run_id": option_run_id, "observed_status": observed_run.status,
+                 "message": "The run moved. Re-inspect the exit."},
             )
     else:
-        committed = service.commit(next_run, allowed_from=observed_status)
-    action_id = str(uuid4())
-    submission: Any = {}
-    if boundary is not None:
-        submission = await submit_owner_exit_stage(
-            request, session_factory, run=committed, scope=scope, boundary=boundary
-        )
-        if submission.get("complete") and committed.metadata.get(EXIT_MARKER):
-            finish_entry_exit(session_factory, option_run_store(request, session_factory), option_run_id)
-    refusal = None if state == STATE_FLAT else owner_exit_submission_refusal(submission)
-    if state == STATE_FLAT:
-        status = "complete"
-    elif refusal is None and submission.get("submitted"):
-        status = "accepted"
-    else:
+        committed = observed_run
+
+    if job_audit is not None:
+        job_audit()
+    recovery = getattr(_app_state(request), "owner_exit_recovery", None)
+    if recovery is not None:
+        recovery.wake.set()
+    submission = {}
+    try:
+        if committed.status == "exiting" and active_owner_exit(committed):
+            if recovery is not None:
+                submission = await asyncio.shield(recovery.schedule(option_run_id, boundary=boundary))
+            else:
+                submission = await advance_owner_exit(
+                    request, session_factory, committed, action, boundary=boundary,
+                )
+            committed = store.get_run(option_run_id)
+    finally:
+        if recovery is not None:
+            recovery.wake.set()
+    action = committed.metadata.get(OWNER_EXIT_ACTION) or action
+    refusal = owner_exit_submission_refusal(submission)
+    if committed.status in TERMINAL_RUN_STATUSES:
+        state, status, refusal = STATE_FLAT, "complete", None
+    elif not active_owner_exit(committed) or refusal is not None:
         status = "blocked"
-    audit_id = record_owner_exit_audit(
-        session_factory,
-        repo,
-        strategy_id=str(strategy_id),
-        run=committed,
-        action_id=action_id,
-        assessment=assessment,
-        submission=submission,
-        reason=str(reason or ""),
-        actor=str(actor),
-    )
+    else:
+        status = "accepted"
     evidence = dict(assessment.get("evidence") or {})
     return {
         "status": status,
-        "action_id": action_id,
+        "action_id": action["action_id"],
         "option_run_id": str(committed.strategy_run_id),
         "run_status": str(committed.status),
         "state": state,
         "evidence_digest": str(assessment.get("evidence_digest") or ""),
         "items": owner_exit_stage_items(submission),
         "refusal": refusal,
-        "audit_id": audit_id,
+        "audit_id": action["audit_id"],
         "submission": dict(submission or {}),
+        "needs_action": action.get("needs_action") if status != "complete" else None,
+        "message": (
+            "Hedges follow automatically once every short is proven closed."
+            if status == "accepted" else None
+        ),
         # Flatten reads these two directly: they are what makes "the hedge is
         # withheld until its short is PROVEN closed" observable in the operation's
         # own manifest instead of only inside the run.
@@ -727,6 +736,136 @@ async def run_owner_exit(
             dict(row or {}) for row in (assessment.get("withheld_hedges") or [])
         ],
     }
+
+
+async def advance_owner_exit(request, session_factory, run, action, *, boundary=None):
+    """Reconcile or advance the same action, whether called by POST or recovery."""
+    from backend.options.execution.lifecycle import mark_closed
+    from backend.options.protection.staged_exit import StagedStructureExit
+
+    store = option_run_store(request, session_factory)
+    if boundary is None:
+        boundary = await require_owner_exit_boundary(request, scope=action, run=run)
+    submission = await submit_owner_exit_stage(
+        request, session_factory, run=run, scope=action, boundary=boundary, action_id=action["action_id"],
+    )
+    if submission.get("complete"):
+        def finish():
+            if run.metadata.get(EXIT_MARKER):
+                return finish_entry_exit(session_factory, store, run.strategy_run_id)
+            staged = StagedStructureExit(session_factory=session_factory, run_store=store)
+            with session_factory() as session:
+                current = store.get_run_in_session(session, run.strategy_run_id, for_update=True)
+                if current.status in TERMINAL_RUN_STATUSES:
+                    return True
+                if (current.status != "exiting" or staged.unresolved_stage(current)
+                        or not staged.run_is_flat(current) or staged.owner_terminal_pending(current)
+                        or any(staged.outstanding_by_symbol(current))):
+                    return False
+                store.save_run_if_status(mark_closed(current), allowed_from=("exiting",), db=session)
+                session.commit()
+                return True
+
+        submission["complete"] = await asyncio.to_thread(finish)
+    return {**submission, "action_id": action["action_id"]}
+
+
+class OwnerExitRecovery:
+    """Advance durable owner exits on the reduction recovery worker's fast poll."""
+
+    def __init__(self, request, session_factory, *, clock=lambda: datetime.now(timezone.utc)):
+        self.request = request
+        self.session_factory = session_factory
+        self.store = option_run_store(request, session_factory)
+        self.clock = clock
+        self.wake = asyncio.Event()
+        self.tasks = {}
+
+    def schedule(self, run_id, *, boundary=None):
+        if run_id not in self.tasks:
+            task = self.tasks[run_id] = asyncio.create_task(self._advance(run_id, boundary=boundary))
+
+            def finished(task):
+                self.tasks.pop(run_id, None)
+                if not task.cancelled() and task.result().get("reason") == "submitted":
+                    self.wake.set()
+
+            task.add_done_callback(finished)
+        return self.tasks[run_id]
+
+    async def poll(self):
+        active = await asyncio.to_thread(self.store.pending_owner_exits)
+        for run_id in active:
+            if run_id not in self.tasks:
+                self.schedule(run_id)
+            else:
+                # The broker boundary can still be awaiting its acknowledgement.
+                await self._attention(run_id, "stage_send_unknown", sending_only=True)
+        return bool(active)
+
+    async def stop(self):
+        tasks = tuple(self.tasks.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _advance(self, run_id, *, boundary):
+        outcome = {}
+        try:
+            run = await asyncio.to_thread(self.store.get_run, run_id)
+            action = active_owner_exit(run)
+            if run.status != "exiting" or not action:
+                return outcome
+            outcome = await advance_owner_exit(self.request, self.session_factory, run, action, boundary=boundary)
+            if outcome["complete"] or outcome["reason"] in ("submitted", "stage_claimed_by_other"):
+                return outcome
+            reason = next((row["error"] for row in outcome.get("leg_outcomes", []) if row.get("error")),
+                          outcome["reason"])
+        except HTTPException as exc:
+            reason = exc.detail.get("rejection_reason") if isinstance(exc.detail, dict) else exc.detail
+        except Exception:
+            logging.exception("Could not advance owner exit %s", run_id)
+            reason = "owner_exit_evidence_unavailable"
+        try:
+            await self._attention(run_id, reason or "owner_exit_boundary_unavailable")
+        except Exception:
+            logging.exception("Could not record owner exit status %s", run_id)
+        return outcome or {"reason": reason or "owner_exit_boundary_unavailable"}
+
+    async def _attention(self, run_id, reason, *, sending_only=False):
+        from backend.options.protection.staged_exit import STAGE_SENDING, StagedStructureExit
+        from backend.platform.owner_alerts import alert_owner_nowait
+
+        def persist():
+            with self.session_factory() as session:
+                run = self.store.get_run_in_session(session, run_id, for_update=True)
+                action = active_owner_exit(run)
+                if run.status != "exiting" or not action:
+                    return None
+                stages = (row for row in reversed(StagedStructureExit.stage_records(run))
+                          if row.get("action_id") == action["action_id"])
+                stage = max(stages, key=lambda row: row.get("recorded_at") or "", default={})
+                if sending_only and stage.get("state") != STAGE_SENDING:
+                    return None
+                now = self.clock()
+                elapsed = now - datetime.fromisoformat(stage.get("recorded_at") or action["started_at"])
+                if elapsed.total_seconds() < OWNER_EXIT_TIMEOUT_SECONDS:
+                    return None
+                state = "failed" if reason == "option_run_binding_changed" else "stalled"
+                self.store.write_owner_exit_action(session, run, {
+                    **action, "state": state, "finished_at": now.isoformat(), "needs_action": reason,
+                })
+                session.commit()
+                return action["action_id"]
+
+        action_id = await asyncio.to_thread(persist)
+        if action_id:
+            alert_owner_nowait(
+                key=f"owner-option-exit:{action_id}",
+                title="Option exit needs action",
+                message=f"Option run {run_id} could not finish closing. Reason: {reason}. "
+                        "Check the exit preview and the order status in Kite.",
+            )
 
 
 def owner_exit_view(service: Any, option_run_id: str) -> Dict[str, Any]:
@@ -740,12 +879,18 @@ def owner_exit_view(service: Any, option_run_id: str) -> Dict[str, Any]:
     stage record: ``resolved`` when nothing is unresolved, else the claim's state.
     """
     assessment = service.assessment(option_run_id, owner_exit=True)
+    action = assessment["owner_exit_action"]
+    closed = assessment["evidence"]["shorts_proven_closed"]
+    done = assessment["state"] == STATE_FLAT and (not action or assessment["status"] in TERMINAL_RUN_STATUSES)
     return {
         "option_run_id": str(assessment.get("option_run_id") or ""),
         "status": str(assessment.get("status") or ""),
         "state": str(assessment.get("state") or ""),
         "reason_code": assessment.get("reason_code"),
         "reasons": [str(value) for value in (assessment.get("reasons") or [])],
+        "stage": "done" if done else "selling hedges" if closed else "closing shorts",
+        "action_id": action.get("action_id"),
+        "needs_action": None if done else action.get("needs_action"),
         **_owner_exit_evidence_view(assessment),
         "evidence_digest": str(assessment.get("evidence_digest") or ""),
     }
@@ -961,7 +1106,9 @@ def owner_exit_submission_refusal(submission: Mapping[str, Any]) -> Optional[str
     from backend.options.execution import repair as repair_module
 
     reason = str(submission.get("reason") or "")
-    if submission.get("submitted") or reason in ("submitted", "already_submitted"):
+    if submission.get("submitted") or reason in (
+        "submitted", "already_submitted", "stage_fills_pending", "option_entry_exit_waiting", "stage_claimed_by_other",
+    ):
         # The stage is this run's own, durably recorded submission (or the same
         # stage answered again): there is nothing to refuse.
         return None
@@ -983,44 +1130,41 @@ def record_owner_exit_audit(
     session_factory: Any,
     repo: Any,
     *,
+    db: Any,
     strategy_id: str,
     run: Any,
     action_id: str,
     assessment: Mapping[str, Any],
-    submission: Mapping[str, Any],
     reason: str,
     actor: str,
-) -> Optional[str]:
-    """Append the exit to the owner-action audit (journal + hosted job record).
+) -> tuple[str, Callable[[], Any]]:
+    """Commit the action's journal with its authorization, before the first send."""
+    from functools import partial
 
-    The SAME audit the S1 owner actions write: a strategy-scoped append-only
-    journal row, plus the hosted job's reconciliation row when this run resolves
-    to one. A job that cannot be resolved yields the journal id rather than an
-    invented audit id.
-    """
     from backend.api.services.owner_actions import OwnerActionsService
 
-    run_id = str(dict(getattr(run, "metadata", None) or {}).get("worker_run_id") or "")
+    run_id = str(run.metadata.get("worker_run_id") or "")
+    scope = {"strategy_id": strategy_id}
+    evidence = {
+        "action_id": action_id,
+        "option_run_id": run.strategy_run_id,
+        "run_status": run.status,
+        "state": assessment["state"],
+        "evidence_digest": assessment["evidence_digest"],
+        "evidence": assessment["evidence"],
+        "close_plan": assessment["close_plan"],
+        "reason": reason,
+        "entry_surface": OWNER_EXIT_ENTRY_SURFACE,
+        "source": OWNER_EXIT_SOURCE,
+    }
     service = OwnerActionsService(session_factory=session_factory, repository=repo)
-    return service.record_audit(
-        {"strategy_id": str(strategy_id)},
-        action="owner_exit",
-        evidence={
-            "action_id": str(action_id),
-            "option_run_id": str(getattr(run, "strategy_run_id", "") or ""),
-            "run_status": str(getattr(run, "status", "") or ""),
-            "state": str(assessment.get("state") or ""),
-            "evidence_digest": str(assessment.get("evidence_digest") or ""),
-            "evidence": dict(assessment.get("evidence") or {}),
-            "close_plan": list(assessment.get("close_plan") or []),
-            "submission": dict(submission or {}),
-            "reason": str(reason or ""),
-            "entry_surface": OWNER_EXIT_ENTRY_SURFACE,
-            "source": OWNER_EXIT_SOURCE,
-        },
-        run_id=run_id or None,
-        option_run_id=str(getattr(run, "strategy_run_id", "") or ""),
-        actor=str(actor),
+    audit_id = service.record_audit(
+        scope, action="owner_exit", actor=actor, evidence=evidence, run_id=run_id or None,
+        option_run_id=run.strategy_run_id, db=db,
+    )
+    return audit_id, partial(
+        service._record_job_audit, scope, action="owner_exit", actor=actor, evidence=evidence,
+        run_id=run_id or None, plan_id="", step_no=None,
     )
 
 

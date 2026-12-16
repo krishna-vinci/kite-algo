@@ -32,6 +32,7 @@ happens once and reports the row it already wrote.
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 import hashlib
 import json
 import logging
@@ -2149,16 +2150,16 @@ class OwnerActionsService:
         option_run_id: Optional[str] = None,
         plan_id: str = "",
         step_no: Optional[int] = None,
+        db: Any = None,
     ) -> Optional[str]:
         """The owner action's audit: proposal journal + the hosted job audit.
 
         The journal is the strategy-scoped append-only record; the job
-        reconciliation is the hosted job's own audit when a run was involved. A
-        job that cannot be resolved is reported as no ``audit_id`` rather than an
-        invented one.
+        reconciliation is the hosted job's own audit when a run was involved.
+        A caller's transaction owns the journal commit when ``db`` is supplied.
         """
         journal_id: Optional[str] = None
-        with self.session_factory() as session:
+        with (nullcontext(db) if db is not None else self.session_factory()) as session:
             row = StrategyProposalJournal(
                 id=str(uuid.uuid4()),
                 strategy_id=str(scope["strategy_id"]),
@@ -2180,6 +2181,8 @@ class OwnerActionsService:
                 created_at=_utcnow(),
             )
             session.add(row)
+            if db is not None:
+                return str(row.id)
             session.commit()
             journal_id = str(row.id)
         audit_id = self._record_job_audit(
@@ -2988,6 +2991,8 @@ class OwnerActionsService:
             run_status = str(result.get("run_status") or "")
             detail = {
                 "option_run_id": option_run_id,
+                "action_id": result.get("action_id"),
+                "needs_action": result.get("needs_action"),
                 "state": state,
                 "run_status": run_status,
                 "evidence_digest": str(result.get("evidence_digest") or ""),

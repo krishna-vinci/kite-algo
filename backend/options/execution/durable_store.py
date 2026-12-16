@@ -15,6 +15,26 @@ from backend.options.protection.ownership import (
 
 from .models import OptionRunCreateRequest, OptionRunState
 
+OWNER_EXIT_ACTION = "owner_exit_action"
+
+
+def active_owner_exit(run: OptionRunState) -> dict | None:
+    if run.status in TERMINAL_RUN_STATUSES:
+        return None
+    action = run.metadata.get(OWNER_EXIT_ACTION) or {}
+    # Older markers recorded a stall with needs_action alone.
+    state = action.get("state") or ("stalled" if action.get("needs_action") else "active")
+    return action if action.get("action_id") and state == "active" else None
+
+
+def owner_exit_stage_refusal(run: OptionRunState, action_id: str | None) -> str | None:
+    active = active_owner_exit(run)
+    if action_id is None:
+        return "owner_exit_in_progress" if active else None
+    if run.status != "exiting" or not active or active["action_id"] != action_id:
+        return "owner_exit_action_changed"
+    return None
+
 
 class DurableOptionRunStore:
     """DB-backed canonical option run store for durable execution/protection state."""
@@ -64,19 +84,21 @@ class DurableOptionRunStore:
 
     @classmethod
     def _metadata_write(cls, session: Any) -> str:
-        # Alert state is updated independently under the run lock. A lifecycle
-        # write based on an earlier read must preserve those broker references.
+        # Lifecycle writes based on an earlier read preserve metadata managed
+        # independently under the run lock.
         if cls._dialect_name(session) == "sqlite":
-            return """json_patch(json_remove(:metadata, '$.backup_stops', '$.backup_stop_exit_started', '$.trailing_stops'), json_object(
+            return """json_patch(json_remove(:metadata, '$.backup_stops', '$.backup_stop_exit_started', '$.trailing_stops', '$.owner_exit_action'), json_object(
                 'backup_stops', json_extract(metadata, '$.backup_stops'),
                 'backup_stop_exit_started', json_extract(metadata, '$.backup_stop_exit_started'),
-                'trailing_stops', json_extract(metadata, '$.trailing_stops')
+                'trailing_stops', json_extract(metadata, '$.trailing_stops'),
+                'owner_exit_action', json_extract(metadata, '$.owner_exit_action')
             ))"""
-        return """(CAST(:metadata AS jsonb) - ARRAY['backup_stops', 'backup_stop_exit_started', 'trailing_stops'])
+        return """(CAST(:metadata AS jsonb) - ARRAY['backup_stops', 'backup_stop_exit_started', 'trailing_stops', 'owner_exit_action'])
         || jsonb_strip_nulls(jsonb_build_object(
             'backup_stops', metadata -> 'backup_stops',
             'backup_stop_exit_started', metadata -> 'backup_stop_exit_started',
-            'trailing_stops', metadata -> 'trailing_stops'
+            'trailing_stops', metadata -> 'trailing_stops',
+            'owner_exit_action', metadata -> 'owner_exit_action'
         ))"""
 
     @classmethod
@@ -173,6 +195,7 @@ class DurableOptionRunStore:
         run.metadata.pop("backup_stops", None)
         run.metadata.pop("backup_stop_exit_started", None)
         run.metadata.pop("trailing_stops", None)
+        run.metadata.pop(OWNER_EXIT_ACTION, None)
         owns_session = db is None
         session = db or self._session_factory()
         try:
@@ -341,6 +364,13 @@ class DurableOptionRunStore:
         """
         if str(getattr(run, "status", "") or "") not in TERMINAL_RUN_STATUSES:
             return
+        # The lifecycle write preserves action metadata from the locked row.
+        current = self._get_run_in_session(session, run.strategy_run_id)
+        action = current.metadata.get(OWNER_EXIT_ACTION)
+        if action and action.get("state") != "done":
+            self.write_owner_exit_action(session, run, {
+                **action, "state": "done", "finished_at": datetime.now(timezone.utc).isoformat(),
+            })
         OptionProtectionOwnerStore(session_factory=self._session_factory).release(
             run.strategy_run_id, db=session
         )
@@ -847,6 +877,9 @@ class DurableOptionRunStore:
         session = self._session_factory()
         try:
             run = self._get_run_in_session(session, strategy_run_id, for_update=True)
+            if run.status in TERMINAL_RUN_STATUSES or owner_exit_stage_refusal(run, claim.get("action_id")):
+                session.rollback()
+                return False, None
             holder = self._live_stage_claim(run, now=now)
             if holder is not None:
                 session.rollback()
@@ -865,6 +898,35 @@ class DurableOptionRunStore:
             raise
         finally:
             session.close()
+
+    def write_owner_exit_action(self, session: Any, run: OptionRunState, action: dict) -> None:
+        """Write the action on a run already locked by this transaction."""
+        if self._dialect_name(session) == "sqlite":
+            write = "json_set(metadata, '$.owner_exit_action', json(:value))"
+        else:
+            write = "jsonb_set(metadata, '{owner_exit_action}', CAST(:value AS jsonb), true)"
+        session.execute(text(f"""
+            UPDATE public.option_run_states SET metadata = {write}
+            WHERE strategy_run_id = :run_id
+        """), {"run_id": run.strategy_run_id, "value": self._to_json(action)})
+        run.metadata = {**run.metadata, OWNER_EXIT_ACTION: action}
+
+    def pending_owner_exits(self) -> list[str]:
+        with self._session_factory() as session:
+            if self._dialect_name(session) == "sqlite":
+                action = "json_extract(metadata, '$.owner_exit_action.action_id')"
+                state = "json_extract(metadata, '$.owner_exit_action.state')"
+                attention = "json_extract(metadata, '$.owner_exit_action.needs_action')"
+            else:
+                action = "metadata->'owner_exit_action'->>'action_id'"
+                state = "metadata->'owner_exit_action'->>'state'"
+                attention = "metadata->'owner_exit_action'->>'needs_action'"
+            return list(session.execute(text(f"""
+                SELECT strategy_run_id FROM public.option_run_states
+                WHERE status = 'exiting' AND {action} IS NOT NULL
+                  AND ({state} = 'active' OR ({state} IS NULL AND {attention} IS NULL))
+                ORDER BY strategy_run_id
+            """)).scalars())
 
     @staticmethod
     def _live_stage_claim(run: OptionRunState, *, now: Any = None) -> Optional[dict]:

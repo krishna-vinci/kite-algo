@@ -15,7 +15,6 @@ def _at(seconds_ago):
 def test_a_rejected_stage_waits_only_inside_the_backoff_window():
     assert _resolved_within(_at(5), 30)
     assert not _resolved_within(_at(45), 30)
-    # Owner exits pass no backoff and always retry at once.
     assert not _resolved_within(_at(5), 0)
     # A record without a readable time never blocks a retry.
     assert not _resolved_within({}, 30)
@@ -65,10 +64,11 @@ def live_exit():
     staged.order_fills = Mock(return_value={})
     staged.order_terminal_status = Mock(return_value={})
 
-    async def submit():
+    async def submit(action_id=None):
         return await staged.submit(
             worker_run={"strategy_run_id": "worker-test", "account_scope": "kite:test"},
             trigger={"status": "triggered"},
+            action_id=action_id,
         )
 
     async def previous_attempt(status, filled, *, broker_net=65):
@@ -90,10 +90,11 @@ def live_exit():
         store.claim_stage.reset_mock()
         return first["stage_digest"]
 
-    def ingest_fills(*quantities):
-        staged.order_fills.return_value = {"close-1": [{
-            "trade_id": f"fill-{index}", "quantity": quantity, "transaction_type": "SELL",
-            "tradingsymbol": symbol, "instrument_token": 1234, "product": "NRML",
+    def ingest_fills(*quantities, order_id="close-1", leg=None):
+        evidence = leg or {"transaction_type": "SELL", "tradingsymbol": symbol,
+                           "instrument_token": 1234, "product": "NRML"}
+        staged.order_fills.return_value = {order_id: [{
+            **evidence, "trade_id": f"fill-{index}", "quantity": quantity,
         } for index, quantity in enumerate(quantities)]}
 
     return submit, previous_attempt, place_orders, store, ingest_fills, claim_rows
@@ -186,3 +187,33 @@ async def test_late_receipt_for_old_attempt_cannot_clear_newer_pending_fills(liv
     assert result["reason"] == "stage_fills_pending"
     assert result["stage_digest"] == digest
     place_orders.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_owner_hedge_stage_requires_terminal_short_receipt_even_after_trade_ingestion(live_exit):
+    submit, _, place_orders, store, ingest_fill, claim_rows = live_exit
+    run = store.get_run.return_value
+    run.status = "exiting"
+    run.metadata["owner_exit_action"] = {"action_id": "owner-action"}
+    short = {**run.legs[0], "leg_id": "short", "tradingsymbol": "NIFTY26D2225500CE",
+             "instrument_token": 5678, "transaction_type": "SELL"}
+    run.legs.append(short)
+    run.trades.append({**short, "quantity": 65})
+    cover = {**short, "transaction_type": "BUY", "client_order_ref": "short-ref",
+             "order_id": "short-close", "quantity": 65}
+    run.orders.append({"stage_digest": "short-stage", "account_id": "kite:test",
+                       "action_id": "owner-action", "state": "submitted", "legs": [cover]})
+    receipt = {"ref": "short-ref", "broker_order_id": "short-close", "broker_status": "OPEN",
+               "state": "working", "filled_quantity": 65, "autoslice": False}
+    claim_rows.all.return_value = [receipt]
+    ingest_fill(65, order_id="short-close", leg=cover)
+
+    waiting = await submit("owner-action")
+    assert waiting["reason"] == "stage_fills_pending"
+    assert any(trade.get("order_id") == "short-close" for trade in run.trades)
+    place_orders.assert_not_called()
+
+    receipt.update(state="terminal", broker_status="COMPLETE")
+    assert (await submit("owner-action"))["submitted"]
+    place_orders.assert_awaited_once()
+    assert [leg["leg_id"] for leg in place_orders.call_args.kwargs["legs"]] == ["hedge"]

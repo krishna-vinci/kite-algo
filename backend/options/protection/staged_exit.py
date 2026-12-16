@@ -55,7 +55,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence
 
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
 
 from backend.app.database import SessionLocal
 from backend.broker_api.orders.admission import TERMINAL_ORDER_STATUSES
@@ -64,6 +64,7 @@ from backend.execution.reduction.metadata import MetadataMissing
 from backend.execution.reduction.models import BrokerPosition
 from backend.execution.reduction.positions import PositionsUnavailable
 from backend.execution.reduction.sizing import size_reduction, unreserved_quantity
+from backend.options.execution.durable_store import OWNER_EXIT_ACTION, owner_exit_stage_refusal
 
 #: Stage states. ``sending`` is the durable pre-send claim; the others are the
 #: outcomes it resolves to. An unresolved ``sending`` stage NEVER re-sends.
@@ -596,9 +597,9 @@ class StagedStructureExit:
                         "SELECT trade_id, order_id, quantity, price, transaction_type, "
                         " tradingsymbol, instrument_token, product "
                         "FROM public.order_trade_fills "
-                        "WHERE account_id = :account AND order_id = ANY(:ids) "
+                        "WHERE account_id = :account AND order_id IN :ids "
                         "ORDER BY fill_timestamp, trade_id"
-                    ),
+                    ).bindparams(bindparam("ids", expanding=True)),
                     {"ids": ids, "account": str(account_id)},
                 )
                 .mappings()
@@ -622,8 +623,8 @@ class StagedStructureExit:
                     text(
                         "SELECT order_id, latest_status, terminal "
                         "FROM public.order_state_projection "
-                        "WHERE account_id = :account AND order_id = ANY(:ids)"
-                    ),
+                        "WHERE account_id = :account AND order_id IN :ids"
+                    ).bindparams(bindparam("ids", expanding=True)),
                     {"ids": ids, "account": str(account_id)},
                 )
                 .mappings()
@@ -646,6 +647,23 @@ class StagedStructureExit:
     def unresolved_stage(self, run: Any) -> Optional[Dict[str, Any]]:
         """The newest stage claim that has not resolved, if any."""
         return unresolved_stage_claim(getattr(run, "orders", []) or [])
+
+    def owner_terminal_pending(self, run: Any, *, side: str | None = None) -> bool:
+        """Require terminal receipts and own fills before advancing a live owner exit."""
+        if run.metadata.get("execution_environment") != "live":
+            return False
+        attempts = {
+            (row["stage_digest"], row.get("attempt", 1)): row for row in self.stage_records(run)
+        }
+        for row in attempts.values():
+            legs = row.get("legs") or []
+            if side is not None and legs and all(leg.get("transaction_type") != side for leg in legs):
+                continue
+            if row.get("state") in (STAGE_SENDING, STAGE_UNKNOWN):
+                return True
+            if row.get("state") in (STAGE_SUBMITTED, STAGE_PARTIAL) and not self._stage_fills_accounted(run, row):
+                return True
+        return False
 
     def _record_stage(self, run_id: str, record: Mapping[str, Any]) -> None:
         self._runs().record_orders(str(run_id), [dict(record)])
@@ -1273,6 +1291,8 @@ class StagedStructureExit:
         buy_working, sell_working = self.outstanding_by_symbol(run)
         no_working_orders = not (buy_working or sell_working)
         no_broker_shorts = all(quantity >= 0 for quantity in broker_net.values())
+        if run.metadata.get(OWNER_EXIT_ACTION):
+            no_broker_shorts = no_broker_shorts and self.short_closure_state(run)[0]
         orders, detail = self.plan_exit(run, broker_shorts_closed=no_broker_shorts and no_working_orders)
         sendable, caps = [], []
         remaining = dict(broker_net)
@@ -1318,9 +1338,12 @@ class StagedStructureExit:
                 })
             status = current.status
             if flat_evidence:
-                if status not in ("entered", "cleanup_required"):
+                if status == "exiting" and current.metadata.get(OWNER_EXIT_ACTION):
+                    current = mark_closed(current)
+                elif status in ("entered", "cleanup_required"):
+                    current = mark_closed(mark_exiting(mark_exit_previewed(current)))
+                else:
                     return False
-                current = mark_closed(mark_exiting(mark_exit_previewed(current)))
                 current.completed_legs = []
                 current.metadata["protection_exit_evidence"] = flat_evidence
             if not self._runs().save_run_if_status(current, allowed_from=(status,), db=db):
@@ -1399,7 +1422,8 @@ class StagedStructureExit:
         return legs
 
     async def submit(
-        self, *, worker_run: Mapping[str, Any], trigger: Mapping[str, Any], retry_backoff_s: float = 0.0
+        self, *, worker_run: Mapping[str, Any], trigger: Mapping[str, Any], retry_backoff_s: float = 0.0,
+        action_id: str | None = None,
     ) -> Dict[str, Any]:
         """Submit ONE stage of the structure exit, or refuse by name.
 
@@ -1440,6 +1464,9 @@ class StagedStructureExit:
         expected_run_id = worker_run.get("owner_exit_option_run_id")
         if expected_run_id and str(run.strategy_run_id) != expected_run_id:
             return {"submitted": False, "complete": False, "reason": "option_run_binding_changed", "orders": []}
+        refusal = owner_exit_stage_refusal(run, action_id)
+        if refusal:
+            return {"submitted": False, "complete": False, "reason": refusal, "orders": []}
         if self._load_broker_positions is not None and run.status in ("exited", "settled"):
             return {"submitted": True, "complete": True, "reason": "run_flat", "orders": []}
         # 1. Translate the fills ordinary ingestion already confirmed for OUR
@@ -1588,11 +1615,31 @@ class StagedStructureExit:
                         "detail": detail,
                     }
 
+        owner_action = run.metadata.get(OWNER_EXIT_ACTION)
+        if owner_action:
+            # Require terminal receipts across coordinates, including after
+            # protection takes over an owner exit.
+            if (flat or any(order["transaction_type"] == "SELL" for order in orders)) and self.owner_terminal_pending(run):
+                return {"submitted": False, "complete": False, "reason": "stage_fills_pending", "orders": []}
+        if action_id:
+            if orders:
+                side = orders[0]["transaction_type"]
+                same_stage = next((row for row in reversed(records)
+                                   if row.get("action_id") == action_id
+                                   and any(leg.get("transaction_type") == side for leg in row.get("legs", []))), None)
+                if same_stage is not None:
+                    # The reduction executor owns recovery and any safe remainder
+                    # within a stage. A refused stage cannot mint another operation.
+                    reason = next((row["error"] for row in same_stage.get("leg_outcomes", []) if row.get("error")),
+                                  "short_close_incomplete" if side == "BUY" else "hedge_close_incomplete")
+                    return {"submitted": False, "complete": False, "reason": reason, "orders": []}
         if not orders:
             flat_evidence = None
             if self._load_broker_positions is not None and flat:
                 if not self.run_is_flat(run):
                     flat_evidence = "broker_positions_flat"
+                elif run.status == "exiting" and owner_action:
+                    flat_evidence = "confirmed_exit_fills"
                 elif run.status in ("entered", "cleanup_required") and any(
                     trade.get("stage_fill_id") for trade in run.trades
                 ):
@@ -1705,6 +1752,8 @@ class StagedStructureExit:
             "recorded_at": self._clock().isoformat(),
             "source": "owner_reduction_executor" if owner_reduction else "hosted_option_protection",
         }
+        if action_id:
+            claim["action_id"] = action_id
         if caps:
             claim["broker_position_caps"] = caps
         try:
