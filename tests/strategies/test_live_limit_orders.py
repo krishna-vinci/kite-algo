@@ -543,37 +543,6 @@ def test_sell_dispatch_checks_touch_only_for_entry(monkeypatch, increases, bid, 
         assert placed.payload["order"]["price"] == price
 
 
-def test_first_hedge_refuses_outside_touch_before_claiming(monkeypatch, hedged_entry):
-    parent, _, _ = hedged_entry
-    broker = _FakeBroker()
-    adapter = _adapter(broker=broker)
-    sequence = Mock()
-    begin_run = Mock()
-    monkeypatch.delenv("LIVE_OPTION_LIMIT_MAX_DRIFT_PCT", raising=False)
-    monkeypatch.setattr(adapter, "_check_binding", Mock(return_value={}))
-    monkeypatch.setattr(adapter, "_check_authority", Mock())
-    monkeypatch.setattr(adapter, "_check_approval", Mock())
-    monkeypatch.setattr(adapter, "_check_reservation", Mock(return_value={"reserved_notional_inr": 30000}))
-    monkeypatch.setattr(adapter, "_check_admission", Mock(return_value={}))
-    monkeypatch.setattr(adapter, "_check_lane_preconditions", Mock(return_value={}))
-    monkeypatch.setattr(adapter, "_begin_option_run", begin_run)
-
-    with pytest.raises(LiveRefusal) as refusal:
-        asyncio.run(adapter.submit(
-            {"plan_id": "plan-1", "plan_kind": "option_structure", "resolved_plan": {"legs": [{}, {}]}},
-            actor="test", run_binding={}, evaluation_authority={}, lane="option_structure",
-            step_specs=parent["step_spec"], sequence=sequence,
-            quote_reader=lambda leg: _quote(ltp=196.50, ask=198.00),
-        ))
-    assert refusal.value.reason_code == LIVE_LIMIT_PRICE_BOUND_EXCEEDED
-    assert refusal.value.detail["reason"] == "touch_outside_band"
-    assert refusal.value.detail["ask"] == 198.0
-    assert refusal.value.detail["bound_price_inr"] == 197.03025
-    begin_run.assert_not_called()
-    sequence.materialize.assert_not_called()
-    assert broker.intents == []
-
-
 @pytest.mark.parametrize("fill_price,ltp,bid,credit,bound,limit", [
     (193.55, 146.55, 146.50, 2.50, 145.31975, 146.50),
     (193.55, 146.55, 145.30, 2.50, 145.31975, None),

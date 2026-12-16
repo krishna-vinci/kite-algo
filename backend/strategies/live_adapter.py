@@ -2145,12 +2145,16 @@ class LivePlanAdapter:
         session_id: Optional[str],
         net_band_evidence: Optional[Mapping[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Price a gated leg or an immediate increase with a visible touch."""
+        """The bounded-LIMIT ``execution_order`` block for a GATED leg, or ``None``.
+
+        ``None`` means the leg is not gated (an immediate leg, or a MIS square-off
+        released by the platform clock): it keeps its current behaviour. Immediate
+        entry legs are NOT re-priced against the plan's frozen price: on options that
+        price is minutes old by approval time and a 0.5% band refuses most entries.
+        """
         rule = str(getattr(spec, "release_rule", "") or "")
         lane = str(getattr(spec, "lane", "") or "")
-        if not (is_gated_limit_step(lane=lane, spec=spec)
-                or (lane == "option_structure" and spec.increases_exposure
-                    and quote_book_touch(side, quote) is not None)):
+        if not is_gated_limit_step(lane=lane, spec=spec):
             return None
         plan_id = str(plan.get("plan_id") or "")
         step_no = int(getattr(spec, "step_no", 0) or 0)
