@@ -14,11 +14,13 @@ def _sum(values):
     return None if any(value is None for value in values) else sum(values, ZERO)
 
 
-def strategy_pnl(strategy_id: str, environment: str, *, session_factory=None, now=None) -> dict:
+def strategy_pnl(strategy_id: str, environment: str, *, session_factory=None, now=None, open_costs=None) -> dict:
     journal = StrategyJournal(session_factory)
     now = now or journal.clock()
     with journal.session_factory() as db:
-        trades, _ = load_trades(db, environment=environment, strategy_id=strategy_id, cutoff=now)
+        trades, _ = load_trades(
+            db, environment=environment, strategy_id=strategy_id, cutoff=now, open_costs=open_costs,
+        )
         outcomes = [trade["pnl"] for trade in trades]
         active = [trade["pnl"] for trade in trades if trade["status"] in {"open", "unreconciled"}]
         total = _sum(outcome["gross"] for outcome in outcomes)

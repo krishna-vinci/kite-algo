@@ -49,7 +49,12 @@ def live_exit():
     store.record_trades_once.side_effect = record_trades_once
     store.save_run_if_status.return_value = True
     session = MagicMock()
-    claim_rows = session.__enter__.return_value.execute.return_value.mappings.return_value
+    execute = session.__enter__.return_value.execute
+    claim_result = execute.return_value
+    claim_rows = claim_result.mappings.return_value
+    moved_result = Mock()
+    moved_result.mappings.return_value.all.return_value = []
+    execute.side_effect = lambda sql, _: moved_result if "journal_fill_reassignments" in str(sql) else claim_result
     place_orders = AsyncMock(return_value={"legs": [{"index": 0, "order_id": "close-1"}]})
 
     def positions(net):
@@ -90,12 +95,14 @@ def live_exit():
         store.claim_stage.reset_mock()
         return first["stage_digest"]
 
-    def ingest_fills(*quantities, order_id="close-1", leg=None):
+    def ingest_fills(*quantities, order_id="close-1", leg=None, reassigned=False):
         evidence = leg or {"transaction_type": "SELL", "tradingsymbol": symbol,
                            "instrument_token": 1234, "product": "NRML"}
         staged.order_fills.return_value = {order_id: [{
-            **evidence, "trade_id": f"fill-{index}", "quantity": quantity,
+            **evidence, "trade_id": f"fill-{index}", "order_id": order_id, "quantity": quantity,
         } for index, quantity in enumerate(quantities)]}
+        if reassigned:
+            moved_result.mappings.return_value.all.return_value = staged.order_fills.return_value[order_id]
 
     return submit, previous_attempt, place_orders, store, ingest_fills, claim_rows
 
@@ -220,18 +227,25 @@ async def test_owner_hedge_stage_requires_terminal_short_receipt_even_after_trad
 
 
 @pytest.mark.asyncio
-async def test_broker_flat_and_run_flat_finish_before_a_reattributed_fill_can_replay(live_exit):
+@pytest.mark.parametrize(("status", "reassigned", "complete"), [
+    ("COMPLETE", True, True), ("COMPLETE", False, False), ("OPEN", True, False),
+])
+async def test_flat_finalisation_requires_terminal_and_accounted_stage_fills(live_exit, status, reassigned, complete):
     submit, previous_attempt, place_orders, store, ingest_fill, _ = live_exit
-    await previous_attempt("COMPLETE", 65, broker_net=0)
+    await previous_attempt(status, 65, broker_net=0)
     run = store.get_run.return_value
     # This run was already closed by another accounted receipt. The stage's own
     # broker fill is now assigned to the other run that held the shared contract.
     run.trades.append({"leg_id": "hedge", "transaction_type": "SELL", "quantity": 65, "order_id": "other-close"})
-    ingest_fill(65)
+    ingest_fill(65, reassigned=reassigned)
     result = await submit()
-    assert result["complete"] and result["reason"] == "run_flat"
-    saved = store.save_run_if_status.call_args.args[0]
-    assert saved.status == "exited"
-    assert saved.metadata["protection_exit_evidence"] == "broker_and_ledger_flat"
+    assert result["complete"] is complete
+    assert result["reason"] == ("run_flat" if complete else "stage_fills_pending")
+    if complete:
+        saved = store.save_run_if_status.call_args.args[0]
+        assert saved.status == "exited"
+        assert saved.metadata["protection_exit_evidence"] == "broker_and_ledger_flat"
+    else:
+        store.save_run_if_status.assert_not_called()
     store.record_trades_once.assert_not_called()
     place_orders.assert_not_awaited()

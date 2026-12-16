@@ -652,6 +652,9 @@ class StagedStructureExit:
         """Require terminal receipts and own fills before advancing a live owner exit."""
         if run.metadata.get("execution_environment") != "live":
             return False
+        return self._terminal_pending(run, side=side)
+
+    def _terminal_pending(self, run, *, side=None, allow_reassigned=False):
         attempts = {
             (row["stage_digest"], row.get("attempt", 1)): row for row in self.stage_records(run)
         }
@@ -661,7 +664,9 @@ class StagedStructureExit:
                 continue
             if row.get("state") in (STAGE_SENDING, STAGE_UNKNOWN):
                 return True
-            if row.get("state") in (STAGE_SUBMITTED, STAGE_PARTIAL) and not self._stage_fills_accounted(run, row):
+            if row.get("state") in (STAGE_SUBMITTED, STAGE_PARTIAL) and not self._stage_fills_accounted(
+                run, row, allow_reassigned=allow_reassigned,
+            ):
                 return True
         return False
 
@@ -954,7 +959,7 @@ class StagedStructureExit:
             **observation,
         }
 
-    def _stage_fills_accounted(self, run: Any, stage: Mapping[str, Any]) -> bool:
+    def _stage_fills_accounted(self, run: Any, stage: Mapping[str, Any], *, allow_reassigned=False) -> bool:
         """Prove terminality and fill accounting against the same run snapshot as sizing."""
         try:
             legs = stage["legs"]
@@ -1009,21 +1014,45 @@ class StagedStructureExit:
                             or row["latest_status"] not in TERMINAL_ORDER_STATUSES):
                         return False
                     order_ids, filled = [order_id], row["last_seen_filled_quantity"]
-                if not self._run_has_stage_fills(run, leg, order_ids, filled):
+                if self._run_has_stage_fills(run, leg, order_ids, filled):
+                    continue
+                if not allow_reassigned or not self._run_has_stage_fills(
+                    run, leg, order_ids, filled, account_id=stage["account_id"],
+                ):
                     return False
             return True
         except Exception:  # missing or unreadable proof keeps the stage fenced
             return False
 
-    def _run_has_stage_fills(self, run, leg, order_ids, filled) -> bool:
+    def _run_has_stage_fills(self, run, leg, order_ids, filled, *, account_id=None) -> bool:
         if not order_ids or not all(order_ids) or type(filled) is not int or filled < 0:
             return False
-        accounted = sum(
-            int(trade["quantity"]) for trade in run.trades
+        trades = [
+            trade for trade in run.trades
             if trade.get("order_id") in order_ids and trade.get("leg_id") == leg.get("leg_id")
             and str(trade.get("transaction_type") or "").upper() == leg.get("transaction_type")
             and self._fill_matches_leg(trade, leg)
-        )
+        ]
+        accounted = sum(int(trade["quantity"]) for trade in trades)
+        if account_id and accounted < filled:
+            # A flat-run finalisation can account for the rest via durable ownership
+            # corrections. Hedge release and retries still require the run's own fills.
+            with self.session_factory() as db:
+                moved = db.execute(text("""
+                    SELECT f.order_id, f.trade_id, f.quantity, f.transaction_type,
+                           f.tradingsymbol, f.instrument_token, f.product
+                    FROM public.journal_fill_reassignments r
+                    JOIN public.order_trade_fills f USING (account_id, trade_id, order_id)
+                    WHERE r.account_id = :account AND r.from_option_run_id = :run_id
+                      AND r.order_id IN :ids
+                """).bindparams(bindparam("ids", expanding=True)), {
+                    "account": account_id, "run_id": str(run.strategy_run_id), "ids": order_ids,
+                }).mappings().all()
+            booked = {(trade.get("order_id"), trade.get("trade_id")) for trade in trades}
+            accounted += sum(
+                int(row["quantity"]) for row in moved
+                if (row["order_id"], row["trade_id"]) not in booked and self._fill_matches_leg(row, leg)
+            )
         return accounted == filled
 
     # -- evidence -----------------------------------------------------------
@@ -1494,6 +1523,8 @@ class StagedStructureExit:
             try:
                 positions = await self._load_broker_positions(account_id)
                 if self._broker_and_ledger_flat(run, positions):
+                    if self._terminal_pending(run, allow_reassigned=not run.metadata.get(OWNER_EXIT_ACTION)):
+                        return {"submitted": False, "complete": False, "reason": "stage_fills_pending", "orders": []}
                     closed = self._record_exit_observation(run, caps=[], flat_evidence="broker_and_ledger_flat")
                     return {
                         "submitted": closed, "complete": closed, "orders": [],

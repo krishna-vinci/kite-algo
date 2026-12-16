@@ -1255,7 +1255,7 @@ class StrategyPnl(BaseModel):
     total: float | None
     realized: float | None
     unrealized: float | None
-    as_of: datetime
+    as_of: datetime | None
 
 
 class StrategyNeedsAction(BaseModel):

@@ -142,7 +142,7 @@ def _scope_lock(db):
 
 def load_trades(
     db, *, environment, cutoff, owner=None, strategy_id=None,
-    day_start=None, historical=False, persist=False, observations=True,
+    day_start=None, historical=False, persist=False, observations=True, open_costs=None,
 ):
     trades, incidents = [], []
     if persist:
@@ -155,6 +155,8 @@ def load_trades(
         for episode in folded:
             for key, pos in episode.open_positions.items():
                 capacity[(key, pos.quantity > 0)] += abs(pos.quantity)
+                if open_costs is not None and episode.option_run_id is None:
+                    open_costs[key] = round(float(pos.average), 4)
         workers = {fill["worker_run"] for fill in fills if fill["worker_run"]}
         workers.update(run["worker_run_id"] for run in runs.values() if run["worker_run_id"])
         marks, triggers = _evidence(db, runs, workers, cutoff, observations=observations)

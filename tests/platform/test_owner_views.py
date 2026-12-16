@@ -238,6 +238,11 @@ def test_v2_pnl_uses_average_cost_and_last_close_for_a_carried_book(session_fact
     with session_factory.begin() as session:
         _strategy(session)
         _book(session, 1)
+
+    def journal_unavailable(*args, **kwargs):
+        raise RuntimeError("Journal unavailable")
+
+    monkeypatch.setattr(strategy_pnl, "strategy_pnl", journal_unavailable)
     # Two bought yesterday at 100. One sold today at 112 and one remains at 115.
     monkeypatch.setattr(
         strategy_pnl, "strategy_fills",
@@ -253,6 +258,16 @@ def test_v2_pnl_uses_average_cost_and_last_close_for_a_carried_book(session_fact
         }
     finally:
         strategy_pnl.pnl_context.reset(token)
+
+
+def test_v2_pnl_preserves_unknown_journal_values(monkeypatch):
+    from backend.platform import strategy_pnl
+
+    expected = {
+        "today": None, "total": None, "realized": 25, "unrealized": None, "as_of": None,
+    }
+    monkeypatch.setattr(strategy_pnl, "strategy_pnl", lambda *args, **kwargs: {**expected, "net": None})
+    assert strategy_pnl.get_strategy_pnl("hs_1", "live") == expected
 
 
 def test_v2_option_overview_does_not_report_flat_run_legs():

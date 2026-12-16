@@ -1,4 +1,4 @@
-"""Shared per-strategy P&L using the owner views' average-cost fill replay."""
+"""Shared per-strategy P&L with a fallback for unavailable journal reads."""
 
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -7,6 +7,7 @@ import logging
 
 from sqlalchemy import select
 
+from backend.journaling.strategy_pnl import strategy_pnl
 from backend.options.protection.policy_edit import number
 from backend.platform.owner_views import strategy_fills, trade_results
 from backend.strategies.attribution_models import StrategyPositionProjection
@@ -14,6 +15,8 @@ from backend.strategies.market_session import IST
 from backend.strategies.models import HostedStrategy
 
 logger = logging.getLogger(__name__)
+
+
 @dataclass
 class StrategyPnlContext:
     session_factory: object
@@ -45,6 +48,23 @@ def _marked(positions, ticks, field):
 def get_strategy_pnl(strategy_id, environment):
     """Return gross today/total and the realized/unrealized split in INR."""
     context = pnl_context.get()
+    costs = {} if context is not None else None
+    try:
+        result = strategy_pnl(
+            strategy_id, environment,
+            session_factory=context.session_factory if context is not None else None,
+            now=context.now if context is not None else None,
+            open_costs=costs,
+        )
+    except Exception:
+        logger.warning("Journal P&L could not be read for strategy %s", strategy_id, exc_info=True)
+        return _legacy_strategy_pnl(strategy_id, environment, context)
+    if context is not None:
+        context.averages[(strategy_id, environment)] = costs
+    return {key: result[key] for key in ("today", "total", "realized", "unrealized", "as_of")}
+
+
+def _legacy_strategy_pnl(strategy_id, environment, context):
     if context is None:
         from backend.app.bootstrap import market_data_runtime
         from backend.app.database import SessionLocal

@@ -69,7 +69,7 @@ plans.
 | mcp-go | `compose.mcp-go.yml:8-34` (profile `mcp`) | Go MCP adapter, 73 tools | 18789:8788 |
 
 - **Migrations.** `alembic upgrade head` runs before uvicorn (`compose.yml:123`, `Dockerfile:42`). The repository head
-  is `20261209_000064` (delivery holding observations), following `20261209_000063` (Kite fill timestamps).
+  is `20261216_merge_stratapi_journal`, which joins the strategy archive and journal v3 revisions.
   Reading an admission policy leaves the stored limits and grant records intact.
   - **PARTIAL:** lifespan startup also executes `backend/schema.sql` (`backend/app/bootstrap.py:48-61,296`,
     `backend/app/database.py:26-33`). There are two schema paths.
@@ -389,7 +389,8 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   - `GET /api/strategies/overview` powers the Strategies list, detail header and dock. It reports
     positions from the strategy book and option-run ledgers, exit distances from protection metrics,
     and only actionable owner alerts (`backend/platform/strategy_overview.py`). The overview reads
-    gross strategy P&L through `backend/platform/strategy_pnl.py:get_strategy_pnl`.
+    gross strategy P&L from journal v3 through `backend/platform/strategy_pnl.py:get_strategy_pnl`.
+    It falls back to average-cost fill replay if the journal lookup raises.
   - Archive and unarchive require a flat book and no active jobs or unresolved execution work.
     Archiving disables the hosted definition and schedule in one transaction. Unarchive makes the
     definition runnable and leaves the schedule off. Pause and resume use schedule enablement.
@@ -398,7 +399,8 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     The editor checks the read digest, validates the exits, and records the owner, timestamp and
     old and new policy on the option run (`backend/options/protection/policy_edit.py`).
   - Staged live option exits finalize an entered run when fresh broker positions and the run's
-    ledger both prove it flat. The stage receipt can refer to a fill reassigned to another run
+    ledger both prove it flat. The finaliser respects the owner action and requires terminal stage
+    receipts and accounted fills. Audited reassignments count toward this flat-run proof
     (`backend/options/protection/staged_exit.py`).
   - See [Strategies v2 API](plans/api/strategies-v2.md) for request and response examples.
 - **UI** (`frontend-next/features/strategies/components/*`):
@@ -1107,6 +1109,10 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   Execution-request decisions and protection exits are attached to their originating runs
   (`backend/strategies/journal_bridge.py`). Journal rules are not enforced by admission (they carry no
   machine-checkable condition).
+- **Journal v3:** `GET /api/journal/v3/day` shows one trade per option run or continuous code position episode,
+  including legs, charges, exit evidence, incidents and an automatic daily review. Audited fill reassignment
+  is shared by the option ledger, attribution and journal. Strategy Performance and the Analytics comparison
+  use the same closed trades. See [Journal v3 API](plans/api/journal-v3.md).
 - **Paper runtime: EXISTS.** Fills, margin and charge heuristics, and account reset/upsert
   (`/api/system/paper/accounts/...`).
 - **Shared runtime helpers.** `backend/algo_runtime` holds account-scope parsing, execution attribution,
@@ -1247,10 +1253,6 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
     - Risk policy is API-only.
     - No inbound Telegram commands.
     - The writer enforces shared rolling-minute and IST daily limits. There is no cap per plan.
-12. **Owner Exit needs a second request for hedges (fix in progress).** One Exit request closes the short stage.
-    The withheld hedge releases only after a second request.
-13. **Journal is per leg, not per run (fix in progress).** The journal projects instrument-level episodes, so a
-    hedged option run can show as separate leg cards instead of one trade.
 14. **Host `DOCKER-USER` rules do not block app traffic.** Tailscale's forward chain bypasses `DOCKER-USER`
     iptables rules. Use the app container's network namespace for network-drop tests.
 

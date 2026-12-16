@@ -260,6 +260,17 @@ def test_overnight_code_pnl_today_is_the_change_since_prior_close(disposable_db)
     assert pnl["realized"] == Decimal("0")
     assert pnl["unrealized"] == Decimal("40")
     assert pnl["as_of"] == datetime(2026, 12, 16, 5, 0, tzinfo=timezone.utc)
+    from backend.platform.strategy_pnl import StrategyPnlContext, get_strategy_pnl, pnl_context
+
+    context = StrategyPnlContext(sf, {}, NOW)
+    token = pnl_context.set(context)
+    try:
+        assert get_strategy_pnl("code", "paper") == {
+            key: pnl[key] for key in ("today", "total", "realized", "unrealized", "as_of")
+        }
+        assert context.averages[("code", "paper")] == {(738561, "CNC"): 90}
+    finally:
+        pnl_context.reset(token)
 
 
 def test_trigger_evidence_metrics_and_incidents(disposable_db):
