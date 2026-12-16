@@ -1424,6 +1424,16 @@ class _MisKite:
     def margins(self):
         return {"equity": {"available": {"live_balance": 1_000_000.0}}}
 
+    def positions(self):
+        trades = [t for ts in self.trades.values() for t in ts]
+        buys = sum(t["quantity"] for t in trades if t["transaction_type"] == "BUY")
+        sells = sum(t["quantity"] for t in trades if t["transaction_type"] == "SELL")
+        return {"net": [{
+            "exchange": "NSE", "tradingsymbol": INFY, "product": "MIS",
+            "instrument_token": INFY_TOKEN, "quantity": buys - sells,
+            "day_buy_quantity": buys, "day_sell_quantity": sells,
+        }]}
+
     def place_order(self, **order):
         order_id = f"MIS-{len(self.placed) + 1}"
         self.placed[order_id] = {
@@ -1641,7 +1651,11 @@ def test_mis_exit_through_worker_route_and_writer(pg, live_env, mis_kite, fake_k
                         patch.setattr(env.broker, "handle", squareoff_before_claim)
                         result = await dispatch()
                     assert result["status"] == "refused", result
-                    assert result["refusal_code"] == "LIVE_MIS_EXIT_SIZE_CHANGED", result
+                    # The Kite-side position check (ba622d6) now refuses before the write claim.
+                    assert result["refusal_code"] in {
+                        "LIVE_MIS_EXIT_SIZE_CHANGED",
+                        "Kite shows less of this position than the exit would close",
+                    }, result
                 else:
                     result = await dispatch()
                 if exit_path != "stale_book":
@@ -1655,7 +1669,12 @@ def test_mis_exit_through_worker_route_and_writer(pg, live_env, mis_kite, fake_k
             assert [(o["transaction_type"], o["quantity"]) for o in mis_kite.placed.values()] == [
                 ("BUY", 5), ("SELL", held),
             ]
-            if exit_path != "stale_book":
+            if exit_path == "stale_book":
+                # The refusal now happens before the writer's claim, so the
+                # other exit's fills are published here, not by the refused step.
+                publish_book_now(env.factory, account_id=env.account_scope, strategy_id=strategy_id,
+                                 execution_environment="live")
+            else:
                 exit_counts = await _mis_fill(mis_kite, env, "MIS-2", held)
                 if exit_path == "squareoff":
                     publish_book_now(env.factory, account_id=env.account_scope, strategy_id=strategy_id,
@@ -3238,9 +3257,11 @@ def test_live_interval_mis_standing_protection(pg, live_env, mis_kite, fake_kite
     env.session.now = start - timedelta(minutes=1)
     from backend.api.routers import worker_shared
     from backend.api.services import hosted_attempt
+    from backend.strategies import execution_requests, plan_pipeline
 
-    for module in (repository, scheduling, hosted_lifecycle, worker_shared):
+    for module in (repository, scheduling, hosted_lifecycle, worker_shared, execution_requests, plan_pipeline):
         monkeypatch.setattr(module, "_utcnow", lambda: env.session().astimezone(timezone.utc))
+    monkeypatch.setattr(env.executor, "_clock", lambda: env.session().astimezone(timezone.utc))
     monkeypatch.setattr(hosted_attempt, "_now", lambda: env.session().astimezone(timezone.utc))
     from backend.strategies import live_authority
 
