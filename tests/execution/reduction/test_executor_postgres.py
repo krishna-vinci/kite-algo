@@ -2107,8 +2107,9 @@ async def test_corporate_action_confirm_and_flatten(context, monkeypatch, delive
         assert not alert.called
     holding.update(quantity=account_units * new // old, average_price=100 * old / new,
                    exchange="BSE", instrument_token=500875)
-    corporate_actions.observe_holdings(context.factory, ACCOUNT, [holding], [], context.clock())
-    corporate_actions.observe_holdings(context.factory, ACCOUNT, [holding], [], context.clock() + timedelta(seconds=1))
+    observed = datetime.now(timezone.utc)
+    corporate_actions.observe_holdings(context.factory, ACCOUNT, [holding], [], observed - timedelta(seconds=1))
+    corporate_actions.observe_holdings(context.factory, ACCOUNT, [holding], [], observed)
     assert alert.call_count == 1
     assert [row["net_quantity"] for row in await book.open_positions(**scope)] == [strategy_units]
 
@@ -2199,14 +2200,34 @@ async def test_corporate_action_confirmation_rejects_a_second_credit(context, mo
         db.execute(text("DELETE FROM strategy_holding_observations"))
         db.execute(text("DELETE FROM strategy_position_projection WHERE strategy_id != :strategy"),
                    {"strategy": strategy_id})
-    for index, units in enumerate((10, 20, 40)):
-        holding.update(quantity=units, average_price=1000 / units)
-        corporate_actions.observe_holdings(context.factory, ACCOUNT, [holding], [],
-                                           context.clock() - timedelta(hours=3 - index))
+    now = datetime.now(timezone.utc)
+    observe = corporate_actions.observe_holdings
+    observe(context.factory, ACCOUNT, [holding], [], now - timedelta(hours=3))
+    holding.update(quantity=20, average_price=50)
+    observe(context.factory, ACCOUNT, [holding], [], now - timedelta(hours=2))
     case, = [case for case in corporate_actions.list_open(context.factory, "app:executor-test")
              if case["strategy_id"] == strategy_id]
-    with pytest.raises(HTTPException, match="latest holding"):
+
+    def confirm():
         corporate_actions.resolve(context.factory, "app:executor-test", case["id"], "2:1")
+
+    with pytest.raises(HTTPException, match="fresh holding"):
+        confirm()
+    for index, unavailable in enumerate(([], [dict(holding, discrepancy=True)])):
+        stamp = now - timedelta(seconds=10 - index * 3)
+        observe(context.factory, ACCOUNT, [holding], [], stamp)
+        observe(context.factory, ACCOUNT, unavailable, [], stamp + timedelta(seconds=1))
+        observe(context.factory, ACCOUNT, [holding], [], stamp)  # A delayed older poll cannot undo an absence.
+        with pytest.raises(HTTPException, match="latest holding"):
+            confirm()
+    holding.update(quantity=40, average_price=25)
+    observe(context.factory, ACCOUNT, [holding], [], now)
+    with pytest.raises(HTTPException, match="latest holding"):
+        confirm()
+    holding.update(quantity=20, average_price=50)
+    observe(context.factory, ACCOUNT, [holding], [], now + timedelta(hours=1))
+    with pytest.raises(HTTPException, match="fresh holding"):
+        confirm()
     assert [row["net_quantity"] for row in await book.open_positions(**scope)] == [10]
     corporate_actions.resolve(context.factory, "app:executor-test", case["id"])
 

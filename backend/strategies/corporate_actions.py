@@ -17,6 +17,8 @@ from backend.platform.owner_alerts import alert_owner_nowait
 REASON = "CORPORATE_ACTION_SUSPECTED"
 CONFIRMED = "CORPORATE_ACTION_CONFIRMED"
 CASH_EXCHANGES = ("NSE", "BSE")
+# Two default account-ingest periods. A delayed poll cannot renew old evidence.
+HOLDING_CONFIRMATION_MAX_AGE_SECONDS = 120
 logger = logging.getLogger(__name__)
 
 
@@ -152,11 +154,21 @@ def _log(db, event, action, detail, owner=None):
     """), dict(id=event, action=action, owner=owner, detail=json.dumps(detail)))
 
 
+def _invalidate_latest(db, params):
+    # Preserve the historical basis for detection but revoke the
+    # current observation, including when a share disappeared.
+    db.execute(text("""
+        UPDATE public.strategy_holding_observations
+        SET observed_at = :at, baseline = baseline - 'latest'
+        WHERE account_id = :account AND tradingsymbol = :symbol AND observed_at < :at
+    """), params)
+
+
 def observe_holdings(session_factory, account, holdings, trades, now, *, symbol=None):
     """Compare valid holding reads, scoped to shares with a live strategy book."""
     from backend.strategies.conversion import pending
 
-    if holdings is None or not isinstance(trades, list):
+    if not isinstance(holdings, list):
         return
     with session_factory() as db:
         if db.get_bind().dialect.name != "postgresql":
@@ -164,14 +176,13 @@ def observe_holdings(session_factory, account, holdings, trades, now, *, symbol=
         symbols = {book["tradingsymbol"] for book in _books(db, account, symbol)}
     for share in sorted(symbols):
         after = _share_holding(holdings, share, now)
-        if not after:
-            continue
         alerts = []
         with session_factory.begin() as db:
             lock_share(db, account, share)
-            if pending(db, account, symbol=share):
-                continue
             params = dict(account=account, symbol=share, at=now)
+            if not after or not isinstance(trades, list) or pending(db, account, symbol=share):
+                _invalidate_latest(db, params)
+                continue
             previous = db.execute(text("""
                 SELECT * FROM public.strategy_holding_observations
                 WHERE account_id = :account AND tradingsymbol = :symbol
@@ -185,6 +196,7 @@ def observe_holdings(session_factory, account, holdings, trades, now, *, symbol=
                 changed = delta or before["average_price"] != after["average_price"]
                 traded = _traded_quantity(db, account, share, before, trades) if changed else 0
                 if traded is None:
+                    _invalidate_latest(db, params)
                     continue
                 ratio = _proposal_ratio(before, after) if delta > traded else None
                 if ratio:
@@ -231,13 +243,14 @@ def observe_for_order(session_factory, account, kite, symbol):
         return
     now = datetime.now(timezone.utc)
     holdings = read_holdings(kite)
-    if holdings is None or _share_holding(holdings, symbol, now) is None:
+    if holdings is None:
         return
-    try:
-        trades = kite.trades()
-    except Exception:
-        logger.warning("Could not verify Kite trades for the holding check", exc_info=True)
-        return
+    trades = None
+    if _share_holding(holdings, symbol, now):
+        try:
+            trades = kite.trades()
+        except Exception:
+            logger.warning("Could not verify Kite trades for the holding check", exc_info=True)
     observe_holdings(session_factory, account, holdings, trades, now, symbol=symbol)
 
 
@@ -332,12 +345,17 @@ def _confirm(db, store, service, row, ratio, ratio_text, owner):
     # Detection can deliberately retain an older cost basis while another
     # share credit is pending. Confirmation must use the latest observation.
     observation = db.execute(text("""
-        SELECT baseline FROM public.strategy_holding_observations
+        SELECT baseline, observed_at FROM public.strategy_holding_observations
         WHERE account_id = :account AND tradingsymbol = :symbol
-    """), dict(account=account, symbol=symbol)).scalar_one_or_none()
-    latest = (observation or {}).get("latest")
+    """), dict(account=account, symbol=symbol)).mappings().one_or_none()
+    latest = observation and observation["baseline"].get("latest")
     if not latest or any(latest[key] != evidence["after"][key] for key in ("quantity", "isin", "average_price")):
         raise HTTPException(409, "The latest holding does not confirm this change. Review the current shares in Kite.")
+
+    observed_at = observation["observed_at"]
+    age = (datetime.now(timezone.utc) - observed_at).total_seconds()
+    if not 0 <= age <= HOLDING_CONFIRMATION_MAX_AGE_SECONDS:
+        raise HTTPException(409, "Wait for a fresh holding observation before confirming this change.")
 
     runs = store.bound_run_ids(account_id=account, strategy_id=strategy, execution_environment="live", db=db)
     orders, _ = store.resolve_owned_orders(account_id=account, db=db)

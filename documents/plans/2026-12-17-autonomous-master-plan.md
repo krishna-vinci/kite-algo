@@ -821,3 +821,5 @@ New work starts at `feccdc4`. [Verification and findings](../operations/autonomy
 - **G · Keep proven roll exits available through expiry warnings.** Independent review found an expiry warning could stall a proven replacement. Serialized transitions now protect the release and preserve owner intervention. Funding age includes the first broker read. 207 tests plus 15 subtests and seven selected database checks passed.
 
 - **A · Exercise the worker gateway over HTTP and WebSocket.** Real nginx through a temporary Unix socket passed both allowed HTTP prefixes, four denials and the WebSocket frame test. This supersedes the earlier missing-nginx limitation. The trusted application here was a local stub.
+
+- **F · Revoke obsolete holdings evidence before confirming share adjustments.** A missing or invalid holding can no longer confirm an older adjustment. Seven database cases passed twice, including a delayed poll, second credit and duplicate confirmation.

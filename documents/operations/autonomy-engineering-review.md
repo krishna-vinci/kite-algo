@@ -221,3 +221,14 @@ The opt-in run passed one test. The default run skipped one test without startin
 ### Evidence boundary
 
 This check exercises the gateway against an application stub on loopback. It leaves bwrap capability, runner socket access and real platform route authorization to their separate checks. No production port, container, application credentials, database or orders were touched.
+
+## F · Revoke obsolete holdings evidence before confirming share adjustments
+
+## F follow-up
+
+- backend/strategies/corporate_actions.py clears the latest observation on a missing, ambiguous or invalid holding, invalid trade evidence, or a pending conversion. It preserves the historical basis and advances the observation timestamp under the share lock, preventing older polls from restoring the invalidated evidence. The writer-side observation now also passes a successful empty result through invalidation. Confirmation requires a matching observation no more than 120 seconds old, never in the future.
+- tests/execution/reduction/test_executor_postgres.py uses current confirmation times and exercises stale and future observations, disappearance, a discrepancy, reordered delivery and a second credit without changing attributed units.
+
+`PYTHON_DOTENV_DISABLED=1 A1_EXECUTOR_PG_TEST=1 RECONCILIATION_PG_ADMIN=postgresql://postgres:testonly@127.0.0.1:15433/postgres DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated timeout 240 .venv/bin/python -m pytest tests/execution/reduction/test_executor_postgres.py -k "corporate_action" -q -x --tb=short --show-capture=no --disable-warnings` passed 7, 136 deselected, 5 warnings on both runs including the final future-timestamp regression.
+
+Platform reference text. Confirming a suspected split or bonus requires a matching Kite holding no more than 120 seconds old. Absent or invalid holdings revoke the latest observation immediately. A failed holdings request cannot advance freshness. The 120-second choice covers two default account-ingest periods (backend/app/background.py:99–103). Slower custom schedules can leave confirmation unavailable between polls. No extra broker request at confirmation, external owner alert, deployment, funds or live action.
