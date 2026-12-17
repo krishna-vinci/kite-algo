@@ -110,6 +110,19 @@ class ChildContext:
         )
         return self._session_cache
 
+    def cadence(self, trigger=None, *, day: Optional[str] = None, lookbacks=()):
+        """Bind a trigger from setup parameters or strategy code to a verified session."""
+        from .cadence import Cadence
+
+        trigger = self.params["trigger"] if trigger is None else trigger
+        if self.session:
+            if day is not None and day != self.session.date:
+                raise ValueError("cadence must use the bound session date")
+            day = self.session.date
+        if day is None:
+            raise ValueError("finite cadence requires its intended trading date")
+        return Cadence(self, trigger, day=day, lookbacks=lookbacks)
+
     def progress(self, note: Optional[str] = None) -> Dict[str, Any]:
         """Report progress to the hosted attempt (the child's own liveness)."""
         return self.run.progress(note)

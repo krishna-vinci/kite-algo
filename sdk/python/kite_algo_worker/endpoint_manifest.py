@@ -63,6 +63,7 @@ WORKER_HTTP_ENDPOINTS = (
     _e("GET", "/worker/health", "health"),
     _e("POST", "/worker/indicators", "calculate_indicator"),
     _e("POST", "/worker/heartbeat", "heartbeat", mutates=True),
+    _e("POST", "/worker/market/cadence/preview", "preview_cadence"),
     _e("GET", "/worker/market/calendar", "get_market_calendar"),
     _e("GET", "/worker/market/calendar/status", "get_market_calendar_status"),
     _e("GET", "/worker/market/candles", "get_candles"),

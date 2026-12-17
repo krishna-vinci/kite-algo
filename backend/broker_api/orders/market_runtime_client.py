@@ -1,7 +1,9 @@
 import asyncio
 import logging
+import math
 import os
 import time
+from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import quote
@@ -174,6 +176,99 @@ class TickSubscription:
         return await self.get()
 
 
+class FeedGap(RuntimeError):
+    """The ordered consumer must rebuild before processing more live input."""
+
+
+def _feed_position(tick: Dict[str, Any]) -> tuple[int, str, int]:
+    shard, epoch, sequence = (tick.get(key) for key in ("shard_id", "feed_epoch", "sequence"))
+    if (type(shard) is not int or not 1 <= shard <= 3 or type(sequence) is not int or sequence <= 0
+            or not isinstance(epoch, str) or not epoch.isascii() or not epoch.isdecimal()
+            or epoch.startswith("0") or len(epoch) > 20):
+        raise FeedGap("invalid_cursor")
+    return shard, epoch, sequence
+
+
+class OrderedTickSubscription(TickSubscription):
+    """A single consumer of all shards. Filter instruments only after checking continuity."""
+
+    def __init__(self, *, max_age_seconds, cursors, **kwargs):
+        super().__init__(**kwargs)
+        if isinstance(max_age_seconds, bool) or not math.isfinite(max_age_seconds) or max_age_seconds <= 0:
+            raise ValueError("max_age_seconds must be positive and finite")
+        self._max_age_seconds = max_age_seconds
+        # Last enqueued positions are private. Only the caller knows which
+        # delivered positions were committed with strategy state.
+        self._positions = dict(cursors or {})
+        for shard, (epoch, sequence) in self._positions.items():
+            _feed_position({"shard_id": shard, "feed_epoch": epoch, "sequence": sequence})
+        self.gap: Optional[str] = None
+
+    def _fail(self, reason: str) -> None:
+        if self.gap is not None:
+            return
+        self.gap = reason
+        if self._queue.empty():
+            self._queue.put_nowait({})  # wake a waiting get()
+        self.close()
+
+    def _put_nowait(self, tick: Dict[str, Any]) -> None:
+        if self._closed:
+            return
+        try:
+            shard, epoch, sequence = _feed_position(tick)
+        except FeedGap as exc:
+            self._fail(str(exc))
+            return
+        previous = self._positions.get(shard)
+        if previous is not None:
+            if epoch != previous[0]:
+                self._fail("epoch_changed")
+                return
+            if sequence != previous[1] + 1:
+                self._fail("sequence_gap" if sequence > previous[1] else "duplicate_or_reordered")
+                return
+        if self._queue.full():
+            self.dropped += 1
+            if self._on_drop is not None:
+                self._on_drop()
+            self._fail("queue_overflow")
+            return
+        self._positions[shard] = (epoch, sequence)
+        self._queue.put_nowait(tick)
+
+    def _checked(self, tick):
+        if self.gap:
+            raise FeedGap(self.gap)
+        if tick is None:
+            return None
+        # Validate at consumption, since a fresh queued tick can expire while
+        # an earlier decision runs. Exchange time is optional on LTP ticks.
+        now = datetime.now(timezone.utc)
+        for field in ("received_at", "exchange_timestamp"):
+            stamp = tick.get(field)
+            if stamp is None and field == "exchange_timestamp":
+                continue
+            if (not isinstance(stamp, datetime) or stamp.tzinfo is None
+                    or not 0 <= (now - stamp).total_seconds() <= self._max_age_seconds):
+                self._fail("stale_or_invalid_timestamp")
+                raise FeedGap(self.gap)
+        return deepcopy(tick)
+
+    async def get(self) -> Dict[str, Any]:
+        if self.gap:
+            raise FeedGap(self.gap)
+        try:
+            tick = await asyncio.wait_for(self._queue.get(), timeout=self._max_age_seconds)
+        except asyncio.TimeoutError:
+            self._fail("feed_timeout")
+            raise FeedGap(self.gap) from None
+        return self._checked(tick)
+
+    def get_nowait(self) -> Optional[Dict[str, Any]]:
+        return self._checked(super().get_nowait())
+
+
 class MarketDataRuntime:
     def __init__(self, *, realtime_positions_service=None, tick_flush_ms: int = 100):
         self.redis = get_redis()
@@ -193,6 +288,8 @@ class MarketDataRuntime:
         self._tick_lock = asyncio.Lock()
         self._tick_listeners: List[Callable[[int, Dict[str, Any]], None]] = []
         self._tick_subscriptions: List[TickSubscription] = []
+        self._ordered_subscriptions: List[OrderedTickSubscription] = []
+        self._feed_gap_total = 0
         self._dropped_tick_total = 0
         self._order_update_listeners: List[Callable[[Dict[str, Any]], None]] = []
 
@@ -229,6 +326,62 @@ class MarketDataRuntime:
         self._tick_subscriptions.append(subscription)
         return subscription
 
+    def subscribe_ordered_ticks(
+        self, *, max_age_seconds: float, maxsize: int = 1024,
+        cursors: Optional[Dict[int, tuple[str, int]]] = None, name: str = "strategy",
+    ) -> OrderedTickSubscription:
+        """Start at live attachment or resume after explicitly committed shard cursors."""
+        if type(maxsize) is not int or maxsize <= 0:
+            raise ValueError("maxsize must be a positive integer")
+
+        def remove() -> None:
+            self._ordered_subscriptions.remove(subscription)
+            if subscription.gap:
+                self._feed_gap_total += 1
+
+        subscription = OrderedTickSubscription(
+            maxsize=maxsize, max_age_seconds=max_age_seconds, cursors=cursors, name=name,
+            on_close=remove, on_drop=lambda: setattr(self, "_dropped_tick_total", self._dropped_tick_total + 1),
+        )
+        self._ordered_subscriptions.append(subscription)
+        return subscription
+
+    def _feed_gap(self, reason: str) -> None:
+        for subscription in list(self._ordered_subscriptions):
+            subscription._fail(reason)
+
+    async def replay_ticks(
+        self, shard_id: int, feed_epoch: str, after_sequence: int, through_sequence: int,
+    ) -> tuple[Dict[str, Any], ...]:
+        """Read a complete bounded range for reconstruction only. Never update live caches."""
+        _feed_position({"shard_id": shard_id, "feed_epoch": feed_epoch, "sequence": through_sequence})
+        if type(after_sequence) is not int or not 0 <= after_sequence < through_sequence:
+            raise FeedGap("invalid_cursor")
+        count = through_sequence - after_sequence
+        if count > 4096:
+            raise FeedGap("outside_retention")
+        if self.runtime_status.get("replay_enabled") is False:
+            raise FeedGap("replay_disabled")
+        try:
+            rows = await self.redis.xrange(
+                f"market:ordered:{shard_id}", min=f"{feed_epoch}-{after_sequence + 1}",
+                max=f"{feed_epoch}-{through_sequence}", count=count,
+            )
+            if len(rows) != count:
+                raise FeedGap("replay_incomplete")
+            ticks = []
+            for sequence, (event_id, values) in enumerate(rows, start=after_sequence + 1):
+                tick = self._normalize_tick_payload(fastjson.loads(values["tick"]))
+                if (event_id != f"{feed_epoch}-{sequence}" or tick is None
+                        or _feed_position(tick) != (shard_id, feed_epoch, sequence)):
+                    raise FeedGap("replay_mismatch")
+                ticks.append({**tick, "replayed": True})
+            return tuple(ticks)
+        except FeedGap:
+            raise
+        except Exception as exc:
+            raise FeedGap("replay_unavailable") from exc
+
     @property
     def tick_listener_count(self) -> int:
         return len(self._tick_listeners)
@@ -245,6 +398,8 @@ class MarketDataRuntime:
         return {
             "tick_listener_count": self.tick_listener_count,
             "dropped": self.dropped,
+            "ordered_consumers": len(self._ordered_subscriptions),
+            "feed_gaps": self._feed_gap_total,
         }
 
     def add_order_update_listener(
@@ -286,6 +441,7 @@ class MarketDataRuntime:
         if not self._running:
             return
         self._running = False
+        self._feed_gap("runtime_stopped")
         tasks = list(self._tasks.values())
         for task in tasks:
             task.cancel()
@@ -351,7 +507,7 @@ class MarketDataRuntime:
             except Exception:
                 continue
             tick = self._normalize_tick_payload(payload)
-            if tick:
+            if tick and not tick.get("replayed"):
                 self.latest_ticks[token] = tick
 
     async def get_tick(self, token: int) -> Optional[Dict[str, Any]]:
@@ -427,6 +583,8 @@ class MarketDataRuntime:
                     payload = fastjson.loads(raw_payload) if isinstance(raw_payload, str) else raw_payload
                     await on_message(payload)
                 except RedisConnectionError:
+                    if loop_name in {"ticks", "status"}:
+                        self._feed_gap("redis_disconnect")
                     logger.warning("Market runtime %s loop lost Redis pubsub; retrying in %.1fs", loop_name, retry_delay)
                     if pubsub is not None:
                         try:
@@ -439,6 +597,8 @@ class MarketDataRuntime:
                 except asyncio.CancelledError:
                     break
                 except Exception:
+                    if loop_name in {"ticks", "status"}:
+                        self._feed_gap("feed_error")
                     logger.error("Market runtime %s loop failed", loop_name, exc_info=True)
                     await asyncio.sleep(1)
         finally:
@@ -455,12 +615,19 @@ class MarketDataRuntime:
     async def _handle_tick_message(self, payload: Dict[str, Any]) -> None:
         tick = self._normalize_tick_payload(payload)
         if not tick:
+            self._feed_gap("invalid_tick")
+            return
+        if tick.get("replayed"):
+            self._feed_gap("replayed_input")
             return
         token = int(tick["instrument_token"])
         self.latest_ticks[token] = tick
         async with self._tick_lock:
             self._pending_position_ticks[token] = tick
         self._notify(self._tick_listeners, token, tick)
+        if self._ordered_subscriptions:
+            for subscription in list(self._ordered_subscriptions):
+                subscription._put_nowait(tick)
 
     async def _positions_tick_loop(self) -> None:
         while self._running:
@@ -481,6 +648,19 @@ class MarketDataRuntime:
 
     async def _handle_status_message(self, payload: Dict[str, Any]) -> None:
         if isinstance(payload, dict):
+            if self._ordered_subscriptions:
+                if payload.get("replay_dropped", 0) != self.runtime_status.get("replay_dropped", 0):
+                    self._feed_gap("replay_loss")
+                shards = {item["shard_id"]: item for item in payload.get("shards") or ()}
+                for subscription in list(self._ordered_subscriptions):
+                    for shard_id, cursor in subscription._positions.items():
+                        shard = shards.get(shard_id, {})
+                        if not shard.get("connected") or shard.get("status") != "connected":
+                            subscription._fail("shard_disconnected")
+                            break
+                        if shard.get("feed_epoch") != cursor[0]:
+                            subscription._fail("epoch_changed")
+                            break
             self.runtime_status = payload
             heartbeat("market_runtime", detail="Market runtime status received", meta=self.tick_status_meta())
 

@@ -962,6 +962,8 @@ def _change_schedule_enabled(repo, owner, strategy_id, enabled):
         raise HTTPException(status_code=404, detail="Schedule not found") from exc
     except StrategyDisabled as exc:
         raise HTTPException(status_code=409, detail="STRATEGY_DISABLED") from exc
+    except StrategyConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return strategy, row
 
 

@@ -196,6 +196,20 @@ class OwnedOptionRunsCoverage(BaseModel):
     reason: str = ""
 
 
+class OwnedFillEvent(BaseModel):
+    event_id: str
+    occurred_at: datetime
+    instrument_token: int
+    product: str
+    signed_quantity: int
+
+
+class OwnedFillPage(BaseModel):
+    since: datetime
+    truncated: bool
+    events: List[OwnedFillEvent]
+
+
 class OwnedPositionsResponse(BaseModel):
     """The run-bound view of its canonical strategy's own book and pending work.
 
@@ -212,6 +226,7 @@ class OwnedPositionsResponse(BaseModel):
     account_id: str
     execution_environment: str
     projection: ProjectionPublication
+    recent_fills: Optional[OwnedFillPage] = None
     positions: List[OwnedPositionRow] = Field(default_factory=list)
     pending: List[PendingWorkRow] = Field(default_factory=list)
     #: This strategy's own option runs, discovered from its bound attempts. An

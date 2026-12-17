@@ -725,9 +725,12 @@ class AsyncKiteAlgoWorkerClient:
             params={"strategy_run_id": str(strategy_run_id)},
         )
 
-    async def get_owned_work(self, strategy_run_id: str) -> JsonDict:
+    async def get_owned_work(self, strategy_run_id: str, *, include_recent_fills: bool = False) -> JsonDict:
         """The run's canonical-strategy book plus its pending execution work."""
-        return await self._request("GET", f"/worker/runs/{strategy_run_id}/positions")
+        return await self._request(
+            "GET", f"/worker/runs/{strategy_run_id}/positions",
+            **({"params": {"include_recent_fills": "true"}} if include_recent_fills else {}),
+        )
 
     async def list_orders(self, strategy_run_id: str) -> JsonDict:
         return await self._request("GET", "/worker/orders", params={"strategy_run_id": strategy_run_id})
@@ -1041,7 +1044,13 @@ class AsyncKiteAlgoWorkerClient:
             "POST", "/worker/decisions/checkpoint", json=dict(payload), headers=session_headers(session_nonce),
         )
 
-    def stream_ticks(self, instruments: Iterable[str | int], mode: str = "quote"):
+    async def preview_cadence(self, trigger: Mapping[str, Any], day: str) -> JsonDict:
+        return await self._request("POST", "/worker/market/cadence/preview", json={"trigger": dict(trigger), "day": day})
+
+    def stream_ticks(
+        self, instruments: Iterable[str | int], mode: str = "quote", *, ordered: bool = False,
+        freshness_ms: int = 5000, backlog: int = 1024, cursors: Optional[Mapping] = None,
+    ):
         symbols, tokens = split_instruments(instruments)
         return self._stream_sse(
             "GET",
@@ -1050,6 +1059,8 @@ class AsyncKiteAlgoWorkerClient:
                 "symbols": ",".join(symbols),
                 "tokens": ",".join(str(token) for token in tokens),
                 "mode": mode,
+                **({"ordered": "true", "freshness_ms": freshness_ms, "backlog": backlog,
+                    "cursors": json.dumps(dict(cursors or {}))} if ordered else {}),
             },
         )
 

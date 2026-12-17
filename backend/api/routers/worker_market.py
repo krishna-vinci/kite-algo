@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import date, datetime
 from typing import Any, Dict, Optional
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
@@ -41,9 +42,40 @@ async def get_worker_market_quotes(request: Request, payload: WorkerQuoteRequest
     await require_worker_read_action(request, token, "market:read")
     return await _market_data_service(request).get_quotes(payload)
 
-async def stream_worker_market_ticks(request: Request, symbols: Optional[str] = None, tokens: Optional[str] = None, mode: str = "quote"):
+async def preview_worker_cadence(request: Request, payload: Dict[str, Any]):
+    token = await require_worker_token(request)
+    await require_worker_read_action(request, token, "market:read")
+    from backend.strategies.cadence import preview_cadence
+
+    try:
+        return await asyncio.to_thread(preview_cadence, payload["trigger"], date.fromisoformat(payload["day"]))
+    except (KeyError, ValueError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail="Invalid cadence or intended date") from exc
+
+
+async def stream_worker_market_ticks(
+    request: Request, symbols: Optional[str] = None, tokens: Optional[str] = None, mode: str = "quote",
+    ordered: bool = False, freshness_ms: int = 5000, backlog: int = 1024, cursors: Optional[str] = None,
+):
     token = await require_worker_token(request)
     await require_worker_read_action(request, token, "market:stream")
+    options = {}
+    if ordered:
+        if not 1 <= freshness_ms <= 60000 or not 1 <= backlog <= 4096:
+            raise HTTPException(status_code=422, detail="Invalid freshness or queue bound")
+        try:
+            raw = json.loads(cursors) if cursors is not None else {}
+            if not isinstance(raw, dict) or set(raw) - {"1", "2", "3"}:
+                raise ValueError
+            positions = {int(key): tuple(value) for key, value in raw.items() if isinstance(value, list)}
+            if len(positions) != len(raw):
+                raise ValueError
+            for epoch, seq in positions.values():
+                if not isinstance(epoch, str) or not epoch.isascii() or not epoch.isdecimal() or epoch.startswith("0") or len(epoch) > 20 or type(seq) is not int or seq <= 0:
+                    raise ValueError
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail="Invalid feed cursor") from exc
+        options["ordered"] = {"max_age_seconds": freshness_ms / 1000, "maxsize": backlog, "cursors": positions}
     parsed_symbols = _parse_csv_values(symbols)
     parsed_tokens = _parse_csv_int_values(tokens, field_name="tokens")
     return StreamingResponse(
@@ -53,6 +85,7 @@ async def stream_worker_market_ticks(request: Request, symbols: Optional[str] = 
             symbols=parsed_symbols,
             instrument_tokens=parsed_tokens,
             mode=mode,
+            **options,
         ),
         media_type="text/event-stream",
         headers={
@@ -347,6 +380,7 @@ router.add_api_route("/worker/market/instruments/resolve", resolve_worker_market
 router.add_api_route("/worker/market/instruments/search", search_worker_market_tickers, methods=["GET"])
 router.add_api_route("/worker/market/instruments/resolve", resolve_worker_market_tickers, methods=["POST"])
 router.add_api_route("/worker/market/quotes", get_worker_market_quotes, methods=["POST"])
+router.add_api_route("/worker/market/cadence/preview", preview_worker_cadence, methods=["POST"])
 router.add_api_route("/worker/market/ticks/stream", stream_worker_market_ticks, methods=["GET"])
 router.add_api_route("/worker/market/candles", get_worker_market_candles, methods=["GET"])
 router.add_api_route("/worker/market/history", get_worker_market_history, methods=["GET"])

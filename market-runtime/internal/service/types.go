@@ -23,6 +23,8 @@ const (
 type OwnerSubscriptions map[uint32]Mode
 
 type NormalizedTick struct {
+	FeedEpoch          string           `json:"feed_epoch"`
+	Sequence           uint64           `json:"sequence"`
 	InstrumentToken    uint32           `json:"instrument_token"`
 	Mode               string           `json:"mode"`
 	LastPrice          float64          `json:"last_price"`
@@ -83,6 +85,8 @@ type OrderUpdateEnvelope struct {
 }
 
 type ShardRuntimeStatus struct {
+	FeedEpoch        string         `json:"feed_epoch,omitempty"`
+	Sequence         uint64         `json:"sequence"`
 	ShardID          int            `json:"shard_id"`
 	Status           string         `json:"status"`
 	Tokens           int            `json:"tokens"`
@@ -94,6 +98,8 @@ type ShardRuntimeStatus struct {
 }
 
 type RuntimeStatus struct {
+	ReplayEnabled       bool                 `json:"replay_enabled"`
+	ReplayDropped       uint64               `json:"replay_dropped"`
 	Status              string               `json:"status"`
 	SystemSessionID     string               `json:"system_session_id"`
 	ActiveShards        int                  `json:"active_shards"`

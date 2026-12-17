@@ -770,6 +770,7 @@ class SqlAttributionStore:
         owned_orders: Dict[str, str],
         bound_run_ids: Set[str],
         db: Optional[Any] = None,
+        window: Optional[Tuple[datetime, datetime]] = None,
     ) -> List[TradeFact]:
         """All fills of owned orders whose run is bound **in the live book**.
 
@@ -791,6 +792,8 @@ class SqlAttributionStore:
                     "account_id": account_id,
                     "owned_order_ids": list(set(owned_orders) | {row["order_id"] for row in corrections.values()}),
                 }
+                if window:
+                    ownership_predicate += " AND otf.fill_timestamp BETWEEN :since AND :through"
                 statement = text(
                     f"""
                     SELECT otf.order_id, otf.trade_id,
@@ -809,6 +812,8 @@ class SqlAttributionStore:
                 )
             else:
                 ownership_predicate = "otf.order_id IN :owned_order_ids"
+                if window:
+                    ownership_predicate += " AND julianday(otf.fill_timestamp) BETWEEN julianday(:since) AND julianday(:through)"
                 params = {"account_id": account_id}
                 statement = text(
                     f"""
@@ -826,6 +831,8 @@ class SqlAttributionStore:
                     ORDER BY otf.fill_timestamp ASC, otf.trade_id ASC
                     """
                 ).bindparams(bindparam("owned_order_ids", value=list(owned_orders), expanding=True))
+            if window:
+                params.update(since=window[0], through=window[1])
             rows = session.execute(statement, params).fetchall()
         finally:
             if owns_db:
@@ -867,6 +874,7 @@ class SqlAttributionStore:
         account_scope: str,
         bound_run_ids: Set[str],
         db: Optional[Any] = None,
+        window: Optional[Tuple[datetime, datetime]] = None,
     ) -> List[TradeFact]:
         """Paper fills of runs bound in the paper book, deduplicated by trade id.
 
@@ -876,9 +884,14 @@ class SqlAttributionStore:
         owns_db = db is None
         session = db or self.session_factory()
         try:
+            predicate = ""
+            params: Dict[str, Any] = {"account_scope": account_scope}
+            if window:
+                predicate = "AND pt.trade_timestamp BETWEEN :since AND :through"
+                params.update(since=window[0], through=window[1])
             rows = session.execute(
                 text(
-                    """
+                    f"""
                     SELECT pt.trade_id, pt.order_id, po.instrument_token, po.exchange, po.tradingsymbol, po.product,
                            CASE WHEN UPPER(pt.transaction_type) = 'BUY' THEN pt.quantity ELSE -pt.quantity END AS signed_quantity,
                            pt.trade_timestamp,
@@ -887,11 +900,11 @@ class SqlAttributionStore:
                     FROM public.paper_trades pt
                     INNER JOIN public.paper_orders po
                       ON po.account_scope = pt.account_scope AND po.order_id = pt.order_id
-                    WHERE pt.account_scope = :account_scope
+                    WHERE pt.account_scope = :account_scope {predicate}
                     ORDER BY pt.trade_timestamp ASC, pt.trade_id ASC
                     """
                 ),
-                {"account_scope": account_scope},
+                params,
             ).fetchall()
         finally:
             if owns_db:

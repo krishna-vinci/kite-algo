@@ -23,6 +23,7 @@ type nonceStore interface {
 }
 
 type RedisPublisher struct {
+	replay     *replayWriter
 	nonces     nonceStore
 	client     *redis.Client
 	tickKeyTTL time.Duration
@@ -67,7 +68,11 @@ func (p *RedisPublisher) PublishTick(ctx context.Context, tick NormalizedTick) e
 	pipe := p.client.Pipeline()
 	pipe.Set(ctx, fmt.Sprintf("market:tick:%d", tick.InstrumentToken), payload, p.tickKeyTTL)
 	pipe.Publish(ctx, ticksChannel, payload)
-	if _, err := pipe.Exec(ctx); err != nil {
+	_, err = pipe.Exec(ctx)
+	if p.replay != nil {
+		p.replay.enqueue(tick, payload)
+	}
+	if err != nil {
 		return err
 	}
 	p.ticksPublished.Add(1)
@@ -107,6 +112,9 @@ func (p *RedisPublisher) PublishStatus(ctx context.Context, status RuntimeStatus
 }
 
 func (p *RedisPublisher) Close() error {
+	if p.replay != nil {
+		p.replay.close()
+	}
 	if p.nonces != nil {
 		_ = p.nonces.Close()
 	}

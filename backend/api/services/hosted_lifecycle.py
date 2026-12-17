@@ -553,6 +553,7 @@ async def prepare_launch(
             "session_date": bound.get("session_date"),
             "opens_at": bound.get("opens_at"),
             "closes_at": bound.get("closes_at"),
+            "stop_at": bound.get("stop_at"),
             "slot_expires_at": bound.get("slot_expires_at"),
         }
     }
@@ -1206,6 +1207,10 @@ def list_jobs(*, strategy_repo: SqlAlchemyStrategyRepository, statuses=("queued"
             "attempt": int(row.attempt),
             "status": row.status,
             "execution_mode": row.execution_mode,
+            "session_job": (
+                row.job_kind == "continuous"
+                or (row.identity_json or {}).get("evaluation_kind") == "session_occurrence"
+            ),
             "lease_epoch": int(row.lease_epoch),
             "created_at": _as_utc(row.created_at).isoformat() if row.created_at else None,
         }

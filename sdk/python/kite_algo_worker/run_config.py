@@ -76,7 +76,7 @@ class RunConfig(ModelMixin):
             "evaluation_kind": hosted.get("evaluation_kind"),
             "due_at": hosted.get("due_at"),
         }
-        for key in ("session_date", "opens_at", "closes_at"):
+        for key in ("session_date", "opens_at", "closes_at", "stop_at"):
             if hosted.get(key) is not None:
                 occurrence[key] = hosted[key]
         if hosted.get("evaluation_kind") == "session_occurrence":

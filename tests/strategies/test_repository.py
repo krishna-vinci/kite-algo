@@ -710,3 +710,29 @@ def test_record_progress_only_for_live_jobs(repo):
     )
     # A fenced job accepts no progress.
     assert repo.record_progress(job.id) is False
+
+
+def test_session_activation_reserves_one_finite_child_even_after_pause(repo, monkeypatch):
+    from backend.api.services.hosted_lifecycle import list_jobs
+
+    monkeypatch.setenv("HOSTED_SESSION_CAPACITY", "1")
+    monkeypatch.setenv("HOSTED_SUPERVISOR_CONCURRENCY", "2")
+    first, second = _strategy(repo), _strategy(repo)
+    v1, v2 = _version(repo, first.id), _version(repo, second.id)
+    args = dict(owner_id=OWNER, job_kind="finite", execution_mode="paper", params={"lots": 1},
+                schedule_kind="market_session", at_time="09:15")
+    repo.create_schedule(strategy_id=first.id, version_id=v1.id, **args)
+    repo.create_schedule(strategy_id=second.id, version_id=v2.id, enabled=False, **args)
+    with pytest.raises(StrategyConflict, match="SESSION_CAPACITY_REACHED"):
+        repo.set_schedule_enabled(second.id, owner_id=OWNER, enabled=True)
+    with pytest.raises(StrategyConflict, match="SESSION_CAPACITY_REACHED"):
+        repo.save_schedule(strategy_id=second.id, version_id=v2.id, **args)
+    _job(repo, first, v1, job_kind="continuous")
+    repo.set_schedule_enabled(first.id, owner_id=OWNER, enabled=False)
+    with pytest.raises(StrategyConflict, match="SESSION_CAPACITY_REACHED"):
+        repo.set_schedule_enabled(second.id, owner_id=OWNER, enabled=True)
+    _job(repo, second, v2)
+    assert sorted(row["session_job"] for row in list_jobs(strategy_repo=repo)) == [False, True]
+
+    monkeypatch.delenv("HOSTED_SESSION_CAPACITY")
+    assert repo.set_schedule_enabled(second.id, owner_id=OWNER, enabled=True).enabled

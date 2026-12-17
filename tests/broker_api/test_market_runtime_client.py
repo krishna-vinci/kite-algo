@@ -327,3 +327,83 @@ class MarketRuntimeSigningTests(unittest.TestCase):
         self.assertEqual(dict(legacy_symbol.url.params), {"exchange": "NFO", "symbol": "TEST"})
         for request in (legacy_token, legacy_symbol):
             self.assertNotIn("X-Market-Signature", request.headers)
+
+
+@unittest.skipIf(MarketDataRuntime is None, "redis package not installed in test environment")
+class OrderedFeedTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        from backend.broker_api.orders.market_runtime_client import FeedGap
+
+        self.gap = FeedGap
+        with patch("backend.broker_api.orders.market_runtime_client.get_redis", return_value=AsyncMock()):
+            self.runtime = MarketDataRuntime()
+
+    @staticmethod
+    def tick(sequence, **changes):
+        return {
+            "instrument_token": 9, "last_price": 42, "feed_epoch": "123",
+            "shard_id": 1, "sequence": sequence, "received_at": datetime.now(timezone.utc).isoformat(),
+            **changes,
+        }
+
+    async def test_order_checked_before_instrument_filter_and_across_restarts(self):
+        sub = self.runtime.subscribe_ordered_ticks(max_age_seconds=5, cursors={1: ("123", 4)})
+        for tick in [self.tick(5), self.tick(1, shard_id=2), self.tick(6, instrument_token=10)]:
+            await self.runtime._handle_tick_message(tick)
+        self.assertEqual([(await sub.get())["sequence"] for _ in range(3)], [5, 1, 6])
+        for payload, reason in [
+            (self.tick(8), "sequence_gap"), (self.tick(6), "duplicate_or_reordered"),
+            (self.tick(5), "duplicate_or_reordered"), (self.tick(1, feed_epoch="124"), "epoch_changed"),
+            (self.tick(None), "invalid_cursor"), (self.tick(7, replayed=True), "replayed_input"),
+        ]:
+            resumed = self.runtime.subscribe_ordered_ticks(max_age_seconds=5, cursors={1: ("123", 6)})
+            await self.runtime._handle_tick_message(payload)
+            with self.assertRaisesRegex(self.gap, reason):
+                await resumed.get()
+        self.assertEqual(sub.gap, "sequence_gap")
+        self.assertFalse(self.runtime.latest_ticks[9].get("replayed"))
+
+    async def test_overflow_disconnect_and_stale_input_do_not_starve_protection(self):
+        seen = []
+        self.runtime.add_tick_listener(lambda token, tick: seen.append(tick["sequence"]))
+        slow = self.runtime.subscribe_ordered_ticks(max_age_seconds=5, maxsize=1)
+        fast = self.runtime.subscribe_ordered_ticks(max_age_seconds=5)
+        await self.runtime._handle_tick_message(self.tick(1))
+        await self.runtime._handle_tick_message(self.tick(2))
+        with self.assertRaisesRegex(self.gap, "queue_overflow"):
+            slow.get_nowait()
+        self.assertEqual(slow.dropped, 1)
+        self.assertEqual([fast.get_nowait()["sequence"] for _ in range(2)], [1, 2])
+        waiter = asyncio.create_task(fast.get())
+        await asyncio.sleep(0)
+        with patch("backend.broker_api.orders.market_runtime_client.heartbeat"):
+            await self.runtime._handle_status_message({"shards": [{"shard_id": 1, "connected": False}]})
+        with self.assertRaisesRegex(self.gap, "shard_disconnected"):
+            await waiter
+        for index, field in enumerate(("received_at", "exchange_timestamp"), start=3):
+            fresh = self.runtime.subscribe_ordered_ticks(max_age_seconds=5)
+            await self.runtime._handle_tick_message(self.tick(index, **{field: "2001-01-01T00:00:00+00:00"}))
+            with self.assertRaisesRegex(self.gap, "stale_or_invalid_timestamp"):
+                await fresh.get()
+        self.assertEqual(seen, [1, 2, 3, 4])
+        self.assertEqual(self.runtime.latest_ticks[9]["sequence"], 4)
+        self.assertEqual(self.runtime.tick_status_meta()["feed_gaps"], 4)
+
+    async def test_replay_is_contiguous_and_never_fed_to_live_listeners(self):
+        import json
+
+        rows = [(f"123-{i}", {"tick": json.dumps(self.tick(i))}) for i in (5, 6)]
+        self.runtime.redis.xrange.return_value = rows
+        sub = self.runtime.subscribe_ordered_ticks(max_age_seconds=5)
+        ticks = await self.runtime.replay_ticks(1, "123", 4, 6)
+        self.runtime.redis.xrange.assert_awaited_once_with("market:ordered:1", min="123-5", max="123-6", count=2)
+        self.assertEqual([tick["sequence"] for tick in ticks if tick["replayed"]], [5, 6])
+        self.assertIsNone(sub.get_nowait())
+        self.assertFalse(self.runtime.latest_ticks)
+        for incomplete in (rows[1:], rows[::-1], [rows[0], rows[0]]):
+            self.runtime.redis.xrange.return_value = incomplete
+            with self.assertRaises(self.gap):
+                await self.runtime.replay_ticks(1, "123", 4, 6)
+        self.runtime.redis.xrange.side_effect = ConnectionError()
+        with self.assertRaisesRegex(self.gap, "replay_unavailable"):
+            await self.runtime.replay_ticks(1, "123", 4, 6)

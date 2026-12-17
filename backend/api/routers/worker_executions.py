@@ -261,7 +261,7 @@ async def get_execution_request(
 
 
 async def get_owned_work(
-    request: Request, strategy_run_id: str
+    request: Request, strategy_run_id: str, include_recent_fills: bool = False
 ) -> OwnedPositionsResponse:
     """The run's canonical strategy book plus its pending execution work.
 
@@ -294,7 +294,23 @@ async def get_owned_work(
         strategy_run_id=str(strategy_run_id),
         refresh_book=True,
     )
+    page = None
+    if include_recent_fills:
+        from backend.strategies.owned_events import recent_fills
+
+        if (run.get("account_scope") != binding["account_id"]
+                or run.get("execution_mode") != binding["execution_environment"]
+                or run.get("template_id") != f"hosted:{binding['strategy_id']}"
+                or not binding["owner_id"]):
+            raise HTTPException(status_code=403, detail="Inconsistent owned fill scope")
+        try:
+            page = await asyncio.to_thread(
+                recent_fills, _attribution_store(request), strategy_run_id, binding, snapshot["observed_at"],
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail="Owned fill coverage unavailable") from exc
     return OwnedPositionsResponse(
+        recent_fills=page,
         strategy_run_id=snapshot["strategy_run_id"],
         strategy_id=snapshot["strategy_id"],
         account_id=snapshot["account_id"],

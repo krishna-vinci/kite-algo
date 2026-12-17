@@ -1044,6 +1044,33 @@ class TestFoldsAndBooks:
         assert [p["net_quantity"] for p in live_positions] == [20]
         assert all(p["execution_environment"] == "live" for p in live_positions)
 
+    @pytest.mark.parametrize("mode", ["live", "paper"])
+    def test_owned_recent_fills(self, disposable_db, mode):
+        from backend.strategies.owned_events import recent_fills
+
+        self._book(disposable_db, mode=mode)
+        if mode == "live":
+            seed_link(disposable_db)
+            seed_fill(disposable_db, side="SELL")
+            seed_fill(disposable_db, order_id="foreign", trade_id="unowned")
+        else:
+            seed_paper_account(disposable_db, scope="kite:A")
+            seed_paper_order(disposable_db, scope="kite:A", order_id="PO-1", run_id="run-1")
+            seed_paper_trade(disposable_db, scope="kite:A", side="sell")
+        store = SqlAttributionStore(disposable_db)
+        binding = store.run_binding(strategy_run_id="run-1")
+        now = datetime(2026, 9, 1, 10, 0, 10, tzinfo=timezone.utc)
+        args = (store, "run-1", binding, now)
+        page = recent_fills(*args)
+        assert page == recent_fills(*args)
+        assert [event["signed_quantity"] for event in page["events"]] == [-100]
+        assert len(page["events"][0]["event_id"]) == 64
+        assert "T-1" not in str(page)
+        assert recent_fills(*args, limit=0)["truncated"]
+        assert not recent_fills(store, "run-1", binding, now + timedelta(minutes=1))["events"]
+        with pytest.raises(ValueError, match="binding"):
+            recent_fills(store, "run-1", dict(binding, owner_id="another-owner"), now)
+
     def test_late_fill_with_order_link_only_no_trade_link(self, disposable_db):
         instrument = seed_instrument(disposable_db)
         self._canonical(disposable_db, instrument_id=instrument)

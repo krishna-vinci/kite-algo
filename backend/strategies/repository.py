@@ -29,6 +29,7 @@ Design rules, all deliberate:
 from __future__ import annotations
 
 import copy
+import os
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 
@@ -118,6 +119,32 @@ def _dialect_name(session: Any) -> str:
         except Exception:  # noqa: BLE001 - an unknown session shape is not fatal
             bind = None
     return str(getattr(getattr(bind, "dialect", None), "name", None) or "postgresql")
+
+
+def _check_session_capacity(session, strategy_id):
+    """Reserve one supervisor child for finite work, including during concurrent activation."""
+    if os.getenv("HOSTED_SESSION_CAPACITY", "0") != "1":
+        return
+    try:
+        slots = max(0, int(os.environ["HOSTED_SUPERVISOR_CONCURRENCY"]) - 1)
+    except (KeyError, ValueError) as exc:
+        raise StrategyConflict("SESSION_CAPACITY_UNCONFIGURED") from exc
+    if session.get_bind().dialect.name == "postgresql":
+        session.execute(text("SELECT pg_advisory_xact_lock(hashtext('hosted-session-capacity'))"))
+    schedules = select(HostedStrategySchedule.strategy_id).where(
+        HostedStrategySchedule.enabled.is_(True),
+        HostedStrategySchedule.manual_paused_at.is_(None),
+        HostedStrategySchedule.strategy_id != strategy_id,
+        or_(HostedStrategySchedule.schedule_kind == "market_session", HostedStrategySchedule.job_kind == "continuous"),
+    )
+    jobs = select(StrategyJob.strategy_id).where(
+        StrategyJob.status.in_(_ACTIVE_JOB_STATUSES), StrategyJob.strategy_id != strategy_id,
+        or_(StrategyJob.job_kind == "continuous",
+            StrategyJob.identity_json["evaluation_kind"].as_string() == "session_occurrence"),
+    )
+    occupied = session.scalar(select(func.count()).select_from(schedules.union(jobs).subquery()))
+    if occupied >= slots:
+        raise StrategyConflict(f"SESSION_CAPACITY_REACHED: {slots} session slots, one child reserved for finite jobs")
 
 
 class SqlAlchemyStrategyRepository:
@@ -651,6 +678,8 @@ class SqlAlchemyStrategyRepository:
                 ),
                 progress_deadline_s=strategy.progress_deadline_s,
             )
+            if job_kind == "continuous" or (identity or {}).get("evaluation_kind") == "session_occurrence":
+                _check_session_capacity(session, strategy_id)
             row = StrategyJob(
                 id=service.new_job_id(),
                 strategy_id=strategy_id,
@@ -1940,6 +1969,8 @@ class SqlAlchemyStrategyRepository:
                 ),
                 progress_deadline_s=strategy.progress_deadline_s,
             )
+            if enabled and (schedule_kind == "market_session" or job_kind == "continuous"):
+                _check_session_capacity(session, strategy_id)
             row = HostedStrategySchedule(
                 id=service.new_schedule_id(),
                 strategy_id=strategy_id,
@@ -2076,6 +2107,8 @@ class SqlAlchemyStrategyRepository:
                     HostedStrategySchedule.strategy_id == strategy_id
                 )
             ).scalar_one_or_none()
+            if enabled and (schedule_kind == "market_session" or job_kind == "continuous"):
+                _check_session_capacity(session, strategy_id)
             if row is None:
                 row = HostedStrategySchedule(id=service.new_schedule_id(), strategy_id=strategy_id)
                 session.add(row)
@@ -2146,6 +2179,8 @@ class SqlAlchemyStrategyRepository:
                 raise StrategyNotFound("schedule not found")
             if enabled and strategy.status != "active":
                 raise StrategyDisabled("strategy is disabled")
+            if enabled and (row.schedule_kind == "market_session" or row.job_kind == "continuous"):
+                _check_session_capacity(session, strategy_id)
             row.enabled = bool(enabled)
             if enabled:
                 row.manual_paused_at = None

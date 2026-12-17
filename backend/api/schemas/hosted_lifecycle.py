@@ -181,6 +181,7 @@ class JobSummaryResponse(BaseModel):
     attempt: int
     status: str
     execution_mode: str
+    session_job: bool = False
     lease_epoch: int
     created_at: Optional[str] = None
 

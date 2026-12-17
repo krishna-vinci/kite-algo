@@ -1,0 +1,289 @@
+"""Isolated cadence checks with no calendar, network or execution service."""
+from datetime import date, datetime, time, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from backend.strategies import cadence as preview
+from kite_algo_worker.cadence import Cadence, Lookback, Trigger
+
+
+DAY = date(2026, 12, 17)
+OPEN = datetime(2026, 12, 17, 3, 45, tzinfo=timezone.utc)
+
+
+def calendar_rows(first, last, **source):
+    day, end = date.fromisoformat(first), date.fromisoformat(last)
+    rows = []
+    while day <= end:
+        rows.append(dict(session_date=day.isoformat(), verified=True, opens_at="09:15", closes_at="15:30",
+                         session_type="HOLIDAY" if day.weekday() >= 5 else "REGULAR"))
+        day += timedelta(days=1)
+    return dict(source, sessions=rows)
+
+
+@pytest.fixture
+def ctx(monkeypatch):
+    monkeypatch.setattr(preview.market_session, "verified_session_window", lambda *_: (time(9, 15), time(15, 30)))
+    client = SimpleNamespace(
+        preview_cadence=lambda spec, day: preview.preview_cadence(spec, date.fromisoformat(day)),
+        get_market_calendar=Mock(side_effect=calendar_rows),
+        get_historical_candles=Mock(return_value={
+            "symbol": "NSE:TEST", "interval": "minute", "timeframe": "minute",
+            "source": "historical_db", "candles": [],
+        }),
+        calculate_indicator=Mock(return_value={
+            "ready": True, "values": [None] * 49 + [19.5], "name": "sma",
+            "timestamps": [(OPEN + timedelta(minutes=i)).isoformat() for i in range(50)],
+        }),
+    )
+    return SimpleNamespace(client=client, session=None, candles=Mock(), occurrence={"evaluation_id": "sched:1:2026-12-17"})
+
+
+def bind(ctx, kind, **kwargs):
+    return Cadence(ctx, Trigger(1, kind, "NSE", **kwargs), day=DAY.isoformat())
+
+
+@pytest.mark.parametrize(("kind", "expected"), [
+    ("daily", "daily:2026-12-17"), ("weekly", "weekly:2026-W51"), ("monthly", "monthly:2026-12"),
+])
+def test_finite_calendar_callback_is_read_only_and_keeps_intended_period(ctx, kind, expected):
+    cadence = bind(ctx, kind, missed="latest")
+
+    def callback(inputs):
+        with pytest.raises(TypeError):
+            inputs["snapshot"]["input"]["foo"] = "changed"
+        assert inputs["evaluation_id"] == ctx.occurrence["evaluation_id"]
+        return inputs["trigger_key"]
+
+    now = OPEN + timedelta(minutes=12)
+    assert cadence.dispatch(callback, now=now) == expected
+    assert cadence.dispatch(callback, now=now)["status"] == "duplicate"
+    assert cadence.dispatch(callback, now=OPEN + timedelta(hours=8))["status"] == "skipped"
+
+
+def test_preview_shift_special_hours_unknown_calendar(monkeypatch):
+    intended = date(2026, 12, 31)
+    spec = {"kind": "monthly", "schema_version": 1, "exchange": "NSE", "holiday": "next"}
+    monkeypatch.setattr(preview.market_session, "verified_session_window",
+                        lambda exchange, day: None if day == intended else (time(12), time(13)))
+    shifted = preview.preview_cadence(spec, intended)
+    assert shifted["period_key"] == "monthly:2026-12"
+    assert shifted["session_date"] == "2027-01-01"
+    assert shifted["first_at"] == "2027-01-01T06:30:00+00:00"
+    monkeypatch.setattr(preview.market_session, "verified_session_window", Mock(side_effect=RuntimeError))
+    assert preview.preview_cadence(spec, intended)["status"] == "calendar_unavailable"
+    with pytest.raises(ValueError):
+        preview.preview_cadence({**spec, "schema_version": 2}, intended)
+
+
+def test_absolute_slots_skip_old_inputs_and_require_exact_closed_bar(ctx):
+    interval = bind(ctx, "minutes", every=5, instruments=[9], source="closed_bar")
+    boundary = OPEN + timedelta(minutes=25)
+    bar = {"instrument_token": 9, "closed_at": boundary.isoformat(), "is_complete": True}
+    assert interval.dispatch(lambda d: d["trigger_key"], data=bar, now=boundary) == "minutes:2026-12-17:5"
+    assert interval.dispatch(None, data=bar, now=boundary + timedelta(minutes=5))["status"] == "skipped"
+    seconds = bind(ctx, "seconds", every=30, source="latest_quote", instruments=[9])
+    assert seconds.dispatch(None, now=boundary, data={"instrument_token": 9, "received_at": OPEN})["status"] == "skipped"
+    assert bind(ctx, "session", every=60)._occurrence({}, boundary)[0] == "session:2026-12-17:25"
+
+
+def test_tick_identity_and_sample_report_only_pre_boundary_observations(ctx):
+    ticks = bind(ctx, "received_tick", instruments=[9])
+    sampled = bind(ctx, "sampled_tick", every=2, instruments=[9])
+    for seq in (1, 2, 3):
+        now = OPEN + timedelta(seconds=seq - 1)
+        item = {"instrument_token": 9, "sequence": seq, "received_at": now.isoformat(),
+                "feed_epoch": "123", "shard_id": 1, "cursors": {"1": ["123", seq]}}
+        assert ticks._occurrence(item, now)[0] == f"tick:123:1:{seq}:9"
+        candidate = sampled._occurrence(item, now)
+        if seq < 3:
+            assert candidate is None
+    key, data, watermark = candidate
+    assert key == "sampled:2026-12-17:1:9"
+    assert (data["sequence"], data["skipped"], data["age_ms"]) == (2, 1, 1000)
+    assert watermark["cursors"]["1"] == ["123", 3]
+
+
+def test_indicator_requires_distinct_completed_history_and_no_missed_crossing(ctx):
+    candles = [{"ts": (OPEN + timedelta(minutes=i)).isoformat(), "close": i + 1, "is_complete": True}
+               for i in range(50)]
+    series = {"symbol": "NSE:TEST", "interval": "minute", "candles": candles[:49] + [candles[0]],
+              "current": {**candles[49], "is_complete": False}}
+    ctx.candles.return_value = series
+    need = Lookback("NSE:TEST", "minute", 50, indicator={"name": "sma", "period": 50})
+    trigger = Trigger(1, "event", "NSE", event_kind="indicator")
+    cadence = Cadence(ctx, trigger, day=DAY.isoformat(), lookbacks=[need])
+    now = OPEN + timedelta(minutes=50)
+    event = {"producer": "bars", "event_id": "cross-1", "kind": "indicator", "occurred_at": now.isoformat()}
+    warming = cadence.dispatch(None, data=event, now=now)
+    assert warming["status"] == "warming" and warming["series"][0]["available"] == 49
+    ctx.client.calculate_indicator.assert_not_called()
+    series["candles"].append(candles[49])
+    assert cadence.readiness(now=now)
+    assert len(ctx.client.calculate_indicator.call_args.args[0]["bars"]) == 50
+    assert cadence.dispatch(None, data=event, now=now)["status"] == "duplicate"
+    ctx.client.calculate_indicator.return_value = {"ready": True, "values": [None]}
+    assert not cadence.readiness(now=now)
+    series["candles"][0] = {**candles[0], "ts": "invalid"}
+    assert not cadence.readiness(now=now)
+    assert cadence.progress[0]["reason"] == "invalid_candle"
+
+
+def test_sparse_cache_repairs_expected_slots_across_verified_session_break(ctx):
+    previous = OPEN - timedelta(days=1) + timedelta(minutes=374)
+    def candle(stamp):
+        return dict(ts=stamp.isoformat(), close=123, is_complete=True)
+
+    ctx.candles.return_value = dict(symbol="NSE:TEST", interval="minute",
+                                    candles=[candle(previous - timedelta(minutes=1)), candle(OPEN)])
+    now = OPEN + timedelta(minutes=1, seconds=20)
+    cadence = Cadence(ctx, Trigger(1, "event", "NSE", event_kind="price"),
+                      day=DAY.isoformat(), lookbacks=[Lookback("NSE:TEST", "minute", 2)])
+    assert not cadence.readiness(now=now)
+    assert cadence.progress[0]["missing"] == [previous.isoformat()]
+    assert not cadence.readiness(now=now)
+    ctx.client.get_historical_candles.assert_called_once_with(
+        "NSE:TEST", timeframe="minute", from_date=previous,
+        to_date=previous + timedelta(seconds=1), ingest=False, passthrough=False)
+    ctx.client.get_historical_candles.return_value["candles"] = [candle(previous)]
+    assert cadence.lookbacks[0].read(ctx, now)["ready"]
+    ctx.client.get_historical_candles.return_value["candles"] = []
+    assert not cadence.lookbacks[0].read(ctx, now + timedelta(minutes=1))["ready"]
+
+
+def test_daily_uses_final_cached_sessions_and_blocks_unverified_dates(ctx):
+    days = [DAY - timedelta(days=d) for d in (2, 1)]
+    history = dict(symbol="NSE:TEST", timeframe="day", interval="day", source="historical_db",
+                   complete=False, candles=[dict(ts=f"{d}T00:00:00+05:30", close=42, is_complete=True) for d in days])
+    ctx.client.get_historical_candles.return_value = history
+    need = Lookback("NSE:TEST", "day", 2)
+    assert need.read(ctx, OPEN)["reason"] == "daily_not_final"
+    history["complete"] = True
+    assert need.read(ctx, OPEN)["ready"]
+    assert ctx.client.get_historical_candles.call_args.kwargs["to_date"].date() == days[-1]
+    forming = Lookback("NSE:TEST", "day", 1, completed_only=False)
+    assert forming.read(ctx, OPEN)["reason"] == "forming_day_not_cached"
+    ctx.candles.assert_not_called()
+    ctx.client.get_market_calendar.side_effect = lambda *args, **kwargs: dict(kwargs, sessions=[])
+    assert need.read(ctx, OPEN)["reason"] == "calendar_unavailable"
+
+
+def test_short_last_bar_requires_verified_early_close_even_if_storage_marks_it_final(ctx):
+    def special(first, last, **source):
+        data = calendar_rows(first, last, **source)
+        data["sessions"][-1].update(session_type="SPECIAL", closes_at="09:22")
+        return data
+
+    ctx.client.get_market_calendar.side_effect = special
+    starts = [OPEN, OPEN + timedelta(minutes=5)]
+    ctx.candles.return_value = dict(symbol="NSE:TEST", interval="5minute", candles=[
+        dict(ts=stamp, close=100, is_complete=True) for stamp in starts])
+    need = Lookback("NSE:TEST", "5minute", 1)
+    assert need.read(ctx, OPEN + timedelta(minutes=6))["latest"] == starts[0].isoformat()
+    assert need.read(ctx, OPEN + timedelta(minutes=7))["latest"] == starts[1].isoformat()
+    ctx.client.get_historical_candles.assert_not_called()
+
+
+def test_session_uses_durable_claim_and_suppresses_execution_feedback(ctx):
+    ctx.session = SimpleNamespace(market_open=lambda **kwargs: True)
+    ctx.run_id = "run-test"
+    ctx.run = SimpleNamespace(session_nonce="fixture")
+    ctx.client.begin_decision = Mock(side_effect=lambda body, **kw: {
+        **body, "status": "claimed", "state": {}, "revision": 0, "lease_epoch": 1,
+        "decision_time": OPEN.isoformat(), "evaluation_id": "session:s:2026-12-17:9",
+    })
+    ctx.client.commit_decision = Mock(return_value={"status": "noop"})
+    cadence = bind(ctx, "event", event_kind="fill")
+    event = {"producer": "ledger", "event_id": "trade-1", "kind": "fill", "occurred_at": OPEN.isoformat()}
+    with pytest.raises(ValueError, match="cannot propose"):
+        cadence.dispatch(lambda _: {"next_state": {}, "proposal": {"target_kind": "order"}}, data=event, now=OPEN)
+    ctx.client.commit_decision.assert_not_called()
+    callback = Mock(return_value={"next_state": {"filled": 1}, "proposal": None})
+    assert cadence.dispatch(callback, data=event, now=OPEN) == {"status": "noop"}
+    assert cadence.dispatch(callback, data=event, now=OPEN)["status"] == "duplicate"
+    callback.assert_called_once()
+    commit = ctx.client.commit_decision.call_args.args[0]
+    assert commit["evaluation_id"] == "session:s:2026-12-17:9" and commit["lease_epoch"] == 1
+    assert commit["proposal"] is None and commit["next_state"] == {"filled": 1}
+
+
+def clock_context(ctx, *, seconds=12, slot=-1):
+    ctx.session = SimpleNamespace(
+        date=DAY.isoformat(), opens_at=OPEN.isoformat(), closes_at=(OPEN + timedelta(hours=6)).isoformat(),
+        market_open=lambda **kwargs: True,
+    )
+    ctx.occurrence = {"due_at": OPEN.isoformat(), "stop_at": (OPEN + timedelta(seconds=seconds)).isoformat()}
+    ctx.run_id, ctx.run = "run-test", SimpleNamespace(session_nonce="synthetic")
+    ctx.progress = Mock(return_value={"recorded": True})
+    ctx.client.decision_checkpoint = Mock(return_value={"watermark": {"slot": slot}})
+    ctx.client.begin_decision = Mock(side_effect=lambda body, **kw: {
+        **body, "status": "claimed", "state": {"nested": [1]}, "revision": 0, "lease_epoch": 1,
+        "decision_time": OPEN.isoformat(), "evaluation_id": "session:s:2026-12-17:0",
+    })
+    ctx.client.commit_decision = Mock(return_value={"status": "noop"})
+    stamps = [OPEN]
+
+    def sleep(duration):
+        stamps[0] += timedelta(seconds=duration)
+
+    ctx.quotes = lambda tokens: {"missing": [], "quotes": [{
+        "instrument_token": tokens[0], "last_price": 100, "received_at": stamps[0].isoformat(),
+    }]}
+    return dict(clock=lambda: stamps[0], sleep=sleep)
+
+
+def test_clock_resumes_without_replaying_slots_and_reports_liveness(ctx):
+    controls = clock_context(ctx, seconds=12, slot=0)
+    cadence = bind(ctx, "seconds", source="latest_quote", every=2, instruments=[9])
+    decisions = []
+
+    def callback(inputs):
+        decisions.append(inputs["watermark"]["slot"])
+        if len(decisions) == 1:
+            controls["sleep"](5)
+        return {"next_state": {}, "proposal": None}
+
+    results = list(cadence.run_clock(callback, **controls))
+    assert decisions == [1, 3, 4, 5]
+    assert [row["missed_slots"] for row in results] == [1, 1, 0, 0]
+    expired = ctx.client.commit_decision.call_args_list[0].args[0]
+    assert expired["proposal"] is None and expired["next_state"] == {"nested": [1]}
+    assert ctx.progress.call_count >= 2
+    assert controls["clock"]() == OPEN + timedelta(seconds=12)
+
+
+def test_minute_clock_drops_slow_reader_and_stops_on_request(ctx):
+    controls = clock_context(ctx, seconds=180)
+    cadence = bind(ctx, "minutes", source="closed_bar", every=1, instruments=[9])
+    stopped = [False]
+
+    def read(boundary):
+        if boundary == OPEN:
+            controls["sleep"](62)
+        else:
+            stopped[0] = True
+        return {"instrument_token": 9, "is_complete": True, "closed_at": boundary.isoformat()}
+
+    results = list(cadence.run_clock(None, data_reader=read, stop=lambda: stopped[0], **controls))
+    assert results == [{"status": "skipped", "missed_slots": 1}]
+    ctx.client.begin_decision.assert_not_called()
+
+
+def test_calendar_clock_evaluates_only_intended_session_and_fails_closed(ctx):
+    controls = clock_context(ctx)
+    cadence = bind(ctx, "weekly")
+    assert not list(cadence.run_clock(None, **controls))  # Thursday, default Monday anchor
+    callback = Mock(return_value={"next_state": {}, "proposal": None})
+    assert list(cadence.run_clock(callback, intended_day=DAY.isoformat(), **controls)) == [
+        {"status": "noop", "missed_slots": 0}
+    ]
+    callback.assert_called_once()
+    ctx.client.decision_checkpoint.return_value = {"pending_trigger": "unresolved"}
+    with pytest.raises(RuntimeError, match="pending"):
+        list(bind(ctx, "daily").run_clock(None, **controls))
+    ctx.client.decision_checkpoint.return_value = {}
+    ctx.progress.return_value = {"recorded": False}
+    with pytest.raises(RuntimeError, match="progress"):
+        list(bind(ctx, "session").run_clock(None, **controls))

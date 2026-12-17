@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field, field_validator
 from backend.algo_runtime.models import CandleSeriesSpec
 from backend.broker_api.instruments.catalog import AmbiguousInstrumentError
 from backend.broker_api.instruments.instruments_repository import InstrumentsRepository
-from backend.broker_api.orders.market_runtime_client import RUNTIME_TICKS_CHANNEL
+from backend.broker_api.orders.market_runtime_client import FeedGap, RUNTIME_TICKS_CHANNEL
 
 
 #: How often a long-lived hosted stream re-checks its persisted attempt
@@ -1091,6 +1091,7 @@ class WorkerMarketDataService:
         symbols: Iterable[str],
         instrument_tokens: Iterable[int],
         mode: str,
+        ordered: Optional[Dict[str, Any]] = None,
     ) -> AsyncGenerator[str, None]:
         mode = normalize_mode(mode)
         requested_symbols = [str(item).strip() for item in symbols if str(item).strip()]
@@ -1113,7 +1114,20 @@ class WorkerMarketDataService:
             yield self._sse_event("error", {"detail": "At least one valid symbol or instrument token is required"})
             return
 
+        if ordered is not None and resolved.get("missing"):
+            yield self._sse_event("error", {"detail": "Ordered subscription could not resolve all instruments"})
+            return
+
+        positions = {}
         try:
+            if ordered is not None:
+                subscribe = getattr(tick_source or runtime, "subscribe_ordered_ticks", None)
+                if subscribe is None:
+                    yield self._sse_event("error", {"detail": "Ordered feed unavailable"})
+                    return
+                positions = dict(ordered["cursors"])
+                subscription = subscribe(name="worker_ordered", **ordered)
+                last_input = time.monotonic()
             try:
                 await runtime.set_owner_subscriptions(owner_id, {instrument_token: mode for instrument_token in token_map})
                 owner_registered = True
@@ -1121,14 +1135,15 @@ class WorkerMarketDataService:
                 yield self._sse_event("error", {"detail": f"Unable to register market runtime subscription: {exc}"})
                 return
 
-            snapshot = await self.get_quotes(
-                WorkerQuoteRequest(symbols=requested_symbols, instrument_tokens=requested_tokens, mode=mode)
-            )
-            yield self._sse_event("snapshot", snapshot)
-
-            if tick_source is not None:
-                subscription = tick_source.subscribe_ticks(name="sse_quotes")
-            else:
+            # An ordered feed starts with an observed tick, never a cache snapshot.
+            if ordered is None:
+                snapshot = await self.get_quotes(
+                    WorkerQuoteRequest(symbols=requested_symbols, instrument_tokens=requested_tokens, mode=mode)
+                )
+                yield self._sse_event("snapshot", snapshot)
+                if tick_source is not None:
+                    subscription = tick_source.subscribe_ticks(name="sse_quotes")
+            if subscription is None:
                 redis = self.redis or getattr(runtime, "redis", None)
                 if redis is None:
                     yield self._sse_event("error", {"detail": "Redis runtime channel is not available"})
@@ -1152,9 +1167,15 @@ class WorkerMarketDataService:
                     # continuing to deliver market data.
                     yield self._sse_event("stream_closed", {"reason": reason})
                     break
+                if ordered is not None and time.monotonic() - last_input > ordered["max_age_seconds"]:
+                    yield self._sse_event("error", {"detail": "FEED_GAP", "reason": "feed_timeout"})
+                    return
                 if subscription is not None:
                     try:
                         payload = await asyncio.wait_for(subscription.get(), timeout=1.0)
+                    except FeedGap as exc:
+                        yield self._sse_event("error", {"detail": "FEED_GAP", "reason": str(exc)})
+                        return
                     except asyncio.TimeoutError:
                         payload = None
                 else:
@@ -1189,10 +1210,17 @@ class WorkerMarketDataService:
                         instrument_token = int(item.get("instrument_token") or 0)
                     except (TypeError, ValueError):
                         continue
+                    if ordered is not None:
+                        positions[item["shard_id"]] = (item["feed_epoch"], item["sequence"])
                     instrument = token_map.get(instrument_token)
                     if instrument is None:
                         continue
-                    ticks.append(self._quote_payload(instrument, item, mode=mode))
+                    quote = self._quote_payload(instrument, item, mode=mode)
+                    if ordered is not None:
+                        quote.update({key: item[key] for key in ("shard_id", "feed_epoch", "sequence")})
+                        quote["cursors"] = dict(positions)
+                        last_input = time.monotonic()
+                    ticks.append(quote)
 
                 if ticks:
                     yield self._sse_event("ticks", {"ticks": ticks})

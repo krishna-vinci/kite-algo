@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"log"
 	"sort"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	kiteconnect "github.com/zerodha/gokiteconnect/v4"
@@ -43,7 +45,14 @@ func (defaultTickerFactory) New(apiKey, accessToken string) tickerClient {
 	return kiteticker.New(apiKey, accessToken)
 }
 
+// A reconnect starts a new ordering domain, even if no upstream gap is measurable.
+type feedPartition struct {
+	epoch    string
+	sequence atomic.Uint64
+}
+
 type KiteShard struct {
+	feed                atomic.Pointer[feedPartition]
 	mu                  sync.Mutex
 	id                  int
 	apiKey              string
@@ -56,7 +65,7 @@ type KiteShard struct {
 	reconnectMaxRetries int
 	ctx                 context.Context
 	cancel              context.CancelFunc
-	onTick              func(kitemodels.Tick, int)
+	onTick              func(NormalizedTick)
 	onOrderUpdate       func(kiteconnect.Order, int)
 	onStateChange       func()
 	lastConnectAt       *time.Time
@@ -65,7 +74,7 @@ type KiteShard struct {
 	lastErrorLogAt      time.Time
 }
 
-func NewKiteShard(id int, apiKey string, reconnectMaxRetries int, factory tickerFactory, onTick func(kitemodels.Tick, int), onOrderUpdate func(kiteconnect.Order, int), onStateChange func()) *KiteShard {
+func NewKiteShard(id int, apiKey string, reconnectMaxRetries int, factory tickerFactory, onTick func(NormalizedTick), onOrderUpdate func(kiteconnect.Order, int), onStateChange func()) *KiteShard {
 	if factory == nil {
 		factory = defaultTickerFactory{}
 	}
@@ -135,7 +144,14 @@ func (s *KiteShard) Snapshot() ShardRuntimeStatus {
 	for _, mode := range s.desired {
 		modes[string(mode)]++
 	}
+	var epoch string
+	var sequence uint64
+	if feed := s.feed.Load(); feed != nil {
+		epoch, sequence = feed.epoch, feed.sequence.Load()
+	}
 	return ShardRuntimeStatus{
+		FeedEpoch:        epoch,
+		Sequence:         sequence,
 		ShardID:          s.id,
 		Status:           s.status,
 		Tokens:           len(s.desired),
@@ -175,9 +191,7 @@ func (s *KiteShard) startLocked(accessToken string) {
 		s.handleNoReconnect(attempt)
 	})
 	ticker.OnTick(func(tick kitemodels.Tick) {
-		if s.onTick != nil {
-			s.onTick(tick, s.id)
-		}
+		s.receiveTick(ctx, tick)
 	})
 	ticker.OnOrderUpdate(func(order kiteconnect.Order) {
 		log.Printf("shard=%d order update received order_id=%s status=%s", s.id, order.OrderID, order.Status)
@@ -262,10 +276,24 @@ func (s *KiteShard) syncLocked(previous OwnerSubscriptions) error {
 	return nil
 }
 
+// The Kite SDK delivers ticks serially per connection. Allocate the ID before
+// enrichment or Redis I/O, so even a failed publication leaves a visible gap.
+func (s *KiteShard) receiveTick(ctx context.Context, tick kitemodels.Tick) {
+	feed := s.feed.Load()
+	if ctx.Err() != nil || feed == nil || s.onTick == nil {
+		return
+	}
+	sequence := feed.sequence.Add(1)
+	normalized := normalizeTick(tick, s.id)
+	normalized.FeedEpoch, normalized.Sequence = feed.epoch, sequence
+	s.onTick(normalized)
+}
+
 func (s *KiteShard) handleConnect() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now().UTC()
+	s.feed.Store(&feedPartition{epoch: strconv.FormatInt(now.UnixNano(), 10)})
 	s.lastConnectAt = &now
 	s.connected = true
 	s.status = "connected"

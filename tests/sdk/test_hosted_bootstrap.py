@@ -295,6 +295,7 @@ def test_build_context_exposes_a_session_and_mints_valid_ids(tmp_path, monkeypat
         "session_date": "2026-10-09",
         "opens_at": "2026-10-09T03:45:00+00:00",
         "closes_at": "2026-10-09T10:00:00+00:00",
+        "stop_at": "2026-10-09T09:55:00+00:00",
     }
     _set_child_env(monkeypatch, tmp_path)
     _stub_run_detail(monkeypatch, {"hosted": occurrence})
@@ -303,6 +304,7 @@ def test_build_context_exposes_a_session_and_mints_valid_ids(tmp_path, monkeypat
 
     assert ctx.session is not None
     assert ctx.session.date == "2026-10-09"
+    assert ctx.occurrence["stop_at"] == occurrence["stop_at"]
     assert ctx.session.next_evaluation_id() == "session:sch-1:2026-10-09:0"
     assert ctx.session.next_evaluation_id() == "session:sch-1:2026-10-09:1"
     assert ctx.session.market_open(now=datetime.fromisoformat("2026-10-09T05:00:00+00:00"))

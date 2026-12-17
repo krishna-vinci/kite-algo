@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -13,7 +14,6 @@ import (
 	"kitealgo/market-runtime/internal/instruments"
 
 	kiteconnect "github.com/zerodha/gokiteconnect/v4"
-	kitemodels "github.com/zerodha/gokiteconnect/v4/models"
 )
 
 type Service struct {
@@ -83,6 +83,9 @@ func New(ctx context.Context, cfg config.Config) (*Service, error) {
 		}
 	}
 
+	if os.Getenv("MARKET_RUNTIME_ORDERED_FEED") == "1" {
+		publisher.replay = newReplayWriter(ctx, publisher.client, cfg.MaxShards)
+	}
 	s := &Service{
 		config:              cfg,
 		registry:            NewSubscriptionRegistry(),
@@ -194,7 +197,13 @@ func (s *Service) Status() RuntimeStatus {
 	if !lastTickAt.IsZero() {
 		lastTickAtPtr = &lastTickAt
 	}
+	var replayDropped uint64
+	if s.publisher.replay != nil {
+		replayDropped = s.publisher.replay.dropped.Load()
+	}
 	return RuntimeStatus{
+		ReplayEnabled:       s.publisher.replay != nil,
+		ReplayDropped:       replayDropped,
 		Status:              overall,
 		SystemSessionID:     s.config.SystemSessionID,
 		ActiveShards:        active,
@@ -285,8 +294,7 @@ func (s *Service) ensureShardLocked(shardID int) *KiteShard {
 	return shard
 }
 
-func (s *Service) handleTick(tick kitemodels.Tick, shardID int) {
-	normalized := normalizeTick(tick, shardID)
+func (s *Service) handleTick(normalized NormalizedTick) {
 
 	// Enrich with instrument metadata (best-effort, no allocation on miss).
 	s.instrumentsMu.RLock()
@@ -310,7 +318,7 @@ func (s *Service) handleTick(tick kitemodels.Tick, shardID int) {
 	}
 
 	if err := s.publisher.PublishTick(context.Background(), normalized); err != nil {
-		log.Printf("publish tick shard=%d token=%d: %T", shardID, normalized.InstrumentToken, err)
+		log.Printf("publish tick shard=%d token=%d: %T", normalized.ShardID, normalized.InstrumentToken, err)
 	}
 }
 

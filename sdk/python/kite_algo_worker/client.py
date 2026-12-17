@@ -437,7 +437,7 @@ class KiteAlgoWorkerClient:
             params={"strategy_run_id": str(strategy_run_id)},
         )
 
-    def get_owned_work(self, strategy_run_id: str) -> JsonDict:
+    def get_owned_work(self, strategy_run_id: str, *, include_recent_fills: bool = False) -> JsonDict:
         """The run's canonical-strategy book plus its pending execution work.
 
         This is the strategy's OWN attributed book (not the account net) with
@@ -445,7 +445,10 @@ class KiteAlgoWorkerClient:
         remaining quantities. An unpublished projection is reported as unknown
         rather than as a flat book.
         """
-        return self._request("GET", f"/worker/runs/{strategy_run_id}/positions")
+        return self._request(
+            "GET", f"/worker/runs/{strategy_run_id}/positions",
+            **({"params": {"include_recent_fills": "true"}} if include_recent_fills else {}),
+        )
 
     def list_orders(self, strategy_run_id: str) -> JsonDict:
         return self._request("GET", "/worker/orders", params={"strategy_run_id": strategy_run_id})
@@ -1025,7 +1028,13 @@ class KiteAlgoWorkerClient:
             "POST", "/worker/decisions/checkpoint", json=dict(payload), headers=session_headers(session_nonce),
         )
 
-    def stream_ticks(self, instruments: Iterable[str | int], mode: str = "quote") -> Iterator[JsonDict]:
+    def preview_cadence(self, trigger: Mapping[str, Any], day: str) -> JsonDict:
+        return self._request("POST", "/worker/market/cadence/preview", json={"trigger": dict(trigger), "day": day})
+
+    def stream_ticks(
+        self, instruments: Iterable[str | int], mode: str = "quote", *, ordered: bool = False,
+        freshness_ms: int = 5000, backlog: int = 1024, cursors: Optional[Mapping] = None,
+    ) -> Iterator[JsonDict]:
         symbols, tokens = self._split_instruments(instruments)
         return self._stream_sse(
             "GET",
@@ -1034,6 +1043,8 @@ class KiteAlgoWorkerClient:
                 "symbols": ",".join(symbols),
                 "tokens": ",".join(str(token) for token in tokens),
                 "mode": mode,
+                **({"ordered": "true", "freshness_ms": freshness_ms, "backlog": backlog,
+                    "cursors": json.dumps(dict(cursors or {}))} if ordered else {}),
             },
         )
 

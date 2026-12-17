@@ -91,3 +91,31 @@ func TestReconnectResubscribesEverything(t *testing.T) {
 		t.Fatalf("reconnect must subscribe all tokens, got %v", ticker.subscribed)
 	}
 }
+
+func TestIngressSequenceSpansInstrumentsAndRestartsOnReconnect(t *testing.T) {
+	var ticks []NormalizedTick
+	shard := NewKiteShard(2, "", 1, nil, func(tick NormalizedTick) {
+		ticks = append(ticks, tick)
+	}, nil, nil)
+	shard.ticker = &fakeTicker{}
+	shard.handleConnect()
+	shard.receiveTick(context.Background(), kitemodels.Tick{InstrumentToken: 101})
+	shard.receiveTick(context.Background(), kitemodels.Tick{InstrumentToken: 202})
+	before := shard.Snapshot()
+	shard.handleClose(1006, "")
+	if closed := shard.Snapshot(); closed.Connected || closed.LastDisconnectAt == nil {
+		t.Fatal("disconnect must be observable even if no further ticks arrive")
+	}
+	shard.handleConnect()
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	shard.receiveTick(cancelled, kitemodels.Tick{InstrumentToken: 101})
+	shard.receiveTick(context.Background(), kitemodels.Tick{InstrumentToken: 303})
+	after := shard.Snapshot()
+	if len(ticks) != 3 || ticks[0].Sequence != 1 || ticks[1].Sequence != 2 || ticks[2].Sequence != 1 ||
+		ticks[0].FeedEpoch == "" || ticks[0].FeedEpoch != ticks[1].FeedEpoch || ticks[0].ShardID != 2 ||
+		before.FeedEpoch != ticks[1].FeedEpoch || before.Sequence != 2 || ticks[2].FeedEpoch == before.FeedEpoch ||
+		after.FeedEpoch != ticks[2].FeedEpoch || after.Sequence != 1 {
+		t.Fatalf("unexpected cursor chain: %+v", ticks)
+	}
+}

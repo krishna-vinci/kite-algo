@@ -3210,6 +3210,22 @@ async def test_hosted_raw_mutations_are_refused_and_external_runs_are_unchanged(
 
 
 @pytest.mark.asyncio
+async def test_owned_work_snapshot_recent_fills_requires_bound_scope(world, monkeypatch):
+    app = _app(world)
+    store = app.state.attribution_store
+    monkeypatch.setattr(store, "iter_paper_trade_facts", lambda **kwargs: [])
+    url = f"/api/algo-workers/worker/runs/{RUN_ID}/positions?include_recent_fills=true"
+    async with _client(app) as client:
+        response = await client.get(url, headers=CHILD_HEADERS)
+        assert response.status_code == 200, response.text
+        assert response.json()["recent_fills"]["events"] == []
+        binding = store.run_binding(strategy_run_id=RUN_ID)
+        monkeypatch.setattr(store, "run_binding", lambda **kw: dict(binding, execution_environment="live"))
+        response = await client.get(url, headers=CHILD_HEADERS)
+        assert response.status_code == 403
+
+
+@pytest.mark.asyncio
 async def test_owned_work_snapshot_is_available_over_http(world):
     plan_id, _hash = _plan(world["factory"], strategy=world["strategy"])
     world["service"].create_for_job(

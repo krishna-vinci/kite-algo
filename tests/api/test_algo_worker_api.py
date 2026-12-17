@@ -915,6 +915,50 @@ class AlgoWorkerApiTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(ctx.exception.status_code, 403)
 
+    async def test_ordered_stream_checks_all_sequences_before_filtering_and_fails_on_gap(self):
+        from backend.broker_api.orders.market_runtime_client import MarketDataRuntime
+
+        with patch("backend.broker_api.orders.market_runtime_client.get_redis", return_value=AsyncMock()):
+            runtime = MarketDataRuntime()
+        runtime.set_owner_subscriptions = AsyncMock()
+        runtime.delete_owner = AsyncMock()
+        service = WorkerMarketDataService(
+            instruments_repository=SimpleNamespace(), market_data_runtime=runtime, tick_source=runtime,
+        )
+        service.resolve_many = AsyncMock(return_value={"instruments": [
+            {"instrument_token": 9, "symbol": "NSE:TEST"}
+        ], "missing": []})
+        request = SimpleNamespace(is_disconnected=AsyncMock(return_value=False))
+        stream = service.stream_ticks(request, None, symbols=["NSE:TEST"], instrument_tokens=[], mode="quote",
+                                      ordered={"max_age_seconds": 5, "maxsize": 5, "cursors": {1: ("123", 2)}})
+        pending = asyncio.create_task(stream.__anext__())
+        await asyncio.sleep(0)
+        for sequence, token in ((3, 888), (4, 9)):
+            await runtime._handle_tick_message({"instrument_token": token, "sequence": sequence, "shard_id": 1,
+                                                "feed_epoch": "123", "received_at": datetime.now(timezone.utc)})
+        frame = await pending
+        tick = json.loads(frame.split("data: ")[1])["ticks"][0]
+        self.assertEqual(tick["instrument_token"], 9)
+        self.assertEqual(tick["cursors"], {"1": ["123", 4]})
+        self.assertNotIn('"instrument_token": 888', frame)
+        await runtime._handle_tick_message({"instrument_token": 888, "sequence": 6, "shard_id": 1,
+                                            "feed_epoch": "123", "received_at": datetime.now(timezone.utc)})
+        self.assertIn("sequence_gap", await stream.__anext__())
+        await stream.aclose()
+        runtime.delete_owner.assert_awaited_once()
+
+    async def test_cadence_preview_and_ordered_stream_validate_worker_inputs(self):
+        request = self._request(_FakeWorkerRepository())
+        with patch("backend.strategies.market_session.verified_session_window", return_value=None):
+            result = await preview_worker_cadence(request, {"day": "2026-12-17", "trigger": {
+                "schema_version": 1, "kind": "daily", "exchange": "NSE",
+            }})
+        self.assertEqual(result["status"], "holiday")
+        for options in ({"backlog": 0}, {"freshness_ms": 0}, {"cursors": '{"1":["123",false]}'}):
+            with self.assertRaises(HTTPException) as exc:
+                await stream_worker_market_ticks(request, ordered=True, **options)
+            self.assertEqual(exc.exception.status_code, 422)
+
     async def test_worker_market_tick_stream_returns_snapshot_event(self):
         repo = _FakeWorkerRepository()
         request = self._request(repo)
@@ -1353,6 +1397,37 @@ class AlgoWorkerApiTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(ctx.exception.status_code, 422)
         self.assertIn("timezone", ctx.exception.detail)
+
+    async def test_worker_market_history_warms_sdk_lookback_without_ingestion(self):
+        from backend.api.schemas.worker_indicators import WorkerIndicatorRequest
+        from backend.api.services.indicators_service import compute_indicator
+        from kite_algo_worker.cadence import Lookback
+
+        symbol = "NSE:INFY"
+        service = WorkerMarketDataService(
+            instruments_repository=SimpleNamespace(resolve_market_symbol=lambda _: {
+                "instrument_token": 408065, "exchange": "NSE", "tradingsymbol": "INFY",
+            }),
+        )
+        start = datetime(2026, 12, 17, 3, 45, tzinfo=timezone.utc)
+        now = start.replace(minute=47)
+        rows = [dict(ts=start.replace(minute=45+i), close=100 + 2*i) for i in range(2)]
+        with patch("backend.broker_api.market.candle_storage.CandleStorage.query_candles", return_value=rows), \
+             patch("backend.api.services.market_data.asyncio.to_thread", _run_to_thread_inline):
+            recent = await service.get_candles(symbol=symbol, interval="minute", lookback=2)
+            history = await service.get_historical_candles(
+                symbol=symbol, timeframe="minute", from_date=start, to_date=now, ingest=False, passthrough=False)
+        client = SimpleNamespace(
+            get_historical_candles=Mock(return_value=history),
+            get_market_calendar=Mock(return_value=dict(exchange="NSE", segment="CM", sessions=[
+                dict(session_date="2026-12-17", verified=True, session_type="REGULAR",
+                     opens_at="09:15:00", closes_at="15:30:00")])),
+            calculate_indicator=lambda data: compute_indicator(WorkerIndicatorRequest.model_validate(data)),
+        )
+        need = Lookback(symbol, "minute", 2, indicator={"name": "sma", "period": 2})
+        result = need.read(SimpleNamespace(client=client, candles=Mock(return_value=recent)), now)
+        self.assertTrue(result["ready"], result)
+        self.assertEqual(result["indicator"]["values"][-1], 101)
 
     async def test_worker_market_history_db_failure_returns_503(self):
         service = WorkerMarketDataService(

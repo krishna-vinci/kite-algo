@@ -1066,3 +1066,29 @@ def test_cleanup_retry_budget_survives_restart_without_new_authority(tmp_path):
     fences = [args for call, args in api.calls if call == "fence"]
     assert len(fences) == 4
     assert all((r["lease_owner"], r["attempt"], r["lease_epoch"]) == ("previous", 2, 4) for r in fences)
+
+
+def test_queue_reserves_one_finite_child_when_sessions_are_first(tmp_path, monkeypatch):
+    api = FakeApi()
+    api.jobs = [{**_queued(job), "session_job": True} for job in ("first", "second")] + [_queued("finite")]
+    supervisor = HostedSupervisor(_config(tmp_path, concurrency=2, session_capacity=True), api=api)
+    finite_ran = threading.Event()
+    first_done = threading.Event()
+
+    def supervise(entry):
+        job = entry["job_id"]
+        if job == "first":
+            assert finite_ran.wait(timeout=2)
+            first_done.set()
+        elif job == "finite":
+            finite_ran.set()
+        else:
+            assert first_done.is_set()
+        return {"job_id": job}
+
+    monkeypatch.setattr(supervisor, "_supervise_safe", supervise)
+    assert supervisor.run_once()["count"] == 3
+    api.jobs = api.jobs[:2]
+    assert supervisor.run_once(max_children=1)["status"] == "session_capacity_reached"
+    supervisor.config.session_capacity = False
+    assert supervisor.run_once(max_children=1)["count"] == 2

@@ -112,3 +112,62 @@ The setup stop is opt-in and limited to a verified NSE session, an individual li
 | `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test RECONCILIATION_PG_ADMIN=postgresql://postgres:testonly@127.0.0.1:15433/postgres timeout 180 .venv/bin/python -m pytest 'tests/integration/test_hosted_live_phase2a_routes_postgres.py::test_mis_exit_through_worker_route_and_writer' -q -x --tb=short --show-capture=no --disable-warnings` | 6 passed |
 | `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test RECONCILIATION_PG_ADMIN=postgresql://postgres:testonly@127.0.0.1:15433/postgres timeout 180 .venv/bin/python -m pytest 'tests/integration/test_hosted_live_phase2b_routes_postgres.py::test_futures_roll_releases_the_close_only_after_the_full_replacement' -q -x --tb=short --show-capture=no --disable-warnings` | 1 passed |
 | `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test RECONCILIATION_PG_ADMIN=postgresql://postgres:testonly@127.0.0.1:15433/postgres timeout 320 .venv/bin/python -m pytest tests/integration/test_hosted_live_phase2a_routes_postgres.py::test_mis_exit_through_worker_route_and_writer tests/integration/test_hosted_live_phase2b_routes_postgres.py::test_futures_roll_releases_the_close_only_after_the_full_replacement -q -x --tb=short --show-capture=no` | 7 passed on independent repeat |
+
+## D · Market inputs and cadence
+
+- `market-runtime/internal/service/{shard,types,service,redis,replay}.go` tag each shard and optionally retain 4,096 stream events. `shard_test.go` and `replay_test.go` exercise reconnect and queue loss.
+- `backend/broker_api/orders/market_runtime_client.py` and `tests/broker_api/test_market_runtime_client.py` separate live subscriptions from replay and invalidate consumers with missing data.
+- `backend/api/services/market_data.py` and `backend/api/routers/worker_market.py` check continuity before filtering symbols. `backend/strategies/cadence.py` previews a date against the session calendar.
+- `sdk/python/kite_algo_worker/{hosted,cadence,client,async_client,endpoint_manifest}.py` expose a callback with declared lookbacks. `tests/sdk/test_cadence.py` and `tests/api/test_algo_worker_api.py` cover input readiness, identity and ordered SSE.
+
+| Command | Result |
+|---|---|
+| `cd market-runtime && GOPROXY=off GOCACHE=/tmp/kite-a3-go-cache go test -count=1 -v ./internal/service/...` | 32 passed |
+| `cd market-runtime && GOPROXY=off GOCACHE=/tmp/kite-a3-go-cache go test -count=1 -race ./internal/service/...` | 32 passed |
+| `PYTHON_DOTENV_DISABLED=1 .venv/bin/python -m pytest tests/broker_api/test_market_runtime_client.py tests/api/test_alerts_market_ws.py::test_hub_tick_source_dispatches_two_ticks_without_redis_pubsub -q -x` | 16 passed |
+| `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=sqlite:///:memory: timeout 75 .venv/bin/python -m pytest tests/sdk/test_cadence.py tests/sdk/test_hosted_bootstrap.py tests/sdk/test_worker_sdk.py tests/sdk/test_worker_sdk_async.py tests/api/test_algo_worker_api.py -k 'cadence or hosted_bootstrap or stream_ticks or market_tick_stream or tick_source_streams or ordered_stream' -q -x` | 32 passed outside sandbox after a teardown timeout |
+| `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=sqlite:///:memory: timeout 35 .venv/bin/python -m pytest tests/sdk/test_worker_sdk_contract_coverage.py tests/sdk/test_worker_sdk_async_parity.py tests/sdk/test_worker_sdk_transport_parity.py -q -x` | 12 passed |
+| `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=sqlite:///:memory: .venv/bin/python -m pytest tests/sdk/test_cadence.py -q -x` | 8 passed |
+
+Replay retention is opt-in. A crash can lose the unflushed tail. Refuse missing ranges. An initial cursor only establishes a baseline. A strategy must verify its history and warm up after any gap. These checks do not measure production throughput.
+
+### Capacity and protection
+
+`backend/strategies/{repository,supervisor}.py` reserve a finite-job slot when the API and supervisor both enable `HOSTED_SESSION_CAPACITY=1` with the same explicitly configured `HOSTED_SUPERVISOR_CONCURRENCY`. The switch defaults off. The lifecycle service and schema expose a session flag. Over-capacity activation or resume reports a conflict.
+
+| Command | Result |
+|---|---|
+| `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=sqlite:///:memory: timeout 120 .venv/bin/python -m pytest tests/strategies/test_repository.py tests/strategies/test_supervisor.py -q -x --tb=short` | 79 passed |
+| `PYTHONPATH=sdk/python SETUP_LOAD_PG_TEST=1 PYTHON_DOTENV_DISABLED=1 DATABASE_URL=sqlite:///:memory: timeout 90 .venv/bin/python -m pytest tests/integration/test_setup_load_postgres.py -q -x -s --tb=short` | 1 passed |
+
+`tests/integration/test_setup_load_postgres.py` used a disposable ledger, two decision threads and 20 synthetic setups on x86_64 with 10 reported logical CPUs. Five streams ran at 2 Hz for three seconds then 4 Hz for three seconds. Five one-second intervals, five 1 Hz price events and five daily decisions shared the workers. Each callback committed a no-op. The table shows p50 / p95 / p99 / max in milliseconds. Set `SETUP_LOAD_UNPOOLED=1` for the initial cold-connection comparison.
+
+| Measurement | Two pooled connections | Unpooled |
+|---|---|---|
+| All decisions | 54.896 / 168.862 / 223.167 / 228.053 | 304.205 / 638.975 / 821.222 / 821.222 |
+| Tick to commit | 37.365 / 65.706 / 91.590 / 91.590 | 170.358 / 477.241 / 535.115 / 535.115 |
+| Queue | 37.296 / 151.723 / 206.308 / 211.711 | 231.682 / 562.344 / 717.503 / 717.503 |
+| Protection baseline | 0.193 / 0.303 / 0.409 / 0.999 | 0.279 / 0.406 / 1.075 / 1.359 |
+| Protection under load | 0.208 / 0.585 / 1.061 / 1.339 | 0.251 / 0.610 / 1.059 / 3.602 |
+| Offered / committed / blocked | 155 / 155 / 0 | 155 / 99 / 56 |
+| CPU seconds / peak process RSS KiB | 0.957 / 102572 | 2.589 / 102452 |
+| Ledger writes / drain time in ms | 310 / 0.245 | 198 / 0.321 |
+
+**Capacity is unqualified.** Neither run missed the synthetic 10 ms protection deadline. Pooled protection p99 rose above the 10% tolerance. Unpooled tick p95 exceeded 250 ms. The benchmark includes scheduling jitter and a protection evaluation. It excludes broker execution, HTTP transport, separate hosted children, a full-session soak and recorded-peak replay.
+
+### Clocks and event sources
+
+`backend/api/services/hosted_lifecycle.py` and `sdk/python/kite_algo_worker/run_config.py` pass the earlier stop time into the [hosted clock example](../../examples/hosted_platform/autonomy/session_clock.py). The opt-in loop skips stale slots, checks the exchange date and reports child progress. Weekly and monthly defaults use Monday and the first day, with an explicit override for a different intended date. Custom bar readers must return the completed bar at the specified time.
+
+| Command | Result |
+|---|---|
+| `PYTHONPATH=sdk/python PYTHON_DOTENV_DISABLED=1 DATABASE_URL=sqlite:///:memory: timeout 90 .venv/bin/python -m pytest tests/sdk/test_cadence.py tests/sdk/test_hosted_bootstrap.py tests/strategies/test_lifecycle_prepare.py tests/api/test_hosted_lifecycle_api.py -q -x --tb=short` | 71 passed |
+| `PYTHON_DOTENV_DISABLED=1 ATTRIBUTION_PG_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test .venv/bin/python -m pytest tests/integration/test_durable_strategy_attribution_postgres.py -k 'owned_recent_fills or paper_fold_attribution or late_fill_with_order_link' -q -x` | 4 passed |
+| `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=sqlite:///:memory: .venv/bin/python -m pytest tests/sdk/test_events.py tests/sdk/test_cadence.py tests/sdk/test_session_decisions.py tests/sdk/test_worker_sdk_contract_coverage.py -q -x` | 23 passed |
+| `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=sqlite:///:memory: .venv/bin/python -m pytest tests/api/test_hosted_execution_requests.py tests/strategies/test_attribution_service.py -k 'owned_work_snapshot or test_attribution_service' -q -x` | 27 passed |
+
+[Event examples](../../examples/hosted_platform/autonomy/events.md) use `sdk/python/kite_algo_worker/events.py`. The worker executions route and schema expose optional recent fill feedback using `backend/strategies/{owned_events,attribution}.py`. The SDK persists a producer revision and edges. Fill polling covers at most 128 recent fills over 60 seconds. Stale data and overflow require reconciliation. Position deltas compare observed revisions. Fill and position feedback cannot request another proposal recursively.
+
+`PYTHON_DOTENV_DISABLED=1 DATABASE_URL=sqlite:///:memory: .venv/bin/python -m pytest tests/api/test_algo_worker_api.py tests/sdk/test_cadence.py tests/sdk/test_worker_sdk.py -k "worker_market_history or test_cadence or historical_candles" -q -x` passed 28 tests after the lookback update. The SDK checks expected completed slots and indicator alignment against a verified calendar. Only existing stored candles can fill gaps. Unsupported forming daily or MCX daily bars remain unavailable. A deliberately missing bar withheld the callback.
+
+The integrated rerun of `PYTHON_DOTENV_DISABLED=1 .venv/bin/python -m pytest tests/options/ tests/strategies/ -q -x --tb=short -rs` passed 1,701 tests and 78 subtests in 300 seconds with the same one root-only skip. This includes F and G. Later shared-exit changes require separate verification.

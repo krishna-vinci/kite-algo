@@ -143,6 +143,7 @@ class SupervisorConfig:
     workspace_root: str = "supervisor-workspace"
     lease_owner: str = field(default_factory=lambda: f"{socket.gethostname()}:{os.getpid()}")
     concurrency: int = 3
+    session_capacity: bool = False
     lease_seconds: float = 120.0
     heartbeat_interval_s: float = 30.0
     startup_grace_s: float = 30.0
@@ -248,8 +249,12 @@ class SupervisorConfig:
                 return default
             return str(value).strip().lower() in {"1", "true", "yes", "on"}
 
+        session_capacity = env.get("HOSTED_SESSION_CAPACITY", "0") == "1"
+        if session_capacity and not env.get("HOSTED_SUPERVISOR_CONCURRENCY"):
+            raise ValueError("Explicit supervisor concurrency is required for session capacity")
         return cls(
             base_url=base_url,
+            session_capacity=session_capacity,
             credential=credential,
             workspace_root=env.get("HOSTED_SUPERVISOR_WORKSPACE", "supervisor-workspace"),
             lease_owner=env.get("HOSTED_SUPERVISOR_LEASE_OWNER") or f"{socket.gethostname()}:{os.getpid()}",
@@ -1004,6 +1009,8 @@ class HostedSupervisor:
             return {"status": "idle"}
         limit = max(1, int(self.config.concurrency if max_children is None else max_children))
         results = self._supervise_concurrent(jobs, limit=limit)
+        if not results and self.config.session_capacity and limit == 1 and all(job.get("session_job") for job in jobs):
+            return {"status": "session_capacity_reached", "count": 0}
         if len(results) == 1:
             return results[0]
         return {"status": "supervised", "count": len(results), "results": results}
@@ -1041,15 +1048,20 @@ class HostedSupervisor:
         scheduled: set = set()
         pending: List[Dict[str, Any]] = list(jobs)
         futures: Dict[Any, str] = {}
+        sessions: set[str] = set()
+        session_limit = max(0, limit - 1)
 
         def _next_candidate() -> Optional[Dict[str, Any]]:
-            while pending:
-                entry = pending.pop(0)
+            for index, entry in enumerate(pending):
                 key = str(entry.get("job_id"))
                 if key in scheduled:
                     continue
+                if self.config.session_capacity and entry.get("session_job"):
+                    if len(sessions) >= session_limit:
+                        continue
+                    sessions.add(key)
                 scheduled.add(key)
-                return entry
+                return pending.pop(index)
             return None
 
         def _refill(pool: ThreadPoolExecutor, *, respect_stop: bool) -> None:
@@ -1075,7 +1087,7 @@ class HostedSupervisor:
                     return_when=FIRST_COMPLETED,
                 )
                 for future in done:
-                    futures.pop(future, None)
+                    sessions.discard(futures.pop(future))
                     results.append(future.result())
                 if self._monotonic() >= next_recovery:
                     try:
