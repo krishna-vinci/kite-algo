@@ -143,7 +143,7 @@ def env(temp_db):
     engine.dispose()
 
 
-def _seed_job(factory):
+def _seed_job(factory, *, autonomous=False):
     repo = SqlAlchemyStrategyRepository(factory)
     strategy = repo.create_strategy(
         owner_id=OWNER,
@@ -167,6 +167,17 @@ def _seed_job(factory):
         },
         created_by=OWNER,
     )
+    if autonomous:
+        from backend.strategies.admission import AdmissionService
+        from backend.strategies.execution_authorization import ExecutionAuthorizationService
+
+        AdmissionService(factory).upsert_policy(
+            strategy_id=strategy.id, account_id="kite:paper", allocation_inr=100000, updated_by=OWNER,
+        )
+        service = ExecutionAuthorizationService(factory)
+        service.set_mode(OWNER, strategy.id, "autonomous", actor=OWNER)
+        service.issue_grant(OWNER, strategy.id, actor=OWNER, idempotency_key=uuid.uuid4().hex,
+                            version_id=version.id, execution_environment="paper")
     job = repo.create_job(
         strategy_id=strategy.id,
         version_id=version.id,
@@ -840,3 +851,128 @@ def test_concurrent_log_ingestion_preserves_sequence_and_cap(env):
     assert seqs == sorted(seqs) and len(seqs) == len(set(seqs))
     assert repo.job_log_byte_count(job.id) == 20 * 8 * 1024
     assert repo.job_log_byte_count(job.id) <= 256 * 1024
+
+
+@pytest.mark.parametrize(("case", "expected"), [
+    ("noop", "paper_session_restart_queued"),
+    ("pending", "session_restart_work_pending"),
+    ("autonomous", "paper_session_restart_queued"),
+    ("revoked", "session_restart_authority_changed"),
+    ("policy", "session_restart_authority_changed"),
+    ("paused", "session_schedule_changed"),
+    ("revoked_after_queue", "paper_session_restart_queued"),
+    ("evidence_unavailable", "session_restart_evidence_unavailable"),
+    ("unknown", "session_restart_death_unverified"),
+    ("disabled", "session_restart_disabled"),
+])
+def test_session_restart(env, monkeypatch, case, expected):
+    from fastapi import HTTPException
+    from backend.api.repositories.algo_worker_repo import SqlAlchemyAlgoWorkerRepository
+    from backend.strategies.models import HostedStrategySchedule, StrategyJob
+    from backend.strategies.session_decisions import Begin, Commit, SessionDecisions
+
+    factory, _ = env
+    repo, seed = _seed_job(factory, autonomous=case in ("autonomous", "revoked", "policy", "revoked_after_queue"))
+    worker = SqlAlchemyAlgoWorkerRepository(factory)
+    app = FastAPI()
+    app.state.strategies_session_factory = factory
+    app.state.algo_worker_repository = worker
+    app.state.journal_service = StubJournalService()
+    request = make_request(app)
+    alerts = []
+    monkeypatch.setattr(hosted_lifecycle, "alert_owner_nowait", lambda **kw: alerts.append(kw["key"]))
+    monkeypatch.setenv("HOSTED_PAPER_SESSION_RESTART", "0" if case == "disabled" else "1")
+    now = datetime.now(timezone.utc)
+    schedule_id = uuid.uuid4().hex
+    occurrence = f"{schedule_id}:{now.date()}"
+    with factory.begin() as db:
+        job = db.get(StrategyJob, seed.id)
+        job.job_kind = "continuous"
+        job.occurrence_key = occurrence
+        job.identity_json = dict(
+            evaluation_kind="session_occurrence", evaluation_id=f"session:{occurrence}:0",
+            occurrence_key=occurrence, schedule_id=schedule_id, session_date=now.date().isoformat(),
+            schedule_updated_at=now.isoformat(), due_at=(now - timedelta(minutes=1)).isoformat(),
+            stop_at=(now + timedelta(minutes=20)).isoformat(),
+        )
+        db.add(HostedStrategySchedule(
+            id=schedule_id, strategy_id=job.strategy_id, owner_id=job.owner_id, version_id=job.version_id,
+            job_kind=job.job_kind, account_scope=job.account_scope, execution_mode="paper",
+            max_duration_s=job.max_duration_s, progress_deadline_s=job.progress_deadline_s,
+            schedule_kind="market_session", at_time="09:15", start_offset_min=0, stop_offset_min=0,
+            exchange="NSE", enabled=True, updated_at=now,
+        ))
+    auth = dict(strategy_repo=repo, worker_repo=worker, job_id=seed.id, lease_owner="sup-A",
+                lease_epoch=1, attempt=1)
+    launch = asyncio.run(hosted_lifecycle.prepare_launch(request, **auth))
+    first = repo.get_job_by_id(seed.id)
+    if case == "evidence_unavailable":
+        def unavailable(*args, **kwargs):
+            raise RuntimeError("evidence unavailable")
+
+        monkeypatch.setattr("backend.strategies.attribution.SqlAttributionStore.recompute_publish", unavailable)
+    if case == "paused":
+        with factory.begin() as db:
+            db.get(HostedStrategySchedule, schedule_id).manual_paused_at = now
+    if case == "revoked":
+        from backend.strategies.execution_authorization import ExecutionAuthorizationService
+
+        ExecutionAuthorizationService(factory).revoke_grant(OWNER, first.strategy_id, actor=OWNER)
+    if case == "policy":
+        from backend.strategies.admission import AdmissionService
+
+        AdmissionService(factory).upsert_policy(
+            strategy_id=first.strategy_id, account_id="kite:paper", allocation_inr=9999, updated_by=OWNER,
+        )
+    decisions = SessionDecisions(factory, first, first.token_id, launch["session_nonce"])
+    watermark = {"cursors": {"1": ["123", 7]}}
+    trigger = Begin(strategy_run_id=first.run_id, trigger_key="tick:1", snapshot={}, watermark=watermark)
+    claim = decisions.begin(trigger)
+    if case != "pending":
+        decisions.commit(Commit(
+            strategy_run_id=first.run_id, evaluation_id=claim["evaluation_id"], revision=0, lease_epoch=1,
+            trigger_key=trigger.trigger_key, next_state={"count": 1}, proposal=None,
+        ))
+    if case != "unknown":
+        assert repo.report_process_cleanup(seed.id, state="confirmed", actor="sup-A", expected_attempt=1)
+    result = asyncio.run(hosted_lifecycle.release(**auth, completion="exited", exit_code=1))
+    assert result["reason"] == expected
+    assert asyncio.run(worker.get_token_status(first.token_id)) == "revoked"
+    with pytest.raises(HTTPException):
+        decisions.checkpoint()
+    if expected != "paper_session_restart_queued":
+        assert repo.get_job_by_id(seed.id).last_error == expected
+        assert len(alerts) == 1
+        return
+    assert not alerts
+    assert repo.claim_job(seed.id, lease_owner="sup-B", expected_attempt=2, expected_lease_epoch=1,
+                          lease_until=now + timedelta(minutes=10))
+    second_auth = dict(auth, attempt=2, lease_epoch=2, lease_owner="sup-B")
+    if case == "revoked_after_queue":
+        from backend.strategies.execution_authorization import ExecutionAuthorizationService
+
+        ExecutionAuthorizationService(factory).revoke_grant(OWNER, first.strategy_id, actor=OWNER)
+        with pytest.raises(hosted_lifecycle.HostedLifecycleError):
+            asyncio.run(hosted_lifecycle.prepare_launch(request, **second_auth))
+        blocked = repo.get_job_by_id(seed.id)
+        assert blocked.status == "recovery_required" and not blocked.handoff_at
+        assert asyncio.run(worker.get_token_status(blocked.token_id)) == "revoked"
+        assert len(alerts) == 1
+        return
+    retry = asyncio.run(hosted_lifecycle.prepare_launch(request, **second_auth))
+    assert retry["run_id"] == first.run_id and retry["session_nonce"] != launch["session_nonce"]
+    second = repo.get_job_by_id(seed.id)
+    assert second.token_id != first.token_id and second.identity_json == first.identity_json
+    resumed = SessionDecisions(factory, second, second.token_id, retry["session_nonce"])
+    checkpoint = resumed.checkpoint()
+    assert checkpoint["state"] == {"count": 1} and checkpoint["watermark"] == watermark
+    with pytest.raises(HTTPException):
+        resumed.begin(trigger)
+    with pytest.raises(hosted_lifecycle.HostedLifecycleError):
+        asyncio.run(hosted_lifecycle.release(**auth, completion="exited", exit_code=1))
+    assert resumed.begin(Begin(strategy_run_id=first.run_id, trigger_key="tick:2", snapshot={},
+                               watermark={"cursors": {"1": ["123", 8]}}))["revision"] == 1
+    assert repo.report_process_cleanup(seed.id, state="confirmed", actor="sup-B", expected_attempt=2)
+    result = asyncio.run(hosted_lifecycle.release(**second_auth, completion="exited", exit_code=1))
+    assert result["reason"] == "session_restart_budget_exhausted"
+    assert len(alerts) == 1

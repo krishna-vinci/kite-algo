@@ -1313,6 +1313,11 @@ class SqlAlchemyStrategyRepository:
                     return False
                 if self._session_job_block(session, strategy, job):
                     return False
+                if job.attempt > 1 and identity.get("evaluation_kind") == "session_occurrence":
+                    from backend.strategies.session_restart import authorized, predecessor
+
+                    if not predecessor(session, job) or not authorized(self, session, strategy, job):
+                        return False
             result = session.execute(
                 update(StrategyJob)
                 .where(

@@ -174,6 +174,15 @@ class SessionDecisions:
         if row and (row.schema_version != _SCHEMA or row.version_id != self.job.version_id):
             _reject("DECISION_STATE_MIGRATION_REQUIRED")
         if row and (row.occurrence_key == self.job.occurrence_key or row.status in ("pending", "claimed")):
+            # Only the checkpoint can cross a proven retry. Writes and trigger
+            # replays still require their exact original lease and attempt.
+            from backend.strategies.session_restart import predecessor
+
+            if (row.status == "noop" and row.attempt + 1 == self.job.attempt
+                    and row.lease_epoch + 1 == self.job.lease_epoch
+                    and all(row[k] == v for k, v in self.scope.items() if k not in ("attempt", "lease_epoch"))
+                    and predecessor(db, self.job)):
+                return row
             self._verify_binding(row)
         return row
 

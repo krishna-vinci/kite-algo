@@ -171,3 +171,14 @@ Replay retention is opt-in. A crash can lose the unflushed tail. Refuse missing 
 `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=sqlite:///:memory: .venv/bin/python -m pytest tests/api/test_algo_worker_api.py tests/sdk/test_cadence.py tests/sdk/test_worker_sdk.py -k "worker_market_history or test_cadence or historical_candles" -q -x` passed 28 tests after the lookback update. The SDK checks expected completed slots and indicator alignment against a verified calendar. Only existing stored candles can fill gaps. Unsupported forming daily or MCX daily bars remain unavailable. A deliberately missing bar withheld the callback.
 
 The integrated rerun of `PYTHON_DOTENV_DISABLED=1 .venv/bin/python -m pytest tests/options/ tests/strategies/ -q -x --tb=short -rs` passed 1,701 tests and 78 subtests in 300 seconds with the same one root-only skip. This includes F and G. Later shared-exit changes require separate verification.
+
+## C · Controlled paper restart
+
+- `backend/strategies/session_restart.py` validates cleanup and book evidence. `backend/api/services/hosted_lifecycle.py` rotates the token and session nonce on one retry. `repository.py` rechecks the bound grant at handoff. `session_decisions.py` recovers the last committed no-op checkpoint. `supervisor.py` isolates scratch directories and rediscovers the retried job while other children run.
+- Only an opted-in paper market session with verified child death, no prior work, no exposure and unchanged authority may restart. Approval-based setups require no grant history. An autonomous paper grant must predate the job, remain valid and exclude shared funding or an individual loss stop. Uncertain work stays fenced. No change permits automatic live restart.
+
+| Command | Result |
+|---|---|
+| `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test timeout 120 .venv/bin/python -m pytest tests/api/test_hosted_lifecycle_api.py tests/strategies/test_supervisor.py tests/strategies/test_supervisor_health.py -q -x --tb=short` | 87 passed |
+| `PYTHON_DOTENV_DISABLED=1 HOSTED_FOUNDATION_PG_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test timeout 180 .venv/bin/python -m pytest tests/integration/test_hosted_supervisor_lifecycle_postgres.py -q -x --tb=short` | 27 passed |
+| `PYTHON_DOTENV_DISABLED=1 SESSION_DECISION_PG_TEST=1 timeout 180 .venv/bin/python -m pytest tests/integration/test_session_decisions_postgres.py -q -x --tb=short` | 1 passed |

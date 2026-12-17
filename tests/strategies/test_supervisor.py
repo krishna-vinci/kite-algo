@@ -894,6 +894,29 @@ def test_freed_slot_claims_more_work(tmp_path):
     assert api._index >= 2
 
 
+def test_retry_starts_once_while_sibling_remains_running(tmp_path, monkeypatch):
+    api = FakeApi()
+    sup = _HarnessSupervisor(_config(tmp_path, concurrency=2, progress_poll_s=0.01), api=api)
+    retry = threading.Event()
+
+    def supervise(entry):
+        if entry["job_id"] == "hsj_2":
+            assert retry.wait(timeout=2.0)
+        elif entry["attempt"] == 2:
+            retry.set()
+        return entry
+
+    monkeypatch.setattr(sup, "_supervise", supervise)
+    monkeypatch.setattr(api, "list_jobs", lambda **kw: [
+        _queued("hsj_1"), _queued("hsj_1", attempt=2, epoch=1),
+    ])
+    results = sup._supervise_concurrent([_queued("hsj_1"), _queued("hsj_2")], limit=2)
+    assert sorted((r["job_id"], r["attempt"]) for r in results) == [
+        ("hsj_1", 1), ("hsj_1", 2), ("hsj_2", 1),
+    ]
+    assert sup._log_path("hsj_1") != sup._log_path("hsj_1", 2)
+
+
 def test_poll_fills_an_idle_slot_before_the_first_child_exits(tmp_path, monkeypatch):
     first_started = threading.Event()
     second_started = threading.Event()

@@ -375,7 +375,9 @@ class HostedSupervisor:
     def _attempt_path(self, job_id: str) -> Path:
         return self._workspace / "attempts" / f"{job_id}.json"
 
-    def _log_path(self, job_id: str) -> Path:
+    def _log_path(self, job_id: str, attempt: int = 1) -> Path:
+        if attempt > 1:
+            job_id = f"{job_id}.attempt-{attempt}"
         return self._workspace / "logs" / f"{job_id}.log"
 
     def _scratch_path(self, job_id: str) -> Path:
@@ -566,9 +568,9 @@ class HostedSupervisor:
         with self._state_lock:
             self._log_offsets[job_id] = int(offset)
 
-    def _unshipped_log_bytes(self, job_id: str) -> int:
+    def _unshipped_log_bytes(self, job_id: str, attempt: int = 1) -> int:
         try:
-            size = self._log_path(job_id).stat().st_size
+            size = self._log_path(job_id, attempt).stat().st_size
         except OSError:
             return 0
         return max(0, size - self._log_offset(job_id))
@@ -589,7 +591,7 @@ class HostedSupervisor:
         """
         offset = self._log_offset(job_id)
         try:
-            with open(self._log_path(job_id), "rb") as stream:
+            with open(self._log_path(job_id, attempt), "rb") as stream:
                 stream.seek(offset)
                 raw = stream.read(self.config.log_ship_batch_bytes)
         except OSError:
@@ -1040,7 +1042,7 @@ class HostedSupervisor:
 
         Each child runs the unchanged ``_supervise`` path on its own thread, so
         every attempt keeps its own lease, heartbeat, progress poll, stop
-        observation, fencing and recovery. A job that is already scheduled (or
+        observation, fencing and recovery. An attempt that is already scheduled (or
         running) is never scheduled twice even if a re-discovery still reports
         it as queued before its claim lands.
         """
@@ -1054,13 +1056,13 @@ class HostedSupervisor:
         def _next_candidate() -> Optional[Dict[str, Any]]:
             for index, entry in enumerate(pending):
                 key = str(entry.get("job_id"))
-                if key in scheduled:
+                if (key, entry.get("attempt")) in scheduled or key in futures.values():
                     continue
                 if self.config.session_capacity and entry.get("session_job"):
                     if len(sessions) >= session_limit:
                         continue
                     sessions.add(key)
-                scheduled.add(key)
+                scheduled.add((key, entry.get("attempt")))
                 return pending.pop(index)
             return None
 
@@ -1213,8 +1215,8 @@ class HostedSupervisor:
             self._persist(record)
             return {"status": "authority_lost", "job_id": job_id, "reason": authority["reason"], **report}
 
-        scratch = self._scratch_path(job_id)
-        log_path = self._log_path(job_id)
+        scratch = self._scratch_path(job_id if attempt == 1 else f"{job_id}.attempt-{attempt}")
+        log_path = self._log_path(job_id, attempt)
         env = self._child_env(launch, scratch)
         try:
             self._prepare_scratch(scratch)
@@ -1413,7 +1415,7 @@ class HostedSupervisor:
             # sees output before the job ends. Triggered by the interval or by a
             # backlog of new bytes; each call is bounded and offset-based, so it
             # never re-sends what the API already has.
-            if now >= next_log_ship or self._unshipped_log_bytes(job_id) >= self.config.log_ship_min_bytes:
+            if now >= next_log_ship or self._unshipped_log_bytes(job_id, attempt) >= self.config.log_ship_min_bytes:
                 self._ship_logs(job_id, epoch, attempt, live=True)
                 next_log_ship = self._monotonic() + self.config.log_ship_interval_s
             if now >= next_heartbeat:

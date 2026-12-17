@@ -56,6 +56,7 @@ from backend.platform.status import LIVE_JOB_STATUSES
 from backend.strategies import service as strategy_service
 from backend.strategies.attribution import RunBindingInput
 from backend.strategies.models import StrategyJob
+from backend.strategies import session_restart
 from backend.strategies.redaction import redact_text
 from backend.strategies.repository import SqlAlchemyStrategyRepository
 
@@ -470,6 +471,8 @@ async def prepare_launch(
             attempt=attempt,
             reason=reason,
         )
+        if job.run_id:
+            _alert_restart_blocked(job, code)
         raise HostedLifecycleError(
             status_code,
             code,
@@ -492,6 +495,15 @@ async def prepare_launch(
         raise HostedLifecycleError(409, "HOSTED_PREPARE_INCOMPLETE")
 
     expires_at = _utcnow() + timedelta(seconds=int(job.max_duration_s) + 300)
+    restarting = bool(job.run_id)
+    if restarting:
+        try:
+            expires_at = min(expires_at, datetime.fromisoformat(job.identity_json["stop_at"]))
+            if job.execution_mode != "paper" or job.attempt != 2 or expires_at <= _utcnow():
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            await _abort("session_restart_invalid", token=token_id, status_code=409,
+                         code="HOSTED_RESTART_REFUSED")
     token_payload = WorkerTokenCreateRequest(
         name=f"{template_id}:attempt-{attempt}",
         account_scope=job.account_scope,
@@ -567,7 +579,7 @@ async def prepare_launch(
     # predecessor's ended run still holds is read HERE, so the successor's run
     # config is seeded from the SAME frozen policy the owner row carries - and so
     # the transfer below can CAS on the epoch observed before the run existed.
-    handover_rows = await _handover_protection_rows(
+    handover_rows = [] if restarting else await _handover_protection_rows(
         strategy_repo=strategy_repo,
         worker_repo=worker_repo,
         job=job,
@@ -588,7 +600,7 @@ async def prepare_launch(
                 "policy_version": handover_rows[0].get("policy_version"),
             }
 
-    run_id = hooks.run_id_factory()
+    run_id = job.run_id or hooks.run_id_factory()
     run_payload = WorkerRunCreateRequest(
         strategy_run_id=run_id,
         template_id=template_id,
@@ -611,23 +623,26 @@ async def prepare_launch(
     )
 
     try:
-        await create_worker_run_for_token(
-            request,
-            child_token,
-            run_payload,
-            strategy_run_id=run_id,
-            # Identity comes from the PERSISTED JOB, never from run metadata
-            # (`metadata.hosted_strategy_id` is informational only and is not
-            # proof of anything).
-            binding=RunBindingInput(
-                strategy_id=job.strategy_id,
-                owner_id=job.owner_id,
-                account_id=job.account_scope,
-                execution_environment=job.execution_mode,
-                bound_by="supervisor",
-                binding_source="hosted_job",
-            ),
-        )
+        if restarting:
+            await asyncio.to_thread(session_restart.rebind, strategy_repo, job, token_id)
+        else:
+            await create_worker_run_for_token(
+                request,
+                child_token,
+                run_payload,
+                strategy_run_id=run_id,
+                # Identity comes from the PERSISTED JOB, never from run metadata
+                # (`metadata.hosted_strategy_id` is informational only and is not
+                # proof of anything).
+                binding=RunBindingInput(
+                    strategy_id=job.strategy_id,
+                    owner_id=job.owner_id,
+                    account_id=job.account_scope,
+                    execution_environment=job.execution_mode,
+                    bound_by="supervisor",
+                    binding_source="hosted_job",
+                ),
+            )
     except Exception as exc:
         await _abort(
             "run_create_failed",
@@ -682,7 +697,7 @@ async def prepare_launch(
         )
 
     try:
-        recorded = await asyncio.to_thread(
+        recorded = restarting or await asyncio.to_thread(
             strategy_repo.record_child_run,
             job_id,
             lease_owner=lease_owner,
@@ -749,7 +764,7 @@ async def prepare_launch(
         "execution_mode": job.execution_mode,
         "account_scope": job.account_scope,
         "params": dict(job.params_snapshot or {}),
-        "max_duration_s": int(job.max_duration_s),
+        "max_duration_s": max(1, int((expires_at - _utcnow()).total_seconds())) if restarting else int(job.max_duration_s),
         "progress_deadline_s": int(job.progress_deadline_s),
         "stale_exit_policy": stale_exit_policy,
         "version_id": version.id,
@@ -798,6 +813,8 @@ async def heartbeat(
     session_heartbeat_at = None
     if job.run_id:
         run = await worker_repo.get_run(job.run_id)
+        if (run or {}).get("token_id") not in (None, job.token_id):
+            raise HostedLifecycleError(409, "HOSTED_SESSION_CONFLICT")
         nonce = str((run or {}).get("worker_session_nonce") or "")
         if nonce:
             updated = await worker_repo.record_run_heartbeat(job.run_id, expected_nonce=nonce)
@@ -852,6 +869,15 @@ def _attempt_continuation(
         return None
 
 
+def _alert_restart_blocked(job, reason):
+    alert_owner_nowait(
+        key=f"hosted-session-restart:{job.id}:{job.attempt}",
+        title="Hosted session restart blocked",
+        message=f"Strategy {job.strategy_id} stopped. Reason: {reason}. Review recovery before continuing.",
+        tags=["warning"],
+    )
+
+
 async def release(
     *,
     strategy_repo: SqlAlchemyStrategyRepository,
@@ -892,6 +918,8 @@ async def release(
     )
     if job.run_id:
         run = await worker_repo.get_run(job.run_id)
+        if (run or {}).get("token_id") not in (None, job.token_id):
+            raise HostedLifecycleError(409, "HOSTED_SESSION_CONFLICT")
         nonce = str((run or {}).get("worker_session_nonce") or "")
         if nonce:
             await worker_repo.release_run_session(job.run_id, expected_nonce=nonce)
@@ -928,6 +956,20 @@ async def release(
         )
         if not fenced:
             raise HostedLifecycleError(409, "HOSTED_RELEASE_REFUSED")
+        if (
+            job.job_kind == "continuous" and (job.identity_json or {}).get("evaluation_kind") == "session_occurrence"
+            and completion == "exited" and exit_code != 0
+        ):
+            try:
+                reason = await asyncio.to_thread(session_restart.consider_restart, strategy_repo, job)
+            except Exception:
+                _alert_restart_blocked(job, "session_restart_storage_unavailable")
+                raise HostedLifecycleError(503, "HOSTED_RESTART_STORAGE_UNAVAILABLE") from None
+            queued = reason == session_restart.QUEUED
+            if not queued:
+                _alert_restart_blocked(job, reason)
+            return {"status": "queued" if queued else "recovery_required", "job_id": job_id,
+                    "replacement_blocked": not queued, "reason": reason}
         if (
             job.execution_mode == "live" and not (job.identity_json or {}).get("slot_expires_at")
             and (completion == "timeout" or (completion == "exited" and exit_code != 0))
