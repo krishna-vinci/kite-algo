@@ -1434,3 +1434,7 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
   returns cache only the derived result for 60 s.
 - `oi_buildup[].oi_change` = OI minus the first OI seen that IST day (Redis baseline per underlying/expiry/strike/type;
   `oi_change_basis: since_first_seen_today`). The chain has no previous-day OI.
+
+### Autonomous execution development • December 2026
+
+- The [offline qualification command](operations/autonomy-qualification.md) checks a redacted evidence bundle by setup, version and permitted action. It cannot grant live authority. See [verification](operations/autonomy-development.md) for the isolated test record.
