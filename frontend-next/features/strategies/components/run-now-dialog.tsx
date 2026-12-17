@@ -24,7 +24,7 @@ import {
   useRunHostedStrategy,
 } from "@/features/strategies/hooks/use-hosted-strategies-queries";
 import { hostedErrorMessage, newIdempotencyKey } from "@/features/strategies/lib/format";
-import { APPROVAL_BASED, LIVE_MODE, modeCapabilityState, runNowGate } from "@/features/strategies/lib/modes";
+import { APPROVAL_BASED, DRY_RUN_MODE, LIVE_MODE, modeCapabilityState, runNowGate } from "@/features/strategies/lib/modes";
 import type { HostedJobSummary, HostedStrategy, HostedVersion } from "@/lib/hosted-strategies/types";
 
 type RunNowProps = Readonly<{
@@ -83,7 +83,9 @@ function RunNowForm({ strategy, versions, paperPractice, onClose }: RunNowProps 
           ? asksFirst
             ? "This uses real money. The strategy decides now, and every trade it wants waits for your approval."
             : "This uses real money. The strategy decides now and can place real orders at once, within the money you set."
-          : "This is practice. It uses real prices and places no real orders."}
+          : strategy.default_execution_mode === DRY_RUN_MODE
+            ? "This is a test run. It places no orders."
+            : "This is practice. It uses real prices and places no real orders. Simulated fills may differ from live fills."}
       </p>
       {versions.length > 1 ? (
         <div className="grid gap-1.5">

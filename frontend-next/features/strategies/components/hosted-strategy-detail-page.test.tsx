@@ -5,6 +5,7 @@ import type { ReactElement } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { HostedStrategyDetailPage } from "./hosted-strategy-detail-page";
+import { hostedKeys } from "@/features/strategies/hooks/keys";
 import { ApiClientError } from "@/lib/api/client";
 import type { AuthorizationStatus, HostedJobSummary, HostedSchedule, HostedStrategy, HostedStrategyOptions, SourceReadiness } from "@/lib/hosted-strategies/types";
 
@@ -74,6 +75,7 @@ import {
   fetchHostedStrategy,
   fetchHostedVersions,
   fetchManualIntervention,
+  fetchOptionRuns,
   respondToManualIntervention,
   runHostedStrategy,
 } from "@/lib/hosted-strategies/api";
@@ -281,11 +283,38 @@ describe("HostedStrategyDetailPage run-now gating", () => {
       expect(await screen.findByText(/saved source passed/i)).toBeInTheDocument();
       expect(checkSourceReadiness).toHaveBeenCalledWith(VERSION.source);
       await user.click(screen.getByRole("button", { name: "Run paper practice" }));
+      expect(screen.getByText(/Simulated fills may differ from live fills/)).toBeInTheDocument();
       expect(runHostedStrategy).not.toHaveBeenCalled();
       await user.click(screen.getByRole("button", { name: "Run on practice" }));
       await waitFor(() => expect(runHostedStrategy).toHaveBeenCalledWith("s-1", expect.objectContaining({
         version_id: "v-1", execution_mode: "paper", job_kind: "finite",
       })));
+    } finally {
+      searchMock.value = "";
+    }
+  });
+
+  it("shows option backup evidence on Setup even when the positions list is incomplete", async () => {
+    prime({});
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    vi.mocked(fetchOptionRuns).mockResolvedValueOnce({
+      strategy_id: "s-1", coverage: "unknown", coverage_reason: "position_evidence_missing",
+      runs: [{
+        option_run_id: "run-1", status: "exited", structure_generation: 1, structure_digest: "",
+        underlying: "NIFTY", expiry: "2026-12-24", product: "NRML", protective_exit_unresolved: false,
+        coverage: "unknown", legs: [], repairable: false, protection_owner: null,
+        backup_protection: { state: "retiring", reason: "retirement_unconfirmed", observed_at: null },
+      }],
+    }).mockRejectedValueOnce(new Error("backup inventory unavailable"));
+    searchMock.value = "tab=setup";
+    try {
+      renderPage(<HostedStrategyDetailPage strategyId="s-1" />, client);
+      expect(await screen.findByText("Backup inventory could not be fully checked.")).toBeInTheDocument();
+      expect(screen.getByText("Kite alert retirement unconfirmed.")).toBeInTheDocument();
+      expect(screen.getByRole("link", { name: "Review option positions" })).toHaveAttribute("href", "?tab=advanced");
+      await act(async () => { await client.refetchQueries({ queryKey: hostedKeys.optionRuns("s-1") }); });
+      await waitFor(() => expect(screen.queryByText("Kite alert retirement unconfirmed.")).not.toBeInTheDocument());
+      expect(screen.getByText("Backup inventory could not be fully checked.")).toBeInTheDocument();
     } finally {
       searchMock.value = "";
     }

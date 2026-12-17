@@ -1513,3 +1513,5 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
 - `backend/platform/status.py` adds `work_pending` to authenticated watchdog evidence. `scripts/ops/watchdog.py` raises an after-hours incident for outstanding work. Only a fresh known-clear response resolves that incident.
 
 - `backend/api/routers/strategy_option_runs.py` reports `backup_protection` on owner option runs from stored inventory. A triggered alert stays pending through residual exit work. Server-only means there is no confirmed broker backup. The endpoint makes no broker request and gives no assurance about application availability.
+
+- The Setup tab and option cards read the same owner-only backup evidence in `frontend-next/features/strategies/components/{hosted-setup-guide,hosted-options-panel,option-backup-status}.tsx`. Unverified backup inventory never appears as active protection. Paper confirmation explains fill differences.

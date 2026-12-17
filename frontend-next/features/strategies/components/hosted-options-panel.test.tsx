@@ -152,6 +152,21 @@ beforeEach(() => {
   vi.mocked(fetchFlattenStatus).mockResolvedValue(null);
 });
 
+it("shows recorded backup coverage for each option run without treating an overdue check as active", async () => {
+  vi.mocked(fetchOptionRuns).mockResolvedValue({
+    strategy_id: "s-1", coverage: "known", coverage_reason: "",
+    runs: [
+      optionRun({ backup_protection: { state: "unverified", reason: "readback_overdue", observed_at: null } }),
+      optionRun({ option_run_id: "paper", backup_protection: { state: "server_only", reason: "paper_run", observed_at: null } }),
+      optionRun({ option_run_id: "legacy" }),
+    ],
+  });
+  renderPanel();
+  expect(await screen.findByText("Kite backup check is overdue.")).toBeInTheDocument();
+  expect(screen.getByText("Paper simulation. No Kite backup.")).toBeInTheDocument();
+  expect(screen.getByText("Backup status unavailable.")).toBeInTheDocument();
+});
+
 describe("hosted options panel: repair panel", () => {
   it("sends the assessment's evidence_digest and shows a 409 named refusal", async () => {
     const run = optionRun();

@@ -13,6 +13,7 @@
 
 import { OwnerExitProgress, optionExitReady } from "@/features/strategies/components/exit-now-dialog";
 import { ManualInterventionPanel } from "@/features/strategies/components/manual-intervention-panel";
+import { OptionBackupStatus } from "@/features/strategies/components/option-backup-status";
 import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { ChevronDownIcon, ChevronRightIcon, Loader2Icon } from "lucide-react";
@@ -866,6 +867,9 @@ function OptionRunCard({
           </p>
         ) : null}
         <ProtectionOwnerLine owner={run.protection_owner} optionRunId={run.option_run_id} />
+        <p className="text-xs text-muted-foreground">
+          Backup protection · <OptionBackupStatus protection={run.backup_protection} />
+        </p>
         <OptionLegsTable legs={run.legs} />
         {open ? (
           <div id={`option-run-detail-${run.option_run_id}`} className="flex flex-col gap-4 border-t pt-4">

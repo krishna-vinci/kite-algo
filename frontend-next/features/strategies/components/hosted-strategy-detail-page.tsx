@@ -329,6 +329,9 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
     (optionRuns.data?.runs.length ?? 0) > 0 ||
     optionRuns.data?.coverage === "unknown" ||
     (row?.option_runs_needing_owner ?? 0) > 0;
+  const setupOptionRuns = usesOptions || live?.type === "options_trade"
+    ? (optionRuns.isError ? null : optionRuns.data ?? null)
+    : undefined;
   const runControl = activeJob ? (
     <StopRun strategyId={strategyId} job={activeJob} />
   ) : (
@@ -369,7 +372,8 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
     {
       value: "setup",
       label: "Setup",
-      content: <HostedSetupGuide strategy={strategy} versions={versions} jobs={jobs} />,
+      content: <HostedSetupGuide strategy={strategy} versions={versions} jobs={jobs}
+        optionRuns={setupOptionRuns} />,
     },
     {
       value: "performance",

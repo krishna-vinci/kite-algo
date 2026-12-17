@@ -5,13 +5,14 @@ import { useMutation } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 
 import { Button } from "@/components/ui/button";
+import { OptionBackupStatus } from "@/features/strategies/components/option-backup-status";
 import { RunNow } from "@/features/strategies/components/run-now-dialog";
 import { useAuthorization, useHostedJob, useHostedSchedule } from "@/features/strategies/hooks/use-hosted-strategies-queries";
 import { jobStatusLabel, scheduleCadenceLabel } from "@/features/strategies/lib/format";
 import { environmentLabel } from "@/features/strategies/lib/modes";
 import { dayAndTime, plainWord } from "@/lib/format";
 import { checkSourceReadiness } from "@/lib/hosted-strategies/api";
-import type { HostedJobSummary, HostedStrategy, HostedVersion } from "@/lib/hosted-strategies/types";
+import type { HostedJobSummary, HostedStrategy, HostedVersion, OptionRunList } from "@/lib/hosted-strategies/types";
 import { useNow } from "@/lib/owner/queries";
 
 function Step({ title, action, children }: Readonly<{ title: string; action?: ReactNode; children: ReactNode }>) {
@@ -26,10 +27,11 @@ function Step({ title, action, children }: Readonly<{ title: string; action?: Re
   );
 }
 
-export function HostedSetupGuide({ strategy, versions, jobs }: Readonly<{
+export function HostedSetupGuide({ strategy, versions, jobs, optionRuns }: Readonly<{
   strategy: HostedStrategy;
   versions: HostedVersion[];
   jobs: HostedJobSummary[];
+  optionRuns?: OptionRunList | null;
 }>) {
   const id = strategy.strategy_id;
   const now = useNow();
@@ -63,6 +65,10 @@ export function HostedSetupGuide({ strategy, versions, jobs }: Readonly<{
     typeof configuredTrigger.kind === "string" ? plainWord(configuredTrigger.kind) : null;
   const scheduled = Boolean(schedule?.enabled && !schedule.manually_paused && strategy.status === "active");
   const practiceMatches = version && practiceQuery.data?.version_id === version.version_id;
+  const runsWithBackupStatus = optionRuns?.runs.filter((run) =>
+    (run.status !== "exited" && run.status !== "settled") ||
+    (run.backup_protection && run.backup_protection.state !== "server_only"),
+  ) ?? [];
 
   return (
     <section aria-labelledby="setup-guide-title" className="space-y-3">
@@ -131,6 +137,18 @@ export function HostedSetupGuide({ strategy, versions, jobs }: Readonly<{
                   ? ` until ${dayAndTime(grant.expires_at, now)}` : ""}.
               </p> : <p>Review the allocation, exits and grant for the scheduled version before enabling autonomous trading.</p>}
         </Step>
+        {optionRuns !== undefined ? (
+          <Step title="Backup protection" action={runsWithBackupStatus.length ? (
+            <Button variant="outline" size="sm" asChild><Link href="?tab=advanced">Review option positions</Link></Button>
+          ) : undefined}>
+            {!optionRuns || optionRuns.coverage === "unknown" ? <p>Backup inventory could not be fully checked.</p> : null}
+            {runsWithBackupStatus.length ? <ul className="space-y-1">
+              {runsWithBackupStatus.map((run) => <li key={run.option_run_id}>
+                {run.underlying} · {run.expiry} · <OptionBackupStatus protection={run.backup_protection} />
+              </li>)}
+            </ul> : optionRuns && optionRuns.coverage !== "unknown" ? <p>No current option run is listed.</p> : null}
+          </Step>
+        ) : null}
       </ol>
     </section>
   );

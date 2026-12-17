@@ -409,3 +409,26 @@ Missing broker evidence still blocks new exposure for an active stop. In particu
 Platform reference text. Existing owner GET /api/strategies/{strategy_id}/option-runs and GET /api/strategies/{strategy_id}/option-runs/{option_run_id} expose backup_protection on each run. A server-only label describes the absence of a verified broker backup. It is not a health verdict on the app. The UI displays historical evidence and unresolved triggers or cancellation, without making a new Kite request or claiming live broker coverage from saved metadata. Sixty seconds is a display warning threshold for armed evidence, independent of order authority. No new endpoint, toggle, brokerage action, notification or live proof.
 
 Reran the same command after adding the residual-exit distinction, 47 passed, 2 warnings. A retired alert that triggered stays triggered/residual_exit_pending until the durable and owner snapshot statuses agree on exited or settled and protective_exit_unresolved is false. The terminal trigger_reconciled reason describes retirement of historical backup inventory and makes no broker flatness claim.
+
+## E · Show backup evidence in Setup and option run cards
+
+- `frontend-next/lib/hosted-strategies/types.ts` types the additive owner API backup evidence. A missing field is accepted for deployments with the earlier API.
+- `frontend-next/features/strategies/components/option-backup-status.tsx` renders server-only, paper, overdue, unverified, triggered, retiring and unavailable evidence in plain language. A remaining exit stays visibly pending.
+- `frontend-next/features/strategies/components/hosted-options-panel.tsx` displays the evidence on each existing option run card.
+- `frontend-next/features/strategies/components/hosted-setup-guide.tsx` renders per-run evidence and flags incomplete inventory. Exited and settled runs remain visible there when the recorded status is unverified, triggered or retiring.
+- `frontend-next/features/strategies/components/hosted-strategy-detail-page.tsx` passes the existing owner option runs query into Setup. A failed refresh clears cached backup status from the display.
+- `frontend-next/features/strategies/components/run-now-dialog.tsx` discloses the paper fill limitation before starting and identifies dry runs as tests with no orders.
+- `frontend-next/features/strategies/components/hosted-options-panel.test.tsx` covers overdue, paper and legacy missing evidence.
+- `frontend-next/features/strategies/components/hosted-strategy-detail-page.test.tsx` covers incomplete inventory, pending retirement after exit, a failed refresh and the paper fill disclosure.
+
+### Tests
+
+Commands ran in `frontend-next/`.
+
+- `npx vitest run features/strategies/components/hosted-options-panel.test.tsx features/strategies/components/hosted-strategy-detail-page.test.tsx` passed 27 tests across 2 files.
+- `npx eslint features/strategies/components/option-backup-status.tsx features/strategies/components/hosted-options-panel.tsx features/strategies/components/hosted-options-panel.test.tsx features/strategies/components/hosted-setup-guide.tsx features/strategies/components/hosted-strategy-detail-page.tsx features/strategies/components/hosted-strategy-detail-page.test.tsx features/strategies/components/run-now-dialog.tsx lib/hosted-strategies/types.ts` exited successfully with 0 errors and 2 existing warnings. `jobs` is unused in `hosted-options-panel.test.tsx:561` and `reset` is unused in `hosted-options-panel.tsx:1267`.
+- `npx tsc --noEmit` passed.
+
+### Boundaries
+
+The existing owner query supplies read-only recorded evidence. The UI makes no active Kite coverage or server health claim. It adds no backup controls, polling or broker requests. Live and deployed verification are pending.

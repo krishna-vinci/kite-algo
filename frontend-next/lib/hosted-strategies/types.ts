@@ -728,6 +728,12 @@ export type ProtectionOwnerUnknown = { state: "unknown" };
  */
 export type ProtectionOwner = ProtectionOwnerInfo | ProtectionOwnerUnknown | null;
 
+export type OptionBackupProtection = {
+  state: "server_only" | "unverified" | "triggered" | "retiring";
+  observed_at: string | null;
+  reason: string;
+};
+
 export type OptionRun = {
   option_run_id: string;
   status: OptionRunStatus | string;
@@ -742,6 +748,7 @@ export type OptionRun = {
   /** status in partial_entry|partial_exit|cleanup_required|adjusting */
   repairable: boolean;
   protection_owner: ProtectionOwner;
+  backup_protection?: OptionBackupProtection | null;
 };
 
 export type OptionRunList = {

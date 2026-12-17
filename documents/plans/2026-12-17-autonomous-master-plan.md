@@ -835,3 +835,5 @@ New work starts at `feccdc4`. [Verification and findings](../operations/autonomy
 - **A · Keep after-hours watchdog coverage for unsettled work.** Unresolved setup stops, uncertain reductions and open broker claims keep the watchdog active with no visible position. Fifty checks and five database tests passed across B3 and A4.
 
 - **B · Expose recorded backup status on owner option runs.** The existing list and detail responses show unverified or overdue readback, pending triggers, incomplete retirement and server-only status. A retired alert cannot hide residual exit work. Forty-seven targeted checks passed.
+
+- **E · Show backup evidence in Setup and option run cards.** The owner view keeps pending or unknown backup status visible after exit. A failed refresh clears cached evidence. Run Now distinguishes paper fills and dry runs. Twenty-seven UI tests and type checking passed.
