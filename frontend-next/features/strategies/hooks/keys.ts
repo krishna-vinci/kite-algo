@@ -4,6 +4,8 @@ export const hostedKeys = {
   strategy: (strategyId: string) => ["hosted", "strategy", strategyId] as const,
   versions: (strategyId: string) => ["hosted", "versions", strategyId] as const,
   jobs: (strategyId: string) => ["hosted", "jobs", strategyId] as const,
+  executionDiagnostics: (strategyId: string, jobId: string) =>
+    ["hosted", "execution-diagnostics", strategyId, jobId] as const,
   job: (strategyId: string, jobId: string) => ["hosted", "job", strategyId, jobId] as const,
   logs: (strategyId: string, jobId: string) => ["hosted", "logs", strategyId, jobId] as const,
   notifications: (strategyId: string, jobId: string) =>
@@ -28,6 +30,8 @@ export const hostedKeys = {
   optionRuns: (strategyId: string) => ["hosted", "option-runs", strategyId] as const,
   optionRun: (strategyId: string, optionRunId: string) =>
     ["hosted", "option-run", strategyId, optionRunId] as const,
+  manualIntervention: (strategyId: string, optionRunId: string) =>
+    ["hosted", "manual-intervention", strategyId, optionRunId] as const,
   optionRunRepair: (strategyId: string, optionRunId: string) =>
     ["hosted", "option-run-repair", strategyId, optionRunId] as const,
   pendingWork: (strategyId: string) => ["hosted", "pending-work", strategyId] as const,

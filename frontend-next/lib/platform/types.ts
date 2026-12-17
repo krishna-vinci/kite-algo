@@ -6,12 +6,14 @@
 export type PlatformLaneKey = "cnc" | "mis" | "futures" | "options";
 
 export type PlatformLiveLanes = Record<PlatformLaneKey, boolean>;
+export type AccountLossMode = "disabled" | "alert_only" | "automatic";
 
 export type PlatformLiveSettings = {
   live_enabled: boolean;
   lanes: PlatformLiveLanes;
   lanes_source: "db" | "env";
-  /** Buying stops for the day once the account is down by this much. */
+  /** Absent on legacy servers. Unknown means the current policy is unreadable. */
+  account_daily_loss_mode?: AccountLossMode | "unknown";
   account_daily_loss_cap_inr?: number | null;
   account: { scope: string; allowed: boolean };
   updated_at: string | null;
@@ -20,7 +22,8 @@ export type PlatformLiveSettings = {
 
 export type PlatformLiveSettingsPayload = {
   lanes: PlatformLiveLanes;
-  /** Left out, the cap stays as it is; `null` removes it. */
+  /** Mode-cap changes on current servers supply both fields. */
+  account_daily_loss_mode?: AccountLossMode;
   account_daily_loss_cap_inr?: number | null;
   reason: string;
 };

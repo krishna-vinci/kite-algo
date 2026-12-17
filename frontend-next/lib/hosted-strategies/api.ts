@@ -20,6 +20,7 @@ import type {
   DeadSubmissionActionPayload,
   DeadSubmissionActionResult,
   DeadSubmissionEvidence,
+  ExecutionDiagnostics,
   ExecutionGrant,
   ExecutionGrantRevokeResponse,
   ExecutionRequestDecisionResponse,
@@ -39,6 +40,8 @@ import type {
   HostedVersion,
   HostedVersionList,
   JobLogs,
+  ManualInterventionAction,
+  ManualInterventionView,
   OptionExitActionPayload,
   OptionExitActionResult,
   OptionExitAssessment,
@@ -55,6 +58,7 @@ import type {
   RunNotificationList,
   RunNowPayload,
   RunNowResponse,
+  SharedOptionsFunding,
   SourceReadiness,
   StopJobPayload,
   StopJobResponse,
@@ -112,6 +116,13 @@ export async function fetchHostedJobs(strategyId: string): Promise<HostedJobList
 export async function fetchHostedJob(strategyId: string, jobId: string): Promise<HostedJobDetail> {
   return apiFetch<HostedJobDetail>(
     `${BASE}/${encodeURIComponent(strategyId)}/jobs/${encodeURIComponent(jobId)}`,
+  );
+}
+
+export function fetchExecutionDiagnostics(strategyId: string, jobId: string, signal?: AbortSignal) {
+  return apiFetch<ExecutionDiagnostics>(
+    `${BASE}/${encodeURIComponent(strategyId)}/jobs/${encodeURIComponent(jobId)}/execution-diagnostics`,
+    { cache: "no-store", signal },
   );
 }
 
@@ -214,7 +225,8 @@ export async function fetchExecutionGrants(strategyId: string): Promise<Executio
  */
 export async function issueExecutionGrant(
   strategyId: string,
-  payload: { idempotency_key: string; version_id: string; execution_environment: string; expires_at?: string | null },
+  payload: { idempotency_key: string; version_id: string; execution_environment: string; expires_at?: string | null;
+    shared_options_funding?: SharedOptionsFunding; setup_loss_stop?: boolean },
 ): Promise<ExecutionGrant> {
   return apiFetch<ExecutionGrant>(
     `${BASE}/${encodeURIComponent(strategyId)}/authorization/grants`,
@@ -382,9 +394,29 @@ export async function fetchOptionRuns(strategyId: string): Promise<OptionRunList
 export async function fetchOptionRun(
   strategyId: string,
   optionRunId: string,
+  cache?: RequestCache,
 ): Promise<OptionRunDetail> {
   return apiFetch<OptionRunDetail>(
     `${BASE}/${encodeURIComponent(strategyId)}/option-runs/${encodeURIComponent(optionRunId)}`,
+    cache ? { cache } : undefined,
+  );
+}
+
+export function fetchManualIntervention(strategyId: string, optionRunId: string, signal?: AbortSignal) {
+  return apiFetch<ManualInterventionView>(
+    `${BASE}/${encodeURIComponent(strategyId)}/option-runs/${encodeURIComponent(optionRunId)}/manual-intervention`,
+    { cache: "no-store", signal },
+  );
+}
+
+export function respondToManualIntervention(
+  strategyId: string,
+  optionRunId: string,
+  action: ManualInterventionAction,
+) {
+  return apiFetch<ManualInterventionView>(
+    `${BASE}/${encodeURIComponent(strategyId)}/option-runs/${encodeURIComponent(optionRunId)}/manual-intervention`,
+    { method: "POST", json: action },
   );
 }
 

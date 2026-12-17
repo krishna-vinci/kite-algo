@@ -92,16 +92,16 @@ function status(overrides: Partial<AuthorizationStatus> = {}): AuthorizationStat
   };
 }
 
-function renderPanel(versions: HostedVersion[] = VERSIONS) {
+function renderPanel(versions: HostedVersion[] = VERSIONS, environment = "paper") {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={client}>
       <HostedAuthorizationPanel
-        strategy={strategy()}
+        strategy={{ ...strategy(), default_execution_mode: environment }}
         versions={versions}
         options={{
           account_scopes: ["kite:paper"],
-          execution_modes: ["paper"],
+          execution_modes: environment === "live" ? ["paper", "live"] : ["paper"],
           job_kinds: ["finite"],
           stale_exit_policies: ["none"],
           hosted_execution_only: true,
@@ -189,6 +189,80 @@ beforeEach(() => {
 });
 
 describe("hosted authorization panel", () => {
+  it("sends a supported setup loss stop only after explicit live-grant opt-in", async () => {
+    vi.mocked(fetchAuthorization).mockResolvedValue(status({ authorization_mode: "autonomous", setup_loss_stop_supported: true }));
+    const user = userEvent.setup();
+    renderPanel([{ ...VERSIONS[0], capabilities_snapshot: { capabilities: { trade: true } }, risk_policy: null }], "live");
+    const stop = await screen.findByRole("checkbox", { name: "Enable automatic setup loss stop" });
+    expect(stop).not.toBeChecked();
+    expect(issueExecutionGrant).not.toHaveBeenCalled();
+    await user.click(stop);
+    expect(screen.getByRole("button", { name: "Allow with real money" })).toBeDisabled();
+    await user.type(screen.getByLabelText("Money for this strategy (₹)"), "1000");
+    await user.type(screen.getByLabelText("Stop buying for the day after losing (₹)"), "0");
+    await user.click(screen.getByRole("button", { name: "Allow with real money" }));
+    await waitFor(() => expect(issueExecutionGrant).toHaveBeenCalledWith("s-1", expect.objectContaining({
+      setup_loss_stop: true, execution_environment: "live",
+    })));
+    expect(saveAdmissionPolicy).toHaveBeenCalledWith("s-1", { allocation_inr: 1000, daily_loss_budget_inr: 0 });
+  });
+
+  it("requires an explicit shared funding opt-in and sends no setup allocation update", async () => {
+    vi.mocked(fetchAuthorization).mockResolvedValue(status({ authorization_mode: "autonomous", shared_options_version_ids: ["v-1"] }));
+    renderPanel([{ ...VERSIONS[0], capabilities_snapshot: { capabilities: { trade: true } },
+      risk_policy: { allowed_structure_families: ["vertical_spread"] } }]);
+    const user = userEvent.setup();
+    const shared = await screen.findByRole("checkbox", { name: "Use shared options funds" });
+    expect(shared).not.toBeChecked();
+    expect(issueExecutionGrant).not.toHaveBeenCalled();
+    await user.click(shared);
+    expect(screen.getByRole("button", { name: /^allow$/i })).toBeDisabled();
+    await user.type(screen.getByLabelText("Shared options trading budget (₹)"), "5000");
+    await user.type(screen.getByLabelText("Investing reserve (₹)"), "1000");
+    await user.type(screen.getByLabelText("Cash buffer (₹)"), "0");
+    await user.click(screen.getByRole("button", { name: /^allow$/i }));
+    await waitFor(() => expect(issueExecutionGrant).toHaveBeenCalledWith("s-1", expect.objectContaining({
+      shared_options_funding: { policy_version: 1, trading_budget_inr: 5000, investing_reserve_inr: 1000, cash_buffer_inr: 0 },
+    })));
+    expect(saveAdmissionPolicy).not.toHaveBeenCalled();
+    expect(setAuthorizationMode).not.toHaveBeenCalled();
+  });
+
+  it("clears only the retained limits after separate confirmation and waits for a new opt-in", async () => {
+    vi.mocked(fetchAuthorization).mockResolvedValue(status({ authorization_mode: "autonomous", shared_options_version_ids: ["v-1"] }));
+    const saved = { strategy_id: "s-1", account_id: "kite:paper", allocation_inr: 1000,
+      daily_loss_budget_inr: null, has_legacy_gross_limit: false, updated_by: "app:admin" };
+    vi.mocked(fetchAdmissionPolicy).mockResolvedValue(saved);
+    vi.mocked(saveAdmissionPolicy).mockImplementationOnce(async () => {
+      const cleared = { ...saved, allocation_inr: null };
+      vi.mocked(fetchAdmissionPolicy).mockResolvedValue(cleared);
+      return cleared;
+    });
+    renderPanel([{ ...VERSIONS[0], capabilities_snapshot: { capabilities: { trade: true } },
+      risk_policy: { allowed_structure_families: ["vertical_spread"] } }]);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Clear saved individual limits" }));
+    expect(screen.getByText(/invalidates any permission/i)).toBeInTheDocument();
+    expect(saveAdmissionPolicy).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Confirm clear limits" }));
+    expect(await screen.findByRole("checkbox", { name: "Use shared options funds" })).not.toBeChecked();
+    expect(saveAdmissionPolicy).toHaveBeenCalledExactlyOnceWith("s-1", { allocation_inr: null });
+    expect(issueExecutionGrant).not.toHaveBeenCalled();
+    expect(revokeExecutionGrant).not.toHaveBeenCalled();
+  });
+
+  it("keeps a legacy gross cap when the selected version supports shared funds", async () => {
+    vi.mocked(fetchAuthorization).mockResolvedValue(status({ authorization_mode: "autonomous", shared_options_version_ids: ["v-1"] }));
+    vi.mocked(fetchAdmissionPolicy).mockResolvedValue({ strategy_id: "s-1", account_id: "kite:paper", allocation_inr: 6000,
+      daily_loss_budget_inr: null, has_legacy_gross_limit: true, updated_by: "app:admin" });
+    renderPanel([{ ...VERSIONS[0], capabilities_snapshot: { capabilities: { trade: true } },
+      risk_policy: { allowed_structure_families: ["vertical_spread"] } }]);
+    expect(await screen.findByText(/legacy gross limit prevents switching/i)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Clear saved individual limits" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("checkbox", { name: "Use shared options funds" })).not.toBeInTheDocument();
+    expect(saveAdmissionPolicy).not.toHaveBeenCalled();
+  });
+
   it("says a version that cannot trade has nothing for anyone to approve", async () => {
     renderPanel();
     expect(

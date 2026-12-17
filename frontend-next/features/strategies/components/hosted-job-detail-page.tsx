@@ -13,6 +13,7 @@ import { Separator } from "@/components/ui/separator";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ModeChip } from "@/components/shared/mode-chip";
 import { LoadError, LoadingRows, PageHeader, Surface } from "@/components/shared/page";
+import { ExecutionDiagnosticsCard } from "@/features/strategies/components/execution-diagnostics-card";
 import {
   useHostedJob,
   useHostedJobLogPages,
@@ -367,6 +368,7 @@ export function HostedJobDetailPage({ strategyId, jobId }: Readonly<{ strategyId
       {job.replacement_blocked && !stoppable ? (
         <ReconciliationCard strategyId={strategyId} jobId={jobId} attempt={job.attempt} />
       ) : null}
+      {job.run_id ? <ExecutionDiagnosticsCard strategyId={strategyId} jobId={jobId} running={stoppable} /> : null}
       <LogsCard strategyId={strategyId} jobId={jobId} running={stoppable} />
       <NotificationsCard strategyId={strategyId} jobId={jobId} />
 

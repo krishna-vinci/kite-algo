@@ -741,7 +741,10 @@ async def test_manual_intervention_recovers_first_deadline_and_claim(pg, monkeyp
         db.commit()
 
     async with _client(factory, monkeypatch) as client:
-        assert (await client.post(url, json={"action": "arm"})).json()["armed"]
+        current = store.get_run(run_id)
+        arm = {"action": "arm", "expected_generation": int(current.metadata.get("structure_generation", 1)),
+               "expected_structure_digest": current.protection["structure_digest"]}
+        assert (await client.post(url, json=arm)).json()["armed"]
         now = datetime.now(timezone.utc)
         trade = dict(order_id="manual-h", trade_id="manual-t", exchange="NFO", product="NRML",
                      instrument_token=2, tradingsymbol=HEDGE_SYMBOL, transaction_type="SELL",

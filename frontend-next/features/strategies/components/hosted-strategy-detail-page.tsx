@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import { useState } from "react";
 import { ShieldPlusIcon } from "lucide-react";
 import { toast } from "sonner";
@@ -27,6 +28,7 @@ import { HostedAuthorizationPanel } from "@/features/strategies/components/hoste
 import { EditExitsSheet } from "@/features/strategies/components/edit-exits-sheet";
 import { ExitNowDialog } from "@/features/strategies/components/exit-now-dialog";
 import { HostedExecutionRequestsPanel } from "@/features/strategies/components/hosted-execution-requests-panel";
+import { ManualInterventionPanel } from "@/features/strategies/components/manual-intervention-panel";
 import {
   CancelPendingWorkControl,
   FlattenControl,
@@ -281,6 +283,7 @@ function OnOff({ strategy }: Readonly<{ strategy: HostedStrategy }>) {
 
 export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: string }>) {
   const now = useNow();
+  const interventionRunId = useSearchParams().get("intervention")?.trim();
   const strategyQuery = useHostedStrategy(strategyId);
   const versionsQuery = useHostedVersions(strategyId);
   const jobsQuery = useHostedJobs(strategyId);
@@ -427,7 +430,7 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
           </Section>
           {usesOptions ? (
             <Section title="Options positions">
-              <HostedOptionsPanel strategyId={strategyId} />
+              <HostedOptionsPanel strategyId={strategyId} live={isLive} interventionRunId={interventionRunId} />
             </Section>
           ) : null}
           {versionsQuery.isLoading ? (
@@ -472,6 +475,9 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
             </Link>
           ) : null}
         </p>
+      ) : null}
+      {interventionRunId ? (
+        <ManualInterventionPanel key={interventionRunId} strategyId={strategyId} optionRunId={interventionRunId} deepLink />
       ) : null}
       <UrlTabs tabs={tabs} label="Strategy" />
       <ExitNowDialog row={exiting ? (live ?? null) : null} onOpenChange={(open) => !open && setExiting(false)} />

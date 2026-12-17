@@ -254,7 +254,12 @@ def run_child(source_path: Optional[str] = None) -> int:
         source_path = sys.argv[1]
     main = load_strategy_main(source_path)
     ctx = build_context()
-    result = main(ctx)
+    if ctx.execution_mode == "paper" and "practice_recording" in ctx.params:
+        from .practice_capture import run_recorded_practice
+
+        result = run_recorded_practice(main, ctx, source_path)
+    else:
+        result = main(ctx)
     if isinstance(result, int):
         return result
     return 0

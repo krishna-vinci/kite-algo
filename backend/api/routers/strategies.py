@@ -1180,6 +1180,8 @@ async def put_admission_policy(
 
     A live plan that increases exposure requires a recorded allocation.
     """
+    from backend.strategies.admission import ActiveSharedFundingGrant
+
     enforce_same_origin(request)
     _owned_strategy(repo, owner, strategy_id)
     canonical = repo.get_canonical_strategy(owner, strategy_id)
@@ -1187,14 +1189,17 @@ async def put_admission_policy(
         raise HTTPException(status_code=404, detail="Strategy not found")
     account_scope = str(canonical.account_scope)
     authorize_account_scope(account_scope)
-    policy = _admission_service(session_factory).upsert_policy(
-        strategy_id=strategy_id,
-        account_id=account_scope,
-        updated_by=owner,
-        allocation_inr=payload.allocation_inr,
-        daily_loss_budget_inr=payload.daily_loss_budget_inr,
-        updated_fields=payload.model_fields_set,
-    )
+    try:
+        policy = _admission_service(session_factory).upsert_policy(
+            strategy_id=strategy_id,
+            account_id=account_scope,
+            updated_by=owner,
+            allocation_inr=payload.allocation_inr,
+            daily_loss_budget_inr=payload.daily_loss_budget_inr,
+            updated_fields=payload.model_fields_set,
+        )
+    except ActiveSharedFundingGrant as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return AdmissionPolicyResponse(**policy)
 
 

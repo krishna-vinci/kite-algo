@@ -10,7 +10,7 @@
  * dispatch, it does not cancel an order a broker already holds.
  */
 
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import { KeyRoundIcon, Loader2Icon, ShieldCheckIcon, ShieldOffIcon } from "lucide-react";
 import { toast } from "sonner";
 
@@ -58,11 +58,13 @@ import {
 } from "@/features/strategies/lib/modes";
 import { rupees } from "@/lib/format";
 import type {
+  AdmissionPolicy,
   ExecutionGrant,
   HostedStrategy,
   HostedStrategyOptions,
   HostedVersion,
   PolicySnapshot,
+  SharedOptionsFunding,
 } from "@/lib/hosted-strategies/types";
 
 const GRANT_STATUS: Record<string, string> = {
@@ -71,6 +73,28 @@ const GRANT_STATUS: Record<string, string> = {
   superseded: "replaced",
   expired: "expired",
 };
+
+const POOL_FIELDS = [
+  ["trading_budget_inr", "Shared options trading budget (₹)"],
+  ["investing_reserve_inr", "Investing reserve (₹)"],
+  ["cash_buffer_inr", "Cash buffer (₹)"],
+] as const;
+const EMPTY_POOL = { trading_budget_inr: "", investing_reserve_inr: "", cash_buffer_inr: "" };
+
+function poolAmounts(draft: typeof EMPTY_POOL): SharedOptionsFunding | null {
+  const values = POOL_FIELDS.map(([key]) => {
+    const value = draft[key].trim();
+    return /^\d+(\.\d{1,2})?$/.test(value) ? Number(value) : NaN;
+  });
+  const [trading, reserve, buffer] = values;
+  return values.every(Number.isFinite) && trading > 0
+    ? { policy_version: 1, trading_budget_inr: trading, investing_reserve_inr: reserve, cash_buffer_inr: buffer }
+    : null;
+}
+
+function savedLimitsKey(policy: AdmissionPolicy | null | undefined) {
+  return JSON.stringify([policy?.account_id, policy?.allocation_inr, policy?.daily_loss_budget_inr, policy?.has_legacy_gross_limit]);
+}
 
 function limitsList(snapshot: PolicySnapshot | null | undefined): { label: string; value: string }[] {
   const admission = snapshot?.admission;
@@ -90,6 +114,10 @@ function limitsList(snapshot: PolicySnapshot | null | undefined): { label: strin
 
 function GrantFacts({ grant }: Readonly<{ grant: ExecutionGrant }>) {
   const limits = limitsList(grant.policy_snapshot);
+  const shared = grant.policy_snapshot?.shared_options_funding;
+  if (shared) {
+    limits.push(...POOL_FIELDS.map(([key, label]) => ({ label: label.replace(/ \(₹\)$/, ""), value: rupees(shared[key]) })));
+  }
   return (
     <>
       <dl className="grid grid-cols-2 gap-x-6 gap-y-3 lg:grid-cols-4">
@@ -105,6 +133,9 @@ function GrantFacts({ grant }: Readonly<{ grant: ExecutionGrant }>) {
         {formatTimestamp(grant.issued_at)}
         {grant.expires_at ? `, until ${formatTimestamp(grant.expires_at)}` : ", until you stop it"}.
       </p>
+      {grant.policy_snapshot?.setup_loss_stop ? (
+        <p className="text-sm text-muted-foreground">Setup loss stop enabled for reconciled intraday share positions.</p>
+      ) : null}
     </>
   );
 }
@@ -138,6 +169,10 @@ export function HostedAuthorizationPanel({
   const [revoking, setRevoking] = useState(false);
   const [changing, setChanging] = useState(false);
   const [revokeReason, setRevokeReason] = useState("");
+  const [poolDraft, setPoolDraft] = useState<{ key: string; values: typeof EMPTY_POOL } | null>(null);
+  const [setupStopOverride, setSetupStopOverride] = useState<{ key: string; enabled: boolean } | null>(null);
+  const [reviewedClear, setReviewedClear] = useState<string | null>(null);
+  const [clearingLimits, setClearingLimits] = useState(false);
 
   const versionId = versionOverride ?? newestVersion?.version_id ?? "";
   const environment = environmentOverride ?? strategy.default_execution_mode;
@@ -154,26 +189,41 @@ export function HostedAuthorizationPanel({
   const mode = status?.authorization_mode ?? strategy.authorization_mode ?? APPROVAL_BASED;
   const grant = status?.active_grant ?? null;
   const grantUsable = Boolean(status?.grant_usable);
-  const limitsEntered = Boolean(limitsPayload(limits).allocation_inr);
-
-  const summary = useMemo(() => {
-    const versionLabel = selectedVersion ? `version ${selectedVersion.version}` : "an unselected version";
-    const entered = limitsPayload(limits);
-    const limitText =
-      Object.keys(entered).length > 0
-        ? Object.entries(entered)
-            .map(([key, value]) => {
-              const label = LIMIT_FIELDS.find((field) => field.key === key)?.label ?? key;
-              return `${label.replace(/ \(₹\)$/, "").toLowerCase()} ${
-                key.endsWith("_inr") ? rupees(value) : value
-              }`;
-            })
-            .join(", ")
-        : "no money set yet";
-    return `You allow ${versionLabel} of ${strategy.name} to trade by itself on ${environmentLabel(
-      environment,
-    )}, within: ${limitText}${expiresAt ? `, until ${expiresAt}` : ", until you stop it"}.`;
-  }, [environment, expiresAt, limits, selectedVersion, strategy.name]);
+  const activeSharedGrant = Boolean(grant?.policy_snapshot?.shared_options_funding);
+  const entered = limitsPayload(limits);
+  const limitsEntered = Boolean(entered.allocation_inr);
+  const poolKey = JSON.stringify([strategyId, selectedVersion?.version_id, environment, strategy.default_account_scope]);
+  const currentPool = poolDraft?.key === poolKey ? poolDraft.values : null;
+  const savedLimits = policyQuery.data;
+  const sharedVersion = mode === AUTONOMOUS && hasTradeCapability && Boolean(selectedVersion &&
+    status?.shared_options_version_ids?.includes(selectedVersion.version_id));
+  const hasSavedLimits = savedLimits?.allocation_inr != null || savedLimits?.daily_loss_budget_inr != null;
+  const canShareFunds = sharedVersion && policyQuery.isSuccess && !hasSavedLimits &&
+    (savedLimits === null || savedLimits?.has_legacy_gross_limit === false);
+  const canClearLimits = sharedVersion && policyQuery.isSuccess && hasSavedLimits && !activeSharedGrant &&
+    savedLimits?.has_legacy_gross_limit === false;
+  const clearKey = JSON.stringify([poolKey, savedLimitsKey(savedLimits), status?.policy_hash, grant?.grant_id]);
+  const confirmingClear = canClearLimits && reviewedClear === clearKey;
+  const sharedFunding = currentPool ? poolAmounts(currentPool) : null;
+  const canChooseSetupStop = status?.setup_loss_stop_supported === true && mode === AUTONOMOUS &&
+    environment === "live" && hasTradeCapability && !selectedVersion?.risk_policy?.allowed_structure_families?.length;
+  const pinnedSetupStop = grant?.version_id === selectedVersion?.version_id &&
+    grant?.execution_environment === environment && Boolean(grant?.policy_snapshot?.setup_loss_stop);
+  const setupStop = currentPool === null && (setupStopOverride?.key === poolKey ? setupStopOverride.enabled : pinnedSetupStop);
+  const setupStopReady = canChooseSetupStop && entered.allocation_inr > 0 &&
+    typeof entered.daily_loss_budget_inr === "number" && entered.daily_loss_budget_inr >= 0;
+  const versionLabel = selectedVersion ? `version ${selectedVersion.version}` : "an unselected version";
+  const limitText = currentPool
+    ? sharedFunding
+      ? POOL_FIELDS.map(([key, label]) => `${label.replace(/ \(₹\)$/, "").toLowerCase()} ${rupees(sharedFunding[key])}`).join(", ")
+      : "shared funding amounts pending"
+    : LIMIT_FIELDS.flatMap(({ key, label }) => {
+        const value = entered[key];
+        return value === undefined ? [] : [`${label.replace(/ \(₹\)$/, "").toLowerCase()} ${rupees(value)}`];
+      }).join(", ") || "no money set yet";
+  const summary = `You allow ${versionLabel} of ${strategy.name} to trade by itself on ${environmentLabel(
+    environment,
+  )}, within: ${limitText}${setupStop ? ", with a setup loss stop" : ""}${expiresAt ? `, until ${expiresAt}` : ", until you stop it"}.`;
 
   async function changeMode(next: string) {
     try {
@@ -198,7 +248,15 @@ export function HostedAuthorizationPanel({
       toast.error("Add the strategy code first.");
       return;
     }
-    if (!limitsEntered) {
+    if (currentPool && (!canShareFunds || !sharedFunding)) {
+      toast.error("Confirm all shared funding amounts for an eligible code options version.");
+      return;
+    }
+    if (setupStop && !setupStopReady) {
+      toast.error("Set the individual allocation and daily loss threshold for this live setup.");
+      return;
+    }
+    if (!currentPool && !limitsEntered) {
       toast.error("Set the money for this strategy first.");
       return;
     }
@@ -206,12 +264,14 @@ export function HostedAuthorizationPanel({
       if (mode !== AUTONOMOUS) {
         await setMode.mutateAsync({ mode: AUTONOMOUS, reason: "needed to allow it" });
       }
-      await savePolicy.mutateAsync(limitsPayload(limits));
+      if (!currentPool) await savePolicy.mutateAsync(limitsPayload(limits));
       const created = await issueGrant.mutateAsync({
         idempotency_key: newIdempotencyKey("grant"),
         version_id: selectedVersion.version_id,
         execution_environment: environment,
         expires_at: expiresAt ? new Date(expiresAt).toISOString() : null,
+        ...(currentPool && sharedFunding ? { shared_options_funding: sharedFunding } : {}),
+        ...(setupStop ? { setup_loss_stop: true } : {}),
       });
       toast.success(
         created.idempotent
@@ -219,8 +279,37 @@ export function HostedAuthorizationPanel({
           : "Allowed. You can stop it here at any time.",
       );
       setChanging(false);
+      setPoolDraft(null);
+      setSetupStopOverride(null);
     } catch (error) {
       toast.error(hostedErrorMessage(error));
+    }
+  }
+
+  async function clearSavedLimits() {
+    if (!confirmingClear || !savedLimits || !selectedVersion) return;
+    setClearingLimits(true);
+    try {
+      const [latest, permission] = await Promise.all([policyQuery.refetch(), authorizationQuery.refetch()]);
+      if (latest.isError || permission.isError || savedLimitsKey(latest.data) !== savedLimitsKey(savedLimits) ||
+          permission.data?.policy_hash !== status?.policy_hash || permission.data?.authorization_mode !== AUTONOMOUS ||
+          permission.data.active_grant?.grant_id !== grant?.grant_id ||
+          permission.data.active_grant?.policy_snapshot?.shared_options_funding ||
+          !permission.data.shared_options_version_ids?.includes(selectedVersion.version_id)) {
+        throw new Error("The saved limits or permission changed. Review them before clearing.");
+      }
+      await savePolicy.mutateAsync({
+        ...(savedLimits.allocation_inr != null ? { allocation_inr: null } : {}),
+        ...(savedLimits.daily_loss_budget_inr != null ? { daily_loss_budget_inr: null } : {}),
+      });
+      setLimitsDraft(null);
+      setSetupStopOverride(null);
+      toast.success("Individual limits cleared. Review and allow a new permission before automatic trading can continue.");
+    } catch (error) {
+      toast.error(hostedErrorMessage(error));
+    } finally {
+      setReviewedClear(null);
+      setClearingLimits(false);
     }
   }
 
@@ -256,7 +345,7 @@ export function HostedAuthorizationPanel({
           type="button"
           onClick={() => changeMode(APPROVAL_BASED)}
           aria-pressed={mode === APPROVAL_BASED}
-          disabled={setMode.isPending}
+          disabled={setMode.isPending || clearingLimits}
           className={`flex flex-col justify-start rounded-lg border p-3 text-left text-sm transition ${
             mode === APPROVAL_BASED ? "border-primary/60 bg-primary/5" : "border-border/70 hover:bg-muted/40"
           }`}
@@ -270,7 +359,7 @@ export function HostedAuthorizationPanel({
           type="button"
           onClick={() => changeMode(AUTONOMOUS)}
           aria-pressed={mode === AUTONOMOUS}
-          disabled={setMode.isPending}
+          disabled={setMode.isPending || clearingLimits}
           className={`flex flex-col justify-start rounded-lg border p-3 text-left text-sm transition ${
             mode === AUTONOMOUS ? "border-primary/60 bg-primary/5" : "border-border/70 hover:bg-muted/40"
           }`}
@@ -306,7 +395,7 @@ export function HostedAuthorizationPanel({
                 ? "Allowed to trade by itself within"
                 : "The permission no longer works. Allow it again to continue."}
             </span>
-            {grantUsable ? (
+            {grantUsable || activeSharedGrant ? (
               revoking ? (
                 <div className="flex items-center gap-2">
                   <Button variant="ghost" size="sm" onClick={() => setRevoking(false)}>
@@ -328,9 +417,9 @@ export function HostedAuthorizationPanel({
                 </div>
               ) : (
                 <div className="flex flex-wrap items-center gap-2">
-                  <Button variant="outline" size="sm" onClick={() => setChanging((value) => !value)}>
+                  {grantUsable ? <Button variant="outline" size="sm" onClick={() => setChanging((value) => !value)}>
                     {changing ? "Keep this money" : "Change money"}
-                  </Button>
+                  </Button> : null}
                   <Button variant="outline" size="sm" onClick={() => setRevoking(true)}>
                     <ShieldOffIcon className="size-4" aria-hidden />
                     Stop trading by itself
@@ -411,7 +500,70 @@ export function HostedAuthorizationPanel({
               </p>
             </div>
           </div>
-          <LimitsFields limits={limits} onChange={setLimitsDraft} idPrefix="auth-limit" />
+          {canClearLimits ? (
+            confirmingClear ? (
+              <div className="grid justify-items-start gap-2 rounded-md border p-3">
+                <p className="text-sm">This clears the saved {[
+                  savedLimits?.allocation_inr == null ? null : `allocation of ${rupees(savedLimits.allocation_inr)}`,
+                  savedLimits?.daily_loss_budget_inr == null ? null : `daily loss limit of ${rupees(savedLimits.daily_loss_budget_inr)}`,
+                ].filter(Boolean).join(" and ")}. This invalidates any permission based on these limits.
+                  Orders already at Kite are unaffected. Shared funding requires a separate permission.</p>
+                <div className="flex flex-wrap gap-2">
+                  <Button variant="destructive" size="sm" disabled={clearingLimits || savePolicy.isPending}
+                    onClick={clearSavedLimits}>Confirm clear limits</Button>
+                  <Button variant="ghost" size="sm" disabled={clearingLimits}
+                    onClick={() => setReviewedClear(null)}>Cancel</Button>
+                </div>
+              </div>
+            ) : (
+              <Button variant="outline" size="sm" className="w-fit" disabled={clearingLimits || issueGrant.isPending || savePolicy.isPending}
+                onClick={() => setReviewedClear(clearKey)}>Clear saved individual limits</Button>
+            )
+          ) : null}
+          {sharedVersion && hasSavedLimits && activeSharedGrant ? (
+            <p className="text-sm text-muted-foreground">Stop the current shared permission before clearing individual limits.</p>
+          ) : null}
+          {sharedVersion && savedLimits?.has_legacy_gross_limit === true ? (
+            <p className="text-sm text-muted-foreground">A legacy gross limit prevents switching to shared funds here.</p>
+          ) : null}
+          {canShareFunds || currentPool ? (
+            <label className="flex items-center gap-2">
+              <input type="checkbox" checked={currentPool !== null} disabled={issueGrant.isPending}
+                onChange={(event) => {
+                  if (event.target.checked) setSetupStopOverride(null);
+                  setPoolDraft(event.target.checked ? { key: poolKey, values: EMPTY_POOL } : null);
+                }} />
+              Use shared options funds
+            </label>
+          ) : null}
+          {currentPool ? (
+            <fieldset disabled={issueGrant.isPending} className="grid gap-4 md:grid-cols-3">
+              {POOL_FIELDS.map(([key, label]) => (
+                <div key={key} className="grid gap-1.5">
+                  <Label htmlFor={key}>{label}</Label>
+                  <Input id={key} inputMode="decimal" value={currentPool[key]}
+                    onChange={(event) => setPoolDraft({ key: poolKey, values: { ...currentPool, [key]: event.target.value } })} />
+                </div>
+              ))}
+              <p className="text-sm text-muted-foreground md:col-span-3">
+                Eligible options setups share available trading funds. Investing reserve and cash buffer stay reserved.
+              </p>
+            </fieldset>
+          ) : <LimitsFields limits={limits} onChange={setLimitsDraft} idPrefix="auth-limit" />}
+          {!currentPool && (canChooseSetupStop || setupStop) ? (
+            <div className="grid gap-1">
+              <label className="flex items-center gap-2">
+                <input type="checkbox" checked={setupStop} disabled={issueGrant.isPending}
+                  onChange={(event) => setSetupStopOverride({ key: poolKey, enabled: event.target.checked })} />
+                Enable automatic setup loss stop
+              </label>
+              <p className="text-sm text-muted-foreground">
+                At the verified threshold, the app blocks new exposure and attempts to reduce reconciled intraday share
+                positions. Delivery and derivatives keep their separate exit protection.
+              </p>
+              {!setupStopReady ? <p className="text-xs text-muted-foreground">Requires an individual allocation and a daily loss threshold.</p> : null}
+            </div>
+          ) : null}
           <p className="text-sm" data-testid="grant-summary">
             {summary}
           </p>
@@ -419,7 +571,8 @@ export function HostedAuthorizationPanel({
             <Button
               onClick={authorize}
               className={environment === "live" ? "bg-live text-primary-foreground hover:bg-live/90" : undefined}
-              disabled={issueGrant.isPending || savePolicy.isPending || setMode.isPending}
+              disabled={issueGrant.isPending || savePolicy.isPending || setMode.isPending || confirmingClear || clearingLimits ||
+                (currentPool !== null && (!canShareFunds || sharedFunding === null)) || (setupStop && !setupStopReady)}
             >
               {issueGrant.isPending || savePolicy.isPending || setMode.isPending ? (
                 <Loader2Icon className="size-4 animate-spin" aria-hidden />
@@ -428,7 +581,7 @@ export function HostedAuthorizationPanel({
               )}
               {environment === "live" ? "Allow with real money" : "Allow"}
             </Button>
-            {!limitsEntered ? (
+            {!currentPool && !limitsEntered ? (
               <span className="text-xs text-muted-foreground">
                 Set the money for this strategy. Nothing is assumed for you.
               </span>

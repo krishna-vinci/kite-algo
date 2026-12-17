@@ -24,7 +24,7 @@ from sqlalchemy import create_engine, inspect, select, text  # noqa: E402
 from sqlalchemy.orm import sessionmaker  # noqa: E402
 from sqlalchemy.pool import StaticPool  # noqa: E402
 
-from backend.strategies.admission import AdmissionService  # noqa: E402
+from backend.strategies.admission import ActiveSharedFundingGrant, AdmissionService  # noqa: E402
 from backend.strategies.execution_authorization import (  # noqa: E402
     AuthorizationInputError,
     AuthorizationKeyConflict,
@@ -604,6 +604,34 @@ def test_shared_options_requires_explicit_code_grant_and_preserves_individual_li
     assert _evaluate(world, service, grant, **pins)["refusal_code"] == "GRANT_POLICY_CHANGED"
     with pytest.raises(AuthorizationPolicyIncomplete):
         issue(pool)
+
+
+def test_clearing_individual_limits_cannot_reactivate_a_shared_grant(world):
+    repo, strategy, _, _, service = world
+    service.set_mode(OWNER, strategy.id, "autonomous", actor=OWNER)
+    version = repo.create_version(
+        strategy_id=strategy.id, source="print('spread')", source_sha256="d" * 64,
+        parameters_schema={}, capabilities_snapshot={}, created_by=OWNER,
+        risk_policy={"allowed_structure_families": ["vertical_spread"]},
+    )
+    _record_policy(repo.session_factory, strategy.id, allocation=None)
+    grant = service.issue_grant(
+        OWNER, strategy.id, actor=OWNER, idempotency_key="shared-clear-guard", version_id=version.id,
+        execution_environment="paper", now=NOW,
+        shared_options_funding={"policy_version": 1, "trading_budget_inr": 10000,
+                                "investing_reserve_inr": 0, "cash_buffer_inr": 0},
+    )["grant"]
+    _record_policy(repo.session_factory, strategy.id, allocation=5000)
+    blocked = service.status(OWNER, strategy.id, now=NOW)
+    assert blocked["shared_options_version_ids"] == [str(version.id)]
+    assert blocked["policy_hash"] != grant["policy_hash"] and not blocked["grant_usable"]
+    with pytest.raises(ActiveSharedFundingGrant):
+        _record_policy(repo.session_factory, strategy.id, allocation=None, updated_fields={"allocation_inr"})
+    assert service.status(OWNER, strategy.id, now=NOW)["policy_hash"] == blocked["policy_hash"]
+    service.revoke_grant(OWNER, strategy.id, actor=OWNER, grant_id=grant["grant_id"])
+    cleared = _record_policy(repo.session_factory, strategy.id, allocation=None, updated_fields={"allocation_inr"})
+    assert cleared["allocation_inr"] is None
+    assert service.status(OWNER, strategy.id, now=NOW)["active_grant"] is None
 
 
 def test_setup_loss_stop_requires_explicit_grant_and_pinned_threshold(world, monkeypatch):

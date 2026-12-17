@@ -94,6 +94,10 @@ PENDING_COMMITMENT_STATUSES = ("active", "renewed", "action_required")
 DEFAULT_MARGIN_MAX_AGE_SECONDS = 60
 
 
+class ActiveSharedFundingGrant(ValueError):
+    """Clearing saved limits could restore a previously blocked shared grant."""
+
+
 def _option_margin_refusal(generic_reason: str, plan: Mapping[str, Any]) -> str:
     """Use the option lane's named evidence vocabulary on the live option path."""
     if str(plan.get("plan_kind") or "") != "option_structure":
@@ -213,6 +217,7 @@ class AdmissionService:
             "account_id": str(row.account_id),
             "allocation_inr": effective_allocation(row.allocation_inr, row.gross_notional_inr),
             "daily_loss_budget_inr": _as_float(row.daily_loss_budget_inr),
+            "has_legacy_gross_limit": row.gross_notional_inr is not None,
             "updated_by": str(row.updated_by),
         }
 
@@ -229,11 +234,28 @@ class AdmissionService:
     ) -> Dict[str, Any]:
         session = self.session_factory()
         try:
+            clearing_allocation = updated_fields is not None and "allocation_inr" in updated_fields and allocation_inr is None
+            clearing_daily_loss = (not allocation_only and updated_fields is not None
+                                   and "daily_loss_budget_inr" in updated_fields and daily_loss_budget_inr is None)
+            if clearing_allocation or clearing_daily_loss:
+                from backend.strategies.models import HostedStrategy
+
+                # Serialize limit removals with grant issuance, revocation and dispatch claims.
+                session.scalar(select(HostedStrategy.id).where(HostedStrategy.id == strategy_id).with_for_update())
             row = session.execute(
                 select(StrategyAdmissionPolicy).where(
                     StrategyAdmissionPolicy.strategy_id == str(strategy_id)
                 ).with_for_update()
             ).scalar_one_or_none()
+            if row is not None and ((clearing_allocation and row.allocation_inr is not None)
+                                    or (clearing_daily_loss and row.daily_loss_budget_inr is not None)):
+                from backend.strategies.models import HostedExecutionGrant
+
+                active_snapshots = session.scalars(select(HostedExecutionGrant.policy_snapshot).where(
+                    HostedExecutionGrant.strategy_id == strategy_id, HostedExecutionGrant.status == "active",
+                ))
+                if any((snapshot or {}).get("shared_options_funding") for snapshot in active_snapshots):
+                    raise ActiveSharedFundingGrant("Stop the current shared permission before clearing individual limits.")
             if row is None:
                 row = StrategyAdmissionPolicy(
                     strategy_id=str(strategy_id), account_id=str(account_id)

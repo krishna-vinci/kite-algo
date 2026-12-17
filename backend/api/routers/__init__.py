@@ -17,6 +17,7 @@ from backend.api.routers.alerts_operator_platform import (
 from backend.api.routers.alerts_market_ws import router as alerts_market_ws_router
 from backend.api.routers.platform import router as platform_router
 from backend.api.routers.strategies import router as strategies_router
+from backend.api.routers.strategy_execution_diagnostics import router as strategy_execution_diagnostics_router
 from backend.api.routers.strategy_option_runs import router as strategy_option_runs_router
 from backend.api.routers.strategy_owner_actions import router as strategy_owner_actions_router
 from backend.api.routers.strategy_performance import router as strategy_performance_router
@@ -60,6 +61,7 @@ ALL_ROUTERS = [
     # considered after (or shadowed by) a ``/strategies/{strategy_id}`` pattern.
     (platform_router, "/api"),
     (strategies_router, "/api"),
+    (strategy_execution_diagnostics_router, "/api"),
     (strategy_performance_router, "/api"),
     (strategy_ideas_router, "/api"),
     (strategy_option_runs_router, "/api"),

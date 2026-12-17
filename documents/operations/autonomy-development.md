@@ -205,3 +205,53 @@ The integrated rerun of `PYTHON_DOTENV_DISABLED=1 .venv/bin/python -m pytest tes
 | `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test RECONCILIATION_PG_ADMIN=postgresql://postgres:testonly@127.0.0.1:15433/postgres timeout 180 .venv/bin/python -m pytest tests/integration/test_hosted_live_phase2b_protection_postgres.py -k "one_closed_short or cancelled_partial_short_exit or protection_caps_closes or holds_hedge_if_kite or concurrent_protection_triggers or live_exit_attempts_backup" -q -x --tb=short --show-capture=no --disable-warnings` | 13 passed |
 | `PYTHONPATH=sdk/python PYTHON_DOTENV_DISABLED=1 DATABASE_URL=sqlite:///:memory: AUTONOMY_MATRIX_PG_TEST=1 timeout 180 .venv/bin/python -m pytest tests/integration/test_autonomy_trigger_matrix_postgres.py -q -x --tb=short --show-capture=no -o junit_family=legacy --junitxml=_local/autonomy/H-final.xml` | 169 passed on repeat |
 | `PYTHON_DOTENV_DISABLED=1 .venv/bin/python -m pytest tests/options/ tests/strategies/ -q -x --tb=short -rs` | 1,702 passed, 78 subtests, one root-only skip during integration |
+
+## E · Practice, owner actions and diagnostics
+
+- `sdk/python/kite_algo_worker/practice.py` provides a trusted local runner, checksum-chained recordings, bounded file size and coverage checks. [Five offline recipes](../../examples/hosted_platform/autonomy/README.md) use `recipes.py` and `demo.py`. The fixtures exercise partial liquidity, rejections and delayed fills. They cannot qualify live-data practice.
+- `backend/api/routers/{__init__,strategy_execution_diagnostics}.py` and `backend/api/services/execution_diagnostics.py` read recent evaluations for an authenticated job owner. The latest 20 evaluations can show claimed, accepted and filled timestamps, weighted prices and slippage. Direct send time is unknown. An app-recorded acknowledgement includes local handling time. Missing claim or plan linkage limits coverage.
+- `frontend-next/components/settings/live-trading-panel.tsx` exposes the three account modes. The hosted authorization panel binds elective shared funding and individual stops. The strategy and options panels open intervention details. The job page exposes execution diagnostics. The two dedicated cards, associated component tests, query keys, API client and TypeScript types are included in the commands below.
+- `PYTHONPATH=sdk/python PYTHON_DOTENV_DISABLED=1 .venv/bin/python -m pytest tests/sdk/test_worker_practice.py -q -x` passed 12 tests. Five example runs ended with zero pending simulated orders. The spread recording produced identical output on replay.
+- `.venv/bin/python -m pytest tests/integration/test_execution_diagnostics_postgres.py -q -x --tb=short --junitxml=/tmp/kite-e6-diagnostics.xml` passed two tests with dotenv disabled and only the disposable loopback database. Cross-owner, account and run checks used simulated orders.
+- The combined UI check passed 50 tests in seven files. ESLint reported one existing unused `reset` in `hosted-options-panel.tsx`. TypeScript passed. The test configuration disables environment-file loading.
+
+```sh
+set -eu
+cd frontend-next
+config=$(mktemp /tmp/kite-phase-e.XXXXXX.mjs)
+printf '%s\n' "import base from '/home/krishna/kite-algo/frontend-next/vitest.config.ts'; export default { ...base, envDir: false };" > "$config"
+node_modules/.bin/vitest run --config "$config" features/strategies/components/execution-diagnostics-card.test.tsx features/strategies/components/manual-intervention-panel.test.tsx components/settings/live-trading-panel.test.tsx features/strategies/components/hosted-authorization-panel.test.tsx features/strategies/components/hosted-strategy-detail-page.test.tsx features/strategies/components/hosted-options-panel.test.tsx features/strategies/components/hosted-job-detail-page.test.tsx
+node_modules/.bin/eslint features/strategies/components/execution-diagnostics-card.test.tsx features/strategies/components/execution-diagnostics-card.tsx features/strategies/components/manual-intervention-panel.test.tsx features/strategies/components/manual-intervention-panel.tsx components/settings/live-trading-panel.test.tsx components/settings/live-trading-panel.tsx features/strategies/components/hosted-authorization-panel.test.tsx features/strategies/components/hosted-authorization-panel.tsx features/strategies/components/hosted-job-detail-page.tsx features/strategies/components/hosted-options-panel.tsx features/strategies/components/hosted-strategy-detail-page.test.tsx features/strategies/components/hosted-strategy-detail-page.tsx features/strategies/hooks/keys.ts lib/hosted-strategies/api.ts lib/hosted-strategies/types.ts lib/platform/types.ts
+node_modules/.bin/tsc --noEmit --incremental false
+```
+
+Run these commands from the repository root for the example reports.
+
+```sh
+set -eu
+export PYTHONPATH=sdk/python PYTHON_DOTENV_DISABLED=1
+folder=$(mktemp -d /tmp/kite-practice-XXXXXX)
+for recipe in opening_range interval_vwap spread monthly_etf event_rebalance; do
+  .venv/bin/python examples/hosted_platform/autonomy/demo.py "$recipe" --record "$folder/$recipe.jsonl" > "$folder/$recipe.json"
+  .venv/bin/python -c 'import sys,json; d=json.load(open(sys.argv[1]));print(sys.argv[2],d["coverage"],len(d["evaluations"]),len(d["journal"]),len(d["pending"]))' "$folder/$recipe.json" "$recipe"
+done
+```
+
+### Hosted paper capture
+
+`sdk/python/kite_algo_worker/{hosted,practice_capture}.py` support explicit `practice_recording` for a single finite paper evaluation with an observed empty starting book. The recorder uses a private 8 MiB file in the retained job scratch directory and refuses overwrite. Missing data and overflow invalidate coverage. Keep the exact source with the tape. The host operator owns archiving and retention. Streaming capture and full historical portfolios remain outside this path.
+
+`PYTHONPATH=sdk/python PYTHON_DOTENV_DISABLED=1 .venv/bin/python -m pytest tests/sdk/test_worker_practice_capture.py tests/sdk/test_worker_practice.py tests/sdk/test_hosted_bootstrap.py -q -x --tb=short` passed 30 tests, including same-source replay, skipped live capture, mismatched scope and overflow.
+
+### Owner review
+
+- `backend/api/routers/strategy_owner_actions.py` and `backend/strategies/manual_intervention.py` require the reviewed generation and digest to match under lock when arming. A timely takeover remains available when evidence is missing. An immediate app exit still requires verified evidence.
+- `backend/api/{routers,schemas}/strategies.py` and `backend/strategies/{admission,execution_authorization}.py` expose eligible code versions and legacy caps. A separate confirmation clears individual limits. The PUT refuses to restore a shared grant by clearing a limit. Revocation and a new authorization are separate actions.
+- `PYTHONPATH=sdk/python PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated .venv/bin/python -m pytest tests/sdk/test_worker_practice_capture.py tests/sdk/test_worker_practice.py tests/sdk/test_hosted_bootstrap.py tests/sdk/test_session_decisions.py tests/sdk/test_cadence.py tests/sdk/test_events.py tests/sdk/test_worker_sdk_contract_coverage.py tests/sdk/test_worker_sdk_async_parity.py tests/sdk/test_worker_sdk_transport_parity.py tests/api/test_algo_worker_api.py tests/api/test_algo_worker_route_mounts.py -q -x --tb=short --show-capture=no -rs` reported 225 passed. Warnings include pre-existing unawaited async methods under `AlgoWorkerRepositoryMappingTests`. They are not evidence that those methods ran. New API cases use the async test class.
+
+| Command | Result |
+|---|---|
+| `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=sqlite:///:memory: timeout 60 .venv/bin/python -m pytest tests/api/test_option_run_exit_api.py -q -x -k manual` | 5 passed |
+| `PYTHON_DOTENV_DISABLED=1 RECONCILIATION_PG_ADMIN=postgresql://postgres:testonly@127.0.0.1:15433/postgres timeout 90 .venv/bin/python -m pytest tests/integration/test_option_run_owner_exit_postgres.py::test_manual_intervention_recovers_first_deadline_and_claim -q -x` | 1 passed |
+| `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=sqlite:///:memory: timeout 60 .venv/bin/python -m pytest tests/strategies/test_execution_authorization.py -q -x` | 21 passed |
+| `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=sqlite:///:memory: timeout 60 .venv/bin/python -m pytest tests/strategies/test_execution_authorization.py tests/strategies/test_admission.py -q -x` | 130 passed |

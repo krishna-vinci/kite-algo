@@ -29,7 +29,7 @@ import asyncio
 import logging
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
@@ -493,6 +493,8 @@ class ManualInterventionAction(BaseModel):
     model_config = ConfigDict(extra="forbid")
     action: Literal["arm", "exit_now", "takeover", "resolve"]
     incident_id: str | None = None
+    expected_generation: int | None = Field(default=None, strict=True, ge=1)
+    expected_structure_digest: str | None = Field(default=None, min_length=1)
 
 
 def _intervention(request, session_factory, repo, owner, strategy_id, option_run_id, payload=None):

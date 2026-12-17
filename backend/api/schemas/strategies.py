@@ -656,6 +656,7 @@ class AdmissionPolicyResponse(BaseModel):
     account_id: str
     allocation_inr: Optional[float] = None
     daily_loss_budget_inr: Optional[float] = None
+    has_legacy_gross_limit: bool = False
     updated_by: str = ""
 
 
@@ -784,6 +785,7 @@ class AuthorizationStatusResponse(BaseModel):
     policy_concrete: bool
     grant_usable: bool
     setup_loss_stop_supported: bool = False
+    shared_options_version_ids: List[str] = Field(default_factory=list)
     blocking_reasons: List[str] = Field(default_factory=list)
     evaluated_at: Optional[datetime] = None
 

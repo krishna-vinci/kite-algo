@@ -115,7 +115,8 @@ def _require_reconciled(db, policy, run, now):
             raise ValueError("Awaiting reconciled broker and strategy books")
 
 
-def respond(factory, store, scope, *, action=None, incident_id=None, clock):
+def respond(factory, store, scope, *, action=None, incident_id=None,
+            expected_generation=None, expected_structure_digest=None, clock):
     """Serialize owner choices and expiry using the same durable option run row."""
     from backend.options.protection.staged_exit import unresolved_stage_claim
 
@@ -130,11 +131,16 @@ def respond(factory, store, scope, *, action=None, incident_id=None, clock):
         now = clock()
         incident = policy.get("incident")
         if action == "arm":
-            if (incident_id or policy or run.status != "entered" or not binding(run)["structure_digest"]
+            current = binding(run)
+            if (expected_generation is None or not expected_structure_digest
+                    or current["generation"] != str(expected_generation)
+                    or current["structure_digest"] != expected_structure_digest):
+                raise ValueError("Option structure changed. Review the run before arming.")
+            if (incident_id or policy or run.status != "entered"
                     or run.metadata.get("owner_exit_action") or unresolved_stage_claim(run.orders)):
                 raise ValueError("Only a clean entered live structure can be armed")
             policy = {k: scope[k] for k in ("account_id", "strategy_id", "owner_id", "option_run_id")}
-            policy.update(armed_at=now.isoformat(), **binding(run))
+            policy.update(armed_at=now.isoformat(), **current)
         elif action == "resolve":
             if not incident or incident["incident_id"] != incident_id:
                 raise ValueError("Incident changed")
@@ -142,14 +148,18 @@ def respond(factory, store, scope, *, action=None, incident_id=None, clock):
             incident.update(state="resolved", resolved_at=now.isoformat(), resolved_by=scope["owner_id"])
         else:
             if (not incident or incident["incident_id"] != incident_id or incident["state"] != "waiting"
-                    or now >= datetime.fromisoformat(incident["deadline"]) or run.status != "entered"
-                    or run.metadata.get("owner_exit_action") or unresolved_stage_claim(run.orders)
-                    or any(row.get("stage_digest") and row.get("state") in ("submitted", "partial")
-                           for row in run.orders)
-                    or any(policy[k] != v for k, v in binding(run).items())):
+                    or now >= datetime.fromisoformat(incident["deadline"])):
                 raise ValueError("Incident changed or exit already due. Refresh the run.")
             if action not in ("exit_now", "takeover"):
                 raise ValueError("Unknown incident action")
+            if action == "exit_now" and (
+                incident.get("needs_action") or not incident.get("legs") or run.status != "entered"
+                or run.metadata.get("owner_exit_action") or unresolved_stage_claim(run.orders)
+                or any(row.get("stage_digest") and row.get("state") in ("submitted", "partial")
+                       for row in run.orders)
+                or any(policy[k] != v for k, v in binding(run).items())
+            ):
+                raise ValueError("Exit evidence changed. Refresh the run.")
             incident.update(state="claimed" if action == "exit_now" else "takeover",
                             response=action, responded_at=now.isoformat(), actor=scope["owner_id"])
         _persist(db, run, policy)

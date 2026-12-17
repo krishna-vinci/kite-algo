@@ -12,6 +12,7 @@
  */
 
 import { OwnerExitProgress, optionExitReady } from "@/features/strategies/components/exit-now-dialog";
+import { ManualInterventionPanel } from "@/features/strategies/components/manual-intervention-panel";
 import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { ChevronDownIcon, ChevronRightIcon, Loader2Icon } from "lucide-react";
@@ -813,7 +814,8 @@ function OptionRunExitPanel({
 function OptionRunCard({
   strategyId,
   run,
-}: Readonly<{ strategyId: string; run: OptionRun }>) {
+  showIntervention,
+}: Readonly<{ strategyId: string; run: OptionRun; showIntervention: boolean }>) {
   const [open, setOpen] = useState(false);
 
   return (
@@ -868,6 +870,9 @@ function OptionRunCard({
         {open ? (
           <div id={`option-run-detail-${run.option_run_id}`} className="flex flex-col gap-4 border-t pt-4">
             <OptionRunDetailSection strategyId={strategyId} optionRunId={run.option_run_id} />
+            {showIntervention ? (
+              <ManualInterventionPanel strategyId={strategyId} optionRunId={run.option_run_id} run={run} />
+            ) : null}
             <OptionRunExitPanel strategyId={strategyId} optionRunId={run.option_run_id} />
             {run.repairable ? (
               <OptionRunRepairPanel strategyId={strategyId} optionRunId={run.option_run_id} />
@@ -1450,7 +1455,11 @@ export function FlattenControl({
 // Top-level panel
 // ---------------------------------------------------------------------------
 
-export function HostedOptionsPanel({ strategyId }: Readonly<{ strategyId: string }>) {
+export function HostedOptionsPanel({ strategyId, live = false, interventionRunId }: Readonly<{
+  strategyId: string;
+  live?: boolean;
+  interventionRunId?: string;
+}>) {
   const runsQuery = useOptionRuns(strategyId);
   const runs = runsQuery.data?.runs ?? [];
   const coverage = runsQuery.data?.coverage;
@@ -1475,7 +1484,8 @@ export function HostedOptionsPanel({ strategyId }: Readonly<{ strategyId: string
           {runs.length > 0 ? (
             <div className="flex flex-col gap-4">
               {runs.map((run) => (
-                <OptionRunCard key={run.option_run_id} strategyId={strategyId} run={run} />
+                <OptionRunCard key={run.option_run_id} strategyId={strategyId} run={run}
+                  showIntervention={live && run.option_run_id !== interventionRunId} />
               ))}
             </div>
           ) : null}

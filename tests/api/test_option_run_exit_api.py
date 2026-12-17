@@ -1296,6 +1296,11 @@ def _manual_run(factory, strategy_id):
     )
 
 
+def _manual_arm(run):
+    return {"action": "arm", "expected_generation": int(run.metadata.get("structure_generation", 1)),
+            "expected_structure_digest": run.protection["structure_digest"]}
+
+
 @pytest.mark.asyncio
 async def test_manual_intervention_requires_prior_owner_authority_and_honors_takeover(session_factory, monkeypatch):
     from backend.strategies import manual_intervention as manual
@@ -1312,18 +1317,22 @@ async def test_manual_intervention_requires_prior_owner_authority_and_honors_tak
         monkeypatch.setenv("KITE_MANUAL_INTERVENTION_ENABLED", "1")
         cross = await client.post(url, headers={"Origin": "https://evil.invalid"}, json={"action": "arm"})
         assert cross.status_code == 403
-        assert (await client.post(url, json={"action": "arm"})).json()["armed"]
+        assert (await client.post(url, json=_manual_arm(old))).json()["armed"]
         store.save_run(old)
         assert manual.watched_runs(session_factory) == [run_id]
         now = datetime.now(timezone.utc)
         evidence = {"changed": True, "verified": True, "legs": [{"tradingsymbol": SHORT, "remaining": -25}]}
         incident = manual.reconcile(session_factory, store, store.get_run(run_id), evidence, lambda: now)
+        blocked = manual.reconcile(session_factory, store, store.get_run(run_id),
+                                   {"needs_action": "evidence_unavailable"}, lambda: now)
+        assert blocked["state"] == "waiting" and blocked["needs_action"] == "evidence_unavailable"
         with session_factory() as db:
             assert manual.manual_intervention_blocker(db, strategy_id=strategy, account_id=ACCOUNT)
             assert not manual.manual_intervention_blocker(db, strategy_id="other", account_id=ACCOUNT)
         assert (await client.get(url)).json()["incident"]["state"] == "waiting"
         assert (await client.post(url, json={"action": "takeover", "incident_id": "stale"})).status_code == 409
         payload = {"action": "takeover", "incident_id": incident["incident_id"]}
+        assert (await client.post(url, json={**payload, "action": "exit_now"})).status_code == 409
         accepted = await client.post(url, json=payload)
         assert accepted.json()["incident"]["state"] == "takeover"
         assert (await client.post(url, json=payload)).status_code == 409
@@ -1338,6 +1347,25 @@ async def test_manual_intervention_requires_prior_owner_authority_and_honors_tak
 
 
 @pytest.mark.asyncio
+async def test_manual_intervention_arm_requires_the_reviewed_structure(session_factory, monkeypatch):
+    monkeypatch.setenv("KITE_MANUAL_INTERVENTION_ENABLED", "1")
+    store = DurableOptionRunStore(session_factory=session_factory)
+    async with _client(session_factory, monkeypatch, store) as client:
+        strategy = await _strategy(client)
+        run_id = _manual_run(session_factory, strategy)
+        url = f"{BASE}/{strategy}/option-runs/{run_id}/manual-intervention"
+        reviewed = _manual_arm(store.get_run(run_id))
+        assert (await client.post(url, json={"action": "arm"})).status_code == 409
+        assert (await client.post(url, json={**reviewed, "expected_structure_digest": "stale"})).status_code == 409
+        resized = store.get_run(run_id)
+        resized.metadata["structure_generation"] = reviewed["expected_generation"] + 1
+        store.save_run(resized)
+        assert (await client.post(url, json=reviewed)).status_code == 409
+        assert (await client.get(url)).json() == {"enabled": True, "armed": False, "incident": None}
+        assert (await client.post(url, json=_manual_arm(store.get_run(run_id)))).json()["armed"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("early", [False, True])
 async def test_manual_intervention_one_deadline_and_rechecked_handoff(session_factory, monkeypatch, early):
     from backend.api.services import manual_intervention as service, protection_runtime
@@ -1349,7 +1377,7 @@ async def test_manual_intervention_one_deadline_and_rechecked_handoff(session_fa
         strategy = await _strategy(client)
         run_id = _manual_run(session_factory, strategy)
         url = f"{BASE}/{strategy}/option-runs/{run_id}/manual-intervention"
-        assert (await client.post(url, json={"action": "arm"})).json()["armed"]
+        assert (await client.post(url, json=_manual_arm(store.get_run(run_id)))).json()["armed"]
         now = datetime.now(timezone.utc)
         recovery = SimpleNamespace(session_factory=session_factory, store=store, clock=lambda: now, request=object())
         submit = AsyncMock(return_value={"submitted": True})
@@ -1411,7 +1439,8 @@ def test_manual_discrepancy_needs_unlinked_fills_exclusive_book_and_clear_invent
     scope = dict(strategy_id="setup1", option_run_id=run_id, execution_environment="live",
                  owner_id="app:admin", account_id=ACCOUNT)
     now = datetime.now(timezone.utc)
-    manual.respond(session_factory, store, scope, action="arm", clock=lambda: now - timedelta(minutes=1))
+    manual.respond(session_factory, store, scope, clock=lambda: now - timedelta(minutes=1),
+                   **_manual_arm(store.get_run(run_id)))
     run = store.get_run(run_id)
     with session_factory() as db:
         db.execute(text("CREATE TABLE public.worker_live_execution_links(account_id TEXT, broker_order_id TEXT)"))

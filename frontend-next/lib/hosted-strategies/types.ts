@@ -61,6 +61,7 @@ export type HostedVersion = {
   source_sha256: string;
   parameters_schema: Record<string, unknown>;
   capabilities_snapshot: Record<string, unknown>;
+  risk_policy?: { allowed_structure_families?: string[] } | null;
   created_by: string;
   created_at: string | null;
 };
@@ -308,6 +309,7 @@ export type AdmissionPolicy = {
   account_id: string;
   allocation_inr: number | null;
   daily_loss_budget_inr: number | null;
+  has_legacy_gross_limit?: boolean;
   updated_by: string;
 };
 
@@ -333,6 +335,15 @@ export type ProtectionPolicy = {
 export type PolicySnapshot = {
   admission: AdmissionEvidence | null;
   protection: ProtectionPolicy;
+  shared_options_funding?: SharedOptionsFunding & { account_id: string; execution_environment: string };
+  setup_loss_stop?: { policy_version: 1; exit_product: "MIS" };
+};
+
+export type SharedOptionsFunding = {
+  policy_version: 1;
+  trading_budget_inr: number;
+  investing_reserve_inr: number;
+  cash_buffer_inr: number;
 };
 
 export type ExecutionGrant = {
@@ -375,6 +386,8 @@ export type AuthorizationStatus = {
   grant_usable: boolean;
   blocking_reasons: string[];
   evaluated_at: string | null;
+  setup_loss_stop_supported?: boolean;
+  shared_options_version_ids?: string[];
 };
 
 export type AuthorizationModeResponse = {
@@ -736,6 +749,76 @@ export type OptionRunList = {
   coverage: OptionCoverage | string;
   coverage_reason: string;
   runs: OptionRun[];
+};
+
+export type ManualInterventionView = {
+  enabled: boolean;
+  armed: boolean;
+  incident: null | {
+    incident_id: string;
+    state: "waiting" | "takeover" | "claimed" | "flat" | "review" | "resolved";
+    detected_at?: string | null;
+    deadline?: string | null;
+    legs?: {
+      tradingsymbol: string;
+      exchange: string;
+      product: string;
+      instrument_token: number;
+      expected: number;
+      remaining: number;
+    }[] | null;
+    needs_action: string | null;
+  };
+};
+
+export type ManualInterventionAction =
+  | { action: "arm"; expected_generation: number; expected_structure_digest: string }
+  | { action: "exit_now" | "takeover" | "resolve"; incident_id: string };
+
+export type ExecutionDiagnosticLeg = {
+  step_no: number;
+  state: string | null;
+  exchange: string | null;
+  symbol: string | null;
+  product: string | null;
+  side: string | null;
+  target_quantity: number | null;
+  filled_quantity: number | null;
+  writer_claimed_at: string | null;
+  broker_sent_at: string | null;
+  broker_placed_at: string | null;
+  ack_recorded_at: string | null;
+  first_fill_at: string | null;
+  last_fill_at: string | null;
+  claim_to_ack_ms: number | null;
+  ack_to_first_fill_ms: number | null;
+  fill_span_ms: number | null;
+  decision_price: number | null;
+  average_fill_price: number | null;
+  slippage_per_unit: number | null;
+  fill_coverage: "ambiguous" | "observed" | "unknown";
+  broker_order_ids: string[];
+};
+
+export type ExecutionDiagnostics = {
+  job_id: string;
+  run_id: string | null;
+  environment: string;
+  truncated: boolean;
+  evaluations: {
+    evaluation_id: string;
+    plan_id: string | null;
+    request_id: string | null;
+    status: string | null;
+    input_at: string | null;
+    decision_at: string | null;
+    proposal_at: string | null;
+    queued_at: string | null;
+    dispatch_started_at: string | null;
+    input_to_decision_ms: number | null;
+    dispatch_queue_ms: number | null;
+    legs: ExecutionDiagnosticLeg[];
+  }[];
 };
 
 export type OptionRunEdge = {

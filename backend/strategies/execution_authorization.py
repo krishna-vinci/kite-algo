@@ -34,6 +34,7 @@ from typing import Any, Callable, Dict, Mapping, Optional
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.orm import load_only
 
 from backend.strategies.attribution_models import Strategy, StrategyAdmissionPolicy, effective_allocation
 from backend.strategies.models import (
@@ -144,6 +145,20 @@ class ExecutionAuthorizationService:
         self.session_factory = session_factory
 
     # -- policy evidence ----------------------------------------------------
+
+    @staticmethod
+    def _shared_options_versions(session, strategy_id, versions):
+        from .models import StrategyIdeaLaunch
+        from backend.api.services.strategy_idea_launch import LEGACY_BUILDER_HASHES, _builder_version
+
+        candidates = [version for version in versions if (version.risk_policy or {}).get("allowed_structure_families")]
+        if not candidates or session.scalar(select(StrategyIdeaLaunch.setup_id).where(
+            StrategyIdeaLaunch.setup_id == strategy_id
+        ).limit(1)):
+            return []
+        builder_hash = _builder_version()[1]
+        return [str(version.id) for version in candidates if
+                version.source_sha256 != builder_hash and not version.source_sha256.startswith(LEGACY_BUILDER_HASHES)]
 
     def protection_policy(self, strategy: Any) -> Dict[str, Any]:
         """The strategy's mandatory run-protection policy, as it is pinned."""
@@ -382,6 +397,11 @@ class ExecutionAuthorizationService:
             policy_hash = self.policy_hash_for(snapshot)
             grant = self._active_grant_view(session, str(strategy.id))
             mode = str(strategy.authorization_mode or DEFAULT_AUTHORIZATION_MODE)
+            shared_versions = self._shared_options_versions(session, strategy.id, session.scalars(
+                select(HostedStrategyVersion).where(HostedStrategyVersion.strategy_id == strategy.id).options(load_only(
+                    HostedStrategyVersion.id, HostedStrategyVersion.risk_policy, HostedStrategyVersion.source_sha256,
+                ))
+            )) if mode == "autonomous" else []
             reasons: list = []
             if not self._policy_concrete(snapshot):
                 reasons.append("AUTHORIZATION_POLICY_INCOMPLETE")
@@ -408,6 +428,7 @@ class ExecutionAuthorizationService:
                 "policy_hash": policy_hash,
                 "policy_concrete": self._policy_concrete(snapshot),
                 "setup_loss_stop_supported": setup_loss_stop_supported(),
+                "shared_options_version_ids": shared_versions,
                 "grant_usable": not reasons,
                 "blocking_reasons": reasons,
                 "evaluated_at": moment,
@@ -590,17 +611,9 @@ class ExecutionAuthorizationService:
                     })
                 snapshot["setup_loss_stop"] = {"policy_version": 1, "exit_product": "MIS"}
             if shared_options_funding is not None:
-                from .models import StrategyIdeaLaunch
                 from .shared_options import KEY, normalize_policy
-                from backend.api.services.strategy_idea_launch import LEGACY_BUILDER_HASHES, _builder_version
 
-                risk = version.risk_policy or {}
-                if (not risk.get("allowed_structure_families")
-                        or version.source_sha256.startswith(LEGACY_BUILDER_HASHES)
-                        or version.source_sha256 == _builder_version()[1]
-                        or session.scalar(select(StrategyIdeaLaunch.setup_id).where(
-                            StrategyIdeaLaunch.setup_id == strategy.id
-                        ).limit(1))):
+                if not self._shared_options_versions(session, strategy.id, [version]):
                     raise AuthorizationInputError({"message": "Shared funding requires a code options version"})
                 if (snapshot["admission"] or {}).get("allocation_inr") is not None or (
                     snapshot["admission"] or {}

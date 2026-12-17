@@ -97,4 +97,34 @@ describe("LiveTradingPanel", () => {
     expect(await screen.findByText(/however much the account loses/)).toBeInTheDocument();
     expect(apiMocks.updatePlatformLiveSettings).not.toHaveBeenCalled();
   });
+
+  it("changes an explicit mode and threshold together after confirmation", async () => {
+    apiMocks.fetchPlatformLiveSettings.mockResolvedValue({ ...SETTINGS, account_daily_loss_mode: "disabled",
+      account_daily_loss_cap_inr: null });
+    const user = userEvent.setup();
+    renderWithQueryClient(<LiveTradingPanel />);
+    await user.selectOptions(await screen.findByLabelText("Account loss response"), "automatic");
+    await user.type(screen.getByLabelText("Loss limit for a day (₹)"), "0");
+    expect(apiMocks.updatePlatformLiveSettings).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Save loss policy" }));
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+    expect(apiMocks.updatePlatformLiveSettings).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Confirm loss policy" }));
+    await waitFor(() => expect(apiMocks.updatePlatformLiveSettings.mock.calls[0]?.[0]).toEqual({
+      lanes: SETTINGS.lanes, account_daily_loss_mode: "automatic", account_daily_loss_cap_inr: 0,
+      reason: "Changed in Settings",
+    }));
+  });
+
+  it("leaves an unreadable policy alone when updating lanes", async () => {
+    apiMocks.fetchPlatformLiveSettings.mockResolvedValue({ ...SETTINGS, account_daily_loss_mode: "unknown" });
+    const user = userEvent.setup();
+    renderWithQueryClient(<LiveTradingPanel />);
+    expect(await screen.findByText(/could not read the account loss policy/)).toBeInTheDocument();
+    expect(screen.queryByLabelText("Account loss response")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("switch", { name: "Delivery with real money" }));
+    await waitFor(() => expect(apiMocks.updatePlatformLiveSettings.mock.calls[0]?.[0]).toEqual({
+      lanes: { ...SETTINGS.lanes, cnc: false }, reason: "Changed in Settings",
+    }));
+  });
 });

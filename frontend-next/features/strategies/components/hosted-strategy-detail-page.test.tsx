@@ -51,6 +51,8 @@ vi.mock("@/lib/hosted-strategies/api", () => ({
   setHostedScheduleEnabled: vi.fn(),
   checkSourceReadiness: vi.fn(),
   fetchOptionRuns: vi.fn().mockResolvedValue({ strategy_id: "s-1", coverage: "complete", coverage_reason: "", runs: [] }),
+  fetchManualIntervention: vi.fn(),
+  respondToManualIntervention: vi.fn(),
   fetchFlattenStatus: vi.fn().mockResolvedValue(null),
   fetchPendingWork: vi.fn(),
 }));
@@ -69,6 +71,8 @@ import {
   fetchHostedSchedule,
   fetchHostedStrategy,
   fetchHostedVersions,
+  fetchManualIntervention,
+  respondToManualIntervention,
   runHostedStrategy,
 } from "@/lib/hosted-strategies/api";
 import { toast } from "sonner";
@@ -159,6 +163,22 @@ describe("HostedStrategyDetailPage run-now gating", () => {
     vi.mocked(fetchHostedJobs).mockReset();
     vi.mocked(runHostedStrategy).mockReset();
     vi.mocked(toast.error).mockReset();
+  });
+
+  it("opens a scoped intervention from a notification without sending a response", async () => {
+    prime({});
+    vi.mocked(fetchManualIntervention).mockResolvedValue({ enabled: true, armed: true, incident: {
+      incident_id: "incident-1", state: "review", needs_action: "evidence_unavailable",
+    } });
+    searchMock.value = "intervention=option-42";
+    try {
+      renderPage();
+      expect(await screen.findByText("Needs review")).toBeInTheDocument();
+      expect(fetchManualIntervention).toHaveBeenCalledWith("s-1", "option-42", expect.any(AbortSignal));
+      expect(respondToManualIntervention).not.toHaveBeenCalled();
+    } finally {
+      searchMock.value = "";
+    }
   });
 
   it("keeps a live strategy on real money and holds Run now when the server does not offer live", async () => {
