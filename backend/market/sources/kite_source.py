@@ -39,6 +39,7 @@ INTERVALS: dict[str, str] = {
 }
 
 ClientFactory = Callable[[], Awaitable[Any]]
+QuoteCall = Callable[[list[str]], Awaitable[dict[str, Any]]]
 
 QUOTE_MIN_INTERVAL_SECONDS = 3.0
 QUOTE_MAX_KEYS = 500
@@ -56,51 +57,55 @@ class QuoteBatcher:
     def __init__(self, interval: float = QUOTE_MIN_INTERVAL_SECONDS, max_keys: int = QUOTE_MAX_KEYS) -> None:
         self._interval = interval
         self._max_keys = max_keys
-        self._waiters: list[tuple[list[str], asyncio.Future]] = []
-        self._protection: list[tuple[list[str], asyncio.Future]] = []
+        self._waiters: list[tuple[list[str], asyncio.Future, QuoteCall, Any]] = []
+        self._protection: list[tuple[list[str], asyncio.Future, QuoteCall, Any]] = []
         self._blocked_until = float("-inf")
         self._runner: asyncio.Task | None = None
         self._last_call = float("-inf")
         self.calls = 0
 
     async def request(
-        self, keys: list[str], call: Callable[[list[str]], Awaitable[dict[str, Any]]],
-        *, protection: bool = False,
+        self, keys: list[str], call: QuoteCall, *, protection: bool = False,
+        client_factory: ClientFactory | None = None,
     ) -> dict[str, Any]:
         if time.monotonic() < self._blocked_until:
             raise MarketSourceUnavailable("kite", "Quote throttle cooldown")
         loop = asyncio.get_running_loop()
         future: asyncio.Future = loop.create_future()
         queue = self._protection if protection else self._waiters
-        queue.append((list(keys), future))
+        queue.append((list(keys), future, call, call if client_factory is None else client_factory))
         if self._runner is None or self._runner.done():
-            self._runner = asyncio.ensure_future(self._run(call))
+            self._runner = asyncio.create_task(self._run())
         return await future
 
-    async def _run(self, call: Callable[[list[str]], Awaitable[dict[str, Any]]]) -> None:
+    async def _run(self) -> None:
         while self._protection or self._waiters:
             wait = max(self._last_call + self._interval, self._blocked_until) - time.monotonic()
             if wait > 0:
                 await asyncio.sleep(wait)
             batch: list[tuple[list[str], asyncio.Future]] = []
             unique: dict[str, None] = {}
+            batch_call = None
+            batch_factory = None
             while self._protection or self._waiters:
                 queue = self._protection or self._waiters
-                keys, future = queue[0]
+                keys, future, call, factory = queue[0]
                 if future.done():
                     queue.pop(0)
                     continue
-                if batch and len(unique.keys() | set(keys)) > self._max_keys:
+                if batch and (factory != batch_factory or len(unique.keys() | set(keys)) > self._max_keys):
                     break
+                if not batch:
+                    batch_call, batch_factory = call, factory
                 queue.pop(0)
                 batch.append((keys, future))
                 unique.update(dict.fromkeys(keys))
-            if not batch:
+            if batch_call is None:
                 continue
             self._last_call = time.monotonic()
             self.calls += 1
             try:
-                result = await call(list(unique)[: self._max_keys])
+                result = await batch_call(list(unique)[: self._max_keys])
             except Exception as exc:  # noqa: BLE001 - every merged caller sees the failure
                 if getattr(exc, "code", None) == 429 or getattr(exc, "status_code", None) == 429:
                     self._blocked_until = time.monotonic() + 10.0
@@ -208,14 +213,16 @@ class KiteSource:
         """``kite.quote`` for ``EXCHANGE:SYMBOL`` keys, through the shared limiter/batcher."""
         if not keys:
             return {}
-        client = await self._client()
-
         async def call(batch_keys: list[str]) -> dict[str, dict[str, Any]]:
+            # Resolve the session when protection reaches its rate-limit slot.
+            client = await self._client()
             raw = await asyncio.to_thread(client.quote, batch_keys)
             return {str(k): dict(v) for k, v in dict(raw or {}).items() if isinstance(v, dict)}
 
         try:
-            return await self._batcher.request(keys, call, protection=protection)
+            return await self._batcher.request(
+                keys, call, protection=protection, client_factory=self._client_factory,
+            )
         except Exception as exc:  # noqa: BLE001
             raise MarketSourceUnavailable("kite", f"kite quote failed: {exc}") from exc
 

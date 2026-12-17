@@ -227,3 +227,31 @@ def test_throttle_blocks_shared_quote_reader_across_priorities():
 
     asyncio.run(scenario())
     assert batcher.calls == 1
+
+
+def test_protection_uses_its_own_session_after_entering_quote_queue():
+    batcher = QuoteBatcher(interval=0)
+
+    async def scenario():
+        started, release = asyncio.Event(), asyncio.Event()
+        held_price = 20
+
+        async def first(keys):
+            started.set()
+            await release.wait()
+            return {key: 10 for key in keys}
+
+        async def held(keys):
+            return {key: held_price for key in keys}
+
+        ordinary = asyncio.create_task(batcher.request(["NSE:INDEX"], first))
+        await started.wait()
+        protection = asyncio.create_task(batcher.request(["NFO:HELD"], held, protection=True))
+        await asyncio.sleep(0)
+        held_price = 30
+        release.set()
+        assert await ordinary == {"NSE:INDEX": 10}
+        assert await protection == {"NFO:HELD": 30}
+
+    asyncio.run(scenario())
+    assert batcher.calls == 2

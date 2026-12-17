@@ -1480,3 +1480,5 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
 - `backend/options/protection/backup_basket.py` checks qualified short-only baskets and binds exact child order IDs and fill evidence to one generation. A recorded trigger remains a staged exit obligation. Raw Kite has no qualified mapping and cannot create an alert even with the switch on. No automatic re-arm after an adjustment.
 
 - Hosted paper practice supports one bounded session using the SDK ordered tick or built-in clock driver. Replay runs the same Python source and reproduces callback state and complete proposal fingerprints using typed observations and local execution simulation. Feed and clock gaps block completion. Use full-depth streaming for modeled fills and signal-only replay for plans whose protective execution the simulator cannot model. The supervisor enforces a workspace recording quota and retention, preserving active tapes and starting expiry after confirmed process cleanup.
+
+- `backend/market/sources/kite_source.py` resolves queued HTTP fallback quotes at the rate-limit slot. Different client factories retain separate batches under one shared throttle.

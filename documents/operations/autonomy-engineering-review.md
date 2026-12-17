@@ -77,3 +77,10 @@ PYTHONPATH=sdk/python PYTHON_DOTENV_DISABLED=1 DATABASE_URL=sqlite:///:memory: .
 `git diff --check` passed over tracked E paths. Confirmed no real broker, deployment, credentials, containers, production DB or `.env*` access.
 
 A genuine paper market session and the user's separate live-adapter evidence are pending. Direct event loops, custom clock readers, large multi-session archives, forming lookback bars, restart stitching and authoritative paper execution fills remain outside this adapter. A pending simulated order or unsupported explicit execution term cannot produce complete modeled-execution coverage. Workspace quota applies to the managed recording files only. An ambiguous process cleanup keeps its budget charged and original evidence available for review.
+
+## B · Resolve the current quote client at the rate limit slot
+
+- `backend/market/sources/kite_source.py` keeps one quote limiter and protection priority. A batch groups requests by client factory. The factory resolves the broker client when the batch reaches its slot, so a protection read does not inherit the previous batch's broker session.
+- `tests/market/test_sources.py` reproduces a newer protection request queued behind an older ordinary request and asserts each returns its own quote.
+
+`PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated .venv/bin/python -m pytest tests/market/test_sources.py -q -x --tb=short` passed 14 tests with one SQLAlchemy warning. The initial SQLite override stopped after 10 passes because the checkout lacks aiosqlite. The successful run used fake clients and no database connection or external quotes.

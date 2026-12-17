@@ -803,3 +803,5 @@ New work starts at `feccdc4`. [Verification and findings](../operations/autonomy
 - **B · Persist single backup intent and reconcile qualified short-only baskets.** Fake qualified venue tests covered lost create, rejection and deferred closure. A missing broker evidence contract keeps new Kite ATO creation off. Unverified legacy retirement cannot age out on a later empty order book.
 
 - **E · Record and replay bounded paper clock and ordered stream sessions.** 103 tests verified typed observation capture, quota, retention and replay. Complete proposal and state fingerprints detect divergent replay. Modeled fills remain distinct from observed paper requests.
+
+- **B · Resolve the current quote client at the rate limit slot.** Caught a queued protection request inheriting an older session. Batches now use the current client at dispatch, grouped by factory. Fourteen tests passed.
