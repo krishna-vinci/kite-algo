@@ -494,3 +494,20 @@ with TemporaryDirectory() as directory:
 print('pass')
 PY
 ```
+
+## H · Require timed capacity evidence before qualification review
+
+- scripts/autonomy_qualification.py checks the two raw load reports and redacted peak offsets through the bundle's existing relative path and SHA-256 validation. The soak must cover the longest verified calendar window, the peak must replay 20 minutes in 600 seconds, and both must use matching platform, CPU count, connection pooling and worker settings. The gate verifies raw scheduled and elapsed duration, work counts, zero gaps, blocked inputs and missed deadlines, complete ordered finite latency distributions, tick p95 ≤250 ms, tick p99 ≤1000 ms, protection p99 ≤110% of baseline and protection maxima within 10 ms. The maximum +5 seconds drain allowance cannot substitute for workload time. The command grants no authority.
+- tests/ops/test_autonomy_qualification.py covers valid exact boundaries, missing and tampered files, rehashed invalid metrics, nonfinite values, fake zero counters, clock and sample mismatches, calendar window length, regression and no-authority behavior.
+- documents/operations/autonomy-qualification.md documents generation and review using the existing disposable PostgreSQL load harness. The load record links soak, peak and peak_offsets files inside the bundle. Its candidate calendar must include longest_session plus the reviewer's check.
+
+`PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated timeout 120 .venv/bin/python -m pytest tests/ops/test_autonomy_qualification.py -q -x --tb=short --show-capture=no` passed 30 tests on the final files. Development runs passed 27 twice and 29 before additional cases.
+
+No real soak, recorded peak, deployment capacity or live readiness is claimed. The tests use fabricated local fixtures only. Reviewers must still authenticate the original recording, intended host, longest applicable exchange calendar and raw results. A local hash and mutually consistent summaries cannot prove who captured them. No broker, deployment, external service, container or production database access.
+
+#
+### Review follow-up
+
+The independent reviewer identified three defects. A quiet feed could repeat event IDs, a second recording of equal length could replace the original, and a stalled probe could omit deadlines at shutdown. D now gives events their own identity and covers the complete timed interval. H verifies both probe counts and the consumed peak file digest. The reviewer must still authenticate recording provenance and whether it represents actual peak traffic.
+
+`PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated .venv/bin/python -m pytest tests/ops/test_autonomy_qualification.py -q -x --tb=short --show-capture=no` passed 32 tests, including rehashed offsets of the same size and a truncated baseline or loaded sample count.

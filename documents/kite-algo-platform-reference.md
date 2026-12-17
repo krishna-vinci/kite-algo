@@ -1517,3 +1517,5 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
 - The Setup tab and option cards read the same owner-only backup evidence in `frontend-next/features/strategies/components/{hosted-setup-guide,hosted-options-panel,option-backup-status}.tsx`. Unverified backup inventory never appears as active protection. Paper confirmation explains fill differences.
 
 - `tests/integration/test_setup_load_postgres.py` now measures end-to-end protection and scheduling lag over a configurable duration or a 2× replay of redacted millisecond offsets. The workload has independent event identities. Counters include overdue timer samples through shutdown. `SETUP_LOAD_REQUIRE_BUDGET=1` enforces the original budgets. The [engineering measurements](operations/autonomy-engineering-review.md) still fail qualification.
+
+- `scripts/autonomy_qualification.py` checks the full session and ten-minute replay against the candidate calendar, matched host settings, the consumed recording digest and measured work, timer and latency budgets. See the [evidence guide](operations/autonomy-qualification.md). Its output is for human review only.

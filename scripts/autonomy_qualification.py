@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 
 
@@ -70,7 +71,7 @@ def require_checks(record, required):
         raise ValueError("missing verified checks: " + ", ".join(missing))
 
 
-def artifact(ref, root, scope, kind, source, *, synthetic=False):
+def evidence_json(ref, root):
     if not isinstance(ref, dict) or not nonblank(ref.get("path")) or not sha256_text(ref.get("sha256")):
         raise ValueError("missing evidence path or SHA-256")
     relative = Path(ref["path"])
@@ -80,7 +81,11 @@ def artifact(ref, root, scope, kind, source, *, synthetic=False):
     data = path.read_bytes()
     if hashlib.sha256(data).hexdigest() != ref["sha256"]:
         raise ValueError("evidence SHA-256 mismatch")
-    record = json.loads(data)
+    return json.loads(data)
+
+
+def artifact(ref, root, scope, kind, source, *, synthetic=False):
+    record = evidence_json(ref, root)
     if not isinstance(record, dict) or record.get("scope") != scope or record.get("kind") != kind:
         raise ValueError("evidence kind or candidate scope mismatch")
     outcome = "approved" if kind == "owner_approval" else "pass"
@@ -89,6 +94,82 @@ def artifact(ref, root, scope, kind, source, *, synthetic=False):
             or not nonblank(record.get("record_ref"))):
         raise ValueError("evidence lacks a passing, reviewed record of the required source")
     return record
+
+
+def _measurement(row, key, low, high, *, integer=False):
+    value = row.get(key)
+    if type(value) not in ((int,) if integer else (int, float)) or not low <= value <= high:
+        raise ValueError(f"missing, invalid or out-of-budget measurement {key}")
+    return value
+
+
+def _load_run(metrics, seconds, samples, rate):
+    """Reconcile both the schedule and its actual measurements with the D3 harness."""
+    if not isinstance(metrics, dict) or metrics.get("stream_hz") != rate:
+        raise ValueError("wrong or missing load profile")
+    if not nonblank(metrics.get("platform")) or type(metrics.get("pooled")) is not bool:
+        raise ValueError("missing load host or pool configuration")
+    cpus = _measurement(metrics, "logical_cpus", 1, 65536, integer=True)
+    _measurement(metrics, "peak_rss_kib", 1, 2**50, integer=True)
+    _measurement(metrics, "cpu_seconds", 0.001, (seconds + 5) * cpus)
+    elapsed = _measurement(metrics, "seconds", seconds, seconds + 5)
+    drain = _measurement(metrics, "drain_ms", 0, 5000)
+    # The harness rounds elapsed seconds and drain milliseconds to three decimals.
+    if (elapsed - seconds) * 1000 + 0.501 < drain:
+        raise ValueError("draining cannot count towards the scheduled load")
+    # Five stream consumers, ten one-second consumers (interval and event)
+    # and five scheduled decisions. Each commit requires a claim and a write.
+    offered = 5 * samples + 10 * seconds + 5
+    expected = dict(scheduled_seconds=seconds, setups=20, stream_samples=samples, offered=offered,
+                    commits=offered, ledger_row_writes=2 * offered, blocked=0, gaps=0, missed_10ms=0)
+    for key, value in expected.items():
+        _measurement(metrics, key, value, value, integer=True)
+    _measurement(metrics, "decision_threads", 2, 2, integer=True)
+    _measurement(metrics, "baseline_probes", 3000, 3500, integer=True)
+    _measurement(metrics, "loaded_probes", 100 * seconds, 100 * (seconds + 5) + 1, integer=True)
+    for name in ("queue_ms", "commit_ms", "tick_commit_ms", "protection_baseline_ms", "protection_loaded_ms"):
+        stats = metrics.get(name)
+        if not isinstance(stats, dict):
+            raise ValueError(f"missing distribution {name}")
+        previous = 0
+        for key in ("p50", "p95", "p99", "max"):
+            previous = _measurement(stats, key, previous, 1000 * (seconds + 5))
+        if name != "queue_ms" and not stats["p95"]:
+            raise ValueError(f"missing positive p95 for {name}")
+    tick = metrics["tick_commit_ms"]
+    if tick["p95"] > 250 or tick["p99"] > 1000:
+        raise ValueError("tick decision latency exceeds 250 ms p95 or 1000 ms p99")
+    baseline, loaded = metrics["protection_baseline_ms"], metrics["protection_loaded_ms"]
+    if (max(baseline["max"], loaded["max"]) > 10
+            or Decimal(str(loaded["p99"])) > Decimal(str(baseline["p99"])) * Decimal("1.1")):
+        raise ValueError("protection exceeds the 10 ms deadline or 10% p99 regression budget")
+    return tuple(metrics[k] for k in ("platform", "logical_cpus", "pooled", "decision_threads"))
+
+
+def check_load(record, candidate, root, scope):
+    calendar = artifact(candidate.get("calendar"), root, scope, "calendar", "exchange_calendar")
+    require_checks(calendar, ("longest_supported_session_verified",))
+    window = calendar.get("longest_session")
+    if not isinstance(window, dict) or not nonblank(window.get("exchange")):
+        raise ValueError("missing longest supported session")
+    duration = (instant(window.get("closes_at")) - instant(window.get("opens_at"))).total_seconds()
+    if not duration.is_integer() or not 600 < duration <= 82800:
+        raise ValueError("invalid full session duration")
+    seconds = int(duration)
+    samples = 2 * (seconds // 2) + 4 * (seconds - seconds // 2)
+    soak = _load_run(evidence_json(record.get("soak"), root), seconds, samples, [2, 4])
+    offsets = evidence_json(record.get("peak_offsets"), root)
+    if (not isinstance(offsets, list) or not 1 <= len(offsets) <= 2_000_000
+            or any(type(ms) is not int or not 0 <= ms < 1_200_000 for ms in offsets)
+            or offsets[0] >= 2000 or offsets[-1] < 1_198_000
+            or any(a > b for a, b in zip(offsets, offsets[1:]))):
+        raise ValueError("expected twenty minutes of ordered recorded peak offsets")
+    peak_report = evidence_json(record.get("peak"), root)
+    peak = _load_run(peak_report, 600, len(offsets), "recorded_2x")
+    if peak_report.get("peak_offsets_sha256") != record["peak_offsets"]["sha256"]:
+        raise ValueError("replay did not use the submitted recording")
+    if soak != peak:
+        raise ValueError("load host or worker configuration changed between runs")
 
 
 def report_candidate(candidate, root):
@@ -123,9 +204,9 @@ def report_candidate(candidate, root):
         "phases_a_to_e_and_relevant_f_g", "matrix_and_required_intersections",
         "no_skipped_prerequisites", "restart_verified", "partial_fill_verified", "zero_unresolved",
     ), synthetic=True))
-    review("load", lambda: read("load", "load_harness", (
+    review("load", lambda: check_load(read("load", "load_harness", (
         "twenty_setups_five_streaming", "decision_latency_measured", "protection_not_starved",
-    ), synthetic=True))
+    ), synthetic=True), candidate, root, scope))
     review("rollback", lambda: read("rollback", "rollback_rehearsal", (
         "increases_frozen", "protection_retained", "pending_work_reconciled", "alerts_inventoried",
         "one_compatible_writer", "broker_and_grants_revalidated",
