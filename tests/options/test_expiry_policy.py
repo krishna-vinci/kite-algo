@@ -442,3 +442,27 @@ class EvidenceTests(ExpiryTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_one_off_expiry_window_uses_verified_holidays_and_session_hours(monkeypatch):
+    from datetime import time
+    from types import SimpleNamespace
+
+    from backend.options.protection.expiry_policy import one_off_expiry_due
+    from backend.strategies import market_session
+
+    run = SimpleNamespace(product="NRML", protection={"expiry_policy": "exit_before_cutoff"}, legs=[
+        {"exchange": "NFO", "expiry_key": "2026-12-21"},
+    ])
+    monkeypatch.setattr(market_session, "verified_session_window", lambda exchange, day: (
+        (time(9, 15), time(15, 30)) if day.isoformat() in {"2026-12-17", "2026-12-21"} else None
+    ))
+    for at, expected in [
+        ("2026-12-17T04:29:00+00:00", False),
+        ("2026-12-17T04:30:00+00:00", True),
+        ("2026-12-17T10:00:00+00:00", False),
+        ("2026-12-18T04:30:00+00:00", False),
+        ("2026-12-21T04:30:00+00:00", True),
+        ("2026-12-22T04:30:00+00:00", False),
+    ]:
+        assert one_off_expiry_due(run, {}, now=datetime.fromisoformat(at)) is expected

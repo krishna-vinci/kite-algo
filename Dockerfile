@@ -33,6 +33,7 @@ COPY --from=builder /usr/local/bin /usr/local/bin
 
 # Copy application code
 COPY backend/ /app/backend/
+COPY examples/hosted_platform/options_ready_made.py examples/hosted_platform/options_ready_made.schema.json /app/examples/hosted_platform/
 COPY fundamentals/ /app/fundamentals/
 # Indicator compute imports the SDK's TechnicalAnalysis directly
 COPY sdk/python/kite_algo_worker/ /app/kite_algo_worker/

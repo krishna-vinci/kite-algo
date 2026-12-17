@@ -118,6 +118,7 @@ class ProposalTestCase(unittest.TestCase):
     def _register_orm_tables(self):
         from backend.strategies.attribution_models import (
             Strategy,
+            StrategyIdea,
             StrategyAdmissionPolicy,
             StrategyPlan,
             StrategyProposalJournal,
@@ -127,6 +128,7 @@ class ProposalTestCase(unittest.TestCase):
         _Base.metadata.create_all(
             self.engine,
             tables=[
+                StrategyIdea.__table__,
                 Strategy.__table__,
                 StrategyPlan.__table__,
                 StrategyProposalJournal.__table__,

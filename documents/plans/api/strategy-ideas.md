@@ -131,7 +131,16 @@ If there's no match, `setup` is null and `suggested_label` describes the differe
 
 ## Builder launch
 
-`POST /api/strategy-ideas/launch` accepts the match request fields plus an idea selection, an optional setup selection or new setup label, the admission allocation, and a client idempotency key. Set practice account funds using the existing practice funds flow before launching. The backend queues one finite evaluation for a one-off and owns approval and execution. Live entry still requires owner approval.
+`POST /api/strategy-ideas/launch` returns 201. Pass the same `execution_mode`, `account_scope`, `entry`, and `params` used for setup matching. Pass exactly one of `idea_id` or `new_idea_name`. Supply a positive `allocation_inr` and generate an `idempotency_key` of 1–100 characters per confirmed launch.
+
+Frontend sequence:
+
+1. Call `POST /api/options/ready-made/preview` with `params` to preview the trade and risk policy.
+2. When an existing idea is selected, call `POST /api/strategy-ideas/{idea_id}/setup-match` with `execution_mode`, `account_scope`, `entry`, and `params`. Show `setup` as Reuse and `suggested_label` as the New setup name.
+3. Call `POST /api/strategy-ideas/launch`. If the user selects Reuse, send `setup_id` from the match and omit `setup_label`. If the user selects New setup, omit `setup_id` and optionally send `setup_label` (default: the generated label that describes what differs). Set practice cash through the existing practice funds flow.
+4. On 201, a one-off launch returns `job_id` (poll `GET /api/strategies/{setup_id}/jobs/{job_id}`); a daily time launch returns `job_id:null` and `next_run_at`. After a timeout, retry with the identical body and `idempotency_key`.
+
+The launch endpoint owns hosted creation, versioning, authorization, allocation, scheduling, and queueing. A reused `setup_id` queues a new job/run on the same hosted strategy and setup ID, never a new hosted strategy. A `setup_id` not in `idea_id` returns 404; one that no longer matches the preview profile or is blocked returns 409. A new setup is created only when `setup_id` is omitted.
 
 Reuse an existing setup:
 
@@ -141,6 +150,10 @@ Reuse an existing setup:
   "execution_mode":"paper","account_scope":"kite:paper","entry":{"kind":"one_off"},
   "params":{
     "structure":"bull_call_spread","underlying":"NIFTY","expiry":"2026-12-29","lots":1,
+    "legs":[
+      {"option_type":"CE","side":"BUY","strike":25900,"lots":1,"expiry":"2026-12-29"},
+      {"option_type":"CE","side":"SELL","strike":26000,"lots":1,"expiry":"2026-12-29"}
+    ],
     "exits":{"time_exit":"15:10"},"tag":"plan"
   }
 }
@@ -159,13 +172,17 @@ Create a new idea and setup (use `idea_id` instead of `new_idea_name` to add a s
 }
 ```
 
-Omit `setup_label` to use the generated label. Pass `{"kind":"time","at":"09:20"}` for a scheduled builder setup. Its launch saves the schedule and returns the next occurrence with `job_id:null`. Indicator evaluation belongs to hosted code and continues using its configured schedule. One-off setup launches create no schedule. Their open option runs use protection's staged expiry exit with reason `expiry`. Reuse requires matching configuration and a setup eligible for a new entry.
+Omit `setup_label` to use the generated label. Pass `{"kind":"time","at":"09:20"}` for a scheduled builder setup. Its launch saves the daily schedule and returns the next occurrence with `job_id:null`. Indicator evaluation belongs to hosted code and continues using its configured schedule.
+
+One-off launches queue one entry job and create no schedule. Reusing a flat legacy setup disables its old 10:00 management schedule while retaining its ID and history. For open one-off runs with `exit_before_cutoff`, protection starts the staged exit at 10:00 IST on the last verified trading day before expiry, or during the verified session on expiry day if needed. It waits for proof that the short legs are closed before releasing hedges. The exit reason is `expiry`.
 
 ```json
 {"idea_id":"si_01","setup_id":"hs_01","setup_label":"NIFTY · time exit 15:10","job_id":"hsj_01","next_run_at":null,"idempotent":false}
 ```
 
-The run record becomes available after the evaluation submits an admitted entry. A retry with the same key and payload returns the same setup and queued job. A changed payload with the same key, mismatched setup, or blocked setup returns 409. Invalid parameters return 422.
+Use `setup_id` to open the setup, and `GET /api/strategies/{setup_id}/jobs/{job_id}` to show the queued evaluation. The run record becomes available after the evaluation submits an admitted entry. Live entry still requires owner approval. Reuse requires a known, flat book and matching setup configuration. A later confirmed entry on the same setup uses a fresh idempotency key.
+
+Keep the body and `idempotency_key` for retries after a timeout. An identical retry returns the same setup and job or schedule decision with `idempotent:true`. A changed payload with the same key, mismatched setup, or blocked setup returns 409. Invalid parameters return 422.
 
 ## Journal, performance, and analytics
 

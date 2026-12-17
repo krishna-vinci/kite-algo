@@ -201,6 +201,7 @@ class ExecutionTestCase(unittest.TestCase):
 
         from backend.strategies.attribution_models import (
             Strategy,
+            StrategyIdea,
             StrategyAdmissionPolicy,
             StrategyExecutionBarrier,
             StrategyExecutionBarrierEvent,
@@ -222,6 +223,7 @@ class ExecutionTestCase(unittest.TestCase):
         _Base.metadata.create_all(
             self.engine,
             tables=[
+                StrategyIdea.__table__,
                 Strategy.__table__,
                 StrategyRunBinding.__table__,
                 StrategyPlan.__table__,

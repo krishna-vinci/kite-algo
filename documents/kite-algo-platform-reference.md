@@ -390,6 +390,9 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     identities under an owner-named idea. The detail includes idea and per-setup equity.
     Create, rename, archive, and merge are handled by `backend/api/routers/strategy_ideas.py`.
     The builder can check setup configuration with `POST /api/strategy-ideas/{id}/setup-match`.
+    `POST /api/strategy-ideas/launch` creates or reuses a setup, then queues a finite one-off
+    entry or pins a daily time schedule. The launch receipt binds retries and identifies the
+    originating one-off entry to protection. Live builder entries use approval-based authorization.
     `backend/cli/backfill_strategy_ideas.py` groups builder setups by structure across
     underlyings and code setups by source hash and normalized name. Merges and backfill
     update the nullable setup-to-idea link in `strategies.idea_id`.
@@ -543,7 +546,7 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 | `nifty500_momentum.py` | A momentum portfolio with a breadth gate; calendar-aware |
 | `options_index_setup_adjustment.py` | An index setup plus premiums and Greeks, with one bounded adjustment |
 | `options_dynamic_straddle.py` | A straddle with wings: entry, delta-threshold resize, days-to-expiry roll, exit. **One decision per run.** |
-| `options_ready_made.py` | One paper entry or expiry close per evaluation. The server chooses strikes and enforces the attached stop and optional target. |
+| `options_ready_made.py` | One entry per one-off evaluation on a flat setup. Scheduled evaluations manage recurring entries. The server chooses strikes and enforces the attached exits. |
 | `run_phase5_acceptance.py` | The acceptance harness (real API, supervisor child, disposable Postgres). Evidence is in `evidence/` (an audit record; never delete). |
 | `simple_entry_exit.py` | Entry and exit in one job, kept alive with a keep-alive loop |
 
@@ -945,9 +948,11 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     are proven flat.
   - Admissibility refuses, each by name: not owned, adjust already in flight, stale basis, short left unhedged,
     owner unknown (`plan_binding.py:1191-1300`).
-  - **The strategy decides when to roll.** There is no platform scheduler for rolls or expiry escalation:
-    `OptionExpiryPolicy.check` is used only at entry (`live_adapter.py:781-812`), and the futures
-    `check_expiry_cutoff` has no caller.
+  - **The strategy decides when to roll.** The expiry watcher starts expiry-day staging for eligible
+    scheduled and legacy option structures. One-off builder runs are handled by worker protection,
+    which begins the staged exit at the 10:00 IST window one verified trading day before expiry and
+    continues under its durable claim through short closure and hedge release. The journal records
+    `expiry`. The same worker protection stage claims and fill evidence govern these exits.
 - **Hedged live entries.** A dependent short requires full hedge fill proof and the required net quantity still
   held on each hedge leg in the option run ledger. An exit request fences proven-unsent entry steps under the
   live book lock. Protection and owner exits use this fence, and the kill switch runs it before account close.
@@ -1270,8 +1275,8 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
 
 - **"No relative legs."** Wrong as stated. ATM ± N, ITM/OTM and delta targeting exist as a resolve helper and in
   the SDK. They are only missing *inside* the frozen proposal.
-- **"No weekly/monthly roll."** Wrong. The expiry selectors and the governed option roll exist. What is missing is
-  a platform-driven roll or expiry scheduler.
+- Weekly and monthly expiry selectors and the governed option roll are available to strategy code.
+  The platform handles configured expiry exits. Strategies choose when to roll to another expiry.
 - **"Orders capped at 10."** The original reference described a per-second rate. The A1 writer enforces 9/s
   with shared rolling-minute and IST daily budgets (see §3).
 

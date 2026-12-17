@@ -127,6 +127,9 @@ class ExpiryWatchService:
 
     async def _evaluate_option_run(self, run: Dict[str, Any]) -> Dict[str, int]:
         owner = dict(run.get("protection_owner") or {})
+        if owner.get("builder_one_off"):
+            # Worker protection owns the complete staged exit for these runs.
+            return {"warned": 0, "escalated": 0}
         option_status = str(owner.get("option_run_status") or "")
         if option_status in TERMINAL_RUN_STATUSES:
             return {"warned": 0, "escalated": 0}

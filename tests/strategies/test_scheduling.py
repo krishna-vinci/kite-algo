@@ -58,11 +58,13 @@ class SchedulingTestCase(unittest.TestCase):
             HostedStrategy,
             HostedStrategySchedule,
             HostedStrategyVersion,
+            StrategyIdeaLaunch,
             StrategyJob,
         )
         from backend.strategies.attribution_models import (
             OrderRequestStep,
             Strategy,
+            StrategyIdea,
             StrategyPlan,
             StrategyScheduleOccurrence,
         )
@@ -73,6 +75,7 @@ class SchedulingTestCase(unittest.TestCase):
                 HostedExecutionGrant.__table__,
                 HostedExecutionRequest.__table__,
                 OrderRequestStep.__table__,
+                StrategyIdea.__table__,
                 Strategy.__table__,
                 StrategyPlan.__table__,
                 StrategyScheduleOccurrence.__table__,
@@ -80,6 +83,7 @@ class SchedulingTestCase(unittest.TestCase):
                 HostedStrategyVersion.__table__,
                 HostedStrategySchedule.__table__,
                 StrategyJob.__table__,
+                StrategyIdeaLaunch.__table__,
             ],
         )
         self.factory = sessionmaker(bind=self.engine)

@@ -45,6 +45,7 @@ from backend.strategies.models import (
     HostedStrategy,
     HostedStrategySchedule,
     HostedStrategyVersion,
+    StrategyIdeaLaunch,
     StrategyJob,
     StrategyJobLog,
     StrategyJobReconciliation,
@@ -575,6 +576,21 @@ class SqlAlchemyStrategyRepository:
             ).scalar_one_or_none()
             if version is None:
                 raise StrategyIdentityError("version does not belong to this strategy")
+
+            # A legacy builder schedule read before a one-off conversion can
+            # still be in the scheduler's memory. Recheck it under the setup lock.
+            if (identity or {}).get("source") == "schedule_occurrence" and session.scalar(
+                select(StrategyIdeaLaunch.job_id).where(
+                    StrategyIdeaLaunch.setup_id == strategy_id, StrategyIdeaLaunch.job_id.is_not(None),
+                ).limit(1)
+            ):
+                pinned_schedule = session.get(HostedStrategySchedule, str(identity.get("schedule_id") or ""))
+                if (
+                    pinned_schedule is None or pinned_schedule.strategy_id != strategy_id
+                    or not pinned_schedule.enabled or pinned_schedule.manual_paused_at is not None
+                    or pinned_schedule.version_id != version_id
+                ):
+                    raise StrategyScheduleChanged("builder schedule was edited, paused or disabled")
 
             blocking = session.execute(
                 select(StrategyJob.id).where(

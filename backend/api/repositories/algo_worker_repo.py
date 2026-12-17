@@ -791,9 +791,17 @@ class SqlAlchemyAlgoWorkerRepository:
 
         from backend.options.protection.ownership import OptionProtectionOwnerStore
 
-        rows = OptionProtectionOwnerStore(
-            session_factory=self.session_factory
-        ).list_protection_owners()
+        with self.session_factory() as db:
+            rows = OptionProtectionOwnerStore(session_factory=self.session_factory).list_protection_owners(db=db)
+            # The originating entry receipt survives protection owner handovers.
+            # Worker-submitted params alone cannot enable a backend expiry exit.
+            one_off_runs = set(db.execute(text("""
+                SELECT b.option_run_id
+                FROM public.strategy_plan_option_runs b
+                JOIN public.strategy_plans p ON p.plan_id = b.plan_id
+                JOIN public.strategy_idea_launches l ON l.job_id = p.job_id AND l.setup_id = b.strategy_id
+                WHERE b.phase = 'entry' AND b.option_run_id = ANY(:runs)
+            """), {"runs": [row["option_run_id"] for row in rows]}).scalars()) if rows else set()
         views: List[Dict[str, Any]] = []
         for row in rows:
             owner_run_id = str(row.get("owner_run_id") or "")
@@ -813,6 +821,7 @@ class SqlAlchemyAlgoWorkerRepository:
                 "policy_version": row.get("policy_version"),
                 "policy": dict(row.get("policy") or {}),
                 "option_run_status": row.get("option_run_status"),
+                "builder_one_off": row["option_run_id"] in one_off_runs,
             }
             views.append(view)
         return views

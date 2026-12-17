@@ -26,7 +26,7 @@ from __future__ import annotations
 import asyncio
 import os
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 
 import pytest
 
@@ -888,7 +888,62 @@ def test_generic_exit_without_pre_send_proof_remains_unresolved(pg):
     assert final_state["exit_reconciliation"]["reason"] == "no_pre_send_record"
 
 
-def test_option_structure_protection_exit_executes_short_first(pg):
+def _seed_one_off_receipt(factory, seeded, option_run):
+    import json
+    from sqlalchemy import text
+
+    from backend.strategies.models import StrategyIdeaLaunch
+    from backend.strategies.repository import SqlAlchemyStrategyRepository
+
+    repo = SqlAlchemyStrategyRepository(factory)
+    sid = seeded["strategy_id"]
+    version = repo.create_version(
+        strategy_id=sid, source="pass", source_sha256="test", parameters_schema={},
+        capabilities_snapshot={}, created_by=OWNER,
+    )
+    job = repo.create_job(
+        strategy_id=sid, version_id=version.id, owner_id=OWNER, job_kind="finite", execution_mode="live",
+    )
+    plan_id, generation = str(uuid.uuid4()), str(uuid.uuid4())
+    with factory() as db, db.begin():
+        db.add(StrategyIdeaLaunch(
+            owner_id=OWNER, idempotency_key="expiry-test", request_digest="test", setup_id=sid, job_id=job.id, result={},
+        ))
+        db.execute(text("""
+            INSERT INTO public.instrument_catalog_generations (id, status, published_at)
+            VALUES (:generation, 'published', now())
+        """), {"generation": generation})
+        db.execute(text("""
+            INSERT INTO public.strategy_plans (
+                plan_id, proposal_id, strategy_id, account_id, job_id, evaluation_id, evaluation_kind, strategy_run_id,
+                target_kind, payload, payload_sha256, proposal_status, plan_kind, plan_hash,
+                logical_plan, resolved_plan, pinned_catalog_generation
+            ) VALUES (
+                :plan, :plan, :sid, :account, :job, 'expiry-test', 'run_now', :worker,
+                'option_structure', '{}', 'test', 'validated', 'option_structure', 'test',
+                '{}', CAST(:resolved AS jsonb), :generation
+            )
+        """), {
+            "plan": plan_id, "sid": sid, "account": ACCOUNT, "job": job.id,
+            "worker": seeded["run_id"], "generation": generation,
+            "resolved": json.dumps({"legs": [
+                {"broker_symbol": leg["tradingsymbol"], "side": leg["transaction_type"], "quantity": leg["quantity"]}
+                for leg in option_run.legs
+            ]}),
+        })
+        db.execute(text("""
+            INSERT INTO public.strategy_plan_option_runs (
+                plan_id, strategy_id, account_id, worker_run_id, option_run_id, execution_environment, phase
+            ) VALUES (:plan, :sid, :account, :worker, :run, 'live', 'entry')
+        """), {"plan": plan_id, "sid": sid, "account": ACCOUNT, "worker": seeded["run_id"],
+               "run": option_run.strategy_run_id})
+    _claim_owner(factory, option_run, seeded["run_id"], {
+        "structure_digest": "phase2b-structure-digest", "expiry_policy": "exit_before_cutoff", "expiry": "2026-12-17",
+    })
+
+
+@pytest.mark.parametrize("one_off", [False, True], ids=["worker_stale", "builder_expiry"])
+def test_option_structure_protection_exit_executes_short_first(pg, monkeypatch, one_off):
     """The same runtime, for a hedged structure: the protection actually acts.
 
     Two things are asserted, and they are different things on purpose.
@@ -925,7 +980,7 @@ def test_option_structure_protection_exit_executes_short_first(pg):
                 "net_quantity": 75,
             },
         ],
-        protection={"exit_on_worker_stale": True, "worker_stale_sec": 60},
+        protection={} if one_off else {"exit_on_worker_stale": True, "worker_stale_sec": 60},
         structure={
             "structure_digest": "phase2b-structure-digest",
             "legs": [
@@ -967,7 +1022,12 @@ def test_option_structure_protection_exit_executes_short_first(pg):
         short_symbol="NIFTY26OCT25000CE",
         hedge_symbol="NIFTY26OCT30000CE",
     )
-    clock = _MoveableClock(datetime.now(timezone.utc))
+    if one_off:
+        from backend.strategies import market_session
+
+        _seed_one_off_receipt(pg["factory"], seeded, order_run)
+        monkeypatch.setattr(market_session, "verified_session_window", lambda *_: (time(9, 15), time(15, 30)))
+    clock = _MoveableClock(datetime(2026, 12, 17, 4, 29, tzinfo=timezone.utc) if one_off else datetime.now(timezone.utc))
     runtime, _request = _runtime(pg["factory"], broker, pnl_legs=[], now_fn=clock)
 
     def _placed():
@@ -980,18 +1040,31 @@ def test_option_structure_protection_exit_executes_short_first(pg):
             for order in broker.placed
         ]
 
+    if one_off:
+        from backend.api.services.expiry_watch import ExpiryWatchService
+
+        assert asyncio.run(runtime.evaluate_once()) == {"evaluated": 1, "triggered": 0, "errors": 0}
+        assert _placed() == []
+        clock.advance(60)
+        watcher = ExpiryWatchService(repo=runtime.repo, now_fn=lambda: datetime(2026, 12, 17, 9, 30, tzinfo=timezone.utc))
+        assert asyncio.run(watcher.evaluate_once()) == {"evaluated": 1, "warned": 0, "escalated": 0, "errors": 0}
+
     # -- stage 1: the SHORT closes, the hedge is NOT sold.
     first = asyncio.run(runtime.evaluate_once())
     assert first == {"evaluated": 1, "triggered": 1, "errors": 0}, first
     assert _placed() == [("NIFTY26OCT25000CE", "BUY", 75)], _placed()
     state = _protection_state(pg, seeded["run_id"])
+    if one_off:
+        assert state["triggered_rule"] == "expiry"
     assert state.get("exit_submitted") is False, state
     structure_exit = dict(state.get("structure_exit") or {})
     assert structure_exit.get("submitted") is True, structure_exit
     assert structure_exit.get("complete") is False, structure_exit
 
     # -- duplicate / restart: the same evidence stage is never retransmitted.
-    clock.advance(180)
+    # For the one-off run, cross the expiry-day session close to prove the
+    # claimed staged exit continues after its start window has passed.
+    clock.advance(21000 if one_off else 180)
     again = asyncio.run(runtime.evaluate_once())
     assert again["errors"] == 0, again
     assert _placed() == [("NIFTY26OCT25000CE", "BUY", 75)], _placed()
@@ -1066,6 +1139,9 @@ def test_option_structure_protection_exit_executes_short_first(pg):
     recorded = DurableOptionRunStore(session_factory=pg["factory"]).get_run(
         order_run.strategy_run_id
     )
+    if one_off:
+        assert recorded.status == "exited"
+        assert recorded.metadata["exit_reason"] == "expiry"
     stages = [row for row in recorded.orders if row.get("stage_digest")]
     # TWO stages, each with its durable PRE-SEND claim followed by its outcome.
     assert len(stages) == 4, stages

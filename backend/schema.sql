@@ -4487,3 +4487,17 @@ BEGIN
 END
 $$;
 CREATE INDEX IF NOT EXISTS idx_strategies_idea_id ON public.strategies (idea_id);
+
+CREATE TABLE IF NOT EXISTS public.strategy_idea_launches (
+    owner_id TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    request_digest TEXT NOT NULL,
+    setup_id TEXT NOT NULL,
+    job_id TEXT,
+    result JSONB NOT NULL,
+    PRIMARY KEY (owner_id, idempotency_key),
+    FOREIGN KEY (setup_id, owner_id)
+        REFERENCES public.hosted_strategies (id, owner_id) ON DELETE CASCADE,
+    CONSTRAINT uq_strategy_idea_launches_job UNIQUE (job_id)
+);
+CREATE INDEX IF NOT EXISTS idx_strategy_idea_launches_setup ON public.strategy_idea_launches (setup_id);

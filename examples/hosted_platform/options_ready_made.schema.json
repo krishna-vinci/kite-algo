@@ -7,6 +7,11 @@
     "structure"
   ],
   "properties": {
+    "builder_entry_style": {
+      "type": "string",
+      "enum": ["one_off", "time"],
+      "description": "Entry style pinned by the strategy idea builder."
+    },
     "structure": {
       "type": "string",
       "enum": [
@@ -69,7 +74,7 @@
       "type": "array",
       "minItems": 1,
       "maxItems": 8,
-      "description": "Explicit legs from the builder. The option family comes from the basket, which enters only once per strategy launch.",
+      "description": "Explicit trade contracts from the builder. The basket determines the option family.",
       "items": {
         "type": "object",
         "additionalProperties": false,

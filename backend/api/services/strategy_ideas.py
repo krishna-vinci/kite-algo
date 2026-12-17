@@ -31,7 +31,7 @@ def builder_source(version):
 
 
 def setup_entry(params, schedule, *, legacy_one_off=False):
-    if legacy_one_off:
+    if params.get("builder_entry_style") == "one_off" or legacy_one_off:
         return {"kind": "one_off"}
     if schedule is None:
         return {"kind": "one_off"} if params.get("structure") else None
@@ -41,9 +41,16 @@ def setup_entry(params, schedule, *, legacy_one_off=False):
 
 
 def _legacy_one_off(params, schedule):
-    return bool(params.get("structure") and params.get("legs")) and (
+    return "builder_entry_style" not in params and bool(params.get("structure") and params.get("legs")) and (
         schedule is None or (schedule.schedule_kind == "daily" and str(schedule.at_time)[:5] == "10:00")
     )
+
+
+def _setup_config(schedule, job):
+    job_params = dict(job.params_snapshot or {}) if job else {}
+    if schedule and not schedule.enabled and job_params.get("builder_entry_style") == "one_off":
+        return job_params, None
+    return (dict(schedule.params_snapshot or {}) if schedule else job_params), schedule
 
 
 def setup_parameters(params):
@@ -58,8 +65,12 @@ def setup_parameters(params):
         ),
         "exits": params.get("exits"),
         "use_family_defaults": params.get("use_family_defaults", False),
+        "expiry_exit_days": params.get("exit_days_before_expiry", 1),
         "stop_inr": params.get("stop_inr"),
         "target_inr": params.get("target_inr"),
+        # Sending a legacy alias explicitly can select legacy exit rules even
+        # when its value is null.
+        "legacy_aliases": sorted(params.keys() & {"stop_inr", "target_inr"}) if params.get("exits") is not None else [],
     }
 
 
@@ -85,7 +96,7 @@ def builder_setups(db, idea):
     for setup, version, schedule, job in rows:
         if not builder_source(version):
             continue
-        params = dict(schedule.params_snapshot if schedule else (job.params_snapshot if job else {}))
+        params, schedule = _setup_config(schedule, job)
         if not params.get("structure"):
             continue
         legacy_one_off = _legacy_one_off(params, schedule)
@@ -195,6 +206,7 @@ def read_ideas(db, owner, ideas, *, detail=False, now=None):
         sid = strategy.id
         mode = _setup_mode(strategy, hosted)
         job = latest.get(sid)
+        params, schedule = _setup_config(schedule, job)
         open_runs = []
         pnl, trades = by_mode.get(mode, {}).get(sid, (empty_pnl, []))
         for trade in trades:
@@ -210,7 +222,6 @@ def read_ideas(db, owner, ideas, *, detail=False, now=None):
         setup = {"id": sid, "state": state}
         metrics = None
         if detail:
-            params = dict(schedule.params_snapshot if schedule else (job.params_snapshot if job else {}))
             underlying = params.get("underlying") or next((
                 trade["index"]["symbol"] for trade in reversed(trades) if trade["index"]["symbol"]
             ), None)

@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from sqlalchemy import select
@@ -71,6 +71,47 @@ def days_to_expiry(expiry: Any, *, now: datetime) -> Optional[int]:
     if parsed is None:
         return None
     return (parsed - now.date()).days
+
+
+def one_off_expiry_due(run, owner_policy: Mapping[str, Any], *, now: datetime) -> bool:
+    """Use the builder's former 10:00 IST exit window on verified exchange days."""
+    from backend.strategies.market_session import IST, verified_session_window
+
+    run_policy = run.protection or {}
+    if run.product != "NRML" or (run_policy.get("expiry_policy") or owner_policy.get("expiry_policy")) != "exit_before_cutoff":
+        return False
+    expiries = {leg["expiry_key"] for leg in run.legs if leg.get("expiry_key")}
+    exchanges = {leg.get("exchange") for leg in run.legs}
+    if len(expiries) > 1 or len(exchanges) != 1:
+        return False
+    exchange = next(iter(exchanges))
+    expiry = _as_date(next(iter(expiries), owner_policy.get("expiry")))
+    local = now.astimezone(IST)
+    today, clock = local.date(), local.time()
+    if exchange not in {"NFO", "BFO"} or expiry is None or expiry < today or clock < time(10):
+        return False
+    try:
+        hours = verified_session_window(exchange, today)
+        if hours is None or not hours[0] <= clock < hours[1]:
+            return False
+        # The old worker counted trading days in (today, expiry]. Stop as soon
+        # as the calendar proves two sessions remain.
+        days = 0
+        day = today
+        while day < expiry:
+            day += timedelta(days=1)
+            try:
+                hours = verified_session_window(exchange, day)
+            except RuntimeError as exc:
+                if day.weekday() < 5 or str(exc) != "CALENDAR_DAY_NOT_COVERED":
+                    raise
+                hours = None
+            days += hours is not None
+            if days > 1:
+                return False
+        return True
+    except Exception:  # Calendar evidence is required before an expiry exit.
+        return False
 
 
 class SettlementRefusal(Exception):

@@ -658,3 +658,147 @@ def test_strategy_idea_builder_matches_configuration_across_trade_contracts(disp
     response = client.post(path, json=payload)
     assert response.status_code == 200
     assert response.json() == {"setup": None, "suggested_label": "NIFTY · time exit 14:30"}
+
+
+def _builder_launch_client(sf, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from backend.api.routers import strategy_ideas
+    from backend.api.routers.strategies import _strategies_db, require_strategy_owner
+    from backend.options.api import market_router
+
+    async def preview(request, params):
+        return {"risk_policy": {
+            "allowed_structure_families": ["vertical_spread"], "expiry_policy": ["exit_before_cutoff"],
+            "naked_permitted": False,
+        }}
+
+    monkeypatch.setattr(market_router, "ready_made_preview", preview)
+    monkeypatch.setenv("HOSTED_STRATEGY_ACCOUNT_SCOPES", "kite:paper,kite:A")
+    app = FastAPI()
+    app.include_router(strategy_ideas.router, prefix="/api")
+    app.dependency_overrides[_strategies_db] = lambda: sf
+    app.dependency_overrides[require_strategy_owner] = lambda: OWNER
+    return TestClient(app)
+
+
+def _builder_payload(**overrides):
+    return {
+        "new_idea_name": "Directional Spread", "idempotency_key": "launch-first", "allocation_inr": 15000,
+        "execution_mode": "paper", "account_scope": "kite:paper", "entry": {"kind": "one_off"},
+        "params": {
+            "structure": "bull_call_spread", "underlying": "NIFTY", "expiry": "2026-12-29",
+            "lots": 1, "exits": {"time_exit": "15:10"}, "tag": "plan",
+        }, **overrides,
+    }
+
+
+def test_builder_launch_reuses_flat_setup_and_never_creates_a_schedule(disposable_db, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    sf = disposable_db
+    client = _builder_launch_client(sf, monkeypatch)
+    path = "/api/strategy-ideas/launch"
+    payload = _builder_payload()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(lambda _: client.post(path, json=payload), range(2)))
+    assert [response.status_code for response in responses] == [201, 201], [response.text for response in responses]
+    first, replay = sorted((response.json() for response in responses), key=lambda row: row["idempotent"])
+    assert replay == {**first, "idempotent": True}
+    assert first["setup_label"] == "NIFTY · time exit 15:10"
+    assert first["next_run_at"] is None
+    assert _scalar(sf, "SELECT count(*) FROM public.hosted_strategy_schedules") == 0
+    assert client.post(path, json={**payload, "allocation_inr": 16000}).status_code == 409
+
+    reuse = {
+        **payload, "idempotency_key": "launch-second", "idea_id": first["idea_id"], "setup_id": first["setup_id"],
+        "params": {**payload["params"], "expiry": "2027-01-05", "tag": "intuition"},
+    }
+    reuse.pop("new_idea_name")
+    assert client.post(path, json=reuse).status_code == 409
+    _exec(sf, "UPDATE public.strategy_jobs SET status = 'stopped' WHERE id = :job", {"job": first["job_id"]})
+    changed = {**reuse, "params": {**reuse["params"], "exits": {"time_exit": "14:30"}}}
+    assert client.post(path, json=changed).status_code == 409
+    second = client.post(path, json=reuse)
+    assert second.status_code == 201, second.text
+    assert second.json()["setup_id"] == first["setup_id"]
+    assert second.json()["job_id"] != first["job_id"]
+    assert _scalar(sf, "SELECT count(*) FROM public.hosted_strategies") == 1
+    assert _scalar(sf, "SELECT count(*) FROM public.hosted_strategy_versions") == 1
+    assert _scalar(sf, "SELECT count(*) FROM public.hosted_strategy_schedules") == 0
+    assert _scalar(sf, "SELECT count(*) FROM public.strategy_jobs WHERE params_snapshot ->> 'builder_entry_style' = 'one_off'") == 2
+
+
+def test_time_builder_launch_pins_daily_schedule_and_live_approval(disposable_db, monkeypatch):
+    from backend.api.services import strategy_idea_launch
+
+    sf = disposable_db
+    client = _builder_launch_client(sf, monkeypatch)
+    monkeypatch.setenv("HOSTED_LIVE_ENABLED", "true")
+    monkeypatch.setattr(strategy_idea_launch, "next_run_at", lambda schedule, now: NOW)
+    payload = _builder_payload(execution_mode="live", account_scope="kite:A", entry={"kind": "time", "at": "10:00"})
+    response = client.post("/api/strategy-ideas/launch", json=payload)
+    assert response.status_code == 201, response.text
+    result = response.json()
+    assert result["job_id"] is None and result["next_run_at"] == NOW.isoformat()
+    assert _scalar(sf, "SELECT count(*) FROM public.strategy_jobs") == 0
+    assert _scalar(sf, "SELECT count(*) FROM public.hosted_execution_grants") == 0
+    assert _scalar(sf, "SELECT authorization_mode FROM public.hosted_strategies") == "approval_based"
+    assert _scalar(sf, "SELECT schedule_kind FROM public.hosted_strategy_schedules") == "daily"
+    assert _scalar(sf, "SELECT at_time FROM public.hosted_strategy_schedules") == "10:00"
+    match_payload = {key: payload[key] for key in ("execution_mode", "account_scope", "entry", "params")}
+    matched = client.post(f"/api/strategy-ideas/{result['idea_id']}/setup-match", json=match_payload)
+    assert matched.json()["setup"]["id"] == result["setup_id"]
+
+
+def test_builder_reuse_disables_legacy_management_schedule_and_fences_stale_occurrence(disposable_db, monkeypatch):
+    from backend.strategies.repository import SqlAlchemyStrategyRepository, StrategyScheduleChanged
+
+    sf = disposable_db
+    repo = SqlAlchemyStrategyRepository(sf)
+    client = _builder_launch_client(sf, monkeypatch)
+    payload = _builder_payload()
+    setup = repo.create_strategy(
+        owner_id=OWNER, name="Original setup", description=None, execution_mode="paper", job_kind="finite",
+        account_scope="kite:paper", max_duration_s=900, progress_deadline_s=300, stale_exit_policy="none",
+    )
+    old = repo.create_version(
+        strategy_id=setup.id, source="# [options-ready-made]\ndef live_refusal(params): pass",
+        source_sha256="f5dbb5b711e506b027d63a295fbd4e50147fe9520321f297ee8d59cb81716275",
+        parameters_schema={}, capabilities_snapshot={}, created_by=OWNER,
+    )
+    params = {
+        **payload["params"], "legs": [
+            {"option_type": "CE", "strike": 25900, "side": "BUY", "expiry": "2026-12-29"},
+            {"option_type": "CE", "strike": 26000, "side": "SELL", "expiry": "2026-12-29"},
+        ],
+    }
+    schedule = repo.save_schedule(
+        strategy_id=setup.id, version_id=old.id, owner_id=OWNER, job_kind="finite", execution_mode="paper",
+        at_time="10:00", params=params,
+    )
+    _exec(sf, """
+        INSERT INTO public.strategy_ideas (id, owner_id, name, kind, structure)
+        VALUES ('si_legacy', :owner, 'Legacy Spread', 'options', 'bull_call_spread')
+    """, {"owner": OWNER})
+    _exec(sf, "UPDATE public.strategies SET idea_id = 'si_legacy' WHERE id = :id", {"id": setup.id})
+    payload.update(idea_id="si_legacy", setup_id=setup.id, params=params)
+    payload.pop("new_idea_name")
+    response = client.post("/api/strategy-ideas/launch", json=payload)
+    assert response.status_code == 201, response.text
+    job_id = response.json()["job_id"]
+    assert response.json()["setup_id"] == setup.id
+    assert _scalar(sf, "SELECT id FROM public.hosted_strategy_schedules") == schedule.id
+    assert _scalar(sf, "SELECT enabled FROM public.hosted_strategy_schedules") is False
+    assert _scalar(sf, "SELECT count(*) FROM public.hosted_strategy_versions") == 2
+    _exec(sf, "UPDATE public.strategy_jobs SET status = 'stopped' WHERE id = :id", {"id": job_id})
+    with pytest.raises(StrategyScheduleChanged):
+        repo.create_job(
+            strategy_id=setup.id, version_id=old.id, owner_id=OWNER, job_kind="finite", execution_mode="paper",
+            params=params, occurrence_key="stale-occurrence",
+            identity={"source": "schedule_occurrence", "schedule_id": schedule.id},
+        )
+    match_payload = {key: payload[key] for key in ("execution_mode", "account_scope", "entry", "params")}
+    matched = client.post("/api/strategy-ideas/si_legacy/setup-match", json=match_payload)
+    assert matched.json()["setup"]["id"] == setup.id

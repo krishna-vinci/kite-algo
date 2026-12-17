@@ -61,6 +61,8 @@ class PaperProtectionExit(StagedStructureExit):
         if status in {"entered", "cleanup_required"}:
             owned = mark_exiting(mark_exit_previewed(run))
             owned.metadata["paper_protection_exit"] = trigger.get("triggered_rule") or "protection"
+            if trigger.get("triggered_rule") == "expiry":
+                owned.metadata["exit_reason"] = "expiry"
             if not await asyncio.to_thread(self._runs().save_run_if_status, owned, allowed_from=(status,)):
                 return {"submitted": False, "complete": False, "reason": "option_run_state_changed"}
         elif status != "exiting" or not (

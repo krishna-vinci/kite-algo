@@ -592,6 +592,7 @@ class _ProposalApiHarness(_OwnerApiHarness):
         self._run_templates: dict = {}
         from backend.strategies.attribution_models import (
             Strategy,
+            StrategyIdea,
             StrategyPlan,
             StrategyProposalJournal,
         )
@@ -599,6 +600,7 @@ class _ProposalApiHarness(_OwnerApiHarness):
         Base.metadata.create_all(
             self.engine,
             tables=[
+                StrategyIdea.__table__,
                 Strategy.__table__,
                 StrategyPlan.__table__,
                 StrategyProposalJournal.__table__,

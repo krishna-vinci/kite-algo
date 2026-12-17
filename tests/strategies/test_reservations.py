@@ -49,6 +49,7 @@ class ReservationTestCase(unittest.TestCase):
             AccountReconciliationVersion,
             OrderRequestStep,
             Strategy,
+            StrategyIdea,
             StrategyAdmissionPolicy,
             StrategyPlan,
             StrategyPlanExecutionEvent,
@@ -65,6 +66,7 @@ class ReservationTestCase(unittest.TestCase):
         _Base.metadata.create_all(
             self.engine,
             tables=[
+                StrategyIdea.__table__,
                 Strategy.__table__,
                 StrategyPlan.__table__,
                 StrategyAdmissionPolicy.__table__,

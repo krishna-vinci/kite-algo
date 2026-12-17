@@ -135,6 +135,7 @@ def main(ctx):
         return 1
 
     params = dict(ctx.params or {})
+    entry_style = params.pop("builder_entry_style", None)
     exit_days = int(params.pop("exit_days_before_expiry", 1))
     channels = params.pop("notify_channels", None)
     if live:
@@ -152,6 +153,9 @@ def main(ctx):
     exit_run_id = None
     active = [row for row in work.get("option_runs") or [] if row.get("status") not in CLOSED]
     if active:
+        if entry_style == "one_off":
+            say("A run is already open on this setup. The server manages its exit.")
+            return 1
         if len(active) != 1:
             owner_action(ctx, channels, "more than one option run is open.")
             return 1
@@ -181,7 +185,7 @@ def main(ctx):
             exit_run_id = held["option_run_id"]
             payload = closing_payload(ctx, held, expiry)
     else:
-        if params.get("legs") and known_runs:
+        if entry_style is None and params.get("legs") and known_runs:
             say("The one-shot basket has already been traded.")
             return 0
         if work.get("coverage") != "known" or any(
@@ -193,7 +197,7 @@ def main(ctx):
         if trading_days_to(ctx, today, date.fromisoformat(preview["expiry"])) <= exit_days:
             say("The chosen expiry is already within the exit window.")
             return 0
-        if any(row.get("expiry") == preview["expiry"] for row in work.get("option_runs") or []):
+        if entry_style != "one_off" and any(row.get("expiry") == preview["expiry"] for row in work.get("option_runs") or []):
             say(f"Already traded expiry {preview['expiry']}. Waiting for the next one.")
             return 0
         payload = preview["payload"]

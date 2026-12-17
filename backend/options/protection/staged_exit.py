@@ -1363,7 +1363,7 @@ class StagedStructureExit:
                 return False
         return True
 
-    def _record_exit_observation(self, run, *, caps, flat_evidence):
+    def _record_exit_observation(self, run, *, caps, flat_evidence, exit_reason=None):
         """Persist the close or sizing evidence under the run lock."""
         from backend.options.execution.lifecycle import mark_closed, mark_exiting, mark_exit_previewed
 
@@ -1388,6 +1388,8 @@ class StagedStructureExit:
                     return False
                 current.completed_legs = []
                 current.metadata["protection_exit_evidence"] = flat_evidence
+                if exit_reason:
+                    current.metadata["exit_reason"] = exit_reason
             if not self._runs().save_run_if_status(current, allowed_from=(status,), db=db):
                 return False
             db.commit()
@@ -1473,6 +1475,7 @@ class StagedStructureExit:
         """
         if str((trigger or {}).get("status") or "") != "triggered":
             return {"submitted": False, "complete": False, "reason": "not_triggered", "orders": []}
+        exit_reason = "expiry" if trigger.get("triggered_rule") == "expiry" else None
         worker_run_id = str((worker_run or {}).get("strategy_run_id") or "")
         account_id = str((worker_run or {}).get("account_scope") or "")
         config = dict(
@@ -1525,7 +1528,9 @@ class StagedStructureExit:
                 if self._broker_and_ledger_flat(run, positions):
                     if self._terminal_pending(run, allow_reassigned=not run.metadata.get(OWNER_EXIT_ACTION)):
                         return {"submitted": False, "complete": False, "reason": "stage_fills_pending", "orders": []}
-                    closed = self._record_exit_observation(run, caps=[], flat_evidence="broker_and_ledger_flat")
+                    closed = self._record_exit_observation(
+                        run, caps=[], flat_evidence="broker_and_ledger_flat", exit_reason=exit_reason,
+                    )
                     return {
                         "submitted": closed, "complete": closed, "orders": [],
                         "option_run_id": str(run.strategy_run_id),
@@ -1709,7 +1714,9 @@ class StagedStructureExit:
                 ):
                     flat_evidence = "confirmed_exit_fills"
             if flat_evidence or first_cap:
-                if not self._record_exit_observation(run, caps=caps if first_cap else [], flat_evidence=flat_evidence):
+                if not self._record_exit_observation(
+                    run, caps=caps if first_cap else [], flat_evidence=flat_evidence, exit_reason=exit_reason,
+                ):
                     return {
                         "submitted": False, "complete": False, "reason": "option_run_state_changed",
                         "option_run_id": str(run.strategy_run_id), "orders": [],

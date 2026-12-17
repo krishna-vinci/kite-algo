@@ -8,8 +8,12 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
+from starlette.concurrency import run_in_threadpool
 
-from backend.api.routers.strategies import _strategies_db, authorize_account_scope, require_strategy_owner
+from backend.api.routers.strategies import (
+    _refuse_live_when_disabled, _strategies_db, authorize_account_scope, require_strategy_owner,
+)
+from backend.api.services.strategy_idea_launch import launch_builder, launch_replay, request_digest
 from backend.api.services.strategy_ideas import builder_setups, lock_owner, read_ideas, setup_label, setup_parameters
 from backend.api.services.csrf import enforce_same_origin
 from backend.options.strategy.ready_made import ReadyMadeRequest, Structure
@@ -82,6 +86,23 @@ class SetupMatch(IdeaRequest):
             "entry": self.entry.model_dump(exclude_none=True),
             "execution_mode": self.execution_mode, "account_scope": authorize_account_scope(scope),
         }
+
+
+class LaunchIdea(SetupMatch):
+    idea_id: str | None = Field(default=None, min_length=1)
+    new_idea_name: Name | None = None
+    setup_id: str | None = Field(default=None, min_length=1)
+    setup_label: Name | None = None
+    idempotency_key: str = Field(min_length=1, max_length=100)
+    allocation_inr: float = Field(gt=0, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def check_selection(self):
+        if (self.idea_id is None) == (self.new_idea_name is None):
+            raise ValueError("Choose exactly one of idea_id or new_idea_name")
+        if self.setup_id and (not self.idea_id or self.setup_label is not None):
+            raise ValueError("Reuse requires idea_id and leaves the setup label in place")
+        return self
 
 
 def owned_idea(db, owner, idea_id):
@@ -199,3 +220,32 @@ def match_setup(
             "setup": {"id": match.id, "label": match.name} if match else None,
             "suggested_label": match.name if match else setup_label(profile, [row[-1] for row in candidates]),
         }
+
+
+@router.post("/launch", status_code=201)
+async def launch_ready_made(
+    payload: LaunchIdea, request: Request,
+    owner: str = Depends(require_strategy_owner), session_factory=Depends(_strategies_db),
+):
+    from backend.options.api.market_router import ready_made_preview
+
+    enforce_same_origin(request)
+    profile = payload.profile()
+    digest = request_digest(payload)
+
+    def replay():
+        with session_factory() as db:
+            return launch_replay(db, owner, payload.idempotency_key, digest)
+
+    result = await run_in_threadpool(replay)
+    if result is not None:
+        return result
+    _refuse_live_when_disabled(payload.execution_mode, surface="job_launch")
+    if payload.execution_mode == "live" and (
+        payload.params.lots != 1 or any(leg.lots != 1 for leg in payload.params.legs or ())
+    ):
+        raise HTTPException(status_code=422, detail="Real money requires exactly one lot")
+    preview = await ready_made_preview(request, payload.params)
+    if payload.execution_mode == "live" and preview["risk_policy"].get("naked_permitted"):
+        raise HTTPException(status_code=422, detail="Real money requires covered option exposure")
+    return await run_in_threadpool(launch_builder, session_factory, owner, payload, profile, preview, digest)

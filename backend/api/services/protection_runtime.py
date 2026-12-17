@@ -17,6 +17,7 @@ from backend.broker_api.orders.autoslice import autoslice_order
 from backend.options.protection.backup_stop import (
     backup_stop_enabled, backup_stop_exit_candidates, cancel_backup_stops,
 )
+from backend.options.protection.expiry_policy import one_off_expiry_due
 from backend.options.protection.live_metrics import (
     derive_live_option_protection_metrics,
     open_option_positions,
@@ -184,7 +185,9 @@ class WorkerProtectionRuntime:
             # to fire and no structure identity to exit, so evaluating it would
             # only write state every pass. Those runs stay on exactly the path
             # they had before this slice.
-            if not self._protection_enabled(run) and not self._has_option_metric_rules(run):
+            if not self._protection_enabled(run) and not self._has_option_metric_rules(run) and not (
+                (run.get("protection_owner") or {}).get("builder_one_off")
+            ):
                 continue
             pending.append(dict(run))
         for run in list(runs or []):
@@ -468,7 +471,7 @@ class WorkerProtectionRuntime:
         if self._has_recent_exit_claim(state, now):
             return False
         owner = self._protection_owner_context(run)
-        if owner is not None and self._has_option_metric_rules(run):
+        if owner is not None and (self._has_option_metric_rules(run) or owner.get("builder_one_off")):
             option_result = await self._evaluate_option_owner_run(
                 run, runtime_state, state, owner, now=now
             )
@@ -796,14 +799,39 @@ class WorkerProtectionRuntime:
         """
 
         option_run = await asyncio.to_thread(self._option_run_store().get_run, str(owner.get("option_run_id") or ""))
-        protection = self._option_rule_config(option_run, owner)
-        if protection is None:
-            return None
         if state.get("exit_submitted"):
             return False
         if option_run.status in FINISHED_OPTION_RUN_STATES:
             # A closed structure has nothing left to protect or measure.
             return False
+        if owner.get("builder_one_off"):
+            existing_exit = self._exit_in_progress(state)
+            expiry_exit = existing_exit and state.get("triggered_rule") == "expiry"
+            can_start = not existing_exit and option_run.status in {"entered", "cleanup_required"} and (
+                option_run.trades and open_option_positions(option_run)
+            )
+            if expiry_exit:
+                # A claimed exit is never abandoned mid-way, even after the
+                # session or expiry boundary that authorized starting it.
+                structure = self._option_structure_identity(option_run, owner)
+                if structure is None:
+                    raise RuntimeError(
+                        "OPTION_PROTECTION_STRUCTURE_UNKNOWN: active option-metric owner "
+                        "does not name a structure"
+                    )
+                return await self._continue_structure_exit(
+                    run, runtime_state, state, owner, structure,
+                )
+            if can_start and await asyncio.to_thread(
+                one_off_expiry_due, option_run, owner.get("policy") or {}, now=now,
+            ):
+                return await self._claim_option_exit(
+                    run, runtime_state, state, owner, option_run,
+                    triggered_rule="expiry", details={}, now=now,
+                )
+        protection = self._option_rule_config(option_run, owner)
+        if protection is None:
+            return None
         observed_trades = option_run.trades
         is_paper = str(run.get("execution_mode") or "").lower() == "paper"
         if is_paper and option_run.metadata.get("execution_environment") == "paper":
@@ -918,16 +946,25 @@ class WorkerProtectionRuntime:
             return False
 
         rule = dict(verdict.get("matched_rule") or {})
+        return await self._claim_option_exit(
+            run, runtime_state, state, owner, option_run,
+            triggered_rule=paper_exit or f"option:{rule.get('key') or rule.get('metric') or 'unknown'}",
+            details={"option_rule": rule, "option_metrics": dict(verdict.get("metrics") or {})},
+            now=now,
+        )
+
+    async def _claim_option_exit(
+        self, run, runtime_state, state, owner, option_run, *, triggered_rule, details, now,
+    ) -> bool:
+        structure = self._option_structure_identity(option_run, owner)
+        if structure is None:
+            raise RuntimeError("OPTION_PROTECTION_STRUCTURE_UNKNOWN: active option owner does not name a structure")
         next_state = {
             **state,
             "status": "triggered",
             "action": "exit_strategy",
-            "triggered_rule": paper_exit or f"option:{rule.get('key') or rule.get('metric') or 'unknown'}",
-            "details": {
-                "option_rule": rule,
-                "option_metrics": dict(verdict.get("metrics") or {}),
-                "option_run_id": str(owner.get("option_run_id") or ""),
-            },
+            "triggered_rule": triggered_rule,
+            "details": {**details, "option_run_id": str(owner.get("option_run_id") or "")},
             "generation": int(state.get("generation") or 0) + 1,
         }
         claim_id = str(uuid.uuid4())
@@ -949,12 +986,6 @@ class WorkerProtectionRuntime:
             return False
         await self._publish_timeline_rows(claimed_result.get("timeline_events") or [])
 
-        structure = self._option_structure_identity(option_run, owner)
-        if structure is None:
-            raise RuntimeError(
-                "OPTION_PROTECTION_STRUCTURE_UNKNOWN: active option-metric owner "
-                "does not name a structure"
-            )
         self._mirror_protection_owner_action(owner, "claimed")
         structure_exit = await self._submit_structure_exit(
             run, claimed_state, structure, claim_id=claim_id

@@ -97,6 +97,7 @@ class AdmissionTestCase(unittest.TestCase):
             AccountReconciliationVersion,
             OrderRequestStep,
             Strategy,
+            StrategyIdea,
             StrategyAdmissionPolicy,
             StrategyPlan,
             StrategyPlanExecutionEvent,
@@ -116,6 +117,7 @@ class AdmissionTestCase(unittest.TestCase):
         _Base.metadata.create_all(
             self.engine,
             tables=[
+                StrategyIdea.__table__,
                 Strategy.__table__,
                 StrategyPlan.__table__,
                 StrategyPlanOptionRun.__table__,
@@ -2544,11 +2546,11 @@ class StrategyDailyLossReaderTests(unittest.TestCase):
             )
             dbapi_connection.commit()
 
-        from backend.strategies.attribution_models import Strategy, StrategyRunBinding
+        from backend.strategies.attribution_models import Strategy, StrategyIdea, StrategyRunBinding
 
         _Base.metadata.create_all(
             self.engine,
-            tables=[Strategy.__table__, StrategyRunBinding.__table__],
+            tables=[StrategyIdea.__table__, Strategy.__table__, StrategyRunBinding.__table__],
         )
         self.factory = sessionmaker(bind=self.engine)
         with self.factory() as session:

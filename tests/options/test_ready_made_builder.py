@@ -385,3 +385,36 @@ def test_probability_of_profit_is_a_lognormal_chance_and_null_without_iv(client,
     assert 0.3 < short["pop"] < 0.9 and 0.1 < long_["pop"] < 0.7
     assert short["pop"] + long_["pop"] == pytest.approx(1.0, abs=0.01)
     assert ready_made._probability_of_profit([], 0.0, 100.0, None, 0.05) is None
+
+
+@pytest.mark.parametrize(("style", "entries"), [("one_off", 1), ("time", 0), (None, 0)])
+def test_ready_made_worker_reenters_same_expiry_only_for_one_off(style, entries, monkeypatch):
+    from datetime import date
+    from types import SimpleNamespace
+
+    from examples.hosted_platform import options_ready_made as worker
+
+    calls = []
+    params = {"structure": "bull_call_spread", "legs": [{"lots": 1}]}
+    if style is not None:
+        params["builder_entry_style"] = style
+    run = SimpleNamespace(
+        attribution=lambda: {"attributed": True, "strategy_id": "setup-A", "account_id": "kite:paper"},
+        owned_work=lambda: {
+            "coverage": "known", "option_runs_coverage": {"coverage": "known"},
+            "positions": [], "option_runs": [{"option_run_id": "closed-first", "status": "exited", "expiry": "2026-12-29"}],
+        },
+        submit_and_request_execution=lambda plan, **_: calls.append(plan) or {"execution_request": {"request_id": "req"}},
+        execution_request=lambda _: {"status": "executed"},
+    )
+    monkeypatch.setattr(worker, "trading_days_to", lambda *_: 5)
+    ctx = SimpleNamespace(
+        execution_mode="paper", run=run, params=params, occurrence={}, run_id="second",
+        client=SimpleNamespace(options=SimpleNamespace(preview_strategy=lambda values: {
+            "expiry": date(2026, 12, 29).isoformat(), "payload": {"structure_id": values["structure"]},
+        })),
+    )
+    assert worker.main(ctx) == 0
+    assert len(calls) == entries
+    if entries:
+        assert calls[0]["strategy_id"] == "setup-A" and calls[0]["strategy_run_id"] == "second"

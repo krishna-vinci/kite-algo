@@ -136,6 +136,28 @@ class HostedStrategyVersion(Base):
     )
 
 
+class StrategyIdeaLaunch(Base):
+    """The owner-scoped receipt for a queued builder job or a schedule update."""
+
+    __tablename__ = "strategy_idea_launches"
+
+    owner_id = Column(Text, primary_key=True)
+    idempotency_key = Column(Text, primary_key=True)
+    request_digest = Column(Text, nullable=False)
+    setup_id = Column(Text, nullable=False)
+    job_id = Column(Text)
+    result = Column(JSON, nullable=False)
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["setup_id", "owner_id"], ["hosted_strategies.id", "hosted_strategies.owner_id"],
+            ondelete="CASCADE",
+        ),
+        UniqueConstraint("job_id", name="uq_strategy_idea_launches_job"),
+        Index("idx_strategy_idea_launches_setup", "setup_id"),
+    )
+
+
 class HostedStrategySchedule(Base):
     """Bounded schedule configuration. STORED only — not exposed by this slice."""
 

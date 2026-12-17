@@ -206,6 +206,8 @@ def _exit_reason(rule):
         return "cap"
     if "target" in label or "take_profit" in label:
         return "target"
+    if label == "expiry":
+        return "expiry"
     if "time" in label or "expiry" in label or "squareoff" in label:
         return "time"
     if "range" in label or "breach" in label or "boundary" in label:

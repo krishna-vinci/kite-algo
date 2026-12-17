@@ -157,3 +157,13 @@ def test_exit_evidence_reads_trailing_stop_and_rule_levels():
     boundary_evidence = exit_evidence(boundary, {"metadata": {}}, {"order_id": "exit-order"})
     assert boundary_evidence["reason"] == "range"
     assert boundary_evidence["unit"] == "points"
+
+
+def test_exit_evidence_reads_backend_expiry_trigger():
+    trigger = {
+        "triggered_at": _dt(5),
+        "state": {"triggered_rule": "expiry", "details": {}},
+    }
+    evidence = exit_evidence(trigger, {"metadata": {"exit_reason": "expiry"}}, {"order_id": "exit-order"})
+    assert evidence["reason"] == "expiry"
+    assert evidence["rule"] == "expiry"

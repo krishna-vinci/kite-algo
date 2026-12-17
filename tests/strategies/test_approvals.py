@@ -84,6 +84,7 @@ class ApprovalTestCase(unittest.TestCase):
         from backend.strategies.attribution_models import (
             AccountReconciliationVersion,
             Strategy,
+            StrategyIdea,
             StrategyAdmissionPolicy,
             StrategyPlan,
             StrategyPositionProjection,
@@ -93,6 +94,7 @@ class ApprovalTestCase(unittest.TestCase):
         _Base.metadata.create_all(
             self.engine,
             tables=[
+                StrategyIdea.__table__,
                 Strategy.__table__,
                 StrategyPlan.__table__,
                 StrategyAdmissionPolicy.__table__,

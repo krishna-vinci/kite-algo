@@ -209,13 +209,14 @@ class AdmissionService:
         updated_by: str,
         allocation_inr: Optional[float] = None,
         daily_loss_budget_inr: Optional[float] = None,
+        allocation_only: bool = False,
     ) -> Dict[str, Any]:
         session = self.session_factory()
         try:
             row = session.execute(
                 select(StrategyAdmissionPolicy).where(
                     StrategyAdmissionPolicy.strategy_id == str(strategy_id)
-                )
+                ).with_for_update()
             ).scalar_one_or_none()
             if row is None:
                 row = StrategyAdmissionPolicy(
@@ -224,12 +225,13 @@ class AdmissionService:
                 session.add(row)
             row.account_id = str(account_id)
             row.allocation_inr = allocation_inr
-            row.per_instrument_notional_inr = None
-            row.gross_notional_inr = None
-            row.max_open_instruments = None
-            row.admissions_per_window = None
-            row.admission_window_seconds = None
-            row.daily_loss_budget_inr = daily_loss_budget_inr
+            if not allocation_only:
+                row.per_instrument_notional_inr = None
+                row.gross_notional_inr = None
+                row.max_open_instruments = None
+                row.admissions_per_window = None
+                row.admission_window_seconds = None
+                row.daily_loss_budget_inr = daily_loss_budget_inr
             row.updated_by = str(updated_by)
             row.updated_at = _utcnow()
             session.commit()
