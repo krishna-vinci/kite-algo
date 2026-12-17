@@ -175,3 +175,26 @@ Platform reference update for the root commit. Add that the hosted Setup tab col
 `PYTHON_DOTENV_DISABLED=1 RECONCILIATION_PG_ADMIN=postgresql://postgres:testonly@127.0.0.1:15433/postgres DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated timeout 180 .venv/bin/python -m pytest tests/integration/test_hosted_live_phase2b_protection_postgres.py -k 'rejected_ato_child or live_exit_attempts_backup_stop' -q -x --tb=short --show-capture=no --disable-warnings` passed 6, 38 deselected, 8 warnings. This invocation started before the last timestamp placement change, which is exercised by the 125-test run above.
 
 Raw Kite remains unqualified. An enabled trigger requires exact owned basket readback before disarming. Missing post-delete history on a triggered alert, unreadable evidence, or inability to disarm holds the obligation for review. No real services, owner notifications, broker or funds.
+
+## G · Keep proven roll exits available through expiry warnings
+
+## G follow-up
+
+- backend/strategies/expiry_policy.py sends expiry warnings without revoking the old-contract reduction after proof, even if replacement proof wins during evaluation.
+- backend/strategies/rolls.py serializes state transitions with a row lock and limits only expiry-driven stalling to pre-release states.
+- backend/strategies/plan_pipeline.py timestamps funding at the start of broker reads, for both cash/futures and options.
+- backend/strategies/admission.py refuses future and stale evidence for live increases, preserving existing refusal codes.
+- backend/strategies/reservations.py checks the lower age bound inside option reservation claims.
+- backend/strategies/live_adapter.py checks the lower age bound at the staged funding gate.
+- tests/strategies/test_futures_margin_expiry.py exercises an expiry check concurrent with fill proof, a repeated warning and completion.
+- tests/strategies/test_admission.py verifies slow separate contract reads and rejection of future timestamps.
+- tests/strategies/test_live_submission_store.py rejects future staged funding evidence.
+
+`PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated timeout 180 .venv/bin/python -m pytest tests/strategies/test_futures_margin_expiry.py tests/strategies/test_rolls.py tests/strategies/test_admission.py tests/strategies/test_live_submission_store.py tests/strategies/test_reservations.py tests/sdk/test_expiry_watch.py -q -x --tb=short --show-capture=no --disable-warnings` passed 204 and 15 subtests, 1 warning.
+`PYTHON_DOTENV_DISABLED=1 FUTURES_PG_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated timeout 240 .venv/bin/python -m pytest tests/integration/test_futures_rolls_postgres.py::TestMarginAndExpiry tests/integration/test_futures_rolls_postgres.py::TestRollInvariant -q -x --tb=short --show-capture=no --disable-warnings` passed 7, 8 warnings.
+
+Platform reference text. Expiry alerts preserve a fully proven old-contract release, including a fill racing the deadline. Freshness of live funding evidence is measured from the beginning of the broker reads, and future-dated funding is refused. No changes to grants or live rollout. No live notifications, orders or funds.
+
+Caller checks. backend/strategies/plan_pipeline.py:517–526 samples the earlier clock for daily-loss evidence only. Admission runs after the margin read and takes its own UTC timestamp at backend/strategies/admission.py:1088. The reservation at plan_pipeline.py:644 receives no pinned time and samples again after the account lock in reservations.py:321. backend/strategies/live_service.py:303–334 and 926–961 pass read evidence or a staged funding callback into the adapter. The production clock is a function, sampled again after the reads in live_adapter.py:1404 and 1585. No earlier timestamp is reused as a funding verdict time.
+
+The second stall caller is the owner API in backend/api/routers/strategies.py:1724. It keeps the existing ability to stall any open roll. Only the expiry caller passes before_release_only=True. After distinguishing those callers, `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated timeout 180 .venv/bin/python -m pytest tests/strategies/test_futures_margin_expiry.py tests/strategies/test_rolls.py tests/strategies/test_admission.py tests/strategies/test_live_submission_store.py tests/strategies/test_reservations.py tests/sdk/test_expiry_watch.py tests/api/test_strategy_owner_and_binding.py::RollWriteApiTests -q -x --tb=short --show-capture=no --disable-warnings` passed 207 and 15 subtests, 2 warnings. The previous 7 PostgreSQL tests exercised the same acquisition guard before that owner-only default was restored.

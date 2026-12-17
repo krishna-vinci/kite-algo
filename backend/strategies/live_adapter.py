@@ -1584,7 +1584,7 @@ class LivePlanAdapter:
         as_of = _as_datetime(funds.get("as_of"))
         age = (self._clock() - as_of).total_seconds() if as_of else None
         max_age = margin_max_age_seconds()
-        if age is None or age > max_age:
+        if age is None or not 0 <= age <= max_age:
             raise LiveRefusal(
                 "STAGED_FUNDING_EVIDENCE_STALE",
                 {

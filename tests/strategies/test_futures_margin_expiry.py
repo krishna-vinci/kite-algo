@@ -355,6 +355,24 @@ class ExpiryEscalationTests(unittest.TestCase):
         self.assertTrue(check_expiry_cutoff(self.machine, roll["roll_id"], now=NOW)["notified"])
         self.assertEqual(self.notified, ["kite:A"])
 
+    def test_warning_cannot_revoke_proven_release_even_if_fill_proof_races_it(self):
+        from unittest.mock import patch
+        from backend.strategies.expiry_policy import check_expiry_cutoff
+
+        roll_id = self._roll(NOW.date().isoformat())["roll_id"]
+        stall = self.machine.stall
+
+        def race(*args, **kwargs):
+            self.machine.prove_filled(roll_id, proven_quantity=75)
+            return stall(*args, **kwargs)
+
+        with patch.object(self.machine, "stall", side_effect=race):
+            self.assertTrue(check_expiry_cutoff(self.machine, roll_id, now=NOW)["notified"])
+        self.assertTrue(check_expiry_cutoff(self.machine, roll_id, now=NOW)["notified"])
+        self.assertEqual(self.machine.release_close(roll_id)["state"], "releasing_old")
+        self.machine.mark_old_flat(roll_id, old_quantity=0)
+        self.assertFalse(check_expiry_cutoff(self.machine, roll_id, now=NOW)["escalated"])
+
     def test_no_improvised_close_is_attempted(self):
         """The escalation reports; it does not close anything."""
         from backend.strategies.expiry_policy import check_expiry_cutoff

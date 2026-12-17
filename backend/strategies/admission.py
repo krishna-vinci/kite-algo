@@ -1517,7 +1517,7 @@ class AdmissionService:
                 )
             age = (moment - as_of).total_seconds()
             detail["margin_age_seconds"] = age
-            if age > margin_max_age_seconds():
+            if not 0 <= age <= margin_max_age_seconds():
                 return AdmissionVerdict(
                     False,
                     _option_margin_refusal("MARGIN_QUOTE_STALE", plan),

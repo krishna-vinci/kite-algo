@@ -98,11 +98,21 @@ def check_expiry_cutoff(
             "warning_days": window,
         }
 
-    # Inside the window and unrolled: flag it for the owner. ``stall`` is a no-op if
-    # the roll already completed, which is why the state is re-read before acting.
+    # Once replacement fills are proven, the owner still needs the warning
+    # but the previously authorised old-contract reduction must remain available.
     reason = "expiry_unavailable" if soonest is None else "expiry_cutoff"
-    if str(roll.get("state")) in ("acquiring", "proving_filled", "releasing_old"):
-        machine.stall(roll_id, reason=reason)
+    if roll["state"] in ("acquiring", "proving_filled"):
+        from backend.strategies.rolls import RollStateError
+
+        try:
+            machine.stall(roll_id, reason=reason, before_release_only=True)
+        except RollStateError:
+            # A fill proof or completion may have won the row lock.
+            current = machine.get(roll_id)
+            if not current or current["state"] not in ("completed", "releasing_old", "action_required"):
+                raise
+            if current["state"] == "completed":
+                return {"escalated": False, "reason": "completed", "roll_id": str(roll_id)}
 
     # ONE notification, through the machine's own escalation. Notifying here too
     # would tell the owner twice about one deadline, and a duplicated alarm is how

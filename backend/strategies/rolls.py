@@ -754,10 +754,11 @@ class RollStateMachine:
         self._record_only(roll_id, "completed", detail={"old_attributed_quantity": 0})
         return self.get(roll_id)
 
-    def stall(self, roll_id: str, *, reason: str) -> Dict[str, Any]:
-        """Flag an in-flight roll for the owner. Capacity and attribution stay put."""
+    def stall(self, roll_id: str, *, reason: str, before_release_only: bool = False) -> Dict[str, Any]:
+        """An expiry warning can stall acquisition. The owner may stall any open roll."""
+        allowed = ("acquiring", "proving_filled") if before_release_only else OPEN_ROLL_STATES
         with self._transition(
-            roll_id, allowed=OPEN_ROLL_STATES, event="stalled", detail={"reason": str(reason)}
+            roll_id, allowed=allowed, event="stalled", detail={"reason": str(reason)}
         ) as row:
             row.state = "action_required"
             row.action_reason = str(reason)
@@ -882,7 +883,7 @@ class _RollTransition:
     def __enter__(self) -> StrategyRoll:
         self.session = self.machine.session_factory()
         self.row = self.session.execute(
-            select(StrategyRoll).where(StrategyRoll.roll_id == self.roll_id)
+            select(StrategyRoll).where(StrategyRoll.roll_id == self.roll_id).with_for_update()
         ).scalar_one_or_none()
         if self.row is None:
             self.session.close()

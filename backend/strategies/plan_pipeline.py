@@ -195,6 +195,8 @@ def live_margin_evidence(
         legs = list((plan.get("resolved_plan") or {}).get("legs") or [])
         if not legs:
             return None
+        # The oldest read bounds the age of the whole funding snapshot.
+        observed_at = _utcnow()
         kite = _live_kite_for_account(account_scope, session_factory)
         required_inr = _leg_margin_required_inr(kite, account_scope, plan, legs)
         if required_inr is None:
@@ -215,7 +217,7 @@ def live_margin_evidence(
             "usable": usable,
             "required_inr": required_inr,
             "required_margin_inr": required_inr,
-            "as_of": _utcnow(),
+            "as_of": observed_at,
             "source": "portfolio_snapshot:funds.equity.available.live_balance",
             "account_scope": str(account_scope or ""),
             "legs": [
@@ -304,6 +306,7 @@ def option_live_margin_evidence(
         legs = list(resolved.get("legs") or [])
         if not legs:
             return None
+        observed_at = now or _utcnow()
         kite = _live_kite_for_account(account_scope, session_factory)
         observed_scope = getattr(kite, "account_scope", None)
         if observed_scope is not None and str(observed_scope) != str(account_scope or ""):
@@ -354,7 +357,7 @@ def option_live_margin_evidence(
             "required_inr": required,
             "required_margin_inr": required,
             "margin_basis": basis,
-            "as_of": now or _utcnow(),
+            "as_of": observed_at,
             "source": "broker_basket_margin",
             "account_scope": str(account_scope or ""),
             "legs": [

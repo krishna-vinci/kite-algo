@@ -1233,10 +1233,11 @@ class FailClosedTests(AdmissionTestCase):
 
     def test_stale_margin_quote_refuses(self):
         self.policy(allocation_inr=100000.0)
-        verdict = self.service.evaluate(
-            self.plan(), now=NOW, margin_evidence=self.margin(age_seconds=120)
-        )
-        self.assertEqual(verdict.refusal_reason, "MARGIN_QUOTE_STALE")
+        for age in (120, -1):
+            verdict = self.service.evaluate(
+                self.plan(), now=NOW, margin_evidence=self.margin(age_seconds=age)
+            )
+            self.assertEqual(verdict.refusal_reason, "MARGIN_QUOTE_STALE")
 
     def test_insufficient_margin_refuses(self):
         self.policy(allocation_inr=100000.0)
@@ -2185,6 +2186,27 @@ class LiveMarginEvidenceReaderTests(unittest.TestCase):
         self.assertEqual(evidence["legs"], ["inst-REL"])
         self.assertIn("source", evidence)
         self.assertIsInstance(evidence["as_of"], datetime)
+
+    def test_roll_margin_is_dated_before_either_contract_or_cash_is_read(self):
+        from backend.strategies import plan_pipeline
+
+        plan = self._plan()
+        plan["resolved_plan"].update(target_kind="target_futures", roll={"role": "open_new"},
+                                     old_legs=[{"instrument_id": "old"}])
+        clock = mock.Mock(return_value=NOW)
+
+        def read_margin(*args):
+            clock.return_value += timedelta(seconds=40)
+            return 1000.0
+
+        with mock.patch.object(plan_pipeline, "_live_kite_for_account", return_value=object()), mock.patch.object(
+            plan_pipeline, "_leg_margin_required_inr", side_effect=read_margin
+        ), mock.patch.object(plan_pipeline, "_cnc_available_cash", return_value=5000), mock.patch.object(
+            plan_pipeline, "_utcnow", clock
+        ):
+            evidence = plan_pipeline.live_margin_evidence("kite:A", plan)
+        self.assertEqual(evidence["as_of"], NOW)
+        self.assertEqual(clock.return_value - evidence["as_of"], timedelta(seconds=80))
 
     def test_weighted_rebalance_skips_the_zero_target_without_a_price(self):
         from types import SimpleNamespace

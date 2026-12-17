@@ -318,7 +318,8 @@ class ReservationLedger:
                         from backend.strategies.admission import margin_max_age_seconds
 
                         observed = _as_datetime(request.margin_as_of)
-                        if observed is None or ((now or _utcnow()) - observed).total_seconds() > margin_max_age_seconds():
+                        age = ((now or _utcnow()) - observed).total_seconds() if observed else None
+                        if age is None or not 0 <= age <= margin_max_age_seconds():
                             raise CapacityExceeded({"scope": "account_funds", "reason": "margin_quote_stale"})
                         requirement_inr = max(requirement_inr, float(exposure["incremental_funding_inr"]))
 

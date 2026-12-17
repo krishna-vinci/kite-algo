@@ -836,6 +836,12 @@ class StagedFundingGateTests(unittest.TestCase):
                 {1: "filled"}, valid_quote, valid_funds,
             ),
             (
+                "STAGED_FUNDING_EVIDENCE_STALE",
+                {1: "filled"}, valid_quote,
+                {**valid_funds, "as_of": (self.NOW + timedelta(seconds=1)).isoformat()},
+                {1: "filled"}, valid_quote, valid_funds,
+            ),
+            (
                 "LIVE_QUOTE_STALE",
                 {1: "filled"},
                 {**valid_quote, "as_of": (self.NOW - timedelta(seconds=6)).isoformat()},

@@ -1494,3 +1494,5 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
 - The roll watcher flags missing expiry dates and approaching deadlines for owner review. Only successful expiry alerts suppress another attempt that IST day. Roll acquisitions require later replacement expiry, verified venue and exact peer correspondence. No automatic liquidation. No authoritative MCX tender feed or approval, so increases remain blocked. MIS sizing requires the exact instrument token in the strategy and Kite books. No real alerts, broker traffic, funds, live deployment or new flags.
 
 - `backend/options/protection/backup_stop.py` records failed preflight as unsent while holding the run lock. A triggered, still-enabled verified basket must be disarmed before residual reconciliation. Untriggered retirement needs same-day evidence before and after broker reads.
+
+- `backend/strategies/{rolls,expiry_policy}.py` preserve the old-contract close after replacement proof even if warning and proof race. The owner can still stall a roll. `plan_pipeline.py` timestamps live funding at the start of broker reads. Admission, option reservation and staged funding checks reject future dates.
