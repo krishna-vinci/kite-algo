@@ -576,3 +576,45 @@ The worker health check continues using its own Redis/evaluation task snapshot. 
 With `ALERTS_EMBEDDED=false` and signed runtime enabled, finance-app renews `finance-app-alerts:standalone:...` owners from canonical active alert bindings. The standalone worker consumes Redis and does not own Go subscription writes. Include `finance-app-alerts` in Go's permitted owner namespaces, align lease TTL and propagate the mode flag on both sides. Use only trusted process settings for signing secrets. The new subscription refresh status is visible independently of evaluation health.
 
 Deploy and verify signed end-to-end subscription activation, token remapping, pause and recovery during an approved staging window. A failed refresh does not renew cached bindings. A crashed prior owner may still contribute its last subscriptions until its lease expires.
+
+## H · Integrated review and remaining limits
+
+### Integrated checks
+
+The runs below overlap the focused suites. They use test fixtures and disposable databases. The matrix, broker milestone and load probe exercise different boundaries.
+
+| Command | Result |
+|---|---|
+| `PYTHONPATH=sdk/python PYTHON_DOTENV_DISABLED=1 .venv/bin/python -m pytest tests/options/ tests/strategies/ -q --tb=short --show-capture=no -rs` | 1,728 passed, 78 subtests passed, two host-specific skips while independent fixes were still in progress. |
+| `PYTHONPATH=sdk/python PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated .venv/bin/python -m pytest tests/options/ tests/strategies/ -q --tb=short --show-capture=no -rs` | 1,736 passed, 79 subtests passed, two skips for a root UID change and opt-in namespace test. The namespace check passed separately in A. The later owner-only read model has separate 47-test and 51-test checks. |
+| `PYTHONPATH=sdk/python PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated .venv/bin/python -m pytest tests/strategies/ -q --tb=short --show-capture=no -rs` | 1,317 passed, 76 subtests passed, two host-dependent skips after the final owner inventory change. |
+| `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated .venv/bin/python -m pytest tests/strategies/test_execution_authorization.py tests/strategies/test_admission.py tests/api/test_strategy_owner_and_binding.py tests/api/test_hosted_execution_requests.py tests/api/test_option_run_exit_api.py tests/api/test_platform_routes.py -q -x --tb=short --show-capture=no -rs` | 340 passed with nine subtests, two SQLAlchemy warnings. |
+| `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test RECONCILIATION_PG_ADMIN=postgresql://postgres:testonly@127.0.0.1:15433/postgres timeout 180 .venv/bin/python -m pytest tests/integration/test_autonomy_milestone_postgres.py -q -x --tb=short --show-capture=no --disable-warnings` | One integrated milestone passed with simulated fills, lost replies, retained ETF inventory and staged option exits. No real trading. |
+| `PYTHON_DOTENV_DISABLED=1 .venv/bin/python scripts/autonomy_qualification.py --template > _local/autonomy/engineering-template.json && PYTHON_DOTENV_DISABLED=1 .venv/bin/python scripts/autonomy_qualification.py _local/autonomy/engineering-template.json > _local/autonomy/engineering-report.json` | Expected exit 1. All 13 empty action rows were unqualified and `authorizes_live` was false. |
+
+### Existing test limitations
+
+The optional PostgreSQL admission fixture failure is recorded in C above. The ordinary worker API run also counted 13 legacy asynchronous methods on a synchronous unittest class without awaiting them. Those methods were unchanged from `81c2928`. A separate diagnostic awaited each method in memory without altering the repo.
+
+```sh
+PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated .venv/bin/python - <<'PY'
+import asyncio, inspect, unittest
+from tests.api.test_algo_worker_api import AlgoWorkerRepositoryMappingTests as Cases
+names = [n for n, fn in inspect.getmembers(Cases, inspect.iscoroutinefunction) if n.startswith('test_')]
+class Awaited(Cases, unittest.IsolatedAsyncioTestCase):
+    pass
+result = unittest.TextTestRunner().run(unittest.TestSuite(Awaited(n) for n in names))
+raise SystemExit(not result.wasSuccessful())
+PY
+```
+
+Seven passed. These six fixture failures are excluded from the verified count. The tests remain unchanged under the project rule for unrelated existing failures.
+
+| Method on `AlgoWorkerRepositoryMappingTests` in `tests/api/test_algo_worker_api.py` | Error |
+|---|---|
+| `test_stale_recovery_list_excludes_protection_owned_runs` | Line 5304, SQLAlchemy expected a bind parameter called `true`. |
+| `test_stale_recovery_list_includes_claimed_without_heartbeat_runs` | Line 5167, SQLite rejected a colon token. |
+| `test_worker_gtt_not_found_is_normalized` | Line 5512, missing top-level module `broker_api` at mock setup. |
+| `test_worker_gtt_provider_unavailable_is_normalized` | Line 5560, same missing mock path. |
+| `test_worker_gtt_routes_accept_legacy_actions_and_place_trigger` | Line 5485, same missing mock path. |
+| `test_worker_run_read_surface_includes_health_fields` | Line 5423, the fixture expected a heartbeat age of 600 seconds and received 19493327. |
