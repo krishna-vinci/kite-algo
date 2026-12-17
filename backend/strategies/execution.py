@@ -2731,6 +2731,9 @@ class PaperPlanExecutor:
                     "message": "the plan moves the roll's contract the wrong way",
                 },
             )
+        if role == "close_old" and coordinate.get("quantity") is not None:
+            if abs(int(leg.get("signed_quantity") or 0)) != int(coordinate["quantity"]):
+                raise ExecutionRefusal("ROLL_PLAN_QUANTITY_MISMATCH", {"plan_id": plan_id, "roll_id": roll_id})
         if role == "open_new":
             quantity = _leg_quantity(leg)
             if quantity != required:
@@ -2869,6 +2872,10 @@ class PaperPlanExecutor:
         ``_current_quantity`` and ``_increases_exposure`` travel with the leg as
         evidence for the trail and for the reservation precondition.
         """
+        close_old = (
+            plan.get("plan_kind") == "target_futures"
+            and (self._roll_binding(plan) or {}).get("role") == "close_old"
+        )
         legs = list((plan.get("resolved_plan") or {}).get("legs") or [])
         steps: List[Any] = []
         for index, leg in enumerate(legs, start=1):
@@ -2877,7 +2884,16 @@ class PaperPlanExecutor:
             leg["_current_quantity"] = current
             lot = self._pinned_lot(plan, leg)
             leg["_pinned_lot"] = lot
-            if leg.get("signed_quantity") is not None:
+            if close_old:
+                # The approved closing side names an order, never a new short.
+                approved = int(leg.get("signed_quantity") or 0)
+                if current and current != -approved:
+                    raise ExecutionRefusal("ROLL_CLOSE_POSITION_CHANGED", {
+                        "approved_position": -approved, "attributed_position": current,
+                    })
+                target = leg["signed_quantity"] = 0
+                delta = -current
+            elif leg.get("signed_quantity") is not None:
                 target = int(leg.get("signed_quantity") or 0)
                 delta = target - current
             else:

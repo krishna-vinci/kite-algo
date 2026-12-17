@@ -293,6 +293,10 @@ def plan_exposure(
     """
     resolved = dict(plan.get("resolved_plan") or {})
     legs = list(resolved.get("legs") or [])
+    close_old = (
+        resolved.get("target_kind") == "target_futures"
+        and (resolved.get("roll") or {}).get("role") == "close_old"
+    )
     # A futures roll is one strategy, one position, two contracts for a moment.
     # Its roll-peer is deliberately NOT an order leg (executor sequencing forbids
     # one plan to move both contracts), but it IS part of the post-plan book.
@@ -340,7 +344,10 @@ def plan_exposure(
         lot = lots[key]
         explicit = leg.get("signed_quantity")
         weight = leg.get("target_weight")
-        if option_phase == "exit":
+        if close_old and leg not in resolved["legs"]:
+            # The replacement is a valuation input, never a second order.
+            continue
+        if close_old or option_phase == "exit":
             target_qty: Optional[int] = 0
         elif explicit is not None:
             target_qty = int(float(explicit))

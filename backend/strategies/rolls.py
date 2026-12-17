@@ -240,8 +240,8 @@ class RollStateMachine:
         plan_id: str,
         old_instrument_id: str,
         new_instrument_id: str,
-    ) -> int:
-        """The named plan is the APPROVED ACQUISITION plan; return its quantity.
+    ) -> tuple:
+        """Return the approved acquisition quantity and both frozen contract coordinates.
 
         A roll is opened by the plan that acquires the replacement, and that plan
         carries the replacement contract only - the old-contract close is its own
@@ -313,7 +313,21 @@ class RollStateMachine:
                     "message": "the approved plan names no replacement quantity",
                 }
             )
-        return quantity
+        peers = (row.resolved_plan or {}).get("old_legs") or []
+        if len(peers) != 1 or peers[0].get("instrument_id") != str(old_instrument_id):
+            raise RollPlanMismatch({"plan_id": str(plan_id), "message": "The old contract must match the frozen peer"})
+
+        def coordinate(frozen):
+            signed = int(frozen.get("signed_quantity") or 0)
+            if not signed or not frozen.get("expiry"):
+                raise RollPlanMismatch({"plan_id": str(plan_id), "message": "Unpinned roll quantity or deadline"})
+            return {
+                "product": frozen["product"], "exchange": frozen["exchange"],
+                "side": "BUY" if signed > 0 else "SELL",
+                "quantity": abs(signed), "expiry": str(frozen["expiry"]),
+            }
+
+        return quantity, coordinate(peers[0]), coordinate(leg)
 
     def events(self, roll_id: str) -> List[Dict[str, Any]]:
         with self.session_factory() as session:
@@ -372,13 +386,18 @@ class RollStateMachine:
         # move AND for how much must be acquired: it must be THIS strategy's
         # frozen ACQUISITION plan, and its quantity wins over the caller's.
         if plan_id:
-            approved = self._validate_plan_binding(
+            approved, old_pin, new_pin = self._validate_plan_binding(
                 strategy_id=str(strategy_id),
                 account_id=str(account_id),
                 plan_id=str(plan_id),
                 old_instrument_id=str(old_instrument_id),
                 new_instrument_id=str(new_instrument_id),
             )
+            for supplied, pin in ((old_coordinate, old_pin), (new_coordinate, new_pin)):
+                if any(supplied[key] != value for key, value in pin.items() if key in (supplied or {})):
+                    raise RollPlanMismatch({"plan_id": str(plan_id), "message": "Coordinate conflicts with frozen contract"})
+            old_coordinate = {**(old_coordinate or {}), **old_pin}
+            new_coordinate = {**(new_coordinate or {}), **new_pin}
             if int(required) != int(approved):
                 raise RollPlanMismatch(
                     {

@@ -72,6 +72,10 @@ ADMISSION_REFUSALS = (
     "SESSION_PRODUCT_INVALID",
     "PORTFOLIO_TURNOVER_LIMIT",
     "STAGED_CNC_SHORT_UNSUPPORTED",
+    "MCX_TENDER_WINDOW_UNVERIFIED",
+    "FUTURES_CONTRACT_UNVERIFIED",
+    "FUTURES_CONTRACT_EXPIRED",
+    "FUTURES_EXPIRY_CUTOFF_UNVERIFIED",
     "MARGIN_UNAVAILABLE",
     "MARGIN_QUOTE_STALE",
     "MARGIN_INSUFFICIENT",
@@ -1417,6 +1421,14 @@ class AdmissionService:
         if product_refusal is not None:
             return AdmissionVerdict(False, "SESSION_PRODUCT_INVALID", {**detail, **product_refusal})
 
+        if is_live and increasing and any(
+            "MCX" in (leg.get("broker_exchange"), leg.get("exchange"))
+            for leg in resolved_plan.get("legs") or ()
+        ):
+            # The contract catalog does not pin tender dates or separate MCX
+            # authority. A calendar alone cannot authorize physical exposure.
+            return AdmissionVerdict(False, "MCX_TENDER_WINDOW_UNVERIFIED", detail)
+
         # Futures precheck the PEAK, not a leg: a roll holds the old contract while
         # the replacement is acquired, and discovering that shortfall at the broker
         # is how a roll ends up half executed.
@@ -1427,11 +1439,16 @@ class AdmissionService:
         ]
         if futures_legs and increasing:
             from backend.strategies.futures_margin import (
+                contract_refusal,
                 futures_peak_refusal,
                 peak_margin_evidence,
             )
 
             old_legs = list((plan.get("resolved_plan") or {}).get("old_legs") or [])
+            if is_live:
+                refusal = contract_refusal(futures_legs, old_legs, now=moment, acquiring=roll_role == "open_new")
+                if refusal:
+                    return AdmissionVerdict(False, refusal, detail)
             peak = peak_margin_evidence(
                 new_legs=futures_legs, old_legs=old_legs, margin_engine=self._margin_engine
             )
@@ -1495,6 +1512,18 @@ class AdmissionService:
                 detail.update(plan_requirement_inr=requirement, margin_required_inr=peak)
                 if shared is None and policy is not None and requirement + pending > policy["allocation_inr"]:
                     return AdmissionVerdict(False, "ALLOCATION_EXCEEDED", detail)
+            if futures_legs:
+                quoted = _finite_evidence(margin.get("required_margin_inr"))
+                peer = _finite_evidence(margin.get("old_contract_margin_inr")) if old_legs else 0.0
+                if quoted is None or quoted <= 0 or peer is None or (old_legs and peer <= 0):
+                    return AdmissionVerdict(False, "MARGIN_UNAVAILABLE", detail)
+                quoted_peak = quoted + peer
+                requirement = max(requirement, quoted_peak)
+                detail.update(plan_requirement_inr=requirement, broker_peak_margin_inr=quoted_peak)
+                if requirement + pending > policy["allocation_inr"]:
+                    return AdmissionVerdict(False, "ALLOCATION_EXCEEDED", detail)
+                if quoted_peak > available:
+                    return AdmissionVerdict(False, "MARGIN_INSUFFICIENT", detail)
             detail["margin_available_inr"] = available
             # The ACCOUNT's own constraint, distinct from the strategy budget: the
             # pipeline hands this to the reservation ledger so two strategies can

@@ -444,6 +444,7 @@ class OrdersService:
                         symbol=req.tradingsymbol,
                         signed_quantity=req.quantity if req.transaction_type.value == "BUY" else -req.quantity,
                         require_binding=claim_source == "hosted_adapter",
+                        broker_positions=lambda: kite.positions(),
                         target_quantity=attribution.metadata.get("mis_target_quantity") if attribution else None,
                     )
                 if strategy_cnc:

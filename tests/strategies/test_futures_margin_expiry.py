@@ -172,6 +172,44 @@ class AdmissionPeakTests(unittest.TestCase):
             "resolved_plan": resolved,
         }
 
+    def test_live_roll_requires_pinned_contract_order_and_concurrent_broker_margin(self):
+        from backend.strategies.admission import AdmissionService
+
+        service = AdmissionService(session_factory=self.factory, market_session_provider=lambda *_: {"open": True})
+        service.upsert_policy(strategy_id="stg-A", account_id="kite:A", updated_by="app:o",
+                              allocation_inr=10_000_000)
+        with self.factory.begin() as session:
+            session.execute(text(
+                "INSERT INTO strategy_position_projection "
+                "(account_id, strategy_id, execution_environment, identity_kind, identity_key, product, "
+                "canonical_instrument_id, instrument_token, exchange, tradingsymbol, net_quantity, projection_version) "
+                "VALUES ('kite:A','stg-A','live','canonical',:old,'NRML',:old,10,'NFO','OLD',75,1)"
+            ), {"old": OLD})
+        contract = {"exchange": "NFO", "lot_size": 75, "lots": 1, "underlying": "NIFTY"}
+        plan = self.plan(old_legs=[{**fut_leg(instrument_id=OLD, expiry="2026-10-22"), **contract}])
+        target = plan["resolved_plan"]["legs"][0]
+        target.update(contract)
+        plan["resolved_plan"].update(target_kind="target_futures", roll={"role": "open_new"})
+        margin = {"usable": 3_000_000, "required_margin_inr": 2_000_000, "as_of": NOW}
+
+        def check():
+            return service.evaluate(plan, execution_environment="live", now=NOW, margin_evidence=margin,
+                                    catalog_state={"state": "valid"})
+
+        self.assertEqual(check().refusal_reason, "MARGIN_UNAVAILABLE")
+        margin["old_contract_margin_inr"] = 1_000_000
+        verdict = check()
+        self.assertTrue(verdict.admitted, verdict.detail)
+        self.assertEqual(verdict.detail["plan_requirement_inr"], 3_000_000)
+        margin["required_margin_inr"] += 1
+        self.assertEqual(check().refusal_reason, "MARGIN_INSUFFICIENT")
+        target["expiry"] = "2026-10-20"
+        self.assertEqual(check().refusal_reason, "ROLL_PEER_MISMATCH")
+        target["expiry"] = "2026-10-10"
+        self.assertEqual(check().refusal_reason, "FUTURES_CONTRACT_EXPIRED")
+        target["exchange"] = "MCX"
+        self.assertEqual(check().refusal_reason, "MCX_TENDER_WINDOW_UNVERIFIED")
+
     def test_a_futures_plan_over_its_capacity_refuses_the_peak(self):
         from backend.strategies.admission import AdmissionService
         from backend.strategies.futures_margin import peak_margin_evidence

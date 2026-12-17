@@ -499,13 +499,21 @@ class WorkerProtectionRuntime:
             )
         pnl = await self.pnl_loader(run)
         positions = list(pnl.get("legs") or pnl.get("positions") or [])
+        schedule = self.squareoff_schedule
+        exchanges = {leg.get("exchange") for leg in positions if leg.get("product") == "MIS" and leg.get("exchange")}
+        if exchanges and isinstance(schedule, dict):
+            from backend.strategies.mis_squareoff import interval_squareoff_schedule
+
+            # A missing calendar must not remove an existing protective exit.
+            verified = await asyncio.to_thread(interval_squareoff_schedule, exchanges, now, schedule)
+            schedule = {**schedule, **{key: due for key, due in verified.items() if due and key in schedule}}
         next_state = evaluate_backend_protection(
             config,
             state=state,
             positions=positions,
             heartbeat_age_sec=_heartbeat_age(run.get("last_heartbeat_at"), now),
             now=now,
-            squareoff_schedule=self.squareoff_schedule,
+            squareoff_schedule=schedule,
         )
         did_trigger = bool(next_state.get("status") == "triggered" and not state.get("exit_submitted"))
         if did_trigger:

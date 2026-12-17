@@ -87,7 +87,9 @@ def interval_squareoff_schedule(exchanges, now, schedule):
         key = f"{exchange}:MIS"
         try:
             window = market_session.verified_session_window(exchange, day)
-        except (RuntimeError, ValueError):
+        except Exception:
+            # Calendar unavailability blocks entries. Protection callers can
+            # retain their existing configured schedule for an open position.
             continue
         if window is None:
             continue
@@ -96,7 +98,10 @@ def interval_squareoff_schedule(exchanges, now, schedule):
         configured = (schedule or {}).get(key)
         lead = timedelta(minutes=5)
         if configured:
-            regular_squareoff = datetime.combine(day, time.fromisoformat(str(configured)), market_session.IST)
+            try:
+                regular_squareoff = datetime.combine(day, time.fromisoformat(str(configured)), market_session.IST)
+            except ValueError:
+                continue
             lead = max(timedelta(minutes=1), datetime.combine(day, regular_close, market_session.IST) - regular_squareoff)
         due[key] = max(opens, closes - lead)
     return due
@@ -137,6 +142,7 @@ def check_live_exit_size(
     signed_quantity: int,
     require_binding: bool,
     target_quantity: Optional[int] = None,
+    broker_positions: Optional[Callable[[], Any]] = None,
 ) -> None:
     """Recheck a strategy MIS exit under its working coordinate claim.
 
@@ -173,6 +179,18 @@ def check_live_exit_size(
         to_target = target_quantity - current
         if to_target * allowed <= 0 or abs(to_target) < abs(allowed):
             allowed = 0
+    # A manual or broker fill after preflight can shrink the MIS book
+    # without appearing in strategy attribution. Never borrow a CNC holding.
+    if broker_positions is not None and allowed:
+        from backend.execution.reduction.positions import _parse_payload
+
+        try:
+            row = _parse_payload(broker_positions()).get((exchange, symbol, "MIS"))
+        except Exception as exc:
+            raise OrderNotSent(503, "LIVE_MIS_EXIT_BROKER_UNAVAILABLE") from exc
+        allowed = attributed_exit_size(
+            attributed_quantity=row.quantity if row else 0, requested_quantity=allowed,
+        )
     if allowed != signed_quantity:
         raise OrderNotSent(409, "LIVE_MIS_EXIT_SIZE_CHANGED")
 

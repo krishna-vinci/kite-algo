@@ -41,7 +41,7 @@ SUPERVISOR_CREDENTIAL = "phase2b-supervisor-credential"
 APP_JWT_SECRET = "phase2b-jwt-secret"
 APP_ADMIN_PASSWORD = "phase2b-operator-password"
 
-FUT_OLD = "NIFTY26SEPFUT"
+FUT_OLD = "NIFTY30SEPFUT"
 FUT_NEW = "NIFTY30OCTFUT"
 FUT_OLD_TOKEN = 601
 FUT_NEW_TOKEN = 602
@@ -173,6 +173,8 @@ def _funds_boundary(monkeypatch):
             # materializes (the releasing-window test holds four 1.5M plans at
             # once), not just one of them.
             "usable": 50_000_000.0,
+            "required_margin_inr": 1_000_000.0,
+            "old_contract_margin_inr": 1_000_000.0,
             "as_of": datetime.now(timezone.utc).isoformat(),
         },
     )
@@ -190,8 +192,8 @@ def _seed_catalog(factory) -> dict:
     generation = str(uuid.uuid4())
     instruments: dict = {}
     specs = [
-        (FUT_OLD, FUT_OLD_TOKEN, "NFO", "NFO", "FUT", "2026-09-24", None, None, None),
-        (FUT_NEW, FUT_NEW_TOKEN, "NFO", "NFO", "FUT", "2030-10-31", None, None, None),
+        (FUT_OLD, FUT_OLD_TOKEN, "NFO", "NFO", "FUT", "2030-09-26", None, None, "NIFTY"),
+        (FUT_NEW, FUT_NEW_TOKEN, "NFO", "NFO", "FUT", "2030-10-31", None, None, "NIFTY"),
         (OPT_SHORT, OPT_SHORT_TOKEN, "NFO", "NFO", "CE", "2030-10-31", 25000.0, "CE", "NIFTY"),
         (OPT_HEDGE, OPT_HEDGE_TOKEN, "NFO", "NFO", "CE", "2030-10-31", 30000.0, "CE", "NIFTY"),
     ]
@@ -357,6 +359,7 @@ def _build_app(factory, broker, clock):
         },
         margin_reader=lambda account, plan: {
             "usable": 5_000_000.0,
+            "old_contract_margin_inr": 1_000_000.0,
             "required_margin_inr": 1_000_000.0,
             "as_of": clock().isoformat(),
         },

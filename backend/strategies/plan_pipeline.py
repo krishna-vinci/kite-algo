@@ -199,10 +199,19 @@ def live_margin_evidence(
         required_inr = _leg_margin_required_inr(kite, account_scope, plan, legs)
         if required_inr is None:
             return None
+        resolved = plan.get("resolved_plan") or {}
+        overlap = {}
+        if resolved.get("target_kind") == "target_futures" and (resolved.get("roll") or {}).get("role") == "open_new":
+            # Price each side standalone. Discounting across contracts could
+            # rely on a hedge that disappears during a partial roll.
+            overlap["old_contract_margin_inr"] = _leg_margin_required_inr(
+                kite, account_scope, plan, resolved.get("old_legs") or [],
+            )
         usable = _cnc_available_cash(kite, account_scope)
         if usable is None:
             return None
         return {
+            **overlap,
             "usable": usable,
             "required_inr": required_inr,
             "required_margin_inr": required_inr,
@@ -580,7 +589,7 @@ class PlanExecutionPipeline:
 
         plan_id = str(plan.get("plan_id") or "")
         option = (plan.get("resolved_plan") or {}).get("target_kind") == "option_structure"
-        if option:
+        if option or (plan.get("resolved_plan") or {}).get("target_kind") == "target_futures":
             # Preserve the exact quote that passed admission on the hold.
             verdict, margin = self._admit_with_margin(plan, environment=environment)
         else:
@@ -597,7 +606,7 @@ class PlanExecutionPipeline:
         # from the strategy's allocation: the ledger enforces both, so two
         # strategies cannot reserve the same actual account funds.
         account_capacity = admission_detail.get("account_available_inr")
-        if not option:
+        if not option and (plan.get("resolved_plan") or {}).get("target_kind") != "target_futures":
             margin = self.margin(plan, environment)
         if admission_detail.get("shared_options_funding"):
             margin = {**(margin or {}), "shared_options_funding": admission_detail["shared_options_funding"]}

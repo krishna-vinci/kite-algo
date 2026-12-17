@@ -1547,7 +1547,23 @@ async def _request_mis_exit(client, attempt, plan_id):
     return response.json()
 
 
-@pytest.mark.parametrize("exit_path", ["strategy", "partial_entry", "squareoff", "concurrent", "stale_book"])
+@pytest.fixture(autouse=True)
+def _mis_hours(monkeypatch, open_market_session):
+    """Supply session hours wherever this harness supplies an open market."""
+    from backend.strategies import market_session
+    from tests.support.market_session_stub import open_session_provider
+
+    verified = market_session.verified_session_window
+
+    def hours(exchange, day):
+        if market_session.session_state is open_session_provider:
+            return market_session.session_window(exchange, day)
+        return verified(exchange, day)
+
+    monkeypatch.setattr(market_session, "verified_session_window", hours)
+
+
+@pytest.mark.parametrize("exit_path", ["strategy", "partial_entry", "squareoff", "concurrent", "stale_book", "manual_buyback"])
 def test_mis_exit_through_worker_route_and_writer(pg, live_env, mis_kite, fake_kite_writer, monkeypatch, exit_path):
     from contextlib import aclosing
     from types import SimpleNamespace
@@ -1574,14 +1590,15 @@ def test_mis_exit_through_worker_route_and_writer(pg, live_env, mis_kite, fake_k
                 client, account_scope=env.account_scope, lease_until=env.lease_until,
             )
             strategy_id = attempt["strategy_id"]
-            entry = await _mis_plan(client, env, attempt, 5)
+            manual = exit_path == "manual_buyback"
+            entry = await _mis_plan(client, env, attempt, -5 if manual else 5)
             executed, _ = await _execute(client, strategy_id, entry)
             assert executed.status_code == 200, executed.text
             assert executed.json()["broker_order_ids"] == ["MIS-1"], executed.text
-            held = 2 if exit_path == "partial_entry" else 5
+            held = 2 if exit_path in ("partial_entry", "manual_buyback") else 5
             entry_counts = await _mis_fill(mis_kite, env, "MIS-1", held)
-            assert entry_counts["partial" if exit_path == "partial_entry" else "filled"] == 1, entry_counts
-            assert _attributed(env.factory, strategy_id, env.account_scope) == held
+            assert entry_counts["partial" if held < 5 else "filled"] == 1, entry_counts
+            assert _attributed(env.factory, strategy_id, env.account_scope) == (-held if manual else held)
 
             async def squareoff():
                 repo = env.app.state.algo_worker_repository
@@ -1611,6 +1628,30 @@ def test_mis_exit_through_worker_route_and_writer(pg, live_env, mis_kite, fake_k
                 request = await _request_mis_exit(client, attempt, plan_id)
                 assert request["status"] == "queued", request
                 assert request["approval_id"] is None
+                if manual:
+                    # Between the last adapter read and the writer, one unit
+                    # is bought back manually. Same-stock CNC remains separate.
+                    from backend.strategies import mis_squareoff
+
+                    original = mis_squareoff.check_live_exit_size
+                    checks = []
+
+                    def cross_at_writer(*args, **kwargs):
+                        row = mis_kite.positions()["net"][0]
+                        checks.append((row["quantity"], kwargs["signed_quantity"]))
+                        kwargs["broker_positions"] = lambda: {"net": [
+                            {**row, "quantity": -1, "day_buy_quantity": 1},
+                            {**row, "quantity": 100, "product": "CNC"},
+                        ]}
+                        return original(*args, **kwargs)
+
+                    monkeypatch.setattr(mis_squareoff, "check_live_exit_size", cross_at_writer)
+                    result = await dispatch()
+                    assert checks == [(-2, 2)], result
+                    assert result["status"] == "refused" and result["refusal_code"] == "LIVE_MIS_EXIT_SIZE_CHANGED", result
+                    assert list(mis_kite.placed) == ["MIS-1"]
+                    assert requests.claim_next() == []
+                    return
                 if exit_path == "concurrent":
                     # The hosted order has been accepted but still works when
                     # square-off claims the same coordinate.

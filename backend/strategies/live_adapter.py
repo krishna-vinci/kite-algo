@@ -1947,28 +1947,19 @@ class LivePlanAdapter:
         check_mis_cutoff = None
 
         if mis_entry is not None:
-            from .mis_policy import entry_cutoff
+            from .mis_squareoff import interval_squareoff_schedule, squareoff_schedule
 
             exchange = mis_entry.broker_exchange or mis_entry.exchange
-            job_id = evaluation_authority.get("job_id")
-
-            def interval_cutoff():
-                from .mis_squareoff import interval_squareoff_schedule, squareoff_schedule
-                from .models import StrategyJob
-
-                if not job_id:
-                    return None
-                with self.session_factory() as db:
-                    job = db.get(StrategyJob, job_id)
-                    if job is None or not (job.identity_json or {}).get("slot_expires_at"):
-                        return None
-                return interval_squareoff_schedule([exchange], mis_clock(), squareoff_schedule()).get(f"{exchange}:MIS")
-
-            due = await asyncio.to_thread(interval_cutoff)
+            deadlines = await asyncio.to_thread(
+                interval_squareoff_schedule, [exchange], mis_clock(), squareoff_schedule()
+            )
+            due = deadlines.get(f"{exchange}:MIS")
+            if due is None:
+                raise LiveRefusal("MIS_SESSION_UNVERIFIED", {"exchange": exchange})
 
             def check_mis_cutoff() -> None:
                 now = mis_clock()
-                cutoff = entry_cutoff(exchange, now) if due is None else (due.strftime("%H:%M") if now >= due else None)
+                cutoff = due.strftime("%H:%M") if now >= due else None
                 if cutoff:
                     raise OrderNotSent(409, {"code": "MIS_ENTRY_CUTOFF_PASSED", "exchange": exchange, "cutoff": cutoff})
 
@@ -2415,6 +2406,8 @@ class LivePlanAdapter:
         except LiveRefusal as exc:
             raise OrderNotSent(409, "The strategy's own units could not be verified") from exc
         remaining = current + (quantity if side == "BUY" else -quantity)
+        if ((plan.get("resolved_plan") or {}).get("roll") or {}).get("role") == "close_old" and remaining:
+            raise OrderNotSent(409, "ROLL_CLOSE_POSITION_CHANGED")
         if (
             opens_or_grows_exposure(remaining, current)
             or (side == "BUY" and remaining > target)
@@ -3863,33 +3856,20 @@ class LivePlanAdapter:
         binding: Mapping[str, Any],
         evidence: Mapping[str, Any],
     ) -> tuple[int, str, Dict[str, Any]]:
-        """Size a roll's old-contract close from the CURRENT attributed book.
-
-        The platform's own ``attributed_exit_size`` is the isolation guarantee: an
-        exit is clamped to what THIS strategy holds, so a roll's close can never
-        reach another strategy's shares, and a request in the same direction as
-        the book (which would GROW it) is zero rather than a trade. The frozen
-        step's quantity is the REQUEST; the released quantity is the clamped one,
-        and both travel in the trail so a partial close is visible rather than
-        inferred.
-        """
-        from .mis_squareoff import attributed_exit_size
-
+        """Only close the old position approved by the frozen roll."""
         plan_id = str(plan.get("plan_id") or "")
         leg = self._leg_view(spec)
         current = self._attributed_quantity(plan, dict(leg))
         roll_detail = dict((getattr(spec, "detail", {}) or {}).get("roll") or {})
-        try:
-            signed = int(
-                attributed_exit_size(
-                    attributed_quantity=current, requested_quantity=-int(current)
-                )
-            )
-        except Exception as exc:  # noqa: BLE001 - unknown evidence is a refusal
-            raise LiveRefusal(
-                "LIVE_POSITION_EVIDENCE_UNAVAILABLE",
-                {"plan_id": plan_id, "error": str(exc)},
-            ) from exc
+        frozen = (plan.get("resolved_plan") or {}).get("legs") or []
+        signed = int(frozen[0].get("signed_quantity") or 0) if len(frozen) == 1 else 0
+        if current and (current != -signed or int(spec.quantity) != abs(current)
+                        or spec.side != ("SELL" if current > 0 else "BUY")):
+            raise LiveRefusal("ROLL_CLOSE_POSITION_CHANGED", {
+                "plan_id": plan_id, "approved_position": -signed, "attributed_position": current,
+            })
+        if current == 0:
+            signed = 0
         quantity = abs(signed)
         side = "BUY" if signed > 0 else "SELL"
         detail = {

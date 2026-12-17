@@ -7,8 +7,8 @@ shortfall at the broker is exactly the failure R3 §13's justification boundary
 describes, where exiting the wrong leg of a hedged position triggers a margin
 increase nobody planned for.
 
-So the peak is computed from evidence before any leg is submitted, with the paper
-margin engine providing it while live broker quotes remain future wiring. The
+The paper engine supplies an estimate. Live admission separately requires
+the broker quote for each side of an acquisition. The
 refusal is named and carries the arithmetic: a margin refusal without the numbers
 is indistinguishable from a bug.
 
@@ -17,6 +17,8 @@ A preview is not a reservation: this computes and refuses, and holds nothing.
 
 from __future__ import annotations
 
+import math
+from datetime import date
 from decimal import Decimal
 from typing import Any, Dict, List, Mapping, Optional
 
@@ -25,6 +27,44 @@ FUTURES_INSTRUMENT_TYPE = "FUT"
 
 #: The named refusal when the peak does not fit.
 MARGIN_INSUFFICIENT = "MARGIN_INSUFFICIENT"
+
+
+def contract_refusal(legs, old_legs, *, now, acquiring):
+    """Frozen financial futures are sized in units. Never infer a commodity multiplier."""
+    from .market_session import IST
+
+    if len(legs) != 1 or (acquiring and len(old_legs) != 1):
+        return "FUTURES_CONTRACT_UNVERIFIED"
+    today = now.astimezone(IST).date()
+    expiries = []
+    for leg in [*legs, *old_legs]:
+        try:
+            expiry = date.fromisoformat(str(leg["expiry"]))
+            price = float(leg["reference_price"])
+            lot = leg["lot_size"]
+            quantity = abs(leg["signed_quantity"])
+            if (leg.get("broker_exchange") or leg.get("exchange")) not in ("NFO", "BFO"):
+                return "FUTURES_CONTRACT_UNVERIFIED"
+            if (type(lot) is not int or lot <= 0 or type(quantity) is not int or not quantity
+                    or quantity % lot or quantity != leg["quantity"] or quantity != lot * leg["lots"]
+                    or leg.get("multiplier", 1) != 1 or not math.isfinite(price) or price <= 0):
+                return "FUTURES_CONTRACT_UNVERIFIED"
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return "FUTURES_CONTRACT_UNVERIFIED"
+        if expiry < today:
+            return "FUTURES_CONTRACT_EXPIRED"
+        expiries.append(expiry)
+    if expiries[0] == today:
+        # No approved last-entry time is pinned for an expiring contract.
+        return "FUTURES_EXPIRY_CUTOFF_UNVERIFIED"
+    if acquiring:
+        new, old = legs[0], old_legs[0]
+        if (expiries[0] <= expiries[1] or new["instrument_id"] == old["instrument_id"]
+                or not new.get("underlying") or new["underlying"] != old.get("underlying")
+                or new.get("exchange") != old.get("exchange") or new.get("product") != old.get("product")
+                or new["signed_quantity"] * old["signed_quantity"] <= 0):
+            return "ROLL_PEER_MISMATCH"
+    return None
 
 
 def _as_decimal(value: Any) -> Decimal:

@@ -97,6 +97,19 @@ class ScheduleTests(SquareoffHarnessTestCase):
         self.assertEqual(scheduled_time_for("CDS"), "16:45")
         self.assertEqual(scheduled_time_for("MCX"), "23:20")
 
+    def test_special_session_shifts_exit_and_missing_calendar_yields_no_entry_deadline(self):
+        from datetime import time
+        from unittest.mock import patch
+        from backend.strategies.mis_squareoff import interval_squareoff_schedule
+
+        schedule = {"NSE:MIS": "15:20"}
+        with patch("backend.strategies.market_session.verified_session_window") as window:
+            window.return_value = (time(10), time(12))
+            due = interval_squareoff_schedule(["NSE"], NOW, schedule)
+            self.assertEqual(due["NSE:MIS"].time(), time(11, 50))
+            window.side_effect = RuntimeError("CALENDAR_DAY_NOT_COVERED")
+            self.assertNotIn("NSE:MIS", interval_squareoff_schedule(["NSE"], NOW, schedule))
+
     def test_an_unscheduled_exchange_has_no_time(self):
         from backend.strategies.mis_squareoff import scheduled_time_for
 
