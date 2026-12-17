@@ -203,6 +203,13 @@ class AdmissionPeakTests(unittest.TestCase):
         self.assertEqual(verdict.detail["plan_requirement_inr"], 3_000_000)
         margin["required_margin_inr"] += 1
         self.assertEqual(check().refusal_reason, "MARGIN_INSUFFICIENT")
+        old = plan["resolved_plan"]["old_legs"][0]
+        old["expiry"] = NOW.date().isoformat()
+        self.assertEqual(check().refusal_reason, "FUTURES_EXPIRY_CUTOFF_UNVERIFIED")
+        old["expiry"] = "2026-10-22"
+        target["broker_exchange"] = "BFO"
+        self.assertEqual(check().refusal_reason, "FUTURES_CONTRACT_UNVERIFIED")
+        del target["broker_exchange"]
         target["expiry"] = "2026-10-20"
         self.assertEqual(check().refusal_reason, "ROLL_PEER_MISMATCH")
         target["expiry"] = "2026-10-10"
@@ -329,6 +336,24 @@ class ExpiryEscalationTests(unittest.TestCase):
         self.assertFalse(result["escalated"])
         self.assertEqual(result["days_to_expiry"], 40)
         self.assertEqual(self.notified, [])
+
+    def test_missing_peer_expiry_requires_review_and_mute_is_per_call(self):
+        from backend.strategies.expiry_policy import check_expiry_cutoff, days_to_expiry
+
+        self.assertEqual(days_to_expiry("2026-10-16", now=NOW.replace(hour=19)), 0)
+        roll = self.machine.create(
+            strategy_id="stg-A", account_id="kite:A",
+            old_instrument_id=OLD, new_instrument_id=NEW,
+            required_replacement_quantity=75,
+            new_coordinate={"product": "NRML", "expiry": "2030-10-22", "side": "BUY"},
+        )
+        result = check_expiry_cutoff(self.machine, roll["roll_id"], now=NOW, notify=False)
+        self.assertEqual(result["reason"], "expiry_unavailable")
+        self.assertFalse(result["notified"])
+        self.assertEqual(self.notified, [])
+        self.assertEqual(self.machine.get(roll["roll_id"])["state"], "action_required")
+        self.assertTrue(check_expiry_cutoff(self.machine, roll["roll_id"], now=NOW)["notified"])
+        self.assertEqual(self.notified, ["kite:A"])
 
     def test_no_improvised_close_is_attempted(self):
         """The escalation reports; it does not close anything."""

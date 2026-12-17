@@ -170,6 +170,32 @@ class ExpiryWarningTests(unittest.IsolatedAsyncioTestCase):
 
 
 class FuturesRollEscalationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_successful_expiry_delivery_suppresses_another_alert_today_in_ist(self):
+        import asyncio
+        from unittest.mock import AsyncMock, Mock, patch
+        from backend.api.services.expiry_watch import build_roll_escalator, notify_roll_expiry
+
+        roll = dict(roll_id="r", state="action_required", old_instrument_id="old",
+                    old_coordinate=dict(expiry="2026-09-26"), new_coordinate=dict(expiry="2026-11-26"))
+        machine = Mock()
+        machine.get.return_value = roll
+        machine.escalate.return_value = {"escalated": True}
+        event = dict(event="escalated", created_at=datetime(2026, 9, 25, 19, tzinfo=timezone.utc))
+        machine.events.return_value = [
+            dict(event, detail=dict(reason="expiry_cutoff", notified=False)),
+            dict(event, detail=dict(reason="unrelated", notified=True)),
+        ]
+        escalate = build_roll_escalator(machine, now_fn=lambda: datetime(2026, 9, 26, 1, tzinfo=timezone.utc))
+        self.assertTrue(await escalate(roll))
+        machine.events.return_value.append(dict(event, detail=dict(reason="expiry_cutoff", notified=True)))
+        self.assertFalse(await escalate(roll))
+        machine.escalate.assert_called_once()
+        with patch("backend.platform.owner_alerts.alert_owner", new_callable=AsyncMock, return_value=True) as alert:
+            self.assertTrue(await asyncio.to_thread(notify_roll_expiry, "kite:A", roll))
+            alert.assert_awaited_once()
+            self.assertEqual(alert.await_args.kwargs["key"], "futures-roll-expiry:r")
+
+
     async def test_roll_escalator_is_driven_once_per_tick(self):
         calls = []
 

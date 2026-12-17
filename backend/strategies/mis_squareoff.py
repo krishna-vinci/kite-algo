@@ -166,10 +166,11 @@ def check_live_exit_size(
         book = store.open_positions_for_run(strategy_run_id=run_id)
         if book is None:
             raise OrderNotSent(409, "LIVE_MIS_EXIT_BOOK_UNAVAILABLE")
-        current = sum(
-            leg["net_quantity"] for leg in book["legs"]
-            if (leg["exchange"], leg["tradingsymbol"], leg["product"]) == (exchange, symbol, "MIS")
-        )
+        legs = [leg for leg in book["legs"]
+                if (leg["exchange"], leg["tradingsymbol"], leg["product"]) == (exchange, symbol, "MIS")]
+        if len(legs) > 1:
+            raise OrderNotSent(409, "LIVE_MIS_EXIT_BOOK_UNAVAILABLE")
+        current = legs[0]["net_quantity"] if legs else 0
     except OrderNotSent:
         raise
     except Exception as exc:
@@ -188,6 +189,8 @@ def check_live_exit_size(
             row = _parse_payload(broker_positions()).get((exchange, symbol, "MIS"))
         except Exception as exc:
             raise OrderNotSent(503, "LIVE_MIS_EXIT_BROKER_UNAVAILABLE") from exc
+        if row and (row.instrument_token <= 0 or row.instrument_token != legs[0]["instrument_token"]):
+            raise OrderNotSent(409, "LIVE_MIS_EXIT_SIZE_CHANGED")
         allowed = attributed_exit_size(
             attributed_quantity=row.quantity if row else 0, requested_quantity=allowed,
         )

@@ -813,3 +813,5 @@ New work starts at `feccdc4`. [Verification and findings](../operations/autonomy
 - **E · Guide setup review and measure intervention deadlines from server time.** The Setup tab links code, permissions, schedule, paper testing and grants. The reviewed practice action confirms finite paper mode. Manual intervention shows when to rearm after resizing. 38 UI and 19 API tests passed.
 
 - **F · Protect settled delivery inventory and corporate action confirmations.** Require realized units, reserve peer inventory and reject superseded holding observations. Delivery remains assisted. 19 checks passed.
+
+- **G · Verify MIS token ownership and alert on missing futures expiry dates.** Added contract and venue checks, IST deadline handling and owner notification retries. MCX remains blocked without verified deadlines and authority. 64 targeted tests plus 3 roll and 6 MIS cases passed.

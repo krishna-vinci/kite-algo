@@ -17,6 +17,8 @@ import os
 from datetime import date, datetime, timezone
 from typing import Any, Callable, Dict, Optional
 
+from backend.strategies.market_session import IST
+
 #: Days before expiry at which an unrolled contract escalates.
 DEFAULT_EXPIRY_WARNING_DAYS = 5
 
@@ -32,7 +34,7 @@ def expiry_warning_days() -> int:
         return DEFAULT_EXPIRY_WARNING_DAYS
     try:
         days = int(float(raw))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return DEFAULT_EXPIRY_WARNING_DAYS
     return days if days >= 0 else DEFAULT_EXPIRY_WARNING_DAYS
 
@@ -55,7 +57,8 @@ def days_to_expiry(expiry: Any, *, now: datetime) -> Optional[int]:
     parsed = _as_date(expiry)
     if parsed is None:
         return None
-    return (parsed - now.date()).days
+    moment = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
+    return (parsed - moment.astimezone(IST).date()).days
 
 
 def check_expiry_cutoff(
@@ -80,32 +83,13 @@ def check_expiry_cutoff(
     if roll is None:
         return {"escalated": False, "reason": "roll_not_found", "roll_id": str(roll_id)}
 
-    expiries = [
-        value
-        for value in (
-            (roll.get("old_coordinate") or {}).get("expiry"),
-            (roll.get("new_coordinate") or {}).get("expiry"),
-        )
-        if value
-    ]
-    if not expiries:
-        return {
-            "escalated": False,
-            "reason": "expiry_unavailable",
-            "roll_id": str(roll_id),
-            "warning_days": window,
-        }
-
-    remaining = [days_to_expiry(expiry, now=moment) for expiry in expiries]
-    soonest = min((value for value in remaining if value is not None), default=None)
-    if soonest is None:
-        return {
-            "escalated": False,
-            "reason": "expiry_unavailable",
-            "roll_id": str(roll_id),
-            "warning_days": window,
-        }
-    if soonest > window:
+    if roll["state"] == "completed":
+        return {"escalated": False, "reason": "completed", "roll_id": str(roll_id)}
+    # A distant replacement cannot stand in for an unreadable old deadline.
+    remaining = [days_to_expiry((roll.get(key) or {}).get("expiry"), now=moment)
+                 for key in ("old_coordinate", "new_coordinate")]
+    soonest = None if None in remaining else min(remaining)
+    if soonest is not None and soonest > window:
         return {
             "escalated": False,
             "reason": "outside_window",
@@ -116,23 +100,18 @@ def check_expiry_cutoff(
 
     # Inside the window and unrolled: flag it for the owner. ``stall`` is a no-op if
     # the roll already completed, which is why the state is re-read before acting.
+    reason = "expiry_unavailable" if soonest is None else "expiry_cutoff"
     if str(roll.get("state")) in ("acquiring", "proving_filled", "releasing_old"):
-        machine.stall(roll_id, reason="expiry_cutoff")
+        machine.stall(roll_id, reason=reason)
 
     # ONE notification, through the machine's own escalation. Notifying here too
     # would tell the owner twice about one deadline, and a duplicated alarm is how
     # an operator learns to ignore alarms.
-    if notifier is not None:
-        machine._notifier = notifier
-    if not notify:
-        # Suppressing the send must not suppress the record: the deadline still
-        # happened, and the trail has to say so.
-        machine._notifier = None
-    escalated = machine.escalate(roll_id, reason="expiry_cutoff")
+    escalated = machine.escalate(roll_id, reason=reason, notify=notify, notifier=notifier)
 
     return {
         "escalated": True,
-        "reason": "expiry_cutoff",
+        "reason": reason,
         "roll_id": str(roll_id),
         "days_to_expiry": soonest,
         "warning_days": window,

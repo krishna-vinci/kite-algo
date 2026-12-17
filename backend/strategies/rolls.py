@@ -25,7 +25,7 @@ is a future opt-in that requires its own decision and appears nowhere.
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from sqlalchemy import func, select, text
@@ -295,7 +295,7 @@ class RollStateMachine:
         acquisition = [
             leg for leg in legs if str(leg.get("instrument_id") or "") == str(new_instrument_id)
         ]
-        if not acquisition:
+        if len(acquisition) != 1 or len(legs) != 1:
             raise RollPlanMismatch(
                 {
                     "plan_id": str(plan_id),
@@ -323,8 +323,9 @@ class RollStateMachine:
             raise RollPlanMismatch({"plan_id": str(plan_id), "message": "The old contract must match the frozen peer"})
 
         def coordinate(frozen):
-            signed = int(frozen.get("signed_quantity") or 0)
-            if not signed or not frozen.get("expiry"):
+            signed = frozen.get("signed_quantity")
+            if (type(signed) is not int or not signed or abs(signed) != frozen.get("quantity")
+                    or not frozen.get("expiry") or frozen.get("instrument_type") != "FUT"):
                 raise RollPlanMismatch({"plan_id": str(plan_id), "message": "Unpinned roll quantity or deadline"})
             return {
                 "product": frozen["product"], "exchange": frozen["exchange"],
@@ -332,7 +333,14 @@ class RollStateMachine:
                 "quantity": abs(signed), "expiry": str(frozen["expiry"]),
             }
 
-        return quantity, coordinate(peers[0]), coordinate(leg)
+        old, new = coordinate(peers[0]), coordinate(leg)
+        try:
+            later = date.fromisoformat(new["expiry"]) > date.fromisoformat(old["expiry"])
+        except ValueError:
+            later = False
+        if not later or any(old[key] != new[key] for key in ("product", "exchange", "side")):
+            raise RollPlanMismatch({"plan_id": str(plan_id), "message": "Roll direction, venue or expiry changed"})
+        return quantity, old, new
 
     def events(self, roll_id: str) -> List[Dict[str, Any]]:
         with self.session_factory() as session:
@@ -755,7 +763,7 @@ class RollStateMachine:
             row.action_reason = str(reason)
         return self.get(roll_id)
 
-    def escalate(self, roll_id: str, *, reason: str) -> Dict[str, Any]:
+    def escalate(self, roll_id: str, *, reason: str, notify: bool = True, notifier=None) -> Dict[str, Any]:
         """Notify the owner once, leaving the state alone.
 
         Escalation is not a transition: it reports that an in-flight roll needs a
@@ -765,9 +773,10 @@ class RollStateMachine:
         if roll is None:
             raise RollStateError({"roll_id": str(roll_id), "message": "roll not found"})
         sent = False
-        if self._notifier is not None:
+        send = notifier if notifier is not None else self._notifier
+        if notify and send is not None:
             try:
-                sent = bool(self._notifier(str(roll["account_id"]), dict(roll)))
+                sent = bool(send(str(roll["account_id"]), dict(roll)))
             except Exception:  # noqa: BLE001 - escalation never breaks the roll
                 sent = False
         self._record_only(

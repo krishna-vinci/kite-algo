@@ -448,6 +448,7 @@ class TestMarginAndExpiry(_PgTestCase):
             strategy_id="stg-F", account_id="kite:A",
             old_instrument_id=OLD, new_instrument_id=NEW,
             required_replacement_quantity=75,
+            old_coordinate={"product": "NRML", "expiry": expiry},
             new_coordinate={"product": "NRML", "expiry": expiry},
         )
         result = check_expiry_cutoff(machine, roll["roll_id"], now=NOW)

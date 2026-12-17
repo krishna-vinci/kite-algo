@@ -33,7 +33,7 @@ def contract_refusal(legs, old_legs, *, now, acquiring):
     """Frozen financial futures are sized in units. Never infer a commodity multiplier."""
     from .market_session import IST
 
-    if len(legs) != 1 or (acquiring and len(old_legs) != 1):
+    if len(legs) != 1 or len(old_legs) != int(acquiring):
         return "FUTURES_CONTRACT_UNVERIFIED"
     today = now.astimezone(IST).date()
     expiries = []
@@ -43,10 +43,15 @@ def contract_refusal(legs, old_legs, *, now, acquiring):
             price = float(leg["reference_price"])
             lot = leg["lot_size"]
             quantity = abs(leg["signed_quantity"])
-            if (leg.get("broker_exchange") or leg.get("exchange")) not in ("NFO", "BFO"):
+            venue = leg["exchange"]
+            if (venue not in ("NFO", "BFO") or leg.get("broker_exchange", venue) != venue
+                    or leg.get("instrument_type") != "FUT" or not leg.get("instrument_id")
+                    or leg.get("product") not in {"MIS", "NRML"}):
                 return "FUTURES_CONTRACT_UNVERIFIED"
-            if (type(lot) is not int or lot <= 0 or type(quantity) is not int or not quantity
+            if (type(lot) is not int or lot <= 0 or type(leg["signed_quantity"]) is not int or not quantity
+                    or type(leg["lots"]) is not int or type(leg["quantity"]) is not int
                     or quantity % lot or quantity != leg["quantity"] or quantity != lot * leg["lots"]
+                    or isinstance(leg.get("multiplier"), bool) or isinstance(leg["reference_price"], bool)
                     or leg.get("multiplier", 1) != 1 or not math.isfinite(price) or price <= 0):
                 return "FUTURES_CONTRACT_UNVERIFIED"
         except (KeyError, TypeError, ValueError, OverflowError):
@@ -54,7 +59,7 @@ def contract_refusal(legs, old_legs, *, now, acquiring):
         if expiry < today:
             return "FUTURES_CONTRACT_EXPIRED"
         expiries.append(expiry)
-    if expiries[0] == today:
+    if today in expiries:
         # No approved last-entry time is pinned for an expiring contract.
         return "FUTURES_EXPIRY_CUTOFF_UNVERIFIED"
     if acquiring:

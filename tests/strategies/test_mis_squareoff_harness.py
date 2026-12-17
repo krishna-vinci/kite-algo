@@ -135,6 +135,35 @@ class ScheduleTests(SquareoffHarnessTestCase):
 
 
 class IsolationTests(SquareoffHarnessTestCase):
+    def test_broker_and_strategy_must_identify_the_same_instrument(self):
+        from unittest.mock import patch
+        from backend.broker_api.orders.writer import OrderNotSent
+        from backend.strategies.mis_squareoff import check_live_exit_size
+
+        with patch("backend.strategies.attribution.SqlAttributionStore") as store, patch(
+            "backend.strategies.attribution.StrategyAttributionService"
+        ):
+            store.return_value.run_binding.return_value = {
+                "account_id": "kite:A", "execution_environment": "live", "strategy_id": "stg-A",
+            }
+            coordinate = dict(exchange="NSE", tradingsymbol="ABC", product="MIS")
+            store.return_value.open_positions_for_run.return_value = {
+                "legs": [dict(coordinate, instrument_token=11, net_quantity=-5)]
+            }
+            row = dict(coordinate, instrument_token=22, quantity=-5, day_buy_quantity=0, day_sell_quantity=5)
+
+            def check():
+                check_live_exit_size(
+                    self.factory, account_id="kite:A", run_id="run", exchange="NSE", symbol="ABC",
+                    signed_quantity=5, require_binding=True, broker_positions=lambda: {"net": [row]},
+                )
+
+            with self.assertRaisesRegex(OrderNotSent, "LIVE_MIS_EXIT_SIZE_CHANGED"):
+                check()
+            row["instrument_token"] = 11
+            check()
+
+
     """An exit is sized to what the strategy owns, and never one share more."""
 
     def test_an_exit_is_clamped_to_the_attributed_quantity(self):

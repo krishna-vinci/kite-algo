@@ -146,3 +146,20 @@ Platform reference update for the root commit. Add that the hosted Setup tab col
 - tests/execution/reduction/test_executor_postgres.py checks a second credit blocks the stale confirmation without changing attribution.
 
 `PYTHON_DOTENV_DISABLED=1 A1_EXECUTOR_PG_TEST=1 RECONCILIATION_PG_ADMIN=postgresql://postgres:testonly@127.0.0.1:15433/postgres DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated timeout 240 .venv/bin/python -m pytest tests/strategies/test_delivery.py tests/integration/test_hosted_live_phase1_postgres.py tests/execution/reduction/test_executor_postgres.py -k "corporate_action or cnc_sell_checks_kite_at_handoff or test_delivery" -q -x --tb=short --show-capture=no --disable-warnings` passed 19, 169 deselected, 6 warnings. First run found fixture contamination from the new case. Added explicit new-case dismissal and projection reset to the test.
+
+## G · Verify MIS token ownership and alert on missing futures expiry dates
+
+- backend/strategies/expiry_policy.py computes remaining days on IST dates and escalates unknown peer deadlines. Notification overrides are per invocation.
+- backend/strategies/rolls.py binds one acquisition to its exact corresponding later contract and exposes a per-call notification override.
+- backend/strategies/futures_margin.py requires matching venue, exact positive lot counts and no increase on either contract's expiry date.
+- backend/strategies/mis_squareoff.py verifies unique MIS ownership and matching broker token before using broker quantity.
+- backend/api/services/expiry_watch.py supplies the owner notifier, suppresses only successful expiry alerts on the current IST date.
+- backend/app/background.py only _expiry_watch_loop import and machine construction, wiring that notifier.
+- tests/strategies/test_futures_margin_expiry.py adds cutoff, venue and missing-peer coverage.
+- tests/strategies/test_mis_squareoff_harness.py exercises token drift.
+- tests/sdk/test_expiry_watch.py verifies notification suppression and mocks all owner transport.
+- tests/integration/test_futures_rolls_postgres.py adds explicit peer expiry to far-future fixture.
+
+`PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated timeout 150 .venv/bin/python -m pytest tests/strategies/test_futures_margin_expiry.py tests/strategies/test_rolls.py tests/strategies/test_mis_squareoff_harness.py tests/sdk/test_expiry_watch.py tests/api/test_strategy_owner_and_binding.py::RollWriteApiTests tests/api/test_strategy_owner_and_binding.py::ExecutionOwnerApiTests::test_a_roll_is_opened_by_its_approved_acquisition_plan -q -x --tb=short --show-capture=no --disable-warnings` passed 64, 2 warnings.
+`PYTHON_DOTENV_DISABLED=1 FUTURES_PG_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated timeout 240 .venv/bin/python -m pytest tests/integration/test_futures_rolls_postgres.py::TestMarginAndExpiry -q -x --tb=short --show-capture=no --disable-warnings` passed 3, 4 warnings.
+`PYTHON_DOTENV_DISABLED=1 RECONCILIATION_PG_ADMIN=postgresql://postgres:testonly@127.0.0.1:15433/postgres DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated timeout 240 .venv/bin/python -m pytest tests/integration/test_hosted_live_phase2a_routes_postgres.py::test_mis_exit_through_worker_route_and_writer -q -x --tb=short --show-capture=no --disable-warnings` passed 6, 20 warnings.

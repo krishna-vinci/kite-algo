@@ -305,33 +305,47 @@ class ExpiryWatchService:
         return bool(await self.roll_escalator(roll))
 
 
+def notify_roll_expiry(_account: str, roll: Dict[str, Any]) -> bool:
+    """Called in the roll escalator's worker thread. Record actual delivery."""
+    from backend.platform.owner_alerts import alert_owner
+
+    expiry = (roll.get("old_coordinate") or {}).get("expiry") or "unknown"
+    return asyncio.run(alert_owner(
+        key=f"futures-roll-expiry:{roll['roll_id']}", title="Futures roll requires review",
+        message=(f"Roll {roll['roll_id']}. Old contract {roll['old_instrument_id']} expires {expiry}. "
+                 "Verify both contracts, any working orders and the remaining position in Kite."),
+        tags=["warning"],
+    ))
+
+
 def build_roll_escalator(
     machine: Any, *, now_fn: Callable[[], datetime] = _utcnow
 ) -> Callable[[Dict[str, Any]], Awaitable[bool]]:
-    """A once-per-day wrapper around the existing, frozen ``check_expiry_cutoff``.
-
-    ``check_expiry_cutoff`` itself has no daily gate - it escalates (and
-    notifies) on every call inside the window - so the gate lives here, read
-    from the roll's OWN append-only event log rather than new state: an
-    ``escalated`` event already recorded today means the owner was already told
-    today, and a second notification would only teach them to ignore it.
-    """
+    """Suppress further expiry alerts after successful delivery on this IST day."""
 
     from backend.strategies.expiry_policy import check_expiry_cutoff
+    from backend.strategies.market_session import IST
 
     async def _escalate(roll: Dict[str, Any]) -> bool:
         roll_id = str(roll.get("roll_id") or "")
         if not roll_id:
             return False
         now = now_fn()
-        today = now.date().isoformat()
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        today = now.astimezone(IST).date()
         events = await asyncio.to_thread(machine.events, roll_id)
         for event in events:
-            if str(event.get("event") or "") != "escalated":
+            detail = event.get("detail") or {}
+            if (event.get("event") != "escalated" or detail.get("notified") is not True
+                    or detail.get("reason") not in ("expiry_cutoff", "expiry_unavailable")):
                 continue
             created_at = event.get("created_at")
-            stamp = created_at.date().isoformat() if isinstance(created_at, datetime) else None
-            if stamp == today:
+            if not isinstance(created_at, datetime):
+                continue
+            if created_at.tzinfo is None:
+                created_at = created_at.replace(tzinfo=timezone.utc)
+            if created_at.astimezone(IST).date() == today:
                 return False
         result = await asyncio.to_thread(
             check_expiry_cutoff, machine, roll_id, now=now, notify=True

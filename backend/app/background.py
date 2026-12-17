@@ -405,7 +405,7 @@ async def _expiry_watch_loop(app: FastAPI):
     from types import SimpleNamespace
 
     from backend.api.repositories.algo_worker_repo import SqlAlchemyAlgoWorkerRepository
-    from backend.api.services.expiry_watch import ExpiryWatchService, build_roll_escalator
+    from backend.api.services.expiry_watch import ExpiryWatchService, build_roll_escalator, notify_roll_expiry
     from backend.api.services.protection_runtime import submit_worker_protection_structure_exit
     from backend.broker_api.core.redis_events import publish_event
     from backend.strategies.rolls import RollStateMachine
@@ -416,7 +416,7 @@ async def _expiry_watch_loop(app: FastAPI):
     if repo is None:
         repo = SqlAlchemyAlgoWorkerRepository()
         app.state.algo_worker_repository = repo
-    roll_machine = RollStateMachine()
+    roll_machine = RollStateMachine(notifier=notify_roll_expiry)
 
     async def _publish_timeline(row: Dict[str, Any]) -> None:
         strategy_run_id = str(row.get("strategy_run_id") or "")
