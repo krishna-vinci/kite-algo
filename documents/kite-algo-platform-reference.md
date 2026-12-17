@@ -1464,3 +1464,5 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
 - On the setup page, arming binds the reviewed generation and structure digest. A takeover can be accepted before the incident deadline even during an evidence outage. The shared-funding switch requires explicit confirmation to clear limits and a separate grant. A conflicting active shared grant must be revoked first.
 
 - A linked futures roll must reference the frozen `open_new` acquisition and its matching old-contract peer. A plain futures target or reversed `close_old` cannot open a roll (`backend/strategies/rolls.py`).
+
+- [Owner recovery checks](operations/autonomy-development.md#b--final-owner-interface-checks) reproduce concurrent polling during an exit commit using independent SQLite connections. The production store is unchanged by this test fix.

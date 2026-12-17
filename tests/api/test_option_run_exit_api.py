@@ -75,12 +75,25 @@ def session_factory():
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
+    yield from _owner_exit_store(engine, ":memory:")
 
+
+@pytest.fixture()
+def recovery_session_factory(tmp_path):
+    # Recovery commits in a worker thread while the API polls. Sharing a
+    # StaticPool connection lets a reader see and roll back that pending write.
+    engine = create_engine(f"sqlite+pysqlite:///{tmp_path / 'owner-exit.db'}")
+    yield from _owner_exit_store(engine, str(tmp_path / "public.db"))
+
+
+def _owner_exit_store(engine, public_path):
     @event.listens_for(engine, "connect")
     def _attach_public(dbapi_connection, connection_record):
         _ = connection_record
-        cursor = dbapi_connection.cursor()
-        cursor.execute("ATTACH DATABASE ':memory:' AS public")
+        dbapi_connection.execute("ATTACH DATABASE ? AS public", (public_path,))
+
+    with engine.begin() as connection:
+        cursor = connection.connection.cursor()
         # The durable run/edge/owner rows and the ordinary ingestion read are
         # ``public.``-qualified in production code, so the ATTACH is where they
         # must resolve here.
@@ -184,6 +197,7 @@ def session_factory():
             )
             """
         )
+        cursor.close()
 
     Base.metadata.create_all(engine)
     yield sessionmaker(bind=engine, expire_on_commit=False)
@@ -1074,7 +1088,7 @@ async def _start_condor_exit(client, session_factory):
 
 
 @pytest.mark.asyncio
-async def test_one_owner_post_closes_condor_after_restart(session_factory, monkeypatch):
+async def test_one_owner_post_closes_condor_after_restart(recovery_session_factory, monkeypatch):
     from sqlalchemy import select
 
     from backend.api.services.option_run_repair import OwnerExitRecovery
@@ -1083,6 +1097,7 @@ async def test_one_owner_post_closes_condor_after_restart(session_factory, monke
     from backend.options.protection.staged_exit import StagedStructureExit
     from backend.strategies.attribution_models import StrategyProposalJournal
 
+    session_factory = recovery_session_factory
     store = DurableOptionRunStore(session_factory=session_factory)
     broker = _CondorBroker(session_factory)
     app = _app(session_factory, monkeypatch, AppUser(username="admin", role="admin"), run_store=store)

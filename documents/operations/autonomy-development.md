@@ -261,3 +261,36 @@ done
 `backend/strategies/rolls.py` now checks the purpose of the linked futures plan before comparing its contracts. `tests/api/test_strategy_owner_and_binding.py` originally supplied a standalone futures target and received HTTP 409 after the peer check. A real acquisition with its old-contract peer passed. The revised test also reproduced an HTTP 200 when the two IDs were reversed on a close plan. That request now fails along with a replaced peer or a mismatched quantity.
 
 `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated timeout 120 .venv/bin/python -m pytest tests/api/test_strategy_owner_and_binding.py::ExecutionOwnerApiTests tests/api/test_strategy_owner_and_binding.py::RollReadApiTests tests/api/test_strategy_owner_and_binding.py::RollWriteApiTests tests/strategies/test_execution.py::ExecutorRollSeamTests tests/strategies/test_rolls.py tests/strategies/test_futures_compiler.py -q -x --tb=short --show-capture=no --disable-warnings` passed 71 tests. The original combined API run stopped at the standalone plan after 188 passes. See the final integration result below.
+
+## B · Final owner interface checks
+
+`tests/api/test_option_run_exit_api.py` uses independent SQLite connections to temporary files for the single threaded restart case. The other tests keep their in-memory fixtures. The production store, recovery behavior, timeouts and assertions are unchanged.
+
+`PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated .venv/bin/python -m pytest tests/strategies/test_execution_authorization.py tests/strategies/test_admission.py tests/api/test_hosted_execution_requests.py tests/api/test_option_run_exit_api.py tests/api/test_platform_routes.py -q --tb=short --show-capture=no -rs` reported 272 passed and one failure at `test_one_owner_post_closes_condor_after_restart`. The API returned `selling hedges` instead of `done`.
+
+### Reproducing the polling race
+
+The owner reduction uses the run-ledger planner without a broker position loader, so it bypasses the new shared hedge proof. The exit write, action completion and owner release already share a transaction. A single SQLite StaticPool connection allowed the poll to see the worker's uncommitted `exited` status, and a reader closing its session could roll that write back. A controlled 80 ms delay immediately after this UPDATE reproduced the exact failure at the GET assertion, `selling hedges` instead of `done`. With transaction isolation, the polling reader observes the completed commit. No extra sleeps or test retries were added to the suite.
+
+### Verification
+
+- `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated timeout 120 .venv/bin/python -m pytest tests/api/test_option_run_exit_api.py -q --tb=short -k one_owner_post_closes_condor_after_restart` passed 1 before injection.
+- `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated timeout 120 .venv/bin/python -m pytest tests/api/test_option_run_exit_api.py -q --tb=short` passed 19 before injection and 19 in the first isolation check.
+- Injected race command, only in the test process. Before the fixture change 1 failed at the reported assertion. With isolation 1 passed.
+
+```sh
+PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated timeout 120 .venv/bin/python -c '
+import pytest, time
+from sqlalchemy import event, Engine
+@event.listens_for(Engine, "after_cursor_execute")
+def pause_commit(conn, cursor, statement, params, context, executemany):
+    if "UPDATE public.option_run_states" in statement and "exited" in params:
+        time.sleep(0.08)
+raise SystemExit(pytest.main(["tests/api/test_option_run_exit_api.py::test_one_owner_post_closes_condor_after_restart", "-q", "--tb=short"]))
+'
+```
+
+- `git diff --check -- tests/api/test_option_run_exit_api.py` passed.
+- Final scoped recovery fixture, using the same commands above, passed the injected race (1 in 8.34 s) and all 19 tests in 14.10 s. Only temporary SQLite databases used.
+
+`PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated .venv/bin/python -m pytest tests/strategies/test_execution_authorization.py tests/strategies/test_admission.py tests/api/test_strategy_owner_and_binding.py tests/api/test_hosted_execution_requests.py tests/api/test_option_run_exit_api.py tests/api/test_platform_routes.py -q -x --tb=short --show-capture=no -rs` passed 337 tests and 9 subtests twice after the corrections. The final run scoped the file-backed fixture to the one threaded recovery case and took 74.93 seconds. Both warnings concern SQLAlchemy's older `declarative_base` import.
