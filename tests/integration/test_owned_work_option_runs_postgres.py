@@ -389,6 +389,23 @@ class OptionRunDiscoveryTests(_PgTestCase):
         assert any(row["option_run_id"] == "opt-050" and row["status"] == "entered"
                    for row in snapshot["option_runs"])
 
+        service = OwnedWorkSnapshotService(session_factory=sf)
+        scope = dict(account_id=ACCOUNT, strategy_id=sid, environment=ENVIRONMENT)
+        pending = json.dumps({"backup_stops": {"structure": {"state": "unknown"}}})
+        _exec(sf, "UPDATE option_run_states SET metadata = CAST(:pending AS jsonb) WHERE strategy_run_id='opt-049'",
+              {"pending": pending})
+        rows, coverage = service.option_runs_for_scope(**scope, owner_report=True)
+        assert coverage["coverage"] == "known"
+        assert {"opt-049", "opt-050"} <= {row["option_run_id"] for row in rows}
+
+        _exec(sf, "UPDATE option_run_states SET metadata = CAST(:pending AS jsonb) WHERE status='exited'",
+              {"pending": pending})
+        rows, coverage = service.option_runs_for_scope(**scope, owner_report=True)
+        assert coverage["coverage"] == "unknown" and coverage["truncated"]
+        assert coverage["reason"] == "option_backup_inventory_truncated"
+        assert any(row["option_run_id"] == "opt-050" for row in rows)
+        assert service.option_runs_for_scope(**scope)[1]["coverage"] == "known"
+
     def test_a_run_whose_legs_contradict_the_frozen_edge_is_unknown(self):
         """A reachable run row whose legs are NOT the frozen legs of the bound
         plan is a mis-scoped read, not evidence about this strategy's book."""

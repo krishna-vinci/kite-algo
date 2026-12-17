@@ -1521,3 +1521,5 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
 - `scripts/autonomy_qualification.py` checks the full session and ten-minute replay against the candidate calendar, matched host settings, the consumed recording digest and measured work, timer and latency budgets. See the [evidence guide](operations/autonomy-qualification.md). Its output is for human review only.
 
 - `tests/integration/test_autonomy_milestone_postgres.py` replays `LiveJournalProjector` twice for the recovered ETF entry and checks the worker context and a single owner-scoped trade via `StrategyJournal`. Automatic projection timing and live venue behavior remain unqualified.
+
+- `backend/strategies/execution_snapshot.py` gives pending backup records priority over ordinary finished history on owner reads. Overflow reports unknown coverage. The API requires matching account and environment evidence. This option does not change admission.

@@ -567,13 +567,17 @@ def _run_tag(run: Any, entry_plan: Any) -> Optional[str]:
     return str(tag) if tag in ("plan", "intuition") else None
 
 
-def _backup_protection(run: Any, environment: str, row: Mapping[str, Any]) -> OptionBackupProtectionResponse:
+def _backup_protection(
+    run: Any, account_id: str, environment: str, row: Mapping[str, Any],
+) -> OptionBackupProtectionResponse:
     """Report recorded evidence without reading Kite or certifying an armed alert."""
     from backend.options.protection.ownership import TERMINAL_RUN_STATUSES
 
     metadata = getattr(run, "metadata", None)
     unknown = OptionBackupProtectionResponse(state="unverified", reason="inventory_unknown")
-    if not isinstance(metadata, dict) or metadata.get("execution_environment", environment) != environment:
+    if (row.get("coverage") != "known" or not isinstance(metadata, dict)
+            or metadata.get("account_id", account_id) != account_id
+            or metadata.get("execution_environment", environment) != environment):
         return unknown
     stops = metadata.get("backup_stops", {})
     if not isinstance(stops, dict):
@@ -596,7 +600,7 @@ def _backup_protection(run: Any, environment: str, row: Mapping[str, Any]) -> Op
 
     pending, retired = [], []
     for stop in stops.values():
-        if not isinstance(stop, dict):
+        if not isinstance(stop, dict) or stop.get("account_id", account_id) != account_id:
             return unknown
         closed = observed(stop.get("verified_retired_at"))
         if stop.get("triggered") or (stop.get("triggered_at") and not closed):
@@ -633,7 +637,7 @@ def _backup_protection(run: Any, environment: str, row: Mapping[str, Any]) -> Op
     )
 
 
-def _option_run_out(row: Mapping[str, Any], reads: _RunReads, environment: str) -> OptionRunResponse:
+def _option_run_out(row: Mapping[str, Any], reads: _RunReads, account_id: str, environment: str) -> OptionRunResponse:
     run_id = str(row.get("option_run_id") or "")
     plans = reads.plans(row)
     source = _source_plan(row, plans)
@@ -657,7 +661,7 @@ def _option_run_out(row: Mapping[str, Any], reads: _RunReads, environment: str) 
         product=str(row.get("product") or ""),
         protective_exit_unresolved=bool(row.get("protective_exit_unresolved")),
         tag=_run_tag(reads.durable_run(run_id), entry_plan),
-        backup_protection=_backup_protection(reads.durable_run(run_id), environment, row),
+        backup_protection=_backup_protection(reads.durable_run(run_id), account_id, environment, row),
         coverage=str(row.get("coverage") or COVERAGE_UNKNOWN),
         legs=_legs_out(
             row,
@@ -966,6 +970,7 @@ async def list_option_runs(
         account_id=account_id,
         strategy_id=str(strategy_id),
         environment=env,
+        owner_report=True,
     )
     reads = _RunReads(
         session_factory,
@@ -976,7 +981,7 @@ async def list_option_runs(
         strategy_id=str(strategy_id),
         coverage=str(coverage.get("coverage") or COVERAGE_UNKNOWN),
         coverage_reason=str(coverage.get("reason") or ""),
-        runs=[_option_run_out(row, reads, env) for row in rows],
+        runs=[_option_run_out(row, reads, account_id, env) for row in rows],
     )
 
 
@@ -1005,6 +1010,7 @@ async def get_option_run(
         account_id=account_id,
         strategy_id=str(strategy_id),
         environment=env,
+        owner_report=True,
     )
     edges = _owned_run_binding(
         session_factory,
@@ -1031,7 +1037,7 @@ async def get_option_run(
         _run_store(request, session_factory),
         _protection_owner_store(request, session_factory),
     )
-    run_out = _option_run_out(row, reads, env)
+    run_out = _option_run_out(row, reads, account_id, env)
     durable_run = reads.durable_run(str(option_run_id))
     return OptionRunDetailResponse(
         run=run_out,

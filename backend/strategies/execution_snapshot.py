@@ -522,6 +522,7 @@ class OwnedWorkSnapshotService:
         strategy_id: str,
         environment: str,
         session: Optional[Any] = None,
+        owner_report: bool = False,
     ) -> tuple:
         """This strategy's OWN option runs for one (account, strategy, env).
 
@@ -534,7 +535,9 @@ class OwnedWorkSnapshotService:
 
         ``session`` lets a caller join an ALREADY-OPEN transaction (the entry
         admission path holds a lock while it asks); omitted, one is opened and
-        closed here.
+        closed here. The owner report also reserves display space for terminal
+        structures with unresolved broker backups. This never changes the
+        default read used by execution and admission.
         """
         if session is not None:
             return self._option_runs(
@@ -542,6 +545,7 @@ class OwnedWorkSnapshotService:
                 account_id=str(account_id),
                 strategy_id=str(strategy_id),
                 environment=str(environment),
+                owner_report=owner_report,
             )
         with self.session_factory() as opened:
             return self._option_runs(
@@ -549,6 +553,7 @@ class OwnedWorkSnapshotService:
                 account_id=str(account_id),
                 strategy_id=str(strategy_id),
                 environment=str(environment),
+                owner_report=owner_report,
             )
 
     def _bound_runs(
@@ -635,7 +640,8 @@ class OwnedWorkSnapshotService:
         return pending
 
     def _option_runs(
-        self, session: Any, *, account_id: str, strategy_id: str, environment: str
+        self, session: Any, *, account_id: str, strategy_id: str, environment: str,
+        owner_report: bool = False,
     ) -> tuple:
         """This strategy's option runs, discovered from its OWN bound attempts.
 
@@ -849,14 +855,28 @@ class OwnedWorkSnapshotService:
             else:
                 active.append(row)
         truncated = len(active) > OPTION_RUN_LIMIT
+        backup_truncated = False
         if len(rows) > OPTION_RUN_LIMIT:
+            if owner_report:
+                from types import SimpleNamespace
+                from backend.options.protection.backup_stop import backup_pending
+
+                outstanding, history = [], []
+                for row in finished:
+                    metadata = _run_metadata(state_by_id[row["option_run_id"]])
+                    if backup_pending(SimpleNamespace(metadata=metadata)):
+                        outstanding.append(row)
+                    else:
+                        history.append(row)
+                finished = outstanding + history
+                backup_truncated = len(active) + len(outstanding) > OPTION_RUN_LIMIT
             visible = {row["option_run_id"] for row in (active + finished)[:OPTION_RUN_LIMIT]}
             rows = [row for row in rows if row["option_run_id"] in visible]
-        incomplete = missing_state or mismatch or identity_mismatch or truncated
+        incomplete = missing_state or mismatch or identity_mismatch or truncated or backup_truncated
         coverage = {
             "coverage": "unknown" if incomplete else "known",
             "count": len(rows),
-            "truncated": truncated,
+            "truncated": truncated or backup_truncated,
             "reason": (
                 "option_run_state_unavailable"
                 if missing_state
@@ -866,6 +886,8 @@ class OwnedWorkSnapshotService:
                 if mismatch
                 else "option_run_limit_truncated"
                 if truncated
+                else "option_backup_inventory_truncated"
+                if backup_truncated
                 else ""
             ),
         }

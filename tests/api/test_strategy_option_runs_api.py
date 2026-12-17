@@ -550,7 +550,7 @@ async def test_unknown_coverage_is_unknown_and_never_a_known_empty_list(
     # The scope the route asked for is the strategy's OWN account + environment,
     # derived server-side from the strategy the owner just created.
     assert unknown.calls == [
-        {"account_id": ACCOUNT, "strategy_id": strategy_id, "environment": "paper"}
+        {"account_id": ACCOUNT, "strategy_id": strategy_id, "environment": "paper", "owner_report": True}
     ]
 
 
@@ -691,6 +691,13 @@ async def test_option_backup_reports_inventory_on_both_routes_without_claiming_l
             }
 
         await check("server_only", "kite_unqualified")
+        assert all(call["owner_report"] for call in snapshot.calls)
+        run.metadata["account_id"] = "kite:OTHER"
+        await check("unverified", "inventory_unknown")
+        run.metadata["account_id"] = ACCOUNT
+        snapshot._rows[0]["coverage"] = "unknown"
+        await check("unverified", "inventory_unknown")
+        snapshot._rows[0]["coverage"] = "known"
         now = datetime.now(timezone.utc).isoformat()
         stop = {"uuid": "private", "state": "armed", "verified_at": now}
         run.metadata["backup_stops"] = {"structure": stop}
