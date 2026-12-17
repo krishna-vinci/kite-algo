@@ -30,6 +30,22 @@ def test_stale_green_cannot_clear_incidents():
     assert list(watchdog.checks(health, {}, NOW)) == ["watchdog"]
 
 
+def test_after_hours_unknown_order_pages_even_when_protection_is_healthy():
+    health = dict(checked_at=NOW.isoformat(), exposure="outstanding", work_pending=True,
+                  sessions=dict.fromkeys(watchdog.EXCHANGES, "closed"), protection={"state": "ok"})
+    readiness = dict(checked_at=NOW.isoformat(), entry_open=True)
+    checks = watchdog.checks(health, readiness, NOW)
+    assert checks["protection"] is None and checks["readiness"] is None
+    assert "Unreconciled trading work" in checks["execution"]
+    state = {}
+    send = Mock(return_value=True)
+    watchdog.advance(state, checks, 60, send)
+    watchdog.advance(state, checks, 120, send)
+    health["work_pending"] = False
+    watchdog.advance(state, watchdog.checks(health, readiness, NOW), 180, send)
+    assert [call.args[0] for call in send.call_args_list] == ["execution", "execution recovered"]
+
+
 def test_incident_retries_delivery_escalates_once_and_resolves_once():
     state = {}
     send = Mock(side_effect=[False, True, True, False, True])

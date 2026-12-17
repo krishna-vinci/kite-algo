@@ -152,11 +152,12 @@ def test_watchdog_scope_includes_worker_protection_and_held_positions(pg, monkey
     factory, connect_db = pg
     monkeypatch.setattr(database, "get_db_connection", connect_db)
     monkeypatch.setattr(market_session, "_CALENDAR_DAYS", {})
-    bindings = {"account": ACCOUNT, "owner": OWNER}
+    account = "kite:WATCH123"
+    bindings = {"account": account, "owner": OWNER}
     with factory.begin() as db:
         db.execute(text("""
             INSERT INTO public.kite_sessions (session_id, access_token, broker_user_id)
-            VALUES ('system', 'fixture-session-placeholder', 'TEST123')
+            VALUES ('system', 'fixture-session-placeholder', 'WATCH123')
         """))
         db.execute(text("""
             WITH sources AS (
@@ -193,9 +194,29 @@ def test_watchdog_scope_includes_worker_protection_and_held_positions(pg, monkey
             ) VALUES (:account, 'setup', 'paper', 'raw', 'paper-book', 'MIS', 8, 'NFO', 'PAPER', 1, 1)
         """), bindings)
 
-    sessions, exposure, held = status._watch_scope(factory, NOW)
+    sessions, exposure, held, work_pending = status._watch_scope(factory, NOW)
     assert sessions == dict(NSE="closed", BSE="closed", NFO="closed", BFO="closed", MCX="open")
     assert (exposure, held) == ("none_recorded", [])
+    assert not work_pending
+
+    after_hours = NOW.replace(hour=18, minute=27)  # 23:57 IST, after the verified MCX close.
+    with factory.begin() as db:
+        db.execute(text("""
+            INSERT INTO public.kite_write_claims
+                (claim_id, account_id, exchange, tradingsymbol, product, side, quantity,
+                 purpose, client_order_ref, state, source)
+            VALUES ('watchdog-unknown', :account, 'NSE', 'TEST', 'MIS', 'SELL', 1,
+                    'reduction', 'watchdog-order', 'unknown', 'test')
+        """), bindings)
+    sessions, exposure, held, work_pending = status._watch_scope(factory, after_hours)
+    assert set(sessions.values()) == {"closed"}
+    assert (exposure, held, work_pending) == ("outstanding", [], True)
+    with factory.begin() as db:
+        db.execute(text("""
+            UPDATE public.kite_write_claims SET state = 'not_sent' WHERE claim_id = 'watchdog-unknown'
+        """))
+    _, exposure, held, work_pending = status._watch_scope(factory, after_hours)
+    assert (exposure, held, work_pending) == ("none_recorded", [], False)
 
     state = {
         "backend_protection_state": {
@@ -233,10 +254,11 @@ def test_watchdog_scope_includes_worker_protection_and_held_positions(pg, monkey
             WHERE strategy_run_id = 'worker-run'
         """), {"state": json.dumps(state)})
 
-    _, exposure, held = status._watch_scope(factory, NOW)
+    _, exposure, held, work_pending = status._watch_scope(factory, NOW)
     assert exposure == "outstanding"
     assert held == [(None, None)]
-    trigger = telemetry_view(factory, now=NOW, owner_id=OWNER, account_id=ACCOUNT)["last_trigger"]
+    assert not work_pending
+    trigger = telemetry_view(factory, now=NOW, owner_id=OWNER, account_id=account)["last_trigger"]
     assert trigger["recorded_at"] == "2026-12-17T09:45:00+00:00"
     assert trigger["claim_key"] == "exit-claim"
     assert trigger["option_run_id"] == "option-run"
@@ -253,9 +275,10 @@ def test_watchdog_scope_includes_worker_protection_and_held_positions(pg, monkey
                 instrument_token, exchange, tradingsymbol, net_quantity, projection_version
             ) VALUES (:account, 'setup', 'live', 'raw', 'live-book', 'MIS', 200, 'NFO', 'HELD', 1, 1)
         """), bindings)
-    _, exposure, held = status._watch_scope(factory, NOW)
+    _, exposure, held, work_pending = status._watch_scope(factory, NOW)
     assert exposure == "outstanding"
     assert set(held) == {(None, None), ("MCX", 100), ("NFO", 200)}
+    assert not work_pending
 
 
 def test_session_stream_row_version_fences_restart_after_rotation(pg, monkeypatch):

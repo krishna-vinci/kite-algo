@@ -53,6 +53,11 @@ def checks(health, readiness, now):
     missing = [e for e in EXCHANGES if sessions[e] == "unverified"]
     result["calendar"] = f"Verify session calendar for {', '.join(missing)}." if missing else None
     result["exposure"] = "Check account reconciliation in Kite." if exposure == "unknown" else None
+    work_pending = health.get("work_pending")
+    if work_pending is True and not opened:
+        result["execution"] = "Unreconciled trading work outside verified market hours. Check working orders, fills and positions in Kite."
+    elif work_pending is False:
+        result["execution"] = None
     active = bool(opened) or exposure != "none_recorded"
     scope = ", ".join(opened) or "outside verified hours"
     protection = health.get("protection")

@@ -444,7 +444,7 @@ def protection_health(component: Mapping[str, Any], now: datetime) -> dict:
     }
 
 
-def _watch_scope(session_factory, now: datetime) -> tuple[dict, str, list]:
+def _watch_scope(session_factory, now: datetime) -> tuple[dict, str, list, bool | None]:
     from backend.strategies.market_session import GATED_EXCHANGES, IST, verified_session_window
 
     local = now.astimezone(IST)
@@ -460,23 +460,40 @@ def _watch_scope(session_factory, now: datetime) -> tuple[dict, str, list]:
     # Any source can extend monitoring. No rows cannot prove broker flatness.
     account = platform_account_scope(session_factory)
     if not account:
-        return sessions, "unknown", []
+        return sessions, "unknown", [], None
     try:
         with session_factory() as db:
-            held = db.execute(text("""
-                SELECT exchange, instrument_token FROM public.account_positions
+            if db.get_bind().dialect.name == "postgresql":
+                from backend.broker_api.orders.admission import OPEN_CLAIMS
+
+                unsettled = OPEN_CLAIMS
+            else:
+                unsettled = """(state IN ('pending', 'unknown', 'working', 'placed')
+                                OR (state = 'terminal' AND fills_accounted_quantity < filled_quantity))"""
+            evidence = db.execute(text(f"""
+                SELECT exchange, instrument_token, FALSE AS work_pending FROM public.account_positions
                 WHERE account_id = :account AND net_quantity <> 0
                 UNION
-                SELECT exchange, instrument_token FROM strategy_position_projection
+                SELECT exchange, instrument_token, FALSE FROM strategy_position_projection
                 WHERE account_id = :account AND execution_environment = 'live' AND net_quantity <> 0
                 UNION
-                SELECT NULL, NULL FROM option_protection_owners
+                SELECT NULL, NULL, FALSE FROM option_protection_owners
                 WHERE account_id = :account AND execution_environment = 'live' AND state = 'active'
+                UNION
+                SELECT NULL, NULL, TRUE FROM public.setup_loss_breaches
+                WHERE account_id = :account AND resolved_at IS NULL
+                UNION
+                SELECT NULL, NULL, TRUE FROM public.kite_write_claims
+                WHERE account_id = :account AND {unsettled}
+                UNION
+                SELECT NULL, NULL, TRUE FROM public.reduction_operations
+                WHERE account_id = :account AND state = 'uncertain' AND NOT accounting_complete
             """), {"account": account}).all()
-        return sessions, "outstanding" if held else "none_recorded", held
+        held = [(exchange, token) for exchange, token, pending in evidence if not pending]
+        return sessions, "outstanding" if evidence else "none_recorded", held, any(row.work_pending for row in evidence)
     except Exception:
         logger.warning("Watchdog exposure unavailable")
-        return sessions, "unknown", []
+        return sessions, "unknown", [], None
 
 
 async def _held_feeds(sessions, held, now):
@@ -517,7 +534,7 @@ async def watchdog_view(session_factory, *, now: Optional[datetime] = None) -> d
     from backend.app.monitor import get_components
 
     moment = now or datetime.now(timezone.utc)
-    sessions, exposure, held = await asyncio.to_thread(_watch_scope, session_factory, moment)
+    sessions, exposure, held, work_pending = await asyncio.to_thread(_watch_scope, session_factory, moment)
     try:
         market = await asyncio.wait_for(redis_market_status(), timeout=2)
         tick = _utc((market or {}).get("last_tick_at"))
@@ -529,6 +546,7 @@ async def watchdog_view(session_factory, *, now: Optional[datetime] = None) -> d
         "checked_at": moment,
         "sessions": sessions,
         "exposure": exposure,
+        "work_pending": work_pending,
         "last_market_input_at": tick,
         "held_feeds": feeds,
         "protection": protection_health(get_components().get("worker_protection", {}), sampled_at),

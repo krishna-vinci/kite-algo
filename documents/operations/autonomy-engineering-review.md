@@ -378,3 +378,22 @@ PYTHONPATH=sdk/python PYTHON_DOTENV_DISABLED=1 DATABASE_URL=sqlite:///:memory: .
 
 
 See the shared B3 and A4 command table below.
+
+## A · Keep after-hours watchdog coverage for unsettled work
+
+- `backend/platform/status.py` includes unresolved setup stops, uncertain reduction operations and unsettled broker write claims in watchdog exposure evidence even if no position row is open. It reuses the broker admission definition of open claims on PostgreSQL and excludes claims whose CNC fills were accounted for. An authenticated status flag indicates whether recorded work needs reconciliation. It exposes no account or order identifiers. An unreadable store produces unknown exposure. A verified empty set keeps the existing `none_recorded` status.
+- `scripts/ops/watchdog.py` reports recorded pending work outside verified market hours even when protection and readiness are healthy. It clears the incident only when a fresh response verifies that work is no longer pending. Old or malformed health responses cannot clear it.
+- `tests/api/test_platform_routes.py` tests the authenticated response against own-account and foreign-account setup stop records with no positions, then verifies ordinary exposure remains visible after the stop resolves.
+- `tests/integration/test_platform_telemetry_postgres.py` verifies a disposable PostgreSQL unknown broker claim remains visible at 23:57 IST after every verified session closes. Clearing the claim by marking it definitely unsent clears the pending flag. The fixture independently exercises active option ownership and recorded positions.
+- `tests/ops/test_watchdog.py` uses a fake notification sink to verify opening and recovery of the after-hours incident while the health and readiness checks stay green.
+
+### Shared A4 and B3 verification
+
+| Command | Result |
+| --- | --- |
+| `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated .venv/bin/python -m pytest tests/strategies/test_setup_loss.py tests/ops/test_watchdog.py tests/api/test_platform_routes.py -q -x --tb=short` | 50 passed, 2 SQLAlchemy warnings |
+| `HOSTED_EXECUTION_PG_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated .venv/bin/python -m pytest tests/integration/test_hosted_execution_authorization_postgres.py -k setup_stop -q -x --tb=short` | 2 passed, 16 deselected, 3 warnings |
+| `PLATFORM_TELEMETRY_PG_TEST=1 PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated .venv/bin/python -m pytest tests/integration/test_platform_telemetry_postgres.py -q -x --tb=short` | 3 passed, 2 warnings. Initial test fixture used an undefined timedelta import. The passing fixture pins the after-hours instant within the imported date. |
+| `git diff --check -- backend/strategies/setup_loss.py backend/strategies/setup_loss_monitor.py backend/platform/status.py scripts/ops/watchdog.py tests/strategies/test_setup_loss.py tests/api/test_platform_routes.py tests/ops/test_watchdog.py tests/integration/test_platform_telemetry_postgres.py tests/integration/test_hosted_execution_authorization_postgres.py` | Passed |
+
+Missing broker evidence still blocks new exposure for an active stop. In particular, an overnight holding needs a priced, reconciled coordinate and verified adjusted close. Holdings alone without that evidence, mixed derivative risk and unknown intraday conversion basis remain outside automatic stop valuation or reduction as governed by the existing gates. No grants, eligible products, order routes, notification destinations, or production settings were changed. The watchdog depends on its host, current authenticated health response and alert transport. The fixture simulated reachability, delivery and recovery. Live notification and full-host outage measurements remain pending.

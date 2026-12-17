@@ -88,6 +88,12 @@ def session_factory():
             " tradingsymbol TEXT, net_quantity INTEGER DEFAULT 0, realized_pnl REAL DEFAULT 0,"
             " last_price REAL, average_price REAL, m2m REAL, last_reconciled_at TEXT)"
         )
+        cursor.execute("CREATE TABLE public.setup_loss_breaches (account_id TEXT, resolved_at TEXT)")
+        cursor.execute(
+            "CREATE TABLE public.kite_write_claims (account_id TEXT, state TEXT,"
+            " fills_accounted_quantity INTEGER, filled_quantity INTEGER)"
+        )
+        cursor.execute("CREATE TABLE public.reduction_operations (account_id TEXT, state TEXT, accounting_complete BOOLEAN)")
         dbapi_connection.commit()
 
     Base.metadata.create_all(engine)
@@ -579,18 +585,28 @@ async def test_watchdog_uses_imported_hours_and_scoped_exposure(client, session_
     }})
     with session_factory() as db:
         db.execute(text("INSERT INTO public.account_positions(account_id,net_quantity) VALUES ('kite:B',1)"))
+        db.execute(text("INSERT INTO public.setup_loss_breaches(account_id) VALUES ('kite:B')"))
         db.commit()
     view = await platform_status.watchdog_view(session_factory, now=NOW)
     assert view["sessions"] == dict(NSE="closed", BSE="closed", NFO="closed", BFO="unverified", MCX="open")
     assert view["exposure"] == "none_recorded"
+    assert view["work_pending"] is False
     assert view["protection"]["state"] == "ok"
     assert view["last_market_input_at"] == NOW
     with session_factory() as db:
+        db.execute(text("INSERT INTO public.setup_loss_breaches(account_id) VALUES ('kite:A')"))
+        db.commit()
+    response = await client.get(f"{BASE}/watchdog")
+    assert response.json()["exposure"] == "outstanding"
+    assert response.json()["work_pending"] is True
+    with session_factory() as db:
+        db.execute(text("UPDATE public.setup_loss_breaches SET resolved_at='verified' WHERE account_id='kite:A'"))
         db.execute(text("INSERT INTO public.account_positions(account_id,net_quantity) VALUES ('kite:A',-1)"))
         db.commit()
     response = await client.get(f"{BASE}/watchdog")
     assert response.status_code == 200
     assert response.json()["exposure"] == "outstanding"
+    assert response.json()["work_pending"] is False
     assert "private" not in response.text and "kite:A" not in response.text
 
 
