@@ -313,3 +313,43 @@ The contention fixture first timed out because token last-use takes a write lock
 The final guard also covers the existing receipt lookup. A new begin request that waits one second for a permit returns HTTP 503 with `DECISION_QUEUE_FULL` before dispatch. An already dispatched operation keeps its permit until completion. Durable delivery and checkpoint reads have no queue expiry here.
 
 `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated .venv/bin/python -m pytest tests/api/test_algo_worker_api.py tests/api/test_algo_worker_route_mounts.py tests/api/test_hosted_child_authority.py -q -x --tb=short --show-capture=no -rs` reported 184 passes with 29 warnings. Some older unittest methods return unawaited coroutines. Their pass count alone cannot confirm that code ran. The newly added asyncio tests use pytest directly.
+
+## D · Reject expired callbacks and skip already settled periods
+
+### Changed files
+
+- `sdk/python/kite_algo_worker/cadence.py` checks the selected input after indicator warm-up, before calling the strategy and again before submitting the result. It advances both the local monotonic arrival clock and the captured server claim clock. An expired claimed callback commits only the original state and an explicit no-op. Bounded calendar pages narrow on coverage gaps and still require every needed date. Known completed decisions skip without opening a plan or counting as a missed slot.
+- `backend/strategies/session_decisions.py` distinguishes a settled weekly or monthly decision from a still claimed or pending row across occurrences. It exposes a distinct completed-predecessor result only for an attempt with its exact continuation evidence. No former attempt's plan is returned to a replacement worker.
+- `tests/sdk/test_cadence.py` reproduces expiration in warm-up, claim and callback for tick and event inputs, narrows calendar range reads, and tests completed and still unresolved decisions.
+- `tests/integration/test_hosted_supervisor_lifecycle_postgres.py` verifies completed repeated periods, the unchanged unresolved period fence and skipped predecessor binding on a migrated disposable PostgreSQL ledger.
+- `tests/integration/test_autonomy_trigger_matrix_postgres.py` aligns the SDK mock claim timestamp to its synthetic market clock while leaving the actual persisted ledger wall clock intact. Before correcting the fixture, the new SDK gate correctly treated a claim as stale because the recorded tick was 58 seconds behind the mocked response's live database timestamp.
+
+### Verification
+
+```sh
+PYTHONPATH=sdk/python PYTHON_DOTENV_DISABLED=1 DATABASE_URL=sqlite:///:memory: .venv/bin/python -m pytest tests/sdk/test_cadence.py tests/sdk/test_events.py tests/sdk/test_worker_practice_capture.py tests/sdk/test_session_decisions.py -q -x --tb=short
+```
+
+42 passed in 0.48 seconds. The suite repeats same-source ordered tick and clock tape replay after the freshness guard. The stale-case tests use fake monotonic and captured timestamps to cover both time calculations.
+
+```sh
+HOSTED_FOUNDATION_PG_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test PYTHONPATH=sdk/python PYTHON_DOTENV_DISABLED=1 DATABASE_URL=sqlite:///:memory: timeout 150 .venv/bin/python -m pytest tests/integration/test_hosted_supervisor_lifecycle_postgres.py -k 'session_restart and (noop or monthly or weekly)' -q -x --tb=short --show-capture=no
+```
+
+4 passed, 34 deselected, three existing SQLAlchemy and Alembic warnings in 17.02 seconds.
+
+```sh
+AUTONOMY_MATRIX_PG_TEST=1 PYTHONPATH=sdk/python PYTHON_DOTENV_DISABLED=1 DATABASE_URL=sqlite:///:memory: timeout 150 .venv/bin/python -m pytest tests/integration/test_autonomy_trigger_matrix_postgres.py -q -x --tb=short --show-capture=no
+```
+
+169 passed, three existing SQLAlchemy and Alembic warnings in 44.71 seconds.
+
+### Platform reference text
+
+The hosted cadence SDK rechecks tick and event freshness after warm-up and before committing a callback result. It preserves committed state when a claimed evaluation expires. Calendar warm-up requests the nearest verified dates and refuses any uncovered needed session. A settled weekly or monthly occurrence or a completed trigger from a proven immediate predecessor skips without redispatch. Claimed or pending work remains fenced.
+
+### Boundaries
+
+Timestamp freshness is checked as the SDK submits, with existing server authority and session checks still in force. The SDK comparison does not guarantee on-wire transit or broker latency. These checks use fixtures and disposable PostgreSQL. Real-market paper observation and representative protection capacity remain separate evidence.
+
+The ledger and lifecycle fixtures are in `63bff94`. `AUTONOMY_MATRIX_PG_TEST=1 SESSION_DECISION_PG_TEST=1 PYTHONPATH=sdk/python PYTHON_DOTENV_DISABLED=1 DATABASE_URL=sqlite:///:memory: timeout 230 .venv/bin/python -m pytest tests/integration/test_session_decision_rollback_postgres.py tests/integration/test_autonomy_trigger_matrix_postgres.py -q -x --tb=short --show-capture=no` passed 170 tests, including 169 trigger cases and one disposable PostgreSQL rollback check.

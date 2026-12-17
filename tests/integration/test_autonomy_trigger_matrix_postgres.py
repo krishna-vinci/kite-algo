@@ -241,7 +241,10 @@ async def test_trigger_fault(factory, kind, fault, record_property):
     def finish(row):
         if row.status == "pending":
             row = ledger.deliver(row.evaluation_id, submit)
-        return dict(row, state=row.state_before, decision_time=row.decision_time.isoformat())
+        # This adapter feeds synthetic market timestamps to the SDK while the
+        # real PostgreSQL rows use wall time. Keep the exposed claim time on
+        # the simulated clock so the freshness gate sees a coherent fixture.
+        return dict(row, state=row.state_before, decision_time=(start + timedelta(seconds=2)).isoformat())
 
     def commit(payload, **_):
         row = finish(ledger.commit(Commit(**payload)))

@@ -825,3 +825,5 @@ New work starts at `feccdc4`. [Verification and findings](../operations/autonomy
 - **F · Revoke obsolete holdings evidence before confirming share adjustments.** A missing or invalid holding can no longer confirm an older adjustment. Seven database cases passed twice, including a delayed poll, second credit and duplicate confirmation.
 
 - **C · Fence retired workers and gate same-run session recovery.** After confirmed isolated child death, only an explicitly allowed, checkpointed and flat live session can retry within the recovery window. Independent review caught stale plans, reused run identities, late fills and an evaluation mislabeled as scheduled. Regressions include 41 lifecycle database tests. A host outage with unverified death, exposure or an unresolved receipt requires reconciliation. Disabled by default.
+
+- **D · Reject expired callbacks and skip already settled periods.** The SDK checks input freshness after warm-up, on claim and before committing. It skips completed weekly and monthly triggers using the C ledger rules. Forty-two SDK checks, 169 simulated scenarios and the separate rollback check passed.

@@ -6,7 +6,9 @@ from unittest.mock import Mock
 import pytest
 
 from backend.strategies import cadence as preview
+from kite_algo_worker import cadence as cadence_module
 from kite_algo_worker.cadence import Cadence, Lookback, Trigger
+from kite_algo_worker.exceptions import CalendarRangeUncoveredError, KiteAlgoWorkerError
 
 
 DAY = date(2026, 12, 17)
@@ -186,6 +188,31 @@ def test_short_last_bar_requires_verified_early_close_even_if_storage_marks_it_f
     ctx.client.get_historical_candles.assert_not_called()
 
 
+def test_lookback_accepts_enough_recent_verified_days_without_skipping_an_uncovered_day(ctx):
+    recent = DAY - timedelta(days=1)
+    calls = []
+
+    def calendar(first, last, **source):
+        calls.append((first, last))
+        if date.fromisoformat(first) < recent:
+            raise CalendarRangeUncoveredError("uncovered fixture", status_code=503)
+        return calendar_rows(first, last, **source)
+
+    # Two completed days are available. The wider page asks for a date the
+    # caller does not need after today's completed session is counted.
+    ctx.client.get_market_calendar.side_effect = calendar
+    need = Lookback("NSE:TEST", "day", 2)
+    history = dict(symbol="NSE:TEST", timeframe="day", interval="day", source="historical_db",
+                   complete=True, candles=[dict(ts=f"{d}T00:00:00+05:30", close=42, is_complete=True)
+                                           for d in (recent, DAY)])
+    ctx.client.get_historical_candles.return_value = history
+    now = OPEN + timedelta(hours=7)
+    assert need.read(ctx, now)["ready"]
+    assert calls[-2:] == [((recent - timedelta(days=1)).isoformat(), recent.isoformat()),
+                         (recent.isoformat(), recent.isoformat())]
+    assert Lookback("NSE:TEST", "day", 3).read(ctx, now)["reason"] == "calendar_unavailable"
+
+
 def test_session_uses_durable_claim_and_suppresses_execution_feedback(ctx):
     ctx.session = SimpleNamespace(market_open=lambda **kwargs: True)
     ctx.run_id = "run-test"
@@ -207,6 +234,51 @@ def test_session_uses_durable_claim_and_suppresses_execution_feedback(ctx):
     commit = ctx.client.commit_decision.call_args.args[0]
     assert commit["evaluation_id"] == "session:s:2026-12-17:9" and commit["lease_epoch"] == 1
     assert commit["proposal"] is None and commit["next_state"] == {"filled": 1}
+
+
+@pytest.mark.parametrize("kind", ["event", "received_tick"])
+@pytest.mark.parametrize("delay", ["warmup", "claim", "callback"])
+def test_stale_session_input_never_commits_proposal_or_callback_state(ctx, monkeypatch, kind, delay):
+    clock_context(ctx)
+    elapsed = [0.0]
+    monkeypatch.setattr(cadence_module, "time", SimpleNamespace(monotonic=lambda: elapsed[0]))
+    if kind == "event":
+        cadence = bind(ctx, "event", event_kind="price", freshness_ms=100)
+        payload = {"producer": "fixture", "event_id": "one", "kind": "price", "occurred_at": OPEN.isoformat()}
+    else:
+        cadence = bind(ctx, "received_tick", instruments=[9], freshness_ms=100)
+        payload = {"instrument_token": 9, "received_at": OPEN.isoformat(), "exchange_timestamp": OPEN.isoformat(),
+                   "feed_epoch": "123", "shard_id": 1, "sequence": 1, "cursors": {"1": ["123", 1]}}
+
+    def warmup(**_):
+        if delay == "warmup":
+            elapsed[0] = 0.2
+        return True
+
+    def begin(request, **_):
+        claim_delay = 200 if delay == "claim" else 80
+        return {**request, "status": "claimed", "state": {"value": 1}, "revision": 0, "lease_epoch": 1,
+                "decision_time": (OPEN + timedelta(milliseconds=claim_delay)).isoformat(),
+                "evaluation_id": "session:s:2026-12-17:0"}
+
+    def decide(_):
+        elapsed[0] += 0.05
+        return {"proposal": {"target_kind": "single_instrument", "payload": {}}, "next_state": {"value": 99}}
+
+    monkeypatch.setattr(cadence, "readiness", warmup)
+    ctx.client.begin_decision = Mock(side_effect=begin)
+    callback = Mock(side_effect=decide)
+    result = cadence.dispatch(callback, data=payload, now=OPEN)
+    if delay == "warmup":
+        assert result == {"status": "skipped", "reason": "stale_input"}
+        ctx.client.begin_decision.assert_not_called()
+        ctx.client.commit_decision.assert_not_called()
+    else:
+        assert result["status"] == "noop"
+        commit = ctx.client.commit_decision.call_args.args[0]
+        assert commit["proposal"] is None
+        assert commit["next_state"] == {"value": 1}
+    assert callback.call_count == int(delay == "callback")
 
 
 def clock_context(ctx, *, seconds=12, slot=-1):
@@ -287,3 +359,25 @@ def test_calendar_clock_evaluates_only_intended_session_and_fails_closed(ctx):
     ctx.progress.return_value = {"recorded": False}
     with pytest.raises(RuntimeError, match="progress"):
         list(bind(ctx, "session").run_clock(None, **controls))
+
+
+@pytest.mark.parametrize(("code", "safe"), [
+    ("DECISION_PERIOD_ALREADY_COMPLETED", True),
+    ("DECISION_PREDECESSOR_COMPLETED", True),
+    ("DECISION_PERIOD_ALREADY_CLAIMED", False),
+])
+def test_clock_skips_completed_period_but_preserves_pending_fence(ctx, code, safe):
+    controls = clock_context(ctx)
+    ctx.client.begin_decision = Mock(side_effect=KiteAlgoWorkerError(
+        "period fixture", status_code=409, response_body={"detail": {"rejection_reason": code}}))
+    callback = Mock()
+    cadence = bind(ctx, "weekly")
+    drive = cadence.run_clock(callback, intended_day=DAY.isoformat(), **controls)
+    if safe:
+        assert list(drive) == [{"status": "skipped", "reason": "decision_already_completed", "missed_slots": 0}]
+    else:
+        with pytest.raises(KiteAlgoWorkerError) as refused:
+            list(drive)
+        assert refused.value.rejection_reason == code
+    callback.assert_not_called()
+    ctx.client.commit_decision.assert_not_called()

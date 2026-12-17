@@ -11,6 +11,8 @@ from datetime import date, datetime, timedelta, timezone
 from types import MappingProxyType
 from typing import Any, Mapping
 
+from .exceptions import KiteAlgoWorkerError
+
 IST = timezone(timedelta(hours=5, minutes=30))
 PERIODIC = {"daily", "weekly", "monthly"}
 EVENTS = {"price", "indicator", "screener", "fill", "position"}
@@ -101,6 +103,8 @@ class Lookback:
 
     def _slots(self, client, now, cache):
         """Expected starts, including the shortened last interval of a session."""
+        from .exceptions import CalendarRangeUncoveredError
+
         today = now.astimezone(IST).date()
         daily = self.interval == "day"
         minutes = 1440 if daily else int(self.interval[:-6] or 1)
@@ -130,8 +134,20 @@ class Lookback:
         def days(start, end):
             key = (source, start, end)
             if key not in cache:
-                calendar = client.get_market_calendar(start.isoformat(), end.isoformat(),
-                                                      exchange=source[0], segment=source[1])
+                try:
+                    calendar = client.get_market_calendar(start.isoformat(), end.isoformat(),
+                                                          exchange=source[0], segment=source[1])
+                except CalendarRangeUncoveredError:
+                    # A requested lookback may fit even if an older part of
+                    # this calendar page was never imported. Search recent
+                    # dates first and never skip an uncovered needed date.
+                    if start == end:
+                        raise
+                    middle = start + timedelta(days=(end - start).days // 2)
+                    days(middle + timedelta(days=1), end)
+                    if len(slots) < self.count:
+                        days(start, middle)
+                    return
                 rows = calendar["sessions"]
                 if (calendar["exchange"], calendar["segment"]) != source or len(rows) != (end - start).days + 1:
                     raise ValueError("calendar coverage")
@@ -155,7 +171,14 @@ class Lookback:
         days(today, today)
         if len(slots) < self.count:
             sessions = self.count if daily else math.ceil(self.count * minutes / 375)
-            days(today - timedelta(days=sessions * 2 + 7), today - timedelta(days=1))
+            earliest = today - timedelta(days=sessions * 2 + 7)
+            end = today - timedelta(days=1)
+            while end >= earliest and len(slots) < self.count:
+                # Page toward the past. Small pages cover typical warmups
+                # without pulling dates outside the imported calendar.
+                start = max(earliest, end - timedelta(days=min(29, sessions - 1)))
+                days(start, end)
+                end = start - timedelta(days=1)
         return dict(sorted(slots.items())[-self.count:])
 
     def read(self, ctx, now, *, cache=None):
@@ -383,8 +406,38 @@ class Cadence:
         key = window["period_key"] if spec.kind in PERIODIC else f"{spec.kind}:{day}:{slot}"
         return key, data, watermark
 
+    def _decision_fresh(self, payload, watermark, now):
+        """Recheck the selected observation without advancing a sampled stream."""
+        spec, window = self.trigger, self.preview
+        first, cutoff = instant(window["first_at"]), instant(window["cutoff"])
+        if not first <= now < cutoff:
+            return False
+        if self.ctx.session:
+            if not self.ctx.session.market_open(now=now):
+                return False
+            binding = getattr(self.ctx, "occurrence", None) or {}
+            if ((binding.get("due_at") and now < instant(binding["due_at"]))
+                    or (binding.get("stop_at") and now >= instant(binding["stop_at"]))):
+                return False
+        if spec.kind == "event":
+            return self._fresh(payload["occurred_at"], now)
+        if spec.kind.endswith("_tick") or spec.source == "latest_quote":
+            if not self._fresh(payload["received_at"], now) or (
+                payload.get("exchange_timestamp") and not self._fresh(payload["exchange_timestamp"], now)
+            ):
+                return False
+            if spec.kind.endswith("_tick"):
+                return True
+        elif spec.source == "closed_bar" and not self._fresh(payload["closed_at"], now):
+            return False
+        boundary = first + timedelta(seconds=watermark["slot"] * (spec.step_seconds or 0))
+        if spec.step_seconds and now >= boundary + timedelta(seconds=spec.step_seconds):
+            return False
+        return spec.missed == "latest" or self._fresh(boundary, now)
+
     def dispatch(self, callback, *, data=None, now=None):
         """Evaluate one input. Return a ledger outcome or a skipped/warming reason."""
+        started = time.monotonic()
         now = instant(now or datetime.now(timezone.utc))
         candidate = self._occurrence(dict(data or {}), now)
         if candidate is None:
@@ -396,13 +449,40 @@ class Cadence:
             # History becoming ready later cannot resurrect a missed crossover.
             self._remember(key, watermark)
             return {"status": "warming", "series": self.progress}
-        snapshot = {"input": payload, "series": self.progress, "session": self.preview}
         capture = getattr(self.ctx, "_practice_capture", None)
+
+        def fresh(claim=None):
+            current = time.monotonic()
+            checked_at = now + timedelta(seconds=current - started)
+            if claim is not None:
+                claimed_at, received_at = claim
+                checked_at = max(checked_at, claimed_at + timedelta(seconds=current - received_at))
+            return self._decision_fresh(payload, watermark, checked_at)
+
+        if not fresh():
+            self._remember(key, watermark)
+            if capture is not None:
+                capture.block("stale_decision_input")
+            return {"status": "skipped", "reason": "stale_input"}
+        snapshot = {"input": payload, "series": self.progress, "session": self.preview}
         observed = None
 
         def compute(inputs):
             nonlocal observed
-            result = callback(_readonly(inputs))
+            claim = instant(inputs["decision_time"]), time.monotonic()
+            expired = not fresh(claim)
+            if not expired:
+                result = callback(_readonly(inputs))
+                expired = not fresh(claim)
+            if expired:
+                if capture is not None:
+                    capture.block("stale_decision_input")
+                if self.ctx.session:
+                    # Commit the already claimed occurrence as a no-op. A
+                    # delayed callback must neither submit nor carry state to
+                    # the next occurrence.
+                    return {"proposal": None, "next_state": _plain(inputs["state"])}
+                return {"status": "skipped", "reason": "stale_input"}
             if self.trigger.event_kind in {"fill", "position"} and result.get("proposal") is not None:
                 raise ValueError("execution feedback cannot propose recursively")
             if capture is not None:
@@ -411,7 +491,17 @@ class Cadence:
 
         if self.ctx.session:
             from .decisions import decide
-            result = decide(self.ctx, trigger_key=key, snapshot=snapshot, watermark=watermark, callback=compute)
+            try:
+                result = decide(self.ctx, trigger_key=key, snapshot=snapshot, watermark=watermark, callback=compute)
+            except KiteAlgoWorkerError as exc:
+                completed = exc.rejection_reason == "DECISION_PREDECESSOR_COMPLETED" or (
+                    self.trigger.kind in {"weekly", "monthly"}
+                    and exc.rejection_reason == "DECISION_PERIOD_ALREADY_COMPLETED"
+                )
+                if exc.status_code != 409 or not completed:
+                    raise
+                self._remember(key, watermark)
+                return {"status": "skipped", "reason": "decision_already_completed"}
             if capture is not None:
                 capture.safely(capture.session_decision, (self, observed, result))
         else:
@@ -547,9 +637,10 @@ class Cadence:
                 return {"next_state": _plain(inputs["state"]), "proposal": None}
 
             outcome = self.dispatch(guarded, data=data, now=now)
-            if capture is not None and (missed or expired or outcome["status"] not in {"noop", "delivered"}):
+            completed = outcome.get("reason") == "decision_already_completed"
+            if capture is not None and (missed or expired or outcome["status"] not in {"noop", "delivered"} and not completed):
                 capture.block("clock_coverage_gap")
-            yield {**outcome, "missed_slots": missed + int(expired or outcome["status"] == "skipped")}
+            yield {**outcome, "missed_slots": missed + int(expired or outcome["status"] == "skipped" and not completed)}
 
     def stream(self, callback, *, mode="quote"):
         """Resume an ordered session from committed cursors. Any stream loss requires rebuilding."""
