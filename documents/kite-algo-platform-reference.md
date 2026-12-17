@@ -138,7 +138,8 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     authenticate services. See the [access inventory](operations/autonomy-access.md) before rollout.
   - With `MARKET_RUNTIME_REQUIRE_AUTH=1`, the Python service signs requests and Go verifies the account-bound
     signature, owner namespace for subscriptions, body, timestamp and nonce in memory and Redis. Health probes
-    stay unsigned. Default is off. Standalone alerts still need a trusted subscription path before rollout
+    stay unsigned. Default is off. Finance-app registers signed standalone alert subscriptions from the
+    active catalog bindings. The standalone worker consumes Redis without a signing key
     (`backend/broker_api/core/market_runtime_auth.py`, `market-runtime/internal/service/http_auth.go`).
 - **Finance-app tick fan-out: EXISTS.** `MarketDataRuntime` decodes each Redis tick once, updates its normalized
   cache, and exposes `subscribe_ticks()` for in-process consumers; candle aggregation, paper
@@ -1525,3 +1526,5 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
 - `backend/strategies/execution_snapshot.py` gives pending backup records priority over ordinary finished history on owner reads. Overflow reports unknown coverage. The API requires matching account and environment evidence. This option does not change admission.
 
 - `frontend-next/features/strategies/components/hosted-setup-guide.tsx` reports inventory age for the default execution mode. It checks a 60-second limit on the existing 30-second UI clock, responds to connectivity loss and reuses the owner read on refresh. A record of retired protection is historical.
+
+- When `ALERTS_EMBEDDED=false` and `MARKET_RUNTIME_REQUIRE_AUTH=1`, `backend/app/bootstrap.py` starts the trusted refresh in `backend/workflows/worker_entry.py`. It renews `finance-app-alerts:standalone:` owners from active catalog bindings. An incomplete read cannot renew a cached lease. Monitor subscription refresh and worker activity separately. [Rollout checks](operations/autonomy-access.md) remain required.

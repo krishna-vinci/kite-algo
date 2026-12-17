@@ -41,6 +41,7 @@ import asyncio
 import inspect
 import json
 import logging
+import math
 import os
 import signal
 import sys
@@ -136,7 +137,8 @@ def resolve_catalog_instrument_tokens(
     session_factory: Callable[[], Any],
     *,
     fallback_tokens: Optional[Dict[str, int]] = None,
-) -> Dict[str, int]:
+    canonical_only: bool = False,
+) -> tuple[Dict[str, int], Dict[str, str]]:
     """Resolve active alert symbols through the shared catalog.
 
     Rejection classes (C2):
@@ -161,13 +163,14 @@ def resolve_catalog_instrument_tokens(
         CatalogUnavailableError,
         InstrumentCatalog,
         InstrumentNotFoundError,
+        MissingExchangeError,
     )
 
     fallback_tokens = {
         str(key).strip().upper(): int(token)
         for key, token in (fallback_tokens or {}).items()
     }
-    policy = os.environ.get("ALERTS_INSTRUMENT_TOKEN_FALLBACK", "").strip().lower()
+    policy = "" if canonical_only else os.environ.get("ALERTS_INSTRUMENT_TOKEN_FALLBACK", "").strip().lower()
     catalog = InstrumentCatalog(db=session_factory)
     resolved: Dict[str, int] = {}
     rejected: Dict[str, str] = {}
@@ -185,6 +188,8 @@ def resolve_catalog_instrument_tokens(
     def _fallback_allowed() -> bool:
         return policy == "always"
 
+    if instrument_keys and canonical_only and not _initialized():
+        raise CatalogUnavailableError("No published catalog for active standalone alerts")
     for instrument_key in sorted({str(key).strip().upper() for key in instrument_keys if str(key).strip()}):
         try:
             descriptor = catalog.resolve_public_key(instrument_key)
@@ -205,7 +210,15 @@ def resolve_catalog_instrument_tokens(
             )
             rejected[instrument_key] = "ambiguous"
             continue
+        except MissingExchangeError:
+            if not canonical_only:
+                raise
+            rejected[instrument_key] = "missing_exchange"
+            continue
         except InstrumentNotFoundError:
+            if canonical_only:
+                rejected[instrument_key] = "not_found"
+                continue
             lifecycle = None
             try:
                 lifecycle = catalog.lifecycle_for_public_key(instrument_key)
@@ -272,6 +285,90 @@ def resolve_catalog_instrument_tokens(
             continue
         resolved[instrument_key] = descriptor.broker_token
     return resolved, rejected
+
+
+def _active_instrument_keys(workflow_repo: Any) -> set[str]:
+    return {
+        str(sub.instrument_key).strip().upper()
+        for sub in workflow_repo.list_active_subscriptions()
+        if str(sub.instrument_key).strip()
+    }
+
+
+def _standalone_refresh_interval_s() -> float:
+    from backend.workflows.runtime import MARKET_RUNTIME_OWNER_LEASE_TTL_S
+
+    try:
+        ttl = float(os.environ.get("MARKET_RUNTIME_OWNER_LEASE_TTL_SEC", MARKET_RUNTIME_OWNER_LEASE_TTL_S))
+    except ValueError:
+        ttl = MARKET_RUNTIME_OWNER_LEASE_TTL_S
+    if not math.isfinite(ttl) or ttl <= 0:
+        ttl = MARKET_RUNTIME_OWNER_LEASE_TTL_S
+    return min(10.0, ttl / 3.0)
+
+
+async def run_standalone_market_subscriptions(
+    session_factory: Any,
+    stop: asyncio.Event,
+    *,
+    interval_s: Optional[float] = None,
+    report: Optional[Callable[[str, str], Any]] = None,
+) -> None:
+    """Trusted finance-app bridge for a standalone worker with no signing key."""
+    from backend.broker_api.orders.market_runtime_client import get_market_runtime_client
+    from backend.workflows.repository import SqlAlchemyWorkflowRepository
+
+    if os.environ.get("MARKET_RUNTIME_REQUIRE_AUTH") != "1":
+        raise RuntimeError("Standalone subscription delegation requires signed market-runtime calls")
+    interval_s = _standalone_refresh_interval_s() if interval_s is None else interval_s
+    repo = SqlAlchemyWorkflowRepository(session_factory)
+    owner_id = f"finance-app-alerts:standalone:{uuid.uuid4()}"
+    client = None
+    owner_may_exist = False
+
+    def load():
+        return resolve_catalog_instrument_tokens(
+            _active_instrument_keys(repo), session_factory, canonical_only=True,
+        )
+
+    def status(state: str, detail: str) -> None:
+        if report is not None:
+            report(state, detail)
+
+    try:
+        while not stop.is_set():
+            try:
+                tokens, rejected = await asyncio.to_thread(load)
+                if stop.is_set():
+                    break
+                if tokens:
+                    client = await get_market_runtime_client()
+                    # A failed reply can still leave an owner on the remote.
+                    owner_may_exist = True
+                    await client.set_owner_subscriptions(owner_id, {int(token): "full" for token in tokens.values()})
+                elif owner_may_exist:
+                    await client.delete_owner(owner_id)
+                    owner_may_exist = False
+                if rejected:
+                    status("degraded", f"{len(rejected)} active alert binding(s) unavailable in the catalog")
+                else:
+                    status("healthy", f"{len(tokens)} standalone alert binding(s) synchronized")
+            except Exception as exc:
+                # Keep the remote lease until it expires. An unavailable
+                # database does not prove either an empty or a fresh snapshot.
+                logger.warning("Standalone alert subscription refresh failed (%s)", type(exc).__name__)
+                status("degraded", "Standalone alert subscription refresh failed")
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=interval_s)
+            except asyncio.TimeoutError:
+                pass
+    finally:
+        if owner_may_exist and client is not None:
+            try:
+                await client.delete_owner(owner_id)
+            except Exception as exc:
+                logger.warning("Standalone alert subscription cleanup failed (%s)", type(exc).__name__)
+        status("stopped", "Standalone alert subscription refresh stopped")
 
 
 def delivery_enabled() -> bool:
@@ -871,6 +968,9 @@ async def build_alerts_components(
     activity_tracker: Any = None,
 ) -> AlertsComponents:
     """Assemble alerts runtime components without process-level side effects."""
+    delegated_subscriptions = not embedded and os.environ.get("MARKET_RUNTIME_REQUIRE_AUTH") == "1"
+    if delegated_subscriptions and os.environ.get("MARKET_RUNTIME_AUTH_SECRET"):
+        raise RuntimeError("Standalone alerts must not receive the market-runtime signing key")
     owns_engine = engine is None
     database_url = resolve_database_url() if owns_engine else None
     redis_url = os.environ.get("REDIS_URL")
@@ -910,21 +1010,20 @@ async def build_alerts_components(
         session_factory = sessionmaker(bind=engine, expire_on_commit=False)
     workflow_repo = SqlAlchemyWorkflowRepository(session_factory)
     notification_repo = SqlAlchemyNotificationRepository(session_factory)
-    configured_tokens = build_instrument_tokens()
+    resolver_options = (
+        {"canonical_only": True} if delegated_subscriptions
+        else {"fallback_tokens": build_instrument_tokens()}
+    )
     # C1: the registry is the ONLY mutable binding state. It starts from the
     # accepted catalog resolutions (env map only per the C2 fallback policy),
     # never from a pre-seeded environment dump, so a stale environment token
     # cannot silently bind an instrument the catalog rejects.
     bindings = InstrumentBindingRegistry()
-    active_keys = {
-        str(sub.instrument_key).strip().upper()
-        for sub in workflow_repo.list_active_subscriptions()
-        if str(sub.instrument_key).strip()
-    }
+    active_keys = _active_instrument_keys(workflow_repo)
     resolved_tokens, rejected_tokens = resolve_catalog_instrument_tokens(
         active_keys,
         session_factory,
-        fallback_tokens=configured_tokens,
+        **resolver_options,
     )
     bindings.apply(resolved_tokens, set(rejected_tokens))
     for reason_key, reason in sorted(rejected_tokens.items()):
@@ -932,10 +1031,13 @@ async def build_alerts_components(
             "instrument %s rejected by catalog (%s); its rules stay silent",
             reason_key, reason,
         )
-    if extra_tokens:
+    if extra_tokens and not delegated_subscriptions:
         bindings.apply(extra_tokens, set())
     instrument_tokens = bindings.snapshot()
-    warn_if_no_instruments(instrument_tokens)
+    if delegated_subscriptions:
+        logger.info("finance-app manages standalone alert subscriptions through the canonical catalog")
+    else:
+        warn_if_no_instruments(instrument_tokens)
 
     def channel_resolver(owner_id: str, names):
         """Channel-name -> channel-id mapping; missing names stay absent."""
@@ -963,6 +1065,8 @@ async def build_alerts_components(
 
     async def sync_market_runtime_snapshot(_change: Any = None) -> None:
         """Best-effort (re)registration of the CURRENT binding snapshot."""
+        if delegated_subscriptions:
+            return
         if embedded_runtime is not None and hasattr(
             embedded_runtime, "set_owner_subscriptions"
         ):
@@ -1040,22 +1144,18 @@ async def build_alerts_components(
 
     renewal = None
     try:
-        if embedded_runtime is not None:
-            raise RuntimeError("finance-app runtime renews its registered owners")
-        from backend.broker_api.orders.market_runtime_client import (
-            get_market_runtime_client,
-        )
-
-        market_client = await get_market_runtime_client()
-        renewal = build_renewal(market_client, runtime_owner_id, bindings)
-    except Exception:
-        if embedded_runtime is not None:
-            pass
-        else:
-            logger.warning(
-                "market-runtime renewal client unavailable; ownership "
-                "renewal disabled", exc_info=True,
+        if embedded_runtime is None and not delegated_subscriptions:
+            from backend.broker_api.orders.market_runtime_client import (
+                get_market_runtime_client,
             )
+
+            market_client = await get_market_runtime_client()
+            renewal = build_renewal(market_client, runtime_owner_id, bindings)
+    except Exception:
+        logger.warning(
+            "market-runtime renewal client unavailable; ownership "
+            "renewal disabled", exc_info=True,
+        )
 
     health_sink = None
     if embedded:
@@ -1094,7 +1194,7 @@ async def build_alerts_components(
         instrument_resolver=lambda keys: resolve_catalog_instrument_tokens(
             keys,
             session_factory,
-            fallback_tokens=configured_tokens,
+            **resolver_options,
         ),
         fundamentals_loader=FundamentalsLoader(session_factory),
         fundamentals_stale_hours=float(
@@ -1213,6 +1313,8 @@ async def build_alerts_components(
         logger.warning("ALERTS_DELIVERY_ENABLED is off: pending deliveries will NOT be sent")
 
     async def release_runtime_owner() -> None:
+        if delegated_subscriptions:
+            return
         if embedded_runtime is not None and hasattr(embedded_runtime, "delete_owner"):
             try:
                 await embedded_runtime.delete_owner(runtime_owner_id)

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -1493,6 +1494,139 @@ def test_embedded_assembly_processes_runtime_tick_end_to_end(
     assert entry.task_failures(results) == []
     assert runtime.subscription_name == "alerts_workflows"
     assert len(_events(session_factory)) == 1
+
+
+def test_standalone_signed_subscription_refresh_tracks_canonical_active_bindings(
+    monkeypatch, session_factory, notif_repo, channel_id
+):
+    import backend.broker_api.instruments.catalog as instruments
+    import backend.workflows.worker_entry as entry
+    from backend.workflows.repository import AlertSubscription
+
+    repo = SqlAlchemyWorkflowRepository(session_factory)
+    service = _service(session_factory, repo, notif_repo)
+    _workflow, revision = _activate(repo, _fixture_document())
+    service.ensure_subscriptions(revision)
+    monkeypatch.setenv("MARKET_RUNTIME_REQUIRE_AUTH", "1")
+    monkeypatch.setenv("ALERTS_INSTRUMENT_TOKENS", '{"NSE:RELIANCE":77}')
+    monkeypatch.setenv("ALERTS_INSTRUMENT_TOKEN_FALLBACK", "always")
+    monkeypatch.setenv("MARKET_RUNTIME_OWNER_LEASE_TTL_SEC", "6")
+    assert entry._standalone_refresh_interval_s() == 2
+
+    catalog = {"status": "published", "token": 738561, "unavailable": False}
+    calls = []
+
+    class Catalog:
+        def __init__(self, *, db):
+            assert db is session_factory
+
+        def health(self):
+            if catalog["unavailable"]:
+                raise instruments.CatalogUnavailableError("fixture catalog connection unavailable")
+            return {"status": catalog["status"]}
+
+        def resolve_public_key(self, key):
+            assert key == "NSE:RELIANCE"
+            return SimpleNamespace(lifecycle_status="active", broker_token=catalog["token"])
+
+    class Runtime:
+        async def set_owner_subscriptions(self, owner, tokens):
+            calls.append(("set", owner, tokens))
+
+        async def delete_owner(self, owner):
+            calls.append(("delete", owner, None))
+
+    async def client():
+        return Runtime()
+
+    monkeypatch.setattr(instruments, "InstrumentCatalog", Catalog)
+    monkeypatch.setitem(sys.modules, "backend.broker_api.orders.market_runtime_client",
+                        SimpleNamespace(get_market_runtime_client=client))
+
+    async def scenario():
+        stop = asyncio.Event()
+        states = []
+
+        def report(state, detail):
+            states.append(state)
+            if len(states) == 1:
+                catalog["status"] = "uninitialized"
+            elif len(states) == 2:
+                assert state == "degraded"
+                assert len(calls) == 1
+                catalog.update(status="published", unavailable=True)
+            elif len(states) == 3:
+                assert state == "degraded"
+                assert len(calls) == 1
+                catalog.update(unavailable=False, token=738562)
+            elif len(states) == 4:
+                sub = repo.list_active_subscriptions()[0]
+                with session_factory.begin() as db:
+                    db.get(AlertSubscription, sub.id).state = "paused"
+            elif len(states) == 5:
+                stop.set()
+
+        await asyncio.wait_for(entry.run_standalone_market_subscriptions(
+            session_factory, stop, interval_s=0.01, report=report,
+        ), timeout=2)
+        return states
+
+    assert asyncio.run(scenario()) == ["healthy", "degraded", "degraded", "healthy", "healthy", "stopped"]
+    assert len({owner for _, owner, _ in calls}) == 1
+    assert calls[0][1].startswith("finance-app-alerts:standalone:")
+    assert [(action, tokens) for action, _, tokens in calls] == [
+        ("set", {738561: "full"}), ("set", {738562: "full"}), ("delete", None),
+    ]
+
+
+def test_signed_standalone_worker_uses_canonical_bindings_without_contacting_runtime(
+    monkeypatch, session_factory, notif_repo, channel_id
+):
+    import redis.asyncio as aioredis
+    import backend.workflows.worker_entry as entry
+
+    repo = SqlAlchemyWorkflowRepository(session_factory)
+    service = _service(session_factory, repo, notif_repo)
+    _workflow, revision = _activate(repo, _fixture_document())
+    service.ensure_subscriptions(revision)
+    requests = []
+
+    async def client():
+        requests.append("runtime")
+        raise AssertionError("standalone requested the privileged Go client")
+
+    def catalog(keys, factory, **options):
+        assert keys == {"NSE:RELIANCE"}
+        assert factory is session_factory
+        assert options == {"canonical_only": True}
+        return {"NSE:RELIANCE": 738561}, {}
+
+    monkeypatch.setenv("MARKET_RUNTIME_REQUIRE_AUTH", "1")
+    monkeypatch.setenv("MARKET_RUNTIME_AUTH_SECRET", "")
+    monkeypatch.setenv("MARKET_RUNTIME_AUTH_ACCOUNT", "")
+    monkeypatch.setenv("REDIS_URL", "redis://standalone-fixture")
+    monkeypatch.setenv("ALERTS_DELIVERY_ENABLED", "false")
+    monkeypatch.setattr(aioredis, "from_url", lambda *args, **kwargs: _LockRedis())
+    monkeypatch.setattr(entry, "resolve_catalog_instrument_tokens", catalog)
+    monkeypatch.setitem(sys.modules, "backend.broker_api.orders.market_runtime_client",
+                        SimpleNamespace(get_market_runtime_client=client))
+
+    async def scenario():
+        components = await entry.build_alerts_components(
+            engine=session_factory.kw["bind"], session_factory=session_factory,
+            extra_tokens={"NSE:OTHER": 999}, embedded=False,
+        )
+        assert components.worker.instrument_tokens == {"NSE:RELIANCE": 738561}
+        assert components.worker.renewal is None
+        await components.start_owner()
+        await components.worker._bindings_changed(None)
+        await components.release_owner()
+        monkeypatch.setenv("MARKET_RUNTIME_AUTH_SECRET", "fixture-accidental-key")
+        with pytest.raises(RuntimeError, match="must not receive"):
+            await entry.build_alerts_components(engine=session_factory.kw["bind"], session_factory=session_factory)
+
+    asyncio.run(scenario())
+    assert requests == []
 
 
 def test_alerts_engine_owner_lock_rejects_second_instance():

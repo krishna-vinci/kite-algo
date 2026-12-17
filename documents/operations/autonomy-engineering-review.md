@@ -545,3 +545,34 @@ Commands ran in `frontend-next/`.
 ### Boundaries
 
 The owner route uses the hosted strategy's default execution mode and strategy account scope. The displayed age is the age of the inventory response. The freshness cutoff is 60 seconds, evaluated on the existing 30-second page clock. The guide responds immediately to an offline event or a paused request. It adds no periodic fetches or broker requests. Live and deployed verification remain pending.
+
+## A · Keep signed standalone alert subscriptions in finance-app
+
+### Changed files
+
+- `backend/workflows/worker_entry.py` adds a trusted refresh for the signed standalone profile. It loads active workflow subscriptions and resolves them against the published catalog without compatibility token overrides. It replaces a namespaced owner lease, retires a verified empty snapshot, and skips registration on an unavailable database or unpublished catalog for active rows. It uses the shorter of ten seconds or one-third of the owner lease. The signed standalone worker constructs no privileged market-runtime HTTP client and rejects an accidentally inherited signing secret.
+- `backend/app/bootstrap.py` starts and stops the trusted refresh alongside existing components only when finance-app is configured with signed runtime and alerts evaluation is standalone.
+- `compose.worker.yml` passes the signing mode and overrides the signing account and key with empty strings in the worker only.
+- `tests/workflows/test_recovery.py` exercises canonical active data, token remapping, uninitialized and unavailable catalog handling, pause/removal, short lease cadence and worker startup with empty credentials.
+- `documents/operations/autonomy-access.md` updates the rollout steps and evidence boundary.
+
+### Verification
+
+```sh
+PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated .venv/bin/python -m pytest tests/workflows/test_recovery.py -q -x --tb=short
+PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated .venv/bin/python -m pytest tests/broker_api/test_market_runtime_client.py -q -x --tb=short
+PYTHON_DOTENV_DISABLED=1 DB_HOST=127.0.0.1 DB_PORT=15433 DB_NAME=kite_a3_uncreated DB_USER=postgres DB_PASSWORD=testonly .venv/bin/python -m pytest tests/app/test_startup_imports.py -q -x --tb=short
+git diff --check -- backend/workflows/worker_entry.py backend/app/bootstrap.py compose.worker.yml tests/workflows/test_recovery.py documents/operations/autonomy-access.md
+```
+
+31 workflow, 15 market-runtime client and one startup import tests passed. The existing SQLAlchemy import warnings remain. The first focused attempt used a SQLite application URL and hit an absent async SQLite driver. The final command pins a disposable-loopback-only application URL. Workflow fixtures use their own isolated SQLite DB and fake subscription client.
+
+A static YAML parse asserted the worker credentials are explicitly empty and the signing mode carries `${MARKET_RUNTIME_REQUIRE_AUTH:-0}`. No Compose runtime, containers, deployed Redis, external signals, production DB, credentials or broker were contacted.
+
+The worker health check continues using its own Redis/evaluation task snapshot. With the mode enabled and worker credentials empty, the startup test exercises assembly, registration, binding change and release without constructing a Go HTTP client.
+
+### Runbook and platform reference note
+
+With `ALERTS_EMBEDDED=false` and signed runtime enabled, finance-app renews `finance-app-alerts:standalone:...` owners from canonical active alert bindings. The standalone worker consumes Redis and does not own Go subscription writes. Include `finance-app-alerts` in Go's permitted owner namespaces, align lease TTL and propagate the mode flag on both sides. Use only trusted process settings for signing secrets. The new subscription refresh status is visible independently of evaluation health.
+
+Deploy and verify signed end-to-end subscription activation, token remapping, pause and recovery during an approved staging window. A failed refresh does not renew cached bindings. A crashed prior owner may still contribute its last subscriptions until its lease expires.

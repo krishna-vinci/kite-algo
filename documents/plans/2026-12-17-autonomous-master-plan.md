@@ -847,3 +847,5 @@ New work starts at `feccdc4`. [Verification and findings](../operations/autonomy
 - **B · Keep unresolved backups visible when option history is truncated.** An independent review found unresolved backups could disappear behind 50 historical rows. Owner reports prioritize active work and pending backups, signal truncation, and refuse contradictory account evidence. Execution and admission retain their original limits. Fifty-one tests and one database regression passed.
 
 - **E · Display the scope and age of backup inventory.** Setup labels the environment, offers a refresh and withholds current coverage when offline, paused or stale. Advanced distinguishes closed historical triggers. Twenty-eight UI tests and type checking passed. Two existing lint warnings remain.
+
+- **A · Keep signed standalone alert subscriptions in finance-app.** Finance-app refreshes only canonical active bindings in signed standalone mode. The optional worker overlay clears signing credentials. Forty-seven targeted checks and a static YAML check passed. The overlay was edited as text only. No containers were touched.

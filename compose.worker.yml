@@ -30,6 +30,10 @@ services:
       MARKET_RUNTIME_ENABLED: "true"
       MARKET_RUNTIME_URL: http://market-runtime:8780
       MARKET_RUNTIME_HTTP_URL: http://market-runtime:8780
+      # Pass the signing mode only. Finance-app owns authenticated Go calls.
+      MARKET_RUNTIME_REQUIRE_AUTH: ${MARKET_RUNTIME_REQUIRE_AUTH:-0}
+      MARKET_RUNTIME_AUTH_ACCOUNT: ""
+      MARKET_RUNTIME_AUTH_SECRET: ""
       ALERTS_INSTRUMENT_TOKENS: ${ALERTS_INSTRUMENT_TOKENS:-{}}
       ALERTS_EMBEDDED: "false"
       # Written to a shared volume so the API container (finance-app) can read

@@ -728,9 +728,21 @@ async def _app_lifespan(app: FastAPI, writer_changed: asyncio.Event, token_recov
                 logging.error("Embedded alerts startup failed: %s", exc, exc_info=True)
                 set_component_status("alerts", "degraded", detail=str(exc))
         else:
-            set_component_status(
-                "alerts", "disabled", detail="ALERTS_EMBEDDED is false"
-            )
+            set_component_status("alerts", "disabled", detail="ALERTS_EMBEDDED is false")
+            if os.environ.get("MARKET_RUNTIME_REQUIRE_AUTH") == "1":
+                from backend.workflows.worker_entry import run_standalone_market_subscriptions
+
+                alerts_stop = asyncio.Event()
+                alerts_task = asyncio.create_task(
+                    run_standalone_market_subscriptions(
+                        SessionLocal,
+                        alerts_stop,
+                        report=lambda state, detail: set_component_status(
+                            "alerts_subscription_sync", state, detail=detail,
+                        ),
+                    ),
+                    name="standalone-alert-subscriptions",
+                )
 
         def _pause_alert_screeners(seconds: float) -> None:
             scheduler = getattr(alerts_components, "screener_scheduler", None)
@@ -1040,7 +1052,7 @@ async def _app_lifespan(app: FastAPI, writer_changed: asyncio.Event, token_recov
         try:
             await asyncio.wait_for(asyncio.shield(alerts_task), timeout=10.0)
         except asyncio.TimeoutError:
-            logging.warning("Embedded alerts shutdown exceeded 10 seconds; waiting for components to drain")
+            logging.warning("Alerts runtime shutdown exceeded 10 seconds; waiting for components to drain")
             await alerts_task
     try:
         if 'stats_sampler_task' in locals() and stats_sampler_task:
