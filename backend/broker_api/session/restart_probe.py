@@ -32,7 +32,7 @@ def _session(db):
     # Match the Go reader's system row version. Never publish the credential or a digest.
     return db.execute(text("""
         SELECT broker_user_id, access_token, xmin::text FROM public.kite_sessions
-        WHERE session_id='system'
+        WHERE session_id='system' FOR SHARE
     """)).one_or_none()
 
 
@@ -74,7 +74,7 @@ def _bounded_refresh(account):
         _transport.release()
 
 
-def _stream_ready(status, version, now):
+def _stream_ttl(status, version, now):
     if not status or not version or status.get("session_version") != version:
         return False
     if (status.get("system_session_id") != "system" or status.get("status") != "healthy"
@@ -83,11 +83,19 @@ def _stream_ready(status, version, now):
     updated, tick = (datetime.fromisoformat(status[key]) for key in ("updated_at", "last_tick_at"))
     if not (0 <= (now - updated).total_seconds() <= 10 and 0 <= (now - tick).total_seconds() <= 15):
         return False
-    return all(
-        shard.get("connected") is True and shard.get("status") == "connected"
-        and datetime.fromisoformat(shard["last_connect_at"]) <= tick
-        for shard in status["shards"]
-    )
+    ages = []
+    for shard in status["shards"]:
+        if shard.get("connected") is not True or shard.get("status") != "connected":
+            return 0
+        if shard["tokens"] == 0:
+            continue
+        if not shard.get("feed_epoch") or shard["sequence"] < 1 or not shard.get("last_published_tick_at"):
+            return 0
+        stamp = datetime.fromisoformat(shard["last_published_tick_at"])
+        if not datetime.fromisoformat(shard["last_connect_at"]) <= stamp <= updated:
+            return 0
+        ages.append((now - stamp).total_seconds())
+    return max(0, 15 - max(ages)) if ages else 0
 
 
 def session_restart_ready(account_scope, *, db):
@@ -117,13 +125,13 @@ async def prepare_session_restart(account_scope):
             version = await asyncio.to_thread(_bounded_refresh, account_scope)
             status = await redis_market_status()
             now = datetime.now(timezone.utc)
-            if not _stream_ready(status, version, now):
+            ttl = _stream_ttl(status, version, now)
+            if not ttl:
                 return False
             with _lock:
                 if epoch != _generation:
                     return False
-                tick_age = (now - datetime.fromisoformat(status["last_tick_at"])).total_seconds()
-                _evidence = (account_scope, version, min(started + 15, monotonic() + 15 - tick_age))
+                _evidence = (account_scope, version, min(started + 15, monotonic() + ttl))
                 return True
     except Exception:
         return False

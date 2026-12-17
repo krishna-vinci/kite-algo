@@ -284,12 +284,17 @@ func (s *Service) ensureShardLocked(shardID int) *KiteShard {
 	if shard := s.shards[shardID]; shard != nil {
 		return shard
 	}
-	shard := NewKiteShard(
+	var shard *KiteShard
+	shard = NewKiteShard(
 		shardID,
 		s.config.KiteAPIKey,
 		s.config.TickerReconnectMaxRetries,
 		nil,
-		s.handleTick,
+		func(tick NormalizedTick) {
+			if s.handleTick(tick) {
+				shard.published(tick)
+			}
+		},
 		s.handleOrderUpdate,
 		s.triggerStatusSignal,
 	)
@@ -297,7 +302,7 @@ func (s *Service) ensureShardLocked(shardID int) *KiteShard {
 	return shard
 }
 
-func (s *Service) handleTick(normalized NormalizedTick) {
+func (s *Service) handleTick(normalized NormalizedTick) bool {
 
 	// Enrich with instrument metadata (best-effort, no allocation on miss).
 	s.instrumentsMu.RLock()
@@ -322,7 +327,9 @@ func (s *Service) handleTick(normalized NormalizedTick) {
 
 	if err := s.publisher.PublishTick(context.Background(), normalized); err != nil {
 		log.Printf("publish tick shard=%d token=%d: %T", normalized.ShardID, normalized.InstrumentToken, err)
+		return false
 	}
+	return true
 }
 
 // seenOrderUpdate reports whether an identical order update already arrived on another

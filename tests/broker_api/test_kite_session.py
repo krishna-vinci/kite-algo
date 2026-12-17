@@ -325,7 +325,8 @@ async def test_live_restart_needs_matching_session_stream_and_unexpired_evidence
     now = datetime.now(timezone.utc).isoformat()
     status = dict(updated_at=now, last_tick_at=now, status="healthy", token_store_available=True,
                   session_version="old", system_session_id="system",
-                  shards=[dict(last_connect_at=now, status="connected", connected=True)])
+                  shards=[dict(last_connect_at=now, status="connected", connected=True, tokens=1,
+                               feed_epoch="a", sequence=1, last_published_tick_at=now)])
     row = ["A", NEW_TOKEN, "new"]
     monkeypatch.setattr(probe, "monotonic", clock)
     monkeypatch.setattr(probe, "redis_market_status", AsyncMock(return_value=status))
@@ -335,6 +336,9 @@ async def test_live_restart_needs_matching_session_stream_and_unexpired_evidence
     monkeypatch.setattr(trading_readiness, "entry_gate_cached", lambda: (True, {}))
     assert not await probe.prepare_session_restart(account)
     status["session_version"] = "new"
+    status["shards"].append(dict(status["shards"][0], feed_epoch="b", sequence=0, last_published_tick_at=None))
+    assert not await probe.prepare_session_restart(account)
+    status["shards"][1].update(sequence=1, last_published_tick_at=now)
     assert await probe.prepare_session_restart(account)
     assert probe.session_restart_ready(account, db=None)
     assert not probe.session_restart_ready("kite:B", db=None)
@@ -364,3 +368,30 @@ def test_restart_refresh_checks_profile_and_held_marks(broker, monkeypatch):
     assert probe._refresh("kite:A") == "62"
     client.profile.return_value = dict(user_id="B")
     assert probe._refresh("kite:A") is None
+
+
+@pytest.mark.asyncio
+async def test_enabled_live_restart_wakes_ingest_without_delivery_holdings(monkeypatch):
+    from types import SimpleNamespace
+
+    from backend.app import background
+    from backend.broker_api.orders import admission
+    from backend.strategies import corporate_actions
+
+    monkeypatch.setenv("ACCOUNT_INGEST_ACCOUNT_SCOPES", "")
+    monkeypatch.setenv("HOSTED_LIVE_SESSION_RESTART", "1")
+    monkeypatch.setenv("HOSTED_LIVE_SESSION_RESTART_STRATEGIES", "one")
+    monkeypatch.setattr(admission, "system_account", lambda _: "kite:A")
+    monkeypatch.setattr(corporate_actions, "watches_holdings", lambda *_: False)
+    from contextlib import nullcontext
+
+    wake = asyncio.Event()
+    wake.set()
+    ingest = AsyncMock(side_effect=[{}, asyncio.CancelledError()])
+    app = SimpleNamespace(state=SimpleNamespace(
+        account_ingest_wakeup=wake, account_truth_store=SimpleNamespace(session_factory=nullcontext),
+        account_truth_service=SimpleNamespace(ingest_accounts=ingest)))
+    monkeypatch.setattr(background, "set_component_status", Mock())
+    monkeypatch.setattr(background, "heartbeat", Mock())
+    await asyncio.wait_for(background._account_ingest_loop(app), timeout=2)
+    assert [call.args for call in ingest.await_args_list] == [(["kite:A"],), (["kite:A"],)]

@@ -138,3 +138,20 @@ func TestReplacedTickerCannotChangeActiveShard(t *testing.T) {
 		t.Fatal("retired connection changed active feed state")
 	}
 }
+
+func TestPublishFromPriorEpochCannotProveReconnect(t *testing.T) {
+	s := NewKiteShard(1, "", 1, nil, nil, nil, nil)
+	s.ticker = &fakeTicker{}
+	s.handleConnect(s.ctx)
+	prior := NormalizedTick{ReceivedAt: time.Now().UTC(), FeedEpoch: s.Snapshot().FeedEpoch}
+	s.handleConnect(s.ctx)
+	s.published(prior)
+	if s.Snapshot().LastPublishedTickAt != nil {
+		t.Fatal("stale epoch counted as fresh")
+	}
+	current := NormalizedTick{ReceivedAt: time.Now().UTC(), FeedEpoch: s.Snapshot().FeedEpoch}
+	s.published(current)
+	if got := s.Snapshot().LastPublishedTickAt; got == nil || !got.Equal(current.ReceivedAt) {
+		t.Fatal("expected current receipt time")
+	}
+}

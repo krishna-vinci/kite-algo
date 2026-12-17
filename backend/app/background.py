@@ -109,7 +109,10 @@ async def _account_ingest_loop(app: FastAPI):
         accounts = [item.strip() for item in raw.split(",") if item.strip()]
         with store.session_factory() as db:
             account = system_account(db)
-        if account and account not in accounts and watches_holdings(store.session_factory, account):
+        restart_enabled = os.getenv("HOSTED_LIVE_SESSION_RESTART") == "1" and any(
+            value.strip() for value in os.getenv("HOSTED_LIVE_SESSION_RESTART_STRATEGIES", "").split(",")
+        )
+        if account and account not in accounts and (restart_enabled or watches_holdings(store.session_factory, account)):
             accounts.append(account)
         return accounts
 

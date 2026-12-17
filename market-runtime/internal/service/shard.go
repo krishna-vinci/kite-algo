@@ -47,8 +47,9 @@ func (defaultTickerFactory) New(apiKey, accessToken string) tickerClient {
 
 // A reconnect starts a new ordering domain, even if no upstream gap is measurable.
 type feedPartition struct {
-	epoch    string
-	sequence atomic.Uint64
+	epoch     string
+	sequence  atomic.Uint64
+	published atomic.Pointer[time.Time]
 }
 
 type KiteShard struct {
@@ -146,20 +147,23 @@ func (s *KiteShard) Snapshot() ShardRuntimeStatus {
 	}
 	var epoch string
 	var sequence uint64
+	var published *time.Time
 	if feed := s.feed.Load(); feed != nil {
 		epoch, sequence = feed.epoch, feed.sequence.Load()
+		published = feed.published.Load()
 	}
 	return ShardRuntimeStatus{
-		FeedEpoch:        epoch,
-		Sequence:         sequence,
-		ShardID:          s.id,
-		Status:           s.status,
-		Tokens:           len(s.desired),
-		Modes:            modes,
-		Connected:        s.connected,
-		LastConnectAt:    s.lastConnectAt,
-		LastDisconnectAt: s.lastDisconnectAt,
-		LastError:        s.lastError,
+		FeedEpoch:           epoch,
+		LastPublishedTickAt: published,
+		Sequence:            sequence,
+		ShardID:             s.id,
+		Status:              s.status,
+		Tokens:              len(s.desired),
+		Modes:               modes,
+		Connected:           s.connected,
+		LastConnectAt:       s.lastConnectAt,
+		LastDisconnectAt:    s.lastDisconnectAt,
+		LastError:           s.lastError,
 	}
 }
 
@@ -290,6 +294,15 @@ func (s *KiteShard) receiveTick(ctx context.Context, tick kitemodels.Tick) {
 	normalized := normalizeTick(tick, s.id)
 	normalized.FeedEpoch, normalized.Sequence = feed.epoch, sequence
 	s.onTick(normalized)
+}
+
+func (s *KiteShard) published(tick NormalizedTick) {
+	// A Redis write can finish after rotation. Keep the original receipt time
+	// and never apply it to the replacement connection.
+	if feed := s.feed.Load(); feed != nil && feed.epoch == tick.FeedEpoch {
+		stamp := tick.ReceivedAt
+		feed.published.Store(&stamp)
+	}
 }
 
 func (s *KiteShard) handleConnect(ctx context.Context) {

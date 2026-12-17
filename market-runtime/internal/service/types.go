@@ -85,16 +85,17 @@ type OrderUpdateEnvelope struct {
 }
 
 type ShardRuntimeStatus struct {
-	FeedEpoch        string         `json:"feed_epoch,omitempty"`
-	Sequence         uint64         `json:"sequence"`
-	ShardID          int            `json:"shard_id"`
-	Status           string         `json:"status"`
-	Tokens           int            `json:"tokens"`
-	Modes            map[string]int `json:"modes"`
-	Connected        bool           `json:"connected"`
-	LastConnectAt    *time.Time     `json:"last_connect_at,omitempty"`
-	LastDisconnectAt *time.Time     `json:"last_disconnect_at,omitempty"`
-	LastError        string         `json:"last_error,omitempty"`
+	LastPublishedTickAt *time.Time     `json:"last_published_tick_at,omitempty"`
+	FeedEpoch           string         `json:"feed_epoch,omitempty"`
+	Sequence            uint64         `json:"sequence"`
+	ShardID             int            `json:"shard_id"`
+	Status              string         `json:"status"`
+	Tokens              int            `json:"tokens"`
+	Modes               map[string]int `json:"modes"`
+	Connected           bool           `json:"connected"`
+	LastConnectAt       *time.Time     `json:"last_connect_at,omitempty"`
+	LastDisconnectAt    *time.Time     `json:"last_disconnect_at,omitempty"`
+	LastError           string         `json:"last_error,omitempty"`
 }
 
 type RuntimeStatus struct {

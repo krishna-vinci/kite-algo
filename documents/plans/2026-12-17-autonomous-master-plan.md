@@ -807,3 +807,5 @@ New work starts at `feccdc4`. [Verification and findings](../operations/autonomy
 - **B · Resolve the current quote client at the rate limit slot.** Caught a queued protection request inheriting an older session. Batches now use the current client at dispatch, grouped by factory. Fourteen tests passed.
 
 - **A · Isolate hosted children behind a private worker socket.** An opt-in Linux sandbox denied synthetic host files and TCP, allowed a mock worker route and refused invalid configuration. Operator gateway and real runner limits require a separate deployment check.
+
+- **C · Require published ticks on every subscribed replacement stream.** A fresh tick on a sibling shard could mask a failed reconnect. Each subscribed shard must now show its own current publication. Rotation is serialized against the final row check. Enabled restart setups wake ingestion even without delivery holdings.

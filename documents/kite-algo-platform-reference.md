@@ -1484,3 +1484,5 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
 - `backend/market/sources/kite_source.py` resolves queued HTTP fallback quotes at the rate-limit slot. Different client factories retain separate batches under one shared throttle.
 
 - `HOSTED_SUPERVISOR_CHILD_ISOLATION=bwrap` uses `backend/strategies/supervisor_isolation.py` with a dedicated `HOSTED_SUPERVISOR_WORKER_SOCKET`. Missing prerequisites block launch. Requires a clean dedicated runtime, bwrap, socat and a [worker-only gateway](operations/worker-gateway.nginx.conf). The default deployment has none of these guarantees.
+
+- The restore probe requires a fresh successfully published receipt from each subscribed connection epoch. Old publications and another shard’s ticks cannot qualify a reconnect. The API also takes a shared lock on the current session row during the final database check.
