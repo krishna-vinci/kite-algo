@@ -2076,7 +2076,7 @@ async def test_cnc_sell_checks_kite_at_handoff(
     read_holdings = Mock(
         side_effect=OSError("unavailable") if holdings is None else None,
         return_value=[dict(
-            identity, quantity=holdings, t1_quantity=0, opening_quantity=holdings,
+            identity, quantity=holdings, realised_quantity=holdings, t1_quantity=0, opening_quantity=holdings,
             used_quantity=0, collateral_quantity=0, authorised_quantity=holdings,
             authorised_date=fixture.now.astimezone(delivery.IST).date().isoformat(),
         )],

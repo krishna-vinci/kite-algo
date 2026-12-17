@@ -1488,3 +1488,5 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
 - The restore probe requires a fresh successfully published receipt from each subscribed connection epoch. Old publications and another shard’s ticks cannot qualify a reconnect. The API also takes a shared lock on the current session row during the final database check.
 
 - `frontend-next/features/strategies/components/hosted-setup-guide.tsx` shows saved source checks and the scheduled occurrence. Its practice launch requires confirmation and is pinned to finite paper mode. Intervention timing uses the API observation instant plus monotonic browser time. The API still enforces the actual deadline.
+
+- Hosted sells require Kite realised_quantity and settled inventory after holds and authorisation checks. Other strategies' units are reserved. Corporate action confirmation must still match the latest verified holding observation, including ISIN, units and cost basis. Older cases without that evidence await a fresh observation. No automatic corporate action classification or entitlement split. Delivery remains assisted.

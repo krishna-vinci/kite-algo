@@ -11,7 +11,7 @@ from backend.strategies.delivery import (
 
 TODAY = date(2026, 12, 18)
 HOLDING = dict(
-    exchange="NSE", tradingsymbol="SYNTH", instrument_token=123, quantity=8,
+    exchange="NSE", tradingsymbol="SYNTH", instrument_token=123, quantity=8, realised_quantity=8,
     t1_quantity=2, used_quantity=1, collateral_quantity=2, opening_quantity=10,
     authorised_date="2026-12-18 09:30:00", authorised_quantity=6,
 )
@@ -44,3 +44,12 @@ def test_opposite_exchange_resting_orders_and_unresolved_gtts_are_blockers():
     for orders, triggers in (([order], []), ([], [trigger]), ([], [{"status": "active", "orders": []}])):
         with pytest.raises(OrderNotSent, match=PENDING_ORDER):
             _check_orders(orders, triggers, "SYNTH")
+
+
+def test_sale_cannot_use_undelivered_units_or_another_setups_settled_inventory():
+    for changes in ({"realised_quantity": 7}, {"short_quantity": 1}):
+        with pytest.raises(OrderNotSent, match=INVENTORY_CONFLICT):
+            check(**changes)
+    with pytest.raises(OrderNotSent, match=INVENTORY_CONFLICT):
+        _check_holding(HOLDING, {}, exchange="NSE", symbol="SYNTH", token=123, quantity=5,
+                       attributed=10, peer_units=1, today=TODAY)

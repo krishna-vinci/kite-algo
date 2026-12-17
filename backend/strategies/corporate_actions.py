@@ -180,7 +180,7 @@ def observe_holdings(session_factory, account, holdings, trades, now, *, symbol=
                 continue
             baseline = after
             if previous:
-                before = previous["baseline"]
+                before = {key: value for key, value in previous["baseline"].items() if key != "latest"}
                 delta = after["quantity"] - before["quantity"]
                 changed = delta or before["average_price"] != after["average_price"]
                 traded = _traded_quantity(db, account, share, before, trades) if changed else 0
@@ -219,7 +219,7 @@ def observe_holdings(session_factory, account, holdings, trades, now, *, symbol=
                 VALUES (:account, :symbol, :at, CAST(:baseline AS jsonb))
                 ON CONFLICT (account_id, tradingsymbol) DO UPDATE
                 SET observed_at = EXCLUDED.observed_at, baseline = EXCLUDED.baseline
-            """), {**params, "baseline": json.dumps(baseline)})
+            """), {**params, "baseline": json.dumps({**baseline, "latest": after})})
         for event, name, old, new in alerts:
             alert_owner_nowait(key=f"corporate-action:{event}", title="Possible share split or bonus",
                                message=f"Kite now reports {new} {share} shares, up from {old}, with a lower average price. "
@@ -328,6 +328,16 @@ def _confirm(db, store, service, row, ratio, ratio_text, owner):
     lock_fill_evidence(db, account)
     if strategy_cnc_order_open(db, dict(account_id=account, tradingsymbol=symbol), strategy):
         raise HTTPException(409, "Wait for the strategy's open order for this share to settle.")
+
+    # Detection can deliberately retain an older cost basis while another
+    # share credit is pending. Confirmation must use the latest observation.
+    observation = db.execute(text("""
+        SELECT baseline FROM public.strategy_holding_observations
+        WHERE account_id = :account AND tradingsymbol = :symbol
+    """), dict(account=account, symbol=symbol)).scalar_one_or_none()
+    latest = (observation or {}).get("latest")
+    if not latest or any(latest[key] != evidence["after"][key] for key in ("quantity", "isin", "average_price")):
+        raise HTTPException(409, "The latest holding does not confirm this change. Review the current shares in Kite.")
 
     runs = store.bound_run_ids(account_id=account, strategy_id=strategy, execution_environment="live", db=db)
     orders, _ = store.resolve_owned_orders(account_id=account, db=db)

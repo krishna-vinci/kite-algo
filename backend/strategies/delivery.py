@@ -52,12 +52,13 @@ def _check_orders(orders, gtts, symbol):
             raise OrderNotSent(409, PENDING_ORDER)
 
 
-def _check_holding(row, positions, *, exchange, symbol, token, quantity, attributed, today):
-    if (row["exchange"] != exchange or _units(row, "instrument_token") != token
+def _check_holding(row, positions, *, exchange, symbol, token, quantity, attributed, today, peer_units=0):
+    if (row["exchange"] != exchange or row["tradingsymbol"] != symbol or _units(row, "instrument_token") != token
             or row.get("product", "CNC") != "CNC" or row.get("discrepancy")
-            or (row.get("mtf") or {}).get("quantity")):
+            or row.get("short_quantity") or (row.get("mtf") or {}).get("quantity")):
         raise OrderNotSent(409, INVENTORY_CONFLICT)
     settled = _units(row, "quantity")
+    delivered = _units(row, "realised_quantity")
     unsettled = _units(row, "t1_quantity")
     pledged = _units(row, "collateral_quantity")
     used = _units(row, "used_quantity")
@@ -79,7 +80,9 @@ def _check_holding(row, positions, *, exchange, symbol, token, quantity, attribu
     if not 0 <= deducted <= sold or opening + bought - sold != attributed:
         raise OrderNotSent(409, INVENTORY_CONFLICT)
     debit = max(used, sold)
-    if settled - pledged - (debit - deducted) < quantity:
+    # Quantity is not proof of Demat delivery. Without a per-owner settlement
+    # ledger, preserve the other strategies' entire attributed inventory.
+    if min(settled, delivered) - pledged - (debit - deducted) < quantity + peer_units:
         raise OrderNotSent(409, INVENTORY_CONFLICT)
     try:
         if (_authorized_day(row["authorised_date"]) == today
@@ -106,9 +109,11 @@ def _attributed_inventory(factory, account, strategy, symbol, quantity, exchange
         for r in rows
     ):
         raise OrderNotSent(409, INVENTORY_CONFLICT)
-    if sum(r["net_quantity"] for r in rows if r["strategy_id"] == strategy) < quantity:
+    owned = sum(r["net_quantity"] for r in rows if r["strategy_id"] == strategy)
+    if owned < quantity:
         raise OrderNotSent(409, INVENTORY_CONFLICT)
-    return sum(r["net_quantity"] for r in rows)
+    total = sum(r["net_quantity"] for r in rows)
+    return total, total - owned
 
 
 async def require_sale(kite, factory, plan, *, exchange, symbol, token, instrument_id, quantity, clock):
@@ -122,16 +127,20 @@ async def require_sale(kite, factory, plan, *, exchange, symbol, token, instrume
             rows = [row for row in holdings if row["tradingsymbol"] == symbol and row["exchange"] in ("NSE", "BSE")]
             if len(rows) != 1 or token <= 0:
                 raise OrderNotSent(409, INVENTORY_CONFLICT)
+            if rows[0].get("isin") and any(
+                row is not rows[0] and row.get("isin") == rows[0]["isin"] for row in holdings
+            ):
+                raise OrderNotSent(409, INVENTORY_CONFLICT)
             orders = await asyncio.to_thread(kite.orders)
             gtts = await asyncio.to_thread(kite.get_gtts)
             _check_orders(orders, gtts, symbol)
-            attributed = await asyncio.to_thread(
+            attributed, peer_units = await asyncio.to_thread(
                 _attributed_inventory, factory, plan["account_id"], plan["strategy_id"], symbol, quantity,
                 exchange, token, instrument_id,
             )
             _check_holding(
                 rows[0], positions, exchange=exchange, symbol=symbol, token=token, quantity=quantity,
-                attributed=attributed, today=clock().astimezone(IST).date(),
+                attributed=attributed, today=clock().astimezone(IST).date(), peer_units=peer_units,
             )
     except Exception as exc:
         reason = exc.detail if isinstance(exc, OrderNotSent) else UNKNOWN

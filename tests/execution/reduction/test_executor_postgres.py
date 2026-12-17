@@ -2188,6 +2188,30 @@ async def test_corporate_action_confirm_and_flatten(context, monkeypatch, delive
 
 
 @pytest.mark.asyncio
+async def test_corporate_action_confirmation_rejects_a_second_credit(context, monkeypatch, delivery_catalog):
+    from fastapi import HTTPException
+    from backend.strategies import corporate_actions
+
+    holding = {"quantity": 10, "average_price": 100, "isin": "INE154A01025"}
+    strategy_id, book, _, scope = await delivery_book(context, monkeypatch, 10, holding)
+    monkeypatch.setattr(corporate_actions, "alert_owner_nowait", Mock())
+    with context.factory.begin() as db:
+        db.execute(text("DELETE FROM strategy_holding_observations"))
+        db.execute(text("DELETE FROM strategy_position_projection WHERE strategy_id != :strategy"),
+                   {"strategy": strategy_id})
+    for index, units in enumerate((10, 20, 40)):
+        holding.update(quantity=units, average_price=1000 / units)
+        corporate_actions.observe_holdings(context.factory, ACCOUNT, [holding], [],
+                                           context.clock() - timedelta(hours=3 - index))
+    case, = [case for case in corporate_actions.list_open(context.factory, "app:executor-test")
+             if case["strategy_id"] == strategy_id]
+    with pytest.raises(HTTPException, match="latest holding"):
+        corporate_actions.resolve(context.factory, "app:executor-test", case["id"], "2:1")
+    assert [row["net_quantity"] for row in await book.open_positions(**scope)] == [10]
+    corporate_actions.resolve(context.factory, "app:executor-test", case["id"])
+
+
+@pytest.mark.asyncio
 async def test_corporate_action_ignores_trades_settlement_pledge_and_relabelling(context, monkeypatch, delivery_catalog):
     from backend.strategies import corporate_actions
 

@@ -136,3 +136,13 @@ Run from the repository root.
 The checklist does not evaluate arbitrary Python triggers from the browser. The observed next time is the scheduler's planned occurrence. Data readiness and safe execution still require paper evidence. A live-scoped setup requires a separate paper setup with the same source for practice. Session practice goes through the existing paper schedule. No new live launch or permission is issued by the checklist. The intervention deadline remains subject to server authority and transport delay. Older servers without the new observation field retain browser-clock fallback.
 
 Platform reference update for the root commit. Add that the hosted Setup tab collects the immutable version, static source check, configured trigger and next planned occurrence alongside the applicable grant and paper run. The checklist practice action pins a finite paper launch through the existing run API. Manual intervention uses the API observation timestamp and rechecks the generation and digest when arming again after an adjustment.
+
+## F · Protect settled delivery inventory and corporate action confirmations
+
+- backend/strategies/delivery.py caps hosted sales at broker realised_quantity and settled, authorised, unencumbered quantity after reserving peer shares. Short holdings and duplicate ISIN rows refuse.
+- backend/strategies/corporate_actions.py stores the latest verified snapshot alongside the prior basis and refuses confirmations overtaken by new observations.
+- tests/strategies/test_delivery.py covers Demat availability, peer reservation and duplicate holdings.
+- tests/integration/test_hosted_live_phase1_postgres.py updates the fake holding evidence.
+- tests/execution/reduction/test_executor_postgres.py checks a second credit blocks the stale confirmation without changing attribution.
+
+`PYTHON_DOTENV_DISABLED=1 A1_EXECUTOR_PG_TEST=1 RECONCILIATION_PG_ADMIN=postgresql://postgres:testonly@127.0.0.1:15433/postgres DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated timeout 240 .venv/bin/python -m pytest tests/strategies/test_delivery.py tests/integration/test_hosted_live_phase1_postgres.py tests/execution/reduction/test_executor_postgres.py -k "corporate_action or cnc_sell_checks_kite_at_handoff or test_delivery" -q -x --tb=short --show-capture=no --disable-warnings` passed 19, 169 deselected, 6 warnings. First run found fixture contamination from the new case. Added explicit new-case dismissal and projection reset to the test.
