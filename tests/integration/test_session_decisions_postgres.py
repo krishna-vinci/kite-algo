@@ -3,7 +3,9 @@
 import asyncio
 import json
 import os
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from threading import Event
 from uuid import uuid4
 
 import httpx
@@ -113,6 +115,30 @@ async def test_session_race_fences_crashes_and_replays_one_frozen_plan(worker, m
             assert response.status_code == status, response.text
             return response.json()
 
+        from backend.api.routers import worker_proposals
+
+        legacy_first = dict(SCOPE, strategy_id="setup", account_scope="kite:paper",
+                            evaluation_id=f"session:{occurrence}:0", evaluation_kind="session_occurrence",
+                            **PROPOSAL)
+        for change in ("nonce", "lease"):
+            async def retire_after_auth(request, **kwargs):
+                with factory.begin() as db:
+                    if change == "nonce":
+                        db.execute(text("UPDATE algo_worker_runs SET worker_session_nonce='rotated' WHERE strategy_run_id='run'"))
+                    else:
+                        db.execute(text("UPDATE strategy_jobs SET lease_until=now()-interval '1 second' WHERE id='job'"))
+
+            with monkeypatch.context() as patch:
+                patch.setattr(worker_proposals, "_start_option_session_before_admission", retire_after_auth)
+                response = await client.post(f"{ROOT}/proposals", json=legacy_first)
+            assert response.status_code == 409
+            assert response.json()["detail"]["rejection_reason"] == "DECISION_AUTHORITY_LOST"
+            with factory.begin() as db:
+                assert not db.scalar(text("SELECT count(*) FROM strategy_plans"))
+                db.execute(text("UPDATE algo_worker_runs SET worker_session_nonce=:nonce WHERE strategy_run_id='run'"),
+                           {"nonce": headers["X-Worker-Session-Nonce"]})
+                db.execute(text("UPDATE strategy_jobs SET lease_until=now()+interval '1 hour' WHERE id='job'"))
+
         first = begin("tick:123:1:7:100", 7)
         claims = await asyncio.gather(post("begin", first), post("begin", first))
         assert claims[0] == claims[1]
@@ -164,7 +190,52 @@ async def test_session_race_fences_crashes_and_replays_one_frozen_plan(worker, m
         assert saved["pending_trigger"] == second["trigger_key"]
         await post("begin", begin("third", 13), 409)
         await post("commit", commit(next_claim), 409)
-        results = await asyncio.gather(post("begin", second), post("commit", commit(next_claim, PROPOSAL)))
+        loop = asyncio.get_running_loop()
+        entered_deliver, entered_legacy = asyncio.Event(), asyncio.Event()
+        legacy_preflight, start_legacy = asyncio.Event(), asyncio.Event()
+        release = Event()
+        real_guard = worker_proposals.legacy_session_guard
+
+        async def before_legacy_guard(request, **kwargs):
+            # Let legacy auth finish updating token last-use before delivery
+            # locks the token row. The race under test is the setup lock.
+            assert request.url.path.endswith("/proposals")
+            legacy_preflight.set()
+            await start_legacy.wait()
+
+        def delayed_submit(submission):
+            loop.call_soon_threadsafe(entered_deliver.set)
+            assert release.wait(5), "event loop did not release proposal delivery"
+            return real_submit(submission)
+
+        @contextmanager
+        def seen_legacy(*args, **kwargs):
+            loop.call_soon_threadsafe(entered_legacy.set)
+            with real_guard(*args, **kwargs):
+                yield
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "submit", delayed_submit)
+            patch.setattr(worker_proposals, "legacy_session_guard", seen_legacy)
+            patch.setattr(worker_proposals, "_start_option_session_before_admission", before_legacy_guard)
+            legacy = asyncio.create_task(client.post(f"{ROOT}/proposals", json=dict(
+                SCOPE, strategy_id="setup", account_scope="kite:paper", evaluation_id=next_claim["evaluation_id"],
+                evaluation_kind="session_occurrence", **PROPOSAL,
+            )))
+            await asyncio.wait_for(legacy_preflight.wait(), 3)
+            delivery = asyncio.create_task(post("commit", commit(next_claim, PROPOSAL)))
+            try:
+                await asyncio.wait_for(entered_deliver.wait(), 3)
+                start_legacy.set()
+                await asyncio.wait_for(entered_legacy.wait(), 3)
+                assert not legacy.done(), "legacy lock wait blocked the app event loop"
+            finally:
+                start_legacy.set()
+                release.set()
+                delivered, blocked_legacy = await asyncio.gather(delivery, legacy)
+            assert blocked_legacy.status_code == 409, blocked_legacy.text
+            assert blocked_legacy.json()["detail"]["rejection_reason"] == "SESSION_DECISION_LEDGER_REQUIRED"
+        results = [await post("begin", second), delivered]
         assert results[0] == results[1] and results[0]["status"] == "delivered"
         assert results[0]["proposal_result"]["plan"]["plan_id"]
         assert (await post("checkpoint", SCOPE))["pending_trigger"] is None

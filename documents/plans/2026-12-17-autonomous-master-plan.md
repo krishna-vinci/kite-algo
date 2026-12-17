@@ -823,3 +823,5 @@ New work starts at `feccdc4`. [Verification and findings](../operations/autonomy
 - **A · Exercise the worker gateway over HTTP and WebSocket.** Real nginx through a temporary Unix socket passed both allowed HTTP prefixes, four denials and the WebSocket frame test. This supersedes the earlier missing-nginx limitation. The trusted application here was a local stub.
 
 - **F · Revoke obsolete holdings evidence before confirming share adjustments.** A missing or invalid holding can no longer confirm an older adjustment. Seven database cases passed twice, including a delayed poll, second credit and duplicate confirmation.
+
+- **C · Fence retired workers and gate same-run session recovery.** After confirmed isolated child death, only an explicitly allowed, checkpointed and flat live session can retry within the recovery window. Independent review caught stale plans, reused run identities, late fills and an evaluation mislabeled as scheduled. Regressions include 41 lifecycle database tests. A host outage with unverified death, exposure or an unresolved receipt requires reconciliation. Disabled by default.

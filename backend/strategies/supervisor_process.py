@@ -302,6 +302,7 @@ class ChildProcessHandle:
         self.log_path = log_path
         self._reader = reader
         self.command = list(command)
+        self.child_isolation = "bwrap" if self.command[:1] == ["/usr/bin/bwrap"] else None
         self.started_monotonic = time.monotonic()
 
     @property
@@ -393,6 +394,7 @@ def spawn_child(
     uid: Optional[int] = None,
     gid: Optional[int] = None,
     rlimits: Optional[List[tuple]] = None,
+    require_isolation: bool = False,
     popen_factory: Callable[..., subprocess.Popen] = subprocess.Popen,
 ) -> ChildProcessHandle:
     """Spawn one child in its own session with an explicit environment.
@@ -403,6 +405,8 @@ def spawn_child(
     """
     limits = _default_rlimits() if rlimits is None else rlimits
     isolation = os.getenv("HOSTED_SUPERVISOR_CHILD_ISOLATION", "off")
+    if require_isolation and isolation != "bwrap":
+        raise ValueError("Live restart requires bwrap isolation")
     if isolation == "bwrap":
         from .supervisor_isolation import isolate
 

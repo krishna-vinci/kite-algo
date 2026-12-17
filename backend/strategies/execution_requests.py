@@ -630,6 +630,8 @@ class ExecutionRequestService:
                 created_at=moment,
                 updated_at=moment,
             )
+            if (getattr(job, "identity_json", None) or {}).get("evaluation_kind") == "session_occurrence":
+                self._check_session_request(session, job, row)
             session.add(row)
             session.add(
                 HostedExecutionAudit(
@@ -2027,6 +2029,37 @@ class ExecutionRequestService:
         except PlanBindingRefusal as exc:
             return {"reason_code": exc.reason_code, "detail": exc.detail}
         return None
+
+    @staticmethod
+    def _check_session_request(db, job, row):
+        # A replacement keeps the run id. Serialize this last check with
+        # retirement, even when the request passed HTTP auth before a pause.
+        current = db.scalar(select(StrategyJob).where(StrategyJob.id == job.id).with_for_update())
+        if (not current or current.status != "running" or current.desired_state != "started"
+                or current.stop_requested_at or not current.token_id or not current.lease_until
+                or current.lease_until <= db.scalar(text("SELECT clock_timestamp()"))
+                or any(getattr(current, key) != getattr(job, key) for key in (
+                    "token_id", "run_id", "attempt", "lease_epoch", "version_id", "occurrence_key",
+                ))):
+            raise ExecutionRequestConflict({"rejection_reason": "HOSTED_ATTEMPT_FENCED"})
+        if job.attempt == 1:
+            return
+        evaluation_id = db.scalar(text("""
+            SELECT d.evaluation_id FROM public.hosted_session_decisions d
+            JOIN public.strategy_plans p ON p.strategy_id=d.strategy_id AND p.evaluation_id=d.evaluation_id
+            WHERE d.job_id=:job AND d.run_id=:run AND d.attempt=:attempt AND d.lease_epoch=:epoch
+              AND d.version_id=:version AND d.occurrence_key=:occurrence AND d.status='delivered'
+              AND d.strategy_id=:strategy AND d.owner_id=:owner AND d.account_id=:account
+              AND d.execution_environment=:mode AND d.proposal_result#>>'{plan,plan_id}'=:plan
+              AND p.proposal_id::text=d.proposal_result->>'proposal_id' AND p.plan_id::text=:plan
+              AND p.strategy_run_id=d.run_id AND p.job_id=d.job_id AND p.proposal_status='validated'
+        """), dict(job=job.id, run=job.run_id, attempt=job.attempt, epoch=job.lease_epoch,
+                   version=job.version_id, occurrence=job.occurrence_key, strategy=job.strategy_id,
+                   owner=job.owner_id, account=job.account_scope, mode=row.execution_environment,
+                   plan=row.plan_id))
+        if not evaluation_id:
+            raise ExecutionRequestConflict({"rejection_reason": "PLAN_ATTEMPT_MISMATCH"})
+        row.evaluation_id = evaluation_id
 
     def _attempt_refusal(
         self, session: Any, row: HostedExecutionRequest, moment: datetime

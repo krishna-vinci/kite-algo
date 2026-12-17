@@ -116,6 +116,9 @@ class LifecycleApiClient:
         payload = self._request("GET", "/hosted-supervisor/jobs", params={"status": status, "limit": limit})
         return list(payload.get("jobs") or [])
 
+    def restore_sessions(self) -> Dict[str, Any]:
+        return self._request("POST", "/hosted-supervisor/jobs/restore-sessions", body={})
+
     def list_orphan_candidates(self, *, after_job_id: str, limit: int) -> List[Dict[str, Any]]:
         payload = self._request(
             "GET", "/hosted-supervisor/jobs/orphan-candidates",
@@ -152,11 +155,13 @@ class LifecycleApiClient:
             params={"lease_owner": lease_owner, "lease_epoch": lease_epoch, "attempt": attempt},
         )
 
-    def prepare(self, job_id: str, *, lease_owner: str, lease_epoch: int, attempt: int) -> Dict[str, Any]:
+    def prepare(self, job_id: str, *, lease_owner: str, lease_epoch: int, attempt: int,
+                child_isolation: Optional[str] = None) -> Dict[str, Any]:
         return self._request(
             "POST",
             f"/hosted-supervisor/jobs/{job_id}/prepare",
-            body={"lease_owner": lease_owner, "lease_epoch": lease_epoch, "attempt": attempt},
+            body={"lease_owner": lease_owner, "lease_epoch": lease_epoch, "attempt": attempt,
+                  **({"child_isolation": child_isolation} if child_isolation else {})},
         )
 
     def source(self, job_id: str, *, lease_owner: str, lease_epoch: int, attempt: int) -> Dict[str, Any]:
@@ -189,6 +194,7 @@ class LifecycleApiClient:
         attempt: int,
         completion: Optional[str] = None,
         exit_code: Optional[int] = None,
+        child_isolation: Optional[str] = None,
     ) -> Dict[str, Any]:
         return self._request(
             "POST",
@@ -201,6 +207,7 @@ class LifecycleApiClient:
                 # server derives the terminal decision from persisted evidence.
                 "completion": completion,
                 "exit_code": exit_code,
+                **({"child_isolation": child_isolation} if child_isolation else {}),
             },
         )
 

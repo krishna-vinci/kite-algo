@@ -217,7 +217,6 @@ class Harness:
         *,
         validated_run_create=False,
         evaluation_kind="scheduled_occurrence",
-        session_date=None,
     ):
         self._counter[0] += 1
         label = f"{label}{self._counter[0]}"
@@ -241,9 +240,11 @@ class Harness:
             created_by=OWNER,
         )
         session_kind = evaluation_kind == "session_occurrence"
-        occurrence_key = f"sch-{label}:2026-10-10"
+        now = _now()
+        session_date = now.date().isoformat() if session_kind else "2026-10-10"
+        occurrence_key = f"sch-{label}:{session_date}"
         evaluation_id = (
-            f"session:sch-{label}:2026-10-10:0"
+            f"session:{occurrence_key}:0"
             if session_kind
             else f"sched:sch-{label}:2026-10-10"
         )
@@ -255,13 +256,20 @@ class Harness:
             "evaluation_kind": evaluation_kind,
         }
         if session_kind:
+            from backend.strategies.models import HostedStrategySchedule
+
+            with self.factory.begin() as db:
+                db.add(HostedStrategySchedule(
+                    id=identity["schedule_id"], strategy_id=strategy.id, owner_id=OWNER, version_id=version.id,
+                    job_kind="continuous", account_scope=ACCOUNT, execution_mode="paper",
+                    max_duration_s=21600, progress_deadline_s=600, schedule_kind="market_session",
+                    at_time="09:15", start_offset_min=0, stop_offset_min=0, exchange="NSE", enabled=True,
+                    updated_at=now,
+                ))
             identity.update(
-                {
-                    "session_date": "2026-10-10",
-                    "opens_at": "2026-10-10T03:45:00+00:00",
-                    "closes_at": "2026-10-10T10:00:00+00:00",
-                    "stop_at": "2026-10-10T09:55:00+00:00",
-                }
+                session_date=session_date, schedule_updated_at=now.isoformat(),
+                opens_at=(now - timedelta(minutes=1)).isoformat(), due_at=(now - timedelta(minutes=1)).isoformat(),
+                closes_at=(now + timedelta(hours=1)).isoformat(), stop_at=(now + timedelta(hours=1)).isoformat(),
             )
         job = self.strategies.create_job(
             strategy_id=strategy.id,
@@ -303,9 +311,9 @@ class Harness:
                     **(
                         {
                             "schedule_id": f"sch-{label}",
-                            "session_date": "2026-10-10",
-                            "opens_at": "2026-10-10T03:45:00+00:00",
-                            "closes_at": "2026-10-10T10:00:00+00:00",
+                            "session_date": session_date,
+                            "opens_at": identity["opens_at"],
+                            "closes_at": identity["closes_at"],
                         }
                         if session_kind
                         else {}
@@ -337,7 +345,7 @@ class Harness:
             self.attribution.create_run_with_binding(
                 token=token, payload=payload, strategy_run_id=run_id, binding=binding
             )
-        self.strategies.claim_job(
+        assert self.strategies.claim_job(
             job.id,
             lease_owner=LEASE_OWNER,
             expected_lease_epoch=0,
@@ -359,7 +367,7 @@ class Harness:
             token_id=token_id,
             run_id=run_id,
         )
-        self.strategies.mark_running_and_handoff(
+        assert self.strategies.mark_running_and_handoff(
             job.id,
             lease_owner=LEASE_OWNER,
             expected_lease_epoch=1,
@@ -584,15 +592,20 @@ async def test_a_proposal_built_from_the_child_occurrence_is_accepted(harness, m
 
 
 @pytest.mark.asyncio
-async def test_a_session_child_may_submit_many_valid_session_evaluations(harness):
+async def test_a_session_child_may_submit_many_valid_session_evaluations(harness, monkeypatch):
+    from backend.strategies.session_decisions import SessionDecisions
+
+    # The SQLite harness exercises the route and proposal store. PostgreSQL's
+    # FOR NO KEY UPDATE and the in-lock credential checks run separately in
+    # test_session_decisions_postgres against migrated tables.
+    monkeypatch.setattr(SessionDecisions, "_locked", lambda ledger: ledger.factory.begin())
     child = harness.mint(
         "session",
         TRADE_CAPS,
         evaluation_kind="session_occurrence",
-        session_date="2026-10-10",
     )
     first_id = child.evaluation_id
-    second_id = f"session:{child.schedule_id}:2026-10-10:1"
+    second_id = f"session:{child.schedule_id}:{child.session_date}:1"
 
     first = await _submit(
         harness, child, _payload(child, evaluation_id=first_id, evaluation_kind="session_occurrence")
@@ -621,7 +634,6 @@ async def test_a_session_child_cannot_submit_another_session_or_date(harness):
         "session-boundary",
         TRADE_CAPS,
         evaluation_kind="session_occurrence",
-        session_date="2026-10-10",
     )
     with pytest.raises(HTTPException) as other_date:
         await _submit(
@@ -629,7 +641,7 @@ async def test_a_session_child_cannot_submit_another_session_or_date(harness):
             child,
             _payload(
                 child,
-                evaluation_id=f"session:{child.schedule_id}:2026-10-11:0",
+                evaluation_id=f"session:{child.schedule_id}:2001-01-01:0",
                 evaluation_kind="session_occurrence",
             ),
         )
@@ -639,7 +651,7 @@ async def test_a_session_child_cannot_submit_another_session_or_date(harness):
             child,
             _payload(
                 child,
-                evaluation_id="session:sch-other:2026-10-10:0",
+                evaluation_id=f"session:sch-other:{child.session_date}:0",
                 evaluation_kind="session_occurrence",
             ),
         )

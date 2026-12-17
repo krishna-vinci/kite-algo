@@ -43,7 +43,6 @@ from backend.api.schemas.execution_requests import (
 )
 from backend.api.services.hosted_attempt import (
     enforce_hosted_attempt_authority,
-    hosted_job_for_run,
 )
 from backend.strategies.conversion import ConversionRequest, PositionConversion
 from backend.strategies.execution_requests import (
@@ -163,9 +162,8 @@ async def request_execution(
     if run is None:
         raise HTTPException(status_code=404, detail="Strategy run not found")
     _assert_run_access(token, run)
-    await enforce_hosted_attempt_authority(request, token, run)
+    job = await enforce_hosted_attempt_authority(request, token, run)
     await require_active_worker_run_session(request, run)
-    job = await hosted_job_for_run(request, run)
     if job is None:
         raise HTTPException(
             status_code=403,
@@ -207,9 +205,8 @@ async def convert_owned_position(request: Request, strategy_run_id: str, payload
     if run is None:
         raise HTTPException(404, "Strategy run not found")
     _assert_run_access(token, run)
-    await enforce_hosted_attempt_authority(request, token, run)
+    job = await enforce_hosted_attempt_authority(request, token, run)
     await require_active_worker_run_session(request, run)
-    job = await hosted_job_for_run(request, run)
     if job is None:
         raise HTTPException(403, {"code": "HOSTED_EXECUTION_UNSUPPORTED"})
     service = PositionConversion(

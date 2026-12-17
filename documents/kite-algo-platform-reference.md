@@ -463,9 +463,10 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   - A child is stale after `progress_deadline_s` plus a 30 s grace.
   - Reaching `max_duration_s` means a fail-closed fence (`:961-1007`).
   - The child token expires at `max_duration_s` + 300 s (`hosted_lifecycle.py:476`).
-- **After a crash or restart:** there is no reattach and no replay. Children are terminated and fenced on start
-  (`supervisor.py:14-19,494-536`). Most ends go to `recovery_required`. Only a finite job that exits 0 with trade
-  capability auto-continues (`continuation.py:450-472`).
+- **After a supervisor crash** the supervisor fences orphaned children on startup. It cannot infer death from silence.
+  Most ends go to `recovery_required`. Finite jobs can continue after a successful exit (`continuation.py`).
+  A separate opt-in session recovery path requires evidence of child death from the surviving supervisor
+  (`backend/strategies/session_restart.py`).
 - **Stop:** SIGTERM, then SIGKILL after 10 s (`supervisor.py:1038-1043`). A plain Stop **does not flatten or
   cancel orders** (`strategies.py:3199-3203`); `POST .../jobs/{job}/stop` takes ``flatten: bool`` (default false)
   and, when true, follows the stop with the governed strategy flatten, reporting both outcomes.
@@ -1454,7 +1455,7 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
 - Hosted `ctx.cadence` supports [clock loops](../examples/hosted_platform/autonomy/session_clock.py), ordered streams and [internal events](../examples/hosted_platform/autonomy/events.md). Gaps stop ordered delivery. `MARKET_RUNTIME_ORDERED_FEED=1` adds bounded reconstruction data. Replay records cannot initiate decisions. `Lookback` verifies completed bar slots against imported hours and reads missing bars from existing history only. Forming daily and MCX daily series are unavailable.
 - `HOSTED_SESSION_CAPACITY=1` on the API and supervisor with matching explicit `HOSTED_SUPERVISOR_CONCURRENCY` reserves a slot for finite jobs. Activation can return a capacity conflict. These controls do not certify a deployment. See [latency measurements](operations/autonomy-development.md#capacity-and-protection).
 
-- `HOSTED_PAPER_SESSION_RESTART=1` permits one retry after a proven paper-session child failure, with a clean book, no prior trading work, unchanged verified authorization and a current session. `backend/strategies/session_restart.py` validates evidence at queue, rotation and handoff. Only the last no-op checkpoint can cross attempts. No live restart or restoration-time guarantee follows.
+- `HOSTED_PAPER_SESSION_RESTART=1` permits one retry after a proven paper-session child failure with a clean book and a current session. The replacement inherits only a completed checkpoint. Unresolved decisions or work remain fenced. See the separate live restrictions below.
 
 - `tests/integration/test_autonomy_trigger_matrix_postgres.py` exercises the 13 trigger kinds against 12 injected failures and a clean control each. Its simulated service boundaries cannot qualify unattended execution. The [development log](operations/autonomy-development.md) separates these checks from the five-session requirement.
 
@@ -1500,3 +1501,5 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
 - `documents/operations/worker-gateway.nginx.conf` distinguishes the host forwarding port from the application and the isolated relay. `tests/ops/test_worker_gateway.py` covers the policy with a real temporary nginx process and a synthetic HTTP and WebSocket upstream.
 
 - `backend/strategies/corporate_actions.py` requires matching holdings no more than 120 seconds old for confirming a suspected split or bonus. Missing or invalid rows revoke the latest observation. Failed reads cannot refresh it. Longer polling intervals can temporarily prevent confirmation.
+
+- `backend/strategies/session_restart.py` requires `HOSTED_LIVE_SESSION_RESTART=1`, an exact setup in `HOSTED_LIVE_SESSION_RESTART_STRATEGIES`, live enablement and a current grant. A verified bwrap child exit opens a 45-second reconciliation window. At most three attempts per setup in 15 minutes can resume a flat book after fresh ingestion and a matching stream probe. Unavailable evidence, changed policy and unresolved orders block restart. Probe evidence is process-local. `backend/api/routers/worker_proposals.py` moves proposal work off the event loop with two permits per app and refuses queued decision starts after one second. No new order authority follows from a restart.

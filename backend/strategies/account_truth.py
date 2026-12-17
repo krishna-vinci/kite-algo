@@ -40,7 +40,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Sequence, Set, Tuple
 
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import SQLAlchemyError
 
 from backend.broker_api.core.timestamps import parse_kite_timestamp
@@ -127,26 +127,24 @@ class AccountTruthStore:
         owns_db = db is None
         session = db or self.session_factory()
         try:
-            row = session.execute(
-                select(AccountIngestState).where(AccountIngestState.account_id == account_id)
-            ).scalar_one_or_none()
-            now = _utcnow()
-            if row is None:
-                row = AccountIngestState(
-                    account_id=account_id,
-                    ingest_generation=1,
-                    status=INGEST_REFRESHING,
-                    last_orders_fetch_at=now,
-                    updated_at=now,
-                )
-                session.add(row)
+            # A read followed by an ORM increment lets overlapping refreshes
+            # obtain the same generation, including the first ever refresh.
+            if session.get_bind().dialect.name == "sqlite":
+                from sqlalchemy.dialects.sqlite import insert
             else:
-                row.ingest_generation = int(row.ingest_generation or 0) + 1
-                row.status = INGEST_REFRESHING
-                row.last_orders_fetch_at = now
-                row.updated_at = now
-            session.flush()
-            generation = int(row.ingest_generation)
+                from sqlalchemy.dialects.postgresql import insert
+
+            now = _utcnow()
+            values = dict(status=INGEST_REFRESHING, last_orders_fetch_at=now, updated_at=now)
+            start = insert(AccountIngestState).values(account_id=account_id, ingest_generation=1, **values)
+            started = session.scalar(
+                start.on_conflict_do_update(
+                    index_elements=[AccountIngestState.account_id],
+                    set_={**values, "ingest_generation": AccountIngestState.ingest_generation + 1},
+                ).returning(AccountIngestState),
+                execution_options={"populate_existing": True},
+            )
+            generation = int(started.ingest_generation)
             if owns_db:
                 session.commit()
             return generation
@@ -158,9 +156,9 @@ class AccountTruthStore:
             if owns_db:
                 session.close()
 
-    def complete_ingest(self, *, account_id: str, generation: int, db: Optional[Any] = None) -> None:
-        """Close a successful ingest: idle, and complete up to this generation."""
-        self._set_ingest_status(
+    def complete_ingest(self, *, account_id: str, generation: int, db: Optional[Any] = None) -> bool:
+        """Publish the cycle only when this generation is still current."""
+        return self._set_ingest_status(
             account_id=account_id,
             status=INGEST_IDLE,
             generation=generation,
@@ -186,28 +184,26 @@ class AccountTruthStore:
         generation: int,
         complete: bool,
         db: Optional[Any],
-    ) -> None:
+    ) -> bool:
         owns_db = db is None
         session = db or self.session_factory()
         try:
-            row = session.execute(
-                select(AccountIngestState).where(AccountIngestState.account_id == account_id)
-            ).scalar_one_or_none()
+            # A late callback must neither clear a newer outage nor refresh
+            # freshness evidence by repeating completion of a retired cycle.
             now = _utcnow()
-            if row is None:
-                row = AccountIngestState(
-                    account_id=account_id, ingest_generation=generation, status=status, updated_at=now
-                )
-                session.add(row)
-            else:
-                row.status = status
-                row.updated_at = now
-                if complete:
-                    row.last_complete_ingest_at = now
-                    row.ingest_generation = max(int(row.ingest_generation or 0), int(generation))
-            session.flush()
+            values = dict(status=status, updated_at=now)
+            if complete:
+                values["last_complete_ingest_at"] = now
+            result = session.execute(
+                update(AccountIngestState).where(
+                    AccountIngestState.account_id == account_id,
+                    AccountIngestState.ingest_generation == generation,
+                    AccountIngestState.status == INGEST_REFRESHING,
+                ).values(**values)
+            )
             if owns_db:
                 session.commit()
+            return result.rowcount == 1
         except Exception:
             if owns_db:
                 session.rollback()
@@ -617,9 +613,11 @@ class AccountTruthService:
                 trades=trades,
                 generation=generation,
             )
-            await self._run_async(
+            published = await self._run_async(
                 self.store.complete_ingest, account_id=account_id, generation=generation
             )
+            if published is False:
+                return {"account_id": account_id, "generation": generation, "error": "ingest_superseded"}
             if holding_observation is not None:
                 from backend.strategies.corporate_actions import observe_holdings
 

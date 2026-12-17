@@ -143,15 +143,15 @@ def env(temp_db):
     engine.dispose()
 
 
-def _seed_job(factory, *, autonomous=False):
+def _seed_job(factory, *, autonomous=False, mode="paper", account="kite:paper"):
     repo = SqlAlchemyStrategyRepository(factory)
     strategy = repo.create_strategy(
         owner_id=OWNER,
         name=f"s-{uuid.uuid4().hex[:8]}",
         description=None,
-        execution_mode="paper",
+        execution_mode=mode,
         job_kind="finite",
-        account_scope="kite:paper",
+        account_scope=account,
         max_duration_s=21600,
         progress_deadline_s=600,
         stale_exit_policy="exit_on_worker_stale",
@@ -172,18 +172,18 @@ def _seed_job(factory, *, autonomous=False):
         from backend.strategies.execution_authorization import ExecutionAuthorizationService
 
         AdmissionService(factory).upsert_policy(
-            strategy_id=strategy.id, account_id="kite:paper", allocation_inr=100000, updated_by=OWNER,
+            strategy_id=strategy.id, account_id=account, allocation_inr=100000, updated_by=OWNER,
         )
         service = ExecutionAuthorizationService(factory)
         service.set_mode(OWNER, strategy.id, "autonomous", actor=OWNER)
         service.issue_grant(OWNER, strategy.id, actor=OWNER, idempotency_key=uuid.uuid4().hex,
-                            version_id=version.id, execution_environment="paper")
+                            version_id=version.id, execution_environment=mode)
     job = repo.create_job(
         strategy_id=strategy.id,
         version_id=version.id,
         owner_id=OWNER,
         job_kind="finite",
-        execution_mode="paper",
+        execution_mode=mode,
         params={},
     )
     claimed = repo.claim_job(
@@ -436,6 +436,8 @@ def test_supervisor_closes_orphan_with_confirmed_cleanup_and_revokes_authority(e
     request, recover, alerts = orphan_api
 
     async def race():
+        assert (await request("POST", "restore-sessions", authenticated=False)).status_code == 401
+        assert (await request("POST", "restore-sessions")).json() == {"examined": 0, "queued": 0}
         assert (await request("GET", "orphan-candidates", authenticated=False)).status_code == 401
         candidates = (await request("GET", "orphan-candidates")).json()["jobs"]
         assert {"job_id": job.id, "lease_epoch": 1, "attempt": 1} in candidates
@@ -855,6 +857,9 @@ def test_concurrent_log_ingestion_preserves_sequence_and_cap(env):
 
 @pytest.mark.parametrize(("case", "expected"), [
     ("noop", "paper_session_restart_queued"),
+    ("monthly:2026-12", "DECISION_PERIOD_ALREADY_COMPLETED"),
+    ("weekly:2026-W51", "DECISION_PERIOD_ALREADY_COMPLETED"),
+    ("pending-weekly:2026-W51", "DECISION_PERIOD_ALREADY_CLAIMED"),
     ("pending", "session_restart_work_pending"),
     ("autonomous", "paper_session_restart_queued"),
     ("revoked", "session_restart_authority_changed"),
@@ -926,13 +931,30 @@ def test_session_restart(env, monkeypatch, case, expected):
         )
     decisions = SessionDecisions(factory, first, first.token_id, launch["session_nonce"])
     watermark = {"cursors": {"1": ["123", 7]}}
-    trigger = Begin(strategy_run_id=first.run_id, trigger_key="tick:1", snapshot={}, watermark=watermark)
+    key = case.removeprefix("pending-")
+    periodic = key.startswith(("weekly:", "monthly:"))
+    trigger = Begin(strategy_run_id=first.run_id, trigger_key=key if periodic else "tick:1",
+                    snapshot={}, watermark=watermark)
     claim = decisions.begin(trigger)
-    if case != "pending":
+    if not case.startswith("pending"):
         decisions.commit(Commit(
             strategy_run_id=first.run_id, evaluation_id=claim["evaluation_id"], revision=0, lease_epoch=1,
             trigger_key=trigger.trigger_key, next_state={"count": 1}, proposal=None,
         ))
+    if periodic:
+        # A changed schedule must not create another contribution in the same period.
+        with factory.begin() as db:
+            job = db.get(StrategyJob, seed.id)
+            other = uuid.uuid4().hex
+            job.occurrence_key = f"{other}:{now.date()}"
+            job.identity_json = dict(job.identity_json, schedule_id=other, occurrence_key=job.occurrence_key,
+                                     evaluation_id=f"session:{job.occurrence_key}:0")
+        current = repo.get_job_by_id(seed.id)
+        changed = SessionDecisions(factory, current, first.token_id, launch["session_nonce"])
+        with pytest.raises(HTTPException) as refused:
+            changed.begin(trigger)
+        assert refused.value.detail["rejection_reason"] == expected
+        return
     if case != "unknown":
         assert repo.report_process_cleanup(seed.id, state="confirmed", actor="sup-A", expected_attempt=1)
     result = asyncio.run(hosted_lifecycle.release(**auth, completion="exited", exit_code=1))
@@ -966,8 +988,9 @@ def test_session_restart(env, monkeypatch, case, expected):
     resumed = SessionDecisions(factory, second, second.token_id, retry["session_nonce"])
     checkpoint = resumed.checkpoint()
     assert checkpoint["state"] == {"count": 1} and checkpoint["watermark"] == watermark
-    with pytest.raises(HTTPException):
+    with pytest.raises(HTTPException) as duplicate:
         resumed.begin(trigger)
+    assert duplicate.value.detail["rejection_reason"] == "DECISION_PREDECESSOR_COMPLETED"
     with pytest.raises(hosted_lifecycle.HostedLifecycleError):
         asyncio.run(hosted_lifecycle.release(**auth, completion="exited", exit_code=1))
     assert resumed.begin(Begin(strategy_run_id=first.run_id, trigger_key="tick:2", snapshot={},
@@ -976,3 +999,261 @@ def test_session_restart(env, monkeypatch, case, expected):
     result = asyncio.run(hosted_lifecycle.release(**second_auth, completion="exited", exit_code=1))
     assert result["reason"] == "session_restart_budget_exhausted"
     assert len(alerts) == 1
+
+
+@pytest.mark.parametrize("case", [
+    "resume", "paused", "stale", "missing_grant", "unlisted", "inflight", "handoff_changed", "lost_receipt",
+    "unisolated", "unsafe_launch", "late_fill",
+])
+def test_live_session_restart_only_after_verified_restoration(env, monkeypatch, case):
+    from datetime import time
+    from fastapi import HTTPException
+    from backend.api.repositories.algo_worker_repo import SqlAlchemyAlgoWorkerRepository
+    from backend.broker_api.session import token_recovery
+    from backend.strategies import market_session, session_restart
+    from backend.strategies.models import HostedStrategySchedule, StrategyJob
+    from backend.strategies.session_decisions import Begin, Commit, SessionDecisions
+
+    factory, _ = env
+    account = f"kite:sim-{uuid.uuid4().hex}"
+    monkeypatch.setenv("HOSTED_LIVE_ENABLED", "1")
+    monkeypatch.setenv("HOSTED_LIVE_SESSION_RESTART", "1")
+    monkeypatch.setattr(session_restart, "_BACKOFF", (0, 0, 0))
+    monkeypatch.setattr(market_session, "verified_session_day", lambda *_: ((time.min, time.max), 7))
+    ready = False
+
+    async def prepare(scope):
+        assert scope == account
+        return ready
+
+    monkeypatch.setattr(token_recovery, "prepare_session_restart", prepare)
+    monkeypatch.setattr(token_recovery, "session_restart_ready", lambda scope, db: ready and scope == account)
+    alerts = []
+    monkeypatch.setattr(hosted_lifecycle, "alert_owner_nowait", lambda **kw: alerts.append(kw["message"]))
+    repo, seed = _seed_job(factory, autonomous=case != "missing_grant", mode="live", account=account)
+    monkeypatch.setenv("HOSTED_LIVE_SESSION_RESTART_STRATEGIES", "another" if case == "unlisted" else seed.strategy_id)
+    worker = SqlAlchemyAlgoWorkerRepository(factory)
+    app = FastAPI()
+    app.state.strategies_session_factory = factory
+    app.state.algo_worker_repository = worker
+    app.state.journal_service = StubJournalService()
+    request = make_request(app)
+    now = datetime.now(market_session.IST)
+    schedule_id = uuid.uuid4().hex
+    occurrence = f"{schedule_id}:{now.date()}"
+    opens = datetime.combine(now.date(), time.min, market_session.IST).isoformat()
+    closes = datetime.combine(now.date(), time.max, market_session.IST).isoformat()
+    with factory.begin() as db:
+        job = db.get(StrategyJob, seed.id)
+        job.job_kind = "continuous"
+        job.occurrence_key = occurrence
+        job.identity_json = dict(
+            evaluation_kind="session_occurrence", evaluation_id=f"session:{occurrence}:0",
+            occurrence_key=occurrence, schedule_id=schedule_id, session_date=now.date().isoformat(),
+            schedule_updated_at=now.isoformat(), due_at=opens, stop_at=closes,
+            opens_at=opens, closes_at=closes, calendar_version=7,
+        )
+        db.add(HostedStrategySchedule(
+            id=schedule_id, strategy_id=job.strategy_id, owner_id=job.owner_id, version_id=job.version_id,
+            job_kind=job.job_kind, account_scope=job.account_scope, execution_mode="live",
+            max_duration_s=job.max_duration_s, progress_deadline_s=job.progress_deadline_s,
+            schedule_kind="market_session", at_time="09:15", start_offset_min=0, stop_offset_min=0,
+            exchange="NSE", enabled=True, updated_at=now,
+        ))
+    auth = dict(strategy_repo=repo, worker_repo=worker, job_id=seed.id, lease_owner="sup-A",
+                lease_epoch=1, attempt=1)
+    launch = asyncio.run(hosted_lifecycle.prepare_launch(request, **auth))
+    first = repo.get_job_by_id(seed.id)
+    ledger = SessionDecisions(factory, first, first.token_id, launch["session_nonce"])
+    trigger = Begin(strategy_run_id=first.run_id, trigger_key="tick:1", snapshot={}, watermark={"slot": 1})
+    claim = ledger.begin(trigger)
+    if case != "inflight":
+        from backend.api.schemas.proposals import ProposalSubmitResponse
+        from backend.strategies.session_decisions import Proposal
+
+        delivered = case in ("resume", "lost_receipt")
+        ledger.commit(Commit(
+            strategy_run_id=first.run_id, evaluation_id=claim["evaluation_id"], revision=0, lease_epoch=1,
+            trigger_key=trigger.trigger_key, next_state={"count": 1},
+            proposal=Proposal(target_kind="single_instrument", payload={}) if delivered else None,
+        ))
+        if delivered:
+            def refuse(frozen):
+                proposal_id = str(uuid.uuid4())
+                if case != "lost_receipt":
+                    with factory.begin() as db:
+                        db.execute(text("""
+                            INSERT INTO public.strategy_plans (proposal_id,strategy_id,account_id,evaluation_id,
+                                evaluation_kind,job_id,strategy_run_id,target_kind,payload,payload_sha256,proposal_status)
+                            VALUES (:proposal,:strategy,:account,:evaluation,'session_occurrence',:job,:run,
+                                    'single_instrument','{}',repeat('a',64),'refused')
+                        """), dict(proposal=proposal_id, strategy=first.strategy_id, account=account,
+                                   evaluation=frozen.evaluation_id, job=first.id, run=first.run_id))
+                return ProposalSubmitResponse(proposal_id=proposal_id, status="refused")
+
+            ledger.deliver(claim["evaluation_id"], refuse)
+    assert repo.report_process_cleanup(seed.id, state="confirmed", actor="sup-A", expected_attempt=1)
+    result = asyncio.run(hosted_lifecycle.release(
+        **auth, completion="exited", exit_code=1, child_isolation=None if case == "unisolated" else "bwrap",
+    ))
+    assert asyncio.run(worker.get_token_status(first.token_id)) == "revoked"
+    with pytest.raises(HTTPException):
+        ledger.checkpoint()
+    if case == "unisolated":
+        assert result["reason"] == "session_restart_isolation_unverified"
+        assert not asyncio.run(hosted_lifecycle.restore_sessions(repo))["examined"]
+        return
+    if case in ("missing_grant", "unlisted"):
+        assert result["reason"] == ("session_restart_disabled" if case == "unlisted"
+                                    else "session_restart_authority_changed")
+        assert len(alerts) == 1
+        return
+    assert result["reason"] == session_restart.WAITING
+    assert asyncio.run(hosted_lifecycle.restore_sessions(repo)) == {"examined": 1, "queued": 0}
+    ready = True
+    # A cycle begun before the fence is insufficient even when it completed after.
+    with factory.begin() as db:
+        db.execute(text("""
+            INSERT INTO public.account_ingest_state
+                (account_id,ingest_generation,last_orders_fetch_at,last_complete_ingest_at)
+            VALUES (:account,1,now()-interval '1 hour',now())
+        """), {"account": account})
+    wakeup = asyncio.Event()
+    assert asyncio.run(hosted_lifecycle.restore_sessions(repo, ingest_wakeup=wakeup))["queued"] == 0
+    assert wakeup.is_set()
+    if case == "stale":
+        monkeypatch.setattr(session_restart, "_RESTORE_LIMIT", timedelta(0))
+    with factory.begin() as db:
+        db.execute(text("""
+            UPDATE public.account_ingest_state SET ingest_generation=2, last_orders_fetch_at=now(),
+                last_complete_ingest_at=now() WHERE account_id=:account
+        """), {"account": account})
+        if case == "paused":
+            db.get(HostedStrategySchedule, schedule_id).manual_paused_at = now
+        if case == "late_fill":
+            db.execute(text("""
+                INSERT INTO worker_live_execution_links (strategy_run_id, account_id, broker_order_id)
+                VALUES (:run, :account, :id)
+            """), dict(run=first.run_id, account=account, id=first.id))
+            db.execute(text("""
+                INSERT INTO order_state_projection
+                    (account_id, order_id, latest_status, latest_event_timestamp, terminal)
+                VALUES (:account, :id, 'CANCELLED', now(), true)
+            """), dict(account=account, id=first.id))
+            db.execute(text("""
+                INSERT INTO broker_trade_facts (account_id, trade_id, broker_order_id, instrument_token,
+                    exchange, tradingsymbol, product, transaction_type, quantity, ingest_generation)
+                VALUES (:account, :id, :id, 123, 'NSE', 'TEST', 'CNC', 'BUY', 1, 2)
+            """), dict(account=account, id=first.id))
+    if case == "resume":
+        # A broker write still being reconciled takes priority over restart.
+        with factory.begin() as db:
+            db.execute(text("""
+                INSERT INTO kite_write_claims (claim_id, account_id, exchange, tradingsymbol, product, side, quantity,
+                                                purpose, client_order_ref, state, source)
+                VALUES (:id, :account, 'NSE', 'TEST', 'CNC', 'BUY', 1, 'other', :id, 'pending', 'test')
+            """), {"id": first.id, "account": account})
+        assert not asyncio.run(hosted_lifecycle.restore_sessions(repo))["queued"]
+        with factory.begin() as db:
+            db.execute(text("UPDATE kite_write_claims SET state='not_sent' WHERE claim_id=:id"), {"id": first.id})
+    result = asyncio.run(hosted_lifecycle.restore_sessions(repo))
+    if case not in ("resume", "handoff_changed", "unsafe_launch"):
+        assert not result["queued"]
+        assert repo.get_job_by_id(seed.id).last_error == {
+            "late_fill": "session_restart_unsettled_fill",
+            "stale": "session_restart_restoration_timeout", "paused": "session_schedule_changed",
+            "inflight": "session_restart_work_pending", "lost_receipt": "session_restart_work_pending",
+        }[case]
+        assert len(alerts) == 1
+        return
+    assert result["queued"] == 1, repo.get_job_by_id(seed.id).last_error
+    assert not alerts and not asyncio.run(hosted_lifecycle.restore_sessions(repo))["examined"]
+    assert repo.claim_job(seed.id, lease_owner="sup-B", expected_attempt=2, expected_lease_epoch=1,
+                          lease_until=now + timedelta(minutes=10))
+    retry_auth = dict(auth, attempt=2, lease_epoch=2, lease_owner="sup-B")
+    if case == "unsafe_launch":
+        with pytest.raises(hosted_lifecycle.HostedLifecycleError):
+            asyncio.run(hosted_lifecycle.prepare_launch(request, **retry_auth))
+        assert not repo.get_job_by_id(seed.id).handoff_at
+        return
+    retry_auth["child_isolation"] = "bwrap"
+    if case == "handoff_changed":
+        original = worker.claim_run_session
+
+        async def invalidate(*args, **kwargs):
+            value = await original(*args, **kwargs)
+            with factory.begin() as db:
+                db.execute(text("UPDATE account_ingest_state SET status='stale' WHERE account_id=:account"),
+                           {"account": account})
+            return value
+
+        monkeypatch.setattr(worker, "claim_run_session", invalidate)
+        with pytest.raises(hosted_lifecycle.HostedLifecycleError):
+            asyncio.run(hosted_lifecycle.prepare_launch(request, **retry_auth))
+        denied = repo.get_job_by_id(seed.id)
+        assert denied.status == "recovery_required" and not denied.handoff_at
+        assert asyncio.run(worker.get_token_status(denied.token_id)) == "revoked"
+        return
+    retry = asyncio.run(hosted_lifecycle.prepare_launch(request, **retry_auth))
+    second = repo.get_job_by_id(seed.id)
+    assert second.token_id != first.token_id and second.run_id == first.run_id
+    assert retry["session_nonce"] != launch["session_nonce"]
+    assert not repo.record_progress(first)
+    assert repo.get_job_by_id(seed.id).last_progress_at is None
+    assert repo.record_progress(second)
+    from backend.strategies.execution_requests import ExecutionRequestService, ExecutionRequestConflict
+
+    with pytest.raises(HTTPException):
+        ledger.checkpoint()
+    resumed = SessionDecisions(factory, second, second.token_id, retry["session_nonce"])
+    assert resumed.checkpoint()["state"] == {"count": 1}
+    with pytest.raises(HTTPException):
+        resumed.begin(trigger)
+    current = resumed.begin(Begin(strategy_run_id=first.run_id, trigger_key="tick:2", snapshot={},
+                                  watermark={"slot": 2}))
+    assert current["sequence"] == 1
+    resumed.commit(Commit(strategy_run_id=second.run_id, evaluation_id=current["evaluation_id"],
+                          revision=current["revision"], lease_epoch=second.lease_epoch, trigger_key="tick:2",
+                          next_state={"count": 2}, proposal=Proposal(target_kind="single_instrument", payload={})))
+    plan_id = str(uuid.uuid4())
+
+    def validate(frozen):
+        from backend.api.schemas.proposals import PlanResponse
+
+        proposal_id, generation = str(uuid.uuid4()), str(uuid.uuid4())
+        with factory.begin() as db:
+            db.execute(text("""
+                INSERT INTO instrument_catalog_generations (id,status,published_at) VALUES (:id,'published',now())
+            """), {"id": generation})
+            db.execute(text("""
+                INSERT INTO strategy_plans (proposal_id,strategy_id,account_id,evaluation_id,evaluation_kind,
+                    job_id,strategy_run_id,target_kind,payload,payload_sha256,proposal_status,plan_id,plan_kind,
+                    plan_hash,logical_plan,resolved_plan,pinned_catalog_generation)
+                VALUES (:proposal,:strategy,:account,:evaluation,'session_occurrence',:job,:run,'single_instrument',
+                        '{}',repeat('a',64),'validated',:plan,'single_instrument',repeat('b',64),'{}','{}',:gen)
+            """), dict(proposal=proposal_id, strategy=second.strategy_id, account=account,
+                       evaluation=frozen.evaluation_id, job=second.id, run=second.run_id, plan=plan_id, gen=generation))
+        return ProposalSubmitResponse(proposal_id=proposal_id, status="validated", plan=PlanResponse(
+            proposal_id=proposal_id, plan_id=plan_id, strategy_id=second.strategy_id, account_id=account,
+            plan_kind="single_instrument", plan_hash="b" * 64, pinned_catalog_generation=generation,
+        ))
+
+    resumed.deliver(current["evaluation_id"], validate)
+    service = ExecutionRequestService(factory)
+    created = service.create_for_job(job=second, plan_id=plan_id, idempotency_key="fresh")
+    assert created["request"]["evaluation_id"] == current["evaluation_id"]
+    assert created["request"]["status"] == "queued"
+    assert service.create_for_job(job=second, plan_id=plan_id, idempotency_key="fresh")["idempotent"]
+    with pytest.raises(ExecutionRequestConflict) as stale:
+        service.create_for_job(job=first, plan_id=plan_id, idempotency_key="delayed")
+    assert stale.value.detail["rejection_reason"] == "HOSTED_ATTEMPT_FENCED"
+
+    # Same run, plan, version and receipt, but originating from the retired lease.
+    with factory.begin() as db:
+        db.execute(text("""
+            UPDATE hosted_session_decisions SET attempt=1, lease_epoch=1
+            WHERE strategy_id=:strategy AND evaluation_id=:evaluation
+        """), dict(strategy=second.strategy_id, evaluation=current["evaluation_id"]))
+    with pytest.raises(ExecutionRequestConflict) as stale:
+        service.create_for_job(job=second, plan_id=plan_id, idempotency_key="another-key")
+    assert stale.value.detail["rejection_reason"] == "PLAN_ATTEMPT_MISMATCH"

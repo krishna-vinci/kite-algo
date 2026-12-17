@@ -6103,3 +6103,58 @@ async def test_worker_exit_priority_uses_the_attributed_coordinate_and_available
     assert await worker_execution._live_leg_purposes(None, {}, orders) == ["other", "entry", "entry"]
     legs.side_effect = OSError("attributed positions unavailable")
     assert await worker_execution._live_leg_purposes(None, {}, orders) == ["entry"] * 3
+
+
+def test_session_first_evaluation_cannot_be_relabelled_as_a_scheduled_job():
+    from backend.api.routers.worker_proposals import _require_bound_evaluation
+
+    key = "session:schedule-1:2026-12-18:0"
+    job = SimpleNamespace(identity_json={"evaluation_id": key, "evaluation_kind": "session_occurrence"})
+    payload = SimpleNamespace(strategy_run_id="run", evaluation_id=key, evaluation_kind="scheduled_occurrence")
+    with pytest.raises(HTTPException) as denied:
+        _require_bound_evaluation(payload, job)
+    assert denied.value.status_code == 409
+    assert denied.value.detail["rejection_reason"] == "EVALUATION_IDENTITY_MISMATCH"
+
+
+@pytest.mark.asyncio
+async def test_proposal_db_keeps_capacity_until_disconnected_call_finishes(monkeypatch):
+    from threading import Event, get_ident
+
+    from backend.api.routers.worker_proposals import _proposal_db
+
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace()))
+    loop = asyncio.get_running_loop()
+    loop_thread_id = get_ident()
+    waiting = [asyncio.Event(), asyncio.Event()]
+    done = [Event(), Event()]
+    third_started = asyncio.Event()
+
+    def block(index):
+        assert get_ident() != loop_thread_id
+        loop.call_soon_threadsafe(waiting[index].set)
+        assert done[index].wait(5)
+
+    first, second = [asyncio.create_task(_proposal_db(request, block, index)) for index in range(2)]
+    third = None
+    try:
+        await asyncio.wait_for(asyncio.gather(*(marker.wait() for marker in waiting)), 2)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        third = asyncio.create_task(_proposal_db(request, loop.call_soon_threadsafe, third_started.set))
+        await asyncio.sleep(0)
+        assert not third_started.is_set()
+        assert request.app.state.proposal_db_slots.locked()
+        monkeypatch.setattr("backend.api.routers.worker_proposals._DECISION_QUEUE_SECONDS", 0.01)
+        with pytest.raises(HTTPException) as busy:
+            await _proposal_db(request, pytest.fail, "must not begin", starting_decision=True)
+        assert busy.value.status_code == 503
+        assert busy.value.detail["rejection_reason"] == "DECISION_QUEUE_FULL"
+        done[0].set()
+        await asyncio.wait_for(third_started.wait(), 2)
+        await third
+    finally:
+        for release in done:
+            release.set()
+        await asyncio.gather(second, *((third,) if third else ()), return_exceptions=True)

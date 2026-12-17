@@ -1314,9 +1314,10 @@ class SqlAlchemyStrategyRepository:
                 if self._session_job_block(session, strategy, job):
                     return False
                 if job.attempt > 1 and identity.get("evaluation_kind") == "session_occurrence":
-                    from backend.strategies.session_restart import authorized, predecessor
+                    from backend.strategies.session_restart import handoff_allowed
 
-                    if not predecessor(session, job) or not authorized(self, session, strategy, job):
+                    session.refresh(job, with_for_update=True)
+                    if not handoff_allowed(self, session, strategy, job):
                         return False
             result = session.execute(
                 update(StrategyJob)
@@ -1387,7 +1388,7 @@ class SqlAlchemyStrategyRepository:
         finally:
             session.close()
 
-    def record_progress(self, job_id: str) -> bool:
+    def record_progress(self, job: StrategyJob) -> bool:
         """Record a child-reported progress marker on a live job.
 
         Only the child-authenticated progress route calls this; the runner
@@ -1399,8 +1400,14 @@ class SqlAlchemyStrategyRepository:
             result = session.execute(
                 update(StrategyJob)
                 .where(
-                    StrategyJob.id == job_id,
-                    StrategyJob.status.in_(("starting", "running")),
+                    self._authority_clause(job.id, job.lease_owner, job.lease_epoch, job.attempt),
+                    StrategyJob.token_id == job.token_id,
+                    StrategyJob.token_id.is_not(None),
+                    StrategyJob.desired_state == "started",
+                    StrategyJob.stop_requested_at.is_(None),
+                    StrategyJob.lease_until > (
+                        func.clock_timestamp() if session.get_bind().dialect.name == "postgresql" else _utcnow()
+                    ),
                 )
                 .values(last_progress_at=_utcnow(), updated_at=_utcnow())
             )

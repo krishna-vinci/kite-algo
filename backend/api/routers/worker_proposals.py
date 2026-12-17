@@ -49,10 +49,7 @@ from typing import Any, Dict
 
 from fastapi import APIRouter, HTTPException, Request
 
-from backend.api.services.hosted_attempt import (
-    enforce_hosted_attempt_authority,
-    hosted_job_for_run,
-)
+from backend.api.services.hosted_attempt import enforce_hosted_attempt_authority
 from backend.api.routers.worker_shared import (
     _assert_run_access,
     _require_action,
@@ -70,6 +67,45 @@ from backend.strategies.session_decisions import Begin, Checkpoint, Commit, Sess
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/algo-workers", tags=["Algo Workers"])
+
+# A guarded delivery holds its ledger connection while the proposal store
+# reads and writes using a second connection. Leave room in the app's
+# ten-connection pool for protection, ingestion and operator requests.
+_PROPOSAL_DB_CONCURRENCY = 2
+_DECISION_QUEUE_SECONDS = 1.0
+
+
+async def _proposal_db(request: Request, operation, *args, starting_decision=False, **kwargs):
+    state = request.app.state
+    slots = getattr(state, "proposal_db_slots", None)
+    if slots is None:
+        slots = state.proposal_db_slots = asyncio.BoundedSemaphore(_PROPOSAL_DB_CONCURRENCY)
+    # Shed an unstarted claim under sustained load. Never time out a
+    # dispatched write, receipt lookup or delivery of committed work here.
+    if starting_decision:
+        try:
+            async with asyncio.timeout(_DECISION_QUEUE_SECONDS):
+                await slots.acquire()
+        except TimeoutError:
+            raise HTTPException(status_code=503, detail={"rejection_reason": "DECISION_QUEUE_FULL"}) from None
+    else:
+        await slots.acquire()
+    try:
+        task = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
+    except BaseException:
+        slots.release()
+        raise
+
+    def released(finished):
+        slots.release()
+        # Retrieve an exception even if the HTTP caller disconnected.
+        if not finished.cancelled():
+            finished.exception()
+
+    task.add_done_callback(released)
+    # A cancelled caller does not stop a synchronous operation. Retain its
+    # permit until the thread finishes and returns all connections.
+    return await asyncio.shield(task)
 
 
 def _strategies_session_factory(request: Request):
@@ -154,7 +190,6 @@ def _authority_for(
     request: Request,
     run: Dict[str, Any],
     payload: ProposalSubmitRequest,
-    *,
     hosted_job: Any = None,
 ) -> Dict[str, str]:
     """The run's durable binding, or a refusal. Never payload metadata."""
@@ -306,6 +341,7 @@ def _require_bound_evaluation(payload: ProposalSubmitRequest, hosted_job: Any) -
     if (
         submitted_id != bound_evaluation_id
         or submitted_kind != "scheduled_occurrence"
+        or identity.get("evaluation_kind") != "scheduled_occurrence"
     ):
         raise HTTPException(
             status_code=409,
@@ -330,14 +366,14 @@ async def _proposal_access(request: Request, run_id: str):
     # Hosted attempt fencing and session freshness come BEFORE any persistence:
     # a fenced, expired or superseded attempt must not be able to create an
     # envelope (or spend an evaluation identity) even with a valid-looking token.
-    await enforce_hosted_attempt_authority(request, token, run)
+    job = await enforce_hosted_attempt_authority(request, token, run)
     nonce = await require_active_worker_run_session(request, run)
-    return token, run, nonce, await hosted_job_for_run(request, run)
+    return token, run, nonce, job
 
 
 async def submit_proposal(request: Request, payload: ProposalSubmitRequest) -> ProposalSubmitResponse:
-    _, run, _, hosted_job = await _proposal_access(request, payload.strategy_run_id)
-    authority = _authority_for(request, run, payload, hosted_job=hosted_job)
+    token, run, nonce, hosted_job = await _proposal_access(request, payload.strategy_run_id)
+    authority = await _proposal_db(request, _authority_for, request, run, payload, hosted_job)
     target_kind = str(payload.target_kind or "")
     _require_option_market_source(
         request,
@@ -353,8 +389,10 @@ async def submit_proposal(request: Request, payload: ProposalSubmitRequest) -> P
     # without it a ready-made structure refuses SELECTION_POLICY_UNRESOLVABLE.
     job_id = _bound_job_id(payload, hosted_job)
     bound_evaluation_id = _bound_evaluation_id(hosted_job)
-    if bound_evaluation_id is not None:
-        identity = dict(hosted_job.identity_json or {})
+    factory = _strategies_session_factory(request)
+    ledger = None
+    identity = dict(getattr(hosted_job, "identity_json", None) or {})
+    if bound_evaluation_id is not None or identity.get("evaluation_kind") == "session_occurrence":
         if (
             payload.evaluation_kind == "run_now"
             and identity.get("evaluation_kind") == "scheduled_occurrence"
@@ -368,10 +406,18 @@ async def submit_proposal(request: Request, payload: ProposalSubmitRequest) -> P
                 "evaluation_kind": "scheduled_occurrence",
             })
         _require_bound_evaluation(payload, hosted_job)
+        if identity.get("evaluation_kind") == "session_occurrence":
+            if not nonce or not hosted_job.lease_owner or hosted_job.lease_epoch <= 0:
+                raise HTTPException(status_code=409, detail={"rejection_reason": "DECISION_SESSION_REQUIRED"})
+            ledger = SessionDecisions(factory, hosted_job, token.token_id, nonce)
 
-    with legacy_session_guard(_strategies_session_factory(request), authority["strategy_id"], payload.evaluation_id):
-        return _submit_envelope(_store(request, with_option_market=target_kind == "option_structure"),
-                                payload, authority, job_id)
+    store = _store(request, with_option_market=target_kind == "option_structure")
+    return await _proposal_db(request, _submit_guarded, factory, store, payload, authority, job_id, ledger)
+
+
+def _submit_guarded(factory, store, payload, authority, job_id, ledger):
+    with legacy_session_guard(factory, authority["strategy_id"], payload.evaluation_id, ledger=ledger):
+        return _submit_envelope(store, payload, authority, job_id)
 
 
 def _submit_envelope(store, payload, authority, job_id):
@@ -425,10 +471,10 @@ async def _decision_result(request, ledger, run, row):
     if row.status == "pending":
         payload = ledger.proposal(row)
         _require_bound_evaluation(payload, ledger.job)
-        authority = _authority_for(request, run, payload, hosted_job=ledger.job)
+        authority = await _proposal_db(request, _authority_for, request, run, payload, ledger.job)
         store = _store(request, with_option_market=payload.target_kind == "option_structure")
-        existing = await asyncio.to_thread(
-            store.find_by_evaluation, strategy_id=payload.strategy_id, evaluation_id=payload.evaluation_id,
+        existing = await _proposal_db(
+            request, store.find_by_evaluation, strategy_id=payload.strategy_id, evaluation_id=payload.evaluation_id,
         )
         if existing is not None:
             if any(existing[key] != value for key, value in {
@@ -443,7 +489,8 @@ async def _decision_result(request, ledger, run, row):
             )
             await _start_option_session_before_admission(request, payload=payload, target_kind=payload.target_kind)
 
-        row = await asyncio.to_thread(
+        row = await _proposal_db(
+            request,
             ledger.deliver, row.evaluation_id,
             lambda frozen: _submit_envelope(store, frozen, authority, ledger.job.id),
         )
@@ -463,18 +510,18 @@ async def _decision_result(request, ledger, run, row):
 @router.post("/worker/decisions/checkpoint")
 async def decision_checkpoint(request: Request, payload: Checkpoint):
     ledger, _ = await _ledger(request, payload)
-    return await asyncio.to_thread(ledger.checkpoint)
+    return await _proposal_db(request, ledger.checkpoint)
 
 
 @router.post("/worker/decisions/begin")
 async def begin_decision(request: Request, payload: Begin):
     ledger, run = await _ledger(request, payload)
-    row = await asyncio.to_thread(ledger.begin, payload)
+    row = await _proposal_db(request, ledger.begin, payload, starting_decision=True)
     return await _decision_result(request, ledger, run, row)
 
 
 @router.post("/worker/decisions/commit")
 async def commit_decision(request: Request, payload: Commit):
     ledger, run = await _ledger(request, payload)
-    row = await asyncio.to_thread(ledger.commit, payload)
+    row = await _proposal_db(request, ledger.commit, payload)
     return await _decision_result(request, ledger, run, row)

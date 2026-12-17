@@ -182,7 +182,7 @@ def _as_utc(value: datetime) -> datetime:
     return value.astimezone(timezone.utc)
 
 
-def _enforce_sync(request: Request, token: WorkerToken, run: Dict[str, Any]) -> None:
+def _enforce_sync(request: Request, token: WorkerToken, run: Dict[str, Any]) -> Optional[StrategyJob]:
     if not is_hosted_run(run):
         return
     repo = _strategies_repo(request)
@@ -194,6 +194,7 @@ def _enforce_sync(request: Request, token: WorkerToken, run: Dict[str, Any]) -> 
             strategy_run_id=str(run.get("strategy_run_id") or ""),
         )
     _validate_authority(job, token, run)
+    return job
 
 
 def _enforce_read_sync(request: Request, token: WorkerToken) -> Optional[StrategyJob]:
@@ -209,7 +210,7 @@ def _enforce_read_sync(request: Request, token: WorkerToken) -> Optional[Strateg
 
 async def enforce_hosted_attempt_authority(
     request: Request, token: WorkerToken, run: Optional[Dict[str, Any]]
-) -> None:
+) -> Optional[StrategyJob]:
     """Refuse a hosted child mutation with stale/expired/fenced authority.
 
     No-op for an external (non-hosted) run. Raises 403/409 for a hosted run whose
@@ -217,7 +218,7 @@ async def enforce_hosted_attempt_authority(
     """
     if not is_hosted_run(run):
         return
-    await asyncio.to_thread(_enforce_sync, request, token, run)
+    return await asyncio.to_thread(_enforce_sync, request, token, run)
 
 
 async def enforce_hosted_read_authority(
@@ -441,5 +442,5 @@ async def record_hosted_progress(
     if job is None:
         raise _reject(403, "HOSTED_ATTEMPT_UNKNOWN", strategy_run_id=run_id)
     await asyncio.to_thread(_validate_authority, job, token, run)
-    updated = await asyncio.to_thread(repo.record_progress, job.id)
+    updated = await asyncio.to_thread(repo.record_progress, job)
     return {"job_id": job.id, "strategy_run_id": run_id, "updated": bool(updated)}

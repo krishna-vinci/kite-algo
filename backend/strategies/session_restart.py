@@ -1,32 +1,81 @@
-"""One optional same-run retry for confirmed, work-free paper session failures."""
+"""Same-run recovery after confirmed child death. Unknown exposure stays fenced."""
 
 import os
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
-from sqlalchemy import text
+from sqlalchemy import select, text
 
 from backend.strategies.models import StrategyJob, StrategyJobReconciliation
 from backend.strategies.service import new_reconciliation_id
 
 QUEUED = "paper_session_restart_queued"
+LIVE_QUEUED = "live_session_restart_queued"
+WAITING = "session_restart_awaiting_restoration"
 _ACTOR = "host:paper_session_restart"
+_LIVE_ACTOR = "host:live_session_restart"
+_BACKOFF = (1, 3, 7)
+_RESTORE_LIMIT = timedelta(seconds=45)
+
+
+def _enabled(job):
+    from backend.strategies.live_settings import hosted_live_enabled
+
+    if job.execution_mode == "paper":
+        return os.getenv("HOSTED_PAPER_SESSION_RESTART") == "1"
+    allowed = os.getenv("HOSTED_LIVE_SESSION_RESTART_STRATEGIES", "").split(",")
+    return (job.execution_mode == "live" and hosted_live_enabled()
+            and os.getenv("HOSTED_LIVE_SESSION_RESTART") == "1"
+            and job.strategy_id in {key.strip() for key in allowed if key.strip()})
+
+
+def _live_window(db, job):
+    """Compare the original occurrence against the current verified calendar."""
+    from backend.strategies.models import HostedStrategySchedule
+    from backend.strategies.scheduling import _session_occurrence
+
+    bound = job.identity_json
+    schedule = db.get(HostedStrategySchedule, bound["schedule_id"])
+    occ = _session_occurrence(
+        {name: getattr(schedule, name) for name in ("id", "exchange", "start_offset_min", "stop_offset_min")},
+        date.fromisoformat(bound["session_date"]),
+    )
+    return (not occ.session_skip and occ.occurrence_key == job.occurrence_key
+            and occ.calendar_version is not None and occ.calendar_version == bound.get("calendar_version")
+            and all(datetime.fromisoformat(bound[k]) == getattr(occ, k)
+                    for k in ("due_at", "stop_at", "opens_at", "closes_at")))
+
+
+def _live_ready(db, job, retired_at):
+    from backend.broker_api.session.token_recovery import session_restart_ready
+    from backend.strategies.settlement import broker_snapshot_max_age_seconds
+
+    # Check a cycle that STARTED after the fence. An old cycle that happened
+    # to finish after release cannot settle a just-lost broker reply.
+    return session_restart_ready(job.account_scope, db=db) and db.scalar(text("""
+        SELECT 1 FROM public.account_ingest_state
+        WHERE account_id=:account AND status='idle' AND ingest_generation>0
+          AND last_orders_fetch_at >= :retired AND last_orders_fetch_at <= last_complete_ingest_at
+          AND last_complete_ingest_at BETWEEN clock_timestamp() - make_interval(secs => :age)
+                                          AND clock_timestamp()
+        FOR SHARE
+    """), dict(account=job.account_scope, retired=retired_at, age=min(30, broker_snapshot_max_age_seconds())))
 
 
 def authorized(repo, db, strategy, job):
-    """No grant history, or the same immutable paper grant predating this job."""
+    """Live recovery always requires a current autonomous grant predating the job."""
     from backend.strategies.execution_authorization import ExecutionAuthorizationService
     from backend.strategies.models import HostedStrategyVersion
 
-    if job.execution_mode != "paper" or os.getenv("HOSTED_PAPER_SESSION_RESTART") != "1":
+    if not _enabled(job):
         return False
     auth = ExecutionAuthorizationService(repo.session_factory)
     if strategy.authorization_mode == "approval_based":
-        return auth._latest_grant(db, strategy.id, None) is None
+        return job.execution_mode == "paper" and auth._latest_grant(db, strategy.id, None) is None
     version = db.get(HostedStrategyVersion, job.version_id)
     snapshot = auth.policy_snapshot(db, strategy)
     check = auth.evaluate(
         strategy_id=strategy.id, mode=strategy.authorization_mode, account_id=job.account_scope,
-        environment="paper", version_id=job.version_id, source_sha256=version.source_sha256,
+        environment=job.execution_mode, version_id=job.version_id, source_sha256=version.source_sha256,
         policy_hash=auth.policy_hash_for(snapshot), session=db,
     )
     grant = check["grant"]
@@ -35,17 +84,12 @@ def authorized(repo, db, strategy, job):
         and grant["canonical_strategy_id"] == job.strategy_id
         and grant["issued_at"] <= job.created_at and grant["created_at"] <= job.created_at
         and snapshot["admission"]["account_id"] == job.account_scope
-        and not ({"shared_options_funding", "setup_loss_stop"} & snapshot.keys())
+        and not ({"shared_options_funding", "setup_loss_stop", "uncovered_option_scope"} & snapshot.keys())
     )
 
 
-def _eligible(repo, db, strategy, job, old_token):
-    from backend.broker_api.orders.admission import has_open_claims
-    from backend.strategies.attribution import SqlAttributionStore, StrategyAttributionService
-    from backend.strategies.continuation import ContinuationCollector, interval_paper_work_pending
-    from backend.strategies.settlement import ExecutionBarrier, enumerate_inflight_work
-
-    if job.execution_mode != "paper" or os.getenv("HOSTED_PAPER_SESSION_RESTART") != "1":
+def _eligibility_block(repo, db, strategy, job):
+    if not _enabled(job):
         return "session_restart_disabled"
     if (
         strategy.status != "active" or not authorized(repo, db, strategy, job)
@@ -59,46 +103,139 @@ def _eligible(repo, db, strategy, job, old_token):
     blocked = repo._session_job_block(db, strategy, job)
     if blocked:
         return blocked
+    if job.execution_mode == "live" and not _live_window(db, job):
+        return "session_restart_calendar_changed"
+    return None
+
+
+def _eligible(repo, db, strategy, job, old_token, *, proof=None, handoff=False):
+    from backend.broker_api.orders.admission import has_open_claims
+    from backend.strategies.attribution import SqlAttributionStore, StrategyAttributionService
+    from backend.strategies.continuation import ContinuationCollector, interval_paper_work_pending
+    from backend.strategies.interval_protection import has_exit
+    from backend.strategies.settlement import ExecutionBarrier, enumerate_inflight_work
+
+    blocked = _eligibility_block(repo, db, strategy, job)
+    if blocked:
+        return blocked
+    live = job.execution_mode == "live"
     params = dict(strategy=job.strategy_id, account=job.account_scope, run=job.run_id,
-                  token=old_token, job=job.id, owner=job.owner_id, template=strategy.template_id)
-    if not db.scalar(text("""
-        SELECT 1 FROM public.algo_worker_runs r
-        JOIN public.algo_worker_tokens t ON t.token_id=r.token_id
+                  token=old_token, job=job.id, owner=job.owner_id, template=strategy.template_id,
+                  mode=job.execution_mode, attempt=str(job.attempt - int(proof is not None)),
+                  current=job.token_id if handoff else old_token, handoff=handoff)
+    runtime = db.scalar(text("""
+        SELECT r.runtime_state_json FROM public.algo_worker_runs r
+        JOIN public.algo_worker_tokens t ON t.token_id=:token
         JOIN public.strategy_run_bindings b ON b.strategy_run_id=r.strategy_run_id
         WHERE r.strategy_run_id=:run AND r.status='open' AND r.template_id=:template
-          AND r.execution_mode='paper' AND r.account_scope=:account
-          AND r.worker_session_nonce IS NULL AND r.worker_session_claimed_at IS NULL
-          AND t.token_id=:token AND t.status='revoked' AND t.account_scope=:account
+          AND r.execution_mode=:mode AND r.account_scope=:account AND r.token_id=:current
+          AND (r.worker_session_nonce IS NOT NULL)=:handoff
+          AND (r.worker_session_claimed_at IS NOT NULL)=:handoff
+          AND t.status='revoked' AND t.account_scope=:account
           AND t.metadata_json->>'source'='hosted_supervisor'
-          AND t.metadata_json->>'hosted_job_id'=:job AND t.metadata_json->>'hosted_attempt'='1'
+          AND t.metadata_json->>'hosted_job_id'=:job AND t.metadata_json->>'hosted_attempt'=:attempt
           AND t.metadata_json->>'hosted_strategy_id'=:strategy AND t.expires_at>clock_timestamp()
           AND b.strategy_id=:strategy AND b.owner_id=:owner AND b.account_id=:account
-          AND b.execution_environment='paper' AND b.binding_source='hosted_job'
-        FOR NO KEY UPDATE OF r,t
-    """), params):
+          AND b.execution_environment=:mode AND b.binding_source='hosted_job'
+        FOR NO KEY UPDATE OF r,t,b
+    """), params)
+    if runtime is None:
         return "session_restart_retirement_unverified"
-
+    if has_exit(runtime.get("backend_protection_state") or {}) or (
+        runtime.get("runtime_recovery") or {}
+    ).get("action_required"):
+        return "session_restart_protection_pending"
+    if handoff and not db.scalar(text("""
+        SELECT 1 FROM public.algo_worker_tokens
+        WHERE token_id=:current AND status='active' AND account_scope=:account
+          AND expires_at>clock_timestamp() AND metadata_json->>'hosted_job_id'=:job
+          AND metadata_json->>'hosted_attempt'=:new_attempt FOR NO KEY UPDATE
+    """), {**params, "new_attempt": str(job.attempt)}):
+        return "session_restart_credential_mismatch"
+    if live:
+        retired = datetime.fromisoformat(proof["recovery_required_at"]) if proof else job.recovery_required_at
+        if not _live_ready(db, job, retired):
+            return WAITING
     coords = dict(account_id=job.account_scope, strategy_id=job.strategy_id)
-    book = dict(**coords, execution_environment="paper")
+    book = dict(**coords, execution_environment=job.execution_mode)
     ExecutionBarrier(repo.session_factory).lock_book(db, **book)
-    scope = dict(**coords, environment="paper")
+    scope = dict(**coords, environment=job.execution_mode)
     collector = ContinuationCollector(session_factory=repo.session_factory)
+    # The ordinary ingestion/recovery workers may still be settling an
+    # accepted send. Wait behind their evidence, never resubmit it here.
+    if has_open_claims(db, job.account_scope) or enumerate_inflight_work(db=db, **book):
+        return WAITING if live and not proof else "session_restart_work_pending"
     if (
-        has_open_claims(db, job.account_scope)
-        or enumerate_inflight_work(db=db, **book)
-        or interval_paper_work_pending(db, **coords)
+        (not live and interval_paper_work_pending(db, **coords))
         or collector.option_run_work(session=db, **scope)["state"] != "none"
         or db.scalar(text("""
             SELECT EXISTS (SELECT FROM public.hosted_session_decisions
-                           WHERE strategy_id=:strategy AND status <> 'noop')
+                           WHERE strategy_id=:strategy AND execution_environment=:mode
+                             AND status IN ('claimed','pending'))
                 OR EXISTS (SELECT FROM public.algo_worker_intents WHERE strategy_run_id=:run)
-                OR EXISTS (SELECT FROM public.strategy_plans WHERE strategy_id=:strategy)
-                OR EXISTS (SELECT FROM public.hosted_execution_requests WHERE strategy_id=:strategy)
+                OR EXISTS (SELECT FROM public.hosted_execution_requests WHERE strategy_id=:strategy
+                           AND execution_environment=:mode AND (status NOT IN ('executed','refused','rejected')
+                           OR hold_status IN ('active','renewed','action_required')
+                           OR (live_state IS NOT NULL AND live_state <> 'settled')))
+                OR EXISTS (
+                    SELECT FROM public.hosted_session_decisions d
+                    WHERE d.run_id=:run AND d.status='delivered' AND NOT EXISTS (
+                        SELECT FROM public.strategy_plans p
+                        WHERE p.strategy_id=:strategy AND p.strategy_run_id=:run AND p.job_id=:job
+                          AND p.evaluation_id=d.evaluation_id AND p.account_id=:account
+                          AND p.evaluation_kind='session_occurrence'
+                          AND p.target_kind=d.proposal->>'target_kind' AND p.payload=d.proposal->'payload'
+                          AND p.proposal_id::text=d.proposal_result->>'proposal_id'
+                          AND p.proposal_status=d.proposal_result->>'status'
+                          AND p.plan_id::text IS NOT DISTINCT FROM d.proposal_result#>>'{plan,plan_id}'))
+                OR EXISTS (
+                    SELECT FROM public.strategy_plans p
+                    LEFT JOIN public.hosted_session_decisions d ON d.strategy_id=p.strategy_id
+                      AND d.evaluation_id=p.evaluation_id AND d.run_id=:run AND d.job_id=:job
+                      AND d.status='delivered'
+                    WHERE p.strategy_run_id=:run AND (
+                      d.evaluation_id IS NULL OR p.proposal_status='received'
+                      OR (p.proposal_status='validated' AND NOT EXISTS (
+                        SELECT FROM public.hosted_execution_requests x WHERE x.plan_id=p.plan_id
+                          AND x.strategy_run_id=:run AND x.job_id=:job AND x.execution_environment=:mode
+                          AND x.status IN ('executed','refused','rejected')))))
         """), params)
     ):
         return "session_restart_work_pending"
-    # Rebuild under the book lock. A stale or previously absent publication
-    # cannot count as evidence of a clean attempt.
+    # The replacement can restore the last committed state, never an old
+    # decision or a legacy process-local evaluation counter.
+    if live and not db.scalar(text("""
+        SELECT 1 FROM public.hosted_session_decisions
+        WHERE strategy_id=:strategy AND run_id=:run AND job_id=:job AND owner_id=:owner
+          AND account_id=:account AND execution_environment=:mode AND attempt=CAST(:attempt AS int)
+          AND version_id=:version AND occurrence_key=:occurrence AND lease_epoch=:epoch
+          AND schema_version=1 AND status IN ('noop','delivered') LIMIT 1
+    """), {**params, "version": job.version_id, "occurrence": job.occurrence_key,
+           "epoch": job.lease_epoch - int(proof is not None)}):
+        return "session_restart_checkpoint_missing"
+    # The broker can report a late partial fill for a locally terminal order.
+    # The attribution fold below only consumes local order_trade_fills.
+    if live and db.scalar(text("""
+        WITH owned AS (
+            SELECT broker_order_id, strategy_run_id FROM public.worker_live_execution_links
+            WHERE account_id=:account
+            UNION ALL
+            SELECT broker_order_id, strategy_run_id FROM public.live_order_intents
+            WHERE account_id=:account
+        )
+        SELECT 1 FROM owned o
+        JOIN public.strategy_run_bindings b USING (strategy_run_id)
+        JOIN public.broker_trade_facts f ON f.account_id=:account AND f.broker_order_id=o.broker_order_id
+        WHERE b.account_id=:account AND b.strategy_id=:strategy AND b.execution_environment='live'
+          AND NOT EXISTS (
+            SELECT FROM public.order_trade_fills t
+            WHERE t.account_id=f.account_id AND t.order_id=f.broker_order_id AND t.trade_id=f.trade_id
+              AND t.instrument_token=f.instrument_token AND t.quantity=f.quantity
+              AND t.transaction_type=f.transaction_type AND t.product=f.product
+              AND t.exchange=f.exchange AND t.tradingsymbol=f.tradingsymbol
+          ) LIMIT 1
+    """), params):
+        return "session_restart_unsettled_fill"
     prior = collector._book_state(db, **scope)
     if prior.get("book_state") != "not_published" and (
         prior.get("book_state") != "published" or prior.get("exposure_state") != "flat"
@@ -107,7 +244,7 @@ def _eligible(repo, db, strategy, job, old_token):
     store = SqlAttributionStore(session_factory=repo.session_factory)
     fold, details = StrategyAttributionService(store)._snapshot_pipeline(**book)
     store.recompute_publish(**book, resolve_and_fold=fold, db=db, commit=False)
-    if details["anomalies"] or details["unresolved"] or details["folded_facts"]:
+    if details["anomalies"] or details["unresolved"]:
         return "session_restart_prior_trades"
     state = collector._book_state(db, **scope)
     if (state.get("book_state") != "published" or state.get("exposure_state") != "flat"
@@ -116,96 +253,172 @@ def _eligible(repo, db, strategy, job, old_token):
     return None
 
 
-def consider_restart(repo, released):
+def probe_allowed(job):
+    return (_enabled(job) and job.desired_state == "started" and not job.stop_requested_at
+            and job.recovery_required_at and datetime.now(timezone.utc) - job.recovery_required_at < _RESTORE_LIMIT)
+
+
+def waiting_jobs(repo):
+    """Persist the wait across API outages. No broker work under DB locks."""
+    with repo.session_factory() as db:
+        return list(db.scalars(select(StrategyJob).where(
+            StrategyJob.execution_mode == "live", StrategyJob.status == "recovery_required",
+            StrategyJob.last_error == WAITING, StrategyJob.reconciled_at.is_(None),
+            select(StrategyJobReconciliation.id).where(
+                StrategyJobReconciliation.job_id == StrategyJob.id,
+                StrategyJobReconciliation.attempt == StrategyJob.attempt,
+                StrategyJobReconciliation.actor_id == _LIVE_ACTOR,
+                StrategyJobReconciliation.reason_code == WAITING,
+            ).exists(),
+        ).order_by(StrategyJob.recovery_required_at).limit(20)))
+
+
+def consider_restart(repo, released, *, sweep=False, restored=False, child_isolation=None):
     """After release, compare and audit the failed attempt before requeueing."""
     try:
-        return _record_restart(repo, released)
+        return _record_restart(repo, released, sweep=sweep, restored=restored, child_isolation=child_isolation)
     except Exception:
         # A failed book publication can roll the transaction back. Never retry
         # the decision after losing evidence. Only persist the refusal.
-        return _record_restart(repo, released, unavailable=True)
+        return _record_restart(repo, released, sweep=sweep, unavailable=True)
 
 
-def _record_restart(repo, released, *, unavailable=False):
+def _record_restart(repo, released, *, sweep, restored=False, unavailable=False, child_isolation=None):
     with repo.session_factory() as db, db.begin():
+        db.execute(text("SET LOCAL lock_timeout = '750ms'"))
         strategy = repo._lock_strategy(db, released.strategy_id, released.owner_id)
         job = db.get(StrategyJob, released.id, with_for_update=True)
         if (not job or job.status != "recovery_required" or job.reconciled_at
+                or (sweep and job.last_error != WAITING)
                 or any(getattr(job, k) != getattr(released, k) for k in (
                     "attempt", "run_id", "token_id", "lease_epoch", "lease_owner"))):
             return "session_restart_attempt_changed"
-        if unavailable:
-            reason = "session_restart_evidence_unavailable"
-        elif job.attempt != 1:
-            reason = "session_restart_budget_exhausted"
-        elif (
-            job.process_cleanup_state != "confirmed" or job.process_cleanup_actor != job.lease_owner
-            or job.completion_state != "exited" or (job.exit_code or 0) <= 0
-            or not job.process_cleanup_at or not job.handoff_at or not job.completion_at
-            or not job.handoff_at <= job.process_cleanup_at <= job.completion_at
-            or not released.lease_until or job.completion_at >= released.lease_until
-        ):
-            reason = "session_restart_death_unverified"
-        else:
-            reason = _eligible(repo, db, strategy, job, job.token_id)
+        live = job.execution_mode == "live"
+        actor = _LIVE_ACTOR if live else _ACTOR
+        queued = LIVE_QUEUED if live else QUEUED
+        now = db.scalar(text("SELECT clock_timestamp()"))
         evidence = {k: getattr(job, k) for k in (
             "lease_epoch", "lease_owner", "token_id", "exit_code", "process_cleanup_state",
             "process_cleanup_actor", "completion_state", "logs_discarded", "logs_source", "log_ref",
         )}
         for k in ("completion_at", "handoff_at", "process_cleanup_at", "recovery_required_at", "last_progress_at"):
             evidence[k] = getattr(job, k).isoformat() if getattr(job, k) else None
+        if live:
+            # A sweep has to reproduce the trusted release evidence below.
+            evidence["child_isolation"] = "bwrap" if sweep else child_isolation
+        if unavailable:
+            reason = "session_restart_evidence_unavailable"
+        elif live and not sweep and child_isolation != "bwrap":
+            reason = "session_restart_isolation_unverified"
+        elif not live and job.attempt != 1:
+            reason = "session_restart_budget_exhausted"
+        elif (
+            job.process_cleanup_state != "confirmed" or job.process_cleanup_actor != job.lease_owner
+            or job.completion_state != "exited" or not job.exit_code
+            or not job.process_cleanup_at or not job.handoff_at or not job.completion_at
+            or not job.handoff_at <= job.process_cleanup_at <= job.completion_at
+            or (not sweep and (not released.lease_until or job.completion_at >= released.lease_until))
+        ):
+            reason = "session_restart_death_unverified"
+        elif live:
+            # Only the original release can open this window. A sweep cannot
+            # create a death proof or silently change the released attempt.
+            recent = db.query(StrategyJobReconciliation).filter_by(
+                strategy_id=job.strategy_id, actor_id=actor, reason_code=queued,
+            ).filter(StrategyJobReconciliation.created_at >= now - timedelta(minutes=15)).count()
+            reason = _eligibility_block(repo, db, strategy, job)
+            if not reason and recent >= len(_BACKOFF):
+                reason = "session_restart_budget_exhausted"
+            if not reason and not sweep:
+                reason = WAITING
+            if not reason:
+                proof = db.query(StrategyJobReconciliation).filter_by(
+                    job_id=job.id, attempt=job.attempt, actor_id=actor, reason_code=WAITING,
+                ).one_or_none()
+                if not proof or proof.evidence_json != evidence:
+                    reason = "session_restart_retirement_unverified"
+                elif now - job.recovery_required_at >= _RESTORE_LIMIT:
+                    reason = "session_restart_restoration_timeout"
+                elif not restored or now - job.recovery_required_at < timedelta(seconds=_BACKOFF[recent]):
+                    return WAITING
+                else:
+                    reason = _eligible(repo, db, strategy, job, job.token_id)
+                    if reason == WAITING:
+                        return WAITING
+        else:
+            reason = _eligible(repo, db, strategy, job, job.token_id)
         db.add(StrategyJobReconciliation(
             id=new_reconciliation_id(), job_id=job.id, strategy_id=job.strategy_id, owner_id=job.owner_id,
             attempt=job.attempt, run_id=job.run_id, outcome="blocked" if reason else "continuation",
-            reason_code=reason or QUEUED, actor_id=_ACTOR, evidence_json=evidence,
+            reason_code=reason or queued, actor_id=actor, evidence_json=evidence,
         ))
         job.last_error = reason
-        job.updated_at = datetime.now(timezone.utc)
+        job.updated_at = now
         if not reason:
             job.status = "queued"
             job.attempt += 1
-            for key in evidence.keys() - {"lease_epoch", "logs_discarded"}:
+            for key in evidence.keys() - {"lease_epoch", "logs_discarded", "child_isolation"}:
                 setattr(job, key, None)
             job.logs_discarded = False
-        return reason or QUEUED
+        return reason or queued
 
 
 def predecessor(db, job):
-    if job.attempt != 2 or job.execution_mode != "paper":
+    if job.attempt < 2 or job.execution_mode not in ("paper", "live"):
         return None
+    live = job.execution_mode == "live"
     proof = db.query(StrategyJobReconciliation).filter_by(
         job_id=job.id, strategy_id=job.strategy_id, owner_id=job.owner_id, run_id=job.run_id,
-        attempt=1, actor_id=_ACTOR, reason_code=QUEUED, outcome="continuation",
+        attempt=job.attempt - 1, actor_id=_LIVE_ACTOR if live else _ACTOR,
+        reason_code=LIVE_QUEUED if live else QUEUED, outcome="continuation",
     ).one_or_none()
-    if proof and proof.evidence_json["lease_epoch"] + 1 == job.lease_epoch:
-        return proof.evidence_json["token_id"]
+    if (proof and proof.evidence_json["lease_epoch"] + 1 == job.lease_epoch
+            and (not live or proof.evidence_json.get("child_isolation") == "bwrap")):
+        return proof.evidence_json
     return None
+
+
+def handoff_allowed(repo, db, strategy, job):
+    db.execute(text("SET LOCAL lock_timeout = '750ms'"))
+    proof = predecessor(db, job)
+    if not proof or not job.lease_until or job.lease_until <= datetime.now(timezone.utc):
+        return False
+    if _eligible(repo, db, strategy, job, proof["token_id"], proof=proof, handoff=True):
+        return False
+    # Folding a long book can cross a lease deadline or token rotation.
+    return (job.lease_until > db.scalar(text("SELECT clock_timestamp()"))
+            and not _eligibility_block(repo, db, strategy, job)
+            and (job.execution_mode != "live" or _live_ready(
+                db, job, datetime.fromisoformat(proof["recovery_required_at"]),
+            )))
 
 
 def rebind(repo, claimed, token_id):
     """Rotate the run credential under the new lease. Its immutable binding stays intact."""
     with repo.session_factory() as db, db.begin():
+        db.execute(text("SET LOCAL lock_timeout = '750ms'"))
         strategy = repo._lock_strategy(db, claimed.strategy_id, claimed.owner_id)
         job = db.get(StrategyJob, claimed.id, with_for_update=True)
-        old = predecessor(db, job)
+        proof = predecessor(db, job)
+        old = proof and proof["token_id"]
         if (
             not old or job.token_id != token_id or job.status != "starting" or job.handoff_at
             or job.lease_owner != claimed.lease_owner or job.lease_epoch != claimed.lease_epoch
             or job.run_id != claimed.run_id or job.lease_until <= datetime.now(timezone.utc)
-            or _eligible(repo, db, strategy, job, old)
+            or _eligible(repo, db, strategy, job, old, proof=proof)
         ):
             raise ValueError("session_restart_recheck_failed")
         changed = db.execute(text("""
             UPDATE public.algo_worker_runs r
             SET token_id=:fresh, last_heartbeat_at=NULL, updated_at=now(),
-                metadata_json=jsonb_set(r.metadata_json,'{hosted_attempt}','2'),
-                runtime_state_json=jsonb_set(r.runtime_state_json,'{hosted,attempt}','2')
+                metadata_json=jsonb_set(r.metadata_json,'{hosted_attempt}',to_jsonb(CAST(:attempt AS int))),
+                runtime_state_json=jsonb_set(r.runtime_state_json,'{hosted,attempt}',to_jsonb(CAST(:attempt AS int)))
             FROM public.algo_worker_tokens t, public.algo_worker_tokens f
             WHERE r.strategy_run_id=:run AND r.token_id=:old AND t.token_id=:old
               AND f.token_id=:fresh AND f.status='active' AND f.account_scope=t.account_scope
               AND f.expires_at<=t.expires_at AND f.expires_at>clock_timestamp()
               AND f.allowed_modes <@ t.allowed_modes AND f.allowed_actions <@ t.allowed_actions
               AND f.allowed_templates <@ t.allowed_templates
-        """), dict(old=old, fresh=token_id, run=job.run_id))
+        """), dict(old=old, fresh=token_id, run=job.run_id, attempt=job.attempt))
         if changed.rowcount != 1:
             raise ValueError("session_restart_credential_mismatch")

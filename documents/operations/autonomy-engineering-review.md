@@ -232,3 +232,84 @@ This check exercises the gateway against an application stub on loopback. It lea
 `PYTHON_DOTENV_DISABLED=1 A1_EXECUTOR_PG_TEST=1 RECONCILIATION_PG_ADMIN=postgresql://postgres:testonly@127.0.0.1:15433/postgres DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated timeout 240 .venv/bin/python -m pytest tests/execution/reduction/test_executor_postgres.py -k "corporate_action" -q -x --tb=short --show-capture=no --disable-warnings` passed 7, 136 deselected, 5 warnings on both runs including the final future-timestamp regression.
 
 Platform reference text. Confirming a suspected split or bonus requires a matching Kite holding no more than 120 seconds old. Absent or invalid holdings revoke the latest observation immediately. A failed holdings request cannot advance freshness. The 120-second choice covers two default account-ingest periods (backend/app/background.py:99–103). Slower custom schedules can leave confirmation unavailable between polls. No extra broker request at confirmation, external owner alert, deployment, funds or live action.
+
+## C · Fence retired workers and gate same-run session recovery
+
+Includes the period claims used by D and attempt isolation shared with E.
+
+- `backend/strategies/session_restart.py` adds a durable wait after confirmed death, a 45-second limit, up to three live retries per setup in 15 minutes with minimum 1/3/7-second delays, and a fresh account and book check at requeue, token rotation and handoff. Only exact eligible setup IDs can restart.
+- `backend/strategies/repository.py` locks and rechecks the job, credentials, lease and book at final handoff.
+- `backend/strategies/session_decisions.py` in `_latest` and `begin` only allows a verified prior no-op or settled delivered checkpoint across a retry. Canonical weekly/monthly trigger keys cannot be claimed again through another schedule for that setup and environment.
+- `backend/strategies/supervisor.py` in `_recovery_pass` only calls the authenticated restore endpoint independently of child heartbeat threads.
+- `backend/strategies/supervisor_api.py` adds the restore POST.
+- `backend/api/routers/hosted_lifecycle.py` exposes the narrow restore POST and wakes account ingest after a confirmed eligible live release.
+- `backend/api/services/hosted_lifecycle.py` applies the original duration cap, defers relaunch until evidence is available and wakes ingest after restoration. Alerts on refusal.
+- `backend/strategies/account_truth.py` allocates ingest generations atomically and permits only an in-progress current generation to publish fresh evidence. A superseded cycle cannot submit its old holdings observation.
+- `tests/integration/test_hosted_supervisor_lifecycle_postgres.py` covers unauthorized sweeps, cross-session duplicate period claims, lost evidence, deferred verified restart with a prior refused proposal, open claim, stale nonce, pause, recall of an unlisted setup, restored readiness loss at handoff, stale ingest and timeout.
+- `tests/strategies/test_account_truth.py` reproduces the stale generation overwriting a newer refresh, then verifies the conditional update.
+- `tests/integration/test_strategy_account_truth_postgres.py` races four first refreshes on a disposable migrated database.
+
+### Verification
+
+- `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=sqlite:///:memory: .venv/bin/python -m pytest tests/strategies/test_account_truth.py -k late_ingest -q -x --tb=short` reproduced one failure before the fix (`stale` instead of `refreshing`). The initial whole file on the SQLite URL stopped at 7 passes with a missing optional aiosqlite dependency. The tests still construct their own SQLite fixtures when the app's startup URL points at disposable PostgreSQL.
+- `PYTHON_DOTENV_DISABLED=1 TRUTH_PG_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test timeout 180 .venv/bin/python -m pytest tests/integration/test_strategy_account_truth_postgres.py -k "overlapping_ingests or concurrent_ingest or several_new_trades" -q -x --tb=short` passed 3 tests. 10 deselected. Three Alembic warnings.
+- `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test timeout 180 .venv/bin/python -m pytest tests/strategies/test_account_truth.py tests/api/test_hosted_lifecycle_api.py tests/strategies/test_supervisor.py tests/strategies/test_supervisor_health.py tests/strategies/test_repository.py -q -x --tb=short` passed 139 tests. Two SQLAlchemy warnings.
+- `PYTHON_DOTENV_DISABLED=1 HOSTED_FOUNDATION_PG_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test timeout 180 .venv/bin/python -m pytest tests/integration/test_hosted_supervisor_lifecycle_postgres.py -q -x --tb=short` passed 37 tests. Three warnings from Alembic and SQLAlchemy.
+
+### Reference and boundaries
+
+`HOSTED_LIVE_SESSION_RESTART=1` requires `HOSTED_LIVE_ENABLED` and an exact setup ID in comma-separated `HOSTED_LIVE_SESSION_RESTART_STRATEGIES`. Require a current unmodified autonomous grant predating the job, a verified same calendar and schedule, a durable committed checkpoint, a fresh verified broker and stream probe, and a complete account refresh begun after the fence. One run and original occurrence persist. No retry can replay prior trigger, lease, credential or execution authority. The same ledger protects canonical weekly and monthly period keys across occurrences. A crash with an open claim waits for ordinary broker reconciliation. A delayed acknowledgement never causes this path to submit an order.
+
+Open exposure, unsettled option structures, pending decisions or requests, missing receipts, legacy-only runs, setup-loss/shared-funding/uncovered-option grants, owner stop, unproven death or stale broker evidence stay fenced for review. Existing independent protection is preserved. Only the first paper retry is allowed. This is a bounded child-failure path. Host loss without a trusted death report still requires reconciliation. The cases use simulated broker and calendar boundaries on disposable PostgreSQL. No real account read, production connection or live action. Deployment timing, rollback with in-flight exposure and the market-session proof are unqualified.
+
+### C follow-up after independent review
+
+- `backend/api/services/hosted_attempt.py` returns the authorized job snapshot and passes that snapshot to the progress CAS.
+- `backend/api/routers/worker_executions.py` binds both execution and position conversion to that same snapshot. No lookup of a potential replacement after nonce validation.
+- `backend/strategies/repository.py` gates progress on the same live child token, owner, lease epoch, attempt and unexpired lease.
+- `backend/strategies/execution_requests.py` rechecks session authority under job lock before inserting a request. A replacement can only submit a plan proven delivered by its own decision, version, lease and attempt. Exact-key retries return the existing receipt. New rows on a retry carry the actual ledger evaluation ID.
+- `backend/strategies/session_restart.py` cross-checks account-wide broker fills for all live orders attributed to this setup by run links or intents. An unmatched or inconsistent local fill blocks restart, including a late fill for a locally cancelled order. The verified release records child isolation in the audit, and each sweep and subsequent handoff checks that evidence.
+- `backend/api/schemas/hosted_lifecycle.py`, `backend/api/routers/hosted_lifecycle.py`, `backend/api/services/hosted_lifecycle.py`, `backend/strategies/supervisor_api.py` transport supervisor-observed isolation at release and required isolation capability at retry prepare. Older or unsupported supervisors cannot authorize a live restart.
+- `backend/strategies/supervisor.py` changes to prepare, spawn require_isolation, and release only, in addition to restore. `backend/strategies/supervisor_process.py` adds the bwrap handle evidence, required flag and launch check only. These two files overlap E in the spawn hunk, coordinate staging. Trust remains with the authenticated supervisor.
+- `tests/api/test_hosted_execution_requests.py` simulates an attempt changing on lookup after auth. `tests/strategies/test_repository.py` exercises token-bound progress. `tests/strategies/test_supervisor_process.py` checks fail-closed live launch. `tests/integration/test_hosted_supervisor_lifecycle_postgres.py` covers isolated death evidence, unisolated replacement, late broker fill, stale progress, validated new plan creation, identical retry and stale plan rekey at the service boundary.
+
+Verification after all C edits
+
+- `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test timeout 180 .venv/bin/python -m pytest tests/api/test_hosted_execution_requests.py tests/api/test_hosted_child_authority.py tests/strategies/test_supervisor_process.py tests/api/test_hosted_lifecycle_api.py tests/strategies/test_supervisor.py tests/strategies/test_supervisor_health.py tests/strategies/test_repository.py -q -x --tb=short` passed 238 with 2 skipped (root-only uid drop and the opt-in real Linux namespace gateway) and 2 SQLAlchemy warnings. Earlier run passed 237 with the same skips before the new API case.
+- `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test timeout 180 .venv/bin/python -m pytest tests/api/test_hosted_execution_requests.py -k cannot_adopt -q -x --tb=short` passed 1 with 89 deselected.
+- `PYTHON_DOTENV_DISABLED=1 HOSTED_FOUNDATION_PG_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test timeout 180 .venv/bin/python -m pytest tests/integration/test_hosted_supervisor_lifecycle_postgres.py -q -x --tb=short` passed 41 with 3 Alembic and SQLAlchemy warnings. Earlier run passed 40 then failed on the new late-fill fixture because it had no terminal order projection, correctly returning WAITING. Added a cancelled order to reproduce the specific case.
+- `PYTHON_DOTENV_DISABLED=1 HOSTED_FOUNDATION_PG_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test timeout 180 .venv/bin/python -m pytest tests/integration/test_hosted_supervisor_lifecycle_postgres.py -k late_fill -q -x --tb=short` passed 1 with 40 deselected.
+- `PYTHON_DOTENV_DISABLED=1 HOSTED_FOUNDATION_PG_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test timeout 180 .venv/bin/python -m pytest tests/integration/test_hosted_supervisor_lifecycle_postgres.py -k resume -q -x --tb=short` passed 1 with 40 deselected.
+
+Reference addition. Live retries require an authenticated supervisor that launched the retired child under `HOSTED_SUPERVISOR_CHILD_ISOLATION=bwrap` and can launch the replacement the same way. Unsupported supervisor versions, missing fresh evidence, or a broker fill missing from local settlement keep the job fenced. The API uses a per-process short-lived proof. Real isolation, broker behavior, and multi-worker placement are unqualified. No deployment or real money activity.
+
+### Session proposal follow-up
+
+- `backend/api/routers/worker_proposals.py` reuses the verified job, requires matching scheduled evaluation kind and chooses the session guard from the persisted identity. Retains the concurrent queue and kwargs edits.
+- `tests/api/test_algo_worker_api.py` covers the first session evaluation ID offered as a scheduled evaluation. The stale fixture in `tests/api/test_hosted_proposal_authority.py` collided with the session eligibility guard introduced since 81c2928. Updated it to supply an active schedule, bound times and assert actual claim and handoff. SQLite covers the legacy proposal route and store, substituting only the PostgreSQL lock context in that success case.
+- `tests/integration/test_session_decisions_postgres.py` genuinely exercises those in-lock checks on PostgreSQL. Rotating the nonce or expiring the lease after the legacy request's initial authorization now yields 409 and no persisted plan. Actual receipt lookup with keyword arguments still passes.
+
+- `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test timeout 180 .venv/bin/python -m pytest tests/api/test_algo_worker_api.py tests/api/test_hosted_proposal_authority.py -k "session_first_evaluation or proposal_db or hosted_proposal_authority" -q -x --tb=short` initially failed at test_a_session_child_may_submit_many_valid_session_evaluations, after five passes and 161 deselections, with HOSTED_ATTEMPT_UNKNOWN from an unclaimed session. Final run passed all 22 selected, 161 deselected.
+- `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test timeout 180 .venv/bin/python -m pytest tests/api/test_algo_worker_api.py -k "session_first_evaluation or proposal_db" -q -x --tb=short` passed 2, 161 deselected.
+- `SESSION_DECISION_PG_TEST=1 PYTHON_DOTENV_DISABLED=1 timeout 180 .venv/bin/python -m pytest tests/integration/test_session_decisions_postgres.py -q -x --tb=short` passed 1 both before and after the new PG coverage. Five deprecation warnings.
+
+### Guarded proposal admission
+
+
+- `backend/api/routers/worker_proposals.py` moves synchronous proposal authority, guarded legacy submit and ledger operations off the API loop. The per-app limiter admits two synchronous proposal operations at once. Each guarded submit can use two connections. The production pool allows ten; this bounds these operations to four while they execute. The permit survives cancellation until the thread returns. The existing two-transaction delivery and idempotent recovery remain in place.
+- `backend/strategies/session_decisions.py` rechecks session nonce, active job and lease under the same lock that rejects legacy proposals for sessions with durable decisions. Replacement attempts must use the ledger. This is a separate change from the recovery worker's changes in the same file.
+- `tests/api/test_algo_worker_api.py` proves a caller cannot free an active operation's permit by disconnecting.
+- `tests/integration/test_session_decisions_postgres.py` races a legacy request with a slow ledger delivery. The API loop releases the delivery while the legacy request waits. The same evaluation remains fenced. Existing crash, lost receipt and one-plan checks continue.
+
+| Command | Result |
+| --- | --- |
+| `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=sqlite:///:memory: .venv/bin/python -m pytest tests/api/test_algo_worker_api.py -k proposal_db -q -x` | 1 passed, 161 deselected, 3 warnings |
+| `PYTHONPATH=sdk/python PYTHON_DOTENV_DISABLED=1 DATABASE_URL=sqlite:///:memory: SESSION_DECISION_PG_TEST=1 .venv/bin/python -m pytest tests/integration/test_session_decisions_postgres.py -q -x --tb=short` | 1 passed, 5 warnings. Scratch PostgreSQL at 127.0.0.1:15433 |
+| `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated .venv/bin/python -m pytest tests/api/test_hosted_child_authority.py tests/api/test_algo_worker_route_mounts.py -q -x --tb=short` | 21 passed, 2 warnings |
+
+The contention fixture first timed out because token last-use takes a write lock before the route reaches the setup lock. The final case lets that legitimate preflight finish before creating setup contention. The pool bound is process-local. It does not qualify representative peak performance or prevent unrelated database traffic from exhausting the pool.
+
+
+The final guard also covers the existing receipt lookup. A new begin request that waits one second for a permit returns HTTP 503 with `DECISION_QUEUE_FULL` before dispatch. An already dispatched operation keeps its permit until completion. Durable delivery and checkpoint reads have no queue expiry here.
+
+`PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated .venv/bin/python -m pytest tests/api/test_algo_worker_api.py tests/api/test_algo_worker_route_mounts.py tests/api/test_hosted_child_authority.py -q -x --tb=short --show-capture=no -rs` reported 184 passes with 29 warnings. Some older unittest methods return unawaited coroutines. Their pass count alone cannot confirm that code ran. The newly added asyncio tests use pytest directly.

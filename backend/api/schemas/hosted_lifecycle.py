@@ -31,7 +31,7 @@ class ClaimJobRequest(BaseModel):
 
 
 class PrepareLaunchRequest(_Authority):
-    pass
+    child_isolation: Optional[str] = None
 
 
 class HeartbeatRequest(_Authority):
@@ -49,6 +49,7 @@ class ReleaseRequest(_Authority):
     #: ``None`` means the runner did not observe a normal exit (or could not read
     #: one). Automatic evaluation continuation requires ``0``.
     exit_code: Optional[int] = None
+    child_isolation: Optional[str] = None
 
 
 class FenceRequest(_Authority):

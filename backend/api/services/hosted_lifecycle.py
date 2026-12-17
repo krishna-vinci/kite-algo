@@ -386,6 +386,7 @@ async def prepare_launch(
     lease_epoch: int,
     attempt: int,
     hooks: Optional[HostedLifecycleHooks] = None,
+    child_isolation: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Prepare a launch and return the child configuration (one-time handoff).
 
@@ -498,8 +499,11 @@ async def prepare_launch(
     restarting = bool(job.run_id)
     if restarting:
         try:
-            expires_at = min(expires_at, datetime.fromisoformat(job.identity_json["stop_at"]))
-            if job.execution_mode != "paper" or job.attempt != 2 or expires_at <= _utcnow():
+            expires_at = min(expires_at, datetime.fromisoformat(job.identity_json["stop_at"]),
+                             job.created_at + timedelta(seconds=int(job.max_duration_s)))
+            if (job.execution_mode not in ("paper", "live") or job.attempt < 2
+                    or (job.execution_mode == "live" and child_isolation != "bwrap")
+                    or expires_at <= _utcnow()):
                 raise ValueError
         except (KeyError, TypeError, ValueError):
             await _abort("session_restart_invalid", token=token_id, status_code=409,
@@ -878,6 +882,39 @@ def _alert_restart_blocked(job, reason):
     )
 
 
+async def restore_sessions(strategy_repo, *, ingest_wakeup=None):
+    """Recheck only confirmed deaths, outside the supervisor heartbeat path."""
+    from backend.broker_api.session import token_recovery
+
+    jobs = await asyncio.to_thread(session_restart.waiting_jobs, strategy_repo)
+    prepared = {}
+    queued = 0
+    for job in jobs:
+        if session_restart.probe_allowed(job) and job.account_scope not in prepared:
+            try:
+                prepared[job.account_scope] = await token_recovery.prepare_session_restart(job.account_scope)
+            except Exception:
+                prepared[job.account_scope] = False
+        try:
+            reason = await asyncio.to_thread(
+                session_restart.consider_restart, strategy_repo, job, sweep=True,
+                restored=prepared.get(job.account_scope) is True,
+            )
+        except Exception:
+            _alert_restart_blocked(job, "session_restart_storage_unavailable")
+            continue
+        if reason == session_restart.LIVE_QUEUED:
+            queued += 1
+        elif reason == session_restart.WAITING:
+            # A first refresh may have happened during the outage. Wake the
+            # existing account loop when the dependency comes back.
+            if prepared.get(job.account_scope) and ingest_wakeup is not None:
+                ingest_wakeup.set()
+        elif reason != "session_restart_attempt_changed":
+            _alert_restart_blocked(job, reason)
+    return {"examined": len(jobs), "queued": queued}
+
+
 async def release(
     *,
     strategy_repo: SqlAlchemyStrategyRepository,
@@ -888,6 +925,7 @@ async def release(
     attempt: int,
     completion: Optional[str] = None,
     exit_code: Optional[int] = None,
+    child_isolation: Optional[str] = None,
     session_factory: Any = None,
 ) -> Dict[str, Any]:
     """Runner-owned stop: withdraw authority, then decide replacement safety.
@@ -961,12 +999,14 @@ async def release(
             and completion == "exited" and exit_code != 0
         ):
             try:
-                reason = await asyncio.to_thread(session_restart.consider_restart, strategy_repo, job)
+                reason = await asyncio.to_thread(
+                    session_restart.consider_restart, strategy_repo, job, child_isolation=child_isolation,
+                )
             except Exception:
                 _alert_restart_blocked(job, "session_restart_storage_unavailable")
                 raise HostedLifecycleError(503, "HOSTED_RESTART_STORAGE_UNAVAILABLE") from None
             queued = reason == session_restart.QUEUED
-            if not queued:
+            if not queued and reason != session_restart.WAITING:
                 _alert_restart_blocked(job, reason)
             return {"status": "queued" if queued else "recovery_required", "job_id": job_id,
                     "replacement_blocked": not queued, "reason": reason}

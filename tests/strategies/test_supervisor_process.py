@@ -217,6 +217,10 @@ def test_opt_in_isolation_never_falls_back_to_plain_child(tmp_path, monkeypatch)
             ["/usr/bin/python3", "-m", "kite_algo_worker.hosted", "/source.py"],
             env={}, cwd=str(tmp_path), log_path=str(tmp_path / "child.log"),
         )
+    monkeypatch.delenv("HOSTED_SUPERVISOR_CHILD_ISOLATION")
+    with pytest.raises(ValueError, match="requires bwrap"):
+        proc.spawn_child(["unused"], env={}, cwd=str(tmp_path), log_path=str(tmp_path / "child.log"),
+                         require_isolation=True)
     monkeypatch.setenv("HOSTED_SUPERVISOR_CHILD_ISOLATION", "typo")
     with pytest.raises(ValueError, match="isolation mode"):
         _spawn("raise AssertionError", tmp_path)

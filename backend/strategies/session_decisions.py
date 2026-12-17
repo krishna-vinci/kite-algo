@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import date, datetime
 from typing import Any, Literal
 
@@ -86,16 +86,20 @@ def _check_cursor(previous, current):
 
 
 @contextmanager
-def legacy_session_guard(factory, strategy_id: str, evaluation_id: str):
+def legacy_session_guard(factory, strategy_id: str, evaluation_id: str, *, ledger=None):
     """Prevent a direct proposal racing a reserved ID, including a committed no-op."""
     match = re.fullmatch(r"session:([^:]+:\d{4}-\d{2}-\d{2}):\d+", evaluation_id)
     if not match:
         yield
         return
-    with factory() as db, db.begin():
+    database = ledger._locked() if ledger is not None else factory()
+    with database as db, (nullcontext() if ledger is not None else db.begin()):
         if db.get_bind().dialect.name == "postgresql":
             args = {"strategy": strategy_id, "occurrence": match[1]}
-            db.execute(text("SELECT id FROM public.hosted_strategies WHERE id=:strategy FOR NO KEY UPDATE"), args)
+            if ledger is None:
+                db.execute(text("SELECT id FROM public.hosted_strategies WHERE id=:strategy FOR NO KEY UPDATE"), args)
+            elif ledger.job.attempt > 1:
+                _reject("SESSION_DECISION_LEDGER_REQUIRED")
             if db.scalar(text("""
                 SELECT 1 FROM public.hosted_session_decisions
                 WHERE strategy_id=:strategy AND occurrence_key=:occurrence LIMIT 1
@@ -176,15 +180,18 @@ class SessionDecisions:
         if row and (row.occurrence_key == self.job.occurrence_key or row.status in ("pending", "claimed")):
             # Only the checkpoint can cross a proven retry. Writes and trigger
             # replays still require their exact original lease and attempt.
-            from backend.strategies.session_restart import predecessor
-
-            if (row.status == "noop" and row.attempt + 1 == self.job.attempt
-                    and row.lease_epoch + 1 == self.job.lease_epoch
-                    and all(row[k] == v for k, v in self.scope.items() if k not in ("attempt", "lease_epoch"))
-                    and predecessor(db, self.job)):
+            if self._completed_predecessor(db, row):
                 return row
             self._verify_binding(row)
         return row
+
+    def _completed_predecessor(self, db, row):
+        from backend.strategies.session_restart import predecessor
+
+        return (row.status in ("noop", "delivered") and row.schema_version == _SCHEMA
+                and row.attempt + 1 == self.job.attempt and row.lease_epoch + 1 == self.job.lease_epoch
+                and all(row[k] == v for k, v in self.scope.items() if k not in ("attempt", "lease_epoch"))
+                and predecessor(db, self.job))
 
     def _verify_binding(self, row):
         if row and (row.schema_version != _SCHEMA or row.version_id != self.job.version_id):
@@ -221,11 +228,26 @@ class SessionDecisions:
                   AND occurrence_key=:occurrence_key AND trigger_key=:trigger_key
             """), args).mappings().first()
             if existing:
+                if self._completed_predecessor(db, existing):
+                    _reject("DECISION_PREDECESSOR_COMPLETED")
                 self._verify_binding(existing)
                 if _json(existing.snapshot, 262144) != snapshot or _json(existing.watermark, 8192) != watermark:
                     _reject("DECISION_INPUT_CONFLICT")
                 return existing
 
+            # A changed schedule can introduce a second occurrence for the
+            # same intended investment period. The setup lock also guards
+            # this cross-occurrence lookup, even before the first commit.
+            if re.fullmatch(r"(?:weekly:[0-9]{4}-W[0-9]{2}|monthly:[0-9]{4}-[0-9]{2})", body.trigger_key):
+                status = db.scalar(text(f"""
+                    SELECT status FROM public.hosted_session_decisions WHERE {_SCOPE}
+                      AND trigger_key=:trigger_key
+                    ORDER BY (status IN ('noop','delivered')), revision DESC LIMIT 1
+                """), args)
+                if status in ("noop", "delivered"):
+                    _reject("DECISION_PERIOD_ALREADY_COMPLETED")
+                if status is not None:
+                    _reject("DECISION_PERIOD_ALREADY_CLAIMED")
             last = self._latest(db)
             if last and last.status in ("claimed", "pending"):
                 _reject("DECISION_BACKPRESSURE")

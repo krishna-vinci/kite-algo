@@ -195,6 +195,19 @@ class IngestTests(AccountTruthTestCase):
         self.assertIsNotNone(state["last_orders_fetch_at"])
         self.assertIsNotNone(state["last_complete_ingest_at"])
 
+    def test_late_ingest_cannot_complete_or_fail_another_generation(self):
+        older = self.store.begin_ingest(account_id="kite:A")
+        current = self.store.begin_ingest(account_id="kite:A")
+        self.assertGreater(current, older)
+        self.assertFalse(self.store.complete_ingest(account_id="kite:A", generation=older))
+        self.store.fail_ingest(account_id="kite:A", generation=older)
+        outstanding = self.store.ingest_state(account_id="kite:A")
+        self.assertEqual(outstanding["status"], "refreshing")
+        self.assertIsNone(outstanding["last_complete_ingest_at"])
+        self.store.fail_ingest(account_id="kite:A", generation=current)
+        self.store.complete_ingest(account_id="kite:A", generation=current)
+        self.assertEqual(self.store.ingest_state(account_id="kite:A")["status"], "stale")
+
     def test_failed_ingest_marks_state_stale(self):
         generation = self.store.begin_ingest(account_id="kite:A")
         self.store.fail_ingest(account_id="kite:A", generation=generation)

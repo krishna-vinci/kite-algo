@@ -3075,6 +3075,30 @@ async def test_owner_decision_routes_and_cross_owner_invisibility(world):
 
 
 @pytest.mark.asyncio
+async def test_child_request_cannot_adopt_a_new_attempt_after_authentication(world, monkeypatch):
+    plan_id, _ = _plan(world["factory"], strategy=world["strategy"])
+    original = SqlAlchemyStrategyRepository.get_job_by_run_id
+    reads = []
+
+    def lookup(repo, run_id):
+        job = original(repo, run_id)
+        if reads:
+            job.token_id = "replacement"
+            job.attempt += 1
+        reads.append(job.token_id)
+        return job
+
+    monkeypatch.setattr(SqlAlchemyStrategyRepository, "get_job_by_run_id", lookup)
+    async with _client(_app(world)) as client:
+        response = await client.post(
+            "/api/algo-workers/worker/executions", headers=CHILD_HEADERS,
+            json={"strategy_run_id": RUN_ID, "plan_id": plan_id, "idempotency_key": "http-race-0001"},
+        )
+    assert response.status_code == 201, response.text
+    assert reads == [CHILD_ID]
+
+
+@pytest.mark.asyncio
 async def test_child_requests_execution_over_http_and_gets_the_durable_state(world):
     plan_id, _hash = _plan(world["factory"], strategy=world["strategy"])
     app = _app(world)

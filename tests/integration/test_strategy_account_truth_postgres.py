@@ -513,6 +513,25 @@ class TestConcurrency(_PgTestCase):
         self.assertEqual(store.ingest_trades(account_id="kite:A", trades=trades)["inserted"], 3)
         self.assertEqual(store.ingest_trades(account_id="kite:A", trades=trades)["skipped"], 3)
 
+    def test_overlapping_ingests_only_newest_can_publish_freshness(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        store = AccountTruthStore(session_factory=self.make_db())
+        start = threading.Barrier(4)
+
+        def begin(_):
+            start.wait(timeout=10)
+            return store.begin_ingest(account_id="kite:A")
+
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            generations = sorted(workers.map(begin, range(4)))
+        self.assertEqual(generations, [1, 2, 3, 4])
+        store.complete_ingest(account_id="kite:A", generation=3)
+        self.assertEqual(store.ingest_state(account_id="kite:A")["status"], "refreshing")
+        store.complete_ingest(account_id="kite:A", generation=4)
+        store.fail_ingest(account_id="kite:A", generation=2)
+        self.assertEqual(store.ingest_state(account_id="kite:A")["status"], "idle")
+
     def test_concurrent_ingest_dedupes_by_broker_identity(self):
         disposable_db = self.make_db()
         store = AccountTruthStore(session_factory=disposable_db)

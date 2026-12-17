@@ -843,6 +843,14 @@ class HostedSupervisor:
         if self._stopping:
             return
         self._recover_orphans(supervising)
+        # The API owns the live restart decision. Never transfer an old
+        # process or reissue a credential in the cleanup pass itself.
+        restore = getattr(self.api, "restore_sessions", None)
+        if restore is not None:
+            try:
+                restore()
+            except (SupervisorApiError, SupervisorTransportError):
+                logger.warning("hosted_session_restore_unavailable", exc_info=True)
         with self._state_lock:
             candidates = self._cleanup_jobs.difference(self._active, supervising)
         # Limit each pass to one potentially slow process/API cleanup. Child
@@ -1178,7 +1186,10 @@ class HostedSupervisor:
 
         # Prepare EXACTLY once. Never replay on timeout, lost response or 409.
         try:
-            launch = self.api.prepare(job_id, lease_owner=self.config.lease_owner, lease_epoch=epoch, attempt=attempt)
+            launch = self.api.prepare(
+                job_id, lease_owner=self.config.lease_owner, lease_epoch=epoch, attempt=attempt,
+                child_isolation=os.getenv("HOSTED_SUPERVISOR_CHILD_ISOLATION") if attempt > 1 else None,
+            )
         except SupervisorApiError as exc:
             if exc.is_conflict:
                 record.phase = "conflict"
@@ -1278,6 +1289,7 @@ class HostedSupervisor:
                 max_log_bytes=self.config.max_log_bytes,
                 uid=self.config.child_uid,
                 gid=self.config.child_gid,
+                **({"require_isolation": True} if attempt > 1 and launch["execution_mode"] == "live" else {}),
             )
         except Exception as exc:
             report = self._fail_closed(job_id, epoch, attempt, reason="spawn_failed")
@@ -1361,6 +1373,8 @@ class HostedSupervisor:
                     attempt=attempt,
                     completion="exited" if outcome == "exited" else "stop_requested",
                     exit_code=exit_code,
+                    # Report what this handle actually spawned, never current config.
+                    child_isolation=getattr(handle, "child_isolation", None) if cleanup_confirmed else None,
                 )
                 result["terminal"] = released.get("status")
                 result["replacement_blocked"] = released.get("replacement_blocked")

@@ -133,6 +133,13 @@ async def list_jobs(
     )
 
 
+@router.post("/jobs/restore-sessions")
+async def restore_sessions(request: Request, strategy_repo: SqlAlchemyStrategyRepository = Depends(_strategies_repo)):
+    return await hosted_lifecycle.restore_sessions(
+        strategy_repo, ingest_wakeup=getattr(request.app.state, "account_ingest_wakeup", None),
+    )
+
+
 @router.get("/jobs/orphan-candidates", response_model=OrphanCandidateListResponse)
 def list_orphan_candidates(
     after_job_id: str = Query(default="", max_length=200),
@@ -256,6 +263,7 @@ async def prepare_launch(
     try:
         config = await hosted_lifecycle.prepare_launch(
             request,
+            child_isolation=payload.child_isolation,
             strategy_repo=strategy_repo,
             worker_repo=_worker_repo(request),
             job_id=job_id,
@@ -307,8 +315,13 @@ async def release(
             attempt=payload.attempt,
             completion=payload.completion,
             exit_code=payload.exit_code,
+            child_isolation=payload.child_isolation,
             session_factory=_strategies_db(request),
         )
+        if result.get("reason") == hosted_lifecycle.session_restart.WAITING:
+            wakeup = getattr(request.app.state, "account_ingest_wakeup", None)
+            if wakeup is not None:
+                wakeup.set()
     except hosted_lifecycle.HostedLifecycleError as exc:
         raise _raise(exc) from exc
     return ActionResponse(**result)
