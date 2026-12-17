@@ -52,6 +52,47 @@ def main(ctx):
 raw client are for **external worker runs only**; a hosted child calling them is
 refused with `HOSTED_RAW_MUTATION_FORBIDDEN`.
 
+### Durable session decisions
+
+For a hosted market session with the trade capability, choose one proposal
+path for the whole session. The decision ledger assigns evaluation IDs.
+Mixing it with direct `ctx.propose` calls in that session is refused.
+
+```python
+from kite_algo_worker.decisions import checkpoint, decide, request_decision_execution
+
+def process_slot(ctx, slot, frozen_input):
+    def compute(observation):
+        count = observation["state"].get("count", 0)
+        # A target has target_kind and payload. A missing target records a no-op.
+        return {"next_state": {"count": count + 1},
+                "proposal": observation["snapshot"].get("target")}
+
+    return decide(ctx, trigger_key=f"slot:{slot}", snapshot=frozen_input,
+                  watermark={"slot": slot}, callback=compute)
+
+def request_if_validated(ctx, decision):
+    if (decision.get("proposal_result") or {}).get("status") == "validated":
+        return request_decision_execution(ctx, decision)
+```
+
+Keep `compute` side-effect free. It can run again after a crash. The server
+retains the original inputs, decision time and state revision. Version 1
+accepts JSON objects up to 64 KiB for state, 256 KiB each for input and
+proposal, and 8 KiB for the watermark. Use stable trigger keys of 1–256
+printable ASCII characters without spaces. Never include credentials.
+
+On restart, inspect `checkpoint(ctx)`. A pending trigger blocks new decisions.
+Retry `decide` with the original trigger, snapshot and watermark only while
+the input and hosted authority remain valid. An incompatible version or
+changed attempt requires reconciliation. The backend never mints another
+run to deliver pending work.
+
+Request execution separately when the strategy intends it. If the response
+is lost, repeating `request_decision_execution(ctx, decision)` uses the
+same evaluation and plan key. A request may await approval. Check
+`ctx.owned_work()` for confirmed fills.
+
 ## External workers
 
 A process you run yourself (`create_run` / `attach_run`, then the order

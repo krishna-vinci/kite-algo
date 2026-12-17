@@ -46,6 +46,9 @@ def _e(
 
 WORKER_HTTP_ENDPOINTS = (
     _e("GET", "/worker/account/portfolio", "get_account_portfolio"),
+    _e("POST", "/worker/decisions/begin", "begin_decision", mutates=True),
+    _e("POST", "/worker/decisions/commit", "commit_decision", mutates=True),
+    _e("POST", "/worker/decisions/checkpoint", "decision_checkpoint"),
     _e("GET", "/worker/fundamentals/export.csv", "export_fundamentals_csv", response_kind="text"),
     _e("GET", "/worker/fundamentals/features", "get_fundamentals_features"),
     _e("GET", "/worker/fundamentals/statements", "get_fundamentals_statements"),

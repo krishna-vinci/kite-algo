@@ -71,6 +71,9 @@ _DEFAULT_SDK_PATH = str(Path(__file__).resolve().parents[2] / "sdk" / "python")
 #: Child-scratch subdirectory holding Numba's on-disk JIT cache.
 _NUMBA_CACHE_DIRNAME = ".numba-cache"
 _ORPHAN_PAGE_SIZE = 25
+_RECOVERY_PERIOD_S = 5.0
+_CLEANUP_BACKOFF_S = (1, 3, 7)
+_CLEANUP_WINDOW_S = 900
 
 #: Largest child-log chunk the lifecycle API accepts in one piece. Mirrors
 #: ``backend.api.services.hosted_lifecycle.LOG_CHUNK_MAX_BYTES``; the runner is a
@@ -301,6 +304,7 @@ class AttemptRecord:
     identity: Optional[Dict[str, Any]] = None
     log_ref: Optional[str] = None
     error: Optional[str] = None
+    cleanup_retries: List[float] = field(default_factory=list)
     updated_at: str = field(default_factory=lambda: _utcnow().isoformat())
 
     def to_json(self) -> str:
@@ -339,6 +343,7 @@ class HostedSupervisor:
         #: live and final shipments from duplicating each other.
         self._log_offsets: Dict[str, int] = {}
         self._state_lock = threading.Lock()
+        self._cleanup_jobs: set[str] = set()
         self._stopping = False
         self._prepare_workspace()
         self.health = SupervisorHealth(config.health_path())
@@ -383,6 +388,11 @@ class HostedSupervisor:
         tmp.write_text(record.to_json(), encoding="utf-8")
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
+        with self._state_lock:
+            if record.phase == "cleanup_required":
+                self._cleanup_jobs.add(record.job_id)
+            else:
+                self._cleanup_jobs.discard(record.job_id)
 
     def _read_attempt_record(self, path: Path) -> Optional[AttemptRecord]:
         try:
@@ -451,7 +461,7 @@ class HostedSupervisor:
             return None
         return child_jobs
 
-    def _recover_orphans(self) -> None:
+    def _recover_orphans(self, supervising=()) -> None:
         jobs = []
         after_job_id = ""
         try:
@@ -465,7 +475,7 @@ class HostedSupervisor:
             logger.warning("hosted_supervisor_orphan_discovery_failed", exc_info=True)
             return
         with self._state_lock:
-            tracked_jobs = set(self._active)
+            tracked_jobs = set(self._active).union(supervising)
         candidates = []
         for job in jobs:
             job_id = job["job_id"]
@@ -778,21 +788,51 @@ class HostedSupervisor:
         resolved = authority_ok and "process_group_unresolved" not in notes
         return {"resolved": resolved, "process": process_result, "notes": notes}
 
+    def _retry_record(self, record: AttemptRecord) -> Dict[str, Any]:
+        outcome = self._resolve_record(record, reason="cleanup_retry")
+        if outcome["resolved"]:
+            record.phase = "fenced" if not outcome["notes"] else "cleanup_resolved"
+            record.error = ",".join(outcome["notes"]) or None
+        else:
+            record.error = ",".join(outcome["notes"] + ["cleanup_unresolved"])
+        self._persist(record)
+        return {"job_id": record.job_id, **outcome, "phase": record.phase}
+
     def retry_cleanup(self) -> List[Dict[str, Any]]:
-        """Retry termination and fencing/recovering of unresolved records."""
-        results: List[Dict[str, Any]] = []
-        for record in self._load_records():
-            if record.phase != "cleanup_required":
+        """Operator-requested cleanup can retry even during a backoff."""
+        return [self._retry_record(r) for r in self._load_records() if r.phase == "cleanup_required"]
+
+    def _recovery_pass(self, supervising=()) -> None:
+        """Retry cleanup only. Never re-prepare a child or renew an old lease."""
+        if self._stopping:
+            return
+        self._recover_orphans(supervising)
+        with self._state_lock:
+            candidates = self._cleanup_jobs.difference(self._active, supervising)
+        # Limit each pass to one potentially slow process/API cleanup. Child
+        # supervision and heartbeat threads continue independently throughout.
+        for job_id in sorted(candidates):
+            record = self._read_attempt_record(self._attempt_path(job_id))
+            if not record or record.phase != "cleanup_required" or record.is_lost_cleanup():
                 continue
-            outcome = self._resolve_record(record, reason="cleanup_retry")
-            if outcome["resolved"]:
-                record.phase = "fenced" if not outcome["notes"] else "cleanup_resolved"
-                record.error = ",".join(outcome["notes"]) or None
-            else:
-                record.error = ",".join(outcome["notes"] + ["cleanup_unresolved"])
+            now = self._wall_clock().timestamp()
+            retries = [t for t in record.cleanup_retries if now - t < _CLEANUP_WINDOW_S]
+            if len(retries) >= len(_CLEANUP_BACKOFF_S):
+                continue
+            if now - datetime.fromisoformat(record.updated_at).timestamp() < _CLEANUP_BACKOFF_S[len(retries)]:
+                continue
+            # Debit the retry before any side effect so a reboot cannot reset it.
+            record.cleanup_retries = [*retries, now]
             self._persist(record)
-            results.append({"job_id": record.job_id, **outcome, "phase": record.phase})
-        return results
+            result = self._retry_record(record)
+            if not result["resolved"]:
+                exhausted = len(record.cleanup_retries) == len(_CLEANUP_BACKOFF_S)
+                reason = "cleanup_retry_exhausted" if exhausted else "cleanup_unresolved"
+                if exhausted:
+                    record.error = f"{record.error},{reason}"
+                    self._persist(record)
+                logger.error("hosted_supervisor_recovery_blocked", extra={"job_id": job_id, "reason": reason})
+            break
 
     def startup_recover(self) -> List[Dict[str, Any]]:
         """Inspect persisted records after a restart and resolve interrupted work.
@@ -811,6 +851,12 @@ class HostedSupervisor:
                 # Not our attempt / already handled server-side: do not touch.
                 continue
             if phase in {"recovered", "fenced", "failed_closed", "cleanup_resolved", "authority_lost", "spawn_failed"}:
+                continue
+            if phase == "cleanup_required" and record.cleanup_retries:
+                # A reboot resumes the same backoff and budget.
+                with self._state_lock:
+                    self._cleanup_jobs.add(record.job_id)
+                actions.append({"job_id": record.job_id, "phase": phase, "resolved": False})
                 continue
             if phase == "cleanup_required":
                 outcome = self._resolve_record(record, reason="startup_cleanup")
@@ -953,7 +999,7 @@ class HostedSupervisor:
             if not jobs:
                 return {"status": "not_found", "job_id": job_id}
             return self._supervise_safe(jobs[0])
-        self._recover_orphans()
+        self._recovery_pass()
         if not jobs:
             return {"status": "idle"}
         limit = max(1, int(self.config.concurrency if max_children is None else max_children))
@@ -1022,13 +1068,21 @@ class HostedSupervisor:
 
         with ThreadPoolExecutor(max_workers=limit, thread_name_prefix="hosted-child") as pool:
             _refill(pool, respect_stop=False)
+            next_recovery = self._monotonic() + _RECOVERY_PERIOD_S
             while futures:
                 done, _ = wait(
-                    list(futures), timeout=self.config.progress_poll_s, return_when=FIRST_COMPLETED,
+                    list(futures), timeout=min(self.config.progress_poll_s, _RECOVERY_PERIOD_S),
+                    return_when=FIRST_COMPLETED,
                 )
                 for future in done:
                     futures.pop(future, None)
                     results.append(future.result())
+                if self._monotonic() >= next_recovery:
+                    try:
+                        self._recovery_pass(tuple(futures.values()))
+                    except Exception:
+                        logger.exception("hosted_supervisor_recovery_pass_failed")
+                    next_recovery = self._monotonic() + _RECOVERY_PERIOD_S
                 _refill(pool, respect_stop=True)
                 if not self._stopping and (not done or len(futures) < limit):
                     discovered, failure = self._discover_with_health()
@@ -1039,6 +1093,9 @@ class HostedSupervisor:
 
     def _supervise(self, entry: Dict[str, Any]) -> Dict[str, Any]:
         job_id = str(entry["job_id"])
+        with self._state_lock:
+            if job_id in self._cleanup_jobs:
+                return {"job_id": job_id, "status": "cleanup_required", "cleanup_required": True}
         attempt = int(entry["attempt"])
         epoch = int(entry["lease_epoch"])
         record = AttemptRecord(

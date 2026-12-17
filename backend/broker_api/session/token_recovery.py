@@ -59,7 +59,11 @@ class TokenRecovery:
         self._previous_token = None
         self._expiry_during_attempt: dict[str, datetime] = {}
 
-    def start(self, token: str) -> None:
+        self._broker_user_id = None
+        self._last_observed = None
+
+    def start(self, token: str, *, broker_user_id: str | None = None) -> None:
+        self._broker_user_id = broker_user_id
         self._current_token = token
         self._active = True
         set_system_expiry_handler(self.notify_expiry)
@@ -78,14 +82,21 @@ class TokenRecovery:
     def observe_system_token(self, token: str | None) -> None:
         login = get_meta().get("daily_broker_login") or {}
         with self._lock:
-            if token:
-                self._observe_token(token)
             if login.get("mode") == "daily_scheduler" and login.get("status") == "healthy":
                 at = login.get("last_success_at")
                 if at and at != self._daily_login_at:
                     self._daily_login_at = at
                     self._failures = 0
-                    set_component_status("broker_bootstrap", "healthy", detail="Daily broker login succeeded")
+                    self._last_observed = None
+            # A new persisted credential can restore service even while automatic
+            # login is paused. Probe it once without initiating another login.
+            if (
+                self._active and token and token != self._current_token
+                and token != self._last_observed and not self._pending and self._daily_login_ready()
+            ):
+                self._pending = True
+                self._last_observed = token
+                self._task = self._loop.create_task(self._attempt(observed=token), name="kite-token-probe")
 
     def notify_expiry(self, token: str) -> None:
         # Runs inside the synchronous Kite SDK hook. Database and broker work
@@ -113,15 +124,18 @@ class TokenRecovery:
             self._last_attempt = monotonic()
             self._task = self._loop.create_task(self._attempt(), name="kite-token-recovery")
 
-    async def _attempt(self) -> None:
+    async def _attempt(self, *, observed: str | None = None) -> None:
         daily_login_at = self._daily_login_at
         try:
-            result = await asyncio.to_thread(self._recover)
+            result = await asyncio.to_thread(self._recover, observed)
             if result is None:
                 return
             token, user_id, rotated, verified_at = result
             with self._lock:
+                if not self._active or not self._daily_login_ready():
+                    return
                 self._observe_token(token)
+                self._last_observed = None
                 self._failures = 0
                 if rotated:
                     set_meta("daily_broker_login", {
@@ -130,11 +144,11 @@ class TokenRecovery:
                         "last_success_at": verified_at.isoformat(),
                         "token_suffix": token[-6:],
                     })
-                    self._on_rotation()
                 # An old client's failure during commit must not hide a verified
                 # replacement. An expiry from the replacement itself still wins.
                 expired_at = self._expiry_during_attempt.get(token)
                 if expired_at is None or expired_at <= verified_at:
+                    self._on_rotation()
                     trading_readiness.record_broker_probe(
                         ok=True, user_id=user_id, detail="Broker profile verified", at=datetime.now(timezone.utc),
                     )
@@ -143,11 +157,17 @@ class TokenRecovery:
             with self._lock:
                 if daily_login_at != self._daily_login_at:
                     return
-                self._failures += 1
                 error = type(exc).__name__
-                detail = f"Kite token recovery failed ({error}), attempt {self._failures} of {MAX_FAILURES}"
-                if self._failures >= MAX_FAILURES:
-                    detail += ". Automatic recovery paused until the next daily login"
+                if observed:
+                    detail = f"Changed system token verification failed ({error})"
+                    trading_readiness.record_broker_probe(
+                        ok=False, user_id=None, detail=detail, at=datetime.now(timezone.utc),
+                    )
+                else:
+                    self._failures += 1
+                    detail = f"Kite token recovery failed ({error}), attempt {self._failures} of {MAX_FAILURES}"
+                    if self._failures >= MAX_FAILURES:
+                        detail += ". Automatic recovery paused until the next daily login"
                 set_component_status("broker_bootstrap", "degraded", detail=detail)
             logger.warning("%s", detail)
         finally:
@@ -155,20 +175,31 @@ class TokenRecovery:
                 self._pending = False
                 self._expiry_during_attempt.clear()
 
-    def _recover(self) -> tuple[str, str, bool, datetime] | None:
+    def _recover(self, observed: str | None = None) -> tuple[str, str, bool, datetime] | None:
         with SessionLocal() as db:
             system = db.query(KiteSession).filter_by(session_id="system").first()
             if not system or not system.access_token or not system.broker_user_id:
                 raise BrokerProfileMismatch
             token, user_id = system.access_token, system.broker_user_id
+            if observed and observed != token:
+                return None
+            if self._broker_user_id and self._broker_user_id != user_id:
+                raise BrokerProfileMismatch
 
         try:
             _verify_profile(build_kite_client(token), user_id)
         except TokenException:
+            if observed:
+                raise
             if not self._daily_login_ready():
                 return None
         else:
-            return token, user_id, False, datetime.now(timezone.utc)
+            verified_at = datetime.now(timezone.utc)
+            with SessionLocal() as db:
+                system = db.query(KiteSession).filter_by(session_id="system").first()
+                if not system or system.access_token != token or system.broker_user_id != user_id:
+                    return None
+            return token, user_id, False, verified_at
 
         kite, replacement = login_headless()
         _verify_profile(kite, user_id)

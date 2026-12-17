@@ -157,15 +157,30 @@ def session_job_duration_s(exchange: Any) -> int:
 
 
 def verified_session_window(exchange: str, day: date) -> Optional[tuple[time, time]]:
-    """Imported hours for an interval schedule, including special sessions."""
+    """Imported hours shared by scheduling and admission."""
+    return verified_session_day(exchange, day)[0]
+
+
+def verified_session_day(exchange: str, day: date):
+    """Return one verified window (None on holiday) and its source version."""
+    if not is_gated_exchange(exchange):
+        raise RuntimeError("CALENDAR_EXCHANGE_UNKNOWN")
+    exchange = exchange.strip().upper()
     source = MCX_CALENDAR_SOURCE if exchange == "MCX" else CALENDAR_SOURCE
     rows = _calendar_days(source, day)
     if len(rows) != 1:
         raise RuntimeError("CALENDAR_DAY_NOT_COVERED")
     row = rows[0]
+    if row.get("verified") is False:
+        raise RuntimeError("CALENDAR_DAY_UNVERIFIED")
+    if row["session_type"] == "HOLIDAY":
+        return None, row.get("calendar_version")
     if row["session_type"] not in ("REGULAR", "SPECIAL"):
-        return None
-    return time.fromisoformat(row["opens_at"]), time.fromisoformat(row["closes_at"])
+        raise RuntimeError("CALENDAR_SESSION_UNKNOWN")
+    opens, closes = time.fromisoformat(row["opens_at"]), time.fromisoformat(row["closes_at"])
+    if opens >= closes or opens.tzinfo or closes.tzinfo:
+        raise RuntimeError("CALENDAR_WINDOW_INVALID")
+    return (opens, closes), row.get("calendar_version")
 
 
 def day_state(
@@ -235,7 +250,7 @@ def session_state(
     mcx_row = _mcx_row(today, mcx_day_reader) if key == "MCX" else None
     verified = mcx_row is not None
     imported_window = None
-    mcx_special = _mcx_special_window(mcx_row)
+    mcx_window = _mcx_imported_window(mcx_row)
     use_imported_hours = key in CALENDAR_BACKED_EXCHANGES and trading_day_reader is None
     if use_imported_hours:
         # Use the same verified clocks as scheduling for order admission. A
@@ -246,9 +261,9 @@ def session_state(
             state = "weekend" if today.weekday() >= 5 else "calendar_unavailable"
         else:
             state = "trading" if imported_window is not None else "holiday"
-    elif mcx_special is not None:
+    elif mcx_window is not None:
         state = "trading"
-        imported_window = mcx_special
+        imported_window = mcx_window
     else:
         state = day_state(
             key,
@@ -358,9 +373,9 @@ def _next_open_iso(
             opening_time = window[0] if window else None
         else:
             row = _mcx_row(day, mcx_day_reader) if exchange == "MCX" else None
-            mcx_special = _mcx_special_window(row)
-            if mcx_special is not None:
-                opening_time = mcx_special[0]
+            mcx_window = _mcx_imported_window(row)
+            if mcx_window is not None:
+                opening_time = mcx_window[0]
             else:
                 state = day_state(exchange, day, trading_day_reader=reader,
                                   mcx_day_reader=(lambda _day: row) if exchange == "MCX" else None)
@@ -375,8 +390,8 @@ def _next_open_iso(
     return None
 
 
-def _mcx_special_window(row):
-    if row and str(row.get("session_type") or "").upper() == "SPECIAL" and row.get("opens_at") and row.get("closes_at"):
+def _mcx_imported_window(row):
+    if row and str(row.get("session_type") or "").upper() in ("REGULAR", "SPECIAL") and row.get("opens_at") and row.get("closes_at"):
         return time.fromisoformat(str(row["opens_at"])), time.fromisoformat(str(row["closes_at"]))
     return None
 
@@ -407,7 +422,7 @@ def _calendar_days(source: tuple, day: date) -> list:
         payload = get_calendar_sessions(
             conn, exchange=source[0], segment=source[1], from_date=day, to_date=day
         )
-        rows = [dict(row) for row in payload.get("sessions") or []]
+        rows = [dict(row, calendar_version=payload["calendar_version"]) for row in payload.get("sessions") or []]
     except CalendarUnavailable:
         if source != MCX_CALENDAR_SOURCE:
             raise

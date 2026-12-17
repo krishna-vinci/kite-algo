@@ -2810,6 +2810,50 @@ CREATE TRIGGER trg_strategy_attribution_adjustment_lines_immutable
 -- Proposal envelopes, frozen plans and the proposal journal (G5 / R3 §6, §7)
 -- ---------------------------------------------------------------------------
 
+CREATE TABLE IF NOT EXISTS public.hosted_session_decisions (
+    owner_id text NOT NULL,
+    strategy_id text NOT NULL,
+    account_id text NOT NULL,
+    execution_environment text NOT NULL,
+    occurrence_key text NOT NULL,
+    trigger_key text NOT NULL,
+    evaluation_id text NOT NULL,
+    job_id text NOT NULL REFERENCES public.strategy_jobs(id),
+    run_id text NOT NULL REFERENCES public.strategy_run_bindings(strategy_run_id),
+    version_id text NOT NULL,
+    lease_epoch bigint NOT NULL,
+    attempt integer NOT NULL,
+    revision bigint NOT NULL CHECK (revision >= 0),
+    sequence bigint NOT NULL CHECK (sequence >= 0),
+    schema_version integer NOT NULL,
+    decision_time timestamptz NOT NULL DEFAULT clock_timestamp(),
+    snapshot jsonb NOT NULL,
+    watermark jsonb NOT NULL,
+    state_before jsonb NOT NULL,
+    next_state jsonb,
+    decision_hash text,
+    proposal jsonb,
+    proposal_result jsonb,
+    status text NOT NULL,
+    committed_at timestamptz,
+    delivered_at timestamptz,
+    PRIMARY KEY (strategy_id, evaluation_id),
+    UNIQUE (owner_id, strategy_id, account_id, execution_environment, revision),
+    UNIQUE (owner_id, strategy_id, account_id, execution_environment, occurrence_key, trigger_key),
+    FOREIGN KEY (version_id, strategy_id) REFERENCES public.hosted_strategy_versions(id, strategy_id),
+    CHECK ((status = 'claimed') = (committed_at IS NULL)),
+    CHECK ((status = 'claimed') = (next_state IS NULL)),
+    CHECK ((status = 'claimed') = (decision_hash IS NULL)),
+    CHECK ((status = 'delivered') = (delivered_at IS NOT NULL)),
+    CHECK ((status = 'delivered') = (proposal_result IS NOT NULL)),
+    CHECK ((status IN ('pending', 'delivered')) = (proposal IS NOT NULL)),
+    CHECK (status IN ('claimed', 'pending', 'delivered', 'noop'))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_hosted_session_decisions_pending
+    ON public.hosted_session_decisions (owner_id, strategy_id, account_id, execution_environment)
+    WHERE status IN ('claimed', 'pending');
+
+
 -- One record per evaluation: the proposal envelope and, once it validates, its frozen
 -- plan. ``proposal_id`` is the record's identity (audit); ``plan_id`` is the execution
 -- and foreign-key handle and is NULL for a refused proposal, so every query that lists

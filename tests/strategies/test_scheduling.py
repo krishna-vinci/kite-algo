@@ -502,6 +502,39 @@ class FiringTests(SchedulingTestCase):
 
 
 class MarketSessionTests(SchedulingTestCase):
+    def setUp(self):
+        super().setUp()
+
+        def calendar(source, day):
+            mcx = source[0] == "MCX"
+            shut = day.weekday() >= 5 or (not mcx and day == date(2026, 10, 2))
+            return [dict(
+                session_type="HOLIDAY" if shut else "REGULAR", calendar_version=14,
+                opens_at="09:00" if mcx else "09:15", closes_at="23:30" if mcx else "15:30",
+            )]
+
+        self.calendar = self.enterContext(patch("backend.strategies.market_session._calendar_days", side_effect=calendar))
+
+    def test_uncovered_day_blocks_session_and_alerts(self):
+        self.schedule(kind="market_session", at_time="09:15", start_offset_min=0, stop_offset_min=5)
+        self.calendar.side_effect = RuntimeError("unreadable")
+        with patch("backend.strategies.scheduling.alert_owner_nowait") as alert:
+            result = self.scheduler.tick(now=datetime(2026, 10, 1, 3, 46, tzinfo=timezone.utc))
+        self.assertEqual(result["fired"], [])
+        self.assertIn("calendar_unavailable:NSE", result["errors"][0]["error"])
+        alert.assert_called_once()
+
+    def test_short_special_open_does_not_launch_after_stop_even_within_grace(self):
+        self.schedule(kind="market_session", at_time="09:15", start_offset_min=0, stop_offset_min=5)
+        self.calendar.side_effect = lambda *_: [dict(
+            session_type="SPECIAL", opens_at="18:00", closes_at="18:20", calendar_version=22,
+        )]
+        result = self.scheduler.tick(now=datetime(2026, 10, 3, 12, 45, tzinfo=timezone.utc))
+        self.assertEqual(result["fired"], [])
+        row = next(row for row in self.occurrences() if row["occurrence_key"] == "sch-1:2026-10-03")
+        self.assertEqual(row["skip_reason"], "session_window_elapsed")
+        self.assertEqual(row["detail"]["calendar_version"], 22)
+
     def test_a_trading_day_starts_one_session_job_at_open(self):
         opened = datetime(2026, 10, 1, 3, 46, tzinfo=timezone.utc)  # 09:16 IST
         self.schedule(
@@ -538,55 +571,32 @@ class MarketSessionTests(SchedulingTestCase):
         self.assertEqual(row["skip_reason"], "market_holiday")
 
     def test_a_session_job_is_stop_requested_at_its_close_offset(self):
-        from datetime import timedelta
-
         from backend.strategies.repository import SqlAlchemyStrategyRepository
+        from backend.strategies.scheduling import HostedJobSubmitter
 
-        self.schedule(
-            kind="market_session",
-            at_time="09:15",
-            start_offset_min=0,
-            stop_offset_min=5,
-            enabled=False,
-        )
+        self.schedule(kind="market_session", at_time="09:15", start_offset_min=0, stop_offset_min=5)
         repository = SqlAlchemyStrategyRepository(self.factory)
         stop_at = datetime(2026, 10, 1, 9, 55, tzinfo=timezone.utc)
-        identity = {
-            "source": "schedule_occurrence",
-            "schedule_id": "sch-1",
-            "occurrence_key": "sch-1:2026-10-01",
-            "evaluation_id": "session:sch-1:2026-10-01:0",
-            "evaluation_kind": "session_occurrence",
-            "session_date": "2026-10-01",
-            "opens_at": "2026-10-01T03:45:00+00:00",
-            "closes_at": "2026-10-01T10:00:00+00:00",
-            "stop_at": stop_at.isoformat(),
-        }
-        job = repository.create_job(
-            strategy_id="hs-sch-1",
-            version_id="v-sch-1",
-            owner_id="app:o",
-            job_kind="finite",
-            execution_mode="paper",
-            max_duration_s=22800,
-            params={},
-            occurrence_key="sch-1:2026-10-01",
-            identity=identity,
-        )
+        now = stop_at - timedelta(hours=6)
+        scheduler = self._scheduler(submitter=HostedJobSubmitter(self.factory))
+        self.assertEqual(scheduler.tick(now=now)["fired"], ["sch-1:2026-10-01"])
+        job = repository.get_job_by_occurrence_key("sch-1:2026-10-01")
         self.assertEqual(job.max_duration_s, 22800)
-        repository.claim_job(
-            job.id,
-            lease_owner="sup-1",
-            expected_lease_epoch=0,
-            expected_attempt=1,
-            lease_until=datetime.now(timezone.utc) + timedelta(hours=1),
-        )
+        with patch("backend.strategies.repository._utcnow", return_value=now):
+            claimed = repository.claim_job(
+                job.id, lease_owner="sup-1", expected_lease_epoch=0, expected_attempt=1,
+                lease_until=now + timedelta(hours=7),
+            )
+        self.assertIsNotNone(claimed)
+        with self.factory.begin() as db:
+            db.execute(text("UPDATE hosted_strategy_schedules SET enabled=false"))
+            db.execute(text("UPDATE strategy_jobs SET run_id='bound-run' WHERE id=:job"), {"job": job.id})
+        with patch("backend.strategies.repository._utcnow", return_value=now):
+            self.assertFalse(repository.mark_running_and_handoff(
+                job.id, lease_owner="sup-1", expected_lease_epoch=claimed.lease_epoch,
+                expected_attempt=1, run_id="bound-run",
+            ))
 
-        def submitter(_schedule, _occurrence, _detail):
-            return True
-
-        submitter.repository = repository
-        scheduler = self._scheduler(submitter=submitter)
         result = scheduler.tick(now=stop_at + timedelta(seconds=1))
 
         self.assertEqual(result["stopped_session_jobs"], [job.id])
@@ -595,6 +605,31 @@ class MarketSessionTests(SchedulingTestCase):
         self.assertEqual(stopped.desired_state, "stopped")
         self.assertEqual(stopped.status, "starting")
         self.assertIsNotNone(stopped.stop_requested_at)
+
+    def test_delayed_session_claim_never_runs_after_stop_or_pause(self):
+        from backend.strategies.repository import SqlAlchemyStrategyRepository
+        from backend.strategies.scheduling import HostedJobSubmitter
+
+        now = datetime(2026, 10, 1, 3, 46, tzinfo=timezone.utc)
+        scheduler = self._scheduler(submitter=HostedJobSubmitter(self.factory))
+        repository = SqlAlchemyStrategyRepository(self.factory)
+        for key in ("late", "paused"):
+            self.schedule(kind="market_session", schedule_id=key, start_offset_min=0, stop_offset_min=5)
+        self.assertEqual(len(scheduler.tick(now=now)["fired"]), 2)
+        with self.factory.begin() as db:
+            db.execute(text("UPDATE hosted_strategy_schedules SET manual_paused_at=CURRENT_TIMESTAMP WHERE id='paused'"))
+        for key, elapsed, reason in (
+            ("late", timedelta(hours=7), "session_window_elapsed"),
+            ("paused", timedelta(), "session_schedule_changed"),
+        ):
+            job = repository.get_job_by_occurrence_key(f"{key}:2026-10-01")
+            with patch("backend.strategies.repository._utcnow", return_value=now + elapsed):
+                self.assertIsNone(repository.claim_job(
+                    job.id, lease_owner="sup-1", expected_lease_epoch=0, expected_attempt=1,
+                    lease_until=now + timedelta(hours=8),
+                ))
+            stopped = repository.get_job("app:o", job.id)
+            self.assertEqual((stopped.status, stopped.last_error, stopped.lease_epoch), ("stopped", reason, 0))
 
     def test_an_mcx_session_schedule_runs_on_the_commodity_clock(self):
         # 03:31 UTC is 09:01 IST: a minute past the 09:00 commodity open.
@@ -665,7 +700,7 @@ class MarketSessionTests(SchedulingTestCase):
         self.assertEqual(following.stop_at.astimezone(IST).strftime("%H:%M"), "23:25")
 
     def test_an_nse_holiday_does_not_close_the_commodity_session(self):
-        # Every day is an NSE holiday for this reader: the equity schedule is
+        # The imported NSE holiday is absent on MCX: the equity schedule is
         # skipped with its reason while the commodity session on that same day runs.
         self.schedule(
             kind="market_session",
@@ -684,18 +719,18 @@ class MarketSessionTests(SchedulingTestCase):
         scheduler = self._scheduler(trading_day_reader=lambda *_: False)
 
         # 03:46 UTC is 09:16 IST: past both openings, so both are due today.
-        result = scheduler.tick(now=datetime(2026, 10, 1, 3, 46, tzinfo=timezone.utc))
+        result = scheduler.tick(now=datetime(2026, 10, 2, 3, 46, tzinfo=timezone.utc))
 
-        self.assertIn("sch-1:2026-10-01", result["fired"])
-        self.assertIn("sch-2:2026-10-01", result["skipped"])
+        self.assertIn("sch-1:2026-10-02", result["fired"])
+        self.assertIn("sch-2:2026-10-02", result["skipped"])
         equity = next(
             row
             for row in scheduler.occurrences_for_schedule(schedule_id="sch-2")
-            if row["occurrence_key"] == "sch-2:2026-10-01"
+            if row["occurrence_key"] == "sch-2:2026-10-02"
         )
         self.assertEqual(equity["skip_reason"], "market_holiday")
 
-    def test_a_commodity_weekend_skip_names_the_unverified_calendar(self):
+    def test_a_commodity_weekend_skip_names_the_verified_calendar(self):
         # 2026-10-03 is a Saturday.
         self.schedule(
             kind="market_session",
@@ -716,7 +751,7 @@ class MarketSessionTests(SchedulingTestCase):
         )
         self.assertEqual(saturday["status"], "skipped")
         self.assertEqual(saturday["skip_reason"], "market_weekend")
-        self.assertEqual(saturday["detail"]["holiday_status"], "not_verified_holiday")
+        self.assertEqual(saturday["detail"]["holiday_status"], "verified")
 
 
 class MisfireTests(SchedulingTestCase):

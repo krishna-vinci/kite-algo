@@ -1277,9 +1277,12 @@ class SqlAlchemyStrategyRepository:
         session = self._session()
         try:
             job = session.get(StrategyJob, job_id)
-            if job is not None and (job.identity_json or {}).get("slot_expires_at"):
+            identity = (job.identity_json or {}) if job is not None else {}
+            if identity.get("slot_expires_at") or identity.get("evaluation_kind") == "session_occurrence":
                 strategy = self._lock_strategy(session, str(job.strategy_id), str(job.owner_id))
                 if strategy is None or strategy.status != "active" or not self._interval_job_current(session, strategy, job):
+                    return False
+                if self._session_job_block(session, strategy, job):
                     return False
             result = session.execute(
                 update(StrategyJob)
@@ -1490,6 +1493,16 @@ class SqlAlchemyStrategyRepository:
                 raise StrategyDisabled("strategy is disabled")
 
             queued = session.get(StrategyJob, job_id)
+            if queued is not None and queued.status == "queued":
+                reason = self._session_job_block(session, strategy, queued)
+                if reason:
+                    if queued.lease_epoch == expected_lease_epoch and queued.attempt == expected_attempt:
+                        queued.status = "stopped"
+                        queued.last_error = reason
+                        queued.updated_at = _utcnow()
+                        self._expire_interval_occurrences(session, [queued.occurrence_key], reason)
+                        session.commit()
+                    return None
             if queued is not None and queued.status == "queued" and not self._interval_job_current(session, strategy, queued):
                 expired = _utcnow() >= datetime.fromisoformat(queued.identity_json["slot_expires_at"])
                 queued.status = "stopped"
@@ -1773,6 +1786,31 @@ class SqlAlchemyStrategyRepository:
             or schedule.account_scope != strategy.default_account_scope
         ):
             raise StrategyScheduleChanged("schedule was edited, paused or disabled")
+
+    @staticmethod
+    def _session_job_block(session: Session, strategy: HostedStrategy, job: StrategyJob) -> Optional[str]:
+        """The scheduler's stop sweep can race both claim and credential handoff."""
+        identity = job.identity_json or {}
+        if identity.get("evaluation_kind") != "session_occurrence":
+            return None
+        try:
+            due = datetime.fromisoformat(identity["due_at"])
+            stop = datetime.fromisoformat(identity["stop_at"])
+            revision = datetime.fromisoformat(identity["schedule_updated_at"])
+            if not due <= _utcnow() < stop:
+                return "session_window_elapsed"
+        except (KeyError, TypeError, ValueError):
+            return "session_window_unverified"
+        schedule = session.get(HostedStrategySchedule, str(identity.get("schedule_id") or ""))
+        if (
+            schedule is None or schedule.strategy_id != strategy.id or schedule.schedule_kind != "market_session"
+            or not schedule.enabled or schedule.manual_paused_at is not None
+            or schedule.updated_at.replace(tzinfo=schedule.updated_at.tzinfo or timezone.utc) != revision
+            or schedule.account_scope != strategy.default_account_scope or schedule.version_id != job.version_id
+            or schedule.execution_mode != job.execution_mode or schedule.owner_id != job.owner_id
+        ):
+            return "session_schedule_changed"
+        return None
 
     def _interval_job_current(self, session: Session, strategy: HostedStrategy, job: StrategyJob) -> bool:
         identity = job.identity_json or {}

@@ -97,3 +97,26 @@ def test_next_occurrence_is_the_one_the_due_pass_materialises():
             schedule, now=upcoming.due_at - timedelta(seconds=1)
         )
         assert all(item.occurrence_key != upcoming.occurrence_key for item in earlier), schedule
+
+
+def test_preview_and_lookback_match_each_verified_day_across_month_end(monkeypatch):
+    from backend.strategies import market_session
+
+    def calendar(source, day):
+        assert source == ("MCX", "COM")
+        if day.day == 31:
+            return [{"session_type": "SPECIAL", "opens_at": "18:00", "closes_at": "19:00"}]
+        if day.day == 2:
+            return [{"session_type": "REGULAR", "opens_at": "09:00", "closes_at": "23:55"}]
+        return [{"session_type": "HOLIDAY"}]
+
+    monkeypatch.setattr(market_session, "_calendar_days", calendar)
+    schedule = _schedule(schedule_kind="market_session", exchange="MCX")
+    saturday = datetime(2026, 10, 31, 17, 59, tzinfo=market_session.IST)
+    first = next_occurrence(schedule, now=saturday)
+    second = next_occurrence(schedule, now=first.due_at)
+    due = ScheduleScheduler.due_occurrences(schedule, now=second.due_at)
+    assert due[-3:] == [first, due[-2], second]
+    assert due[-2].session_skip == "weekend"
+    assert first.stop_at == datetime(2026, 10, 31, 13, 25, tzinfo=timezone.utc)
+    assert second.stop_at == datetime(2026, 11, 2, 18, 20, tzinfo=timezone.utc)

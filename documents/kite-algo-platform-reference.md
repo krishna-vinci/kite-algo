@@ -1438,3 +1438,6 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
 ### Autonomous execution development • December 2026
 
 - The [offline qualification command](operations/autonomy-qualification.md) checks a redacted evidence bundle by setup, version and permitted action. It cannot grant live authority. See [verification](operations/autonomy-development.md) for the isolated test record.
+
+- Session jobs require verified calendar hours and a pinned schedule revision at launch. Older queued jobs without that revision stop for review. `backend/strategies/supervisor.py` sweeps orphans while siblings run. Cleanup uses bounded retries, with no automatic transfer of live authority. `backend/app/bootstrap.py` checks token changes every five seconds by default and wakes order reconciliation on verified rotation.
+- Hosted sessions can opt into the [SDK decision ledger](../sdk/python/README.md#durable-session-decisions). `backend/strategies/session_decisions.py` pins the active run, attempt, nonce and version. A callback may be repeated before commit. Only the committed envelope is delivered, and execution is a separate request. A pending decision blocks newer work. Apply `20261218_session_decisions` before the new API.

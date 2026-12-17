@@ -259,3 +259,31 @@ async def test_recovery_preserves_session_when_refresh_preconditions_fail(broker
     with factory() as db:
         assert kite_session.get_system_access_token(db) == expected_token
     assert await broker_status() == "down"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_user", ["A", "B"])
+async def test_verified_external_rotation_wakes_once_during_login_pause(broker, monkeypatch, stored_user):
+    factory, _, _ = broker
+    wake = Mock()
+    login = Mock(side_effect=AssertionError("external rotation must never log in"))
+    monkeypatch.setattr(token_recovery, "login_headless", login)
+    recovery = token_recovery.TokenRecovery(daily_login_ready=lambda: True, on_rotation=wake)
+    recovery.start(OLD_TOKEN, broker_user_id="A")
+    recovery._failures = token_recovery.MAX_FAILURES
+    trading_readiness.record_broker_token_expired()
+    try:
+        with factory() as db:
+            kite_session.upsert_kite_session(db, "system", NEW_TOKEN, broker_user_id=stored_user)
+            db.commit()
+        recovery.observe_system_token(NEW_TOKEN)
+        first = recovery._task
+        recovery.observe_system_token(NEW_TOKEN)
+        await first
+        recovery.observe_system_token(NEW_TOKEN)
+        assert recovery._task is first
+        assert await broker_status() == ("ok" if stored_user == "A" else "down")
+        assert wake.call_count == int(stored_user == "A")
+        login.assert_not_called()
+    finally:
+        await recovery.stop()

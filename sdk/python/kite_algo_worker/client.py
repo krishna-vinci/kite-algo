@@ -1010,6 +1010,21 @@ class KiteAlgoWorkerClient:
         """
         return self._request("POST", "/worker/indicators", json=dict(request))
 
+    def begin_decision(self, payload: Mapping[str, Any], *, session_nonce: str) -> JsonDict:
+        return self._request(
+            "POST", "/worker/decisions/begin", json=dict(payload), headers=session_headers(session_nonce),
+        )
+
+    def commit_decision(self, payload: Mapping[str, Any], *, session_nonce: str) -> JsonDict:
+        return self._request(
+            "POST", "/worker/decisions/commit", json=dict(payload), headers=session_headers(session_nonce),
+        )
+
+    def decision_checkpoint(self, payload: Mapping[str, Any], *, session_nonce: str) -> JsonDict:
+        return self._request(
+            "POST", "/worker/decisions/checkpoint", json=dict(payload), headers=session_headers(session_nonce),
+        )
+
     def stream_ticks(self, instruments: Iterable[str | int], mode: str = "quote") -> Iterator[JsonDict]:
         symbols, tokens = self._split_instruments(instruments)
         return self._stream_sse(

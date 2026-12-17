@@ -454,6 +454,9 @@ async def _order_runtime_worker(app: FastAPI, writer_changed: asyncio.Event) -> 
                 if current_token and current_token != cached_token:
                     kite_client = build_kite_client(current_token, session_id="system")
                     cached_token = current_token
+                    # Refresh broker evidence immediately on a new credential,
+                    # including a rotation outside the ordinary session clock.
+                    last_reconcile = last_order_book_poll = float("-inf")
                 have_account = current_token and account_id
                 now = asyncio.get_running_loop().time()
                 if have_account and now - last_order_book_poll >= book_interval:
@@ -634,7 +637,7 @@ async def _app_lifespan(app: FastAPI, writer_changed: asyncio.Event, token_recov
             except Exception:
                 pass
 
-        token_recovery.start(at)
+        token_recovery.start(at, broker_user_id=broker_user_id)
 
         app.state.journal_service = JournalService()
         journal_runtime_worker = JournalRuntimeWorker(service=app.state.journal_service)
@@ -854,25 +857,18 @@ async def _app_lifespan(app: FastAPI, writer_changed: asyncio.Event, token_recov
         feed_lag_task = asyncio.create_task(_feed_lag_sampler())
 
         async def _system_token_watcher():
-            poll_seconds = int(os.getenv("SYSTEM_TOKEN_POLL_SEC", "45"))
-            last_token = at
+            poll_seconds = max(1, min(int(os.getenv("SYSTEM_TOKEN_POLL_SEC", "5")), 10))
+
+            def read_system_token():
+                with SessionLocal() as db:
+                    return get_system_access_token(db)
+
             set_component_status("system_token_watcher", "healthy", detail="Watching for system token changes")
             while True:
                 try:
-                    await asyncio.sleep(max(30, min(poll_seconds, 60)))
-                    heartbeat("system_token_watcher", detail="Polling for token changes", meta={"poll_seconds": poll_seconds})
-                    _db = SessionLocal()
-                    try:
-                        new_token = get_system_access_token(_db)
-                    finally:
-                        _db.close()
-                    token_recovery.observe_system_token(new_token)
-                    if new_token and new_token != last_token:
-                        old_fp = (last_token[-6:] if isinstance(last_token, str) else "")
-                        new_fp = (new_token[-6:] if isinstance(new_token, str) else "")
-                        logging.info("System token change detected; market runtime will rotate from DB token (..%s -> ..%s)", old_fp, new_fp)
-                        set_component_status("market_runtime", "healthy", detail="Market runtime observing rotated system token", meta={"token_suffix": new_fp})
-                        last_token = new_token
+                    await asyncio.sleep(poll_seconds)
+                    token_recovery.observe_system_token(await asyncio.to_thread(read_system_token))
+                    heartbeat("system_token_watcher", detail="Polled for token changes", meta={"poll_seconds": poll_seconds})
                 except asyncio.CancelledError:
                     set_component_status("system_token_watcher", "stopped", detail="Token watcher cancelled")
                     break

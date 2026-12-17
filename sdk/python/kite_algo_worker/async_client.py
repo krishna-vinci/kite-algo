@@ -1026,6 +1026,21 @@ class AsyncKiteAlgoWorkerClient:
             await self.preview_basket(strategy_run_id, orders, metadata=metadata, all_or_none=all_or_none)
         )
 
+    async def begin_decision(self, payload: Mapping[str, Any], *, session_nonce: str) -> JsonDict:
+        return await self._request(
+            "POST", "/worker/decisions/begin", json=dict(payload), headers=session_headers(session_nonce),
+        )
+
+    async def commit_decision(self, payload: Mapping[str, Any], *, session_nonce: str) -> JsonDict:
+        return await self._request(
+            "POST", "/worker/decisions/commit", json=dict(payload), headers=session_headers(session_nonce),
+        )
+
+    async def decision_checkpoint(self, payload: Mapping[str, Any], *, session_nonce: str) -> JsonDict:
+        return await self._request(
+            "POST", "/worker/decisions/checkpoint", json=dict(payload), headers=session_headers(session_nonce),
+        )
+
     def stream_ticks(self, instruments: Iterable[str | int], mode: str = "quote"):
         symbols, tokens = split_instruments(instruments)
         return self._stream_sse(

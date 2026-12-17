@@ -178,6 +178,36 @@ class Occurrence:
     closes_at: Optional[datetime] = None
     stop_at: Optional[datetime] = None
     slot_expires_at: Optional[datetime] = None
+    calendar_version: Optional[int] = None
+    session_skip: Optional[str] = None
+
+
+class SessionCalendarUnavailable(Exception):
+    pass
+
+
+def _session_occurrence(schedule: Mapping[str, Any], day: date) -> Occurrence:
+    exchange = _session_exchange(schedule.get("exchange"))
+    try:
+        window, version = market_session.verified_session_day(exchange, day)
+    except Exception as exc:
+        raise SessionCalendarUnavailable(f"calendar_unavailable:{exchange}:{day}") from exc
+    # A shut day still needs a nominal due instant for the skip journal.
+    skip = None
+    if window is None:
+        skip = "weekend" if day.weekday() >= 5 else "holiday"
+        window = market_session.session_window(exchange, day)
+    opens, closes = (_as_utc(datetime.combine(day, edge, market_session.IST)) for edge in window)
+    due = opens + timedelta(minutes=_integer_setting(schedule.get("start_offset_min"), 0))
+    stop = closes - timedelta(minutes=_integer_setting(schedule.get("stop_offset_min"), 5))
+    if not skip and not opens <= due < stop <= closes:
+        skip = "invalid_session_offsets"
+    key = f"{schedule['id']}:{day.isoformat()}"
+    return Occurrence(
+        occurrence_key=key, due_at=due, evaluation_id=f"session:{key}:0",
+        evaluation_kind="session_occurrence", session_date=day, opens_at=opens,
+        closes_at=closes, stop_at=stop, calendar_version=version, session_skip=skip,
+    )
 
 
 def interval_slots(
@@ -341,7 +371,7 @@ class ScheduleScheduler:
     def due_occurrences(schedule: Mapping[str, Any], *, now: datetime) -> List[Occurrence]:
         """Every occurrence of this schedule whose due time has passed.
 
-        Deterministic and pure: the same schedule and the same instant always
+        For a fixed calendar version, the same schedule and instant always
         produce the same occurrences, which is what lets the unique index be the
         only deduplication needed.
         """
@@ -427,36 +457,18 @@ class ScheduleScheduler:
                         )
 
         elif kind == "market_session":
-            today = moment.date()
-            opens_at_clock, closes_at_clock = market_session.session_window(
-                schedule.get("exchange"), today
-            )
+            today = moment.astimezone(market_session.IST).date()
             for offset in range(LOOKBACK_DAYS):
                 day = today - timedelta(days=offset)
-                opens_at = datetime.combine(
-                    day, opens_at_clock, tzinfo=market_session.IST
-                )
-                closes_at = datetime.combine(
-                    day, closes_at_clock, tzinfo=market_session.IST
-                )
-                start_offset = _integer_setting(schedule.get("start_offset_min"), 0)
-                stop_offset = _integer_setting(schedule.get("stop_offset_min"), 5)
-                due_local = opens_at + timedelta(minutes=start_offset)
-                if due_local <= moment:
-                    occurrences.append(
-                        Occurrence(
-                            occurrence_key=f"{schedule_id}:{day.isoformat()}",
-                            due_at=due_local.astimezone(timezone.utc),
-                            evaluation_id=f"session:{schedule_id}:{day.isoformat()}:0",
-                            evaluation_kind="session_occurrence",
-                            session_date=day,
-                            opens_at=opens_at.astimezone(timezone.utc),
-                            closes_at=closes_at.astimezone(timezone.utc),
-                            stop_at=(
-                                closes_at - timedelta(minutes=stop_offset)
-                            ).astimezone(timezone.utc),
-                        )
-                    )
+                try:
+                    occurrence = _session_occurrence(schedule, day)
+                except SessionCalendarUnavailable:
+                    if offset == 0:
+                        raise
+                    # An uncovered historical day must not block today's session.
+                    continue
+                if occurrence.due_at <= moment:
+                    occurrences.append(occurrence)
         # Ascending, so a long outage replays oldest-first. Deterministic for a
         # given (schedule, instant), which is what lets the unique index be the
         # only deduplication needed.
@@ -485,6 +497,7 @@ class ScheduleScheduler:
                     due_at=occurrence.due_at,
                     status="pending",
                     evaluation_id=occurrence.evaluation_id,
+                    detail={"calendar_version": occurrence.calendar_version} if occurrence.calendar_version else {},
                 )
             )
             session.commit()
@@ -625,6 +638,13 @@ class ScheduleScheduler:
                     result = self._tick_schedule(schedule, moment=moment, grace=grace)
                     self._alert_missed(schedule, result["skipped"] + result["expired"], moment)
             except Exception as exc:  # noqa: BLE001 - one bad schedule must not stop the rest
+                if isinstance(exc, SessionCalendarUnavailable):
+                    alert_owner_nowait(
+                        key=f"session-calendar:{schedule['id']}:{moment.astimezone(market_session.IST).date()}",
+                        title="Session schedule blocked",
+                        message=f"No verified session hours. {exc}",
+                        tags=["warning"],
+                    )
                 errors.append({"schedule_id": str(schedule.get("id") or ""), "error": repr(exc)})
                 continue
             fired.extend(result["fired"])
@@ -1000,6 +1020,13 @@ class ScheduleScheduler:
             )
             return "skipped" if settled else self._settled_outcome(occurrence_id)
 
+        if occurrence.stop_at is not None and moment >= occurrence.stop_at:
+            settled = self._settle(
+                occurrence_id, status="skipped", claim=claim, skip_reason="session_window_elapsed",
+                detail={"stop_at": occurrence.stop_at.isoformat()},
+            )
+            return "skipped" if settled else self._settled_outcome(occurrence_id)
+
         if occurrence.slot_expires_at is not None:
             # Interval launches use the strategy lock and continuation barrier
             # in create_job, without scanning the schedule's whole history.
@@ -1040,26 +1067,17 @@ class ScheduleScheduler:
     def _market_skip(
         self, kind: str, occurrence: Occurrence, *, exchange: Any = None
     ) -> Optional[Dict[str, Any]]:
-        """Why a daily/weekly occurrence lands on a shut market, if it does.
-
-        A weekend or an NSE holiday is SKIPPED WITH A REASON: the occurrence is
-        still materialised and then recorded ``skipped``, so a schedule that did
-        not run says why, instead of leaving a silent gap. Monthly and calendar
-        kinds are untouched - an explicitly listed date is an explicit
-        instruction. An UNREADABLE calendar is never treated as a holiday: the
-        occurrence keeps its ordinary decision rather than being skipped on
-        unknown evidence. A market-session occurrence asks its OWN exchange, so
-        an MCX session is not closed by an NSE holiday - and, because MCX has no
-        imported holiday calendar, its skip detail carries the
-        ``not_verified_holiday`` note rather than claiming a verified tick.
-        """
+        """Keep closed-day evidence without overriding a verified special open."""
         if kind not in ("daily", "weekly", "market_session"):
             return None
         if kind == "market_session":
-            key = _session_exchange(exchange)
-        else:
-            # Daily/weekly occurrences still answer for the imported NSE days.
-            key = str(exchange or "").strip().upper() or SCHEDULE_CALENDAR_EXCHANGE
+            if occurrence.session_skip is None:
+                return None
+            return {
+                "exchange": _session_exchange(exchange), "reason": occurrence.session_skip,
+                "session_date": occurrence.session_date.isoformat(), "holiday_status": "verified",
+            }
+        key = str(exchange or "").strip().upper() or SCHEDULE_CALENDAR_EXCHANGE
         day = occurrence.due_at.astimezone(market_session.IST).date()
         state = market_session.day_state(
             key, day, trading_day_reader=self._trading_day_reader
@@ -1548,30 +1566,8 @@ def next_occurrence(schedule: Mapping[str, Any], *, now: datetime) -> Optional[O
 
     def occurrence_for(day: date) -> Optional[Occurrence]:
         if kind == "market_session":
-            opens_at_clock, closes_at_clock = market_session.session_window(
-                schedule.get("exchange"), day
-            )
-            opens_at = datetime.combine(
-                day, opens_at_clock, tzinfo=market_session.IST
-            )
-            closes_at = datetime.combine(
-                day, closes_at_clock, tzinfo=market_session.IST
-            )
-            start_offset = _integer_setting(schedule.get("start_offset_min"), 0)
-            stop_offset = _integer_setting(schedule.get("stop_offset_min"), 5)
-            due_local = opens_at + timedelta(minutes=start_offset)
-            if due_local <= moment:
-                return None
-            return Occurrence(
-                occurrence_key=f"{schedule_id}:{day.isoformat()}",
-                due_at=due_local.astimezone(timezone.utc),
-                evaluation_id=f"session:{schedule_id}:{day.isoformat()}:0",
-                evaluation_kind="session_occurrence",
-                session_date=day,
-                opens_at=opens_at.astimezone(timezone.utc),
-                closes_at=closes_at.astimezone(timezone.utc),
-                stop_at=(closes_at - timedelta(minutes=stop_offset)).astimezone(timezone.utc),
-            )
+            occurrence = _session_occurrence(schedule, day)
+            return occurrence if not occurrence.session_skip and occurrence.due_at > moment else None
         due_local = datetime.combine(day, at_time, tzinfo=zone)
         if due_local <= moment:
             return None
@@ -1620,9 +1616,12 @@ def next_occurrence(schedule: Mapping[str, Any], *, now: datetime) -> Optional[O
                 return candidate
         return None
     if kind == "market_session":
-        today = moment.date()
+        today = moment.astimezone(market_session.IST).date()
         for offset in range(LOOKBACK_DAYS):
-            candidate = occurrence_for(today + timedelta(days=offset))
+            try:
+                candidate = occurrence_for(today + timedelta(days=offset))
+            except SessionCalendarUnavailable:
+                return None
             if candidate is not None:
                 return candidate
         return None
@@ -1668,6 +1667,8 @@ def pinned_launch_identity(
                 "opens_at": occurrence.opens_at.astimezone(timezone.utc).isoformat(),
                 "closes_at": occurrence.closes_at.astimezone(timezone.utc).isoformat(),
                 "stop_at": occurrence.stop_at.astimezone(timezone.utc).isoformat(),
+                "schedule_updated_at": schedule["updated_at"].isoformat(),
+                "calendar_version": occurrence.calendar_version,
             }
         )
     else:
@@ -1857,7 +1858,7 @@ class HostedJobSubmitter:
                 job_kind=str(schedule.get("job_kind") or "finite"),
                 execution_mode=str(schedule.get("execution_mode") or "paper"),
                 max_duration_s=(
-                    int(schedule.get("session_job_duration_s") or 22800)
+                    int((occurrence.closes_at - occurrence.opens_at).total_seconds()) + market_session.SESSION_JOB_GRACE_SECONDS
                     if str(schedule.get("schedule_kind") or "") == "market_session"
                     else None
                 ),

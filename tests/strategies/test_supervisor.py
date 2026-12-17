@@ -1013,3 +1013,56 @@ def test_incremental_decoder_holds_back_a_split_character():
     assert text == "a" and consumed == 1
     text, consumed = _decode_complete_utf8(raw)
     assert text == "a\U0001F600" and consumed == 5
+
+
+def test_orphan_cleanup_continues_while_all_slots_occupied(tmp_path, monkeypatch):
+    active = threading.Event()
+    recovered = threading.Event()
+    api = FakeApi()
+    sup = HostedSupervisor(_config(tmp_path, concurrency=1, progress_poll_s=0.01), api=api)
+    monkeypatch.setattr("backend.strategies.supervisor._RECOVERY_PERIOD_S", 0.02)
+
+    def supervise(entry):
+        api.orphan_candidates = [
+            {"job_id": job, "lease_epoch": 4, "attempt": 2} for job in ("hsj_1", "hsj_dead")
+        ]
+        active.set()
+        return {"sibling_recovered": recovered.wait(2)}
+
+    def recover(job_id, **kwargs):
+        assert active.is_set()
+        assert job_id == "hsj_dead" and kwargs["orphan_cleanup_confirmed"]
+        recovered.set()
+        return {"reason": "lease_expired_orphan"}
+
+    monkeypatch.setattr(sup, "_supervise", supervise)
+    monkeypatch.setattr(sup, "_scan_child_jobs", lambda: set())
+    monkeypatch.setattr(api, "recover", recover)
+    assert sup.run_once() == {"sibling_recovered": True}
+
+
+def test_cleanup_retry_budget_survives_restart_without_new_authority(tmp_path):
+    api = FakeApi()
+    api.fence_ok = False
+    now = datetime.now(timezone.utc)
+    config = _config(tmp_path)
+    sup = HostedSupervisor(config, api=api, wall_clock=lambda: now)
+    sup._persist(AttemptRecord(
+        job_id="hsj_1", phase="cleanup_required", lease_owner="previous", lease_epoch=4, attempt=2,
+    ))
+    for delay, expected in ((0, 0), (1, 1), (2, 1), (1, 2), (7, 3), (20, 3)):
+        now += timedelta(seconds=delay)
+        sup._recovery_pass()
+        assert len([call for call, _ in api.calls if call == "fence"]) == expected
+    assert "cleanup_retry_exhausted" in sup._load_records()[0].error
+    restarted = HostedSupervisor(config, api=api, wall_clock=lambda: now)
+    assert restarted.startup_recover()[0]["resolved"] is False
+    assert restarted.run_once()["cleanup_required"] is True
+    assert not any(call in ("claim", "prepare", "recover") for call, _ in api.calls)
+    api.fence_ok = True
+    now += timedelta(minutes=15)
+    restarted._recovery_pass()
+    assert restarted._load_records()[0].phase == "fenced"
+    fences = [args for call, args in api.calls if call == "fence"]
+    assert len(fences) == 4
+    assert all((r["lease_owner"], r["attempt"], r["lease_epoch"]) == ("previous", 2, 4) for r in fences)

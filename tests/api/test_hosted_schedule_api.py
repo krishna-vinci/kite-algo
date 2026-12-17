@@ -159,6 +159,9 @@ async def test_schedule_is_null_until_configured_then_round_trips(session_factor
 @pytest.mark.asyncio
 async def test_a_market_session_schedule_round_trips_its_exchange(session_factory, monkeypatch):
     """The stored clock is what the runtime drives, so it round-trips."""
+    monkeypatch.setattr("backend.strategies.market_session._calendar_days", lambda *_: [
+        dict(session_type="REGULAR", opens_at="09:00", closes_at="23:30", calendar_version=9),
+    ])
     async with _client(session_factory, monkeypatch) as client:
         strategy, version = await _strategy_with_version(client)
         sid = strategy["strategy_id"]
