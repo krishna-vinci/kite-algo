@@ -25,6 +25,7 @@ type Service struct {
 	mu                  sync.Mutex
 	shards              map[int]*KiteShard
 	currentToken        string
+	sessionVersion      string
 	lastRotateAt        *time.Time
 	exhausted           bool
 	tokenStoreHealthy   bool
@@ -57,7 +58,7 @@ func New(ctx context.Context, cfg config.Config) (*Service, error) {
 		_ = publisher.Close()
 		return nil, fmt.Errorf("token store: %T", err)
 	}
-	token, err := tokenStore.CurrentToken(ctx)
+	token, version, err := tokenStore.CurrentToken(ctx)
 	if err != nil {
 		log.Printf("market-runtime initial token read failed: %T", err)
 	}
@@ -94,6 +95,7 @@ func New(ctx context.Context, cfg config.Config) (*Service, error) {
 		tokenStore:          tokenStore,
 		shards:              map[int]*KiteShard{},
 		currentToken:        strings.TrimSpace(token),
+		sessionVersion:      version,
 		tokenStoreHealthy:   err == nil,
 		lastTokenStoreError: errorString(err),
 		cancel:              cancel,
@@ -212,6 +214,7 @@ func (s *Service) Status() RuntimeStatus {
 		Owners:              s.registry.OwnerCount(),
 		EffectiveTokens:     len(s.registry.Effective()),
 		TokenStoreAvailable: s.tokenStoreHealthy,
+		SessionVersion:      s.sessionVersion,
 		LastTokenRotateAt:   s.lastRotateAt,
 		Shards:              shards,
 		Exhausted:           s.exhausted,
@@ -364,7 +367,7 @@ func (s *Service) tokenWatcher(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			token, err := s.tokenStore.CurrentToken(ctx)
+			token, version, err := s.tokenStore.CurrentToken(ctx)
 			if err != nil {
 				s.mu.Lock()
 				s.tokenStoreHealthy = false
@@ -378,6 +381,7 @@ func (s *Service) tokenWatcher(ctx context.Context) {
 			s.mu.Lock()
 			s.tokenStoreHealthy = true
 			s.lastTokenStoreError = ""
+			s.sessionVersion = version
 			if token == s.currentToken {
 				s.mu.Unlock()
 				continue

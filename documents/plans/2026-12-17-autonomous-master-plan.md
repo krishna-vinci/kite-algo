@@ -793,3 +793,5 @@ Claude runs targeted Vitest and ESLint on changed pages plus TypeScript checks f
 New work starts at `feccdc4`. [Verification and findings](../operations/autonomy-engineering-review.md) record the scope, commands and evidence. Live proofs are deferred by Krishna. No deployments or live activity.
 
 - **B · Prevent stale loss forms from reopening closed lanes.** Reproduced a pre-kill settings map replacing a subsequent closure. The owner UI now binds changes to the settings revision, with server-side rejection of stale edits and mixed policy and lane changes.
+
+- **C · Verify restored broker and stream identity before session recovery.** Tested invalidated credentials, delayed callbacks from a replaced ticker, transient probe retries, expired evidence and rotation on disposable PostgreSQL. Updated stream polling and account ingest wake-up. No real credentials used.

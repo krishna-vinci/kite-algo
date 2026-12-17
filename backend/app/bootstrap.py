@@ -505,7 +505,13 @@ async def _order_runtime_worker(app: FastAPI, writer_changed: asyncio.Event) -> 
 @asynccontextmanager
 async def combined_lifespan(app: FastAPI):
     writer_changed = asyncio.Event()
-    token_recovery = TokenRecovery(daily_login_ready=daily_token_ready.is_set, on_rotation=writer_changed.set)
+    app.state.account_ingest_wakeup = asyncio.Event()
+
+    def rotation_ready():
+        writer_changed.set()
+        app.state.account_ingest_wakeup.set()
+
+    token_recovery = TokenRecovery(daily_login_ready=daily_token_ready.is_set, on_rotation=rotation_ready)
     try:
         async with _app_lifespan(app, writer_changed, token_recovery):
             yield

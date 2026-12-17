@@ -287,3 +287,80 @@ async def test_verified_external_rotation_wakes_once_during_login_pause(broker, 
         login.assert_not_called()
     finally:
         await recovery.stop()
+
+
+@pytest.mark.asyncio
+async def test_changed_credential_retries_transient_probe_without_login(broker, monkeypatch):
+    factory, clock, _ = broker
+    with factory() as db:
+        kite_session.upsert_kite_session(db, "system", NEW_TOKEN, broker_user_id="A")
+        db.commit()
+    client = Mock()
+    client.profile.side_effect = [ConnectionError(), {"user_id": "A"}]
+    monkeypatch.setattr(token_recovery, "build_kite_client", lambda _: client)
+    monkeypatch.setattr(token_recovery, "login_headless", Mock(side_effect=AssertionError()))
+    wake = Mock()
+    recovery = token_recovery.TokenRecovery(daily_login_ready=lambda: True, on_rotation=wake)
+    recovery.start(OLD_TOKEN, broker_user_id="A")
+    try:
+        recovery.observe_system_token(NEW_TOKEN)
+        await recovery._task
+        recovery.observe_system_token(NEW_TOKEN)
+        assert client.profile.call_count == 1 and not wake.called
+        clock.return_value += 5
+        recovery.observe_system_token(NEW_TOKEN)
+        await recovery._task
+        wake.assert_called_once_with()
+        token_recovery.login_headless.assert_not_called()
+    finally:
+        await recovery.stop()
+
+
+@pytest.mark.asyncio
+async def test_live_restart_needs_matching_session_stream_and_unexpired_evidence(monkeypatch):
+    from backend.broker_api.session import restart_probe as probe
+
+    account = "kite:A"
+    clock = Mock(return_value=20)
+    now = datetime.now(timezone.utc).isoformat()
+    status = dict(updated_at=now, last_tick_at=now, status="healthy", token_store_available=True,
+                  session_version="old", system_session_id="system",
+                  shards=[dict(last_connect_at=now, status="connected", connected=True)])
+    row = ["A", NEW_TOKEN, "new"]
+    monkeypatch.setattr(probe, "monotonic", clock)
+    monkeypatch.setattr(probe, "redis_market_status", AsyncMock(return_value=status))
+    monkeypatch.setattr(probe, "_session", lambda db: row)
+    monkeypatch.setattr(probe, "_refresh", lambda acct: row[2])
+    monkeypatch.setattr(trading_readiness, "entry_gate", AsyncMock(return_value=(True, {})))
+    monkeypatch.setattr(trading_readiness, "entry_gate_cached", lambda: (True, {}))
+    assert not await probe.prepare_session_restart(account)
+    status["session_version"] = "new"
+    assert await probe.prepare_session_restart(account)
+    assert probe.session_restart_ready(account, db=None)
+    assert not probe.session_restart_ready("kite:B", db=None)
+    row[2] = "changed"
+    assert not probe.session_restart_ready(account, db=None)
+    row[2] = "new"
+    clock.return_value += 15
+    assert not probe.session_restart_ready(account, db=None)
+    assert await probe.prepare_session_restart(account)
+    probe.invalidate()
+    assert not probe.session_restart_ready(account, db=None)
+
+
+def test_restart_refresh_checks_profile_and_held_marks(broker, monkeypatch):
+    from backend.broker_api.session import restart_probe as probe
+
+    client = Mock()
+    client.profile.return_value = dict(user_id="A")
+    client.orders.return_value = client.holdings.return_value = []
+    client.margins.return_value = {"equity": {"enabled": True, "net": 250.0}}
+    client.positions.return_value = {"net": [{"quantity": -2, "last_price": 0}]}
+    monkeypatch.setattr(probe, "_session", lambda db: ("A", NEW_TOKEN, "62"))
+    monkeypatch.setattr(probe, "SessionLocal", broker[0])
+    monkeypatch.setattr(probe, "build_kite_client", lambda *a, **kw: client)
+    assert probe._refresh("kite:A") is None
+    client.positions.return_value["net"][0]["last_price"] = 15
+    assert probe._refresh("kite:A") == "62"
+    client.profile.return_value = dict(user_id="B")
+    assert probe._refresh("kite:A") is None

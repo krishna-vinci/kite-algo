@@ -85,9 +85,9 @@ func TestTickerErrorsDoNotReachLogsOrStatus(t *testing.T) {
 	log.SetOutput(&logs)
 	s := NewKiteShard(1, "", 1, nil, nil, nil, nil)
 	const marker = "private-marker"
-	s.handleError(errors.New(marker))
+	s.handleError(s.ctx, errors.New(marker))
 	first := s.Snapshot()
-	s.handleClose(1006, marker)
+	s.handleClose(s.ctx, 1006, marker)
 	if strings.Contains(logs.String()+first.LastError+s.Snapshot().LastError, marker) || first.Status != "degraded" {
 		t.Fatal("ticker diagnostics exposed raw error or lost the degradation signal")
 	}

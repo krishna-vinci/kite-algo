@@ -122,6 +122,7 @@ async def _account_ingest_loop(app: FastAPI):
         service = AccountTruthService(store)
         app.state.account_truth_service = service
 
+    wakeup = app.state.account_ingest_wakeup
     set_component_status("account_ingest", "healthy", detail="Account ingest runtime started")
     while True:
         try:
@@ -149,7 +150,11 @@ async def _account_ingest_loop(app: FastAPI):
         except Exception as exc:
             logging.warning("Account ingest loop failed: %s", exc, exc_info=True)
             set_component_status("account_ingest", "degraded", detail=str(exc))
-        await asyncio.sleep(interval)
+        try:
+            await asyncio.wait_for(wakeup.wait(), timeout=interval)
+        except asyncio.TimeoutError:
+            pass
+        wakeup.clear()
 
 
 def ensure_attribution_state(app: FastAPI) -> None:

@@ -41,7 +41,7 @@ func TestKiteShardHandleConnectMarksDegradedOnSyncFailure(t *testing.T) {
 	shard := NewKiteShard(1, "api-key", 5, nil, nil, nil, nil)
 	shard.desired = OwnerSubscriptions{101: ModeLTP}
 	shard.ticker = &fakeTicker{subscribeErr: errors.New("subscribe failed")}
-	shard.handleConnect()
+	shard.handleConnect(shard.ctx)
 	if shard.status != "degraded" {
 		t.Fatalf("expected degraded status, got %s", shard.status)
 	}
@@ -86,7 +86,7 @@ func TestReconnectResubscribesEverything(t *testing.T) {
 	ticker := &fakeTicker{}
 	shard.ticker = ticker
 	shard.desired = OwnerSubscriptions{101: ModeLTP, 102: ModeFull}
-	shard.handleConnect()
+	shard.handleConnect(shard.ctx)
 	if len(ticker.subscribed) != 1 || len(ticker.subscribed[0]) != 2 {
 		t.Fatalf("reconnect must subscribe all tokens, got %v", ticker.subscribed)
 	}
@@ -98,15 +98,15 @@ func TestIngressSequenceSpansInstrumentsAndRestartsOnReconnect(t *testing.T) {
 		ticks = append(ticks, tick)
 	}, nil, nil)
 	shard.ticker = &fakeTicker{}
-	shard.handleConnect()
+	shard.handleConnect(shard.ctx)
 	shard.receiveTick(context.Background(), kitemodels.Tick{InstrumentToken: 101})
 	shard.receiveTick(context.Background(), kitemodels.Tick{InstrumentToken: 202})
 	before := shard.Snapshot()
-	shard.handleClose(1006, "")
+	shard.handleClose(shard.ctx, 1006, "")
 	if closed := shard.Snapshot(); closed.Connected || closed.LastDisconnectAt == nil {
 		t.Fatal("disconnect must be observable even if no further ticks arrive")
 	}
-	shard.handleConnect()
+	shard.handleConnect(shard.ctx)
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
 	shard.receiveTick(cancelled, kitemodels.Tick{InstrumentToken: 101})
@@ -117,5 +117,24 @@ func TestIngressSequenceSpansInstrumentsAndRestartsOnReconnect(t *testing.T) {
 		before.FeedEpoch != ticks[1].FeedEpoch || before.Sequence != 2 || ticks[2].FeedEpoch == before.FeedEpoch ||
 		after.FeedEpoch != ticks[2].FeedEpoch || after.Sequence != 1 {
 		t.Fatalf("unexpected cursor chain: %+v", ticks)
+	}
+}
+
+func TestReplacedTickerCannotChangeActiveShard(t *testing.T) {
+	old, cancel := context.WithCancel(context.Background())
+	s := NewKiteShard(1, "", 1, nil, nil, nil, nil)
+	s.ctx = context.Background()
+	s.ticker = &fakeTicker{}
+	s.handleConnect(s.ctx)
+	before := s.Snapshot()
+	cancel()
+	s.handleClose(old, 1006, "")
+	s.handleError(old, errors.New("late"))
+	s.handleReconnect(old, 2, time.Second)
+	s.handleNoReconnect(old, 3)
+	s.handleConnect(old)
+	after := s.Snapshot()
+	if after.Status != "connected" || !after.Connected || after.FeedEpoch != before.FeedEpoch || after.LastDisconnectAt != nil {
+		t.Fatal("retired connection changed active feed state")
 	}
 }

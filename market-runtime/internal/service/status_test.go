@@ -14,10 +14,14 @@ func TestServiceStatusExhaustedTakesPrecedence(t *testing.T) {
 		publisher:         &RedisPublisher{},
 		shards:            map[int]*KiteShard{},
 		currentToken:      "abc123",
+		sessionVersion:    "123",
 		exhausted:         true,
 		tokenStoreHealthy: false,
 	}
 	status := svc.Status()
+	if status.SessionVersion != "123" {
+		t.Fatal("missing system session row version")
+	}
 	if status.Status != "exhausted" {
 		t.Fatalf("expected exhausted, got %s", status.Status)
 	}

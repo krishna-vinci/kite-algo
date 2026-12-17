@@ -160,14 +160,14 @@ func TestReconnectResubscribesEachShardOnItsOwn(t *testing.T) {
 	prio.ticker, bulk.ticker = pt, bt
 	prio.desired = OwnerSubscriptions{1: ModeFull}
 	bulk.desired = OwnerSubscriptions{2: ModeFull, 3: ModeLTP}
-	prio.handleConnect() // only the priority connection drops and reconnects
+	prio.handleConnect(prio.ctx) // only the priority connection drops and reconnects
 	if len(pt.subscribed) != 1 || len(pt.subscribed[0]) != 1 || pt.subscribed[0][0] != 1 {
 		t.Fatalf("priority shard must resubscribe only its own token: %v", pt.subscribed)
 	}
 	if len(bt.subscribed) != 0 {
 		t.Fatalf("bulk shard must not resubscribe: %v", bt.subscribed)
 	}
-	bulk.handleConnect()
+	bulk.handleConnect(bulk.ctx)
 	if len(bt.subscribed) != 1 || len(bt.subscribed[0]) != 2 {
 		t.Fatalf("bulk shard resubscribes its own two tokens: %v", bt.subscribed)
 	}

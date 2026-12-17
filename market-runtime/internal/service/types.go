@@ -107,6 +107,7 @@ type RuntimeStatus struct {
 	HardLimitPerShard   int                  `json:"hard_limit_per_shard"`
 	Owners              int                  `json:"owners"`
 	EffectiveTokens     int                  `json:"effective_tokens"`
+	SessionVersion      string               `json:"session_version,omitempty"`
 	TokenStoreAvailable bool                 `json:"token_store_available"`
 	LastTokenRotateAt   *time.Time           `json:"last_token_rotate_at,omitempty"`
 	Shards              []ShardRuntimeStatus `json:"shards"`

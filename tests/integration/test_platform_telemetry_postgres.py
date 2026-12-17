@@ -256,3 +256,22 @@ def test_watchdog_scope_includes_worker_protection_and_held_positions(pg, monkey
     _, exposure, held = status._watch_scope(factory, NOW)
     assert exposure == "outstanding"
     assert set(held) == {(None, None), ("MCX", 100), ("NFO", 200)}
+
+
+def test_session_stream_row_version_fences_restart_after_rotation(pg, monkeypatch):
+    from backend.broker_api.session import restart_probe
+
+    factory, _ = pg
+    with factory.begin() as db:
+        db.execute(text("""
+            INSERT INTO public.kite_sessions(session_id, access_token, broker_user_id)
+            VALUES ('system', 'fake-a', 'SIM')
+            ON CONFLICT(session_id) DO UPDATE SET access_token='fake-a', broker_user_id='SIM'
+        """))
+        version = restart_probe._session(db)[2]
+    monkeypatch.setattr(restart_probe.trading_readiness, "entry_gate_cached", lambda: (True, {}))
+    monkeypatch.setattr(restart_probe, "_evidence", ("kite:SIM", version, restart_probe.monotonic() + 10))
+    with factory.begin() as db:
+        assert restart_probe.session_restart_ready("kite:SIM", db=db)
+        db.execute(text("UPDATE public.kite_sessions SET access_token='fake-b' WHERE session_id='system'"))
+        assert not restart_probe.session_restart_ready("kite:SIM", db=db)

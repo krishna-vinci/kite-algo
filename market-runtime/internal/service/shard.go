@@ -176,24 +176,27 @@ func (s *KiteShard) startLocked(accessToken string) {
 	ticker := s.factory.New(s.apiKey, accessToken)
 	ticker.SetReconnectMaxRetries(s.reconnectMaxRetries)
 	ticker.OnConnect(func() {
-		s.handleConnect()
+		s.handleConnect(ctx)
 	})
 	ticker.OnError(func(err error) {
-		s.handleError(err)
+		s.handleError(ctx, err)
 	})
 	ticker.OnClose(func(code int, reason string) {
-		s.handleClose(code, reason)
+		s.handleClose(ctx, code, reason)
 	})
 	ticker.OnReconnect(func(attempt int, delay time.Duration) {
-		s.handleReconnect(attempt, delay)
+		s.handleReconnect(ctx, attempt, delay)
 	})
 	ticker.OnNoReconnect(func(attempt int) {
-		s.handleNoReconnect(attempt)
+		s.handleNoReconnect(ctx, attempt)
 	})
 	ticker.OnTick(func(tick kitemodels.Tick) {
 		s.receiveTick(ctx, tick)
 	})
 	ticker.OnOrderUpdate(func(order kiteconnect.Order) {
+		if ctx.Err() != nil {
+			return
+		}
 		log.Printf("shard=%d order update received order_id=%s status=%s", s.id, order.OrderID, order.Status)
 		if s.onOrderUpdate != nil {
 			s.onOrderUpdate(order, s.id)
@@ -289,9 +292,12 @@ func (s *KiteShard) receiveTick(ctx context.Context, tick kitemodels.Tick) {
 	s.onTick(normalized)
 }
 
-func (s *KiteShard) handleConnect() {
+func (s *KiteShard) handleConnect(ctx context.Context) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if ctx != s.ctx || (ctx != nil && ctx.Err() != nil) {
+		return
+	}
 	now := time.Now().UTC()
 	s.feed.Store(&feedPartition{epoch: strconv.FormatInt(now.UnixNano(), 10)})
 	s.lastConnectAt = &now
@@ -306,9 +312,12 @@ func (s *KiteShard) handleConnect() {
 	s.signalStateChange()
 }
 
-func (s *KiteShard) handleError(err error) {
+func (s *KiteShard) handleError(ctx context.Context, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if ctx != s.ctx || (ctx != nil && ctx.Err() != nil) {
+		return
+	}
 	s.lastError = "ticker connection error"
 	if s.status != "reconnecting" {
 		s.status = "degraded"
@@ -320,9 +329,12 @@ func (s *KiteShard) handleError(err error) {
 	s.signalStateChange()
 }
 
-func (s *KiteShard) handleClose(code int, reason string) {
+func (s *KiteShard) handleClose(ctx context.Context, code int, reason string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if ctx != s.ctx || (ctx != nil && ctx.Err() != nil) {
+		return
+	}
 	now := time.Now().UTC()
 	s.lastDisconnectAt = &now
 	s.connected = false
@@ -333,17 +345,23 @@ func (s *KiteShard) handleClose(code int, reason string) {
 	s.signalStateChange()
 }
 
-func (s *KiteShard) handleReconnect(attempt int, _ time.Duration) {
+func (s *KiteShard) handleReconnect(ctx context.Context, attempt int, _ time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if ctx != s.ctx || (ctx != nil && ctx.Err() != nil) {
+		return
+	}
 	s.connected = false
 	s.status = fmt.Sprintf("reconnecting:%d", attempt)
 	s.signalStateChange()
 }
 
-func (s *KiteShard) handleNoReconnect(attempt int) {
+func (s *KiteShard) handleNoReconnect(ctx context.Context, attempt int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if ctx != s.ctx || (ctx != nil && ctx.Err() != nil) {
+		return
+	}
 	s.connected = false
 	s.status = fmt.Sprintf("no_reconnect:%d", attempt)
 	s.signalStateChange()

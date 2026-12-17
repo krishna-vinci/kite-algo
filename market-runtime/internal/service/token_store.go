@@ -25,13 +25,14 @@ func NewTokenStore(ctx context.Context, dsn, sessionID string) (*TokenStore, err
 	return &TokenStore{db: db, sessionID: sessionID}, nil
 }
 
-func (s *TokenStore) CurrentToken(ctx context.Context) (string, error) {
-	var token string
-	err := s.db.QueryRowContext(ctx, `SELECT access_token FROM kite_sessions WHERE session_id = $1`, s.sessionID).Scan(&token)
+func (s *TokenStore) CurrentToken(ctx context.Context) (string, string, error) {
+	// The row version correlates a stream with the API session without exposing any token material.
+	var token, version string
+	err := s.db.QueryRowContext(ctx, `SELECT access_token, xmin::text FROM public.kite_sessions WHERE session_id = $1`, s.sessionID).Scan(&token, &version)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	return strings.TrimSpace(token), nil
+	return strings.TrimSpace(token), version, nil
 }
 
 func (s *TokenStore) Close() {

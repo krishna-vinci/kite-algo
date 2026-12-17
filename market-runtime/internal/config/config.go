@@ -41,7 +41,7 @@ func Load() (Config, error) {
 		KiteAPIKey:                firstNonEmpty(os.Getenv("MARKET_RUNTIME_KITE_API_KEY"), os.Getenv("KITE_API_KEY")),
 		RedisURL:                  firstNonEmpty(os.Getenv("MARKET_RUNTIME_REDIS_URL"), os.Getenv("REDIS_URL"), "redis://localhost:6379/0"),
 		SystemSessionID:           getenvDefault("MARKET_RUNTIME_SYSTEM_SESSION_ID", "system"),
-		TokenPollInterval:         durationSeconds("MARKET_RUNTIME_TOKEN_POLL_SEC", 30),
+		TokenPollInterval:         durationSeconds("MARKET_RUNTIME_TOKEN_POLL_SEC", 5),
 		StatusPublishInterval:     durationSeconds("MARKET_RUNTIME_STATUS_PUBLISH_SEC", 10),
 		OwnerLeaseTTL:             durationSeconds("MARKET_RUNTIME_OWNER_LEASE_TTL_SEC", 90),
 		OwnerCleanupInterval:      durationSeconds("MARKET_RUNTIME_OWNER_CLEANUP_SEC", 30),

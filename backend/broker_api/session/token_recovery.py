@@ -20,6 +20,7 @@ from backend.app.monitor import get_meta, set_component_status, set_meta
 from backend.platform import trading_readiness
 
 from .kite_auth import login_headless
+from .restart_probe import invalidate, prepare_session_restart, session_restart_ready  # noqa: F401
 from .kite_session import (
     KiteSession,
     build_kite_client,
@@ -61,14 +62,18 @@ class TokenRecovery:
 
         self._broker_user_id = None
         self._last_observed = None
+        self._probe_failures = 0
+        self._retry_observed_at = float("inf")
 
     def start(self, token: str, *, broker_user_id: str | None = None) -> None:
         self._broker_user_id = broker_user_id
         self._current_token = token
+        invalidate()
         self._active = True
         set_system_expiry_handler(self.notify_expiry)
 
     async def stop(self) -> None:
+        invalidate()
         set_system_expiry_handler(None)
         with self._lock:
             self._active = False
@@ -92,9 +97,14 @@ class TokenRecovery:
             # login is paused. Probe it once without initiating another login.
             if (
                 self._active and token and token != self._current_token
-                and token != self._last_observed and not self._pending and self._daily_login_ready()
+                and (token != self._last_observed or monotonic() >= self._retry_observed_at)
+                and not self._pending and self._daily_login_ready()
             ):
                 self._pending = True
+                invalidate()
+                if token != self._last_observed:
+                    self._probe_failures = 0
+                self._retry_observed_at = float("inf")
                 self._last_observed = token
                 self._task = self._loop.create_task(self._attempt(observed=token), name="kite-token-probe")
 
@@ -106,6 +116,7 @@ class TokenRecovery:
                 return
             if self._pending:
                 self._expiry_during_attempt[token] = datetime.now(timezone.utc)
+            invalidate()
             trading_readiness.record_broker_token_expired()
             if (
                 self._pending or self._failures >= MAX_FAILURES
@@ -148,6 +159,7 @@ class TokenRecovery:
                 # replacement. An expiry from the replacement itself still wins.
                 expired_at = self._expiry_during_attempt.get(token)
                 if expired_at is None or expired_at <= verified_at:
+                    invalidate()
                     self._on_rotation()
                     trading_readiness.record_broker_probe(
                         ok=True, user_id=user_id, detail="Broker profile verified", at=datetime.now(timezone.utc),
@@ -159,6 +171,11 @@ class TokenRecovery:
                     return
                 error = type(exc).__name__
                 if observed:
+                    # A disconnected probe is not an invalid login. Retry the same
+                    # persisted credential without attempting another headless login.
+                    self._probe_failures += 1
+                    if not isinstance(exc, (BrokerProfileMismatch, TokenException)) and self._probe_failures < MAX_FAILURES:
+                        self._retry_observed_at = monotonic() + 2 ** self._probe_failures
                     detail = f"Changed system token verification failed ({error})"
                     trading_readiness.record_broker_probe(
                         ok=False, user_id=None, detail=detail, at=datetime.now(timezone.utc),

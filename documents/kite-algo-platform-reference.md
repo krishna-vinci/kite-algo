@@ -83,7 +83,7 @@ plans.
 | order runtime (order events, dirty-order sync) | 1 s | bootstrap.py:408-461 |
 | position reconcile | 30 s | bootstrap.py:408-461 |
 | position subscription sync | 10 s | bootstrap.py:463-504 |
-| system token watcher | 30–60 s | bootstrap.py:506-534 |
+| system token watcher | 5 s default, 10 s maximum | bootstrap.py:506-534 |
 | account ingest | 60 s | background.py:51-54 |
 | trading readiness | 10 s refresh, 1 min broker profile probe | `backend/app/background.py:39-62` |
 | **worker protection** | **250 ms tick debounce and order updates; 5 s watchdog** | background.py:123-221, api/services/protection_scheduler.py |
@@ -128,7 +128,7 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     `MARKET_RUNTIME_PRIORITY_OWNERS` (default `backend:realtime-positions,backend:paper-runtime`), capped at
     `MARKET_RUNTIME_PRIORITY_SHARD_LIMIT` (default 100). Overflow and other tokens use the remaining bulk shards
     (1 and 3 at the default/maximum three connections).
-    Owner subscriptions have a 90 s lease, and the access token is polled from Postgres every 30 s
+    Owner subscriptions have a 90 s lease, and the access token is polled from Postgres every 5 s by default
     (`internal/config/config.go:38-48,59`, `internal/service/service.go:215-268`, `allocator.go:34-50,107-127`).
   - Every account websocket receives the same order postbacks, so identical order/status/filled/timestamp events
     are deduplicated for 30 s before publishing (`internal/service/service.go:317-348`).
@@ -1470,3 +1470,5 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
 - The mixed-load [timing breakdown](operations/autonomy-development.md#d3--protection-timing-breakdown) separates wake-up delay from evaluator duration. The release limit applies to total time. Capacity remains unqualified.
 
 - `backend/platform/settings.py` checks `expected_updated_at` under the existing settings write lock. The owner panel supplies the reviewed revision, including a null first write. A loss edit cannot change an existing lane map. Stale revisions return HTTP 409.
+
+- `backend/broker_api/session/restart_probe.py` checks the account profile, holdings, orders, position marks, margin availability and connected stream status for recovery. The API and market runtime compare the system session row version. A rotation invalidates evidence. A verified rotation wakes the order and trade readers. Deployed services must share the current schema and protocol.
