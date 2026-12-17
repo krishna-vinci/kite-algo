@@ -1455,3 +1455,5 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
 - `HOSTED_SESSION_CAPACITY=1` on the API and supervisor with matching explicit `HOSTED_SUPERVISOR_CONCURRENCY` reserves a slot for finite jobs. Activation can return a capacity conflict. These controls do not certify a deployment. See [latency measurements](operations/autonomy-development.md#capacity-and-protection).
 
 - `HOSTED_PAPER_SESSION_RESTART=1` permits one retry after a proven paper-session child failure, with a clean book, no prior trading work, unchanged verified authorization and a current session. `backend/strategies/session_restart.py` validates evidence at queue, rotation and handoff. Only the last no-op checkpoint can cross attempts. No live restart or restoration-time guarantee follows.
+
+- `tests/integration/test_autonomy_trigger_matrix_postgres.py` exercises the 13 trigger kinds against 12 injected failures and a clean control each. Its simulated service boundaries cannot qualify unattended execution. The [development log](operations/autonomy-development.md) separates these checks from the five-session requirement.

@@ -21,12 +21,12 @@ from tests.integration.test_platform_telemetry_postgres import pg  # noqa: F401
 pytestmark = pytest.mark.skipif(os.getenv("SETUP_LOAD_PG_TEST") != "1", reason="disposable PG opt-in")
 
 
-def _setup(factory, index, start):
+def _setup(factory, index, start, *, case_id=None):
     from backend.strategies.models import StrategyJob
     from backend.strategies.session_decisions import Begin, Commit, SessionDecisions
     from kite_algo_worker.cadence import Cadence, Trigger
 
-    key = f"load{index}"
+    key = f"load{index}" if case_id is None else case_id
     day = start.date().isoformat()
     occurrence = f"{key}:{day}"
     nonce = uuid4().hex
