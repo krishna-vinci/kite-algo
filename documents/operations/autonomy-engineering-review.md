@@ -432,3 +432,65 @@ Commands ran in `frontend-next/`.
 ### Boundaries
 
 The existing owner query supplies read-only recorded evidence. The UI makes no active Kite coverage or server health claim. It adds no backup controls, polling or broker requests. Live and deployed verification are pending.
+
+## D · Measure full-session load and bind replay to recorded arrivals
+
+The harness drives 20 paper fixture bindings with the SDK and PostgreSQL ledger on x86_64 with 10 logical CPUs, two decision threads and two pooled connections. Each stream arrival fans out to five workers. Five interval and five event callbacks run every second, plus five daily decisions. A separate timer evaluates five simulated legs every 10 ms in the same interpreter. The probe measures wake delay and evaluation time. Its percentile limit applies to the end-to-end measurement. This exercise has no hosted processes, actual market transport or broker round trip.
+
+The timer now starts before the workload and drains overdue samples. Histograms retain counts at microsecond report precision. Replay includes dispatch lag. The ledger must contain the next fixture revision, so a stale callback committed as a no-op cannot masquerade as useful work. A conflicting outstanding input blocks the rest of that setup. Internal events have a separate sequence even when ticks pause. The peak report includes the hash of the exact redacted file consumed.
+
+Repeated budget runs used `SETUP_LOAD_SECONDS=60 SETUP_LOAD_REQUIRE_BUDGET=1 PYTHONPATH=sdk/python SETUP_LOAD_PG_TEST=1 PYTHON_DOTENV_DISABLED=1 DATABASE_URL=sqlite:///:memory: timeout 180 .venv/bin/python -m pytest tests/integration/test_setup_load_postgres.py -q -s --tb=short`. The first attempt stopped at a missing `window_s` SQL parameter. After correcting the binding the functional workload ran. Each standard budget run below failed at least one release check. The prototype and interpreter experiments used the commands below the table. No deployment or runtime configuration changed.
+
+| Run | Committed / offered | Blocked | Tick p95 / p99 ms | Protection p99 baseline / loaded ms | Missed 10 ms |
+|---|---:|---:|---:|---:|---:|
+| Initial 60 s | 1505 / 1505 | 0 | 75.922 / 97.098 | 0.397 / 1.446 | 8 |
+| 250 µs interpreter experiment, 6 s smoke | 155 / 155 | 0 | 157.487 / 234.738 | 0.617 / 0.773 | 0 |
+| Separate decision processes prototype | 1505 / 1505 | 0 | 100.435 / 158.117 | 0.468 / 1.589 | 9 |
+| Match application GC freeze | 1505 / 1505 | 0 | 91.425 / 116.685 | 0.427 / 3.061 | 4 |
+| Histogram accounting | 1505 / 1505 | 0 | 102.142 / 162.643 | 3.681 / 3.105 | 8 |
+| Include dispatch lag | 1505 / 1505 | 0 | 70.352 / 101.335 | 0.488 / 1.549 | 2 |
+| Final harness during parallel work | 1365 / 1505 | 140 | 102.108 / 174.638 | 0.457 / 3.544 | 5 |
+| Final harness without other test runs | 1505 / 1505 | 0 | 65.022 / 77.952 | 0.373 / 1.12 | 0 |
+| 100 µs interpreter experiment | 1505 / 1505 | 0 | 68.266 / 78.137 | 0.395 / 0.724 | 0 |
+
+The final quiet run used 106,780 KiB peak RSS and 9.823 CPU seconds. The 15-second baseline collected 1,501 probes and the 60-second workload collected 6,001. No 10 ms deadlines were missed in that run. End-to-end protection p99 exceeded the 0.4103 ms budget at 1.120 ms. Evaluator p99 was 0.204 ms in isolation and 0.205 ms during load. Wake-up delay p99 rose from 0.179 to 1.002 ms. In the concurrent run two streams stopped and five probes missed the deadline. Hold qualification. Do not estimate full-session capacity from these samples.
+
+The discarded experiments do not qualify the host. The six-second smoke used reporting mode and exited successfully despite exceeding the relative protection budget. The separate process implementation added complexity without meeting the limits.
+
+- `PYTHONPATH=sdk/python SETUP_LOAD_PG_TEST=1 PYTHON_DOTENV_DISABLED=1 DATABASE_URL=sqlite:///:memory: timeout 180 .venv/bin/python -c 'import sys,pytest;sys.setswitchinterval(0.00025);raise SystemExit(pytest.main(["tests/integration/test_setup_load_postgres.py","-q","-x","-s","--tb=short"]))'`
+- `HOSTED_DECISION_PROCESSES=1 SETUP_LOAD_SECONDS=60 SETUP_LOAD_REQUIRE_BUDGET=1 PYTHONPATH=sdk/python SETUP_LOAD_PG_TEST=1 PYTHON_DOTENV_DISABLED=1 DATABASE_URL=sqlite:///:memory: timeout 180 .venv/bin/python -m pytest tests/integration/test_setup_load_postgres.py -q -s --tb=short`
+- `SETUP_LOAD_SECONDS=60 SETUP_LOAD_REQUIRE_BUDGET=1 PYTHONPATH=sdk/python SETUP_LOAD_PG_TEST=1 PYTHON_DOTENV_DISABLED=1 DATABASE_URL=sqlite:///:memory: timeout 180 .venv/bin/python -c 'import sys,pytest;sys.setswitchinterval(0.0001);raise SystemExit(pytest.main(["tests/integration/test_setup_load_postgres.py","-q","-x","-s","--tb=short"]))'`
+
+The following offline schedule and percentile check passed, including a quiet interval, simultaneous samples and five malformed offsets lists.
+
+```sh
+PYTHON_DOTENV_DISABLED=1 DATABASE_URL=sqlite:///:memory: .venv/bin/python - <<'PY'
+from tempfile import TemporaryDirectory
+from pathlib import Path
+from hashlib import sha256
+import json
+from tests.integration.test_setup_load_postgres import _schedule, _Timing
+with TemporaryDirectory() as directory:
+    path = Path(directory) / 'peak.json'
+    offsets = [0, 250, 250, 8200, 1199500]
+    path.write_bytes(json.dumps(offsets).encode())
+    events, digest = _schedule(600, path)
+    assert digest == sha256(path.read_bytes()).hexdigest()
+    schedule = list(events)
+    assert [offset for offset, start, end in schedule if start == 0] == [0, .125, .125, 4.1, 599.75]
+    assert [offset for offset, start, end in schedule if start == 5] == list(range(600))
+    assert sum(end-start for offset,start,end in schedule) == 6030
+    for invalid in ([], [0,True,1199500], [0,2000,500,1199500], [0,1197000], [0,1200000]):
+        path.write_text(json.dumps(invalid))
+        try:
+            _schedule(600, path)
+        except ValueError:
+            continue
+        raise AssertionError(invalid)
+    timings = _Timing()
+    for ms in [3, 2, 1, 2, 1] * 1000:
+        timings.add(ms / 1000)
+    assert timings.report() == dict(p50=2, p95=3, p99=3, max=3)
+print('pass')
+PY
+```

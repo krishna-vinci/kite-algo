@@ -1515,3 +1515,5 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
 - `backend/api/routers/strategy_option_runs.py` reports `backup_protection` on owner option runs from stored inventory. A triggered alert stays pending through residual exit work. Server-only means there is no confirmed broker backup. The endpoint makes no broker request and gives no assurance about application availability.
 
 - The Setup tab and option cards read the same owner-only backup evidence in `frontend-next/features/strategies/components/{hosted-setup-guide,hosted-options-panel,option-backup-status}.tsx`. Unverified backup inventory never appears as active protection. Paper confirmation explains fill differences.
+
+- `tests/integration/test_setup_load_postgres.py` now measures end-to-end protection and scheduling lag over a configurable duration or a 2× replay of redacted millisecond offsets. The workload has independent event identities. Counters include overdue timer samples through shutdown. `SETUP_LOAD_REQUIRE_BUDGET=1` enforces the original budgets. The [engineering measurements](operations/autonomy-engineering-review.md) still fail qualification.
