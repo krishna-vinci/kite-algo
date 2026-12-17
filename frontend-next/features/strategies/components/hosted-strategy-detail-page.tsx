@@ -35,6 +35,7 @@ import {
   HostedOptionsPanel,
 } from "@/features/strategies/components/hosted-options-panel";
 import { HostedSchedulePanel } from "@/features/strategies/components/hosted-schedule-panel";
+import { HostedSetupGuide } from "@/features/strategies/components/hosted-setup-guide";
 import { RunNow } from "@/features/strategies/components/run-now-dialog";
 import { OptionsOverview } from "@/features/strategies/components/options-overview";
 import { StrategyDetailHeader } from "@/features/strategies/components/strategy-detail-header";
@@ -364,6 +365,11 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
             <LoadError what="what it holds" onRetry={() => void overview.refetch()} />
           </Surface>
         ),
+    },
+    {
+      value: "setup",
+      label: "Setup",
+      content: <HostedSetupGuide strategy={strategy} versions={versions} jobs={jobs} />,
     },
     {
       value: "performance",

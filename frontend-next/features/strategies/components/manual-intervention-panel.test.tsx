@@ -93,6 +93,20 @@ it("offers takeover during a broker evidence outage with an active deadline", as
   }));
 });
 
+it("uses the server clock for takeover even when the browser is fifteen minutes ahead", async () => {
+  const waiting = view();
+  waiting.observed_at = new Date().toISOString();
+  vi.spyOn(Date, "now").mockReturnValue(Date.parse(waiting.observed_at) + 900_000);
+  vi.mocked(fetchManualIntervention).mockResolvedValue(waiting);
+  vi.mocked(respondToManualIntervention).mockResolvedValue(view("takeover"));
+  const user = userEvent.setup();
+  renderPanel();
+  expect(await screen.findByText(/60s remaining/)).toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "I'll handle it in Kite" }));
+  await user.click(screen.getByRole("button", { name: "Confirm takeover" }));
+  await waitFor(() => expect(respondToManualIntervention).toHaveBeenCalledTimes(1));
+});
+
 it("offers audited resolution only on verified flat and displays the resolved state", async () => {
   vi.mocked(fetchManualIntervention).mockResolvedValue(view("flat"));
   vi.mocked(respondToManualIntervention).mockImplementationOnce(async () => {
@@ -143,14 +157,16 @@ it("fails closed if the option generation changes during arming", async () => {
 });
 
 it("posts the generation and digest reviewed at confirmation", async () => {
-  vi.mocked(fetchManualIntervention).mockResolvedValue({ enabled: true, armed: false, incident: null });
-  vi.mocked(fetchOptionRun).mockResolvedValue({ run } as OptionRunDetail);
+  const adjusted = { ...run, structure_generation: 2, structure_digest: "second" };
+  vi.mocked(fetchManualIntervention).mockResolvedValue({ enabled: true, armed: false, incident: null, rearm_required: true });
+  vi.mocked(fetchOptionRun).mockResolvedValue({ run: adjusted } as OptionRunDetail);
   vi.mocked(respondToManualIntervention).mockResolvedValue({ enabled: true, armed: true, incident: null });
   const user = userEvent.setup();
-  renderPanel(run);
+  renderPanel(adjusted);
+  expect(await screen.findByText("Review new generation")).toBeInTheDocument();
   await user.click(await screen.findByRole("button", { name: "Arm manual intervention" }));
   await user.click(screen.getByRole("button", { name: "Confirm arm" }));
   await waitFor(() => expect(respondToManualIntervention).toHaveBeenCalledExactlyOnceWith("setup-1", "option-1", {
-    action: "arm", expected_generation: 1, expected_structure_digest: "first",
+    action: "arm", expected_generation: 2, expected_structure_digest: "second",
   }));
 });

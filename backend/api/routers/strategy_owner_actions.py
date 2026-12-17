@@ -505,10 +505,11 @@ def _intervention(request, session_factory, repo, owner, strategy_id, option_run
 
     scope = option_run_repair_scope(repo, owner, strategy_id, option_run_id, session_factory)
     try:
-        return respond(
+        result = respond(
             session_factory, option_run_store(request, session_factory), scope,
             clock=lambda: datetime.now(timezone.utc), **(payload.model_dump() if payload else {}),
         )
+        return {**result, "observed_at": datetime.now(timezone.utc).isoformat()}
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 

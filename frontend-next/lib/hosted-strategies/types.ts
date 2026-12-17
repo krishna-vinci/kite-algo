@@ -754,6 +754,8 @@ export type OptionRunList = {
 export type ManualInterventionView = {
   enabled: boolean;
   armed: boolean;
+  observed_at?: string;
+  rearm_required?: boolean;
   incident: null | {
     incident_id: string;
     state: "waiting" | "takeover" | "claimed" | "flat" | "review" | "resolved";

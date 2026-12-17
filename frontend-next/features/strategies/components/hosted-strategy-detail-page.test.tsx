@@ -6,7 +6,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { HostedStrategyDetailPage } from "./hosted-strategy-detail-page";
 import { ApiClientError } from "@/lib/api/client";
-import type { HostedJobSummary, HostedSchedule, HostedStrategy, HostedStrategyOptions } from "@/lib/hosted-strategies/types";
+import type { AuthorizationStatus, HostedJobSummary, HostedSchedule, HostedStrategy, HostedStrategyOptions, SourceReadiness } from "@/lib/hosted-strategies/types";
 
 const searchMock = vi.hoisted(() => ({ value: "" }));
 
@@ -66,6 +66,8 @@ vi.mock("@/lib/owner/api", () => ({
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 
 import {
+  checkSourceReadiness,
+  fetchAuthorization,
   fetchHostedJobs,
   fetchHostedOptions,
   fetchHostedSchedule,
@@ -253,6 +255,40 @@ describe("HostedStrategyDetailPage run-now gating", () => {
 
     expect(await screen.findByRole("button", { name: /stop this run/i })).toBeEnabled();
     expect(screen.queryByRole("button", { name: /run now/i })).not.toBeInTheDocument();
+  });
+
+  it("reviews the pinned source and launches only explicit finite paper practice from Setup", async () => {
+    prime({});
+    vi.mocked(fetchHostedVersions).mockResolvedValue({
+      versions: [VERSION, { ...VERSION, version_id: "v-2", version: 2, source: "def main(ctx):\n    pass\n" }],
+    });
+    vi.mocked(fetchHostedSchedule).mockResolvedValue({
+      version_id: "v-1", params_snapshot: { trigger: { kind: "received_tick" } },
+      schedule_kind: "market_session", execution_mode: "paper", enabled: false,
+      manually_paused: true, timezone: "Asia/Kolkata", next_occurrence_at: null,
+    } as unknown as HostedSchedule);
+    vi.mocked(fetchAuthorization).mockResolvedValue({ authorization_mode: "approval_based" } as AuthorizationStatus);
+    vi.mocked(checkSourceReadiness).mockResolvedValue({ status: "ready", checks: [] } as unknown as SourceReadiness);
+    vi.mocked(runHostedStrategy).mockRejectedValue(new ApiClientError(409, { detail: "STRATEGY_BLOCKED" }));
+    searchMock.value = "tab=setup";
+    try {
+      renderPage();
+      const user = userEvent.setup();
+      expect(await screen.findByText("Version 1 is pinned to the schedule.")).toBeInTheDocument();
+      expect(screen.getByText(/Configured trigger received tick/i)).toBeInTheDocument();
+      expect(screen.getByRole("link", { name: "Review permission" })).toHaveAttribute("href", "?tab=limits");
+      await user.click(screen.getByRole("button", { name: "Check saved code" }));
+      expect(await screen.findByText(/saved source passed/i)).toBeInTheDocument();
+      expect(checkSourceReadiness).toHaveBeenCalledWith(VERSION.source);
+      await user.click(screen.getByRole("button", { name: "Run paper practice" }));
+      expect(runHostedStrategy).not.toHaveBeenCalled();
+      await user.click(screen.getByRole("button", { name: "Run on practice" }));
+      await waitFor(() => expect(runHostedStrategy).toHaveBeenCalledWith("s-1", expect.objectContaining({
+        version_id: "v-1", execution_mode: "paper", job_kind: "finite",
+      })));
+    } finally {
+      searchMock.value = "";
+    }
   });
 
   it("holds the launch when the mode capability could not be loaded", async () => {

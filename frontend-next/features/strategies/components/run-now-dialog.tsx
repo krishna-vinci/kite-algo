@@ -2,7 +2,7 @@
 
 import { Loader2Icon } from "lucide-react";
 import { useRouter } from "next/navigation";
-import { useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { ModeChip } from "@/components/shared/mode-chip";
@@ -31,9 +31,10 @@ type RunNowProps = Readonly<{
   strategy: HostedStrategy;
   versions: HostedVersion[];
   jobs: HostedJobSummary[];
+  paperPractice?: boolean;
 }>;
 
-function RunNowForm({ strategy, versions, onClose }: RunNowProps & Readonly<{ onClose: () => void }>) {
+function RunNowForm({ strategy, versions, paperPractice, onClose }: RunNowProps & Readonly<{ onClose: () => void }>) {
   const router = useRouter();
   const mutation = useRunHostedStrategy(strategy.strategy_id);
   const schedule = useHostedSchedule(strategy.strategy_id).data;
@@ -64,6 +65,7 @@ function RunNowForm({ strategy, versions, onClose }: RunNowProps & Readonly<{ on
       const response = await mutation.mutateAsync({
         version_id: selected.version_id,
         params: params.value,
+        ...(paperPractice ? { execution_mode: "paper", job_kind: "finite" } : {}),
         idempotency_key: launch.current.key,
       });
       toast.success("Run requested. It starts in a few seconds.");
@@ -122,8 +124,9 @@ function RunNowForm({ strategy, versions, onClose }: RunNowProps & Readonly<{ on
 }
 
 /** Start the strategy once, now. Says what it will do before it can be pressed. */
-export function RunNow({ strategy, versions, jobs }: RunNowProps) {
+export function RunNow({ strategy, versions, jobs, paperPractice }: RunNowProps) {
   const [open, setOpen] = useState(false);
+  const reasonId = useId();
   const options = useHostedOptions();
   // Until the server says the strategy's own mode is offered, the launch is held.
   // The mode is never switched to one that happens to be available.
@@ -134,7 +137,9 @@ export function RunNow({ strategy, versions, jobs }: RunNowProps) {
     capability: modeCapabilityState(options.data, options.isError),
   });
   const off = strategy.status !== "active";
-  const reason = off
+  const reason = paperPractice && strategy.default_execution_mode !== "paper"
+    ? "Choose a paper setup before starting practice."
+    : off
     ? "Switch the strategy on before running it."
     : versions.length === 0
       ? "Add the strategy code before running it."
@@ -145,13 +150,13 @@ export function RunNow({ strategy, versions, jobs }: RunNowProps) {
       <Button
         onClick={() => setOpen(true)}
         disabled={Boolean(reason)}
-        aria-describedby={reason ? "run-now-blocked-reason" : undefined}
+        aria-describedby={reason ? reasonId : undefined}
       >
-        Run now
+        {paperPractice ? "Run paper practice" : "Run now"}
       </Button>
       {reason ? (
         <p
-          id="run-now-blocked-reason"
+          id={reasonId}
           data-testid="run-now-blocked-reason"
           className="order-last w-full max-w-sm text-sm text-muted-foreground"
         >
@@ -167,7 +172,7 @@ export function RunNow({ strategy, versions, jobs }: RunNowProps) {
             </DialogTitle>
             <DialogDescription>It starts now and does not change its schedule.</DialogDescription>
           </DialogHeader>
-          {open ? <RunNowForm strategy={strategy} versions={versions} jobs={jobs} onClose={() => setOpen(false)} /> : null}
+          {open ? <RunNowForm strategy={strategy} versions={versions} jobs={jobs} paperPractice={paperPractice} onClose={() => setOpen(false)} /> : null}
         </DialogContent>
       </Dialog>
     </>

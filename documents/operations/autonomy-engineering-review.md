@@ -107,3 +107,32 @@ No nginx binary installed locally. Nginx syntax, actual route denial, WebSockets
 ## C · Require published ticks on every subscribed replacement stream
 
 `PLATFORM_TELEMETRY_PG_TEST=1 PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated .venv/bin/python -m pytest tests/broker_api/test_kite_session.py tests/integration/test_platform_telemetry_postgres.py -q -x --tb=short --show-capture=no` passed 17 tests. `cd market-runtime && go test -race ./internal/config/... ./internal/service/...` passed both packages. This exercises simulated stream state, a superseded publication and a wake-up with no delivery holdings. A fresh stream cannot prove that every subscribed instrument recently traded.
+
+## E · Guide setup review and measure intervention deadlines from server time
+
+- `frontend-next/features/strategies/components/hosted-setup-guide.tsx` combines the saved code version and declared permissions, static readiness, schedule and next planned time, latest paper run and grant evidence. It links to the existing editing and run surfaces and displays a source comparison if a newer version is available.
+- `frontend-next/features/strategies/components/hosted-strategy-detail-page.tsx` mounts the checklist as the Setup tab in the existing strategy view.
+- `frontend-next/features/strategies/components/run-now-dialog.tsx` reuses the launch dialog while pinning the checklist practice action to paper and finite. Confirmation remains explicit. The original header action retains its mode.
+- `frontend-next/features/strategies/components/hosted-strategy-detail-page.test.tsx` checks pinned source review, the configured trigger, the permission link and the confirmed paper payload.
+- `backend/api/routers/strategy_owner_actions.py` adds a UTC observation timestamp to the authorized intervention response.
+- `backend/strategies/manual_intervention.py` indicates when an otherwise incident-free run needs re-arming after its structure changes. The existing generation and digest checks still bind the action.
+- `frontend-next/lib/hosted-strategies/types.ts` carries the additive timestamp and re-arm state.
+- `frontend-next/features/strategies/components/manual-intervention-panel.tsx` uses server time and local monotonic elapsed time for the countdown. It requests review of the changed generation before re-arming.
+- `frontend-next/features/strategies/components/manual-intervention-panel.test.tsx` exercises browser clock skew and re-arming the reviewed replacement generation.
+- `tests/api/test_option_run_exit_api.py` checks the UTC timestamp and changed-generation response through the actual API.
+
+### Verification
+
+Run in `frontend-next`.
+
+- `npx vitest run features/strategies/components/hosted-strategy-detail-page.test.tsx features/strategies/components/manual-intervention-panel.test.tsx features/strategies/components/hosted-options-panel.test.tsx features/strategies/components/hosted-job-detail-page.test.tsx features/strategies/components/execution-diagnostics-card.test.tsx` passed all 38 tests across five files.
+- `npx eslint features/strategies/components/hosted-setup-guide.tsx features/strategies/components/hosted-strategy-detail-page.tsx features/strategies/components/hosted-strategy-detail-page.test.tsx features/strategies/components/manual-intervention-panel.tsx features/strategies/components/manual-intervention-panel.test.tsx features/strategies/components/run-now-dialog.tsx lib/hosted-strategies/types.ts && npx tsc --noEmit` passed after correcting the runner check's status literal.
+
+Run from the repository root.
+
+- `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated .venv/bin/python -m pytest tests/api/test_option_run_exit_api.py -q -x --tb=short` passed all 19 tests with two existing SQLAlchemy warnings. The fixtures use temporary SQLite and fake broker boundaries.
+- `git diff --check` passed for the E paths.
+
+The checklist does not evaluate arbitrary Python triggers from the browser. The observed next time is the scheduler's planned occurrence. Data readiness and safe execution still require paper evidence. A live-scoped setup requires a separate paper setup with the same source for practice. Session practice goes through the existing paper schedule. No new live launch or permission is issued by the checklist. The intervention deadline remains subject to server authority and transport delay. Older servers without the new observation field retain browser-clock fallback.
+
+Platform reference update for the root commit. Add that the hosted Setup tab collects the immutable version, static source check, configured trigger and next planned occurrence alongside the applicable grant and paper run. The checklist practice action pins a finite paper launch through the existing run API. Manual intervention uses the API observation timestamp and rechecks the generation and digest when arming again after an adjustment.

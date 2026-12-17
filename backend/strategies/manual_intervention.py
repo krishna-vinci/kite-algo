@@ -73,8 +73,11 @@ def _matches_structure(policy, run):
 
 def view(policy, run):
     incident = policy.get("incident")
-    armed = bool(policy.get("armed_at")) and _matches_structure(policy, run) and (incident or {}).get("state") != "resolved"
-    return {"enabled": enabled(), "armed": armed, "incident": incident}
+    matches = _matches_structure(policy, run)
+    was_armed = bool(policy.get("armed_at"))
+    armed = was_armed and matches and (incident or {}).get("state") != "resolved"
+    return {"enabled": enabled(), "armed": armed, "incident": incident,
+            "rearm_required": was_armed and not matches and incident is None}
 
 
 def _check_scope(policy, scope):

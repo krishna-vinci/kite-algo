@@ -809,3 +809,5 @@ New work starts at `feccdc4`. [Verification and findings](../operations/autonomy
 - **A · Isolate hosted children behind a private worker socket.** An opt-in Linux sandbox denied synthetic host files and TCP, allowed a mock worker route and refused invalid configuration. Operator gateway and real runner limits require a separate deployment check.
 
 - **C · Require published ticks on every subscribed replacement stream.** A fresh tick on a sibling shard could mask a failed reconnect. Each subscribed shard must now show its own current publication. Rotation is serialized against the final row check. Enabled restart setups wake ingestion even without delivery holdings.
+
+- **E · Guide setup review and measure intervention deadlines from server time.** The Setup tab links code, permissions, schedule, paper testing and grants. The reviewed practice action confirms finite paper mode. Manual intervention shows when to rearm after resizing. 38 UI and 19 API tests passed.

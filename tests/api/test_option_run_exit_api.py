@@ -1327,7 +1327,9 @@ async def test_manual_intervention_requires_prior_owner_authority_and_honors_tak
         run_id = _manual_run(session_factory, strategy)
         old = store.get_run(run_id)
         url = f"{BASE}/{strategy}/option-runs/{run_id}/manual-intervention"
-        assert (await client.get(url)).json() == {"enabled": False, "armed": False, "incident": None}
+        status = (await client.get(url)).json()
+        assert datetime.fromisoformat(status.pop("observed_at")).utcoffset() == timedelta(0)
+        assert status == {"enabled": False, "armed": False, "incident": None, "rearm_required": False}
         assert (await client.post(url, json={"action": "arm"})).status_code == 409
         monkeypatch.setenv("KITE_MANUAL_INTERVENTION_ENABLED", "1")
         cross = await client.post(url, headers={"Origin": "https://evil.invalid"}, json={"action": "arm"})
@@ -1378,7 +1380,9 @@ async def test_manual_intervention_arm_requires_the_reviewed_structure(session_f
         resized.metadata["structure_generation"] = reviewed["expected_generation"] + 1
         store.save_run(resized)
         assert (await client.post(url, json=reviewed)).status_code == 409
-        assert (await client.get(url)).json() == {"enabled": True, "armed": False, "incident": None}
+        status = (await client.get(url)).json()
+        assert datetime.fromisoformat(status.pop("observed_at")).utcoffset() == timedelta(0)
+        assert status == {"enabled": True, "armed": False, "incident": None, "rearm_required": True}
         assert (await client.post(url, json=_manual_arm(store.get_run(run_id)))).json()["armed"]
 
         from backend.strategies import manual_intervention as manual

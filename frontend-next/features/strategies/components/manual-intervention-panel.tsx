@@ -14,6 +14,7 @@ import type { ManualInterventionAction, ManualInterventionView, OptionRun } from
 type Action = ManualInterventionAction["action"];
 type ArmAction = Extract<ManualInterventionAction, { action: "arm" }>;
 type Incident = NonNullable<ManualInterventionView["incident"]>;
+type Sample = { data: ManualInterventionView; receivedAt: number; wallTime: number };
 
 const IST = new Intl.DateTimeFormat("en-IN", { timeZone: "Asia/Kolkata", dateStyle: "medium", timeStyle: "medium" });
 const FRESH_MS = 6_000;
@@ -52,6 +53,12 @@ function deadlineOf(incident: Incident | null) {
   return typeof incident?.deadline === "string" ? Date.parse(incident.deadline) : NaN;
 }
 
+function timing(sample: Sample, monotonic = performance.now(), wall = Date.now()) {
+  const observed = Date.parse(sample.data.observed_at ?? "");
+  const elapsed = Math.max(0, Number.isFinite(observed) ? monotonic - sample.receivedAt : wall - sample.wallTime);
+  return { elapsed, now: (Number.isFinite(observed) ? observed : sample.wallTime) + elapsed };
+}
+
 function eligibleActions(data: ManualInterventionView, canArm: boolean, now: number): Action[] {
   if (data.enabled !== true) return [];
   const incident = data.incident;
@@ -71,6 +78,7 @@ function versionOf(data: ManualInterventionView) {
   return JSON.stringify([
     data.enabled,
     data.armed,
+    data.rearm_required,
     incident?.incident_id,
     incident?.state,
     incident?.detected_at,
@@ -89,37 +97,37 @@ function armActionOf(run: OptionRun | undefined): ArmAction | null {
 }
 
 function InterventionView({
-  data, available, checking, fetchedAt, armAction, pending, error, onAction,
+  sample, available, checking, armAction, pending, error, onAction,
 }: Readonly<{
-  data: ManualInterventionView;
+  sample: Sample;
   available: boolean;
   checking: boolean;
-  fetchedAt: number;
   armAction: ArmAction | null;
   pending: boolean;
   error?: string;
   onAction: (action: ManualInterventionAction) => void;
 }>) {
   const headingId = useId();
-  const [now, setNow] = useState(() => Date.now());
+  const [clock, setClock] = useState(() => ({ monotonic: performance.now(), wall: Date.now() }));
   const [open, setOpen] = useState<Action | null>(null);
   useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 250);
+    const timer = window.setInterval(() => setClock({ monotonic: performance.now(), wall: Date.now() }), 250);
     return () => window.clearInterval(timer);
   }, []);
 
+  const { data } = sample;
   const incident = data.incident;
   const deadline = deadlineOf(incident);
-  const currentTime = Math.max(now, fetchedAt);
-  const fresh = available && currentTime - fetchedAt < FRESH_MS;
+  const { now: currentTime, elapsed } = timing(sample, clock.monotonic, clock.wall);
+  const fresh = available && elapsed < FRESH_MS;
   const canArm = armAction !== null;
   const actions = eligibleActions(data, canArm, currentTime);
   const seconds = Math.max(0, Math.ceil((deadline - currentTime) / 1000));
   const canConfirm = open !== null && fresh && !checking && !pending && actions.includes(open);
 
   function confirm() {
-    const at = Date.now();
-    if (!canConfirm || !open || at - fetchedAt >= FRESH_MS || !eligibleActions(data, canArm, at).includes(open)) return;
+    const current = timing(sample);
+    if (!canConfirm || !open || current.elapsed >= FRESH_MS || !eligibleActions(data, canArm, current.now).includes(open)) return;
     setOpen(null);
     if (open === "arm") {
       if (armAction) onAction(armAction);
@@ -132,7 +140,7 @@ function InterventionView({
     <section aria-labelledby={headingId} className="rounded-lg border bg-card p-3 text-foreground sm:p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 id={headingId} className="text-sm font-semibold">Manual intervention</h2>
-        {!incident ? <span className="text-xs text-muted-foreground">{data.armed ? "Armed" : "Not armed"}</span> : null}
+        {!incident ? <span className="text-xs text-muted-foreground">{data.armed ? "Armed" : data.rearm_required ? "Review new generation" : "Not armed"}</span> : null}
       </div>
       {incident ? (
         <div className="mt-3 space-y-2 text-sm">
@@ -159,6 +167,10 @@ function InterventionView({
         </div>
       ) : data.armed ? (
         <p className="mt-1 text-xs text-muted-foreground">Monitoring for an unexpected leg close.</p>
+      ) : data.rearm_required ? (
+        <p className="mt-1 text-xs text-muted-foreground">
+          The structure changed. Review the new generation before arming its 60-second response window.
+        </p>
       ) : null}
       {actions.length ? (
         <div className="mt-3 flex flex-wrap gap-2">
@@ -197,18 +209,23 @@ export function ManualInterventionPanel({
   const key = hostedKeys.manualIntervention(strategyId, optionRunId);
   const query = useQuery({
     queryKey: key,
-    queryFn: ({ signal }) => fetchManualIntervention(strategyId, optionRunId, signal),
-    refetchInterval: ({ state }) => state.data?.enabled && state.data.incident?.state !== "resolved" ? 2_000 : false,
+    queryFn: async ({ signal }): Promise<Sample> => ({
+      data: await fetchManualIntervention(strategyId, optionRunId, signal),
+      receivedAt: performance.now(),
+      wallTime: Date.now(),
+    }),
+    refetchInterval: ({ state }) => state.data?.data.enabled && state.data.data.incident?.state !== "resolved" ? 2_000 : false,
     refetchOnMount: "always",
     retry: false,
   });
-  const data = query.data;
+  const sample = query.data;
   const armAction = deepLink || run?.option_run_id !== optionRunId ? null : armActionOf(run);
   const mutation = useMutation({
     mutationFn: async ({ action, version }: { action: ManualInterventionAction; version: string }) => {
       const latest = await query.refetch();
       if (latest.isError || !latest.data) throw new Error("Could not verify current intervention status. Try again after it refreshes.");
-      if (versionOf(latest.data) !== version || !eligibleActions(latest.data, armAction !== null, Date.now()).includes(action.action)) {
+      if (versionOf(latest.data.data) !== version ||
+          !eligibleActions(latest.data.data, armAction !== null, timing(latest.data).now).includes(action.action)) {
         throw new Error("The intervention changed. Review the current status before responding.");
       }
       if (action.action === "arm") {
@@ -230,7 +247,7 @@ export function ManualInterventionPanel({
     },
   });
 
-  if (!data) {
+  if (!sample) {
     if (!deepLink && (query.isPending || (query.error instanceof ApiClientError && query.error.status === 404))) return null;
     return (
       <section className="rounded-lg border bg-card p-3 text-sm">
@@ -240,6 +257,7 @@ export function ManualInterventionPanel({
       </section>
     );
   }
+  const { data } = sample;
   if (data.enabled !== true) {
     return deepLink ? <p role="status" className="text-sm text-muted-foreground">Manual intervention is unavailable for this run.</p> : null;
   }
@@ -250,11 +268,10 @@ export function ManualInterventionPanel({
   return (
     <InterventionView
       key={JSON.stringify([strategyId, optionRunId, version, armAction, query.isError])}
-      data={data}
+      sample={sample}
       armAction={armAction}
       available={!query.isError}
       checking={query.isFetching}
-      fetchedAt={query.dataUpdatedAt}
       pending={mutation.isPending}
       error={error}
       onAction={(action) => mutation.mutate({ action, version })}
