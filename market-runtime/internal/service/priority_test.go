@@ -1,7 +1,6 @@
 package service
 
 import (
-	"strings"
 	"testing"
 
 	"kitealgo/market-runtime/internal/config"
@@ -184,8 +183,9 @@ func TestReconnectResubscribesEachShardOnItsOwn(t *testing.T) {
 func TestOwnerPrefixMatchIsNotSubstring(t *testing.T) {
 	s := newPriorityService()
 	s.registry.SetOwner("x:backend:realtime-positions", OwnerSubscriptions{5: ModeLTP})
-	held := s.priorityTokens(OwnerSubscriptions{5: ModeLTP})
-	if _, ok := held[5]; ok || strings.Contains("", "x") {
+	s.registry.SetOwner("backend:realtime-positions-extra", OwnerSubscriptions{6: ModeFull})
+	held := s.priorityTokens(OwnerSubscriptions{5: ModeLTP, 6: ModeFull})
+	if len(held) != 0 {
 		t.Fatal("only exact or prefix owner ids are priority owners")
 	}
 }

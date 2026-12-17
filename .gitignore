@@ -68,6 +68,7 @@ scripts/*
 !scripts/ops/
 scripts/ops/*
 !scripts/ops/pg_backup.sh
+!scripts/ops/watchdog.py
 
 # Agent Skills
 .agents/

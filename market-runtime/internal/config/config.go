@@ -9,6 +9,7 @@ import (
 )
 
 type Config struct {
+	HTTPAuth                  *HTTPAuth
 	HTTPAddr                  string
 	KiteAPIKey                string
 	RedisURL                  string
@@ -30,7 +31,12 @@ type Config struct {
 }
 
 func Load() (Config, error) {
+	auth, err := loadHTTPAuth()
+	if err != nil {
+		return Config{}, err
+	}
 	cfg := Config{
+		HTTPAuth:                  auth,
 		HTTPAddr:                  getenvDefault("MARKET_RUNTIME_HTTP_ADDR", ":8780"),
 		KiteAPIKey:                firstNonEmpty(os.Getenv("MARKET_RUNTIME_KITE_API_KEY"), os.Getenv("KITE_API_KEY")),
 		RedisURL:                  firstNonEmpty(os.Getenv("MARKET_RUNTIME_REDIS_URL"), os.Getenv("REDIS_URL"), "redis://localhost:6379/0"),

@@ -249,3 +249,136 @@ async def test_flat_finalisation_requires_terminal_and_accounted_stage_fills(liv
         store.save_run_if_status.assert_not_called()
     store.record_trades_once.assert_not_called()
     place_orders.assert_not_awaited()
+
+
+@pytest.fixture
+def restartable_exit(live_exit):
+    """Recreate the sender and store over shared fake rows after each interruption."""
+    from backend.broker_api.orders.writer import OrderNotSent
+    from backend.options.execution.durable_store import DurableOptionRunStore
+    from tests.options.test_options_execution_durable_store import _FakeSession
+
+    _, _, _, seed_store, _, _ = live_exit
+    run = seed_store.get_run.return_value
+    session = _FakeSession()
+    session.seed_run(run)
+    symbol = run.legs[0]["tradingsymbol"]
+    intents = []
+    evidence = MagicMock()
+    evidence.__enter__.return_value.execute.return_value.mappings.return_value.all.return_value = intents
+
+    def restart(faults, *, on_accept=None):
+        store = DurableOptionRunStore(session_factory=lambda: session)
+        record = store.record_orders
+
+        def persist(run_id, rows):
+            faults.checkpoint("before_persistence")
+            return record(run_id, rows)
+
+        store.record_orders = persist
+
+        async def place(*, legs, idempotency_key, **kwargs):
+            (leg,) = legs
+            try:
+                order_id = faults.place(leg, idempotency_key)
+            except OrderNotSent as refusal:
+                # Emulate the order service's durable refusal, never infer it from timeout.
+                intents.append({"client_order_ref": leg["client_order_ref"], "status": "failed",
+                                "claim_state": "not_sent", "error_json": {"not_sent": True}})
+                return {"legs": [{"index": 0, "error": refusal.detail}]}
+            if on_accept:
+                await on_accept()
+            return {"legs": [{"index": 0, "order_id": order_id}]}
+
+        staged = StagedStructureExit(
+            session_factory=lambda: evidence, run_store=store, place_orders=place,
+            clock=lambda: faults.now,
+            load_broker_positions=AsyncMock(return_value={
+                ("NFO", symbol, "NRML"): BrokerPosition("NFO", symbol, 1234, "NRML", 65, 65, 0),
+            }),
+        )
+        staged.resolve_run_for_worker_run = lambda **_: (store.get_run(run.strategy_run_id), {})
+        staged.order_fills = Mock(return_value={})
+        staged.order_terminal_status = Mock(return_value={})
+
+        async def submit(action_id=None):
+            return await staged.submit(
+                worker_run={"strategy_run_id": "worker-test", "account_scope": "kite:test"},
+                trigger={"status": "triggered"}, action_id=action_id,
+            )
+
+        return submit, store
+
+    return run, session, restart
+
+
+@pytest.mark.asyncio
+async def test_only_proven_no_send_releases_stage_for_retry(restartable_exit):
+    from tests.strategies.faults import Faults
+
+    run, _, restart = restartable_exit
+    faults = Faults("before_send")
+    submit, _ = restart(faults)
+    refused = await submit()
+    assert refused["reason"] == "stage_not_sent"
+    assert refused["leg_outcomes"][0]["state"] == "not_sent"
+    assert len(faults.attempts) == 1 and not faults.accepted and not faults.fills
+
+    retry, store = restart(faults)
+    assert (await retry())["submitted"]
+    assert len(faults.attempts) == 2 and len(faults.accepted) == 1 and not faults.fills
+    assert faults.attempts[0]["key"] != faults.attempts[1]["key"]
+    assert store.get_run(run.strategy_run_id).orders[-1]["attempt"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["reply_lost", "before_persistence"])
+async def test_protection_cannot_repeat_owner_send_even_past_lease(restartable_exit, fault):
+    from backend.options.protection.evaluator import evaluate_option_rules
+    from tests.strategies.faults import Faults, ProcessStopped
+
+    run, session, restart = restartable_exit
+    run.status = "exiting"
+    run.metadata["owner_exit_action"] = {"action_id": "exit-A", "state": "active"}
+    session.seed_run(run)
+    faults = Faults(fault)
+    token = run.legs[0]["instrument_token"]
+    faults.publish(token, 120)
+    protection, _ = restart(faults)
+    contested = []
+
+    async def stop_triggered():
+        faults.advance(1)
+        faults.publish(token, 80)
+        if evaluate_option_rules(
+            metrics={"combined_premium": faults.ticks[token]["last_price"]},
+            rules=[{"role": "hard_stop", "metric": "combined_premium", "operator": "lte", "threshold": 90}],
+            precedence=["hard_stop"],
+        ):
+            contested.append(await protection())
+
+    owner, store = restart(faults, on_accept=stop_triggered)
+    if fault == "reply_lost":
+        assert (await owner("exit-A"))["reason"] == "stage_send_unknown"
+        await stop_triggered()
+    else:
+        with pytest.raises(ProcessStopped, match="before_persistence"):
+            await owner("exit-A")
+    assert [result["reason"] for result in contested] == ["owner_exit_in_progress"]
+    saved = store.get_run(run.strategy_run_id)
+    assert saved.orders[-1]["state"] == ("unknown" if fault == "reply_lost" else "sending")
+    assert saved.orders[0]["idempotency_key"] == faults.attempts[0]["key"]
+
+    # A partial fill exists at the venue, invisible to this restarted app.
+    faults.fill("close-1", 30)
+    saved.metadata["owner_exit_action"]["state"] = "stalled"
+    session.seed_run(saved)
+    faults.advance(301)
+    assert datetime.fromisoformat(saved.orders[0]["lease_until"]) < faults.now
+    takeover, _ = restart(faults)
+    result = await takeover()
+    assert result["reason"] == "stage_send_unknown" and not result["complete"]
+    assert result["stage_digest"] == saved.orders[0]["stage_digest"]
+    assert len(faults.attempts) == len(faults.accepted) == 1
+    assert faults.attempts[0]["leg"]["quantity"] == 65
+    assert [fill["quantity"] for fill in faults.fills] == [30]

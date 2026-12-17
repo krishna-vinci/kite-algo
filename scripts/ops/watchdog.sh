@@ -9,6 +9,11 @@ mkdir -p "$STATE"
 NTFY_URL="$(sed -n 's/^NTFY_PRIMARY_URL=//p' "$REPO/.env" | head -n1 | tr -d "\"' ")"
 [ -n "$NTFY_URL" ] || { echo "NTFY_PRIMARY_URL missing" >&2; exit 1; }
 
+if [ "${KITE_AUTONOMY_WATCHDOG:-}" = "1" ]; then
+  printf '%s' "$NTFY_URL" | python3 "$REPO/scripts/ops/watchdog.py"
+  exit $?
+fi
+
 send() { # $1 title, $2 message, $3 priority
   curl -s -m 10 -H "Title: $1" -H "Priority: ${3:-high}" -H "Tags: kite-algo" -d "$2" "$NTFY_URL" >/dev/null || true
 }

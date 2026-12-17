@@ -130,7 +130,7 @@ func parseOwnerSubscriptions(raw map[string]string) (OwnerSubscriptions, error) 
 	result := make(OwnerSubscriptions, len(raw))
 	for tokenRaw, modeRaw := range raw {
 		tokenValue, err := strconv.ParseUint(strings.TrimSpace(tokenRaw), 10, 32)
-		if err != nil {
+		if err != nil || tokenValue == 0 || tokenRaw != strconv.FormatUint(tokenValue, 10) {
 			return nil, fmt.Errorf("invalid token %q", tokenRaw)
 		}
 		mode, err := normalizeMode(modeRaw)

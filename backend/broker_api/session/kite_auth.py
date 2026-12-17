@@ -179,5 +179,5 @@ def login_headless() -> tuple[KiteConnect, str]:
         raise ValueError("Kite session generation did not return an access_token")
 
     kite.set_access_token(access_token)
-    logger.info("Headless Kite login succeeded (..%s)", access_token[-6:])
+    logger.info("Headless Kite login succeeded")
     return kite, access_token

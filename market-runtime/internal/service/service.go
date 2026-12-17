@@ -41,25 +41,25 @@ type Service struct {
 
 func New(ctx context.Context, cfg config.Config) (*Service, error) {
 	ctx, cancel := context.WithCancel(ctx)
-	publisher, err := NewRedisPublisher(cfg.RedisURL, cfg.TickKeyTTL)
+	publisher, err := NewRedisPublisher(cfg.RedisURL, cfg.TickKeyTTL, cfg.HTTPAuth != nil)
 	if err != nil {
 		cancel()
-		return nil, fmt.Errorf("redis publisher: %w", err)
+		return nil, fmt.Errorf("redis publisher: %T", err)
 	}
 	if err := publisher.Ping(ctx); err != nil {
 		cancel()
 		_ = publisher.Close()
-		return nil, fmt.Errorf("redis ping: %w", err)
+		return nil, fmt.Errorf("redis ping: %T", err)
 	}
 	tokenStore, err := NewTokenStore(ctx, cfg.PostgresDSN, cfg.SystemSessionID)
 	if err != nil {
 		cancel()
 		_ = publisher.Close()
-		return nil, fmt.Errorf("token store: %w", err)
+		return nil, fmt.Errorf("token store: %T", err)
 	}
 	token, err := tokenStore.CurrentToken(ctx)
 	if err != nil {
-		log.Printf("market-runtime initial token read failed: %v", err)
+		log.Printf("market-runtime initial token read failed: %T", err)
 	}
 
 	// Load instrument metadata for tick enrichment (best-effort; graceful
@@ -72,7 +72,7 @@ func New(ctx context.Context, cfg config.Config) (*Service, error) {
 			instrumentsStore = instStore
 			break
 		}
-		log.Printf("instrument store load attempt %d/5 failed: %v", attempt, err)
+		log.Printf("instrument store load attempt %d/5 failed: %T", attempt, err)
 		if attempt < 5 {
 			select {
 			case <-ctx.Done():
@@ -249,7 +249,7 @@ func (s *Service) priorityTokens(effective OwnerSubscriptions) map[uint32]struct
 	owners := s.config.PriorityOwners
 	held := s.registry.TokensHeldBy(func(owner string) bool {
 		for _, want := range owners {
-			if owner == want || strings.HasPrefix(owner, want) {
+			if owner == want || strings.HasPrefix(owner, strings.TrimSuffix(want, ":")+":") {
 				return true
 			}
 		}
@@ -310,7 +310,7 @@ func (s *Service) handleTick(tick kitemodels.Tick, shardID int) {
 	}
 
 	if err := s.publisher.PublishTick(context.Background(), normalized); err != nil {
-		log.Printf("publish tick shard=%d token=%d: %v", shardID, normalized.InstrumentToken, err)
+		log.Printf("publish tick shard=%d token=%d: %T", shardID, normalized.InstrumentToken, err)
 	}
 }
 
@@ -342,7 +342,7 @@ func (s *Service) handleOrderUpdate(order kiteconnect.Order, shardID int) {
 	}
 	update := OrderUpdateEnvelope{ShardID: shardID, ReceivedAt: time.Now().UTC(), Order: order}
 	if err := s.publisher.PublishOrderUpdate(context.Background(), update); err != nil {
-		log.Printf("publish order update shard=%d order=%s status=%s: %v", shardID, order.OrderID, order.Status, err)
+		log.Printf("publish order update shard=%d order=%s status=%s: %T", shardID, order.OrderID, order.Status, err)
 		return
 	}
 	log.Printf("published order update shard=%d order=%s status=%s", shardID, order.OrderID, order.Status)
@@ -362,7 +362,7 @@ func (s *Service) tokenWatcher(ctx context.Context) {
 				s.tokenStoreHealthy = false
 				s.lastTokenStoreError = err.Error()
 				s.mu.Unlock()
-				log.Printf("token watcher read failed: %v", err)
+				log.Printf("token watcher read failed: %T", err)
 				s.triggerStatusSignal()
 				continue
 			}
@@ -419,7 +419,7 @@ func (s *Service) ownerJanitor(ctx context.Context) {
 			}
 			log.Printf("market-runtime owner lease cleanup removed %d owners", len(deleted))
 			if err := s.reconcile(); err != nil {
-				log.Printf("owner janitor reconcile failed: %v", err)
+				log.Printf("owner janitor reconcile failed: %T", err)
 			}
 			s.triggerStatusSignal()
 		}
@@ -436,7 +436,7 @@ func (s *Service) triggerStatusSignal() {
 func (s *Service) triggerStatusPublish() {
 	status := s.Status()
 	if err := s.publisher.PublishStatus(context.Background(), status); err != nil {
-		log.Printf("publish status: %v", err)
+		log.Printf("publish status: %T", err)
 	}
 }
 

@@ -543,19 +543,9 @@ def test_sell_dispatch_checks_touch_only_for_entry(monkeypatch, increases, bid, 
         assert placed.payload["order"]["price"] == price
 
 
-@pytest.mark.parametrize("fill_price,ltp,bid,credit,bound,limit", [
-    (193.55, 146.55, 146.50, 2.50, 145.31975, 146.50),
-    (193.55, 146.55, 145.30, 2.50, 145.31975, None),
-    (193.55, 146.55, None, 2.50, 145.31975, 145.85),
-    (193.55, 145.30, None, 2.50, 145.31975, None),
-    (198.00, 146.55, None, 0.0, 147.80725, None),
-    (None, 146.55, None, None, 147.80725, None),
-])
-def test_entry_release_uses_confirmed_hedge_price(
-    hedged_entry, monkeypatch, fill_price, ltp, bid, credit, bound, limit,
-):
+@pytest.fixture
+def entry_release(hedged_entry, monkeypatch):
     parent, short, fill = hedged_entry
-    fill["price"] = fill_price
     broker = _FakeBroker()
     submissions = _FakeSubmissions([{"plan_id": "plan-1", "step_no": 2, "state": "withheld"}])
     row = submissions.rows[("plan-1", 2)]
@@ -589,6 +579,64 @@ def test_entry_release_uses_confirmed_hedge_price(
     run = SimpleNamespace(strategy_run_id="option-run", status="entering", metadata={}, trades=[fill])
     monkeypatch.setattr(DurableOptionRunStore, "get_run_in_session", lambda *args: run)
 
+    return adapter, broker, row
+
+
+def test_delayed_entry_rechecks_each_quote_against_the_same_hedge(hedged_entry, entry_release, monkeypatch):
+    """Replay the 37 s gap in the Dec 16 T6 report. Intervening bids are synthetic."""
+    from tests.strategies.faults import Faults
+
+    parent, short, fill = hedged_entry
+    adapter, broker, row = entry_release
+    clock = Faults()
+    adapter._clock = lambda: clock.now
+    monkeypatch.delenv("OPTION_SHORT_RELEASE_DEADLINE_SECONDS", raising=False)
+    filled_at = clock.now
+    parent["detail"]["legs"]["1"]["filled_at"] = filled_at.isoformat()
+    fill.update(order_id="hedge-1", trade_id="fill-1")
+
+    def release_after(seconds, bid):
+        clock.advance(seconds)
+        clock.publish(short.instrument_id, bid)
+        tick = clock.ticks[short.instrument_id]
+        return asyncio.run(adapter.release_step(
+            {"plan_id": parent["plan_id"], "account_id": "kite:A", "plan_kind": "option_structure"}, short,
+            binding={"strategy_run_id": "run-1"}, authority={},
+            quote=_quote(ltp=tick["last_price"], bid=bid, as_of=tick["timestamp"].isoformat()),
+            parent=parent, all_specs=parent["step_spec"],
+        ))
+
+    for elapsed, bid in [(0, 145.00), (34, 145.30)]:
+        with pytest.raises(LiveRefusal) as refused:
+            release_after(elapsed, bid)
+        assert refused.value.reason_code == LIVE_LIMIT_PRICE_BOUND_EXCEEDED
+        assert refused.value.detail["bound_price_inr"] == 145.31975
+        assert row["state"] == "withheld" and not broker.intents
+
+    assert release_after(3, 149.45)["state"] == "pending"
+    [intent] = broker.intents_of("place_order")
+    assert intent.dedupe_key == short.step_ref
+    assert intent.payload["order"]["price"] == 149.45
+    assert (row["plan_id"], row["step_no"], row["broker_order_ids"]) == ("plan-1", 2, ["O-1"])
+    evidence = row["detail"]["execution_order"]
+    assert datetime.fromisoformat(evidence["submitted_at"]) - filled_at == timedelta(seconds=37)
+    assert evidence["net_band_credit_inr"] == 2.50
+
+
+@pytest.mark.parametrize("fill_price,ltp,bid,credit,bound,limit", [
+    (193.55, 146.55, 146.50, 2.50, 145.31975, 146.50),
+    (193.55, 146.55, 145.30, 2.50, 145.31975, None),
+    (193.55, 146.55, None, 2.50, 145.31975, 145.85),
+    (193.55, 145.30, None, 2.50, 145.31975, None),
+    (198.00, 146.55, None, 0.0, 147.80725, None),
+    (None, 146.55, None, None, 147.80725, None),
+])
+def test_entry_release_uses_confirmed_hedge_price(
+    hedged_entry, entry_release, fill_price, ltp, bid, credit, bound, limit,
+):
+    parent, short, fill = hedged_entry
+    fill["price"] = fill_price
+    adapter, broker, row = entry_release
     release = adapter.release_step(
         {"plan_id": "plan-1", "account_id": "kite:A", "plan_kind": "option_structure"}, short,
         binding={"strategy_run_id": "run-1"}, authority={}, quote=_quote(ltp=ltp, bid=bid),

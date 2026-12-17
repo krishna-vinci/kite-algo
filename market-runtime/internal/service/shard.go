@@ -119,7 +119,7 @@ func (s *KiteShard) ApplySubscriptions(desired OwnerSubscriptions) error {
 		return nil
 	}
 	if err := s.syncLocked(previous); err != nil {
-		s.lastError = err.Error()
+		s.lastError = "subscription sync failed"
 		s.status = "degraded"
 		s.signalStateChange()
 		return err
@@ -273,7 +273,7 @@ func (s *KiteShard) handleConnect() {
 	if err := s.syncLocked(OwnerSubscriptions{}); err != nil {
 		s.connected = false
 		s.status = "degraded"
-		s.lastError = err.Error()
+		s.lastError = "subscription sync failed"
 	}
 	s.signalStateChange()
 }
@@ -281,12 +281,12 @@ func (s *KiteShard) handleConnect() {
 func (s *KiteShard) handleError(err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.lastError = err.Error()
+	s.lastError = "ticker connection error"
 	if s.status != "reconnecting" {
 		s.status = "degraded"
 	}
 	if now := time.Now(); now.Sub(s.lastErrorLogAt) >= errorLogInterval {
-		log.Printf("shard=%d ticker error: %v", s.id, err)
+		log.Printf("shard=%d ticker error: %T", s.id, err)
 		s.lastErrorLogAt = now
 	}
 	s.signalStateChange()
@@ -300,7 +300,7 @@ func (s *KiteShard) handleClose(code int, reason string) {
 	s.connected = false
 	s.status = fmt.Sprintf("closed:%d", code)
 	if reason != "" {
-		s.lastError = reason
+		s.lastError = "ticker connection closed"
 	}
 	s.signalStateChange()
 }

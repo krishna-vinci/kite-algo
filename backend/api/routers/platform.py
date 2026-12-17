@@ -89,6 +89,7 @@ from backend.platform.status import (
     broker_account_view,
     platform_account_scope,
     platform_status_view,
+    watchdog_view,
 )
 from backend.strategies import corporate_actions
 from backend.strategies.execution_requests import ExecutionRequestService
@@ -306,6 +307,30 @@ async def get_platform_status(
         runtime=PlatformRuntimeStatus(
             loop_lag_ms=app_meta.get("loop_lag_ms") or {"p50": 0.0, "p99": 0.0}
         ),
+    )
+
+
+@router.get("/platform/watchdog")
+async def get_platform_watchdog(
+    owner: str = Depends(require_strategy_owner),
+    session_factory: Any = Depends(_platform_db),
+) -> dict:
+    """Read-only evidence for the host timer, independent of live admission."""
+    return await watchdog_view(session_factory)
+
+
+@router.get("/platform/telemetry")
+def get_platform_telemetry(
+    owner: str = Depends(require_strategy_owner),
+    session_factory: Any = Depends(_platform_db),
+) -> dict:
+    from backend.platform.telemetry import telemetry_view
+
+    account = platform_account_scope(session_factory)
+    if not account:
+        raise HTTPException(status_code=503, detail="Platform account unavailable")
+    return telemetry_view(
+        session_factory, now=datetime.now(timezone.utc), owner_id=owner, account_id=account
     )
 
 

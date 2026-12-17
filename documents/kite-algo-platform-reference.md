@@ -132,7 +132,14 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     (`internal/config/config.go:38-48,59`, `internal/service/service.go:215-268`, `allocator.go:34-50,107-127`).
   - Every account websocket receives the same order postbacks, so identical order/status/filled/timestamp events
     are deduplicated for 30 s before publishing (`internal/service/service.go:317-348`).
-  - **No auth** on its HTTP or websocket endpoints (`internal/service/http.go:16-113`, `marketwatch_ws.go:20`).
+  - The Go handler refuses the legacy `/ws/marketwatch` upgrade and browser-originated requests carrying
+    Origin or Sec-Fetch-* outside health. The authenticated browser stream uses `/api/alerts/market/ws`
+    (`internal/service/http.go`, `backend/api/routers/alerts_market_ws.py`). Header checks alone do not
+    authenticate services. See the [access inventory](operations/autonomy-access.md) before rollout.
+  - With `MARKET_RUNTIME_REQUIRE_AUTH=1`, the Python service signs requests and Go verifies the account-bound
+    signature, owner namespace for subscriptions, body, timestamp and nonce in memory and Redis. Health probes
+    stay unsigned. Default is off. Standalone alerts still need a trusted subscription path before rollout
+    (`backend/broker_api/core/market_runtime_auth.py`, `market-runtime/internal/service/http_auth.go`).
 - **Finance-app tick fan-out: EXISTS.** `MarketDataRuntime` decodes each Redis tick once, updates its normalized
   cache, and exposes `subscribe_ticks()` for in-process consumers; candle aggregation, paper
   execution, operator market streams and worker quote SSE use that subscription when wired at bootstrap
@@ -203,6 +210,20 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     `market_data.lag_state`: `ok` below 3 s, `behind` from 3-10 s, `stale` above 10 s, or `unknown` without a
     measurement
     (`backend/platform/status.py:55-71,74-108,337-360`, `backend/api/routers/platform.py:289-303`).
+  - Two additional owner-session reads in `backend/api/routers/platform.py` separate monitoring from admission.
+    `GET /api/platform/watchdog` reports verified market windows, recorded exposure, last market input,
+    held-contract freshness during open sessions and the last protection sweep. Held quotes have a 10-second
+    limit on receipt time and on exchange time when present. Missing rows cannot establish broker flatness. A healthy sweep cannot establish a successful exit.
+    `GET /api/platform/telemetry` reports decision, job progress, lease, dispatch queue, process-local writer
+    counts, canonical processing delay, pending backlog, failures received in the last 24 hours, unresolved
+    claims, protection triggers and order evidence
+    (`backend/platform/telemetry.py`). The completed close observation is historical and limited to supported
+    account positions. Check current positions separately.
+  - The existing timer retains its NSE checks by default. A timer environment setting of
+    `KITE_AUTONOMY_WATCHDOG=1` selects `scripts/ops/watchdog.py` via `scripts/ops/watchdog.sh`.
+    The opt-in path monitors open sessions and recorded or uncertain exposure after hours, retries failed
+    notifications and reports recovery. A changed boot ID or gap over 180 seconds can be detected only
+    when a subsequent check runs. No off-host monitoring is implied.
 - **Calendar: PARTIAL.** Covers NSE CM holidays only (`backend/broker_api/market/nse_calendar_source.py`,
   `exchange_calendar.py`). There are no imported MCX or CDS calendars; MCX is gated on its own clock instead (§5.3,
   `backend/strategies/market_session.py`), and its holidays stay unverified.
@@ -991,8 +1012,10 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 - **Generic runtime: EXISTS.** Ticks schedule affected runs after a 250 ms debounce and order updates schedule every
   exit-in-flight run; the 5 s loop remains a watchdog (`WORKER_PROTECTION_ENABLED`,
   `WORKER_PROTECTION_INTERVAL_SECONDS`). Watchdog runs are evaluated concurrently (default 8), with a per-run lock
-  preventing overlapping in-process evaluation. Protection reads finance-app's in-memory tick cache first and falls
-  back to Redis on a cache miss (`protection_scheduler.py`, `background.py:123-221`, `protection_runtime.py`).
+  preventing overlapping in-process evaluation. Option protection checks in-memory prices first. Missing,
+  stale or invalid index and leg observations share a Redis MGET bounded to 100 ms per evaluation.
+  Replacements must pass token, price and freshness checks. If both sources fail, affected metrics remain
+  unavailable (`backend/app/background.py`, `backend/options/protection/live_metrics.py`).
   - Rules (`backend/api/services/protection.py:117-613`):
     - per position: SL %, target % and trailing SL %
     - basket: SL %, target %, trailing activate/drawdown
@@ -1140,12 +1163,14 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   and continue reporting paper-runtime availability (`backend/api/routers/auth.py`, `backend/app/bootstrap.py`).
 - **MCP: EXISTS.** A Go adapter with 73 tools. The read, paper and live profiles are enforced
   (`mcp/go/internal/policy/policy.go:119-220`).
-  - **PARTIAL:** the bearer token is optional and compared in non-constant time. The allowed hosts/origins are not
-    implemented. The profile defaults to `live` in compose (`compose.mcp-go.yml:21`).
+  - HTTP startup requires a separate `KITE_MCP_HTTP_TOKEN` distinct from the worker token. Only the exact
+    `/healthz` path is public. The guard rejects browser headers and compares bearer digests in constant time
+    (`mcp/go/cmd/kite-algo-mcp/main.go`). The Compose overlay still defaults to the live profile and an empty
+    token. Provision the token before upgrading and review the selected profile (`compose.mcp-go.yml`).
 - **Auth.** A single admin user; JWT access 15 min and refresh 14 days, in httpOnly cookies (`backend/app/auth.py`).
   - Worker tokens are hashed and scoped (account, modes, actions, templates).
   - **Gaps:**
-    - market-runtime and the `/ws` path are unauthenticated.
+    - Verify internal service authorization and proxy behavior before enabling autonomous execution.
     - Postgres and Redis are host-published with default credentials.
 
 ## 9. Frontend map (`frontend-next/app/(app)`)
@@ -1262,9 +1287,9 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
    - `tests/strategies/test_execution_dispatcher.py` fails from event-loop pollution when run with the whole
      directory; the file passes on its own.
 10. **Security hygiene:**
-    - market-runtime and `/ws` have no auth.
+    - The raw marketwatch socket is disabled. Internal service authorization needs rollout verification.
     - Postgres and Redis use default credentials on host ports.
-    - The MCP token is optional.
+    - The MCP HTTP token must be provisioned independently of the worker token.
     - The manual order write routes are off by decision; read-only routes are restored.
 11. **UX:**
     - Most trading behaviour lives in env; option-chain runtime behaviour is owner-configurable.

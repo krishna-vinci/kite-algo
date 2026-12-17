@@ -575,3 +575,98 @@ def test_premium_stop_uses_actual_credit_or_debit(side, entry, mark, threshold):
         protection={"rules": [{"metric": "premium_change_pct", "operator": "lte", "threshold": threshold}]},
     )
     assert verdict["triggered"]
+
+
+def test_worker_protection_retries_stale_leg_then_withholds_stalled_basket(monkeypatch):
+    import json
+    from datetime import timedelta
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, call
+
+    from backend.app.background import _protection_tick_loader
+    from backend.broker_api.core import redis_events
+
+    now = datetime(2026, 12, 17, 5, 0, tzinfo=timezone.utc)
+
+    def tick(token, price, age=0):
+        stamp = (now - timedelta(seconds=age)).isoformat()
+        return dict(instrument_token=token, last_price=price, received_at=stamp, exchange_timestamp=stamp)
+
+    local = {1: tick(1, 22000), 101: tick(101, 200, 11), 102: tick(102, 80)}
+    redis = AsyncMock()
+    redis.mget.return_value = [json.dumps(tick(101, 140, 1))]
+    monkeypatch.setattr(redis_events, "get_redis", lambda: redis)
+    loader = _protection_tick_loader(SimpleNamespace(latest_ticks=local))
+    run = _option_run()
+    run.trades = [dict(leg, phase="entry") for leg in run.legs]
+
+    def evaluate():
+        return asyncio.run(derive_live_option_protection_metrics(
+            run, index_token_resolver=AsyncMock(return_value=1),
+            index_tick_loader=loader, option_tick_loader=loader, now=now,
+        ))
+
+    recovered, initial_errors = evaluate()
+    now += timedelta(seconds=11)
+    local.update({1: tick(1, 22001), 102: tick(102, 81)})
+    stalled, errors = evaluate()
+    assert "option_ltp:NIFTY22500CE" in errors
+    assert "combined_premium" not in stalled and "strategy_mtm" not in stalled
+    assert stalled["index_ltp"] == 22001
+    assert redis.mget.await_args_list == [call(["market:tick:101"])] * 2
+    assert recovered["combined_premium"] == 60
+    assert recovered["strategy_mtm"] == -1500
+    assert not initial_errors
+
+    local[101] = tick(101, 150)
+    redis.reset_mock()
+    assert evaluate()[0]["combined_premium"] == 69
+    redis.mget.assert_not_awaited()
+
+    # Fresh receipts cannot rescue old exchange observations. One missing
+    # token and one stale mark share a read, with each result verified.
+    del local[1]
+    local[101]["exchange_timestamp"] = tick(101, 150, 11)["exchange_timestamp"]
+    redis.mget.return_value = [json.dumps(tick(1, 22002)), json.dumps(tick(102, 150))]
+    metrics, errors = evaluate()
+    redis.mget.assert_awaited_once_with(["market:tick:1", "market:tick:101"])
+    assert metrics["index_ltp"] == 22002
+    assert "option_ltp:NIFTY22500CE" in errors and "strategy_mtm" not in metrics
+
+    redis.mget.return_value = [b"invalid", json.dumps(local[101])]
+    metrics, errors = evaluate()
+    assert "index_ltp" in errors and "option_ltp:NIFTY22500CE" in errors
+    assert "combined_premium" not in metrics
+
+
+def test_worker_protection_bounds_redis_wait_and_keeps_independent_index(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from backend.app.background import _protection_tick_loader
+    from backend.broker_api.core import redis_events
+
+    now = datetime(2026, 12, 17, 5, 0, tzinfo=timezone.utc)
+    local = {1: {"instrument_token": 1, "last_price": 22000, "received_at": now}}
+    cancelled = False
+
+    async def stalled_read(keys):
+        nonlocal cancelled
+        try:
+            await asyncio.sleep(1)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+
+    redis = AsyncMock()
+    redis.mget.side_effect = stalled_read
+    monkeypatch.setattr(redis_events, "get_redis", lambda: redis)
+    loader = _protection_tick_loader(SimpleNamespace(latest_ticks=local))
+    metrics, errors = asyncio.run(derive_live_option_protection_metrics(
+        _option_run(), index_token_resolver=AsyncMock(return_value=1),
+        index_tick_loader=loader, option_tick_loader=loader, now=now,
+    ))
+    redis.mget.assert_awaited_once_with(["market:tick:101", "market:tick:102"])
+    assert cancelled
+    assert metrics["index_ltp"] == 22000 and "combined_premium" not in metrics
+    assert "option_ltp:NIFTY22500CE" in errors and "option_ltp:NIFTY22300PE" in errors

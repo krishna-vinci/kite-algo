@@ -617,3 +617,83 @@ async def test_two_exit_posts_for_one_run_cannot_both_submit(pg, monkeypatch):
     assert len(stages) == 1, stages
     assert len([stage for stage in stages.values() if stage.get("state") == "submitted"]) == 1
     assert paper.calls == 1, paper.calls
+
+
+@pytest.mark.asyncio
+async def test_owner_reply_lost_while_protection_triggers_survives_restart(pg, monkeypatch):
+    from datetime import datetime, timedelta
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from backend.api.services.option_run_repair import OwnerExitRecovery, OWNER_EXIT_TIMEOUT_SECONDS
+    from backend.api.services.protection_runtime import submit_worker_protection_structure_exit
+    from backend.options.execution.durable_store import DurableOptionRunStore
+    from backend.options.protection.runtime import evaluate_option_protection_state
+    from tests.strategies.faults import Faults
+
+    factory = pg["factory"]
+    env = _Env(factory)
+    run_id = env.seed_run(status="entered", trades=[
+        _open_trade("leg_short", "SELL"), _open_trade("leg_hedge", "BUY"),
+    ])
+    url = _exit_url(env.strategy_id, run_id)
+    venue = Faults()
+    store = DurableOptionRunStore(session_factory=factory)
+    contested = []
+    alert = Mock()
+    monkeypatch.setattr("backend.platform.owner_alerts.alert_owner_nowait", alert)
+
+    def process():
+        app = _app(factory, monkeypatch, paper=SimpleNamespace(place_order=place))
+        app.state.algo_worker_repository = SimpleNamespace(session_factory=factory)
+        return SimpleNamespace(app=app)
+
+    async def protect(request):
+        decision = evaluate_option_protection_state(
+            run=store.get_run(run_id), metric_snapshot={"strategy_mtm": -200},
+            protection={"rules": [{"key": "loss", "role": "hard_stop", "metric": "strategy_mtm",
+                                   "operator": "lte", "threshold": -150}]},
+        )
+        if decision["triggered"]:
+            return await submit_worker_protection_structure_exit(
+                request, {"account_scope": ACCOUNT, "execution_mode": "paper", "strategy_run_id": env.worker_run},
+                {"status": "triggered", "triggered_rule": decision["matched_rule"]["key"]},
+            )
+
+    async def place(*, account_scope, order_payload, attribution):
+        # The venue accepted, but neither a receipt nor a fill has reached the app.
+        venue.place(order_payload, attribution["client_order_ref"])
+        if len(venue.attempts) == 1:
+            contested.append(await protect(process()))
+        raise TimeoutError("accepted reply lost")
+
+    async with _client(factory, monkeypatch, paper=SimpleNamespace(place_order=place)) as client:
+        digest = (await client.get(url)).json()["evidence_digest"]
+        response = await client.post(url, json={"evidence_digest": digest, "reason": "owner_exit"})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["submission"]["reason"] == "stage_send_unknown", body
+    assert [result["reason"] for result in contested] == ["owner_exit_in_progress"]
+    saved = store.get_run(run_id)
+    action = saved.metadata["owner_exit_action"]
+    assert action["audit_id"] == body["audit_id"] and action["audit_id"]
+    claim, unknown = saved.orders
+    assert claim["action_id"] == unknown["action_id"] == body["action_id"]
+    assert claim["stage_digest"] == unknown["stage_digest"] == body["submission"]["stage_digest"]
+    assert claim["worker_run_id"] == env.worker_run
+    assert claim["legs"][0]["client_order_ref"] == venue.attempts[0]["key"]
+    assert (claim["state"], unknown["state"]) == ("sending", "unknown")
+
+    # Restart from PostgreSQL, hit the attention deadline, then let protection take over.
+    restarted = process()
+    deadline = datetime.fromisoformat(claim["recorded_at"]) + timedelta(seconds=OWNER_EXIT_TIMEOUT_SECONDS)
+    recovery = OwnerExitRecovery(restarted, factory, clock=lambda: deadline)
+    assert (await recovery.schedule(run_id))["reason"] == "stage_send_unknown"
+    assert store.get_run(run_id).metadata["owner_exit_action"]["state"] == "stalled"
+    assert (await protect(restarted))["reason"] == "stage_send_unknown"
+    alert.assert_called_once()
+    assert alert.call_args.kwargs["key"] == f"owner-option-exit:{body['action_id']}"
+    assert len(venue.attempts) == len(venue.accepted) == 1 and not venue.fills
+    leg = venue.attempts[0]["leg"]
+    assert (leg["tradingsymbol"], leg["transaction_type"], leg["quantity"]) == (SHORT_SYMBOL, "BUY", 75)
+    assert len(_distinct_stages(_run_row(factory, run_id))) == 1

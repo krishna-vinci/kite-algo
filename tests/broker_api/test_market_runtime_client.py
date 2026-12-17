@@ -181,3 +181,149 @@ def test_paper_engine_skips_ticks_for_tokens_it_does_not_trade():
         return svc.ticks
 
     assert _asyncio.run(run()) == [111]
+
+
+class MarketRuntimeSigningTests(unittest.TestCase):
+    base = "http://runtime.test"
+    config = {
+        "MARKET_RUNTIME_REQUIRE_AUTH": "1",
+        "MARKET_RUNTIME_AUTH_ACCOUNT": "demo-account",
+        "MARKET_RUNTIME_AUTH_SECRET": "fixture-only-" + "x" * 20,
+    }
+
+    def test_privileged_calls_use_final_body_and_decoded_owner_path(self):
+        import httpx
+        from backend.broker_api import broker_api
+        from backend.broker_api.orders.market_runtime_client import MarketRuntimeClient
+
+        requests = []
+
+        def accept(request):
+            requests.append(request)
+            return httpx.Response(200, json={})
+
+        transport = httpx.MockTransport(accept)
+        async_client, sync_client = httpx.AsyncClient, httpx.Client
+
+        async def subscriptions():
+            client = MarketRuntimeClient(self.base)
+            try:
+                await client.set_owner_subscriptions("backend:options-sessions", {9: "full"})
+                await client.get_status()
+                await client.delete_owner("backend:options-sessions")
+            finally:
+                await client.aclose()
+
+        with (
+            patch.dict("os.environ", self.config, MARKET_RUNTIME_HTTP_URL=self.base),
+            patch("backend.broker_api.core.market_runtime_auth.time.time", return_value=1700000000),
+            patch("backend.broker_api.core.market_runtime_auth.secrets.token_hex",
+                  side_effect=["0123456789abcdef0123456789abcdef", "a" * 32, "b" * 32, "c" * 32]),
+            patch.object(httpx, "AsyncClient", lambda **kw: async_client(transport=transport, **kw)),
+            patch.object(httpx, "Client", lambda **kw: sync_client(transport=transport, **kw)),
+            patch.object(broker_api, "SessionLocal"),
+            patch.object(broker_api, "_parse_and_backfill_underlying",
+                         return_value={"processed": 0, "updated": 0, "skipped": 0}),
+        ):
+            asyncio.run(subscriptions())
+            result = broker_api._sync_instruments(False, True)
+
+        self.assertTrue(result["go_reload"]["notified"])
+        self.assertEqual([r.method for r in requests], ["PUT", "GET", "DELETE", "POST"])
+        self.assertEqual(requests[-1].url.path, "/internal/market-runtime/instruments/refresh")
+        self.assertEqual(requests[0].content, b'{"tokens":{"9":"full"}}')
+        self.assertIn(b"backend%3Aoptions-sessions", requests[0].url.raw_path)
+        # Shared with the Go verifier. No newline follows the body digest.
+        self.assertEqual(requests[0].headers["X-Market-Signature"],
+                         "de65890a362b366dc7518820fad08eeff9c68de9780b5b0bfce90d3998859600")
+        self.assertEqual(len({r.headers["X-Market-Nonce"] for r in requests}), 4)
+        for request in requests:
+            self.assertEqual(request.headers["X-Market-Time"], "1700000000")
+            self.assertRegex(request.headers["X-Market-Signature"], r"^[a-f0-9]{64}$")
+            self.assertNotIn(self.config["MARKET_RUNTIME_AUTH_SECRET"], str(request.headers))
+
+    def test_signing_config_is_opt_in_and_invalid_config_fails_closed(self):
+        from backend.broker_api.core.market_runtime_auth import market_runtime_auth
+
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertIsNone(market_runtime_auth(self.base))
+        for override in (
+            {"MARKET_RUNTIME_REQUIRE_AUTH": ""},
+            {"MARKET_RUNTIME_REQUIRE_AUTH": "true"},
+            {"MARKET_RUNTIME_AUTH_ACCOUNT": ""},
+            {"MARKET_RUNTIME_AUTH_ACCOUNT": "a\nb"},
+            {"MARKET_RUNTIME_AUTH_SECRET": ""},
+            {"MARKET_RUNTIME_AUTH_SECRET": "short-fixture"},
+            {"MARKET_RUNTIME_AUTH_SECRET": " " + "x" * 32},
+        ):
+            with patch.dict("os.environ", {**self.config, **override}), self.assertRaises(ValueError) as error:
+                market_runtime_auth(self.base)
+            self.assertNotIn("short-fixture", str(error.exception))
+
+    def test_privileged_client_rejects_queries_and_does_not_follow_redirects(self):
+        import httpx
+        from backend.broker_api.orders.market_runtime_client import MarketRuntimeClient
+
+        requests = []
+
+        def redirect(request):
+            requests.append(request)
+            return httpx.Response(307, headers={"Location": "http://elsewhere.test/"})
+
+        async_client = httpx.AsyncClient
+        transport = httpx.MockTransport(redirect)
+
+        async def run():
+            with self.assertRaises(ValueError):
+                MarketRuntimeClient(self.base + "?query=1")
+            client = MarketRuntimeClient(self.base)
+            try:
+                with self.assertRaises(ValueError):
+                    await client._request_json("GET", "/internal/market-runtime/status?query=1")
+                with self.assertRaises(httpx.HTTPStatusError):
+                    await client.get_status()
+            finally:
+                await client.aclose()
+
+        with (
+            patch.dict("os.environ", self.config),
+            patch.object(httpx, "AsyncClient", lambda **kw: async_client(transport=transport, **kw)),
+        ):
+            asyncio.run(run())
+        self.assertEqual([r.url.host for r in requests], ["runtime.test"])
+
+    def test_instrument_lookups_use_signed_token_and_queryless_symbol_requests_when_enabled(self):
+        import httpx
+        from backend.broker_api.instruments import instruments_repository as instruments
+
+        requests = []
+
+        def lookup(request):
+            requests.append(request)
+            return httpx.Response(200, json={"instrument_token": 9})
+
+        sync_client = httpx.Client
+        transport = httpx.MockTransport(lookup)
+        repo = instruments.InstrumentsRepository()
+        for flag in ("1", "0"):
+            with (
+                patch.dict("os.environ", self.config, MARKET_RUNTIME_REQUIRE_AUTH=flag),
+                patch.object(httpx, "Client", lambda **kw: sync_client(transport=transport, **kw)),
+                patch.object(instruments, "_sync_client", None),
+                patch.object(instruments, "_sync_breaker", instruments._CircuitBreaker()),
+            ):
+                with instruments._get_sync():
+                    self.assertEqual(repo._lookup_token_via_http(9), {"instrument_token": 9})
+                    self.assertEqual(repo._lookup_symbol_via_http("NFO", "TEST"), {"instrument_token": 9})
+        by_token, by_symbol, legacy_token, legacy_symbol = requests
+        self.assertEqual(by_token.url.path, "/instruments/9")
+        self.assertEqual(by_symbol.method, "POST")
+        self.assertEqual(by_symbol.url.path, "/instruments/by-symbol")
+        self.assertEqual(by_symbol.content, b'{"exchange":"NFO","symbol":"TEST"}')
+        for request in (by_token, by_symbol):
+            self.assertFalse(request.url.query)
+            self.assertIn("X-Market-Signature", request.headers)
+        self.assertEqual(legacy_symbol.method, "GET")
+        self.assertEqual(dict(legacy_symbol.url.params), {"exchange": "NFO", "symbol": "TEST"})
+        for request in (legacy_token, legacy_symbol):
+            self.assertNotIn("X-Market-Signature", request.headers)

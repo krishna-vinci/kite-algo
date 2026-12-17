@@ -9,13 +9,13 @@ import time
 from contextlib import contextmanager
 from datetime import date
 from typing import Any, Callable, Dict, Iterator, List, Optional
-from urllib.parse import urlencode
 
 import httpx
 from sqlalchemy import bindparam, text
 from sqlalchemy.orm import Session
 
 from backend.app.database import SessionLocal
+from backend.broker_api.core.market_runtime_auth import market_runtime_auth
 from backend.broker_api.instruments.catalog import (
     AmbiguousInstrumentError,
     CatalogUnavailableError,
@@ -63,6 +63,8 @@ def _get_sync() -> httpx.Client:
     if _sync_client is None:
         _sync_client = httpx.Client(
             base_url=_GO_BASE_URL,
+            auth=market_runtime_auth(_GO_BASE_URL),
+            follow_redirects=False,
             timeout=httpx.Timeout(0.5, connect=0.3),
             limits=httpx.Limits(max_keepalive_connections=5, max_connections=10),
         )
@@ -363,8 +365,12 @@ class InstrumentsRepository:
         if not _sync_breaker._should_try():
             return None
         try:
-            params = urlencode({"exchange": exchange, "symbol": symbol})
-            resp = _get_sync().get(f"/instruments/by-symbol?{params}")
+            client = _get_sync()
+            lookup = {"exchange": exchange, "symbol": symbol}
+            if client.auth is None:
+                resp = client.get("/instruments/by-symbol", params=lookup)
+            else:
+                resp = client.post("/instruments/by-symbol", json=lookup)
         except Exception:
             _sync_breaker.failure()
             return None

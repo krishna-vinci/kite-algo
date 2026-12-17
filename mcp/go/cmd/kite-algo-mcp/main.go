@@ -2,11 +2,13 @@
 //
 // Phase 2: full dispatch through the reviewed safeguards (policy gating,
 // run leases with heartbeats, concurrency semaphore, error taxonomy).
-// Phase 3 items present: optional bearer token on the HTTP transport.
+// The HTTP transport requires a separate client bearer token.
 package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"flag"
 	"fmt"
 	"log"
@@ -66,6 +68,11 @@ func run() error {
 	)
 	flag.Parse()
 
+	httpToken := os.Getenv("KITE_MCP_HTTP_TOKEN")
+	if err := validateHTTPToken(httpToken, *workerToken); err != nil {
+		return err
+	}
+
 	client := backend.New(*apiURL, *workerToken, *timeoutSecs)
 	policyService := policy.New(policy.Config{
 		Profile:          strings.ToLower(envOr("KITE_MCP_PROFILE", "read")),
@@ -93,14 +100,8 @@ func run() error {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
-	if token := os.Getenv("KITE_MCP_HTTP_TOKEN"); token != "" {
-		inner := handler
-		handler = http.NewServeMux()
-		handler.Handle("/", bearerGuard(inner, token))
-	}
-
 	addr := fmt.Sprintf("%s:%d", *host, *port)
-	srv := &http.Server{Addr: addr, Handler: handler}
+	srv := &http.Server{Addr: addr, Handler: bearerGuard(handler, httpToken)}
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.ListenAndServe() }()
@@ -113,22 +114,46 @@ func run() error {
 	}
 }
 
-// bearerGuard enforces the optional client bearer token on every MCP request
-// while keeping /healthz open for the Docker probe.
+func validateHTTPToken(token, workerToken string) error {
+	if strings.TrimSpace(token) == "" {
+		return fmt.Errorf("KITE_MCP_HTTP_TOKEN is required for HTTP transport")
+	}
+	if token == strings.TrimSpace(workerToken) {
+		return fmt.Errorf("KITE_MCP_HTTP_TOKEN must differ from the backend worker token")
+	}
+	if strings.ContainsAny(token, " \t\r\n,") {
+		return fmt.Errorf("KITE_MCP_HTTP_TOKEN cannot contain spaces, line breaks, or commas")
+	}
+	return nil
+}
+
+// bearerGuard enforces the client bearer token before routing. The exact
+// /healthz path stays open for the Docker probe.
 func bearerGuard(next http.Handler, token string) http.Handler {
+	want := sha256.Sum256([]byte(token))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/healthz" {
+		if r.URL.EscapedPath() == "/healthz" {
 			next.ServeHTTP(w, r)
 			return
 		}
-		auth := r.Header.Get("Authorization")
-		const prefix = "Bearer "
-		if len(auth) <= len(prefix) || auth[:len(prefix)] != prefix || auth[len(prefix):] != token {
-			w.Header().Set("WWW-Authenticate", `Bearer realm="kite-algo-mcp"`)
-			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = w.Write([]byte("unauthorized"))
-			return
+		for name := range r.Header {
+			name := strings.ToLower(name)
+			if name == "origin" || strings.HasPrefix(name, "sec-fetch-") {
+				http.Error(w, "browser requests are forbidden", http.StatusForbidden)
+				return
+			}
 		}
-		next.ServeHTTP(w, r)
+		if auth := r.Header.Values("Authorization"); len(auth) == 1 {
+			if supplied, ok := strings.CutPrefix(auth[0], "Bearer "); ok {
+				got := sha256.Sum256([]byte(supplied))
+				if subtle.ConstantTimeCompare(got[:], want[:]) == 1 {
+					next.ServeHTTP(w, r)
+					return
+				}
+			}
+		}
+		w.Header().Set("WWW-Authenticate", `Bearer realm="kite-algo-mcp"`)
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte("unauthorized"))
 	})
 }

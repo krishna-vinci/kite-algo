@@ -5,14 +5,73 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from sqlalchemy import create_engine
+from sqlalchemy.exc import StatementError
 from sqlalchemy.orm import sessionmaker
 
-from backend.broker_api.session import kite_session, token_recovery
+from backend.broker_api.session import kite_auth, kite_session, token_recovery
 from backend.platform import trading_readiness
 
 
 OLD_TOKEN = "fake-expired-token"
 NEW_TOKEN = "fake-replacement-token"
+
+
+def test_headless_login_keeps_access_token_out_of_logs(monkeypatch, caplog):
+    monkeypatch.setattr(kite_auth, "API_KEY", "fake-key")
+    monkeypatch.setattr(kite_auth, "API_SECRET", "fake-secret")
+    monkeypatch.setattr(kite_auth, "USER_ID", "fake-user")
+    monkeypatch.setattr(kite_auth, "PASSWORD", "fake-password")
+    monkeypatch.setattr(kite_auth, "TOTP_KEY", "fake-totp-key")
+    monkeypatch.setattr(kite_auth.pyotp, "TOTP", Mock(return_value=Mock(now=lambda: "123456")))
+    session = Mock(headers={})
+    session.get.side_effect = [
+        Mock(url="https://kite.example/approve?test=1"),
+        Mock(url="https://app.example/callback?request_token=fake-request-token", status_code=200),
+    ]
+    session.post.side_effect = [
+        Mock(status_code=200, json=lambda: {"data": {"request_id": "fake-request-id"}}),
+        Mock(status_code=200),
+    ]
+    monkeypatch.setattr(kite_auth.requests, "Session", Mock(return_value=session))
+    access_token = "fake-access-token-z8t96q"
+    kite = Mock()
+    kite.generate_session.return_value = {"access_token": access_token}
+    monkeypatch.setattr(kite_auth, "KiteConnect", Mock(return_value=kite))
+
+    with caplog.at_level("INFO", logger=kite_auth.__name__):
+        assert kite_auth.login_headless() == (kite, access_token)
+
+    kite.set_access_token.assert_called_once_with(access_token)
+    assert "Headless Kite login succeeded" in caplog.text
+    assert access_token[-6:] not in caplog.text
+
+
+def test_expiry_log_keeps_browser_session_id_out_of_structured_fields(monkeypatch, caplog):
+    monkeypatch.setattr(kite_session, "_last_expiry_log", float("-inf"))
+    session_id = "fake-browser-session-credential"
+
+    kite_session._handle_session_expiry(session_id, OLD_TOKEN)
+
+    record, = caplog.records
+    assert record.getMessage() == "Kite session expiry hook triggered"
+    assert record.system_session is False
+    assert session_id not in repr(vars(record))
+
+
+def test_session_sync_log_keeps_sql_parameters_out_of_exception_details(broker, monkeypatch, caplog):
+    factory, _, _ = broker
+    request = Mock(headers={"x-session-id": "same-user"})
+    with factory() as db:
+        kite_session.upsert_kite_session(db, "system", NEW_TOKEN, broker_user_id="A")
+        db.commit()
+        error = StatementError("Sync failed", "UPDATE kite_sessions", {"access_token": NEW_TOKEN}, None)
+        monkeypatch.setattr(db, "commit", Mock(side_effect=error))
+
+        client = kite_session.get_kite(request, db)
+
+    assert client.access_token == NEW_TOKEN
+    assert "Failed to sync session token from system token (StatementError)" in caplog.text
+    assert NEW_TOKEN not in caplog.text
 
 
 class FakeKite:

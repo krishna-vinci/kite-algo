@@ -20,6 +20,7 @@ than being guessed from a neighbour:
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import logging
@@ -27,7 +28,7 @@ import os
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from backend.platform.settings import platform_session_factory
 
@@ -41,6 +42,9 @@ MARKET_STATUS_KEY = "market:status"
 #: The marketwatch stream heartbeat is 15 s, so a runtime that is publishing has
 #: ticked well inside this window.
 MARKET_TICK_STALE_SECONDS = 15.0
+
+#: Match the protection evaluator's mark age limit for held instruments.
+HELD_TICK_STALE_SECONDS = 10.0
 
 #: Job statuses that mean a supervisor lease is (or should be) live. The same set
 #: ``repository.renew_lease`` requires, so "leased" means one thing platform-wide.
@@ -431,6 +435,122 @@ def strategy_runner_view(
     }
 
 
+def protection_health(component: Mapping[str, Any], now: datetime) -> dict:
+    """Only a completed, error-free sweep proves loop health. Never infer exit success."""
+    meta = component.get("meta") or {}
+    stamp = _utc(component.get("last_heartbeat"))
+    interval = meta.get("interval_seconds")
+    state = "unknown"
+    if component.get("status") in {"disabled", "degraded", "stopped"}:
+        state = component["status"]
+    elif stamp and interval and component.get("status") == "healthy":
+        age = (now - stamp).total_seconds()
+        if not 0 <= age <= 3 * interval:
+            state = "stale"
+        elif meta.get("evaluated") is not None and meta.get("errors") == 0:
+            state = "ok"
+        elif meta.get("errors"):
+            state = "degraded"
+    return {
+        "state": state,
+        "last_heartbeat": stamp,
+        "evaluated": meta.get("evaluated"),
+        "errors": meta.get("errors"),
+        "next_action": None if state == "ok" else "Check live positions and open orders in Kite.",
+    }
+
+
+def _watch_scope(session_factory, now: datetime) -> tuple[dict, str, list]:
+    from backend.strategies.market_session import GATED_EXCHANGES, IST, verified_session_window
+
+    local = now.astimezone(IST)
+    sessions = {}
+    for exchange in GATED_EXCHANGES:
+        try:
+            window = verified_session_window(exchange, local.date())
+            opened = window and window[0] <= local.time() < window[1]
+            sessions[exchange] = "open" if opened else "closed"
+        except Exception:
+            sessions[exchange] = "unverified"
+
+    # Any source can extend monitoring. No rows cannot prove broker flatness.
+    account = platform_account_scope(session_factory)
+    if not account:
+        return sessions, "unknown", []
+    try:
+        with session_factory() as db:
+            held = db.execute(text("""
+                SELECT exchange, instrument_token FROM public.account_positions
+                WHERE account_id = :account AND net_quantity <> 0
+                UNION
+                SELECT exchange, instrument_token FROM strategy_position_projection
+                WHERE account_id = :account AND execution_environment = 'live' AND net_quantity <> 0
+                UNION
+                SELECT NULL, NULL FROM option_protection_owners
+                WHERE account_id = :account AND execution_environment = 'live' AND state = 'active'
+            """), {"account": account}).all()
+        return sessions, "outstanding" if held else "none_recorded", held
+    except Exception:
+        logger.warning("Watchdog exposure unavailable")
+        return sessions, "unknown", []
+
+
+async def _held_feeds(sessions, held, now):
+    """No global tick, including a fresh NIFTY quote, proves a held MCX contract is updating."""
+    from backend.broker_api.core.redis_events import get_redis
+
+    states = {key: "no_held_sample" for key, state in sessions.items() if state == "open"}
+    targets = [(exchange, token) for exchange, token in held if exchange in states]
+    if not targets:
+        return states
+    try:
+        values = await asyncio.wait_for(
+            get_redis().mget([f"market:tick:{token}" for _, token in targets]), timeout=2,
+        )
+        if len(values) != len(targets):
+            raise ValueError("Incomplete market input sample")
+    except Exception:
+        states.update({exchange: "unavailable" for exchange, _ in targets})
+        return states
+    for (exchange, token), raw in zip(targets, values):
+        try:
+            tick = json.loads(raw)
+            received = _utc(tick.get("received_at")) if token and tick.get("instrument_token") == token else None
+            exchanged = _utc(tick["exchange_timestamp"]) if "exchange_timestamp" in tick else received
+        except (TypeError, ValueError, AttributeError):
+            received = exchanged = None
+        if not received or not exchanged:
+            states[exchange] = "missing"
+        elif any(not 0 <= (now - stamp).total_seconds() <= HELD_TICK_STALE_SECONDS
+                 for stamp in (received, exchanged)):
+            states[exchange] = "stale"
+        elif states[exchange] == "no_held_sample":
+            states[exchange] = "ok"
+    return states
+
+
+async def watchdog_view(session_factory, *, now: Optional[datetime] = None) -> dict:
+    from backend.app.monitor import get_components
+
+    moment = now or datetime.now(timezone.utc)
+    sessions, exposure, held = await asyncio.to_thread(_watch_scope, session_factory, moment)
+    try:
+        market = await asyncio.wait_for(redis_market_status(), timeout=2)
+        tick = _utc((market or {}).get("last_tick_at"))
+    except Exception:
+        tick = None
+    feeds = await _held_feeds(sessions, held, now or datetime.now(timezone.utc))
+    sampled_at = now or datetime.now(timezone.utc)
+    return {
+        "checked_at": moment,
+        "sessions": sessions,
+        "exposure": exposure,
+        "last_market_input_at": tick,
+        "held_feeds": feeds,
+        "protection": protection_health(get_components().get("worker_protection", {}), sampled_at),
+    }
+
+
 async def platform_status_view(
     *,
     session_factory: Optional[Callable[[], Any]] = None,
@@ -478,4 +598,5 @@ __all__ = [
     "platform_status_view",
     "redis_market_status",
     "strategy_runner_view",
+    "watchdog_view",
 ]

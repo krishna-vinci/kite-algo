@@ -55,7 +55,7 @@ def _handle_session_expiry(session_id: Optional[str], access_token: str) -> None
         _last_expiry_log = now
     logger.warning(
         "Kite session expiry hook triggered",
-        extra={"kite_session_id": session_id or "unknown"},
+        extra={"system_session": session_id == "system"},
     )
 
 
@@ -97,9 +97,9 @@ def get_kite(request: Request, db: Session = Depends(get_db)) -> KiteConnect:
                         session.broker_user_id = system_broker_user_id
                     session.created_at = datetime.utcnow()
                     db.commit()
-                except Exception:
+                except Exception as exc:
                     db.rollback()
-                    logger.warning("Failed to sync session token from system token", exc_info=True)
+                    logger.warning("Failed to sync session token from system token (%s)", type(exc).__name__)
             return build_kite_client(system_session.access_token, session_id="system")
 
     return build_kite_client(session.access_token, session_id=session_id)

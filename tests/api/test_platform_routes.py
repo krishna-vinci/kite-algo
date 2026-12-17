@@ -519,6 +519,8 @@ async def test_the_platform_routes_require_an_app_session(session_factory, monke
         assert (await anonymous.get(f"{BASE}/live-settings")).status_code == 401
         assert (await anonymous.get(f"{BASE}/options-settings")).status_code == 401
         assert (await anonymous.get(f"{BASE}/status")).status_code == 401
+        assert (await anonymous.get(f"{BASE}/watchdog")).status_code == 401
+        assert (await anonymous.get(f"{BASE}/telemetry")).status_code == 401
         assert (await anonymous.get(PENDING)).status_code == 401
         assert (
             await anonymous.put(
@@ -542,6 +544,149 @@ async def test_the_platform_routes_require_an_app_session(session_factory, monke
 # ---------------------------------------------------------------------------
 # platform status
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_watchdog_uses_imported_hours_and_scoped_exposure(client, session_factory, monkeypatch):
+    from datetime import time
+
+    from backend.app import monitor
+    from backend.strategies import market_session
+
+    def window(exchange, day):
+        if exchange == "BFO":
+            raise RuntimeError("unavailable")
+        return (time(14), time(16)) if exchange == "MCX" else None
+
+    monkeypatch.setattr(market_session, "verified_session_window", window)
+    monkeypatch.setattr(platform_status, "platform_account_scope", lambda _: "kite:A")
+    monkeypatch.setattr(platform_status, "redis_market_status", AsyncMock(return_value={"last_tick_at": NOW}))
+    monkeypatch.setattr(monitor, "get_components", lambda: {"worker_protection": {
+        "status": "healthy", "last_heartbeat": NOW, "detail": "private",
+        "meta": {"interval_seconds": 5, "errors": 0, "evaluated": 1},
+    }})
+    with session_factory() as db:
+        db.execute(text("INSERT INTO public.account_positions(account_id,net_quantity) VALUES ('kite:B',1)"))
+        db.commit()
+    view = await platform_status.watchdog_view(session_factory, now=NOW)
+    assert view["sessions"] == dict(NSE="closed", BSE="closed", NFO="closed", BFO="unverified", MCX="open")
+    assert view["exposure"] == "none_recorded"
+    assert view["protection"]["state"] == "ok"
+    assert view["last_market_input_at"] == NOW
+    with session_factory() as db:
+        db.execute(text("INSERT INTO public.account_positions(account_id,net_quantity) VALUES ('kite:A',-1)"))
+        db.commit()
+    response = await client.get(f"{BASE}/watchdog")
+    assert response.status_code == 200
+    assert response.json()["exposure"] == "outstanding"
+    assert "private" not in response.text and "kite:A" not in response.text
+
+
+@pytest.mark.asyncio
+async def test_watchdog_only_samples_held_open_exchanges(monkeypatch):
+    import json
+
+    from backend.broker_api.core import redis_events
+
+    redis = AsyncMock()
+    monkeypatch.setattr(redis_events, "get_redis", lambda: redis)
+    sessions = {"NSE": "closed", "MCX": "open"}
+    held = [("NSE", 1), ("MCX", 2), ("MCX", 3)]
+    assert await platform_status._held_feeds(sessions, held[:1], NOW) == {"MCX": "no_held_sample"}
+    redis.mget.assert_not_called()
+
+    def tick(token, age):
+        stamp = (NOW - timedelta(seconds=age)).isoformat()
+        return json.dumps({"instrument_token": token, "received_at": stamp})
+
+    redis.mget.return_value = [tick(2, 20), tick(3, 1)]
+    assert await platform_status._held_feeds(sessions, held, NOW) == {"MCX": "stale"}
+    redis.mget.assert_awaited_once_with(["market:tick:2", "market:tick:3"])
+    redis.mget.return_value = [tick(1, 1), tick(3, 1)]
+    assert await platform_status._held_feeds(sessions, held, NOW) == {"MCX": "missing"}
+    redis.mget.return_value = [tick(2, 1), tick(3, 1)]
+    assert await platform_status._held_feeds(sessions, held, NOW) == {"MCX": "ok"}
+
+
+@pytest.mark.asyncio
+async def test_watchdog_held_quotes_require_fresh_exchange_and_receive_times(monkeypatch):
+    import json
+
+    from backend.broker_api.core import redis_events
+
+    redis = AsyncMock()
+    monkeypatch.setattr(redis_events, "get_redis", lambda: redis)
+    for receipt_age, exchange, expected in (
+        (1, NOW - timedelta(seconds=10), "ok"),
+        (1, NOW - timedelta(seconds=11), "stale"),
+        (11, NOW, "stale"),
+        (1, NOW + timedelta(seconds=1), "stale"),
+        (1, "invalid", "missing"),
+    ):
+        redis.mget.return_value = [json.dumps({
+            "instrument_token": 2, "received_at": (NOW - timedelta(seconds=receipt_age)).isoformat(),
+            "exchange_timestamp": exchange.isoformat() if isinstance(exchange, datetime) else exchange,
+        })]
+        result = await platform_status._held_feeds({"MCX": "open"}, [("MCX", 2)], NOW)
+        assert result == {"MCX": expected}
+
+
+@pytest.mark.asyncio
+async def test_watchdog_restart_clears_previous_sweep_before_first_evaluation(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from backend.api.services import protection_runtime, protection_scheduler
+    from backend.app import background, monitor
+
+    monkeypatch.setattr(monitor, "_COMPONENTS", {})
+    monkeypatch.setattr(monitor, "_utcnow", lambda: NOW.isoformat())
+    monitor.set_component_status("worker_protection", "healthy", meta={
+        "interval_seconds": 5, "evaluated": 1, "errors": 0,
+    })
+    observed = []
+
+    async def first_sweep():
+        observed.append(platform_status.protection_health(monitor.get_components()["worker_protection"], NOW))
+        raise asyncio.CancelledError
+
+    runtime = SimpleNamespace(evaluate_once=first_sweep)
+    monkeypatch.setattr(protection_runtime, "WorkerProtectionRuntime", Mock(return_value=runtime))
+    monkeypatch.setattr(protection_scheduler, "ProtectionScheduler", Mock())
+    monkeypatch.setattr(background, "ensure_attribution_state", lambda _: None)
+    app = SimpleNamespace(state=SimpleNamespace(algo_worker_repository=object()))
+    await asyncio.wait_for(background._worker_protection_loop(app), timeout=1)
+    assert observed[0]["state"] == "unknown"
+    assert observed[0]["evaluated"] is None and observed[0]["errors"] is None
+
+
+def test_watchdog_requires_completed_recent_error_free_sweep():
+    health = platform_status.protection_health
+    record = {"status": "healthy", "last_heartbeat": NOW}
+    assert health(record, NOW)["state"] == "unknown"
+    record["meta"] = {"interval_seconds": 5, "errors": 1, "evaluated": 1}
+    assert health(record, NOW)["state"] == "degraded"
+    record["meta"]["errors"] = 0
+    assert health(record, NOW + timedelta(seconds=16))["state"] == "stale"
+    assert health(record, NOW)["state"] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_telemetry_scopes_are_server_derived(client, session_factory, monkeypatch):
+    from backend.platform import telemetry
+
+    def view(factory, *, owner_id, account_id, now):
+        assert factory is session_factory
+        assert owner_id == OWNER and account_id == "kite:A"
+        return {"observed_at": now.isoformat()}
+
+    monkeypatch.setattr(telemetry, "telemetry_view", view)
+    monkeypatch.setattr(platform_router_module, "platform_account_scope", lambda _: "kite:A")
+    response = await client.get(f"{BASE}/telemetry?owner_id=other&account_id=kite:B")
+    assert response.status_code == 200
+    monkeypatch.setattr(platform_router_module, "platform_account_scope", lambda _: "")
+    assert (await client.get(f"{BASE}/telemetry")).status_code == 503
 
 
 @pytest.mark.asyncio

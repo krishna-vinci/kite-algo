@@ -176,6 +176,33 @@ def ensure_attribution_state(app: FastAPI) -> None:
         app.state.attribution_service = StrategyAttributionService(store)
 
 
+def _protection_tick_loader(market_data_runtime):
+    from backend.options.protection.live_metrics import CachedTickLoader
+
+    async def redis_ticks(tokens: list[int]) -> dict[int, Any]:
+        from backend.broker_api.core.redis_events import get_redis
+
+        # Bound the whole basket read below the default 250 ms tick debounce.
+        values = await asyncio.wait_for(
+            get_redis().mget([f"market:tick:{token}" for token in tokens]), timeout=0.1,
+        )
+        ticks = {}
+        for token, raw in zip(tokens, values):
+            if not raw:
+                continue
+            try:
+                tick = json.loads(raw)
+            except (ValueError, TypeError):
+                continue
+            if isinstance(tick, dict) and tick.get("instrument_token") == token:
+                ticks[token] = tick
+        return ticks
+
+    return CachedTickLoader(
+        market_data_runtime.latest_ticks if market_data_runtime is not None else {}, redis_ticks,
+    )
+
+
 async def _worker_protection_loop(app: FastAPI):
     from types import SimpleNamespace
 
@@ -198,15 +225,7 @@ async def _worker_protection_loop(app: FastAPI):
     ensure_attribution_state(app)
     market_data_runtime = getattr(app.state, "market_data_runtime", None)
 
-    async def cached_tick_loader(token: int) -> Dict[str, Any] | None:
-        if market_data_runtime is not None:
-            tick = market_data_runtime.latest_ticks.get(int(token))
-            if tick is not None:
-                return tick
-        from backend.broker_api.core.redis_events import get_redis
-
-        raw = await get_redis().get(f"market:tick:{int(token)}")
-        return json.loads(raw) if raw else None
+    cached_tick_loader = _protection_tick_loader(market_data_runtime)
 
     async def option_greeks_loader(underlying: str, expiry_key: str):
         """``net_delta``/``net_vega`` evidence: this app's own live chain session."""
@@ -240,8 +259,8 @@ async def _worker_protection_loop(app: FastAPI):
         ),
         squareoff_schedule=_worker_protection_squareoff_schedule(),
         option_greeks_loader=option_greeks_loader,
-        index_tick_loader=cached_tick_loader if market_data_runtime is not None else None,
-        option_tick_loader=cached_tick_loader if market_data_runtime is not None else None,
+        index_tick_loader=cached_tick_loader,
+        option_tick_loader=cached_tick_loader,
     )
     scheduler = ProtectionScheduler(runtime)
     scheduler.refresh_tokens()
@@ -255,14 +274,19 @@ async def _worker_protection_loop(app: FastAPI):
                 ),
             ]
         )
-    set_component_status("worker_protection", "healthy", detail="Worker protection runtime started")
+    # Replace the previous loop's sweep evidence even on an in-process restart.
+    set_component_status(
+        "worker_protection", "starting", detail="Awaiting first protection sweep",
+        meta={"interval_seconds": interval},
+    )
     try:
         while True:
             try:
                 result = await runtime.evaluate_once()
                 scheduler.refresh_tokens()
-                heartbeat(
+                set_component_status(
                     "worker_protection",
+                    "degraded" if result.get("errors") else "healthy",
                     detail="Evaluated worker backend protection",
                     meta={
                         **result,

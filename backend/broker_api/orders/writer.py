@@ -175,6 +175,18 @@ class KiteWriter:
     def owns_writer_lock(self) -> bool:
         return not self._stopping and self._has_connection()
 
+    def health_snapshot(self) -> dict[str, Any]:
+        """Local dispatcher state only. No quota, broker or database probe."""
+        owned = self.owns_writer_lock()
+        running = bool(self._tasks) and all(not task.done() and not task.cancelling() for task in self._tasks)
+        return {
+            "scope": "process",
+            "owns_writer_lock": owned,
+            "ready": owned and self._accepting and running,
+            "queued": {priority: len(queue) for priority, queue in self._queues.items()},
+            "in_flight": len(self._in_flight),
+        }
+
     def ownership_token(self) -> object | None:
         return self._connection if self.owns_writer_lock() else None
 

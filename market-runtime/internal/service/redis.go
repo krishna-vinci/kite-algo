@@ -17,7 +17,13 @@ const (
 	orderUpdatesChannel = "market:order_updates"
 )
 
+type nonceStore interface {
+	SetNX(context.Context, string, interface{}, time.Duration) *redis.BoolCmd
+	Close() error
+}
+
 type RedisPublisher struct {
+	nonces     nonceStore
 	client     *redis.Client
 	tickKeyTTL time.Duration
 
@@ -25,13 +31,28 @@ type RedisPublisher struct {
 	lastTickUnixNano atomic.Int64
 }
 
-func NewRedisPublisher(redisURL string, tickKeyTTL time.Duration) (*RedisPublisher, error) {
+func NewRedisPublisher(redisURL string, tickKeyTTL time.Duration, signed bool) (*RedisPublisher, error) {
 	options, err := redis.ParseURL(redisURL)
 	if err != nil {
 		return nil, err
 	}
-	client := redis.NewClient(options)
-	return &RedisPublisher{client: client, tickKeyTTL: tickKeyTTL}, nil
+	p := &RedisPublisher{tickKeyTTL: tickKeyTTL}
+	if signed {
+		// Copy before NewClient initializes the publisher's options. A lost
+		// SET reply must never trigger an automatic retry, while publication
+		// keeps its normal retry policy.
+		nonceOptions := *options
+		nonceOptions.MaxRetries = -1
+		nonceOptions.ContextTimeoutEnabled = true
+		nonceOptions.DialTimeout = nonceTimeout
+		nonceOptions.ReadTimeout = nonceTimeout
+		nonceOptions.WriteTimeout = nonceTimeout
+		nonceOptions.PoolTimeout = nonceTimeout
+		nonceOptions.MinIdleConns = 0
+		p.nonces = redis.NewClient(&nonceOptions)
+	}
+	p.client = redis.NewClient(options)
+	return p, nil
 }
 
 func (p *RedisPublisher) Ping(ctx context.Context) error {
@@ -86,5 +107,8 @@ func (p *RedisPublisher) PublishStatus(ctx context.Context, status RuntimeStatus
 }
 
 func (p *RedisPublisher) Close() error {
+	if p.nonces != nil {
+		_ = p.nonces.Close()
+	}
 	return p.client.Close()
 }

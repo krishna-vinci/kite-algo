@@ -2506,10 +2506,30 @@ class ExecutorOptionRunBindingTests(ExecutorTestCase, unittest.IsolatedAsyncioTe
 
     async def test_exiting_one_structure_closes_only_its_own_fill(self):
         """Two structures share a contract; exiting one must not touch the other."""
-        executor = self.build_executor(
-            paper_service=self.build_paper_service(starting_balance="1000000")
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        from backend.journaling.service import JournalService
+
+        paper = self.build_paper_service(starting_balance="1000000")
+        # The default paper catalog collapses every symbol onto one token.
+        tokens = {"TCS26OCT2500CE": TOKEN_B, "TCS26OCT3000CE": TOKEN_B + 1, "TCS26OCT3500CE": TOKEN_B + 2}
+        lookup = paper.instruments_repository.get_instrument_by_exchange_symbol
+        paper.instruments_repository.get_instrument_by_exchange_symbol = lambda exchange, tradingsymbol: {
+            **lookup(exchange, tradingsymbol), "instrument_token": tokens[tradingsymbol],
+        }
+        # Existing paper journal links are fixture data. Capture the actual execution facts.
+        journal = Mock()
+        journal.find_source_link.side_effect = lambda **kw: SimpleNamespace(
+            run_id=str(uuid.uuid5(uuid.NAMESPACE_URL, kw["source_key"] + ":" + kw["source_key_2"]))
         )
+        journal.get_run.side_effect = lambda run_id: SimpleNamespace(id=run_id, metadata={}, source_summary={})
+        journal.link_source.return_value = 1
+        journal.list_source_links.return_value = []
+        paper.journal_service = JournalService(repository=journal)
+        executor = self.build_executor(paper_service=paper)
         a_short, a_hedge = self._entry_legs()
+        a_hedge["broker_token"] = TOKEN_B + 1
         self._seed_lane("plan-a", plan_kind="option_structure", legs=[a_short, a_hedge])
         # Structure B holds the SAME contract, with its own (different) hedge.
         b_short = self._option_leg(
@@ -2517,7 +2537,7 @@ class ExecutorOptionRunBindingTests(ExecutorTestCase, unittest.IsolatedAsyncioTe
         )
         b_hedge = self._option_leg(
             side="BUY",
-            symbol="TCS26OCT3500CE",
+            symbol="TCS26OCT3500CE", broker_token=TOKEN_B + 2,
             instrument_id="dddddddd-0000-0000-0000-0000000000a3",
             lot=25,
         )
@@ -2527,20 +2547,24 @@ class ExecutorOptionRunBindingTests(ExecutorTestCase, unittest.IsolatedAsyncioTe
         self.seed_binding(run_id="run-plan-b")
         self.claim_reservation(plan_id="plan-b", requirement=45000.0)
 
-        await executor.execute(_plan_view_for(self.factory, "plan-a"), actor=OWNER)
+        entry = await executor.execute(_plan_view_for(self.factory, "plan-a"), actor=OWNER)
+        self.assertEqual(entry["status"], "filled", entry)
         await executor.execute(_plan_view_for(self.factory, "plan-b"), actor=OWNER)
         a_run_id = str(self._binding_rows("plan-a")[0]["option_run_id"])
         b_run_id = str(self._binding_rows("plan-b")[0]["option_run_id"])
 
         # The aggregate strategy book really does hold BOTH structures (75 + 25).
+        self.assertNotEqual(a_run_id, b_run_id)
+        self.assertEqual(paper.repository.get_position(ACCOUNT, TOKEN_B, "NRML").net_quantity, -100)
         self.seed_book(
+            token=TOKEN_B,
             instrument_id=self.SHORT_ID, symbol="TCS26OCT2500CE", product="NRML", qty=-100
         )
         b_trades_before = json.loads(self._run_row(b_run_id)["trades"])
         orders_before = len(executor._paper_service.repository.orders)
 
         a_exit_hedge = self._option_leg(
-            side="SELL", symbol="TCS26OCT3000CE", instrument_id=self.HEDGE_ID, signed_quantity=0
+            side="SELL", symbol="TCS26OCT3000CE", instrument_id=self.HEDGE_ID, broker_token=TOKEN_B + 1, signed_quantity=0
         )
         a_exit_short = self._option_leg(
             side="BUY", symbol="TCS26OCT2500CE", instrument_id=self.SHORT_ID, signed_quantity=0
@@ -2559,6 +2583,35 @@ class ExecutorOptionRunBindingTests(ExecutorTestCase, unittest.IsolatedAsyncioTe
         self.assertEqual(json.loads(self._run_row(b_run_id)["trades"]), b_trades_before)
         self.assertEqual(self._run_row(b_run_id)["status"], "entered")
         self.assertEqual(self._run_row(a_run_id)["status"], "exited")
+        self.assertEqual(paper.repository.get_position(ACCOUNT, TOKEN_B, "NRML").net_quantity, -25)
+
+        # Join both entries and the close through immutable order and trade IDs.
+        facts = {call.args[0].trade_id: call.args[0] for call in journal.insert_execution_fact.call_args_list}
+        trades = {trade.order_id: trade for trade in paper.repository.trades.values()}
+        self.assertEqual(len(facts), 6)
+        with self.factory() as session:
+            trace = session.execute(text("""
+                SELECT p.plan_id, p.evaluation_id, r.request_id, b.option_run_id, b.worker_run_id,
+                       e.id, e.step_no, e.paper_order_id, e.filled_quantity
+                FROM strategy_plan_execution_events e
+                JOIN strategy_plans p ON p.plan_id = e.plan_id
+                JOIN public.strategy_plan_option_runs b ON b.plan_id = p.plan_id
+                LEFT JOIN hosted_execution_requests r ON r.plan_id = p.plan_id
+                WHERE e.event = 'filled'
+            """)).mappings().all()
+        self.assertEqual(len(trace), 6)
+        self.assertEqual(len({row["id"] for row in trace}), 6)
+        self.assertEqual(len({row["request_id"] for row in trace if row["request_id"]}), 2)
+        for row in trace:
+            trade = trades[row["paper_order_id"]]
+            fact = facts[trade.trade_id]
+            self.assertEqual((fact.order_id, fact.quantity), (trade.order_id, row["filled_quantity"]))
+            self.assertEqual((fact.payload["plan_id"], fact.payload["step_no"]), (row["plan_id"], row["step_no"]))
+            self.assertEqual(fact.payload["strategy_run_id"], row["worker_run_id"])
+            self.assertEqual(fact.run_id, str(uuid.uuid5(uuid.NAMESPACE_URL, row["worker_run_id"] + ":" + ACCOUNT)))
+            self.assertEqual(row["evaluation_id"], "eval-" + row["plan_id"])
+            owned = json.loads(self._run_row(row["option_run_id"])["trades"])
+            self.assertIn(trade.order_id, {leg["order_id"] for leg in owned})
 
     async def test_a_repeated_exit_never_overcloses(self):
         """A second exit against an already-flat run is a no_op, not a reversal."""

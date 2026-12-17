@@ -90,6 +90,8 @@ async def test_non_owner_refuses_then_takes_over_and_lost_connection_fences_send
 
     try:
         await until(first.owns_writer_lock)
+        assert second.health_snapshot()["ready"] is False
+        assert second.health_snapshot()["owns_writer_lock"] is False
         with pytest.raises(KiteWriteNotSent) as exc:
             await second.execute("place_order", "missing", lambda: sends.append("unauthorized"))
         assert (exc.value.status_code, exc.value.detail) == (503, "KITE_WRITER_NOT_OWNED")
@@ -108,6 +110,46 @@ async def test_non_owner_refuses_then_takes_over_and_lost_connection_fences_send
         release.set()
         await first.stop()
         await second.stop()
+
+
+@pytest.mark.asyncio
+async def test_health_snapshot_separates_queued_and_in_flight_without_exposing_requests():
+    db, clock = Database(), Clock()
+    writer = make_writer(db, clock)
+    release = asyncio.Event()
+    db.probe = release.wait
+    requests = []
+    try:
+        await until(writer.owns_writer_lock)
+        # Hold the first request at its final ownership check before handoff.
+        requests.append(asyncio.create_task(writer.execute("place_order", "first", clock)))
+        await until(lambda: bool(db.reservations))
+        for priority in ("normal", "normal", "reduction"):
+            requests.append(asyncio.create_task(writer.execute(
+                "place_order", "private-id", clock, priority=priority, meta={"symbol": "private"},
+            )))
+        await asyncio.sleep(0)
+        assert writer.health_snapshot() == {
+            "scope": "process",
+            "owns_writer_lock": True,
+            "ready": True,
+            "queued": {"reduction": 1, "normal": 2},
+            "in_flight": 1,
+        }
+        release.set()
+        await asyncio.gather(*requests)
+        await writer.quiesce()
+        assert writer.health_snapshot() == {
+            "scope": "process",
+            "owns_writer_lock": True,
+            "ready": False,
+            "queued": {"reduction": 0, "normal": 0},
+            "in_flight": 0,
+        }
+    finally:
+        release.set()
+        await writer.stop()
+        await asyncio.gather(*requests, return_exceptions=True)
 
 
 @pytest.mark.asyncio

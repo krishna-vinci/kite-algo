@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from math import isfinite
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
@@ -18,6 +19,17 @@ TokenResolver = Callable[[str, str], Awaitable[int | None]]
 #: ``(underlying, expiry_key) -> OptionsMarketService.get_greeks()``'s payload,
 #: or ``None`` when no live chain session covers it.
 GreeksLoader = Callable[[str, str], Awaitable[dict[str, Any] | None]]
+
+
+@dataclass(frozen=True, eq=False)
+class CachedTickLoader:
+    """Local stream with a batched fallback for missing or unusable observations."""
+
+    local: dict[int, dict[str, Any]]
+    fallback: Callable[[list[int]], Awaitable[dict[int, Any]]]
+
+    async def __call__(self, token: int) -> dict[str, Any] | None:
+        return self.local.get(token)
 
 
 async def derive_live_option_protection_metrics(
@@ -44,17 +56,40 @@ async def derive_live_option_protection_metrics(
         index_token = await index_token_resolver(_underlying(run), "NSE")
     except Exception:
         index_token = None
-    index_ltp = await _fresh_tick_price(index_token, index_tick_loader, now, max_age_seconds)
-    if index_ltp is None:
-        errors["index_ltp"] = "underlying index LTP is missing or older than 10 seconds"
-
-    marks: dict[str, float] = {}
+    tokens = [index_token]
     for index, position in enumerate(positions):
         try:
             token = await _position_token(position, index, option_token_resolver)
         except Exception:
             token = None
-        ltp = await _fresh_tick_price(token, option_tick_loader, now, max_age_seconds)
+        tokens.append(token)
+
+    loaders = [index_tick_loader] + [option_tick_loader] * len(positions)
+    prices = [
+        await _fresh_tick_price(token, loader, now, max_age_seconds)
+        for token, loader in zip(tokens, loaders)
+    ]
+    # The worker shares a loader across the index and legs. Batch only misses
+    # from that loader, leaving independently injected feeds separate.
+    missing: dict[CachedTickLoader, set[int]] = defaultdict(set)
+    for token, loader, price in zip(tokens, loaders, prices):
+        if token is not None and price is None and isinstance(loader, CachedTickLoader):
+            missing[loader].add(token)
+    for loader, unresolved in missing.items():
+        try:
+            fallback = await loader.fallback(sorted(unresolved))
+        except Exception:
+            continue
+        for i, token in enumerate(tokens):
+            if loaders[i] is loader and token in unresolved:
+                prices[i] = _validated_price(token, fallback.get(token), now, max_age_seconds)
+
+    index_ltp = prices[0]
+    if index_ltp is None:
+        errors["index_ltp"] = "underlying index LTP is missing or older than 10 seconds"
+
+    marks: dict[str, float] = {}
+    for index, (position, ltp) in enumerate(zip(positions, prices[1:])):
         if ltp is None:
             symbol = position.get("symbol") or f"leg_{index + 1}"
             errors[f"option_ltp:{symbol}"] = "option LTP is missing or older than 10 seconds"
@@ -171,11 +206,15 @@ async def _fresh_tick_price(
         tick = await tick_loader(int(token))
     except Exception:
         return None
-    if not isinstance(tick, dict):
+    return _validated_price(token, tick, now, max_age_seconds)
+
+
+def _validated_price(token: int, tick: Any, now: datetime, max_age_seconds: float) -> float | None:
+    if not isinstance(tick, dict) or tick.get("instrument_token", token) != token:
         return None
     try:
         price = float(tick.get("last_price"))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if price <= 0 or not isfinite(price):
         return None

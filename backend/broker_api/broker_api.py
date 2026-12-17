@@ -31,6 +31,7 @@ from sqlalchemy.orm import Session
 from backend.app.auth import require_app_user
 from backend.app.database import SessionLocal, database, engine
 
+from backend.broker_api.core.market_runtime_auth import market_runtime_auth
 from backend.broker_api.session.kite_auth import login_headless
 from backend.broker_api.session.kite_session import (
     KiteSession,
@@ -209,8 +210,8 @@ def _sync_instruments(refresh_from_broker: bool, backfill_only_nulls: bool) -> D
     # Keep the job locked through the generation acknowledgement.
     go_reload: Dict[str, Any]
     try:
-        runtime_url = os.getenv("MARKET_RUNTIME_HTTP_URL", "http://market-runtime:8780")
-        with httpx.Client(timeout=30) as client:
+        runtime_url = os.getenv("MARKET_RUNTIME_HTTP_URL", "http://market-runtime:8780").rstrip("/")
+        with httpx.Client(timeout=30, auth=market_runtime_auth(runtime_url), follow_redirects=False) as client:
             resp = client.post(f"{runtime_url}/internal/market-runtime/instruments/refresh")
         if resp.status_code == 200:
             payload = resp.json() if resp.content else {}

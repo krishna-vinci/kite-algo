@@ -723,6 +723,27 @@ class ProposalStoreTests(ProposalTestCase):
                 ).fetchall()
             ]
 
+    def test_restart_after_commit_before_response_replays_frozen_decision(self):
+        from tests.strategies.faults import Faults, ProcessStopped
+
+        faults = Faults("after_commit")
+        event.listen(self.factory, "after_commit", lambda _: faults.checkpoint("after_commit"), once=True)
+        with self.assertRaisesRegex(ProcessStopped, "after_commit"):
+            self._store().submit(self._submission())
+
+        with self.factory() as session:
+            original = session.execute(text(
+                "SELECT proposal_id, plan_id, plan_hash FROM strategy_plans"
+            )).one()
+        # A new generation appears before the worker learns the outcome.
+        self.seed_generation(G3, "published", T3)
+        replay = self._store().submit(self._submission())
+        self.assertTrue(replay["idempotent"])
+        self.assertEqual((replay["proposal_id"], replay["plan"]["plan_id"], replay["plan"]["plan_hash"]),
+                         tuple(original))
+        self.assertEqual(replay["plan"]["pinned_catalog_generation"], G2)
+        self.assertEqual([event for event, _ in self._journal()], ["received", "plan_created", "idempotent_retry"])
+
     def test_exact_retry_is_idempotent(self):
         store = self._store()
         first = store.submit(self._submission())

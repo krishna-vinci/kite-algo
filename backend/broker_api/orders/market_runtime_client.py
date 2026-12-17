@@ -10,6 +10,7 @@ import httpx
 from redis.exceptions import ConnectionError as RedisConnectionError
 
 from backend.broker_api.orders.order_runtime import order_event_runtime
+from backend.broker_api.core.market_runtime_auth import market_runtime_auth
 from backend.broker_api.core.redis_events import get_redis, publish_event
 from backend.broker_api.core.timestamps import parse_kite_timestamp
 from backend.app.monitor import heartbeat
@@ -71,6 +72,8 @@ class MarketRuntimeClient:
         self.timeout_seconds = timeout_seconds
         self._client = httpx.AsyncClient(
             base_url=self.base_url,
+            auth=market_runtime_auth(self.base_url),
+            follow_redirects=False,
             timeout=httpx.Timeout(self.timeout_seconds),
         )
 
