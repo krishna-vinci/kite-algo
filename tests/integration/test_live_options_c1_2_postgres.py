@@ -3003,3 +3003,89 @@ async def test_interrupted_iron_condor_recovery_closes_both_hedges_once(
                 ]
     finally:
         await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_three_unit_scale_out_binds_declared_floor_only_after_confirmed_generation(pg, live_env, monkeypatch):
+    """Fake live boundary. Each declared target closes its short before releasing the hedge."""
+    from backend.strategies.live_ingestion import LiveOutcomeConsumer
+
+    _fresh_options_manager(monkeypatch)
+    clock = _clock()
+    factory = pg["factory"]
+    account = live_env["account_scope"]
+
+    class Broker:
+        calls = []
+
+        async def handle(self, intent, *, context=None):
+            response = {"result": {"order_id": f"O-SCALE-{len(self.calls) + 1}"}}
+            self.calls.append((intent, response))
+            return response
+
+    broker = Broker()
+    client, executor, attempt, entry = await _prepare_and_enter_option(
+        pg, live_env, broker, clock, broker_calls=broker.calls, entry_units=3,
+    )
+    consumer = LiveOutcomeConsumer(session_factory=factory, clock=clock, sequence_releaser=executor.release_sequence)
+
+    async def confirm(index, symbol, token, side):
+        intent, response = broker.calls[index - 1]
+        order = intent.payload["order"]
+        assert (order["tradingsymbol"], order["transaction_type"], order["quantity"]) == (symbol, side, LOT)
+        first = LOT // 2 if index == 3 else 0
+        if first:
+            _ingest_fill(factory, account_id=account, run_id=attempt["run_id"],
+                         order_id=response["result"]["order_id"], trade_id="TR-SCALE-PART",
+                         quantity=first, side=side, symbol=symbol, token=token, terminal=False)
+            assert (await consumer.poll_once())["partial"] == 1
+            partial = _option_run(factory, entry["plan_id"])
+            assert partial["status"] == "adjusting" and partial["trades"][-1]["quantity"] == first
+            assert len(broker.calls) == index
+            assert _owner_row(factory, run_id)["policy_version"] == prior
+        _ingest_fill(factory, account_id=account, run_id=attempt["run_id"],
+                     order_id=response["result"]["order_id"], trade_id=f"TR-SCALE-{index}",
+                     quantity=LOT - first, side=side, symbol=symbol, token=token)
+        await consumer.poll_once()
+
+    try:
+        run_id = _option_run(factory, entry["plan_id"])["id"]
+        for generation, residual in enumerate((2, 1, 0), start=1):
+            prior = _owner_row(factory, run_id)["policy_version"]
+            if residual:
+                body = _adjust_payload(option_run_id=run_id, based_on_generation=generation, structure_units=residual)
+                from examples.hosted_platform.options_scale_out import scale_out_policy
+
+                policy = scale_out_policy(
+                    guard={"key": "index_guard", "metric": "index_ltp", "operator": "gte",
+                           "role": "emergency_guard", "threshold": 27500},
+                    remaining_units=residual, gross_floor_inr=500, cost_allowance_inr=25,
+                )
+                body["payload"]["protection_policy"] = policy
+            else:
+                body = _option_payload(phase="exit", option_run_id=run_id)
+            proposed = await _submit_proposal(client, attempt, body, account_scope=account)
+            assert proposed.status_code < 400, proposed.text
+            plan_id = proposed.json()["plan"]["plan_id"]
+            result, _ = await _execute(client, attempt["strategy_id"], plan_id)
+            assert result.status_code < 400, result.text
+            index = generation * 2 + 1
+            assert len(broker.calls) == index
+            assert _owner_row(factory, run_id)["policy_version"] == prior
+            await confirm(index, OPT_SHORT, OPT_SHORT_TOKEN, "BUY")
+            assert len(broker.calls) == index + 1
+            assert _owner_row(factory, run_id)["policy_version"] == prior
+            await confirm(index + 1, OPT_HEDGE, OPT_HEDGE_TOKEN, "SELL")
+            await consumer.poll_once()
+            assert len(broker.calls) == index + 1
+            run = _option_run(factory, entry["plan_id"])
+            if residual:
+                assert run["status"] == "entered"
+                assert run["metadata"]["structure_generation"] == generation + 1
+                assert [leg["quantity"] for leg in run["legs"]] == [LOT * residual] * 2
+                assert _owner_row(factory, run_id)["policy"]["protection_policy"] == policy
+                assert run["metadata"]["structure_generation_history"][-1]["adjust_plan_id"] == plan_id
+            else:
+                assert run["status"] == "exited"
+    finally:
+        await client.aclose()

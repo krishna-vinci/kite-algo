@@ -29,6 +29,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -40,6 +41,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from backend.strategies.attribution_models import (
     StrategyPlan,
     StrategyProposalJournal,
+    StrategyRunBinding,
 )
 from backend.strategies.compiler import (
     PinnedCatalogRead,
@@ -526,6 +528,42 @@ class ProposalStore:
             "idempotent": True,
         }
 
+    @staticmethod
+    def _reserve_investment_period(session, submission, compiled):
+        """An optional original month survives a holiday shift or a new job."""
+        period = submission.payload["investment_period"]
+        legs = compiled.resolved.get("legs") or []
+        if (
+            not isinstance(period, str) or not re.fullmatch(r"[1-9][0-9]{3}-(0[1-9]|1[0-2])", period)
+            or submission.target_kind not in ("single_instrument", "target_weights")
+            or not legs or any(leg.get("product") != "CNC" for leg in legs)
+        ):
+            return ValidationRefusal("PAYLOAD_INVALID", {"field": "investment_period"})
+        environment = session.execute(select(StrategyRunBinding.execution_environment).where(
+            StrategyRunBinding.strategy_run_id == submission.strategy_run_id,
+            StrategyRunBinding.strategy_id == submission.strategy_id,
+            StrategyRunBinding.account_id == submission.account_id,
+        )).scalar_one_or_none()
+        if environment not in ("paper", "live", "dry_run"):
+            return ValidationRefusal("INVESTMENT_BINDING_UNAVAILABLE")
+        if session.get_bind().dialect.name == "postgresql":
+            session.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {
+                "key": f"investment:{submission.account_id}:{submission.strategy_id}:{environment}:{period}",
+            })
+        previous = session.execute(select(StrategyPlan.plan_id).where(
+            StrategyPlan.strategy_id == submission.strategy_id,
+            StrategyPlan.account_id == submission.account_id,
+            StrategyPlan.proposal_status == "validated",
+            StrategyPlan.resolved_plan["investment_period"].as_string() == period,
+            StrategyPlan.resolved_plan["investment_environment"].as_string() == environment,
+        ).limit(1)).scalar_one_or_none()
+        if previous:
+            return ValidationRefusal("INVESTMENT_PERIOD_ALREADY_PLANNED", {"investment_period": period})
+        compiled.resolved["investment_period"] = period
+        compiled.resolved["investment_environment"] = environment
+        compiled.logical["investment_period"] = period
+        return None
+
     def _write(
         self,
         submission: ProposalSubmission,
@@ -562,6 +600,8 @@ class ProposalStore:
                         if case and run_strategy(session, submission.account_id, submission.strategy_run_id) == submission.strategy_id:
                             refusal = ValidationRefusal(REASON, {"tradingsymbol": symbol, "case_id": str(case)})
                             break
+            if refusal is None and "investment_period" in submission.payload:
+                refusal = self._reserve_investment_period(session, submission, compiled)
             status = "refused" if refusal is not None else "validated"
             # One record carries the decision and, when it validated, its frozen
             # plan: both land in ONE insert, so a plan can never exist without

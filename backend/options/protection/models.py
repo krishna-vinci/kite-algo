@@ -29,6 +29,7 @@ SUPPORTED_PROTECTION_METRIC_KEYS = {
     "max_profit_captured_pct",
     "nse_minutes",
     "strategy_mtm",
+    "residual_mtm",
     "open_quantity",
     "net_delta",
     "net_vega",
@@ -74,6 +75,7 @@ class OptionProtectionMetricSnapshotModel(BaseModel):
     premium_change_pct: float | None = None
     max_profit_captured_pct: float | None = None
     strategy_mtm: float | None = None
+    residual_mtm: float | None = None
     open_quantity: float | int | None = None
     net_delta: float | None = None
     net_vega: float | None = None

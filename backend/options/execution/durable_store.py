@@ -789,7 +789,7 @@ class DurableOptionRunStore:
                     **trade, "quantity": quantity, **({"price": price} if price is not None else {}),
                 })
                 snapshot = run.metadata.get("protection_metrics") or {}
-                for key in ("combined_premium", "combined_premium_change_pct", "strategy_mtm",
+                for key in ("combined_premium", "combined_premium_change_pct", "strategy_mtm", "residual_mtm",
                             "premium_change_pct", "max_profit_captured_pct"):
                     snapshot.pop(key, None)
                 self._update_run_in_session(session, run)

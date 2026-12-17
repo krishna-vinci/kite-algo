@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from backend.broker_api.instruments.instruments_repository import options_exchange_for_symbol
 
+from collections import Counter
 from typing import Any, Dict, Iterable, List
 
 
@@ -77,18 +78,21 @@ def build_structure_exit_orders(
     for leg in legs or []:
         payload = dict(leg)
         side = str(payload.get("side") or payload.get("transaction_type") or "").upper()
-        if side == "SELL":
+        if side == "SELL" and _position_quantity(payload):
             shorts.append(payload)
         elif side == "BUY":
             longs.append(payload)
 
     ordered: List[Dict[str, Any]] = []
     short_plan: List[Dict[str, Any]] = []
+    symbols = Counter(str(leg.get("tradingsymbol") or "") for leg in shorts)
     for payload in shorts:
-        quantity = abs(int(payload.get("quantity") or payload.get("net_quantity") or 0))
-        if quantity == 0:
-            continue
-        closed = proven.get(_leg_key(payload), 0)
+        quantity = abs(_position_quantity(payload))
+        symbol = str(payload.get("tradingsymbol") or "")
+        leg_id = str(payload.get("leg_id") or payload.get("structure_leg_id") or "")
+        closed = proven.get(leg_id, 0) if leg_id in proven else (
+            proven.get(symbol, 0) if symbol and symbols[symbol] == 1 else 0
+        )
         remaining = max(quantity - closed, 0)
         short_plan.append(
             {
@@ -148,16 +152,6 @@ def build_structure_exit_orders(
     }
 
 
-def _leg_key(payload: Dict[str, Any]) -> str:
-    """The identity proven closure is reported against.
-
-    The tradingsymbol first, because that is what a caller reads off a position when
-    it asks whether the short is gone; the internal structure leg id is a fallback
-    for legs that carry no symbol.
-    """
-    return str(payload.get("tradingsymbol") or payload.get("structure_leg_id") or "")
-
-
 def _close_order(
     payload: Dict[str, Any],
     quantity: int,
@@ -195,25 +189,24 @@ def _close_order(
 def _covered_short_quantity(
     hedge: Dict[str, Any], shorts: List[Dict[str, Any]], short_plan: List[Dict[str, Any]]
 ) -> int:
-    """How much short this hedge is proven to be able to cover.
+    """Release the same fraction of each hedge as its least-reduced matching short.
 
-    A hedge that names the leg it protects answers for that leg alone; one that does
-    not is matched by underlying and expiry, because a hedge for a different expiry
-    covers nothing here whatever its symbol looks like.
+    A sum would reuse the closure of one leg to fund unrelated releases. For
+    multiple matching legs the least confirmed fraction preserves every ratio.
     """
-    targeted = str(hedge.get("hedge_for") or hedge.get("structure_leg_id") or "")
-    if targeted:
-        for row in short_plan:
-            if str(row.get("tradingsymbol")) == targeted:
-                return int(row["proven_closed_quantity"])
-        return 0
-    underlying = str(hedge.get("underlying") or "")
-    expiry = str(hedge.get("expiry") or "")
-    covered = 0
+    targeted = str(hedge.get("hedge_for") or "")
+    quantity = abs(_position_quantity(hedge))
+    limits = []
     for short, row in zip(shorts, short_plan):
-        if underlying and str(short.get("underlying") or "") != underlying:
+        if targeted and targeted not in {
+            str(short.get(key) or "") for key in ("leg_id", "structure_leg_id", "tradingsymbol")
+        }:
             continue
-        if expiry and str(short.get("expiry") or "") != expiry:
+        if any(str(hedge.get(key) or "") != str(short.get(key) or "")
+               for key in ("underlying", "expiry", "exchange", "product", "option_type")):
             continue
-        covered += int(row["proven_closed_quantity"])
-    return covered
+        limits.append(quantity * row["proven_closed_quantity"] // row["short_quantity"])
+    if not limits or (targeted and len(limits) != 1):
+        return 0
+    lot = int(hedge.get("lot_size") or 1)
+    return min(limits) // lot * lot if lot > 0 else 0

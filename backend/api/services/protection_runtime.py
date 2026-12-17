@@ -863,6 +863,10 @@ class WorkerProtectionRuntime:
             now=now,
         )
         rule_metrics = {rule["metric"] for rule in protection["rules"]}
+        if "residual_mtm" in rule_metrics and "residual_mtm" not in metrics:
+            metric_errors["residual_mtm"] = metric_errors.get("strategy_mtm") or (
+                "remaining P&L requires a confirmed proportional scale-out and priced entry fills"
+            )
         if "max_profit_captured_pct" in rule_metrics and "max_profit_captured_pct" not in metrics:
             metric_errors.setdefault(
                 "max_profit_captured_pct",

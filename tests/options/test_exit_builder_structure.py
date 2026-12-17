@@ -93,6 +93,23 @@ class ProofTests(unittest.TestCase):
         self.assertEqual(detail["withheld_hedges"][0]["quantity"], 45)
         self.assertGreater(detail["naked_short_quantity"], 0)
 
+    def test_same_expiry_hedges_follow_the_least_confirmed_matching_fraction_in_whole_lots(self):
+        legs = [short("S1", -225, option_type="CE"), short("S2", -450, option_type="CE"),
+                short("P", -225, option_type="PE"),
+                long_leg("H1", 225, option_type="CE", lot_size=75), long_leg("H2", 450, option_type="CE", lot_size=75),
+                long_leg("HP", 225, option_type="PE", lot_size=75)]
+        orders, _ = build_structure_exit_orders(legs, closed_short_quantities={"S1": 150, "S2": 160})
+        released = {o["tradingsymbol"]: o["quantity"] for o in orders if o["transaction_type"] == "SELL"}
+        self.assertEqual(released, {"H1": 75, "H2": 150})
+
+    def test_one_symbol_cannot_prove_two_different_leg_closures(self):
+        legs = [short("S", -75, leg_id="a"), short("S", -75, leg_id="b"), long_leg("H", 75, hedge_for="b")]
+        for proof in ({"S": 75}, {"a": 75}):
+            orders, _ = build_structure_exit_orders(legs, closed_short_quantities=proof)
+            self.assertNotIn("H", [order["tradingsymbol"] for order in orders])
+        orders, _ = build_structure_exit_orders(legs, closed_short_quantities={"b": 75})
+        self.assertIn("H", [order["tradingsymbol"] for order in orders])
+
     def test_a_proven_flat_short_is_not_re_closed(self):
         legs = [short("SHORT", -75), long_leg("HEDGE", 75)]
         orders, _ = build_structure_exit_orders(legs, closed_short_quantities={"SHORT": 75})

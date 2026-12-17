@@ -668,6 +668,8 @@ class PaperPlanExecutor:
                     {
                         "tradingsymbol": str(step[1].get("tradingsymbol") or ""),
                         "side": "SELL",
+                        "option_type": step[1].get("option_type"),
+                        "expiry": step[1].get("expiry"),
                         "quantity": int(
                             step[1].get("quantity")
                             or abs(int(step[1].get("signed_quantity") or 0))
@@ -683,7 +685,9 @@ class PaperPlanExecutor:
                         {
                             "tradingsymbol": str(step[1].get("tradingsymbol") or ""),
                             "side": "SELL",
-                            "quantity": abs(int(step[1].get("_current_quantity") or 0)),
+                            "quantity": int(step[1].get("_current_quantity") or 0),
+                            "option_type": step[1].get("option_type"),
+                            "expiry": step[1].get("expiry"),
                         }
                         for step in exit_steps
                         if int(step[1].get("_current_quantity") or 0) < 0
@@ -692,7 +696,9 @@ class PaperPlanExecutor:
                         {
                             "tradingsymbol": str(step[1].get("tradingsymbol") or ""),
                             "side": "BUY",
-                            "quantity": abs(int(step[1].get("_current_quantity") or 0)),
+                            "quantity": int(step[1].get("_current_quantity") or 0),
+                            "option_type": step[1].get("option_type"),
+                            "expiry": step[1].get("expiry"),
                         }
                         for step in exit_steps
                         if int(step[1].get("_current_quantity") or 0) > 0
@@ -701,8 +707,8 @@ class PaperPlanExecutor:
                     closed_short_quantities=dict(closed_short_quantities),
                 )
                 released = any(
-                    str(order.get("tradingsymbol") or "")
-                    == str(leg.get("tradingsymbol") or "")
+                    order.get("tradingsymbol") == leg.get("tradingsymbol")
+                    and order["transaction_type"] == "SELL" and order["quantity"] >= abs(quantity)
                     for order in ordered
                 )
                 if not released:

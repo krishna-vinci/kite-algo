@@ -870,6 +870,18 @@ class ExposureTests(AdmissionTestCase):
             margin_evidence=margin_evidence,
         )
 
+    def test_turnover_counts_both_sides_before_a_staged_rebalance(self):
+        plan = self._live_staged_plan()
+        plan["resolved_plan"]["max_turnover_inr"] = 19999
+        verdict = self.service.evaluate(plan, now=NOW, margin_evidence=self.margin(usable=0))
+        self.assertEqual(verdict.refusal_reason, "PORTFOLIO_TURNOVER_LIMIT")
+        self.assertEqual(verdict.detail["turnover_inr"], 20000)
+        plan["resolved_plan"]["max_turnover_inr"] = 20000
+        self.assertTrue(self.service.evaluate(plan, now=NOW, margin_evidence=self.margin(usable=0)).admitted)
+        plan["resolved_plan"]["legs"][0].pop("reference_price")
+        verdict = self.service.evaluate(plan, now=NOW, margin_evidence=self.margin(usable=0))
+        self.assertEqual(verdict.refusal_reason, "REFERENCE_PRICE_UNAVAILABLE")
+
     def test_a_live_zero_free_cash_rebalance_is_admitted_staged(self):
         """The zero-free-cash live sell-A/buy-B is ADMITTED, staged (C1.1 §1).
 

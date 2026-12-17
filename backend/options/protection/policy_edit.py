@@ -65,7 +65,7 @@ def rule_view(rule, metrics, trails=None, generation=1):
         return None
     rule_id = rule.get("key") or metric
     field = _field(rule)
-    unit = {"index_ltp": "index", "nse_minutes": "time", "strategy_mtm": "inr",
+    unit = {"index_ltp": "index", "nse_minutes": "time", "strategy_mtm": "inr", "residual_mtm": "inr",
             "combined_premium": "points", "premium_change_pct": "pct",
             "combined_premium_change_pct": "pct", "max_profit_captured_pct": "pct",
             "pnl_inr": "inr", "pnl_pct": "pct", "ltp": "points"}.get(metric, metric)

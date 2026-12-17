@@ -987,11 +987,13 @@ def build_option_steps(ctx: LaneContext) -> List[StepSpec]:
                         ),
                         "structure_id": str(leg.get("structure_id") or ""),
                         "structure_digest": str(leg.get("structure_digest") or ""),
-                        "expiry": str(leg.get("expiry") or ""),
+                        "underlying": str(resolved.get("underlying") or ""),
+                        "expiry": str(leg.get("expiry") or resolved.get("expiry") or ""),
                         "expiry_policy": str(leg.get("expiry_policy") or ""),
                         "step_class": step_class,
                         **(
-                            {"desired_protection": dict(desired_protection)}
+                            {"desired_protection": dict(desired_protection),
+                             "based_on_generation": (resolved.get("option_run") or {}).get("based_on_generation")}
                             if phase == "adjust"
                             else {}
                         ),

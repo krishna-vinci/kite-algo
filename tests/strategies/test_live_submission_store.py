@@ -346,6 +346,44 @@ class OptionStepGraphTests(unittest.TestCase):
         # The hedge waits for the short it defends, never for itself.
         self.assertEqual(specs[1].depends_on, (1,))
 
+    def test_resize_requires_exact_prerequisite_fills_and_bounded_hedge_quantity(self):
+        from dataclasses import replace
+
+        from backend.strategies.live_sequence import build_option_steps
+        from backend.strategies.live_service import LivePlanExecutor
+
+        executor = LivePlanExecutor.__new__(LivePlanExecutor)
+        short = self._leg("SHORT", side="BUY", delta=75, target=-150, current=-225, token=1, instrument_id="short")
+        hedge = self._leg("HEDGE", side="SELL", delta=-150, target=300, current=450, token=2, instrument_id="hedge")
+        target = {"phase": "adjust", "option_run_id": "run-opt"}
+        buy, sell = build_option_steps(self._ctx("scale", target, [(1, short, 75, "BUY"), (2, hedge, -150, "SELL")]))
+
+        def released(spec, filled, outcome="filled"):
+            legs = {"1": {"filled_quantity": filled, "ordered_quantity": 75, "outcome": outcome}}
+            parent = {"step_spec": [buy, spec], "detail": {"legs": legs}}
+            return executor._hedge_release_withheld_rule(spec=spec, parent=parent)[0]
+
+        self.assertTrue(released(sell, 75))
+        self.assertFalse(released(sell, 74))
+        self.assertFalse(released(sell, 75, "partially_filled"))
+        self.assertFalse(released(replace(sell, quantity=151, target_quantity=299), 75))
+        self.assertFalse(released(replace(sell, domain="PE"), 75))
+        self.assertFalse(released(replace(sell, detail=buy.detail), 75))
+
+    def test_increasing_short_cannot_pool_asymmetric_hedge_fills(self):
+        from backend.strategies.live_sequence import build_option_steps
+        from backend.strategies.live_service import LivePlanExecutor
+
+        executor = LivePlanExecutor.__new__(LivePlanExecutor)
+        steps = [(i, self._leg(str(i), side=side, delta=q, target=q, current=0, token=i, instrument_id=str(i)), q, side)
+                 for i, side, q in [(1, "BUY", 75), (2, "BUY", 75), (3, "SELL", -150)]]
+        specs = build_option_steps(self._ctx("enter", {"phase": "entry", "option_run_id": "opt"}, steps))
+        for qty, allowed in [((75, 75), True), ((50, 100), False)]:
+            legs = {str(i): {"outcome": "filled", "filled_quantity": q, "ordered_quantity": 75}
+                    for i, q in enumerate(qty, start=1)}
+            parent = {"step_spec": specs, "detail": {"legs": legs}}
+            self.assertEqual(executor._hedge_fill_release_rule(spec=specs[-1], parent=parent)[0], allowed)
+
     def test_a_roll_binds_every_old_leg_to_every_acquisition(self):
         from backend.strategies.live_sequence import (
             RULE_HEDGE_FILL_GATE,

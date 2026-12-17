@@ -271,7 +271,10 @@ class LiveLaneLedger:
         if parent.get("lane") != "option_structure":
             return
         spec = self._spec_for(parent, step_no)
-        if spec is None or _as_dict((spec.detail or {}).get("option")).get("phase") != "exit":
+        if spec is None:
+            return
+        phase = _as_dict((spec.detail or {}).get("option")).get("phase")
+        if phase != "exit" and not (phase == "adjust" and not spec.increases_exposure):
             return
         quantity, price = self._option_fill_evidence(spec, fill_rows)
         if quantity == filled_total and quantity > 0:
@@ -340,6 +343,8 @@ class LiveLaneLedger:
         if status != "adjusting":
             return status
         expected_by_leg: Dict[str, int] = {}
+        metadata = dict(getattr(run, "metadata", None) or {})
+        generation = int(metadata.get("structure_generation") or 1)
         desired_specs = []
         for spec in parent.get("step_spec") or []:
             detail = dict(getattr(spec, "detail", {}) or {})
@@ -347,6 +352,9 @@ class LiveLaneLedger:
             if str(option.get("phase") or "") != "adjust":
                 continue
             leg_id = str(option.get("run_leg_id") or "")
+            if (not leg_id or leg_id in expected_by_leg or option.get("option_run_id") != run.strategy_run_id
+                    or option.get("based_on_generation", generation) != generation):
+                return status
             target = int(detail.get("sizing", {}).get("target") or 0)
             expected_by_leg[leg_id] = target
             desired_specs.append(spec)
@@ -365,15 +373,16 @@ class LiveLaneLedger:
         if any(open_by_leg.get(leg_id, 0) != target for leg_id, target in expected_by_leg.items()):
             return status
 
+        if any(net and leg_id not in expected_by_leg for leg_id, net in open_by_leg.items()):
+            return status
         old_legs = [dict(leg) for leg in getattr(run, "legs", []) or []]
-        metadata = dict(getattr(run, "metadata", None) or {})
-        generation = int(metadata.get("structure_generation") or 1)
         history = list(metadata.get("structure_generation_history") or [])
         history.append(
             {
                 "generation": generation,
-                "structure_digest": metadata.get("structure_digest") or "",
+                "structure_digest": metadata.get("structure_digest") or (run.protection or {}).get("structure_digest"),
                 "legs": old_legs,
+                "adjust_plan_id": parent.get("plan_id"),
             }
         )
         metadata["structure_generation"] = generation + 1
@@ -430,6 +439,8 @@ class LiveLaneLedger:
         )
         if protection is not None:
             run.protection = protection
+            if protection.get("structure_digest"):
+                metadata["structure_digest"] = protection["structure_digest"]
         from backend.options.execution.lifecycle import mark_adjusted
         from backend.options.execution.plan_binding import read_option_protection_owner
         from backend.options.protection.ownership import (

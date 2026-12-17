@@ -2021,12 +2021,13 @@ def _native_writer_executor(pg, fixture, monkeypatch, kite):
 @pytest.mark.parametrize(
     ("current", "target", "holdings", "day_quantity", "owned_at_handoff", "sent"),
     [
-        (2, 1, 11, 0, None, True),
-        (2, 1, 11, 0, 1, False),
-        (1, 0, 11, 0, None, True),
+        (2, 1, 2, 0, None, True),
+        (2, 1, 2, 0, 1, False),
+        (1, 0, 1, 0, None, True),
+        (1, 0, 11, 0, None, False),  # Unreconciled manual inventory.
         (1, 0, 0, 0, None, False),
-        (1, 0, 0, 1, None, True),
-        (1, 0, None, 1, None, True),
+        (1, 0, 0, 1, None, False),
+        (1, 0, None, 1, None, False),
         (1, 0, None, 0, None, False),
     ],
 )
@@ -2041,6 +2042,10 @@ async def test_cnc_sell_checks_kite_at_handoff(
     from backend.strategies.admission import AdmissionService
     from backend.strategies.plan_pipeline import PlanExecutionPipeline
 
+    from backend.strategies import delivery
+
+    alert = Mock()
+    monkeypatch.setattr(delivery, "alert_owner_nowait", alert)
     factory = pg["factory"]
     fixture = _LiveFixture(factory, target=target, with_reservation=False)
     fixture.publish_projection(net_quantity=current)
@@ -2070,7 +2075,11 @@ async def test_cnc_sell_checks_kite_at_handoff(
     identity = dict(exchange="NSE", tradingsymbol="RELIANCE", instrument_token=738561)
     read_holdings = Mock(
         side_effect=OSError("unavailable") if holdings is None else None,
-        return_value=[dict(identity, quantity=holdings)],
+        return_value=[dict(
+            identity, quantity=holdings, t1_quantity=0, opening_quantity=holdings,
+            used_quantity=0, collateral_quantity=0, authorised_quantity=holdings,
+            authorised_date=fixture.now.astimezone(delivery.IST).date().isoformat(),
+        )],
     )
     def read_at_kite():
         rows = read_holdings()
@@ -2086,7 +2095,7 @@ async def test_cnc_sell_checks_kite_at_handoff(
     place = Mock(return_value="DELIVERY-SELL")
     kite = SimpleNamespace(
         access_token="fake",
-        holdings=read_at_kite,
+        holdings=read_at_kite, orders=lambda: [], get_gtts=lambda: [],
         positions=lambda: {"net": [dict(identity, product="CNC", quantity=day_quantity,
                                         day_buy_quantity=day_quantity, day_sell_quantity=0)]} if day_quantity else {"net": []},
         _post=lambda _route, *, url_args, params: place(**params),
@@ -2112,12 +2121,8 @@ async def test_cnc_sell_checks_kite_at_handoff(
     else:
         place.assert_not_called()
         assert claim == "not_sent"
-        if owned_at_handoff is not None:
-            reason = "The strategy no longer owns enough units for this sell"
-        elif holdings is None:
-            reason = "Kite holdings could not be read"
-        else:
-            reason = "The strategy's units are no longer in the Kite account"
+        alert.assert_called_once()
+        reason = delivery.UNKNOWN if holdings is None else delivery.INVENTORY_CONFLICT
         assert result["steps"][0]["detail"]["message"] == reason
 
 
@@ -2288,3 +2293,51 @@ async def test_cnc_market_buy_uses_fresh_money_at_handoff(
         place.assert_not_called()
         assert claim == "not_sent"
         assert result["steps"][0]["detail"]["message"] == "The price moved above the strategy's money"
+
+
+def test_cnc_buy_rechecks_remaining_target_and_buffer_before_reading_cash(pg):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from backend.broker_api.orders.writer import OrderNotSent
+    from backend.strategies.admission import AdmissionService
+
+    factory = pg["factory"]
+    fixture = _LiveFixture(factory, target=2, with_reservation=False)
+    fixture.publish_projection(net_quantity=1)
+    AdmissionService(factory).upsert_policy(
+        strategy_id=fixture.strategy_id, account_id=fixture.account_id, updated_by=OWNER,
+        allocation_inr=4000,
+    )
+    adapter = _executor(pg, fixture, live_enabled=True, broker=_FakeBroker()).adapter
+    plan = fixture.plan()
+    plan["plan_kind"] = "target_weights"
+    plan["resolved_plan"].update(capital_basis_inr=4000, cash_buffer_pct=0.2)
+    kite = SimpleNamespace(margins=Mock())
+    spec = SimpleNamespace(target_quantity=3, step_ref="test-step")
+    with pytest.raises(OrderNotSent, match="position changed"):
+        adapter._check_cnc_buy(kite, plan, fixture.leg, spec, 1, 1500)
+    spec.target_quantity = 2
+    with pytest.raises(OrderNotSent, match="price moved"):
+        adapter._check_cnc_buy(kite, plan, fixture.leg, spec, 1, 1700)
+    kite.margins.assert_not_called()
+
+
+def test_delivery_rejects_mixed_identity_even_if_account_total_matches(pg):
+    from sqlalchemy import text
+
+    from backend.broker_api.orders.writer import OrderNotSent
+    from backend.strategies.delivery import INVENTORY_CONFLICT, _attributed_inventory
+
+    factory = pg["factory"]
+    fixture = _LiveFixture(factory, with_reservation=False)
+    fixture.publish_projection(net_quantity=1)
+    with factory.begin() as db:
+        db.execute(text("""
+            UPDATE strategy_position_projection SET instrument_token=123
+            WHERE strategy_id=:strategy AND account_id=:account
+        """), {"strategy": fixture.strategy_id, "account": fixture.account_id})
+    with pytest.raises(OrderNotSent, match=INVENTORY_CONFLICT):
+        _attributed_inventory(
+            factory, fixture.account_id, fixture.strategy_id, "RELIANCE", 1, "NSE", 738561, fixture.instrument_id,
+        )

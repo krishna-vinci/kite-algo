@@ -806,3 +806,49 @@ def test_rest_requires_confirmed_exposure_and_verified_fill_prices(protection_fe
     feed.rest.reset_mock()
     assert "strategy_mtm" not in feed.evaluate()[0]
     feed.rest.assert_not_awaited()
+
+
+def test_residual_stop_uses_entry_vwap_and_keeps_realized_profit_separate():
+    from backend.options.protection.live_metrics import open_option_positions
+    from backend.options.protection.metrics import option_pnl_metrics
+    from examples.hosted_platform.options_scale_out import scale_out_policy
+
+    run = _option_run()
+    run.status = "entered"
+    for leg in run.legs:
+        leg.update(exchange="NFO", product="MIS", lot_size=75)
+    run.completed_legs = ["short_ce", "long_pe"]
+    previous = [dict(leg, quantity=150) for leg in run.legs]
+    run.metadata.update(structure_generation=2, structure_generation_history=[{"generation": 1, "legs": previous}])
+    run.trades = [
+        dict(leg_id="short_ce", transaction_type="SELL", quantity=75, price=90),
+        dict(leg_id="short_ce", transaction_type="SELL", quantity=75, price=110),
+        dict(leg_id="long_pe", transaction_type="BUY", quantity=150, price=60),
+        dict(leg_id="short_ce", transaction_type="BUY", quantity=75, price=80),
+        dict(leg_id="long_pe", transaction_type="SELL", quantity=75, price=55),
+    ]
+    policy = scale_out_policy(
+        guard={"key": "index_guard", "role": "emergency_guard", "metric": "index_ltp", "operator": "lte",
+               "threshold": 22000}, remaining_units=1, gross_floor_inr=1200, cost_allowance_inr=25,
+    )
+
+    def observed(short_mark):
+        return option_pnl_metrics(run, open_option_positions(run), {"short_ce": short_mark, "long_pe": 60})[0]
+
+    def matched(metrics):
+        return evaluate_option_protection_state(run=run, protection=policy, metric_snapshot=metrics)["matched_rule"]
+
+    metrics = observed(100)
+    assert metrics["residual_mtm"] == 0 and metrics["strategy_mtm"] == 1125
+    assert matched(metrics)["key"] == "remaining_at_entry"
+    assert matched(observed(99))["key"] == "run_floor"
+    assert not matched(observed(98))
+    run.status = "adjusting"
+    assert "residual_mtm" not in observed(100)
+    assert matched({**observed(100), "index_ltp": 21900})["key"] == "index_guard"
+    run.status = "entered"
+    previous[0]["instrument_token"] = 999
+    assert "residual_mtm" not in observed(100)
+    previous[0]["instrument_token"] = 101
+    del run.trades[0]["price"]
+    assert "residual_mtm" not in observed(100)

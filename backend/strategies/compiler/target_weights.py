@@ -17,6 +17,9 @@ Weight→share/capital quantity math is deliberately absent: sizing is admission
 
 from __future__ import annotations
 
+import math
+import re
+from datetime import date
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
 from sqlalchemy import text
@@ -134,6 +137,8 @@ def _normalize_weights(
             raise ValidationRefusal(
                 "PAYLOAD_INVALID", {"key": str(key), "reason": str(exc)}
             ) from exc
+        if isinstance(value, bool) or not math.isfinite(numeric):
+            raise ValidationRefusal("PAYLOAD_INVALID", {"field": "target_weights", "member": canonical})
         if canonical in normalized and normalized[canonical] != numeric:
             raise ValidationRefusal(
                 "TARGET_WEIGHTS_ALIAS_CONFLICT",
@@ -165,10 +170,40 @@ def _normalize_reference_prices(
         if canonical is None:
             unresolved.append(str(key))
             continue
-        normalized[canonical] = _as_optional_float(value)
+        price = _as_optional_float(value)
+        if value is not None and (isinstance(value, bool) or price is None or not math.isfinite(price) or price <= 0):
+            raise ValidationRefusal("PAYLOAD_INVALID", {"field": "reference_prices", "member": canonical})
+        if canonical in normalized and normalized[canonical] != price:
+            raise ValidationRefusal("PAYLOAD_INVALID", {"reason": "conflicting reference prices", "member": canonical})
+        normalized[canonical] = price
     if unresolved:
         raise ValidationRefusal("UNIVERSE_MEMBER_UNRESOLVED", {"outside_scope": unresolved})
     return normalized
+
+
+def _screen_snapshot(raw, members, aliases, weights):
+    """Freeze declared screen provenance. The publisher remains responsible for its data."""
+    try:
+        if not isinstance(raw, dict) or set(raw) != {"as_of", "source_sha256", "ranked", "exclusions"}:
+            raise ValueError
+        day = date.fromisoformat(raw["as_of"])
+        if not re.fullmatch("[0-9a-f]{64}", raw["source_sha256"]):
+            raise ValueError
+        if not isinstance(raw["ranked"], list) or not isinstance(raw["exclusions"], dict):
+            raise ValueError
+        ranked = [aliases[key.strip().upper()] for key in raw["ranked"]]
+        excluded = {aliases[key.strip().upper()]: reason for key, reason in raw["exclusions"].items()}
+        if (
+            len(set(ranked)) != len(ranked) or len(excluded) != len(raw["exclusions"])
+            or set(ranked) & set(excluded) or set(ranked) | set(excluded) != set(members)
+            or any(weights.get(key, 0) != 0 for key in excluded)
+            or any(not isinstance(reason, str) or not reason.strip() or len(reason) > 256 for reason in excluded.values())
+        ):
+            raise ValueError
+    except (KeyError, AttributeError, TypeError, ValueError) as exc:
+        raise ValidationRefusal("PAYLOAD_INVALID", {"field": "screen_snapshot"}) from exc
+    return {"as_of": day.isoformat(), "source_sha256": raw["source_sha256"],
+            "ranked": ranked, "exclusions": excluded}
 
 
 class TargetWeightsCompiler(TargetCompiler):
@@ -313,7 +348,7 @@ class TargetWeightsCompiler(TargetCompiler):
                 "CAPITAL_BASIS_UNAVAILABLE",
                 {"capital_basis_inr": payload.get("capital_basis_inr")},
             ) from exc
-        if capital_basis <= 0:
+        if not math.isfinite(capital_basis) or capital_basis <= 0:
             raise ValidationRefusal(
                 "CAPITAL_BASIS_UNAVAILABLE", {"capital_basis_inr": capital_basis}
             )
@@ -324,13 +359,25 @@ class TargetWeightsCompiler(TargetCompiler):
             raise ValidationRefusal(
                 "PAYLOAD_INVALID", {"cash_buffer_pct": payload.get("cash_buffer_pct")}
             ) from exc
-        if cash_buffer_pct < 0 or cash_buffer_pct >= 1:
+        if not 0 <= cash_buffer_pct < 1 or isinstance(payload.get("cash_buffer_pct"), bool):
             raise ValidationRefusal(
                 "PAYLOAD_INVALID", {"cash_buffer_pct": cash_buffer_pct}
             )
 
         normalized = _normalize_weights(weights, alias_to_member)
         normalized_prices = _normalize_reference_prices(reference_prices, alias_to_member)
+        if product == "CNC" and (any(w < 0 for w in normalized.values()) or math.fsum(normalized.values()) > 1.0 + 1e-12):
+            raise ValidationRefusal("PAYLOAD_INVALID", {"field": "target_weights", "reason": "CNC cash budget"})
+        controls = {}
+        if "max_turnover_inr" in payload:
+            limit = _as_optional_float(payload["max_turnover_inr"])
+            if isinstance(payload["max_turnover_inr"], bool) or limit is None or not math.isfinite(limit) or limit < 0:
+                raise ValidationRefusal("PAYLOAD_INVALID", {"field": "max_turnover_inr"})
+            controls["max_turnover_inr"] = limit
+        if "screen_snapshot" in payload:
+            controls["screen_snapshot"] = _screen_snapshot(
+                payload["screen_snapshot"], revision["members"], alias_to_member, normalized,
+            )
 
         legs: List[Dict[str, Any]] = []
         for member in revision["members"]:
@@ -379,6 +426,7 @@ class TargetWeightsCompiler(TargetCompiler):
                     ),
                     # Omission inside the scope is an explicit zero, not an absence.
                     "explicit_zero": weight == 0.0,
+                    "omitted": member not in normalized,
                 }
             )
 
@@ -401,7 +449,11 @@ class TargetWeightsCompiler(TargetCompiler):
             "capital_basis_inr": capital_basis,
             "cash_buffer_pct": cash_buffer_pct,
             "legs": legs,
+            "rounding": "floor_to_lot",
+            "cash_target_inr": capital_basis * (1 - (1 - cash_buffer_pct) * min(1.0, math.fsum(normalized.values()))),
+            **controls,
         }
+        logical.update(controls)
         return ResolvedPlan(
             target_kind=self.target_kind,
             logical=logical,

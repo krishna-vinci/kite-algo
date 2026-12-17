@@ -1183,13 +1183,20 @@ class LivePlanExecutor:
         required = 0
         filled = 0
         outcomes: List[str] = []
+        exact = True
         for step_no in tuple(getattr(spec, "depends_on", ()) or ()):
             hedge_spec = specs.get(int(step_no))
             if hedge_spec is None:
+                exact = False
                 continue
             entry = dict(legs.get(int(step_no)) or {})
-            required += abs(int(getattr(hedge_spec, "quantity", 0) or 0))
-            filled += int(entry.get("filled_quantity") or 0)
+            size = int(hedge_spec.quantity)
+            observed = int(entry.get("filled_quantity") or 0)
+            if (size <= 0 or hedge_spec.side != "BUY" or observed != size
+                    or int(entry.get("ordered_quantity") or 0) != size):
+                exact = False
+            required += size
+            filled += observed
             outcomes.append(str(entry.get("outcome") or "pending"))
         dependent = abs(int(getattr(spec, "quantity", 0) or 0))
         if outcomes and all(value == "filled" for value in outcomes):
@@ -1212,7 +1219,7 @@ class LivePlanExecutor:
             "dependent_short_quantity": dependent,
             **decision.as_dict(),
         }
-        if int(decision.released_quantity) < dependent:
+        if not exact or outcome != "filled" or int(decision.released_quantity) < dependent:
             return False, BLOCKER_HEDGE_NOT_FILLED, detail
         return True, "", detail
 
@@ -1231,37 +1238,50 @@ class LivePlanExecutor:
 
         specs, legs = self._parent_leg_outcomes(parent)
         proven: Dict[str, int] = {}
-        for step_no in tuple(getattr(spec, "depends_on", ()) or ()):
-            closing = specs.get(int(step_no))
-            if closing is None:
-                continue
-            entry = dict(legs.get(int(step_no)) or {})
-            filled = int(entry.get("filled_quantity") or 0)
-            if filled:
-                symbol = str(getattr(closing, "tradingsymbol", "") or "")
-                proven[symbol] = proven.get(symbol, 0) + filled
         rows: List[Dict[str, Any]] = []
-        for item in ((parent or {}).get("step_spec") or []):
-            current = int(getattr(item, "current_quantity", 0) or 0)
+        run_id = (spec.detail.get("option") or {}).get("option_run_id")
+        frozen = specs.get(spec.step_no)
+        if (not run_id or frozen is None or frozen.detail != spec.detail or frozen.instrument_id != spec.instrument_id
+                or frozen.quantity != spec.quantity or len(specs) != len(parent["step_spec"])):
+            return False, BLOCKER_HEDGE_SHORT_NOT_CLOSED, {"reason": "ambiguous_hedge_step"}
+        required = set(spec.depends_on)
+        confirmed = set()
+        identities = set()
+        for item in specs.values():
+            current = int(item.current_quantity)
             if current == 0:
                 continue
-            option = dict((getattr(item, "detail", {}) or {}).get("option") or {})
-            rows.append(
-                {
-                    "tradingsymbol": str(getattr(item, "tradingsymbol", "") or ""),
-                    "side": "SELL" if current < 0 else "BUY",
-                    # SIGNED, exactly as the exit builder expects a position: a
-                    # short is negative (its close is a BUY), a long is positive.
-                    "quantity": int(current),
-                    "exchange": str(getattr(item, "exchange", "") or "NFO"),
-                    "product": str(getattr(item, "product", "") or ""),
-                    "underlying": str(option.get("underlying") or ""),
-                    "expiry": str(option.get("expiry") or ""),
-                }
-            )
-        ordered, meta = build_structure_exit_orders(rows, closed_short_quantities=proven)
-        symbol = str(getattr(spec, "tradingsymbol", "") or "")
-        released = any(str(order.get("tradingsymbol") or "") == symbol for order in ordered)
+            option = item.detail.get("option") or {}
+            leg_id = option.get("run_leg_id")
+            if (not leg_id or leg_id in identities or option.get("option_run_id") != run_id
+                    or not item.tradingsymbol or item.lot_size <= 0):
+                return False, BLOCKER_HEDGE_SHORT_NOT_CLOSED, {"reason": "ambiguous_run_leg"}
+            identities.add(leg_id)
+            if current < 0 and item.step_no in required:
+                result = legs.get(item.step_no) or {}
+                if (result.get("outcome") == "filled" and item.side == "BUY"
+                        and 0 < item.quantity <= -current and item.quantity % item.lot_size == 0
+                        and int(result.get("ordered_quantity") or 0) == item.quantity
+                        and int(result.get("filled_quantity") or 0) == item.quantity):
+                    confirmed.add(item.step_no)
+                    proven[leg_id] = item.quantity
+            rows.append({
+                "leg_id": leg_id, "tradingsymbol": item.tradingsymbol,
+                "side": "SELL" if current < 0 else "BUY", "quantity": current,
+                "exchange": item.exchange, "product": item.product, "lot_size": item.lot_size,
+                "underlying": option.get("underlying"), "expiry": option.get("expiry"),
+                "option_type": item.domain,
+            })
+        all_closed = all(proven.get(row["leg_id"]) == -row["quantity"] for row in rows if row["quantity"] < 0)
+        ordered, meta = build_structure_exit_orders(rows, closed_short_quantities=proven, no_open_shorts=all_closed)
+        symbol = spec.tradingsymbol
+        matching = [order for order in ordered if order["tradingsymbol"] == symbol
+                    and order["exchange"] == spec.exchange and order["product"] == spec.product
+                    and order["transaction_type"] == "SELL"]
+        released = (bool(required) and confirmed == required and spec.side == "SELL"
+                    and spec.current_quantity - spec.quantity == spec.target_quantity >= 0
+                    and spec.quantity > 0 and spec.quantity % spec.lot_size == 0
+                    and len(matching) == 1 and matching[0]["quantity"] >= spec.quantity)
         detail = {
             "rule": RULE_HEDGE_RELEASE_WITHHELD,
             "step_no": int(getattr(spec, "step_no", 0) or 0),

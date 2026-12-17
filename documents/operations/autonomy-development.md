@@ -72,3 +72,27 @@ The [master plan](../plans/2026-12-17-autonomous-master-plan.md) remains authori
 | `HOSTED_EXECUTION_PG_URL=postgresql://postgres:testonly@127.0.0.1:15433/postgres PYTHON_DOTENV_DISABLED=1 DATABASE_URL=sqlite:///:memory: timeout 90 .venv/bin/python -m pytest tests/integration/test_hosted_execution_authorization_postgres.py::SetupDayStopTests -q -x --tb=short` | 1 passed |
 
 The setup stop is opt-in and limited to a verified NSE session, an individual live grant and reconciled books. It coalesces updates and can miss a transient crossing. A breach holds new exposure. Only verified equity MIS or a single eligible futures MIS position can use the existing reducer. Uncertain marks, carry, authority or attribution require review. No automatic option, portfolio or account liquidation was introduced.
+
+### Integration checkpoint
+
+`PYTHON_DOTENV_DISABLED=1 .venv/bin/python -m pytest tests/options/ tests/strategies/ -q -x --tb=short -rs` passed 1,684 tests and 78 subtests in 294 seconds. `tests/strategies/test_supervisor_process.py:148` requires root to switch UID and GID and was skipped. This run overlapped development. Later checks supersede it for the final tree.
+
+## F · Index options and delivery investing
+
+- `backend/strategies/{live_sequence,live_service,live_lane_ledger,execution}.py` and `backend/options/protection/exit_builder.py` require evidence for each matching short before releasing hedge quantity. `backend/options/execution/durable_store.py`, `backend/options/protection/{metrics,models,policy_edit}.py` and `backend/api/services/protection_runtime.py` bind residual P&L to priced fills and a confirmed proportional adjustment.
+- [Scale-out recipe](../../examples/hosted_platform/options_scale_out.py) declares a stop on remaining lots and a gross run floor. Neither mark guarantees a fill or deducts actual charges. Missing or asymmetric fills withhold the residual mark. The existing independent guard remains necessary.
+- `backend/strategies/{delivery,live_adapter}.py` check current holdings, authorization, attribution, known orders and GTTs before a hosted sale. Treat delivery as assisted. Evidence can change between reads. Missing authority, manual inventory or inconsistent exchange data can block a sale and dependent purchases.
+- `backend/strategies/proposals.py` locks an optional original contribution month by account, setup and environment. The validated plan consumes the month even without an execution. `compiler/target_weights.py` and `admission.py` accept declared selection evidence and constrain turnover at frozen prices. External data provenance, corporate actions and final transaction costs still require review.
+- The following tests include production code paths with fake broker replies, including fractional hedge releases rounded to whole lots and competition for one contribution month.
+
+| Command | Result |
+|---|---|
+| `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test timeout 120 .venv/bin/python -m pytest tests/options/test_exit_builder_structure.py tests/options/test_options_protection_evaluator.py tests/options/test_trailing_stop.py tests/strategies/test_live_submission_store.py tests/options/test_options_execution_durable_store.py tests/sdk/test_worker_protection_runtime.py -q -x --tb=short` | 145 passed |
+| `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test timeout 120 .venv/bin/python -m pytest tests/strategies/test_execution.py -k "option or adjust or hedge" -q -x --tb=short` | 61 passed |
+| `PYTHON_DOTENV_DISABLED=1 RECONCILIATION_PG_ADMIN=postgresql://postgres:testonly@127.0.0.1:15433/postgres timeout 300 .venv/bin/python -m pytest tests/integration/test_live_options_c1_2_postgres.py -k three_unit_scale_out -q -x --tb=short` | 1 passed |
+| `PYTHON_DOTENV_DISABLED=1 RECONCILIATION_PG_ADMIN=postgresql://postgres:testonly@127.0.0.1:15433/postgres timeout 300 .venv/bin/python -m pytest tests/integration/test_live_options_c1_2_postgres.py -k "three_unit_scale_out or live_option_resize_partial_hedge or live_roll_partial_acquisition or live_adjust_with_a_stale_generation" -q -x --tb=short` | 4 passed |
+| `PYTHON_DOTENV_DISABLED=1 .venv/bin/python -m pytest tests/strategies/test_delivery.py tests/strategies/test_admission.py tests/strategies/test_proposals.py -q -x` | 171 passed |
+| `PYTHON_DOTENV_DISABLED=1 PROPOSALS_PG_URL='postgresql://postgres:testonly@127.0.0.1:15433/kite_test' .venv/bin/python -m pytest tests/integration/test_proposals_plans_postgres.py -k TestConcurrency -q -x` | 3 passed |
+| `PYTHON_DOTENV_DISABLED=1 RECONCILIATION_PG_ADMIN='postgresql://postgres:testonly@127.0.0.1:15433/postgres' .venv/bin/python -m pytest tests/integration/test_hosted_live_phase1_postgres.py -k 'cnc_sell_checks or cnc_market_buy or cnc_buy_rechecks or same_side_cnc or delivery_rejects' -q -x` | 15 passed |
+| `PYTHON_DOTENV_DISABLED=1 RECONCILIATION_PG_ADMIN='postgresql://postgres:testonly@127.0.0.1:15433/postgres' .venv/bin/python -m pytest tests/integration/test_hosted_live_phase2a_routes_postgres.py -k 'invested_cnc_target_weights_can_rebalance' -q -x` | 2 passed |
+| `PYTHON_DOTENV_DISABLED=1 C11_RACE_PG_ADMIN='postgresql://postgres:testonly@127.0.0.1:15433/postgres' .venv/bin/python -m pytest tests/integration/test_live_staged_financing_race_postgres.py -q -x` | 3 passed |

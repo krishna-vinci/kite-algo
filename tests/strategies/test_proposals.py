@@ -477,6 +477,28 @@ class TargetWeightsTests(ProposalTestCase):
         self.assertEqual(plan.universe_revision_id, self.REV)
         self.assertEqual(plan.member_hash, member_hash(["RELIANCE", "INFY", "TCS"]))
 
+    def test_screen_rank_exclusions_and_reserve_are_frozen_with_the_weights(self):
+        from backend.strategies.compiler.base import ValidationRefusal
+
+        self.seed_generation(G2, "published", T2)
+        self._seed_members()
+        self.seed_universe_revision(self.REV, ["RELIANCE", "INFY", "TCS"])
+        payload = {
+            "universe_revision_id": self.REV,
+            "target_weights": {"RELIANCE": 0.5, "INFY": 0},
+            "screen_snapshot": {"as_of": "2026-10-30", "source_sha256": "f" * 64,
+                                "ranked": ["NSE:RELIANCE", "INFY"], "exclusions": {"TCS": "ineligible"}},
+            "cash_buffer_pct": 0.2, "max_turnover_inr": 20_000,
+        }
+        frozen = self._compile(payload).resolved
+        self.assertEqual(frozen["cash_target_inr"], 60_000)
+        self.assertEqual(frozen["max_turnover_inr"], 20_000)
+        self.assertEqual(frozen["screen_snapshot"]["ranked"], ["RELIANCE", "INFY"])
+        self.assertEqual([leg["tradingsymbol"] for leg in frozen["legs"] if leg["omitted"]], ["TCS"])
+        for weights in ({"TCS": 0.2}, {"RELIANCE": 0.6, "INFY": 0.5}, {"RELIANCE": float("nan")}):
+            with self.assertRaises(ValidationRefusal):
+                self._compile({**payload, "target_weights": weights})
+
     def test_out_of_scope_instrument_untouched(self):
         self.seed_generation(G2, "published", T2)
         self._seed_members()

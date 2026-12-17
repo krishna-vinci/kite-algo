@@ -92,6 +92,48 @@ def _price(row: dict[str, Any], *keys: str, allow_zero: bool = False) -> float |
     return None
 
 
+def _residual_basis(run, legs, net_by_leg, entry_quantity, entry_cash_by_leg):
+    """Signed gross entry cash of a confirmed, unchanged set of scaled-down contracts."""
+    history = (run.metadata or {}).get("structure_generation_history")
+    generation = (run.metadata or {}).get("structure_generation")
+    if (run.status != "entered" or run.pending_legs or run.failed_legs or not isinstance(history, list) or not history
+            or not isinstance(generation, int) or generation < 2 or not isinstance(history[-1], dict)
+            or history[-1].get("generation") != generation - 1):
+        return None
+    prior = history[-1].get("legs") or []
+    if not isinstance(prior, list) or len(prior) != len(legs) or len(legs) != len(run.legs) or not legs:
+        return None
+    previous = {leg["leg_id"]: leg for leg in prior if isinstance(leg, dict) and isinstance(leg.get("leg_id"), str)}
+    if previous.keys() != legs.keys() or set(run.completed_legs) != set(legs):
+        return None
+    # A roll or a reopen after a reduction needs a fresh cost basis. Never
+    # average a closed generation's cash into the surviving contracts.
+    reduced = set()
+    for fill in run.trades:
+        key = fill.get("leg_id")
+        if key not in legs or fill.get("transaction_type") not in {"BUY", "SELL"} or int(fill.get("quantity") or 0) <= 0:
+            return None
+        if fill["transaction_type"] != legs[key]["transaction_type"]:
+            reduced.add(key)
+        elif key in reduced:
+            return None
+    basis = 0.0
+    ratio = None
+    for key, leg in legs.items():
+        old = previous[key]
+        if any(not leg.get(field) or old.get(field) != leg[field] for field in (
+                "tradingsymbol", "instrument_token", "transaction_type", "exchange", "product", "lot_size")):
+            return None
+        qty, original, lot = leg.get("quantity"), old.get("quantity"), leg["lot_size"]
+        if (any(type(value) is not int or value <= 0 for value in (qty, original, lot))
+                or not qty < original <= entry_quantity[key] or qty % lot or original % lot
+                or abs(net_by_leg[key]) != qty or (ratio and ratio[0] * original != qty * ratio[1])):
+            return None
+        ratio = (qty, original)
+        basis += entry_cash_by_leg[key] * qty / entry_quantity[key]
+    return basis
+
+
 def option_pnl_metrics(
     run: OptionRunState, positions: list[dict[str, Any]], marks: dict[str, float],
     *, require_fill_prices: bool = False,
@@ -175,6 +217,10 @@ def option_pnl_metrics(
         "combined_premium": round((entry_cash - mtm) / min(entry_quantity.values()), 6),
         "strategy_mtm": round(mtm, 6),
     }
+    if actual_entry and run.trades:
+        basis = _residual_basis(run, legs, net_by_leg, entry_quantity, entry_cash_by_leg)
+        if basis is not None:
+            metrics["residual_mtm"] = round(basis - open_mark, 6)
     change = premium_change_pct(mtm, entry_cash)
     errors = {}
     if change is None:

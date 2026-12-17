@@ -391,6 +391,46 @@ class TestConcurrency(_PgTestCase):
         seed_mapping(sf, INST_OLD, token=100, symbol="RELIANCE", valid_from=G1)
         seed_strategy(sf)
 
+    def test_monthly_contribution_cannot_repeat_under_another_evaluation(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        sf = self.make_db()
+        self._seed(sf)
+        store = ProposalStore(session_factory=sf)
+        barrier = threading.Barrier(2)
+        _exec(sf, """
+            INSERT INTO public.algo_worker_tokens (token_id,name,token_hash,account_scope)
+                VALUES ('test-token','test','fake-digest','kite:A');
+            INSERT INTO public.algo_worker_runs
+                (strategy_run_id,token_id,template_id,account_scope,execution_mode,worker_session_nonce)
+                VALUES ('run-1','test-token','hosted:stg-A','kite:A','paper','n1'),
+                       ('run-2','test-token','hosted:stg-A','kite:A','live','n2');
+            INSERT INTO public.strategy_run_bindings
+                (strategy_run_id,strategy_id,owner_id,account_id,execution_environment,bound_by,binding_source)
+                VALUES ('run-1','stg-A','app:o','kite:A','paper','test','hosted_job'),
+                       ('run-2','stg-A','app:o','kite:A','live','test','hosted_job');
+        """)
+        payload = {**submission().payload, "investment_period": "2026-10"}
+
+        def propose(day):
+            barrier.wait(timeout=10)
+            return store.submit(submission(evaluation_id=day, payload=payload))
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(propose, ["2026-10-31", "2026-11-02"]))
+        assert sorted(row["status"] for row in results) == ["refused", "validated"]
+        winner = next(row for row in results if row["status"] == "validated")
+        assert winner["plan"]["resolved_plan"]["investment_period"] == "2026-10"
+        loser = next(row for row in results if row["status"] == "refused")
+        assert loser["refusal"]["rejection_reason"] == "INVESTMENT_PERIOD_ALREADY_PLANNED"
+        separate = store.submit(submission(evaluation_id="live", strategy_run_id="run-2", payload=payload))
+        assert separate["plan"]["resolved_plan"]["investment_environment"] == "live"
+        unbound = store.submit(submission(evaluation_id="unbound", strategy_run_id="other", payload=payload))
+        assert unbound["refusal"]["rejection_reason"] == "INVESTMENT_BINDING_UNAVAILABLE"
+        assert store.submit(submission(
+            evaluation_id="November", payload={**payload, "investment_period": "2026-11"},
+        ))["status"] == "validated"
+
     def test_concurrent_same_evaluation_yields_exactly_one_envelope(self):
         sf = self.make_db()
         self._seed(sf)

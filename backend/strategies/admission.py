@@ -70,6 +70,7 @@ ADMISSION_REFUSALS = (
     "STRATEGY_NOTIONAL_LIMIT_EXCEEDED",
     "CATALOG_INVALID",
     "SESSION_PRODUCT_INVALID",
+    "PORTFOLIO_TURNOVER_LIMIT",
     "STAGED_CNC_SHORT_UNSUPPORTED",
     "MARGIN_UNAVAILABLE",
     "MARGIN_QUOTE_STALE",
@@ -999,6 +1000,26 @@ class AdmissionService:
 
     # -- the verdict --------------------------------------------------------
 
+    @staticmethod
+    def _turnover_refusal(plan, exposure):
+        """Both buys and sales count at the frozen price, after lot rounding."""
+        resolved = plan.get("resolved_plan") or {}
+        if plan.get("plan_kind") != "target_weights" or "max_turnover_inr" not in resolved:
+            return None
+        limit = _finite_evidence(resolved["max_turnover_inr"])
+        prices = {(str(leg["instrument_id"]), leg["product"]): _finite_evidence(leg.get("reference_price"))
+                  for leg in resolved["legs"]}
+        total = 0.0
+        for row in exposure["per_instrument"]:
+            if row["order_quantity"]:
+                price = prices.get(tuple(row["coordinate"]))
+                if price is None or price <= 0:
+                    return AdmissionVerdict(False, "REFERENCE_PRICE_UNAVAILABLE", {"coordinate": row["coordinate"]})
+                total += abs(row["order_quantity"]) * price
+        if limit is None or total > limit:
+            return AdmissionVerdict(False, "PORTFOLIO_TURNOVER_LIMIT", {"turnover_inr": total, "max_turnover_inr": limit})
+        return None
+
     def evaluate(
         self,
         plan: Mapping[str, Any],
@@ -1074,6 +1095,9 @@ class AdmissionService:
             SqlAttributionStore._lock_projection(session, account_id, strategy_id, environment, shared=True)
             exposure = plan_exposure(session, plan, execution_environment=environment)
             increasing = increases_exposure(exposure)
+            turnover_refusal = self._turnover_refusal(plan, exposure)
+            if turnover_refusal:
+                return turnover_refusal
             if increasing:
                 conflict = option_direction_conflict(session, plan, execution_environment=environment)
                 if conflict:

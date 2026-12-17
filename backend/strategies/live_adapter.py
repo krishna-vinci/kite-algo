@@ -2346,7 +2346,7 @@ class LivePlanAdapter:
                 }
                 prices[coordinate] = price
                 book[coordinate] = book.get(coordinate, 0) + quantity
-                if book[coordinate] > spec.target_quantity:
+                if book[coordinate] != spec.target_quantity:
                     raise OrderNotSent(409, "The strategy's position changed before this buy")
                 if any(not math.isfinite(prices.get(key, 0)) or prices.get(key, 0) <= 0 for key in book):
                     raise OrderNotSent(409, unavailable)
@@ -2377,7 +2377,14 @@ class LivePlanAdapter:
                     db, account_id=account, strategy_id=strategy, execution_environment="live",
                     exclude_plan_id=plan_id,
                 )["held_inr"]
-                if holding_value + held + other_plan_uplift + own_plan_pending > float(allocation):
+                ceiling = float(allocation)
+                resolved = plan.get("resolved_plan") or {}
+                if plan.get("plan_kind") == "target_weights" and resolved.get("cash_buffer_pct"):
+                    buffered = float(resolved["capital_basis_inr"]) * (1 - float(resolved["cash_buffer_pct"]))
+                    if not math.isfinite(buffered) or not 0 < buffered <= float(resolved["capital_basis_inr"]):
+                        raise OrderNotSent(409, unavailable)
+                    ceiling = min(ceiling, buffered)
+                if holding_value + held + other_plan_uplift + own_plan_pending > ceiling:
                     raise OrderNotSent(409, over_budget)
 
                 cost = quantity * price
@@ -2418,9 +2425,7 @@ class LivePlanAdapter:
             raise OrderNotSent(409, f"The strategy no longer owns enough units for this {action}")
 
     async def _check_cnc_sell(self, kite, plan, leg, exchange, quantity):
-        from backend.execution.reduction.positions import (
-            HoldingsUnavailable, PositionsUnavailable, cnc_sellable, read_positions,
-        )
+        from .delivery import require_sale
 
         symbol = leg["broker_symbol"] or leg["tradingsymbol"]
         matching = [
@@ -2436,17 +2441,10 @@ class LivePlanAdapter:
             token = int(matching[0]["broker_token"])
         except (TypeError, ValueError, OverflowError) as exc:
             raise OrderNotSent(409, "The CNC sell's instrument identity could not be verified") from exc
-        try:
-            positions = await read_positions(kite)
-            available = await cnc_sellable(
-                kite, exchange, symbol, token, positions, required_quantity=quantity,
-            )
-        except HoldingsUnavailable as exc:
-            raise OrderNotSent(409, "Kite holdings could not be read") from exc
-        except PositionsUnavailable as exc:
-            raise OrderNotSent(409, "Kite CNC positions could not be verified") from exc
-        if available < quantity:
-            raise OrderNotSent(409, "The strategy's units are no longer in the Kite account")
+        await require_sale(
+            kite, self.session_factory, plan, exchange=exchange, symbol=symbol,
+            token=token, instrument_id=leg["instrument_id"], quantity=quantity, clock=self._clock,
+        )
 
     async def _check_broker_reduction(self, kite, plan, leg, exchange, product, quantity, side):
         from backend.execution.reduction.positions import PositionsUnavailable, read_positions
