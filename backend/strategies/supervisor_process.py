@@ -402,6 +402,13 @@ def spawn_child(
     supervisor-owned, byte-capped log.
     """
     limits = _default_rlimits() if rlimits is None else rlimits
+    isolation = os.getenv("HOSTED_SUPERVISOR_CHILD_ISOLATION", "off")
+    if isolation == "bwrap":
+        from .supervisor_isolation import isolate
+
+        command, env = isolate(command, env, cwd)
+    elif isolation != "off":
+        raise ValueError("Unsupported hosted child isolation mode")
 
     def _preexec() -> None:  # pragma: no cover - runs in the forked child
         import resource

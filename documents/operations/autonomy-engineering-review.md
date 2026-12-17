@@ -84,3 +84,22 @@ A genuine paper market session and the user's separate live-adapter evidence are
 - `tests/market/test_sources.py` reproduces a newer protection request queued behind an older ordinary request and asserts each returns its own quote.
 
 `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated .venv/bin/python -m pytest tests/market/test_sources.py -q -x --tb=short` passed 14 tests with one SQLAlchemy warning. The initial SQLite override stopped after 10 passes because the checkout lacks aiosqlite. The successful run used fake clients and no database connection or external quotes.
+
+## A · Isolate hosted children behind a private worker socket
+
+- backend/strategies/supervisor_process.py selects an explicit hosted isolation mode and rejects unknown values before launch.
+- backend/strategies/supervisor_isolation.py builds the namespace launch and starts a private loopback bridge to a fixed worker-only Unix socket. It accepts only a hosted SDK entrypoint and refuses missing or unusable prerequisites. No retry in plain mode.
+- documents/operations/worker-gateway.nginx.conf provides a sample dedicated nginx listener on a private Unix socket. Restricts normalized routes to the two worker API prefixes. The backend still authenticates and checks each operation. The upstream must point only to the trusted application.
+- tests/strategies/test_supervisor_process.py covers bad configuration and a real Linux namespace running a synthetic Python worker. It verifies read-only source, writable own scratch, hidden synthetic sibling and secret files including a symlink, absence of a synthetic supervisor variable, blocked host loopback, success on a mock authenticated worker route and denial of a private route by the mock gateway.
+
+### Commands and evidence
+
+- `HOSTED_ISOLATION_TEST=1 PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated timeout 120 .venv/bin/python -m pytest tests/strategies/test_supervisor_process.py -k isolat -q -x --tb=short --show-capture=no` — 2 passed, 8 deselected during development.
+- `HOSTED_ISOLATION_TEST=1 PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated timeout 120 .venv/bin/python -m pytest tests/strategies/test_supervisor_process.py tests/strategies/test_supervisor.py -q -x --tb=short --show-capture=no` — final 56 passed, 1 skipped (existing root-only uid drop). First run with resource limits excluded also passed. With all production limits the shared test UID hit EAGAIN creating a namespace, yielding 1 failure, 8 passed, 1 skipped. A local bwrap probe reproduced it with both 128 and 1024 per-UID tasks while the login UID had over 1600 tasks. The final test excludes only RLIMIT_NPROC. Production retains all limits.
+- `git diff --check -- backend/strategies/supervisor_process.py tests/strategies/test_supervisor_process.py` — clean.
+
+### Release prerequisites
+
+Default stays off. The current default runner image and compose do not provision this opt-in profile. Require a clean dedicated Linux runtime (no secrets in Python/system libraries), dedicated low-use child UID/GID, Python 3.11+ under /usr/bin or /usr/local/bin with the SDK installed or a trusted standalone SDK path, timezone data, /usr/bin/bwrap supporting --disable-userns and /usr/bin/socat. User/PID/network namespaces and unprivileged bind mounts must be permitted. Use a private gateway directory controlled by the gateway operator. The dedicated socket must not serve the unrestricted backend. The worker can directly use the socket inside its namespace. Test the nginx example against a synthetic app first, then configure HOSTED_SUPERVISOR_CHILD_ISOLATION=bwrap and HOSTED_SUPERVISOR_WORKER_SOCKET=/run/kite-worker/api.sock on the isolated runner. Failure terminates the launch without executing a plain worker.
+
+No nginx binary installed locally. Nginx syntax, actual route denial, WebSockets, API authentication against the real service, numerical packages, separate UID under production limits and deployment performance remain unqualified. The fixture tests the isolator against a fake gateway and fake SDK. Additional processes count against the shared worker UID. Unknown worker-UID processes (including active wrappers or relays) can defer the conservative orphan scan until they exit. No claim of complete hostile-code hardening or runtime rollout. No changes to host settings, external requests, container operations, production or broker access.

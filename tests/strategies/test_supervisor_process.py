@@ -207,3 +207,100 @@ def test_child_identity_reads_source_writes_scratch_cannot_alter_source(tmp_path
     assert write_ok == 0      # source is not writable
     assert state_ok == 0      # supervisor attempt records are inaccessible
     assert scratch_ok == 1    # scratch is usable
+
+
+def test_opt_in_isolation_never_falls_back_to_plain_child(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOSTED_SUPERVISOR_CHILD_ISOLATION", "bwrap")
+    monkeypatch.delenv("HOSTED_SUPERVISOR_WORKER_SOCKET", raising=False)
+    with pytest.raises(ValueError, match="worker API socket"):
+        proc.spawn_child(
+            ["/usr/bin/python3", "-m", "kite_algo_worker.hosted", "/source.py"],
+            env={}, cwd=str(tmp_path), log_path=str(tmp_path / "child.log"),
+        )
+    monkeypatch.setenv("HOSTED_SUPERVISOR_CHILD_ISOLATION", "typo")
+    with pytest.raises(ValueError, match="isolation mode"):
+        _spawn("raise AssertionError", tmp_path)
+
+
+@pytest.mark.skipif(os.getenv("HOSTED_ISOLATION_TEST") != "1", reason="requires Linux user namespaces, bwrap and socat")
+def test_isolated_child_only_sees_own_files_and_worker_gateway(tmp_path, monkeypatch):
+    import resource
+    import socket
+    import socketserver
+    import threading
+    from http.server import BaseHTTPRequestHandler
+
+    # Synthetic host resources and private loopback only.
+    sibling = tmp_path / "sibling"
+    secret = tmp_path / "private"
+    for path in (sibling, secret):
+        path.write_text("fixture")
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    (scratch / "link").symlink_to(secret)
+    sdk = tmp_path / "kite_algo_worker"
+    sdk.mkdir()
+    (sdk / "hosted.py").write_text("import runpy, sys\nrunpy.run_path(sys.argv[1])\n")
+    source = tmp_path / "job.py"
+    gateway = tmp_path / "worker.sock"
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            authorized = self.headers.get("Authorization") == "Bearer fixture"
+            self.send_response_only(200 if authorized and self.path == "/api/algo-workers/worker/health" else 403)
+            self.end_headers()
+
+    monkeypatch.setenv("HOSTED_SUPERVISOR_CHILD_ISOLATION", "bwrap")
+    monkeypatch.setenv("HOSTED_SUPERVISOR_WORKER_SOCKET", str(gateway))
+    monkeypatch.setenv("SYNTHETIC_SUPERVISOR_VALUE", "private")
+    with socket.socket() as host, socketserver.UnixStreamServer(str(gateway), Handler) as server:
+        host.bind(("127.0.0.1", 0))
+        host.listen()
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        source.write_text(f"""
+import os, socket, urllib.request, urllib.error
+from pathlib import Path
+assert Path.cwd() == Path("/work")
+assert "SYNTHETIC_SUPERVISOR_VALUE" not in os.environ
+for path in ({str(sibling)!r}, {str(secret)!r}, "link"):
+    assert not Path(path).exists(), path
+try:
+    Path("/source.py").write_text("overwrite")
+except OSError:
+    pass
+else:
+    raise AssertionError("writable source")
+with socket.socket() as s:
+    s.settimeout(1)
+    assert s.connect_ex({host.getsockname()!r}) != 0
+base = os.environ["KITE_ALGO_BASE_URL"]
+def request(path):
+    req = urllib.request.Request(base + path, headers={{"Authorization": "Bearer fixture"}})
+    return urllib.request.urlopen(req, timeout=2)
+assert request("/api/algo-workers/worker/health").status == 200
+try:
+    request("/api/private")
+except urllib.error.HTTPError as exc:
+    assert exc.code == 403
+else:
+    raise AssertionError("unexpected route")
+Path("result").write_text("done")
+""")
+        try:
+            handle = proc.spawn_child(
+                ["/usr/bin/python3", "-m", "kite_algo_worker.hosted", str(source)],
+                env={"PYTHONPATH": str(tmp_path)}, cwd=str(scratch), log_path=str(tmp_path / "child.log"),
+                # Tests share a busy login UID. Production uses a dedicated
+                # worker UID with the full per-UID process cap.
+                rlimits=[pair for pair in proc._default_rlimits() if pair[0] != resource.RLIMIT_NPROC],
+            )
+            try:
+                status = handle.wait(timeout=10)
+            finally:
+                handle.stop(1)
+            assert status == 0, Path(handle.log_path).read_text()
+            assert (scratch / "result").read_text() == "done"
+        finally:
+            server.shutdown()
+            thread.join(timeout=2)

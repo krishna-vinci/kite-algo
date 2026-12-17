@@ -805,3 +805,5 @@ New work starts at `feccdc4`. [Verification and findings](../operations/autonomy
 - **E · Record and replay bounded paper clock and ordered stream sessions.** 103 tests verified typed observation capture, quota, retention and replay. Complete proposal and state fingerprints detect divergent replay. Modeled fills remain distinct from observed paper requests.
 
 - **B · Resolve the current quote client at the rate limit slot.** Caught a queued protection request inheriting an older session. Batches now use the current client at dispatch, grouped by factory. Fourteen tests passed.
+
+- **A · Isolate hosted children behind a private worker socket.** An opt-in Linux sandbox denied synthetic host files and TCP, allowed a mock worker route and refused invalid configuration. Operator gateway and real runner limits require a separate deployment check.

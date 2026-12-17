@@ -1482,3 +1482,5 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
 - Hosted paper practice supports one bounded session using the SDK ordered tick or built-in clock driver. Replay runs the same Python source and reproduces callback state and complete proposal fingerprints using typed observations and local execution simulation. Feed and clock gaps block completion. Use full-depth streaming for modeled fills and signal-only replay for plans whose protective execution the simulator cannot model. The supervisor enforces a workspace recording quota and retention, preserving active tapes and starting expiry after confirmed process cleanup.
 
 - `backend/market/sources/kite_source.py` resolves queued HTTP fallback quotes at the rate-limit slot. Different client factories retain separate batches under one shared throttle.
+
+- `HOSTED_SUPERVISOR_CHILD_ISOLATION=bwrap` uses `backend/strategies/supervisor_isolation.py` with a dedicated `HOSTED_SUPERVISOR_WORKER_SOCKET`. Missing prerequisites block launch. Requires a clean dedicated runtime, bwrap, socat and a [worker-only gateway](operations/worker-gateway.nginx.conf). The default deployment has none of these guarantees.
