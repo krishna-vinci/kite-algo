@@ -522,6 +522,9 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   `progress`, `request_execution` and `owned_work` (`hosted.py:36-58,134-144`).
 - **Data** (`market:read`/`market:stream`, from the `data` capability):
   - quotes, candles, history, indicators, index constituents, calendar and ticker search
+  - read-only market analysis: `get_market_indices`, `get_market_candles`, `get_market_movers`,
+    `get_market_volatility`, `get_market_returns`, `get_market_options_snapshot`, `get_global_markets`
+    and `get_economic_calendar`
   - SSE and websocket streams
   - universes (`endpoint_manifest.py:48-141,182-183`)
 - **Options reads:** `get_chain`, `get_greeks`, `list_expiries`, `get_mini_chain`, `resolve_contracts`, the leg,

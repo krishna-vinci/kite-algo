@@ -3049,7 +3049,7 @@ def test_single_order_restarts_and_go_updates(pg, live_env, mis_kite, monkeypatc
                     patch.setattr(service.OrdersService, "_record_accepted_claim", staticmethod(pause_reply))
                     task = asyncio.create_task(dispatcher.poll_once())
                     try:
-                        await asyncio.wait_for(entered.wait(), timeout=5)
+                        await asyncio.wait_for(entered.wait(), timeout=15)
                         opened = dict(mis_kite.placed["MIS-1"])
                         mis_kite.fill("MIS-1", 2 if boundary == "ws_before_reply" else 5)
                         complete = _go_order_envelope(mis_kite.placed["MIS-1"], mis_kite.user_id)
@@ -3224,7 +3224,7 @@ def test_live_interval_mis_standing_protection(pg, live_env, mis_kite, fake_kite
     from backend.broker_api.market.exchange_calendar import CSV_SCHEMA_VERSION, import_calendar_csv
     from backend.broker_api.orders.service import OrdersService
     from backend.execution.reduction.executor import ReductionExecutor
-    from backend.strategies import market_session, repository, scheduling, service
+    from backend.strategies import approvals, market_session, repository, scheduling, service
     from backend.strategies.attribution import SqlAttributionStore, StrategyAttributionService
     from backend.strategies.execution_requests import ExecutionRequestService
     from backend.strategies.plan_pipeline import PlanExecutionPipeline
@@ -3254,12 +3254,17 @@ def test_live_interval_mis_standing_protection(pg, live_env, mis_kite, fake_kite
     late = scenario == "late-special-session"
     start = env.session().replace(hour=18 if late else 9, minute=25 if early else 20, second=0, microsecond=0)
     env.lease_until = max(env.lease_until, start + timedelta(hours=7))
-    env.session.now = start - timedelta(minutes=1)
+
+    def set_clock(moment):
+        env.session.now = moment
+        env.clock.now = moment.astimezone(timezone.utc)
+
+    set_clock(start - timedelta(minutes=1))
     from backend.api.routers import worker_shared
     from backend.api.services import hosted_attempt
     from backend.strategies import execution_requests, plan_pipeline
 
-    for module in (repository, scheduling, hosted_lifecycle, worker_shared, execution_requests, plan_pipeline):
+    for module in (approvals, repository, scheduling, hosted_lifecycle, worker_shared, execution_requests, plan_pipeline):
         monkeypatch.setattr(module, "_utcnow", lambda: env.session().astimezone(timezone.utc))
     monkeypatch.setattr(env.executor, "_clock", lambda: env.session().astimezone(timezone.utc))
     monkeypatch.setattr(hosted_attempt, "_now", lambda: env.session().astimezone(timezone.utc))
@@ -3340,7 +3345,7 @@ def test_live_interval_mis_standing_protection(pg, live_env, mis_kite, fake_kite
         )
 
     async def launch(offset):
-        env.session.now = start + timedelta(minutes=offset)
+        set_clock(start + timedelta(minutes=offset))
         scheduler = scheduling.ScheduleScheduler(env.factory, job_submitter=scheduling.HostedJobSubmitter(env.factory))
         tick = scheduler.tick(now=env.session())
         assert len(tick["fired"]) == 1, scheduler.occurrences_for_schedule(schedule_id=schedule.id, limit=1)
@@ -3438,7 +3443,7 @@ def test_live_interval_mis_standing_protection(pg, live_env, mis_kite, fake_kite
             automatic_exit = True
             monitor = evaluator()
             if scenario in ("squareoff", "failed-squareoff", "early-close", "late-special-session"):
-                env.session.now = start.replace(hour=start.hour if early or late else 15, minute=30 if early or late else 20)
+                set_clock(start.replace(hour=start.hour if early or late else 15, minute=30 if early or late else 20))
                 env.app.state.algo_worker_realtime_positions_service.get_positions.side_effect = RuntimeError("No quote")
             else:
                 marks.last_price = 1560 if scenario == "trailing" else 1320

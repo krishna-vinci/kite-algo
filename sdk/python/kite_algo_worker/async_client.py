@@ -424,6 +424,99 @@ class AsyncKiteAlgoWorkerClient:
             await self.get_market_calendar_status(exchange=exchange, segment=segment, schema_version=schema_version)
         )
 
+    async def get_market_indices(self, *, symbols: Optional[str] = None) -> JsonDict:
+        return await self._request("GET", "/worker/market-data/indices", params={"symbols": symbols})
+
+    async def get_market_candles(
+        self,
+        symbol: str,
+        *,
+        interval: str = "5m",
+        from_date: Optional[str] = None,
+        to_date: Optional[str] = None,
+    ) -> JsonDict:
+        return await self._request(
+            "GET",
+            "/worker/market-data/candles",
+            params={"symbol": symbol, "interval": interval, "from": from_date, "to": to_date},
+        )
+
+    async def get_market_movers(self, *, index: str = "NIFTY 50", period: str = "1D") -> JsonDict:
+        return await self._request(
+            "GET",
+            "/worker/market-data/movers",
+            params={"index": index, "period": period},
+        )
+
+    async def get_market_volatility(
+        self,
+        symbol: str,
+        *,
+        lookback_years: int = 5,
+        windows: Optional[str] = None,
+        custom_days: Optional[int] = None,
+        mode: str = "hist",
+    ) -> JsonDict:
+        return await self._request(
+            "GET",
+            "/worker/market-data/volatility",
+            params={
+                "symbol": symbol,
+                "lookback_years": lookback_years,
+                "windows": windows,
+                "custom_days": custom_days,
+                "mode": mode,
+            },
+        )
+
+    async def get_market_returns(
+        self,
+        *,
+        symbols: Optional[str] = None,
+        periods: Optional[str] = None,
+        from_date: Optional[str] = None,
+        to_date: Optional[str] = None,
+    ) -> JsonDict:
+        return await self._request(
+            "GET",
+            "/worker/market-data/returns",
+            params={"symbols": symbols, "periods": periods, "from": from_date, "to": to_date},
+        )
+
+    async def get_market_options_snapshot(
+        self,
+        *,
+        underlying: str = "NIFTY",
+        expiry: Optional[str] = None,
+    ) -> JsonDict:
+        return await self._request(
+            "GET",
+            "/worker/market-data/options-snapshot",
+            params={"underlying": underlying, "expiry": expiry},
+        )
+
+    async def get_global_markets(self) -> JsonDict:
+        return await self._request("GET", "/worker/market-data/global")
+
+    async def get_economic_calendar(
+        self,
+        *,
+        from_date: Optional[str] = None,
+        to_date: Optional[str] = None,
+        countries: str = "IN,US",
+        importance: str = "high,medium",
+    ) -> JsonDict:
+        return await self._request(
+            "GET",
+            "/worker/market-data/calendar",
+            params={
+                "from": from_date,
+                "to": to_date,
+                "countries": countries,
+                "importance": importance,
+            },
+        )
+
     async def get_account_portfolio(self, *, account_scope: Optional[str] = None, schema_version: int = 1) -> JsonDict:
         params: JsonDict = {"schema_version": schema_version}
         if account_scope is not None:

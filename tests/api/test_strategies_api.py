@@ -416,6 +416,7 @@ async def test_version_refuses_an_invalid_risk_policy_by_name(session_factory, m
 @pytest.mark.asyncio
 async def test_hosted_options_expose_only_authorized_account_scopes(session_factory, monkeypatch):
     monkeypatch.setattr(strategies_router, "authorized_account_scopes", lambda: ["kite:paper"])
+    monkeypatch.setenv("HOSTED_LIVE_ENABLED", "false")
     async with _client(session_factory, monkeypatch) as client:
         response = await client.get("/api/strategies/options")
     assert response.status_code == 200
