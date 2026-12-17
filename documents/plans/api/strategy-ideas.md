@@ -111,7 +111,7 @@ Continue previewing via `POST /api/options/ready-made/preview`. After selecting 
 
 ```json
 {
-  "execution_mode":"paper","account_scope":"paper:default","entry":{"kind":"one_off"},
+  "execution_mode":"paper","account_scope":"kite:paper","entry":{"kind":"one_off"},
   "params":{
     "structure":"bull_call_spread","underlying":"NIFTY","expiry":"2026-12-29","lots":1,
     "legs":[
@@ -138,7 +138,7 @@ Reuse an existing setup:
 ```json
 {
   "idea_id":"si_01","setup_id":"hs_01","idempotency_key":"launch-85b36a","allocation_inr":15000,
-  "execution_mode":"paper","account_scope":"paper:default","entry":{"kind":"one_off"},
+  "execution_mode":"paper","account_scope":"kite:paper","entry":{"kind":"one_off"},
   "params":{
     "structure":"bull_call_spread","underlying":"NIFTY","expiry":"2026-12-29","lots":1,
     "exits":{"time_exit":"15:10"},"tag":"plan"
@@ -151,7 +151,7 @@ Create a new idea and setup (use `idea_id` instead of `new_idea_name` to add a s
 ```json
 {
   "new_idea_name":"Directional Call Spread","idempotency_key":"launch-464c0b","allocation_inr":15000,
-  "execution_mode":"paper","account_scope":"paper:default","entry":{"kind":"one_off"},
+  "execution_mode":"paper","account_scope":"kite:paper","entry":{"kind":"one_off"},
   "params":{
     "structure":"bull_call_spread","underlying":"NIFTY","expiry":"2026-12-29","lots":1,
     "exits":{"time_exit":"14:30"},"tag":"plan"
