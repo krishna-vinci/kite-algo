@@ -36,7 +36,7 @@ The opt-in restart path requires an account-scoped sample with a maximum lifetim
 
 `SESSION_DECISION_PG_TEST=1 PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated timeout 120 .venv/bin/python -m pytest tests/integration/test_session_decision_rollback_postgres.py -q -x --tb=short --show-capture=no` failed before guard, then passed 1 test with 1 existing warning. Empty downgrade exercised inside a rolled back transaction. Nonempty test seeds a no-op, the guard is independent of decision status.
 
-No deployment, external services or order actions. Root coordinates broader suites and docs. Writer test exercises dispatch with a fake intent handler. It does not exercise an external venue.
+No deployment, external services or order actions. Writer test exercises dispatch with a fake intent handler. It does not exercise an external venue.
 
 ## B · Persist single backup intent and reconcile qualified short-only baskets
 
@@ -102,7 +102,7 @@ A genuine paper market session and the user's separate live-adapter evidence are
 
 Default stays off. The current default runner image and compose do not provision this opt-in profile. Require a clean dedicated Linux runtime (no secrets in Python/system libraries), dedicated low-use child UID/GID, Python 3.11+ under /usr/bin or /usr/local/bin with the SDK installed or a trusted standalone SDK path, timezone data, /usr/bin/bwrap supporting --disable-userns and /usr/bin/socat. User/PID/network namespaces and unprivileged bind mounts must be permitted. Use a private gateway directory controlled by the gateway operator. The dedicated socket must not serve the unrestricted backend. The worker can directly use the socket inside its namespace. Test the nginx example against a synthetic app first, then configure HOSTED_SUPERVISOR_CHILD_ISOLATION=bwrap and HOSTED_SUPERVISOR_WORKER_SOCKET=/run/kite-worker/api.sock on the isolated runner. Failure terminates the launch without executing a plain worker.
 
-No nginx binary installed locally. Nginx syntax, actual route denial, WebSockets, API authentication against the real service, numerical packages, separate UID under production limits and deployment performance remain unqualified. The fixture tests the isolator against a fake gateway and fake SDK. Additional processes count against the shared worker UID. Unknown worker-UID processes (including active wrappers or relays) can defer the conservative orphan scan until they exit. No claim of complete hostile-code hardening or runtime rollout. No changes to host settings, external requests, container operations, production or broker access.
+At this checkpoint no nginx binary was installed locally. The later gateway fixture covers syntax, route denial and WebSocket transport. Real application authentication through that gateway, numerical packages, separate UID under production limits and deployment performance remain unqualified. The fixture tests the isolator against a fake gateway and fake SDK. Additional processes count against the shared worker UID. Unknown worker-UID processes (including active wrappers or relays) can defer the conservative orphan scan until they exit. No claim of complete hostile-code hardening or runtime rollout. No changes to host settings, external requests, container operations, production or broker access.
 
 ## C · Require published ticks on every subscribed replacement stream
 
@@ -135,7 +135,7 @@ Run from the repository root.
 
 The checklist does not evaluate arbitrary Python triggers from the browser. The observed next time is the scheduler's planned occurrence. Data readiness and safe execution still require paper evidence. A live-scoped setup requires a separate paper setup with the same source for practice. Session practice goes through the existing paper schedule. No new live launch or permission is issued by the checklist. The intervention deadline remains subject to server authority and transport delay. Older servers without the new observation field retain browser-clock fallback.
 
-Platform reference update for the root commit. Add that the hosted Setup tab collects the immutable version, static source check, configured trigger and next planned occurrence alongside the applicable grant and paper run. The checklist practice action pins a finite paper launch through the existing run API. Manual intervention uses the API observation timestamp and rechecks the generation and digest when arming again after an adjustment.
+The hosted Setup tab collects the immutable version, static source check, configured trigger and next planned occurrence alongside the applicable grant and paper run. The checklist practice action pins a finite paper launch through the existing run API. Manual intervention uses the API observation timestamp and rechecks the generation and digest when arming again after an adjustment.
 
 ## F · Protect settled delivery inventory and corporate action confirmations
 
@@ -166,8 +166,6 @@ Platform reference update for the root commit. Add that the hosted Setup tab col
 
 ## B · Require exact disarm and same-day retirement evidence
 
-## B follow-up
-
 - backend/options/protection/backup_stop.py records known not_sent on a failed second preflight inside the run lock, separate from a possibly transmitted create. Enabled triggers commit the exit obligation, re-read exact identity, user, payload and unique name, then disarm before waiting on children. History is checked even if trigger counters lag. A lost DELETE reply cannot release exits without evidence. For both legacy alerts and qualified untriggered baskets, the deletion and broker checks must remain in one IST daily book.
 - tests/options/test_backup_stop.py covers failed second preflight, history-only trigger with lost DELETE reply, and a qualified basket DELETE spanning midnight, alongside the existing legacy history outage rollover case.
 
@@ -177,8 +175,6 @@ Platform reference update for the root commit. Add that the hosted Setup tab col
 Raw Kite remains unqualified. An enabled trigger requires exact owned basket readback before disarming. Missing post-delete history on a triggered alert, unreadable evidence, or inability to disarm holds the obligation for review. No real services, owner notifications, broker or funds.
 
 ## G · Keep proven roll exits available through expiry warnings
-
-## G follow-up
 
 - backend/strategies/expiry_policy.py sends expiry warnings without revoking the old-contract reduction after proof, even if replacement proof wins during evaluation.
 - backend/strategies/rolls.py serializes state transitions with a row lock and limits only expiry-driven stalling to pre-release states.
@@ -193,7 +189,7 @@ Raw Kite remains unqualified. An enabled trigger requires exact owned basket rea
 `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated timeout 180 .venv/bin/python -m pytest tests/strategies/test_futures_margin_expiry.py tests/strategies/test_rolls.py tests/strategies/test_admission.py tests/strategies/test_live_submission_store.py tests/strategies/test_reservations.py tests/sdk/test_expiry_watch.py -q -x --tb=short --show-capture=no --disable-warnings` passed 204 and 15 subtests, 1 warning.
 `PYTHON_DOTENV_DISABLED=1 FUTURES_PG_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated timeout 240 .venv/bin/python -m pytest tests/integration/test_futures_rolls_postgres.py::TestMarginAndExpiry tests/integration/test_futures_rolls_postgres.py::TestRollInvariant -q -x --tb=short --show-capture=no --disable-warnings` passed 7, 8 warnings.
 
-Platform reference text. Expiry alerts preserve a fully proven old-contract release, including a fill racing the deadline. Freshness of live funding evidence is measured from the beginning of the broker reads, and future-dated funding is refused. No changes to grants or live rollout. No live notifications, orders or funds.
+Expiry alerts preserve a fully proven old-contract release, including a fill racing the deadline. Freshness of live funding evidence is measured from the beginning of the broker reads, and future-dated funding is refused. No changes to grants or live rollout. No live notifications, orders or funds.
 
 Caller checks. backend/strategies/plan_pipeline.py:517–526 samples the earlier clock for daily-loss evidence only. Admission runs after the margin read and takes its own UTC timestamp at backend/strategies/admission.py:1088. The reservation at plan_pipeline.py:644 receives no pinned time and samples again after the account lock in reservations.py:321. backend/strategies/live_service.py:303–334 and 926–961 pass read evidence or a staged funding callback into the adapter. The production clock is a function, sampled again after the reads in live_adapter.py:1404 and 1585. No earlier timestamp is reused as a funding verdict time.
 
@@ -224,14 +220,12 @@ This check exercises the gateway against an application stub on loopback. It lea
 
 ## F · Revoke obsolete holdings evidence before confirming share adjustments
 
-## F follow-up
-
 - backend/strategies/corporate_actions.py clears the latest observation on a missing, ambiguous or invalid holding, invalid trade evidence, or a pending conversion. It preserves the historical basis and advances the observation timestamp under the share lock, preventing older polls from restoring the invalidated evidence. The writer-side observation now also passes a successful empty result through invalidation. Confirmation requires a matching observation no more than 120 seconds old, never in the future.
 - tests/execution/reduction/test_executor_postgres.py uses current confirmation times and exercises stale and future observations, disappearance, a discrepancy, reordered delivery and a second credit without changing attributed units.
 
 `PYTHON_DOTENV_DISABLED=1 A1_EXECUTOR_PG_TEST=1 RECONCILIATION_PG_ADMIN=postgresql://postgres:testonly@127.0.0.1:15433/postgres DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated timeout 240 .venv/bin/python -m pytest tests/execution/reduction/test_executor_postgres.py -k "corporate_action" -q -x --tb=short --show-capture=no --disable-warnings` passed 7, 136 deselected, 5 warnings on both runs including the final future-timestamp regression.
 
-Platform reference text. Confirming a suspected split or bonus requires a matching Kite holding no more than 120 seconds old. Absent or invalid holdings revoke the latest observation immediately. A failed holdings request cannot advance freshness. The 120-second choice covers two default account-ingest periods (backend/app/background.py:99–103). Slower custom schedules can leave confirmation unavailable between polls. No extra broker request at confirmation, external owner alert, deployment, funds or live action.
+Confirming a suspected split or bonus requires a matching Kite holding no more than 120 seconds old. Absent or invalid holdings revoke the latest observation immediately. A failed holdings request cannot advance freshness. The 120-second choice covers two default account-ingest periods (backend/app/background.py:99–103). Slower custom schedules can leave confirmation unavailable between polls. No extra broker request at confirmation, external owner alert, deployment, funds or live action.
 
 ## C · Fence retired workers and gate same-run session recovery
 
@@ -270,7 +264,7 @@ Open exposure, unsettled option structures, pending decisions or requests, missi
 - `backend/strategies/execution_requests.py` rechecks session authority under job lock before inserting a request. A replacement can only submit a plan proven delivered by its own decision, version, lease and attempt. Exact-key retries return the existing receipt. New rows on a retry carry the actual ledger evaluation ID.
 - `backend/strategies/session_restart.py` cross-checks account-wide broker fills for all live orders attributed to this setup by run links or intents. An unmatched or inconsistent local fill blocks restart, including a late fill for a locally cancelled order. The verified release records child isolation in the audit, and each sweep and subsequent handoff checks that evidence.
 - `backend/api/schemas/hosted_lifecycle.py`, `backend/api/routers/hosted_lifecycle.py`, `backend/api/services/hosted_lifecycle.py`, `backend/strategies/supervisor_api.py` transport supervisor-observed isolation at release and required isolation capability at retry prepare. Older or unsupported supervisors cannot authorize a live restart.
-- `backend/strategies/supervisor.py` changes to prepare, spawn require_isolation, and release only, in addition to restore. `backend/strategies/supervisor_process.py` adds the bwrap handle evidence, required flag and launch check only. These two files overlap E in the spawn hunk, coordinate staging. Trust remains with the authenticated supervisor.
+- `backend/strategies/supervisor.py` changes to prepare, spawn require_isolation, and release only, in addition to restore. `backend/strategies/supervisor_process.py` adds the bwrap handle evidence, required flag and launch check only. Trust remains with the authenticated supervisor.
 - `tests/api/test_hosted_execution_requests.py` simulates an attempt changing on lookup after auth. `tests/strategies/test_repository.py` exercises token-bound progress. `tests/strategies/test_supervisor_process.py` checks fail-closed live launch. `tests/integration/test_hosted_supervisor_lifecycle_postgres.py` covers isolated death evidence, unisolated replacement, late broker fill, stale progress, validated new plan creation, identical retry and stale plan rekey at the service boundary.
 
 Verification after all C edits
@@ -281,7 +275,7 @@ Verification after all C edits
 - `PYTHON_DOTENV_DISABLED=1 HOSTED_FOUNDATION_PG_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test timeout 180 .venv/bin/python -m pytest tests/integration/test_hosted_supervisor_lifecycle_postgres.py -k late_fill -q -x --tb=short` passed 1 with 40 deselected.
 - `PYTHON_DOTENV_DISABLED=1 HOSTED_FOUNDATION_PG_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test timeout 180 .venv/bin/python -m pytest tests/integration/test_hosted_supervisor_lifecycle_postgres.py -k resume -q -x --tb=short` passed 1 with 40 deselected.
 
-Reference addition. Live retries require an authenticated supervisor that launched the retired child under `HOSTED_SUPERVISOR_CHILD_ISOLATION=bwrap` and can launch the replacement the same way. Unsupported supervisor versions, missing fresh evidence, or a broker fill missing from local settlement keep the job fenced. The API uses a per-process short-lived proof. Real isolation, broker behavior, and multi-worker placement are unqualified. No deployment or real money activity.
+Live retries require an authenticated supervisor that launched the retired child under `HOSTED_SUPERVISOR_CHILD_ISOLATION=bwrap` and can launch the replacement the same way. Unsupported supervisor versions, missing fresh evidence, or a broker fill missing from local settlement keep the job fenced. The API uses a per-process short-lived proof. Real isolation, broker behavior, and multi-worker placement are unqualified. No deployment or real money activity.
 
 ### Session proposal follow-up
 
@@ -344,7 +338,7 @@ AUTONOMY_MATRIX_PG_TEST=1 PYTHONPATH=sdk/python PYTHON_DOTENV_DISABLED=1 DATABAS
 
 169 passed, three existing SQLAlchemy and Alembic warnings in 44.71 seconds.
 
-### Platform reference text
+### Callback guarantees
 
 The hosted cadence SDK rechecks tick and event freshness after warm-up and before committing a callback result. It preserves committed state when a claimed evaluation expires. Calendar warm-up requests the nearest verified dates and refuses any uncovered needed session. A settled weekly or monthly occurrence or a completed trigger from a proven immediate predecessor skips without redispatch. Claimed or pending work remains fenced.
 
@@ -406,7 +400,7 @@ Missing broker evidence still blocks new exposure for an active stop. In particu
 
 `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated timeout 120 .venv/bin/python -m pytest tests/api/test_strategy_option_runs_api.py tests/options/test_backup_stop.py -q -x --tb=short --show-capture=no --disable-warnings` passed 47, 2 warnings.
 
-Platform reference text. Existing owner GET /api/strategies/{strategy_id}/option-runs and GET /api/strategies/{strategy_id}/option-runs/{option_run_id} expose backup_protection on each run. A server-only label describes the absence of a verified broker backup. It is not a health verdict on the app. The UI displays historical evidence and unresolved triggers or cancellation, without making a new Kite request or claiming live broker coverage from saved metadata. Sixty seconds is a display warning threshold for armed evidence, independent of order authority. No new endpoint, toggle, brokerage action, notification or live proof.
+Existing owner GET /api/strategies/{strategy_id}/option-runs and GET /api/strategies/{strategy_id}/option-runs/{option_run_id} expose backup_protection on each run. A server-only label describes the absence of a verified broker backup. It is not a health verdict on the app. The UI displays historical evidence and unresolved triggers or cancellation, without making a new Kite request or claiming live broker coverage from saved metadata. Sixty seconds is a display warning threshold for armed evidence, independent of order authority. No new endpoint, toggle, brokerage action, notification or live proof.
 
 Reran the same command after adding the residual-exit distinction, 47 passed, 2 warnings. A retired alert that triggered stays triggered/residual_exit_pending until the durable and owner snapshot statuses agree on exited or settled and protective_exit_unresolved is false. The terminal trigger_reconciled reason describes retirement of historical backup inventory and makes no broker flatness claim.
 
@@ -501,13 +495,20 @@ PY
 - tests/ops/test_autonomy_qualification.py covers valid exact boundaries, missing and tampered files, rehashed invalid metrics, nonfinite values, fake zero counters, clock and sample mismatches, calendar window length, regression and no-authority behavior.
 - documents/operations/autonomy-qualification.md documents generation and review using the existing disposable PostgreSQL load harness. The load record links soak, peak and peak_offsets files inside the bundle. Its candidate calendar must include longest_session plus the reviewer's check.
 
-`PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated timeout 120 .venv/bin/python -m pytest tests/ops/test_autonomy_qualification.py -q -x --tb=short --show-capture=no` passed 30 tests on the final files. Development runs passed 27 twice and 29 before additional cases.
+`PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated timeout 120 .venv/bin/python -m pytest tests/ops/test_autonomy_qualification.py -q -x --tb=short --show-capture=no` passed 30 tests before the final independent review. Development runs passed 27 twice and 29 before additional cases.
 
 No real soak, recorded peak, deployment capacity or live readiness is claimed. The tests use fabricated local fixtures only. Reviewers must still authenticate the original recording, intended host, longest applicable exchange calendar and raw results. A local hash and mutually consistent summaries cannot prove who captured them. No broker, deployment, external service, container or production database access.
 
-#
 ### Review follow-up
 
 The independent reviewer identified three defects. A quiet feed could repeat event IDs, a second recording of equal length could replace the original, and a stalled probe could omit deadlines at shutdown. D now gives events their own identity and covers the complete timed interval. H verifies both probe counts and the consumed peak file digest. The reviewer must still authenticate recording provenance and whether it represents actual peak traffic.
 
 `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated .venv/bin/python -m pytest tests/ops/test_autonomy_qualification.py -q -x --tb=short --show-capture=no` passed 32 tests, including rehashed offsets of the same size and a truncated baseline or loaded sample count.
+
+## A · Trace a recovered ETF fill through the owner journal
+
+- `tests/integration/test_autonomy_milestone_postgres.py` adds one helper and call after book publication. A single joined row ties the scheduled ETF setup and version to job, attempt, lease, authenticated worker run, delivered decision, frozen plan ID and hash, original execution request, filled first step, recovered write claim, mapped broker order, trade, five-unit CNC projection and journal execution fact, episode and worker context. The actual LiveJournalProjector runs twice on migrated disposable PostgreSQL. The actual owner-scoped StrategyJournal day read returns one ETF trade with the same fill and five open units.
+- `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test RECONCILIATION_PG_ADMIN=postgresql://postgres:testonly@127.0.0.1:15433/postgres timeout 180 .venv/bin/python -m pytest tests/integration/test_autonomy_milestone_postgres.py -q -x --tb=short --show-capture=no --disable-warnings` passed 1 with 5 warnings in 36.66 seconds.
+- `git diff --check -- tests/integration/test_autonomy_milestone_postgres.py` passed.
+
+The order and the venue are simulated. The fixture isolates Redis, automatic projection and cost/notification integrations. Explicit replay was tested using the production journal projector and reader against the disposable DB. This establishes the recovered ETF entry trace only. It does not show an ETF exit, a spread exit request with a real write claim, reassignment, end-of-day review persistence, automatic background journal timing, or broker behavior. No runtime source, production resources or live interaction.

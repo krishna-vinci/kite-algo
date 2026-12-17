@@ -118,6 +118,56 @@ async def freeze(client, worker, target):
     return await decision(client, worker, "commit", **pins, next_state={"decided": True}, proposal=target)
 
 
+def assert_recovered_etf_trace(env, worker, request_id, plan_id, claim_id):
+    from backend.journaling.live_projector import LiveJournalProjector
+    from backend.journaling.repository import JournalRepository
+    from backend.journaling.strategy_journal import StrategyJournal, local_day
+
+    # The ingestion fixture suppresses background projection. Replay the real
+    # projector twice and require a single episode for the recovered fill.
+    projector = LiveJournalProjector(repository=JournalRepository(env.factory))
+    projector.project()
+    projector.project()
+    with env.factory() as db:
+        trace = db.execute(text("""
+            SELECT c.claim_id, o.broker_order_id, f.trade_id, f.quantity, b.net_quantity, f.fill_timestamp
+            FROM hosted_strategies h
+            JOIN strategy_jobs j ON j.strategy_id=h.id AND j.owner_id=h.owner_id
+            JOIN algo_worker_runs w ON w.strategy_run_id=j.run_id AND w.token_id=j.token_id
+            JOIN hosted_session_decisions d ON d.job_id=j.id AND d.run_id=w.strategy_run_id
+                AND d.attempt=j.attempt AND d.lease_epoch=j.lease_epoch AND d.version_id=j.version_id
+            JOIN strategy_plans p ON p.strategy_id=h.id AND p.evaluation_id=d.evaluation_id
+                AND p.job_id=j.id AND p.plan_id::text=d.proposal_result#>>'{plan,plan_id}'
+            JOIN hosted_execution_requests r ON r.plan_id=p.plan_id AND r.plan_hash=p.plan_hash
+                AND r.job_id=j.id AND r.strategy_run_id=w.strategy_run_id AND r.token_id=w.token_id
+                AND r.attempt=j.attempt AND r.lease_epoch=j.lease_epoch AND r.evaluation_id=d.evaluation_id
+            JOIN order_request_steps s ON s.request_id=r.request_id AND s.plan_id=p.plan_id
+            JOIN kite_write_claims c ON c.claim_id=s.detail->>'kite_write_claim_id' AND c.account_id=r.account_id
+            JOIN kite_write_claim_orders o ON o.claim_id=c.claim_id AND o.account_id=c.account_id
+                AND s.broker_order_ids=jsonb_build_array(o.broker_order_id)
+            JOIN order_trade_fills f ON f.account_id=o.account_id AND f.order_id=o.broker_order_id
+            JOIN strategy_position_projection b ON b.strategy_id=h.id AND b.account_id=f.account_id
+                AND b.instrument_token=f.instrument_token AND b.product=f.product AND b.execution_environment='live'
+            JOIN journal_execution_facts x ON x.source_fact_key=f.account_id || ':' || f.trade_id
+                AND x.order_id=f.order_id AND x.trade_id=f.trade_id AND x.quantity=f.quantity
+            JOIN journal_episodes e ON e.id=x.episode_id
+            JOIN journal_execution_contexts ctx ON ctx.id=e.execution_context_id AND ctx.external_run_id=j.run_id
+            WHERE h.id=:strategy_id AND h.owner_id=:owner AND j.id=:job_id AND j.run_id=:run_id
+              AND j.attempt=1 AND d.status='delivered' AND d.trigger_key='scheduled-open'
+              AND r.request_id=:request AND r.status='executed' AND r.live_state='settled'
+              AND p.plan_id=:plan AND s.step_no=1 AND s.state='filled'
+              AND c.state='terminal' AND c.fills_accounted_quantity=c.filled_quantity
+              AND f.account_id=:account AND f.tradingsymbol=:symbol AND f.product='CNC'
+        """), dict(strategy_id=worker["strategy_id"], job_id=worker["job_id"], run_id=worker["run_id"],
+                   owner=OWNER, request=request_id, plan=plan_id, account=env.account_scope, symbol=ETF)).one()
+    assert tuple(trace[:5]) == (claim_id, "MIS-1", "MIS-1-5", 5, 5)
+    review = StrategyJournal(env.factory).day(owner=OWNER, environment="live", day=local_day(trace.fill_timestamp))
+    trade, = [item for item in review["trades"] if item["strategy_id"] == worker["strategy_id"]]
+    leg, = trade["legs"]
+    fill, = leg["fills"]
+    assert (leg["symbol"], leg["open_quantity"], fill["order_id"], fill["trade_id"]) == (ETF, 5, "MIS-1", "MIS-1-5")
+
+
 @pytest.mark.asyncio
 async def test_scheduled_etf_and_spread_recover_original_work(pg, live_env, mis_kite, monkeypatch):
     from backend.algo_runtime.intent_bridge import KiteOrdersIntentHandler
@@ -307,6 +357,8 @@ async def test_scheduled_etf_and_spread_recover_original_work(pg, live_env, mis_
         holding = [("CNC", ETF, 5, None)]
         assert book(spread) == book(peer) == vertical
         assert book(workers[ETF]) == holding
+
+        assert_recovered_etf_trace(env, workers[ETF], request_id, etf_plan, unknown["claim_id"])
 
         # A dead worker's stale policy must leave the peer's identical legs intact.
         structures._arm_stale_protection(env.factory, spread["run_id"])
