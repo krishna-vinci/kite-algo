@@ -7,7 +7,7 @@ import uuid
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, DecimalException
 
 from sqlalchemy import select, text
 
@@ -23,7 +23,10 @@ ZERO = Decimal(0)
 
 
 def _amount(value, *, positive=False):
-    amount = Decimal(str(value))
+    try:
+        amount = Decimal(str(value))
+    except (DecimalException, ValueError):
+        raise ValueError("Invalid loss evidence") from None
     if not amount.is_finite() or amount < 0 or (positive and amount == 0):
         raise ValueError("Invalid loss evidence")
     return amount
@@ -32,6 +35,32 @@ def _amount(value, *, positive=False):
 def _fresh(at, now):
     return (at is not None and at.tzinfo is not None and session_date(at) == session_date(now)
             and at <= now and now - at <= POSITIONS_FRESHNESS)
+
+
+def _fill_quantity(row, now):
+    at = row["at"]
+    if (not row["trade_id"] or not row["order_id"] or not isinstance(at, datetime) or at.utcoffset() is None
+            or at > now or type(row["quantity"]) is not int or row["quantity"] <= 0
+            or row["side"] not in ("BUY", "SELL")):
+        raise ValueError("Unverified execution")
+    return row["quantity"] if row["side"] == "BUY" else -row["quantity"]
+
+
+def _required_positions(fills, adjustments, now):
+    """Look up current evidence for carried quantities or today's cash flows."""
+    day = session_date(now)
+    opening = defaultdict(int)
+    required = set()
+    for row in fills:
+        key = row["instrument_token"], row["product"]
+        delta = _fill_quantity(row, now)
+        if session_date(row["at"]) < day:
+            opening[key] += delta
+        else:
+            required.add(key)
+    for key, delta in adjustments:
+        opening[key] += delta
+    return required | {key for key, quantity in opening.items() if quantity}
 
 
 def net_day_pnl(fills, *, now, positions, adjustments=()):
@@ -46,11 +75,10 @@ def net_day_pnl(fills, *, now, positions, adjustments=()):
     for row in fills:
         key = row["instrument_token"], row["product"]
         at = row["at"]
-        if (not row["trade_id"] or row["trade_id"] in seen or at > now or at.tzinfo is None
-                or row["quantity"] <= 0 or row["side"] not in ("BUY", "SELL")):
+        if row["trade_id"] in seen:
             raise ValueError("Unverified execution")
         seen.add(row["trade_id"])
-        delta = row["quantity"] * (1 if row["side"] == "BUY" else -1)
+        delta = _fill_quantity(row, now)
         net[key] += delta
         if session_date(at) < session_date(now):
             opening[key] += delta
@@ -133,7 +161,7 @@ def _position(row, reconciliation, now):
     opening = row["net_quantity"] - row["buy_quantity"] + row["sell_quantity"]
     if opening and row["close_price"] is not None and row["m2m"] is not None:
         close = _amount(row["close_price"], positive=True)
-        value = row["net_quantity"] * _amount(row["last_price"], positive=True)
+        value = row["net_quantity"] * _amount(row["last_price"], positive=True) if row["net_quantity"] else ZERO
         gross = value - opening * close + _amount(row["sell_value"]) - _amount(row["buy_value"])
         if abs(gross - Decimal(str(row["m2m"]))) <= Decimal("0.01"):
             result["adjusted_close"] = close
@@ -162,7 +190,7 @@ def read_book(db, factory, account, strategy, now, *, ticks=None):
     for action in actions:
         info = action["detail"]
         adjustments.append(((info["instrument_token"], "CNC"), info["quantity_delta"]))
-    relevant = {(f["instrument_token"], f["product"]) for f in fills}
+    relevant = _required_positions(fills, adjustments, now)
     positions = {}
     for row in db.execute(text("""
         SELECT * FROM public.account_positions WHERE account_id=:account

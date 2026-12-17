@@ -1007,6 +1007,70 @@ class StaleFinishTests(_PgTestCase):
 
 
 class SetupDayStopTests(_PgTestCase):
+    def test_setup_stop_uses_attributed_mixed_book_and_one_order_cost(self):
+        from backend.strategies.setup_loss import read_book
+
+        sf = self.make_db()
+        seed_strategy(sf)
+        moment = {"account": ACCOUNT, "strategy": STRATEGY_ID, "owner": OWNER,
+                  "now": NOW, "past": NOW - timedelta(days=1)}
+        _exec(sf, """
+            INSERT INTO public.algo_worker_tokens (token_id, name, token_hash, account_scope, allowed_modes)
+            VALUES ('setup-stop', 'synthetic setup fixture', 'testhash', :account, '["live"]'::jsonb);
+            INSERT INTO public.algo_worker_runs (strategy_run_id, token_id, template_id, account_scope, execution_mode)
+            VALUES ('setup-run', 'setup-stop', 'hosted:' || :strategy, :account, 'live');
+            INSERT INTO public.strategy_run_bindings
+                (strategy_run_id, strategy_id, owner_id, account_id, execution_environment, bound_by, binding_source)
+            VALUES ('setup-run', :strategy, :owner, :account, 'live', 'test', 'hosted_job');
+            INSERT INTO public.order_trade_fills
+                (account_id, trade_id, order_id, instrument_token, exchange, tradingsymbol, product,
+                 transaction_type, quantity, price, fill_timestamp, applied_to_position)
+            VALUES
+                (:account, 'fill-a', 'intraday-entry', 1, 'NSE', 'INTRADAY', 'MIS', 'BUY', 5, 100, :now, true),
+                (:account, 'fill-b', 'intraday-entry', 1, 'NSE', 'INTRADAY', 'MIS', 'BUY', 5, 100, :now, true),
+                (:account, 'manual', 'manual-order', 1, 'NSE', 'INTRADAY', 'MIS', 'BUY', 3, 100, :now, true),
+                (:account, 'carry', 'delivery', 2, 'NSE', 'HOLDING', 'CNC', 'BUY', 10, 90, :past, true),
+                (:account, 'old-buy', 'closed-entry', 3, 'NSE', 'CLOSED', 'MIS', 'BUY', 10, 100, :past, true),
+                (:account, 'old-sell', 'closed-exit', 3, 'NSE', 'CLOSED', 'MIS', 'SELL', 10, 101, :past, true);
+            INSERT INTO public.worker_live_execution_links (account_id, broker_order_id, strategy_run_id)
+            SELECT DISTINCT account_id, order_id, 'setup-run' FROM public.order_trade_fills
+            WHERE account_id = :account AND order_id <> 'manual-order';
+            INSERT INTO public.live_order_intents
+                (intent_id, client_order_ref, account_id, strategy_run_id, strategy_family, strategy_name,
+                 entry_surface, broker_order_id, cost_contract_json)
+            VALUES ('entry', 'entry-ref', :account, 'setup-run', 'single', 'test', 'test', 'intraday-entry',
+                    '{"total_charges":"25"}'::jsonb);
+            INSERT INTO public.account_positions
+                (account_id, instrument_token, product, exchange, tradingsymbol, net_quantity, buy_quantity,
+                 last_price, close_price, m2m, last_reconciled_at)
+            VALUES
+                (:account, 1, 'MIS', 'NSE', 'INTRADAY', 13, 13, 70, NULL, NULL, :now),
+                (:account, 2, 'CNC', 'NSE', 'HOLDING', 12, 0, 80, 100, -240, :now),
+                (:account, 3, 'MIS', 'NSE', 'CLOSED', 0, 0, 101, NULL, NULL, :past);
+            INSERT INTO public.strategy_reconciliation_state
+                (account_id, instrument_token, exchange, tradingsymbol, product, divergence_class,
+                 broker_quantity, attributed_quantity, manual_quantity, residual_quantity, last_checked_at)
+            VALUES
+                (:account, 1, 'NSE', 'INTRADAY', 'MIS', 'aligned', 13, 10, 3, 0, :now),
+                (:account, 2, 'NSE', 'HOLDING', 'CNC', 'aligned', 12, 10, 2, 0, :now);
+            INSERT INTO public.strategy_position_projection
+                (account_id, strategy_id, execution_environment, identity_kind, identity_key, canonical_instrument_id,
+                 product, instrument_token, exchange, tradingsymbol, net_quantity, projection_version)
+            SELECT :account, :strategy, 'live', 'canonical', i.id::text, i.id,
+                   a.product, a.instrument_token, a.exchange, a.tradingsymbol, 10, 1
+            FROM public.account_positions a CROSS JOIN LATERAL (SELECT gen_random_uuid() AS id) i
+            WHERE a.account_id = :account AND a.instrument_token IN (1, 2)
+        """, moment)
+        with sf() as db:
+            self.assertEqual(read_book(db, sf, ACCOUNT, STRATEGY_ID, NOW), (-525, {(1, "MIS"): 10, (2, "CNC"): 10}))
+            db.execute(text("UPDATE public.account_positions SET last_price=NULL WHERE instrument_token=1"))
+            with self.assertRaisesRegex(ValueError, "Invalid loss evidence"):
+                read_book(db, sf, ACCOUNT, STRATEGY_ID, NOW)
+            db.execute(text("UPDATE public.account_positions SET last_price=70 WHERE instrument_token=1"))
+            db.execute(text("UPDATE public.strategy_reconciliation_state SET residual_quantity=1 WHERE instrument_token=1"))
+            with self.assertRaisesRegex(ValueError, "Unreconciled position"):
+                read_book(db, sf, ACCOUNT, STRATEGY_ID, NOW)
+
     def test_concurrent_setup_stop_survives_policy_edit_and_restart(self):
         from concurrent.futures import ThreadPoolExecutor
         from datetime import time

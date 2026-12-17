@@ -37,6 +37,13 @@ def _in_session(now):
     return window and window[0] <= now.astimezone(IST).time() < window[1]
 
 
+def _unresolved_stops(factory):
+    with factory() as db:
+        return db.execute(select(SetupLossBreach.strategy_id, SetupLossBreach.operation_id).where(
+            SetupLossBreach.resolved_at.is_(None),
+        )).all()
+
+
 def _record(factory, operation, **fields):
     with factory() as db:
         db.execute(update(SetupLossBreach).where(SetupLossBreach.operation_id == operation).values(**fields))
@@ -97,6 +104,7 @@ def _verified_targets(account, strategy, run, rows, mis):
 
 
 async def reconcile_stop(factory, executor, account, strategy, stop, clock):
+    """Resolve the scoped MIS obligation after reconciliation."""
     from backend.api.services.interval_protection import _orders_pending
 
     scope = dict(account_id=account, strategy_id=strategy, execution_environment="live")
@@ -134,8 +142,20 @@ class SetupLossMonitor:
 
     async def scan(self):
         scopes = await asyncio.to_thread(_scopes, self.factory)
-        self.enabled = bool(scopes)
-        if not scopes or not await asyncio.to_thread(_in_session, self.clock()):
+        if not scopes:
+            self.enabled = False
+            return
+        try:
+            self.enabled = bool(await asyncio.to_thread(_in_session, self.clock()))
+        except Exception as exc:
+            self.enabled = False
+            logger.warning("Setup stop session evidence unavailable (%s)", type(exc).__name__)
+        if not self.enabled:
+            for strategy, operation in await asyncio.to_thread(_unresolved_stops, self.factory):
+                alert_owner_nowait(
+                    key=f"setup-stop-outside-session:{operation}", title="Setup stop pending outside a verified session",
+                    message=f"Check current Kite positions and working orders for {strategy}. The setup's MIS close has not been reconciled.",
+                )
             return
         for account, strategy in scopes:
             try:
@@ -147,7 +167,9 @@ class SetupLossMonitor:
                 settled = await reconcile_stop(self.factory, self.executor, account, strategy, stop, self.clock)
                 if not stop.notified and await alert_owner(
                     key=f"setup-stop:{stop.operation}", title="Setup daily loss stop",
-                    message=f"New exposure blocked for {strategy}. Checking authorized MIS reductions.",
+                    message=(f"New exposure blocked for {strategy}. "
+                             + ("This setup's MIS reduction is reconciled. Check its other positions separately."
+                                if settled else "Checking authorized MIS reductions.")),
                 ):
                     await asyncio.to_thread(_record, self.factory, stop.operation, notified_at=self.clock())
                 if not settled:

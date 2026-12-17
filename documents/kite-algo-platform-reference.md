@@ -1507,3 +1507,5 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
 - `sdk/python/kite_algo_worker/cadence.py` rechecks selected observations after indicator warm-up and before submitting callback results. A stale claim commits only an unchanged-state no-op. Completed canonical weekly and monthly periods skip without returning an older plan. Calendar warm-up narrows to required verified dates.
 
 - `backend/strategies/{practice_retention,supervisor,supervisor_process}.py` release a paper recording reservation after a proven launch refusal or confirmed process cleanup. Unknown starts stay charged. The retention scan verifies file identity before expiry and skips unmanaged recordings.
+
+- `backend/strategies/setup_loss.py` uses current-day flows and carried quantities, excluding stale closed history. Zero net positions need no current price, but a closed carry still requires verified basis. `setup_loss_monitor.py` alerts outside verified hours and limits automatic reductions to verified MIS obligations.

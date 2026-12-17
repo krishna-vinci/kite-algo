@@ -368,3 +368,13 @@ PYTHONPATH=sdk/python PYTHON_DOTENV_DISABLED=1 DATABASE_URL=sqlite:///:memory: .
 72 passed, 2 skipped in 8.07 seconds. The skips require root UID/GID switching or the opt-in Linux namespace test. All writes were to fixture workspaces. No deployment or account access.
 
 `git diff --check` passed on all four E files. The earlier C changes to both supervisor files are preserved.
+
+## B · Value mixed setup books and alert on outstanding stops
+
+- `backend/strategies/setup_loss.py` selects the coordinates that have current-day cash flows or nonzero opening quantity after adjustments. Historical closed positions can remain in the broker table with stale prices. They no longer prevent valuation of an otherwise reconciled current setup. A zero broker net has zero current mark value, while the opening basis of a closed carry still needs an independently matching day P&L. Current open marks, opening basis, execution prices and order costs must be readable. Missing order identity cannot combine different fills into one charge.
+- `backend/strategies/setup_loss_monitor.py` reports a scoped MIS reduction as reconciled only after the existing pending work, attributed quantities and reducer accounting checks. Its message leaves other holdings and exposures for independent review. Any unresolved stop gets a stable owner alert outside verified trading hours or when the session calendar cannot be read. That path only reads the durable latch and never calls the reducer.
+- `tests/strategies/test_setup_loss.py` verifies a carried delivery position closed at a loss with no remaining mark, the outside-hours alert and untouched existing reduction scope.
+- `tests/integration/test_hosted_execution_authorization_postgres.py` exercises attributed CNC carry and two partial MIS fills through real migrated broker projection, journal and strategy tables. Five manual units affect the broker totals and are excluded from the setup valuation. The verified setup loss is INR 525, including one INR 25 charge for the MIS order. A stale old closed position does not block it. A missing mark or unexplained reconciliation residue does block it. The existing concurrent latch and policy-edit test also passes.
+
+
+See the shared B3 and A4 command table below.

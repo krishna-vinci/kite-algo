@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from backend.strategies import setup_loss_monitor as monitor
+from backend.strategies import setup_loss, setup_loss_monitor as monitor
 from backend.strategies.setup_loss import StopCheck, net_day_pnl
 
 NOW = datetime(2026, 9, 23, 6, tzinfo=timezone.utc)
@@ -44,6 +44,38 @@ def test_opening_quantity_adjusted_once_and_missing_or_stale_marks_refused():
     del pos["adjusted_close"]
     with pytest.raises(KeyError):
         net_day_pnl([row], **kwargs)
+
+
+def test_closed_carry_has_no_current_mark_term():
+    row = dict(exchange="NSE", net_quantity=0, buy_quantity=0, sell_quantity=10,
+               last_updated_source="reconcile", last_reconciled_at=NOW,
+               last_price=None, close_price=100, m2m=-80, buy_value=0, sell_value=920)
+    aligned = SimpleNamespace(divergence_class="aligned", last_checked_at=NOW, residual_quantity=0,
+                              attributed_quantity=0, manual_quantity=0, broker_quantity=0)
+    opening = fill("carry", "BUY", 90, at=NOW - timedelta(days=1))
+    close = fill("sale", "SELL", 92, order="sale")
+    opening["product"] = close["product"] = "CNC"
+    position = setup_loss._position(row, aligned, NOW)
+    assert net_day_pnl([opening, close], now=NOW, positions={(1, "CNC"): position}) == (-105, {})
+
+
+@pytest.mark.asyncio
+async def test_unresolved_stop_still_alerts_after_hours_without_reducing(monkeypatch):
+    monkeypatch.setattr(monitor, "_scopes", lambda _: {("kite:TEST", "closed-session")})
+    monkeypatch.setattr(monitor, "_unresolved_stops", lambda _: [("closed-session", "pending-stop")])
+    monkeypatch.setattr(monitor, "_in_session", lambda _: False)
+    monkeypatch.setattr(monitor, "observe", Mock())
+    page = Mock()
+    monkeypatch.setattr(monitor, "alert_owner_nowait", page)
+    executor = SimpleNamespace(reduce=AsyncMock())
+    service = monitor.SetupLossMonitor(None, executor, {}, clock=lambda: NOW)
+
+    await service.scan()
+
+    executor.reduce.assert_not_called()
+    monitor.observe.assert_not_called()
+    assert page.call_args.kwargs["key"] == "setup-stop-outside-session:pending-stop"
+    assert "positions and working orders" in page.call_args.kwargs["message"]
 
 
 @pytest.mark.asyncio
