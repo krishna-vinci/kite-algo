@@ -130,19 +130,22 @@ def _unique(mapping):
     return {key: next(iter(values)) for key, values in mapping.items() if len(values) == 1}
 
 
-def _strategy_accounts(db, owner, strategy_id):
+def _strategy_accounts(db, owner, strategy_id, idea_id):
     accounts = defaultdict(dict)
     for row in _rows(db, """
-        SELECT id, account_scope, name, owner_id FROM public.strategies
-        WHERE (CAST(:owner AS text) IS NULL OR owner_id = :owner)
-          AND (CAST(:strategy AS text) IS NULL OR id = :strategy)
-    """, {"owner": owner, "strategy": strategy_id}):
+        SELECT s.id, s.account_scope, s.name, s.owner_id, s.idea_id, i.name AS idea_name
+        FROM public.strategies s
+        LEFT JOIN public.strategy_ideas i ON (i.id, i.owner_id) = (s.idea_id, s.owner_id)
+        WHERE (CAST(:owner AS text) IS NULL OR s.owner_id = :owner)
+          AND (CAST(:strategy AS text) IS NULL OR s.id = :strategy)
+          AND (CAST(:idea AS text) IS NULL OR s.idea_id = :idea)
+    """, {"owner": owner, "strategy": strategy_id, "idea": idea_id}):
         accounts[row["account_scope"]][row["id"]] = dict(row)
     return accounts
 
 
-def load_strategy_evidence(db, *, environment, cutoff, owner=None, strategy_id=None):
-    accounts = _strategy_accounts(db, owner, strategy_id)
+def load_strategy_evidence(db, *, environment, cutoff, owner=None, strategy_id=None, idea_id=None):
+    accounts = _strategy_accounts(db, owner, strategy_id, idea_id)
     if strategy_id is not None and not accounts:
         raise LookupError("Strategy not found")
     for account, strategies in accounts.items():

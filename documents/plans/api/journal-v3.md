@@ -20,6 +20,7 @@ An option structure has one trade ID per option run. Code strategies have one po
   "trades": [{
     "id": "39d116c2-2515-4bf1-b585-0ba9619bdd56",
     "strategy_id": "hs_example", "strategy_name": "NIFTY bull call spread",
+    "idea_id": "si_example", "idea_name": "Bull Call Spread", "setup_label": "NIFTY bull call spread",
     "strategy_type": "options", "template_key": "NIFTY:bull_call_spread",
     "option_run_id": "opt_run_example", "position_episode_id": null,
     "environment": "live", "environment_id": "live:example",
@@ -84,7 +85,7 @@ Performance uses closed strategy trades in the selected environment and close-da
 
 ## GET /api/analytics/strategies?environment=live&from=2026-12-01&to=2026-12-16&group=template
 
-The default group is `strategy`. Template grouping combines builder trades with the same underlying and ready-made family. Code trades remain keyed by hosted strategy ID. Every row and the account total use the complete `metrics` object from Performance. The account total recomputes metrics from all qualifying trades.
+The default group is `strategy`. Template grouping combines builder trades with the same underlying and ready-made family. Code trades remain keyed by hosted strategy ID in that grouping. `group=idea` combines setups linked to the same idea and uses the setup ID for unlinked trades. The Performance endpoint accepts the idea ID for the same rollup. Every row and the account total use the complete `metrics` object from Performance. The account total recomputes metrics from all qualifying trades.
 
 ```json
 {

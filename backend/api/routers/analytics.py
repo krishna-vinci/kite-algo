@@ -28,7 +28,7 @@ def get_strategy_comparison(
     environment: JournalEnvironment,
     start: date = Query(..., alias="from"),
     end: date = Query(..., alias="to"),
-    group: Literal["strategy", "template"] = "strategy",
+    group: Literal["strategy", "template", "idea"] = "strategy",
     owner: str = Depends(require_strategy_owner),
     service: StrategyJournal = Depends(strategy_journal),
 ):

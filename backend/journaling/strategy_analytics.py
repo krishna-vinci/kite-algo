@@ -93,13 +93,15 @@ def day_summary(trades):
 def strategy_comparison(trades, group):
     groups = defaultdict(list)
     for trade in trades:
-        key = trade["template_key"] if group == "template" else None
+        key = {"template": trade["template_key"], "idea": trade.get("idea_id")}.get(group)
         groups[key or trade["strategy_id"]].append(trade)
     rows = []
     for key, group_trades in sorted(groups.items()):
         first = group_trades[0]
         name = first["strategy_name"]
-        if key == first["template_key"]:
+        if group == "idea" and first.get("idea_id"):
+            name = first["idea_name"]
+        elif group == "template" and key == first["template_key"]:
             underlying, family = key.split(":", 1)
             name = f"{underlying} {family.replace('_', ' ')}"
         rows.append({

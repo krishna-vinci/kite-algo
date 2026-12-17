@@ -465,6 +465,7 @@ def trade_view(
         )),
         "_worker_ids": list(dict.fromkeys(fill["worker_run"] for fill in episode.fills if fill["worker_run"])),
         "strategy_id": strategy["id"], "strategy_name": strategy["name"], "strategy_type": strategy_type,
+        "idea_id": strategy.get("idea_id"), "idea_name": strategy.get("idea_name"), "setup_label": strategy["name"],
         "template_key": template, "option_run_id": episode.option_run_id, "position_episode_id": None,
         "environment": environment,
         "environment_id": str(first["environment_id"]) if first["environment_id"] else None,

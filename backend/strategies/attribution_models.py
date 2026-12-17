@@ -66,6 +66,29 @@ EXECUTION_ENVIRONMENTS = ("live", "paper", "dry_run")
 STRATEGY_STATUSES = ("active", "disabled", "archived")
 
 
+class StrategyIdea(Base):
+    """Owner-named parent for one or more configured strategies."""
+
+    __tablename__ = "strategy_ideas"
+
+    id = Column(Text, primary_key=True)
+    owner_id = Column(Text, nullable=False)
+    name = Column(Text, nullable=False)
+    kind = Column(Text, nullable=False)
+    structure = Column(Text)
+    notes = Column(Text)
+    status = Column(Text, nullable=False, server_default="active")
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("owner_id", "name", name="uq_strategy_ideas_owner_name"),
+        UniqueConstraint("id", "owner_id", name="uq_strategy_ideas_id_owner"),
+        CheckConstraint("kind IN ('code', 'options')", name="ck_strategy_ideas_kind"),
+        CheckConstraint("status IN ('active', 'archived')", name="ck_strategy_ideas_status"),
+    )
+
+
 class Strategy(Base):
     """The single canonical, owner-controlled strategy identity.
 
@@ -87,6 +110,7 @@ class Strategy(Base):
     account_scope = Column(Text, nullable=False)
     status = Column(Text, nullable=False, server_default="active")
     journal_template_id = Column(Text, nullable=True)
+    idea_id = Column(Text)
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
@@ -98,6 +122,11 @@ class Strategy(Base):
         UniqueConstraint("id", "owner_id", "account_scope", name="uq_strategies_id_owner_account"),
         UniqueConstraint("id", "account_scope", name="uq_strategies_id_account"),
         CheckConstraint("status IN ('active', 'disabled', 'archived')", name="ck_strategies_status"),
+        ForeignKeyConstraint(
+            ["idea_id", "owner_id"], ["strategy_ideas.id", "strategy_ideas.owner_id"],
+            name="fk_strategies_idea_owner", ondelete="RESTRICT",
+        ),
+        Index("idx_strategies_idea_id", "idea_id"),
     )
 
 

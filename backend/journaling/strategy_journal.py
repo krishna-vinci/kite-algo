@@ -141,14 +141,14 @@ def _scope_lock(db):
 
 
 def load_trades(
-    db, *, environment, cutoff, owner=None, strategy_id=None,
+    db, *, environment, cutoff, owner=None, strategy_id=None, idea_id=None,
     day_start=None, historical=False, persist=False, observations=True, open_costs=None,
 ):
     trades, incidents = [], []
     if persist:
         _scope_lock(db)
     for account, strategies, runs, plans, fills, positions, changes in load_strategy_evidence(
-        db, environment=environment, cutoff=cutoff, owner=owner, strategy_id=strategy_id,
+        db, environment=environment, cutoff=cutoff, owner=owner, strategy_id=strategy_id, idea_id=idea_id,
     ):
         folded = fold_episodes(fills, changes, cutoff)
         capacity = defaultdict(int)
@@ -268,8 +268,12 @@ class StrategyJournal:
         _, end_at = day_bounds_utc(end)
         cutoff = min(now, end_at - timedelta(microseconds=1))
         with self.session_factory() as db:
+            idea = strategy_id and db.scalar(text("""
+                SELECT id FROM public.strategy_ideas WHERE id = :id AND owner_id = :owner
+            """), {"id": strategy_id, "owner": owner})
             trades, _ = load_trades(
-                db, owner=owner, environment=environment, strategy_id=strategy_id,
+                db, owner=owner, environment=environment, strategy_id=None if idea else strategy_id,
+                idea_id=idea or None,
                 cutoff=cutoff, historical=end < local_day(now), observations=False,
             )
         selected = [trade for trade in trades if trade["closed_at"] and start <= local_day(trade["closed_at"]) <= end]

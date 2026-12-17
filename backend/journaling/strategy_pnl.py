@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from datetime import timedelta
 
 from backend.journaling.periods import day_bounds_utc
@@ -9,9 +10,42 @@ from backend.journaling.strategy_journal import StrategyJournal, load_trades
 from backend.journaling.strategy_replay import ZERO, local_day
 
 
-def _sum(values):
+def sum_pnl(values):
     values = list(values)
     return None if any(value is None for value in values) else sum(values, ZERO)
+
+
+def _prior_cutoff(now):
+    day_start, _ = day_bounds_utc(local_day(now))
+    return day_start - timedelta(microseconds=1)
+
+
+def _is_active(trade):
+    return trade["status"] in {"open", "unreconciled"}
+
+
+def pnl_from_trades(trades, prior_trades):
+    outcomes = [trade["pnl"] for trade in trades]
+    active = [trade["pnl"] for trade in trades if _is_active(trade)]
+    total = sum_pnl(outcome["gross"] for outcome in outcomes)
+    if active:
+        # The prior IST close is the basis for overnight day P&L.
+        prior_gross = sum_pnl(trade["pnl"]["gross"] for trade in prior_trades)
+        today = None if total is None or prior_gross is None else total - prior_gross
+        as_of = None if any(outcome["as_of"] is None for outcome in active) else min(
+            outcome["as_of"] for outcome in active
+        )
+    else:
+        today = sum_pnl(outcome["day"]["gross"] for outcome in outcomes)
+        as_of = max((outcome["as_of"] for outcome in outcomes if outcome["as_of"] is not None), default=None)
+    return {
+        "today": today, "total": total,
+        "realized": sum_pnl(outcome["realized"] for outcome in outcomes),
+        "unrealized": sum_pnl(outcome["unrealized"] for outcome in active),
+        "as_of": as_of,
+        "charges": sum_pnl(outcome["charges"] for outcome in outcomes),
+        "net": sum_pnl(outcome["net"] for outcome in outcomes),
+    }
 
 
 def strategy_pnl(strategy_id: str, environment: str, *, session_factory=None, now=None, open_costs=None) -> dict:
@@ -21,31 +55,27 @@ def strategy_pnl(strategy_id: str, environment: str, *, session_factory=None, no
         trades, _ = load_trades(
             db, environment=environment, strategy_id=strategy_id, cutoff=now, open_costs=open_costs,
         )
-        outcomes = [trade["pnl"] for trade in trades]
-        active = [trade["pnl"] for trade in trades if trade["status"] in {"open", "unreconciled"}]
-        total = _sum(outcome["gross"] for outcome in outcomes)
-        realized = _sum(outcome["realized"] for outcome in outcomes)
-        unrealized = _sum(outcome["unrealized"] for outcome in active) if active else ZERO
-        charges = _sum(outcome["charges"] for outcome in outcomes)
-        net = _sum(outcome["net"] for outcome in outcomes)
-        if active:
-            # Overnight positions: today is the change from the prior IST close,
-            # matching the platform get_strategy_pnl contract.
-            day_start, _ = day_bounds_utc(local_day(now))
-            prior_trades, _ = load_trades(
+        prior = []
+        if any(_is_active(trade) for trade in trades):
+            prior, _ = load_trades(
                 db, environment=environment, strategy_id=strategy_id,
-                cutoff=day_start - timedelta(microseconds=1), historical=True,
+                cutoff=_prior_cutoff(now), historical=True,
             )
-            prior_gross = _sum(trade["pnl"]["gross"] for trade in prior_trades)
-            today = None if total is None or prior_gross is None else total - prior_gross
-        else:
-            today = _sum(outcome["day"]["gross"] for outcome in outcomes)
-    active_as_of = [outcome["as_of"] for outcome in active]
-    if active:
-        as_of = None if any(value is None for value in active_as_of) else min(active_as_of)
-    else:
-        as_of = max((outcome["as_of"] for outcome in outcomes if outcome["as_of"] is not None), default=None)
-    return {
-        "today": today, "total": total, "realized": realized, "unrealized": unrealized,
-        "as_of": as_of, "charges": charges, "net": net,
-    }
+    return pnl_from_trades(trades, prior)
+
+
+def strategy_pnl_by_setup(db, *, owner, environment, now, idea_id=None):
+    """Read evidence in one pass per environment and use the setup P&L calculation."""
+    current, _ = load_trades(db, environment=environment, owner=owner, idea_id=idea_id, cutoff=now)
+    trades = defaultdict(list)
+    for trade in current:
+        trades[trade["strategy_id"]].append(trade)
+    prior = defaultdict(list)
+    if any(_is_active(trade) for trade in current):
+        rows, _ = load_trades(
+            db, environment=environment, owner=owner, idea_id=idea_id,
+            cutoff=_prior_cutoff(now), historical=True,
+        )
+        for trade in rows:
+            prior[trade["strategy_id"]].append(trade)
+    return {sid: (pnl_from_trades(rows, prior[sid]), rows) for sid, rows in trades.items()}

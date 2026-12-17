@@ -505,3 +505,156 @@ def test_open_requires_broker_reconciled_nonzero_position(disposable_db):
     stale = next(item for item in trades if any(leg["product"] == "MIS" for leg in item["legs"]))
     assert stale["status"] == "cancelled"
     assert stale["reconciliation_reason"] == "stale_intraday"
+
+
+def test_idea_rollup_preserves_trade_identity_and_pnl(disposable_db):
+    from backend.api.services.strategy_ideas import read_ideas
+    from backend.strategies.attribution_models import StrategyIdea
+
+    sf = disposable_db
+    for sid in ("first-setup", "second-setup"):
+        _seed_strategy(sf, sid)
+        for side, price, at in (
+            ("BUY", 100, "2026-12-16T04:00:00Z"),
+            ("SELL", 110, "2026-12-16T04:10:00Z"),
+        ):
+            name = f"{sid}-{side}"
+            seed_intent(sf, run_id=f"r-{sid}", order_id=name)
+            seed_fill(sf, order_id=name, trade_id=name, side=side, at=at)
+            _exec(sf, "UPDATE public.order_trade_fills SET price = :price WHERE trade_id = :id",
+                  {"id": name, "price": price})
+    journal = StrategyJournal(sf, clock=lambda: NOW)
+    ids = {trade["id"] for trade in journal.day(owner=OWNER, environment="live", day=DAY)["trades"]}
+    _exec(sf, "INSERT INTO public.strategy_ideas (id, owner_id, name, kind) VALUES ('si_test', :owner, 'Trend', 'code')",
+          {"owner": OWNER})
+    _exec(sf, "UPDATE public.strategies SET idea_id = 'si_test' WHERE owner_id = :owner", {"owner": OWNER})
+
+    trades = journal.day(owner=OWNER, environment="live", day=DAY)["trades"]
+    assert {trade["id"] for trade in trades} == ids
+    assert {(trade["idea_id"], trade["idea_name"], trade["setup_label"]) for trade in trades} == {
+        ("si_test", "Trend", "Strategy first-setup"), ("si_test", "Trend", "Strategy second-setup"),
+    }
+    params = {"owner": OWNER, "environment": "live", "start": DAY, "end": DAY}
+    metrics = journal.performance(strategy_id="si_test", **params)["metrics"]
+    comparison = journal.performance(group="idea", **params)["rows"]
+    assert comparison[0]["key"] == "si_test" and comparison[0]["metrics"] == metrics
+    assert metrics["trades"] == 2
+    with sf() as db:
+        detail = read_ideas(db, OWNER, [db.get(StrategyIdea, "si_test")], detail=True, now=NOW)[0]
+    assert detail["performance"] == metrics
+    assert detail["idea"]["pnl_total"] == sum(strategy_pnl(sid, "live", session_factory=sf, now=NOW)["total"]
+                                                for sid in ("first-setup", "second-setup"))
+    assert len(detail["compare"]) == 2
+    assert all(len(row["equity_curve"]["per_trade"]) == 1 for row in detail["compare"])
+
+
+def test_strategy_idea_routes_merge_and_archive_with_owner_scope(disposable_db):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from backend.api.routers import strategy_ideas
+    from backend.api.routers.strategies import _strategies_db, require_strategy_owner
+
+    sf = disposable_db
+    app = FastAPI()
+    app.include_router(strategy_ideas.router, prefix="/api")
+    app.dependency_overrides[_strategies_db] = lambda: sf
+    app.dependency_overrides[require_strategy_owner] = lambda: OWNER
+    client = TestClient(app)
+    path = "/api/strategy-ideas"
+
+    def create(name):
+        response = client.post(path, json={"name": name, "kind": "code"})
+        assert response.status_code == 201, response.text
+        return response.json()["id"]
+
+    one, two = create("One"), create("Two")
+    assert client.post(path, json={"name": "One", "kind": "code"}).status_code == 409
+    seed_strategy(sf, sid="identity", account="kite:A")
+    _exec(sf, "UPDATE public.strategies SET idea_id = :idea WHERE id = 'identity'", {"idea": two})
+    merged = client.post(f"{path}/{one}/merge", json={"source_idea_id": two})
+    assert merged.status_code == 200 and merged.json()["setup_count"] == 1
+    assert client.get(f"{path}/{two}").json()["idea"]["status"] == "archived"
+    assert client.get(f"{path}/{one}").json()["setups"][0]["id"] == "identity"
+    assert client.patch(f"{path}/{one}", json={"name": "Renamed", "status": "archived"}).json()["name"] == "Renamed"
+    assert client.get(path).json()["items"] == []
+    assert len(client.get(f"{path}?status=archived").json()["items"]) == 2
+
+    app.dependency_overrides[require_strategy_owner] = lambda: "app:other"
+    assert client.get(f"{path}/{one}").status_code == 404
+    assert client.patch(f"{path}/{one}", json={"name": "Forbidden"}).status_code == 404
+
+
+def test_backfill_preview_and_apply_preserve_setups_and_bindings(disposable_db):
+    from backend.cli.backfill_strategy_ideas import backfill_strategy_ideas
+
+    sf = disposable_db
+    _seed_strategy(sf, "existing")
+    with sf() as db, db.begin():
+        before = backfill_strategy_ideas(db)
+        assert len(before) == 1 and before[0]["setup_ids"] == ["existing"]
+        assert db.scalar(text("SELECT count(*) FROM public.strategy_ideas")) == 0
+        assert backfill_strategy_ideas(db, apply=True) == before
+    with sf() as db, db.begin():
+        assert backfill_strategy_ideas(db, apply=True) == []
+        assert db.execute(text("SELECT id, name, idea_id FROM public.strategies")).one() == (
+            "existing", "Strategy existing", before[0]["id"],
+        )
+        assert db.scalar(text("SELECT strategy_id FROM public.strategy_run_bindings")) == "existing"
+
+
+def test_strategy_idea_builder_matches_configuration_across_trade_contracts(disposable_db, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from backend.api.routers import strategy_ideas
+    from backend.api.routers.strategies import _strategies_db, require_strategy_owner
+    from backend.strategies.repository import SqlAlchemyStrategyRepository
+
+    sf = disposable_db
+    repo = SqlAlchemyStrategyRepository(sf)
+    setup = repo.create_strategy(
+        owner_id=OWNER, name="Original label", description=None, execution_mode="paper", job_kind="finite",
+        account_scope="kite:paper", max_duration_s=900, progress_deadline_s=300, stale_exit_policy="none",
+    )
+    version = repo.create_version(
+        strategy_id=setup.id, source="# [options-ready-made]\ndef live_refusal(params): pass",
+        source_sha256="builder", parameters_schema={"type": "object", "additionalProperties": True},
+        capabilities_snapshot={}, created_by=OWNER,
+    )
+    params = {
+        "structure": "bull_call_spread", "underlying": "NIFTY", "lots": 1, "expiry": "2026-12-22",
+        "legs": [{"option_type": "CE", "side": "BUY", "strike": 25000, "expiry": "2026-12-22"}],
+        "exits": {"time_exit": "15:10"}, "tag": "plan",
+    }
+    repo.save_schedule(
+        strategy_id=setup.id, version_id=version.id, owner_id=OWNER, job_kind="finite", execution_mode="paper",
+        at_time="10:00", params=params,
+    )
+    _exec(sf, """
+        INSERT INTO public.strategy_ideas (id, owner_id, name, kind, structure)
+        VALUES ('si_builder', :owner, 'Spread', 'options', 'bull_call_spread')
+    """, {"owner": OWNER})
+    _exec(sf, "UPDATE public.strategies SET idea_id = 'si_builder' WHERE id = :id", {"id": setup.id})
+
+    app = FastAPI()
+    app.include_router(strategy_ideas.router, prefix="/api")
+    app.dependency_overrides[_strategies_db] = lambda: sf
+    app.dependency_overrides[require_strategy_owner] = lambda: OWNER
+    monkeypatch.setattr(strategy_ideas, "authorize_account_scope", lambda scope: scope)
+    client = TestClient(app)
+    path = "/api/strategy-ideas/si_builder/setup-match"
+    params["expiry"] = "2026-12-29"
+    params["legs"][0].update(strike=25100, expiry=params["expiry"])
+    params["tag"] = "intuition"
+    payload = {
+        "execution_mode": "paper", "account_scope": "kite:paper",
+        "entry": {"kind": "one_off"}, "params": params,
+    }
+    match = client.post(path, json=payload)
+    assert match.status_code == 200, match.text
+    assert match.json()["setup"] == {"id": setup.id, "label": setup.name}
+    params["exits"]["time_exit"] = "14:30"
+    response = client.post(path, json=payload)
+    assert response.status_code == 200
+    assert response.json() == {"setup": None, "suggested_label": "NIFTY · time exit 14:30"}

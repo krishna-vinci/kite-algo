@@ -4457,3 +4457,33 @@ FOR EACH ROW WHEN (
     OLD.runtime_state_json -> 'backend_protection_state' IS DISTINCT FROM
     NEW.runtime_state_json -> 'backend_protection_state'
 ) EXECUTE FUNCTION public.journal_capture_protection_trigger();
+
+-- Strategy ideas parent the existing canonical setup identities.
+CREATE TABLE IF NOT EXISTS public.strategy_ideas (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    structure TEXT,
+    notes TEXT,
+    status TEXT NOT NULL DEFAULT 'active',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT ck_strategy_ideas_kind CHECK (kind IN ('code', 'options')),
+    CONSTRAINT ck_strategy_ideas_status CHECK (status IN ('active', 'archived')),
+    CONSTRAINT uq_strategy_ideas_owner_name UNIQUE (owner_id, name),
+    CONSTRAINT uq_strategy_ideas_id_owner UNIQUE (id, owner_id)
+);
+
+ALTER TABLE public.strategies ADD COLUMN IF NOT EXISTS idea_id TEXT;
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_strategies_idea_owner'
+                   AND conrelid = 'public.strategies'::regclass) THEN
+        ALTER TABLE public.strategies ADD CONSTRAINT fk_strategies_idea_owner
+            FOREIGN KEY (idea_id, owner_id)
+            REFERENCES public.strategy_ideas (id, owner_id) ON DELETE RESTRICT;
+    END IF;
+END
+$$;
+CREATE INDEX IF NOT EXISTS idx_strategies_idea_id ON public.strategies (idea_id);

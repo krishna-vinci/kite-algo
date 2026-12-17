@@ -44,6 +44,7 @@ def test_day_and_performance_route_contract():
     assert client.get("/api/strategies/hs_1/performance?environment=live&from=2026-12-01&to=2026-12-16").json()["metrics"]["win_rate"] == 0.6
     assert client.get("/api/strategies/missing/performance?environment=live&from=2026-12-01&to=2026-12-16").status_code == 404
     assert client.get("/api/analytics/strategies?environment=live&from=2026-12-01&to=2026-12-16&group=template").json()["group"] == "template"
+    assert client.get("/api/analytics/strategies?environment=live&from=2026-12-01&to=2026-12-16&group=idea").json()["group"] == "idea"
     assert client.get("/api/analytics/strategies?environment=live&from=2026-12-17&to=2026-12-16").status_code == 422
 
 

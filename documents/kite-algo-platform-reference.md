@@ -386,6 +386,13 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   - option runs, settlement, repair and rolls: `:1259-1693`
   - Owner actions are in `strategy_owner_actions.py` and option runs in `strategy_option_runs.py`.
   - The supervisor lifecycle is in `backend/api/routers/hosted_lifecycle.py`.
+  - `GET /api/strategy-ideas` and `GET /api/strategy-ideas/{id}` group existing setup
+    identities under an owner-named idea. The detail includes idea and per-setup equity.
+    Create, rename, archive, and merge are handled by `backend/api/routers/strategy_ideas.py`.
+    The builder can check setup configuration with `POST /api/strategy-ideas/{id}/setup-match`.
+    `backend/cli/backfill_strategy_ideas.py` groups builder setups by structure across
+    underlyings and code setups by source hash and normalized name. Merges and backfill
+    update the nullable setup-to-idea link in `strategies.idea_id`.
   - `GET /api/strategies/overview` powers the Strategies list, detail header and dock. It reports
     positions from the strategy book and option-run ledgers, exit distances from protection metrics,
     and only actionable owner alerts (`backend/platform/strategy_overview.py`). The overview reads
@@ -1113,6 +1120,9 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   including legs, charges, exit evidence, incidents and an automatic daily review. Audited fill reassignment
   is shared by the option ledger, attribution and journal. Strategy Performance and the Analytics comparison
   use the same closed trades. See [Journal v3 API](plans/api/journal-v3.md).
+  Day trades carry idea ID, idea name, and setup label. The Performance endpoint accepts an idea ID
+  for a rollup of its setups in the selected environment. Analytics supports `group=idea`
+  alongside the setup and template groupings.
 - **Paper runtime: EXISTS.** Fills, margin and charge heuristics, and account reset/upsert
   (`/api/system/paper/accounts/...`).
 - **Shared runtime helpers.** `backend/algo_runtime` holds account-scope parsing, execution attribution,
