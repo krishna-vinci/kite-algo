@@ -815,3 +815,5 @@ New work starts at `feccdc4`. [Verification and findings](../operations/autonomy
 - **F · Protect settled delivery inventory and corporate action confirmations.** Require realized units, reserve peer inventory and reject superseded holding observations. Delivery remains assisted. 19 checks passed.
 
 - **G · Verify MIS token ownership and alert on missing futures expiry dates.** Added contract and venue checks, IST deadline handling and owner notification retries. MCX remains blocked without verified deadlines and authority. 64 targeted tests plus 3 roll and 6 MIS cases passed.
+
+- **B · Require exact disarm and same-day retirement evidence.** Closed a race when alert history precedes the trigger counter. A lost cancellation response or a change of broker day cannot clear an outstanding obligation. 125 unit and 6 selected database cases passed.

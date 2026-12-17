@@ -353,6 +353,56 @@ def qualified_basket(factory, kite, monkeypatch):
     return store, run
 
 
+def test_failed_recheck_before_post_leaves_exit_clear(qualified_basket, kite, factory):
+    store, run = qualified_basket
+    kite.positions = Mock(side_effect=[{"net": kite.book}, OSError("rate limited")])
+    backup_stop.place_backup_stops(run, kite, session_factory=factory)
+    current = store.get_run(run.strategy_run_id)
+    assert current.metadata["backup_stops"]["structure"]["state"] == "not_sent"
+    assert not backup_stop.backup_pending(current)
+    assert backup_stop.cancel_backup_stops(run.strategy_run_id, kite, session_factory=factory)
+    assert not any(method == "POST" for method, _, _ in kite.events)
+
+
+def test_basket_delete_reply_after_midnight_cannot_use_the_new_daily_book(qualified_basket, kite, factory, monkeypatch):
+    store, run = qualified_basket
+    backup_stop.place_backup_stops(run, kite, session_factory=factory)
+    clock = Mock(return_value="2026-12-17T18:29:59+00:00")
+    monkeypatch.setattr(backup_stop, "_now", clock)
+    delete = backup_stop.KiteAlerts.delete
+
+    def late_reply(client, uuid):
+        delete(client, uuid)
+        clock.return_value = "2026-12-17T18:30:01+00:00"
+
+    monkeypatch.setattr(backup_stop.KiteAlerts, "delete", late_reply)
+    assert not backup_stop.cancel_backup_stops(run.strategy_run_id, kite, session_factory=factory)
+    assert not backup_stop.cancel_backup_stops(run.strategy_run_id, kite, session_factory=factory)
+    assert backup_stop.backup_pending(store.get_run(run.strategy_run_id))
+
+
+def test_enabled_trigger_disarmed_despite_lost_reply(qualified_basket, kite, factory, monkeypatch):
+    store, run = qualified_basket
+    run_id = run.strategy_run_id
+    backup_stop.place_backup_stops(run, kite, session_factory=factory)
+    kite.history["alert-1"] = [{"confirmed_orders": {"a": "short", "b": "other"}}]
+    delete = backup_stop.KiteAlerts.delete
+
+    def lost_reply(client, uuid):
+        assert backup_stop.backup_triggered(store.get_run(run_id))
+        delete(client, uuid)
+        raise OSError("delete response lost")
+
+    monkeypatch.setattr(backup_stop.KiteAlerts, "delete", lost_reply)
+    assert not backup_stop.cancel_backup_stops(run_id, kite, session_factory=factory, monitor_only=True)
+    assert not kite.alerts
+    assert not backup_stop.cancel_backup_stops(run_id, kite, session_factory=factory)
+    current = store.get_run(run_id)
+    assert backup_stop.backup_pending(current) and backup_stop.backup_triggered(current)
+    assert current.metadata["backup_stops"]["structure"]["children"] == {"a": "short", "b": "other"}
+    assert sum(method == "DELETE" for method, _, _ in kite.events) == 1
+
+
 def test_one_qualified_basket_survives_lost_create_and_disable(qualified_basket, kite, factory, monkeypatch):
     store, run = qualified_basket
     kite.lose_create_reply = True

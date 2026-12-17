@@ -210,11 +210,16 @@ def place_backup_stops(run, kite=None, *, session_factory=SessionLocal):
             # Revalidate after releasing the intent transaction. An exit that
             # raced the commit can no longer authorize an overlapping create.
             stop = current.metadata["backup_stops"]["structure"]
-            if (not backup_stop_enabled() or not _still_authorized(current, stop)
-                    or backup_basket.preflight(db, current, client, _now()) != stop["owner_run_id"]):
+            try:
+                with db.begin_nested():
+                    if (not backup_stop_enabled() or not _still_authorized(current, stop)
+                            or backup_basket.preflight(db, current, client, _now()) != stop["owner_run_id"]):
+                        raise ValueError("Option structure changed before create")
+            except Exception:
+                # The run lock is still held and the POST has not begun.
                 stop.update(state="not_sent", verified_retired_at=_now())
                 _save(db, store, current)
-                raise ValueError("Option structure changed before create")
+                raise
             stop["uuid"] = client.create(intent)["uuid"]
             stop["state"] = "checking"
             _save(db, store, current)
@@ -287,16 +292,17 @@ def _check_stop(client, stop, disarm):
             return False
         if not disarm:
             return alert["status"] == "enabled"
+        before_delete = _now()
         client.delete(stop["uuid"])
         after = _inspect(client, stop)
         if stop.get("triggered") or (after and after["status"] != "deleted"):
             return False
-        stop.update(cancelled=True, deletion_checked_at=_now())
+        stop.update(cancelled=True, deletion_checked_at=before_delete)
     if not _same_session(stop["deletion_checked_at"]) or not _broker_clear(client.kite, stop):
         stop.setdefault("ambiguous_activity_at", _now())
         return False
     # A later empty daily order book cannot account for an earlier possible BUY.
-    if stop.get("ambiguous_activity_at"):
+    if stop.get("ambiguous_activity_at") or not _same_session(stop["deletion_checked_at"]):
         return False
     stop["verified_retired_at"] = _now()
     return True
@@ -323,8 +329,9 @@ def _basket_check(db, store, run, client, disarm):
                 return False
             if len(client.find(stop["name"])) != 1:
                 raise ValueError("Duplicate option alert")
+            before_delete = _now()
             client.delete(stop["uuid"])
-            stop["deletion_checked_at"] = _now()
+            stop["deletion_checked_at"] = before_delete
             alert = _inspect(client, stop)
     if stop.get("triggered") and not stop.get("triggered_at"):
         run.metadata["backup_stop_exit_started"] = True
@@ -335,9 +342,18 @@ def _basket_check(db, store, run, client, disarm):
         if stop.get("verified_retired_at"):
             return True
         alert = _inspect(client, stop)
+    if stop.get("triggered") and alert and alert["status"] == "enabled":
+        # A trigger need not disable the alert. Disarm the exact owned
+        # basket before waiting on its children, even on monitor passes.
+        backup_basket.readback(alert, stop)
+        if [item["uuid"] for item in client.find(stop["name"])] != [stop["uuid"]]:
+            return False
+        client.delete(stop["uuid"])
+        alert = _inspect(client, stop)
     if alert and alert["status"] not in {"deleted", "disabled"}:
         return False
-    if any(item["uuid"] != stop["uuid"] for item in client.find(stop["name"])):
+    expected = [stop["uuid"]] if alert and alert["status"] == "disabled" else []
+    if [item["uuid"] for item in client.find(stop["name"])] != expected:
         return False
     if not stop.get("triggered") and not (stop.get("deletion_checked_at")
                                           and _same_session(stop["deletion_checked_at"])):
@@ -352,6 +368,8 @@ def _basket_check(db, store, run, client, disarm):
         stop.update(state="working", verified_at=_now())
         _save(db, store, run)
         return False
+    if not stop.get("triggered") and not _same_session(stop["deletion_checked_at"]):
+        raise ValueError("Broker snapshots crossed a session boundary")
     if stop.get("triggered"):
         if alert and alert["status"] == "disabled":
             client.delete(stop["uuid"])
