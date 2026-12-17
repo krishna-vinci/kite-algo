@@ -6,7 +6,7 @@ set -uo pipefail
 REPO="${KITE_ALGO_REPO:-$HOME/kite-algo}"
 STATE="${XDG_STATE_HOME:-$HOME/.local/state}/kite-algo-watchdog"
 mkdir -p "$STATE"
-NTFY_URL="$(awk -F= '/^NTFY_PRIMARY_URL=/{sub(/^NTFY_PRIMARY_URL=/,""); gsub(/["' ]/,""); print; exit}' "$REPO/.env")"
+NTFY_URL="$(sed -n 's/^NTFY_PRIMARY_URL=//p' "$REPO/.env" | head -n1 | tr -d "\"' ")"
 [ -n "$NTFY_URL" ] || { echo "NTFY_PRIMARY_URL missing" >&2; exit 1; }
 
 send() { # $1 title, $2 message, $3 priority
