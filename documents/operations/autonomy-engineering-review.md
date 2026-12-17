@@ -28,3 +28,12 @@ The opt-in restart path requires an account-scoped sample with a maximum lifetim
 - tests/api/test_option_run_exit_api.py checks stale review, duplicate arm, new generation rearm and preservation of a waiting incident.
 
 `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated timeout 120 .venv/bin/python -m pytest tests/strategies/test_live_limit_orders.py tests/api/test_option_run_exit_api.py -k 'increase_rechecks_incident or arm_requires' -q --tb=short --show-capture=no` reproduced 4 failures before the fix. `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated timeout 120 .venv/bin/python -m pytest tests/strategies/test_live_limit_orders.py tests/api/test_option_run_exit_api.py -q -x --tb=short --show-capture=no` passed 64 tests and 11 subtests with 2 existing warnings. Two earlier runs passed 60 tests then failed a new fixture comparison because save_run normalizes nulls. Now compares persisted incidents on both sides of the rejected request.
+
+## C · Refuse to drop a nonempty session ledger during rollback
+
+- backend/alembic/versions/20261218_session_decisions.py takes an exclusive lock and refuses downgrade with any decision present.
+- tests/integration/test_session_decision_rollback_postgres.py checks the empty rollback and refusal with a committed decision against a migrated disposable local PostgreSQL database.
+
+`SESSION_DECISION_PG_TEST=1 PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated timeout 120 .venv/bin/python -m pytest tests/integration/test_session_decision_rollback_postgres.py -q -x --tb=short --show-capture=no` failed before guard, then passed 1 test with 1 existing warning. Empty downgrade exercised inside a rolled back transaction. Nonempty test seeds a no-op, the guard is independent of decision status.
+
+No deployment, external services or order actions. Root coordinates broader suites and docs. Writer test exercises dispatch with a fake intent handler. It does not exercise an external venue.

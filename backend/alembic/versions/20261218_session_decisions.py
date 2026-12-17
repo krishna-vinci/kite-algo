@@ -57,4 +57,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_hosted_session_decisions_pending
 
 
 def downgrade():
-    op.drop_table("hosted_session_decisions")
+    op.execute("""
+        LOCK TABLE public.hosted_session_decisions IN ACCESS EXCLUSIVE MODE;
+        DO $$ BEGIN
+            IF EXISTS (SELECT 1 FROM public.hosted_session_decisions)
+            THEN RAISE EXCEPTION 'Cannot discard hosted session decisions'; END IF;
+        END $$;
+        DROP TABLE public.hosted_session_decisions;
+    """)

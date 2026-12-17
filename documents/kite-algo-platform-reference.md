@@ -1474,3 +1474,5 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
 - `backend/broker_api/session/restart_probe.py` checks the account profile, holdings, orders, position marks, margin availability and connected stream status for recovery. The API and market runtime compare the system session row version. A rotation invalidates evidence. A verified rotation wakes the order and trade readers. Deployed services must share the current schema and protocol.
 
 - `backend/strategies/live_adapter.py` supplies `before_send` for increasing option steps. `manual_intervention.py` treats a changed digest or generation as unarmed. A clean run can be explicitly armed again. Consent is never copied across a resize.
+
+- The downgrade in `backend/alembic/versions/20261218_session_decisions.py` requires an empty ledger under an exclusive table lock. Keep a compatible reader and writer when decisions exist.

@@ -797,3 +797,5 @@ New work starts at `feccdc4`. [Verification and findings](../operations/autonomy
 - **C · Verify restored broker and stream identity before session recovery.** Tested invalidated credentials, delayed callbacks from a replaced ticker, transient probe retries, expired evidence and rotation on disposable PostgreSQL. Updated stream polling and account ingest wake-up. No real credentials used.
 
 - **B · Recheck option increases at handoff and invalidate outdated intervention consent.** The independent review found the option preflight was missing from actual dispatch and a resized run could show obsolete consent. Reproduced and fixed both. 64 tests and 11 subtests passed.
+
+- **C · Refuse to drop a nonempty session ledger during rollback.** An empty disposable ledger rolled back. A populated ledger rejected downgrade and retained its decision.
