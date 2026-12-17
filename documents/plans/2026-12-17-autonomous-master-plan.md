@@ -833,3 +833,5 @@ New work starts at `feccdc4`. [Verification and findings](../operations/autonomy
 - **B · Value mixed setup books and alert on outstanding stops.** Verified a ₹525 attributed day loss including one charge for two partial fills. Manual inventory was excluded. A missing open mark blocks valuation. An unresolved stop outside verified hours alerts without submitting a reduction.
 
 - **A · Keep after-hours watchdog coverage for unsettled work.** Unresolved setup stops, uncertain reductions and open broker claims keep the watchdog active with no visible position. Fifty checks and five database tests passed across B3 and A4.
+
+- **B · Expose recorded backup status on owner option runs.** The existing list and detail responses show unverified or overdue readback, pending triggers, incomplete retirement and server-only status. A retired alert cannot hide residual exit work. Forty-seven targeted checks passed.

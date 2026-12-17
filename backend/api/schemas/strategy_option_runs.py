@@ -40,6 +40,16 @@ class OptionRunLegResponse(BaseModel):
     state: str
 
 
+class OptionBackupProtectionResponse(BaseModel):
+    """Recorded backup evidence only. This is not a server health check."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    state: Literal["server_only", "unverified", "triggered", "retiring"]
+    reason: str
+    observed_at: Optional[str] = None
+
+
 class OptionRunResponse(BaseModel):
     """One option run as the options UI shows it."""
 
@@ -53,6 +63,7 @@ class OptionRunResponse(BaseModel):
     expiry: str = ""
     product: str = ""
     protective_exit_unresolved: bool = False
+    backup_protection: OptionBackupProtectionResponse
     #: ``plan`` | ``intuition`` | ``None`` - how the owner tagged the entry.
     tag: Optional[str] = None
     #: Per-run coverage. ``unknown`` means the run's own state could not be read;

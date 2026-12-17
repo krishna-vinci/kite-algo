@@ -583,6 +583,9 @@ async def test_an_owned_run_with_unreadable_state_is_unknown_not_404(
     body = response.json()
     assert body["run"]["option_run_id"] == "opt_run_1"
     assert body["run"]["status"] == "unknown"
+    assert body["run"]["backup_protection"] == {
+        "state": "unverified", "reason": "inventory_unknown", "observed_at": None,
+    }
     assert body["run"]["coverage"] == "unknown"
     # The binding edge proves ownership and the frozen plan still describes the
     # INTENDED structure, but no own quantity is claimed: unreadable evidence
@@ -663,7 +666,48 @@ async def test_list_shape_matches_the_contract(session_factory, monkeypatch):
         ],
         "repairable": False,
         "protection_owner": None,
+        "backup_protection": {"state": "server_only", "reason": "paper_run", "observed_at": None},
     }
+
+
+@pytest.mark.asyncio
+async def test_option_backup_reports_inventory_on_both_routes_without_claiming_live_coverage(
+    session_factory, monkeypatch,
+):
+    run = _durable_run()
+    run.metadata["execution_environment"] = "live"
+    snapshot = _FakeSnapshot([_run_row()], {"coverage": "known"})
+    async with _client(
+        session_factory, monkeypatch, snapshot=snapshot, run_store=_FakeRunStore({"opt_run_1": run})
+    ) as client:
+        strategy_id = await _create(client)
+        base = f"{BASE}/{strategy_id}/option-runs"
+
+        async def check(state, reason, observed=None):
+            listed = (await client.get(f"{base}?environment=live")).json()["runs"][0]
+            detail = (await client.get(f"{base}/opt_run_1?environment=live")).json()["run"]
+            assert listed["backup_protection"] == detail["backup_protection"] == {
+                "state": state, "reason": reason, "observed_at": observed,
+            }
+
+        await check("server_only", "kite_unqualified")
+        now = datetime.now(timezone.utc).isoformat()
+        stop = {"uuid": "private", "state": "armed", "verified_at": now}
+        run.metadata["backup_stops"] = {"structure": stop}
+        await check("unverified", "broker_unverified", now)
+        stop["verified_at"] = "2020-01-01T00:00:00+00:00"
+        await check("unverified", "readback_overdue", stop["verified_at"])
+        run.metadata["backup_stop_exit_started"] = True
+        await check("retiring", "retirement_unconfirmed")
+        stop.update(triggered=True, triggered_at=now)
+        await check("triggered", "trigger_pending", now)
+        stop.update(triggered=False, state="retired", verified_retired_at=now)
+        await check("triggered", "residual_exit_pending", now)
+        run.status = "exited"
+        snapshot._rows[0].update(status="exited", protective_exit_unresolved=True)
+        await check("triggered", "residual_exit_pending", now)
+        snapshot._rows[0]["protective_exit_unresolved"] = False
+        await check("server_only", "trigger_reconciled", now)
 
 
 @pytest.mark.asyncio

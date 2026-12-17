@@ -35,6 +35,7 @@ from sqlalchemy import select
 
 from backend.api.routers.strategies import require_strategy_owner
 from backend.api.schemas.strategy_option_runs import (
+    OptionBackupProtectionResponse,
     OptionRunDetailResponse,
     OptionRunEdgeResponse,
     OptionRunFrozenResponse,
@@ -566,7 +567,73 @@ def _run_tag(run: Any, entry_plan: Any) -> Optional[str]:
     return str(tag) if tag in ("plan", "intuition") else None
 
 
-def _option_run_out(row: Mapping[str, Any], reads: _RunReads) -> OptionRunResponse:
+def _backup_protection(run: Any, environment: str, row: Mapping[str, Any]) -> OptionBackupProtectionResponse:
+    """Report recorded evidence without reading Kite or certifying an armed alert."""
+    from backend.options.protection.ownership import TERMINAL_RUN_STATUSES
+
+    metadata = getattr(run, "metadata", None)
+    unknown = OptionBackupProtectionResponse(state="unverified", reason="inventory_unknown")
+    if not isinstance(metadata, dict) or metadata.get("execution_environment", environment) != environment:
+        return unknown
+    stops = metadata.get("backup_stops", {})
+    if not isinstance(stops, dict):
+        return unknown
+    if not stops:
+        return OptionBackupProtectionResponse(
+            state="server_only", reason="kite_unqualified" if environment == "live" else "paper_run",
+        )
+    now = datetime.now(timezone.utc)
+
+    def observed(value):
+        if isinstance(value, str):
+            try:
+                stamp = datetime.fromisoformat(value)
+                if stamp.tzinfo and stamp <= now:
+                    return stamp.astimezone(timezone.utc).isoformat()
+            except (ValueError, OverflowError):
+                pass
+        return None
+
+    pending, retired = [], []
+    for stop in stops.values():
+        if not isinstance(stop, dict):
+            return unknown
+        closed = observed(stop.get("verified_retired_at"))
+        if stop.get("triggered") or (stop.get("triggered_at") and not closed):
+            return OptionBackupProtectionResponse(
+                state="triggered", reason="trigger_pending", observed_at=observed(stop.get("triggered_at")),
+            )
+        if closed:
+            retired.append(closed)
+        else:
+            pending.append(stop)
+    if not pending:
+        reason = "retired"
+        if any(stop.get("triggered_at") for stop in stops.values()):
+            # Retiring an alert does not close residual shorts or long hedges.
+            if (run.status not in TERMINAL_RUN_STATUSES or row.get("status") != run.status
+                    or row.get("protective_exit_unresolved") is not False):
+                return OptionBackupProtectionResponse(
+                    state="triggered", reason="residual_exit_pending", observed_at=max(retired),
+                )
+            reason = "trigger_reconciled"
+        elif all(stop.get("state") == "not_sent" for stop in stops.values()):
+            reason = "not_sent"
+        return OptionBackupProtectionResponse(state="server_only", reason=reason, observed_at=max(retired))
+    if metadata.get("backup_stop_exit_started") or any(
+        stop.get("cancelled") or stop.get("deletion_checked_at") for stop in pending
+    ):
+        return OptionBackupProtectionResponse(state="retiring", reason="retirement_unconfirmed")
+    if len(pending) != 1 or pending[0].get("state") != "armed":
+        return unknown
+    stamp = observed(pending[0].get("verified_at"))
+    overdue = not stamp or (now - datetime.fromisoformat(stamp)).total_seconds() > 60
+    return OptionBackupProtectionResponse(
+        state="unverified", reason="readback_overdue" if overdue else "broker_unverified", observed_at=stamp,
+    )
+
+
+def _option_run_out(row: Mapping[str, Any], reads: _RunReads, environment: str) -> OptionRunResponse:
     run_id = str(row.get("option_run_id") or "")
     plans = reads.plans(row)
     source = _source_plan(row, plans)
@@ -590,6 +657,7 @@ def _option_run_out(row: Mapping[str, Any], reads: _RunReads) -> OptionRunRespon
         product=str(row.get("product") or ""),
         protective_exit_unresolved=bool(row.get("protective_exit_unresolved")),
         tag=_run_tag(reads.durable_run(run_id), entry_plan),
+        backup_protection=_backup_protection(reads.durable_run(run_id), environment, row),
         coverage=str(row.get("coverage") or COVERAGE_UNKNOWN),
         legs=_legs_out(
             row,
@@ -908,7 +976,7 @@ async def list_option_runs(
         strategy_id=str(strategy_id),
         coverage=str(coverage.get("coverage") or COVERAGE_UNKNOWN),
         coverage_reason=str(coverage.get("reason") or ""),
-        runs=[_option_run_out(row, reads) for row in rows],
+        runs=[_option_run_out(row, reads, env) for row in rows],
     )
 
 
@@ -963,7 +1031,7 @@ async def get_option_run(
         _run_store(request, session_factory),
         _protection_owner_store(request, session_factory),
     )
-    run_out = _option_run_out(row, reads)
+    run_out = _option_run_out(row, reads, env)
     durable_run = reads.durable_run(str(option_run_id))
     return OptionRunDetailResponse(
         run=run_out,

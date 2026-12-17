@@ -1511,3 +1511,5 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
 - `backend/strategies/setup_loss.py` uses current-day flows and carried quantities, excluding stale closed history. Zero net positions need no current price, but a closed carry still requires verified basis. `setup_loss_monitor.py` alerts outside verified hours and limits automatic reductions to verified MIS obligations.
 
 - `backend/platform/status.py` adds `work_pending` to authenticated watchdog evidence. `scripts/ops/watchdog.py` raises an after-hours incident for outstanding work. Only a fresh known-clear response resolves that incident.
+
+- `backend/api/routers/strategy_option_runs.py` reports `backup_protection` on owner option runs from stored inventory. A triggered alert stays pending through residual exit work. Server-only means there is no confirmed broker backup. The endpoint makes no broker request and gives no assurance about application availability.
