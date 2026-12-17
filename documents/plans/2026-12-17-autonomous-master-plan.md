@@ -787,3 +787,9 @@ Claude runs targeted Vitest and ESLint on changed pages plus TypeScript checks f
 **Next engineering check.** Measure protection wake-up delay under representative peak load while keeping the total latency limit. Then repeat the recovery and category checks on the candidate before starting the five practice sessions. Review [Phase A evidence](../operations/phase-a-verification.md), [development checks and commands](../operations/autonomy-development.md) and [qualification procedure](../operations/autonomy-qualification.md). Counts overlap across runs.
 
 **Ownership.** Codex reviewed and committed the work. DeepSeek via OpenCode Go assisted with bounded reading. External source and API detail transfers were blocked by automatic approval review. Claude provided general interface guidance and Sol implemented and tested the frontend locally. Release coordination and all authority decisions remain as defined in §4.
+
+### 5.2 Independent review and remaining engineering · 18 December 2026
+
+New work starts at `feccdc4`. [Verification and findings](../operations/autonomy-engineering-review.md) record the scope, commands and evidence. Live proofs are deferred by Krishna. No deployments or live activity.
+
+- **B · Prevent stale loss forms from reopening closed lanes.** Reproduced a pre-kill settings map replacing a subsequent closure. The owner UI now binds changes to the settings revision, with server-side rejection of stale edits and mixed policy and lane changes.

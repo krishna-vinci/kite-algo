@@ -1291,3 +1291,23 @@ def test_unreadable_settings_are_never_an_absent_cap(monkeypatch):
         plan={"account_id": "kite:A"}, environment="live", session_factory=unavailable
     )
     assert evidence["account_loss_settings_unavailable"] is True
+
+
+@pytest.mark.asyncio
+async def test_stale_settings_cannot_undo_a_kill(client, session_factory, gate_session):
+    url = f"{BASE}/live-settings"
+    lanes = {"cnc": False, "mis": False, "futures": False, "options": True}
+    old = await client.put(url, json={"lanes": lanes, "expected_updated_at": None})
+    closed = {key: False for key in lanes}
+    platform_settings.update_live_settings(closed, actor_id="kill", session_factory=session_factory)
+    stale = {"lanes": lanes, "account_daily_loss_mode": "alert_only", "account_daily_loss_cap_inr": 500}
+    assert (await client.put(url, json=stale)).status_code == 409
+    version = old.json()["updated_at"]
+    assert (await client.put(url, json={"lanes": lanes, "expected_updated_at": version})).status_code == 409
+    assert (await client.put(url, json={**stale, "expected_updated_at": version})).status_code == 409
+    current = (await client.get(url)).json()
+    assert current["lanes"] == closed
+    updated = await client.put(url, json={**stale, "lanes": closed, "expected_updated_at": current["updated_at"]})
+    assert updated.status_code == 200
+    assert updated.json()["lanes"] == closed
+    assert len(_audit_rows(session_factory)) == 3

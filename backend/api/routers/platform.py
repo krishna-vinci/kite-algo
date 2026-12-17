@@ -76,6 +76,7 @@ from backend.platform import trading_readiness
 from backend.platform.settings import (
     LIVE_LANE_KEYS,
     InvalidLossPolicy,
+    StaleLiveSettings,
     SettingsUnavailable,
     read_live_settings,
     update_live_settings,
@@ -221,6 +222,8 @@ def update_live_settings_route(
             session_factory=session_factory,
             **payload.model_dump(exclude_unset=True, exclude={"lanes", "reason"}),
         )
+    except StaleLiveSettings as exc:
+        raise HTTPException(409, str(exc)) from exc
     except InvalidLossPolicy as exc:
         raise HTTPException(422, str(exc)) from exc
     return _settings_response(session_factory=session_factory)

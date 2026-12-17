@@ -111,6 +111,10 @@ class SettingsUnavailable(RuntimeError):
     """The persisted policy could not be verified."""
 
 
+class StaleLiveSettings(ValueError):
+    """An intervening settings write requires a new owner review."""
+
+
 class InvalidLossPolicy(ValueError):
     """A submitted mode and threshold do not describe a valid policy."""
 
@@ -197,6 +201,7 @@ def _write_once(
     account_daily_loss_cap_inr: Any,
     account_daily_loss_mode: Any,
     require_explicit_mode: bool,
+    expected_updated_at: Any,
     actor_id: str,
     reason: Optional[str],
     moment: datetime,
@@ -207,6 +212,8 @@ def _write_once(
             PlatformLiveSetting.settings_id == LIVE_SETTINGS_SINGLETON_ID
         )
     ).scalar_one_or_none()
+    if expected_updated_at is not UNSET and expected_updated_at != (row.updated_at if row else None):
+        raise StaleLiveSettings("Live settings changed. Refresh and review the current settings.")
     previous = normalise_lanes(row.lanes) if row is not None else {}
     previous_cap = row.account_daily_loss_cap_inr if row else None
     previous_mode = row.account_daily_loss_mode if row else "disabled"
@@ -225,6 +232,10 @@ def _write_once(
     elif account_daily_loss_cap_inr is UNSET:
         raise InvalidLossPolicy("Specify account_daily_loss_cap_inr with account_daily_loss_mode")
     stored_cap = _validated_cap(mode, cap)
+    # A loss form from an older client can carry a pre-kill lane map.
+    if (require_explicit_mode and row is not None and lanes != previous
+            and (account_daily_loss_cap_inr is not UNSET or account_daily_loss_mode is not UNSET)):
+        raise StaleLiveSettings("Update lanes and loss policy separately.")
     if row is None:
         session.add(
             PlatformLiveSetting(
@@ -268,6 +279,7 @@ def update_live_settings(
     account_daily_loss_cap_inr: Any = UNSET,
     account_daily_loss_mode: Any = UNSET,
     require_explicit_mode: bool = False,
+    expected_updated_at: Any = UNSET,
     session_factory: Optional[Callable[[], Any]] = None,
     now: Optional[datetime] = None,
     on_write: Optional[Callable[[Any], None]] = None,
@@ -297,6 +309,7 @@ def update_live_settings(
                     account_daily_loss_cap_inr=account_daily_loss_cap_inr,
                     account_daily_loss_mode=account_daily_loss_mode,
                     require_explicit_mode=require_explicit_mode,
+                    expected_updated_at=expected_updated_at,
                     actor_id=actor,
                     reason=reason,
                     moment=moment,

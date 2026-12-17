@@ -138,7 +138,11 @@ export function LiveTradingPanel() {
   const now = useNow();
   const query = usePlatformLiveSettings();
   const mutation = useUpdatePlatformLiveSettings();
-  const [asking, setAsking] = useState<Change | null>(null);
+  const [confirmation, setConfirmation] = useState<{ change: Change; version: string | null } | null>(null);
+  const asking = confirmation?.change ?? null;
+  function setAsking(change: Change | null) {
+    setConfirmation(change ? { change, version: query.data?.updated_at ?? null } : null);
+  }
   const settings = query.data;
 
   if (query.isLoading) {
@@ -168,6 +172,7 @@ export function LiveTradingPanel() {
     const lanes = "lane" in change ? { ...settings.lanes, [change.lane]: change.on } : settings.lanes;
     try {
       await mutation.mutateAsync({
+        expected_updated_at: confirmation ? confirmation.version : settings.updated_at,
         lanes,
         ...("cap" in change ? { account_daily_loss_cap_inr: change.cap } : {}),
         ...("mode" in change ? { account_daily_loss_mode: change.mode } : {}),
@@ -195,7 +200,7 @@ export function LiveTradingPanel() {
   }
 
   const askingLane = asking && "lane" in asking ? LANES.find((item) => item.key === asking.lane) : null;
-  const askingMode = asking && "mode" in asking ? asking.mode : null;
+  const askingMode = asking && "mode" in asking && isAccountLossMode(asking.mode) ? asking.mode : null;
   const mode = settings.account_daily_loss_mode;
   const cap = settings.account_daily_loss_cap_inr ?? null;
   const saving = mutation.isPending || query.isFetching || query.isError;

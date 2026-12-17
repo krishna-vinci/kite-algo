@@ -55,6 +55,7 @@ class PlatformLiveSettingsUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     lanes: PlatformLanes
+    expected_updated_at: Optional[datetime] = None
     # Omit both to preserve policy. Changing mode requires an explicit threshold.
     account_daily_loss_mode: Optional[Literal["disabled", "alert_only", "automatic"]] = None
     account_daily_loss_cap_inr: Optional[float] = Field(default=None, ge=0, strict=True, allow_inf_nan=False)

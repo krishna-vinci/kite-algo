@@ -1468,3 +1468,5 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
 - [Owner recovery checks](operations/autonomy-development.md#b--final-owner-interface-checks) reproduce concurrent polling during an exit commit using independent SQLite connections. The production store is unchanged by this test fix.
 
 - The mixed-load [timing breakdown](operations/autonomy-development.md#d3--protection-timing-breakdown) separates wake-up delay from evaluator duration. The release limit applies to total time. Capacity remains unqualified.
+
+- `backend/platform/settings.py` checks `expected_updated_at` under the existing settings write lock. The owner panel supplies the reviewed revision, including a null first write. A loss edit cannot change an existing lane map. Stale revisions return HTTP 409.

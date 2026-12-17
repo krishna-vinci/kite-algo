@@ -63,6 +63,7 @@ describe("LiveTradingPanel", () => {
     await waitFor(() => expect(apiMocks.updatePlatformLiveSettings).toHaveBeenCalledTimes(1));
     expect(apiMocks.updatePlatformLiveSettings.mock.calls[0][0]).toEqual({
       lanes: { cnc: true, mis: true, futures: false, options: false },
+      expected_updated_at: SETTINGS.updated_at,
       reason: "Changed in Settings",
     });
   });
@@ -112,6 +113,7 @@ describe("LiveTradingPanel", () => {
     await user.click(screen.getByRole("button", { name: "Confirm loss policy" }));
     await waitFor(() => expect(apiMocks.updatePlatformLiveSettings.mock.calls[0]?.[0]).toEqual({
       lanes: SETTINGS.lanes, account_daily_loss_mode: "automatic", account_daily_loss_cap_inr: 0,
+      expected_updated_at: SETTINGS.updated_at,
       reason: "Changed in Settings",
     }));
   });
@@ -124,6 +126,7 @@ describe("LiveTradingPanel", () => {
     expect(screen.queryByLabelText("Account loss response")).not.toBeInTheDocument();
     await user.click(screen.getByRole("switch", { name: "Delivery with real money" }));
     await waitFor(() => expect(apiMocks.updatePlatformLiveSettings.mock.calls[0]?.[0]).toEqual({
+      expected_updated_at: SETTINGS.updated_at,
       lanes: { ...SETTINGS.lanes, cnc: false }, reason: "Changed in Settings",
     }));
   });

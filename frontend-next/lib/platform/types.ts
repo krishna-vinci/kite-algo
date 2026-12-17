@@ -21,6 +21,7 @@ export type PlatformLiveSettings = {
 };
 
 export type PlatformLiveSettingsPayload = {
+  expected_updated_at?: string | null;
   lanes: PlatformLiveLanes;
   /** Mode-cap changes on current servers supply both fields. */
   account_daily_loss_mode?: AccountLossMode;
