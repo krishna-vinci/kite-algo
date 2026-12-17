@@ -52,3 +52,28 @@ No deployment, external services or order actions. Root coordinates broader suit
 
 
 `PYTHON_DOTENV_DISABLED=1 RECONCILIATION_PG_ADMIN=postgresql://postgres:testonly@127.0.0.1:15433/postgres DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated timeout 180 .venv/bin/python -m pytest tests/integration/test_hosted_live_phase2b_protection_postgres.py -k 'rejected_ato_child or live_exit_attempts_backup_stop' -q -x --tb=short --show-capture=no --disable-warnings` passed 6 tests, 38 deselected, 8 warnings. Earlier `-k rejected_ato_child` passed once.
+
+## E · Record and replay bounded paper clock and ordered stream sessions
+
+- `sdk/python/kite_algo_worker/cadence.py` reports typed session decisions to the opt-in paper observer and records inbound ordered ticks and feed or clock gaps. The optional `mode="full"` stream requests depth. Unrecorded cadence callers keep their existing behavior.
+- `sdk/python/kite_algo_worker/practice_capture.py` records one ordered tick or built-in clock session with an initially flat paper book and no prior session cursor. It pins the version, captures typed callback inputs, hashes complete proposal terms and state, and records observed execution-request status. Arbitrary response data, state values and scope identifiers stay off tape.
+- `sdk/python/kite_algo_worker/practice_session_replay.py` runs the same hosted source and cadence callback against the tape, rederives state and proposal fingerprints, and uses the local fill model only for matching requested plans.
+- `sdk/python/kite_algo_worker/practice.py` recognizes cassette session frames, checks full proposal fingerprints on new tapes, retains old target fingerprint checks on old tapes, and refuses simulated outcomes for unmodeled protection or explicit order instructions. Scope includes contribution-period validation and repeated period refusals in the local fill adapter.
+- `backend/strategies/practice_retention.py` reserves the per-attempt budget under a workspace lock. It prunes only the tape registered after confirmed cleanup, using an inode check and refusing symlinks. The defaults are 256 MiB and seven days.
+- `backend/strategies/supervisor.py` enforces the reservation before spawn and registers completion only for confirmed process cleanup.
+- `tests/sdk/test_worker_practice_capture.py` proves tick and clock parity from the hosted cadence, distinct observed and simulated fills, overflow, disconnection, privacy and complete proposal fingerprints.
+- `tests/strategies/test_practice_retention.py` proves atomic quota, expiry only after cleanup, preservation of replaced link targets and the paper-only capture scope.
+- `examples/hosted_platform/autonomy/paper_session_capture.py` provides an executable hosted example using a pinned instrument and full-depth ordered feed.
+- `examples/hosted_platform/autonomy/README.md` documents setup, storage and replay coverage boundaries.
+
+### Verification
+
+```sh
+PYTHONPATH=sdk/python PYTHON_DOTENV_DISABLED=1 DATABASE_URL=sqlite:///:memory: .venv/bin/python -m pytest tests/sdk/test_worker_practice_capture.py tests/sdk/test_worker_practice.py tests/sdk/test_cadence.py tests/sdk/test_hosted_bootstrap.py tests/sdk/test_session_decisions.py tests/strategies/test_practice_retention.py tests/strategies/test_supervisor.py -q -x --tb=short
+```
+
+103 passed in 4.84 seconds. These tests use fake market, worker API and paper request surfaces. The ordered example delivered and requested one target once, rederived three callback states, simulated a later fill of two units and retained the paper response as queued. A changed state fingerprint failed coverage. A deliberate feed gap left the tape incomplete. The clock test rederived three committed slots without using the real wall clock.
+
+`git diff --check` passed over tracked E paths. Confirmed no real broker, deployment, credentials, containers, production DB or `.env*` access.
+
+A genuine paper market session and the user's separate live-adapter evidence are pending. Direct event loops, custom clock readers, large multi-session archives, forming lookback bars, restart stitching and authoritative paper execution fills remain outside this adapter. A pending simulated order or unsupported explicit execution term cannot produce complete modeled-execution coverage. Workspace quota applies to the managed recording files only. An ambiguous process cleanup keeps its budget charged and original evidence available for review.

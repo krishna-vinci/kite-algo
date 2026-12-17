@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import re
+from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from .exceptions import KiteAlgoWorkerError
 from .practice import Contract, CoverageError, Recorder, _integer, _json, _number, _proposal_digest, _time
 
 
@@ -19,7 +22,8 @@ _PRIVATE = re.compile(r"token|secret|password|credential|auth|cookie|nonce|key|a
 _PUBLIC_TEXT = re.compile(r"[\w .:+-]{1,40}", re.ASCII)
 _COORDINATE = re.compile(r"[A-Za-z0-9 .:+_&/-]{1,80}")
 _RESULTS = {"accepted", "approved", "rejected", "refused", "requested", "queued", "dispatching", "executed",
-            "dispatch_unresolved", "no_op", "cancelled"}
+            "dispatch_unresolved", "no_op", "cancelled", "awaiting_approval", "expired"}
+_PLAN_RESULTS = {"validated", "refused", "rejected", "invalid"}
 
 
 def _utcnow():
@@ -59,6 +63,92 @@ def _public_contract(row):
     return contract
 
 
+def _snapshot_fields(row, names):
+    return {key: row[key] for key in names if key in row}
+
+
+def _public_tick(row, contract, now):
+    tick = _snapshot_fields(row, ("mode", "is_stale", "depth_available"))
+    if tick.get("mode") not in {None, "ltp", "quote", "full"}:
+        raise CoverageError("unsupported_tick_mode")
+    for name in ("is_stale", "depth_available"):
+        if name in tick and type(tick[name]) is not bool:
+            raise CoverageError("invalid_tick_flag")
+    tick.update(symbol=contract.coordinate, instrument_token=contract.instrument_token,
+                tradingsymbol=contract.tradingsymbol, exchange=contract.exchange, lot_size=contract.lot_size)
+    for key in ("received_at", "exchange_timestamp", "last_trade_time"):
+        if row.get(key) is not None:
+            if _time(row[key]) > now:
+                raise CoverageError("future_tick")
+            tick[key] = row[key]
+    for key in ("last_price", "change", "age_ms", "volume", "last_quantity", "average_price", "buy_quantity",
+                "sell_quantity", "shard_id", "sequence", "skipped", "strike"):
+        if row.get(key) is not None:
+            value = row[key]
+            if type(value) not in (float, int):
+                raise CoverageError("unsupported_tick_number")
+            tick[key] = value
+    if "feed_epoch" in row:
+        tick["feed_epoch"] = _feed_epoch(row["feed_epoch"])
+        tick["cursors"] = _public_cursors(row["cursors"])
+    if contract.expiry is not None:
+        tick["expiry"] = contract.expiry
+    if isinstance(row.get("ohlc"), dict):
+        tick["ohlc"] = {key: float(_number(row["ohlc"][key])) for key in ("open", "high", "low", "close")}
+    if isinstance(row.get("depth"), dict):
+        tick["depth"] = {side: [{
+            "price": float(_number(level["price"])), "quantity": _integer(level["quantity"]),
+            **({"orders": _integer(level["orders"])} if "orders" in level else {}),
+        } for level in row["depth"][side][:5]] for side in ("buy", "sell")}
+    return tick
+
+
+def _feed_epoch(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]{0,19}", value):
+        raise CoverageError("invalid_feed_epoch")
+    return value
+
+
+def _public_cursors(cursors):
+    if set(cursors) - {"1", "2", "3"}:
+        raise CoverageError("invalid_feed_shard")
+    return {shard: [_feed_epoch(epoch), _integer(sequence, minimum=1)] for shard, (epoch, sequence) in cursors.items()}
+
+
+def _public_series(series, now):
+    output = []
+    for row in series:
+        if not _COORDINATE.fullmatch(row["symbol"]) or row["ready"] is not True:
+            raise CoverageError("unverified_lookback")
+        if _time(row["latest"]) > now:
+            raise CoverageError("future_lookback")
+        item = _snapshot_fields(row, ("symbol", "interval", "required", "available", "ready", "reason", "latest"))
+        if "bars" in row:
+            bars = row["bars"]
+            for bar in bars:
+                if bar["is_complete"] is not True or _time(bar["timestamp"]) >= now:
+                    raise CoverageError("forming_or_future_lookback_bar")
+                if any(bar.get(key) is not None and type(bar[key]) not in (int, float)
+                       for key in ("open", "high", "low", "close", "volume")):
+                    raise CoverageError("invalid_lookback_number")
+            item["bars"] = [_snapshot_fields(bar, ("open", "high", "low", "close", "volume", "is_complete", "timestamp"))
+                            for bar in bars]
+        else:
+            values = row["indicator"]
+            plots = values["values"]
+            if (not _PUBLIC_TEXT.fullmatch(values["name"]) or any(_time(stamp) >= now for stamp in values["timestamps"])
+                    or type(plots) not in (dict, list)):
+                raise CoverageError("invalid_lookback_indicator")
+            segments = plots if isinstance(plots, dict) else {"values": plots}
+            for name, points in segments.items():
+                if (not _PUBLIC_TEXT.fullmatch(name) or _PRIVATE.search(name) or type(points) is not list
+                        or any(point is not None and type(point) not in (float, int) for point in points)):
+                    raise CoverageError("invalid_lookback_indicator_values")
+            item["indicator"] = _snapshot_fields(values, ("name", "timestamps", "values", "ready"))
+        output.append(item)
+    return output
+
+
 class _Capture:
     def __init__(self, ctx, source, options, clock):
         self.clock = clock
@@ -85,6 +175,7 @@ class _Capture:
             raise CoverageError("invalid_public_parameter_names")
         self.header = {
             "source_sha256": self.source_hash, "environment": "paper", "source": "hosted_paper_observation",
+            "full_proposal_fingerprint": True,
             "binding_sha256": hashlib.sha256(_json([ctx.run_id, config.account_scope, config.template_id])).hexdigest(),
             "contracts": [vars(contract) for contract in self.contracts],
             "params": {key: _public_param(ctx.params[key]) for key in public_keys},
@@ -111,6 +202,103 @@ class _Capture:
         self.evaluated = None
         self.observed_book = False
         self.incident = None
+        self.driver = None
+        self.session_revision = None
+        self.session_plan = None
+        self.session_requested = False
+        self.warming = False
+
+    def session_driver(self, payload):
+        cadence, driver, supported, quote_mode = payload
+        session = self.ctx.session
+        if self.driver or self.evaluated or not session or not supported:
+            raise CoverageError("unsupported_session_driver")
+        self.driver = cadence
+        self.session_mode = driver
+        self.observe_book(self.original_run.owned_work())
+        occurrence = self.ctx.occurrence
+        self.record({"type": "session_start", "available_at": self.clock().isoformat(), "driver": driver,
+                     "quote_mode": quote_mode,
+                     "trigger": asdict(cadence.trigger), "session_date": session.date,
+                     "lookbacks_sha256": hashlib.sha256(_json([asdict(item) for item in cadence.lookbacks])).hexdigest(),
+                     "bounds": {name: _time(occurrence[name]).isoformat()
+                                for name in ("opens_at", "closes_at", "due_at", "stop_at")}})
+
+    def session_decision(self, payload):
+        cadence, observed, outcome = payload
+        if self.driver is not cadence or observed is None:
+            raise CoverageError("uncaptured_or_replayed_session_input")
+        inputs, result = observed
+        decision_at = _time(inputs["decision_time"])
+        now = self.clock()
+        snapshot = inputs["snapshot"]
+        clock = snapshot["session"]
+        if decision_at > now or not _time(clock["first_at"]) <= decision_at < _time(clock["cutoff"]):
+            raise CoverageError("invalid_decision_clock")
+        revision = _integer(inputs["revision"])
+        if self.session_revision is None:
+            if inputs["state"] != {}:
+                raise CoverageError("initial_session_state_not_empty")
+        elif revision != self.session_revision + 1:
+            raise CoverageError("session_revision_gap")
+        raw = snapshot["input"]
+        tick = _public_tick(raw, self.observe_contract(raw, decision_at), decision_at) if raw else {}
+        watermark = {"observed_at": _time(inputs["watermark"]["observed_at"]).isoformat()}
+        if _time(watermark["observed_at"]) > decision_at:
+            raise CoverageError("future_watermark")
+        if "cursors" in inputs["watermark"]:
+            watermark["cursors"] = _public_cursors(inputs["watermark"]["cursors"])
+        if "slot" in inputs["watermark"]:
+            watermark["slot"] = _integer(inputs["watermark"]["slot"])
+        key = inputs["trigger_key"]
+        if not isinstance(key, str) or not re.fullmatch(r"(?:tick|sampled|seconds|minutes|session|daily|weekly|monthly):[0-9W:-]{1,90}", key):
+            raise CoverageError("unsupported_trigger_identity")
+        proposal = result["proposal"]
+        status = outcome["status"]
+        plan_result = outcome.get("proposal_result") or {}
+        if (proposal is None and status != "noop" or proposal is not None and
+                (status != "delivered" or plan_result.get("status") not in _PLAN_RESULTS)):
+            raise CoverageError("unresolved_session_decision")
+        self.session_revision = revision
+        self.session_plan = (plan_result.get("plan") or {}).get("plan_id")
+        self.session_requested = False
+        public_clock = _snapshot_fields(clock, ("schema_version", "kind", "exchange", "timezone", "intended_date",
+                                                "status", "session_date", "period_key", "first_at", "cutoff",
+                                                "step_seconds", "slot_count"))
+        self.record({"type": "session_decision", "available_at": now.isoformat(), "decision_time": decision_at.isoformat(),
+                     "revision": revision, "trigger_key": key,
+                     "snapshot": {"input": tick, "series": _public_series(snapshot["series"], decision_at),
+                                  "session": public_clock},
+                     "watermark": watermark, "state_before_sha256": hashlib.sha256(_json(inputs["state"])).hexdigest(),
+                     "state_after_sha256": hashlib.sha256(_json(result["next_state"])).hexdigest(),
+                     "proposal_sha256": _proposal_digest(proposal, full=True) if proposal is not None else None,
+                     "plan_status": plan_result.get("status"), "status": status})
+
+    def stream_result(self, outcome):
+        status = outcome["status"]
+        if status not in {"noop", "delivered"}:
+            if status != "skipped":
+                raise CoverageError("incomplete_stream_decision")
+            self.record({"type": "session_skip", "available_at": self.clock().isoformat()})
+
+    def observe_book(self, book):
+        if self.session_revision is None and not self.evaluated:
+            self.observed_book = True
+            if book.get("pending") or book.get("positions") or book.get("coverage") != "known":
+                self.block("starting_book_not_verified_empty")
+        else:
+            self.block("unrecorded_owned_book")
+
+    def session_execution(self, payload):
+        plan_id, response = payload
+        if not self.session_plan or self.session_plan != plan_id or self.session_requested:
+            raise CoverageError("unbound_or_repeated_session_request")
+        status = (response.get("execution_request") or {}).get("status") or response.get("status")
+        if status not in _RESULTS:
+            raise CoverageError("unsupported_session_request_state")
+        self.session_requested = True
+        self.record({"type": "session_execution", "available_at": self.clock().isoformat(),
+                     "revision": self.session_revision, "status": status})
 
     def block(self, reason):
         if self.incident is None:
@@ -191,7 +379,7 @@ class _Capture:
         now = self.clock()
         contract = self.observe_contract(result, now)
         interval = result["interval"]
-        minutes = {"minute": 1, "5minute": 5, "15minute": 15}
+        minutes = {"minute": 1, "3minute": 3, "5minute": 5, "10minute": 10, "15minute": 15, "30minute": 30, "60minute": 60}
         if interval not in minutes and interval != "day":
             raise CoverageError("unsupported_bar_resolution")
         if not result.get("candles") or (result.get("current") or {}).get("is_complete") is False:
@@ -235,7 +423,7 @@ class _Capture:
             return
         try:
             consume(result)
-        except (KeyError, ValueError, TypeError, AttributeError, IndexError):
+        except (KeyError, ValueError, TypeError, AttributeError, IndexError, OverflowError, KiteAlgoWorkerError, OSError):
             self.block("unsupported_or_incomplete_observation")
 
 
@@ -251,7 +439,8 @@ class _MarketObserver:
 
     def get_candles(self, *args, **kwargs):
         data = self._real.get_candles(*args, **kwargs)
-        self._capture.safely(self._capture.bars, data)
+        if not self._capture.warming:
+            self._capture.safely(self._capture.bars, data)
         return data
 
     def resolve_ticker(self, *args, **kwargs):
@@ -259,8 +448,17 @@ class _MarketObserver:
         self._capture.safely(lambda row: self._capture.observe_contract(row.get("instrument", row), self._capture.clock()), data)
         return data
 
+    def decision_checkpoint(self, *args, **kwargs):
+        data = self._real.decision_checkpoint(*args, **kwargs)
+        if self._capture.session_revision is None and (data.get("pending_trigger") or data.get("watermark")):
+            self._capture.block("session_started_with_existing_cursor")
+        return data
+
     def __getattr__(self, name):
-        self._capture.block("unsupported_market_adapter")
+        if self._capture.warming and name in {"get_market_calendar", "get_historical_candles", "calculate_indicator"}:
+            return getattr(self._real, name)
+        if name not in {"preview_cadence", "decision_checkpoint", "begin_decision", "commit_decision", "stream_ticks"}:
+            self._capture.block("unsupported_market_adapter")
         return getattr(self._real, name)
 
 
@@ -272,17 +470,17 @@ class _RunObserver:
 
     def owned_work(self):
         data = self._real.owned_work()
-
-        def observe(book):
-            if not self._capture.evaluated:
-                self._capture.observed_book = True
-                if book.get("pending") or book.get("positions") or book.get("coverage") != "known":
-                    self._capture.block("starting_book_not_verified_empty")
-
-        self._capture.safely(observe, data)
+        self._capture.safely(self._capture.observe_book, data)
         return data
 
+    def request_execution(self, plan_id, *, idempotency_key):
+        result = self._real.request_execution(plan_id, idempotency_key=idempotency_key)
+        self._capture.safely(self._capture.session_execution, (plan_id, result))
+        return result
+
     def submit_and_request_execution(self, proposal, *, idempotency_key):
+        if self._capture.driver is not None:
+            self._capture.block("unexpected_direct_session_proposal")
         self._capture.safely(self._capture.evaluation, proposal)
         result = self._real.submit_and_request_execution(proposal, idempotency_key=idempotency_key)
 
@@ -291,14 +489,14 @@ class _RunObserver:
             status = request.get("status") or response.get("status")
             self._capture.record({"type": "paper_outcome", "available_at": self._capture.clock().isoformat(),
                                   "evaluation_id": self._capture.evaluated,
-                                  "proposal_sha256": _proposal_digest(proposal),
+                                  "proposal_sha256": _proposal_digest(proposal, full=True),
                                   "state": status if isinstance(status, str) and status in _RESULTS else "unknown"})
 
         self._capture.safely(observe, result)
         return result
 
     def __getattr__(self, name):
-        if name not in {"attribution", "config", "run_id", "progress", "log_decision_event"}:
+        if name not in {"attribution", "config", "run_id", "session_nonce", "progress", "log_decision_event"}:
             self._capture.block("unsupported_run_adapter")
         return getattr(self._real, name)
 
@@ -310,7 +508,16 @@ def run_recorded_practice(main, ctx, source, *, clock=_utcnow):
         return main(ctx)
     try:
         capture = _Capture(ctx, source, options, clock)
+        reserved = os.getenv("KITE_ALGO_PRACTICE_TAPE_LIMIT")
+        if reserved is not None and capture.recorder.max_bytes > int(reserved):
+            raise CoverageError("host_recording_quota")
         capture.recorder.__enter__()
+    except CoverageError as exc:
+        if str(exc) == "host_recording_quota":
+            logger.warning("Paper practice capture unavailable: host recording quota")
+        else:
+            logger.warning("Paper practice capture unavailable: invalid coverage configuration")
+        return main(ctx)
     except (OSError, KeyError, TypeError, AttributeError, ValueError):
         logger.warning("Paper practice capture unavailable: invalid configuration or scratch file unavailable")
         return main(ctx)
@@ -319,8 +526,12 @@ def run_recorded_practice(main, ctx, source, *, clock=_utcnow):
     try:
         ctx.client = _MarketObserver(client, capture)
         ctx.run = _RunObserver(run, ctx.client, capture)
+        ctx._practice_capture = capture
         result = main(ctx)
-        if not capture.evaluated:
+        if capture.driver is not None:
+            if capture.session_revision is None:
+                capture.block("missing_session_decision")
+        elif not capture.evaluated:
             capture.safely(capture.evaluation, ctx.occurrence or {})
         if result not in (None, 0):
             capture.block("strategy_did_not_finish_cleanly")
@@ -330,6 +541,7 @@ def run_recorded_practice(main, ctx, source, *, clock=_utcnow):
         raise
     finally:
         ctx.client, ctx.run = client, run
+        ctx._practice_capture = None
         try:
             capture.recorder.__exit__(None)
         except OSError:

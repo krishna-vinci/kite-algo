@@ -6,7 +6,8 @@ from types import SimpleNamespace
 import pytest
 
 from kite_algo_worker import hosted
-from kite_algo_worker.practice import CoverageError, read_recording, run_practice, run_replay
+from kite_algo_worker import cadence as cadence_module
+from kite_algo_worker.practice import CoverageError, _proposal_digest, read_recording, run_practice, run_replay
 from kite_algo_worker.practice_capture import TAPE_NAME, run_recorded_practice
 
 
@@ -129,3 +130,202 @@ def test_capture_skips_live_and_reports_size_limits_without_stopping_paper_logic
         assert "size_limit" in caplog.text
         with pytest.raises(CoverageError, match="incomplete"):
             read_recording(tape)
+
+
+SESSION_SOURCE = '''
+from kite_algo_worker.cadence import Trigger
+from kite_algo_worker.decisions import request_decision_execution
+
+def main(ctx):
+    cadence = ctx.cadence(Trigger(1, "received_tick", "NSE", instruments=(1,)))
+
+    def decide(inputs):
+        count = inputs["state"].get("count", 0)
+        quote = inputs["snapshot"]["input"]
+        assert quote["sequence"] == quote["cursors"]["1"][1]
+        proposal = None
+        if count == 0:
+            proposal = {"target_kind": "single_instrument", "payload": {
+                "instrument_token": 1, "exchange": "NSE", "tradingsymbol": "TEST",
+                "product": "CNC", "target_quantity": ctx.params["quantity"], "reference_price": quote["last_price"],
+            }}
+        return {"next_state": {"count": count + 1, "last_price": quote["last_price"]}, "proposal": proposal}
+
+    for result in cadence.stream(decide):
+        if result["status"] == "delivered":
+            assert request_decision_execution(ctx, result)["status"] == "queued"
+'''
+
+
+@pytest.mark.parametrize("gap", [False, True])
+def test_ordered_session_replays_real_cadence_callbacks_and_fingerprints(setup, monkeypatch, gap):
+    source, ctx, clock = setup
+    source.write_text(SESSION_SOURCE)
+    start = clock()
+    close = start + timedelta(seconds=3)
+    run = ctx.run
+    run.config.hosted_occurrence = {
+        "evaluation_kind": "session_occurrence", "schedule_id": "private-schedule", "session_date": "2026-12-17",
+        "evaluation_id": "session:private-schedule:2026-12-17:0", "opens_at": start.isoformat(),
+        "due_at": start.isoformat(), "closes_at": close.isoformat(), "stop_at": close.isoformat(),
+    }
+    run.session_nonce = "private-session-nonce"
+    ctx.template_id = "hosted:fixture-strategy"
+    run.config.template_id = ctx.template_id
+    run.run["template_id"] = ctx.template_id
+    state = {}
+    revision = 0
+    requests = []
+    current = start
+
+    class Time(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(current.timestamp(), tz)
+
+    monkeypatch.setattr(cadence_module, "datetime", Time)
+
+    def stream(*_, **__):
+        nonlocal current
+        for seq in (1, 2, 3, 4):
+            current = start + timedelta(seconds=seq - 1)
+            if gap and seq == 2:
+                yield {"reason": "FEED_GAP"}
+                return
+            yield {"ticks": [{
+                "instrument_token": 1, "symbol": "NSE:TEST", "received_at": current.isoformat(),
+                "shard_id": 1, "feed_epoch": "123", "sequence": seq, "cursors": {"1": ["123", seq]},
+                "last_price": 100 + seq, "secret": "private-ordered-field",
+                "depth": {"buy": [{"price": 99 + seq, "quantity": 2}],
+                          "sell": [{"price": 101 + seq, "quantity": 2}]},
+            }]}
+
+    def begin(payload, **_):
+        return {**payload, "status": "claimed", "revision": revision, "lease_epoch": 4, "state": dict(state),
+                "evaluation_id": f"session:private-schedule:2026-12-17:{revision}", "decision_time": current.isoformat()}
+
+    def commit(payload, **_):
+        nonlocal state, revision
+        state = payload["next_state"]
+        revision += 1
+        result = {"status": "noop", "evaluation_id": payload["evaluation_id"],
+                  "strategy_run_id": ctx.run_id, "execution_environment": "paper"}
+        if payload["proposal"]:
+            result.update(status="delivered", proposal_result={"status": "validated", "proposal_id": "private-proposal",
+                "plan": {"plan_id": "private-plan", "proposal_id": "private-proposal",
+                         "account_id": run.config.account_scope, "strategy_id": "fixture-strategy"}})
+        return result
+
+    def request(plan_id, **_):
+        requests.append(plan_id)
+        return {"status": "queued", "request_id": "private-request"}
+
+    run.request_execution = request
+    ctx.client.stream_ticks = stream
+    ctx.client.preview_cadence = lambda *_: {
+        "status": "ready", "first_at": start.isoformat(), "cutoff": close.isoformat(), "session_date": "2026-12-17",
+    }
+    ctx.client.decision_checkpoint = lambda *_, **__: {}
+    ctx.client.begin_decision = begin
+    ctx.client.commit_decision = commit
+    main = hosted.load_strategy_main(str(source))
+    if gap:
+        with pytest.raises(RuntimeError, match="ordered feed stopped"):
+            run_recorded_practice(main, ctx, source, clock=lambda: current)
+        with pytest.raises(CoverageError, match="incomplete"):
+            run_replay(source, ctx.scratch / TAPE_NAME)
+        return
+
+    run_recorded_practice(main, ctx, source, clock=lambda: current)
+    assert requests == ["private-plan"]
+    tape = ctx.scratch / TAPE_NAME
+    assert "private-" not in tape.read_text()
+    header, frames = read_recording(tape)
+    assert [frame["type"] for frame in frames] == [
+        "session_start", "quote", "session_decision", "session_execution", "quote",
+        "session_decision", "quote", "session_decision",
+    ]
+    report = run_replay(source, tape)
+    assert report == run_replay(source, tape)
+    assert report["coverage"] == "complete"
+    assert len(report["evaluations"]) == 3
+    assert report["paper_observations"][0]["state"] == "queued"
+    assert report["journal"][0]["quantity"] == 2
+    frames[2]["state_after_sha256"] = "0" * 64
+    assert run_practice(source, header, frames)["coverage"] == "incomplete"
+
+
+def test_supervisor_refused_tape_can_run_without_capture(setup, monkeypatch, caplog):
+    source, ctx, clock = setup
+    monkeypatch.setenv("KITE_ALGO_PRACTICE_TAPE_LIMIT", "0")
+    main = hosted.load_strategy_main(str(source))
+    assert run_recorded_practice(main, ctx, source, clock=clock) == 0
+    assert len(ctx.run.proposals) == 1
+    assert not (ctx.scratch / TAPE_NAME).exists()
+    assert "host recording quota" in caplog.text
+
+
+def test_session_clock_replays_all_committed_slots_without_waiting(setup, monkeypatch):
+    source, ctx, _ = setup
+    source.write_text('''
+from kite_algo_worker.cadence import Trigger
+
+def main(ctx):
+    cadence = ctx.cadence(Trigger(1, "session", "NSE", every=1))
+    def decide(inputs):
+        return {"proposal": None, "next_state": {"last_slot": inputs["watermark"]["slot"]}}
+    slots = [result["next_state"]["last_slot"] for result in cadence.run_clock(decide)]
+    assert slots == [0, 1, 2]
+''')
+    start = datetime(2026, 12, 17, 4, tzinfo=timezone.utc)
+    close = start + timedelta(seconds=3)
+    now = start
+    ctx.run.config.hosted_occurrence = {
+        "evaluation_kind": "session_occurrence", "schedule_id": "fixture-clock", "session_date": "2026-12-17",
+        "opens_at": start.isoformat(), "closes_at": close.isoformat(),
+        "due_at": start.isoformat(), "stop_at": close.isoformat(),
+    }
+    ctx.run.session_nonce = "private-scope"
+    ctx.run.progress = lambda _: {"recorded": True}
+    ctx.client.preview_cadence = lambda *_: {
+        "status": "ready", "first_at": start.isoformat(), "cutoff": close.isoformat(), "session_date": "2026-12-17",
+    }
+    ctx.client.decision_checkpoint = lambda *_, **__: {}
+    revision, state = 0, {}
+
+    def begin(payload, **_):
+        return {**payload, "status": "claimed", "lease_epoch": 1, "revision": revision, "state": state,
+                "decision_time": now.isoformat(), "evaluation_id": f"session:fixture-clock:2026-12-17:{revision}"}
+
+    def commit(payload, **_):
+        nonlocal revision, state
+        revision += 1
+        state = payload["next_state"]
+        return {"status": "noop", "next_state": state}
+
+    def advance(seconds):
+        nonlocal now
+        now += timedelta(seconds=seconds)
+
+    ctx.client.begin_decision = begin
+    ctx.client.commit_decision = commit
+    drive = cadence_module.Cadence.run_clock
+    monkeypatch.setattr(cadence_module.Cadence, "run_clock", lambda self, callback:
+                        drive(self, callback, clock=lambda: now, sleep=advance))
+    run_recorded_practice(hosted.load_strategy_main(str(source)), ctx, source, clock=lambda: now)
+    report = run_replay(source, ctx.scratch / TAPE_NAME)
+    assert report["coverage"] == "complete"
+    assert len(report["evaluations"]) == 3
+
+
+@pytest.mark.parametrize("terms", [
+    {"order_type": "LIMIT", "limit_price": 99},
+    {"investment_period": "2026-12"},
+    {"protection_policy": {"naked": False}},
+])
+def test_full_paper_fingerprint_detects_economic_terms_legacy_tapes_omitted(terms):
+    source = {"target_kind": "single_instrument",
+              "payload": {"instrument_token": 1, "product": "CNC", "target_quantity": 2}}
+    changed = {**source, "payload": {**source["payload"], **terms}}
+    assert _proposal_digest(source) == _proposal_digest(changed)
+    assert _proposal_digest(source, full=True) != _proposal_digest(changed, full=True)

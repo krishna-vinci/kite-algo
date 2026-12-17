@@ -299,7 +299,14 @@ class Cadence:
 
     def readiness(self, *, now=None):
         now = instant(now or datetime.now(timezone.utc))
-        self.progress = [item.read(self.ctx, now, cache=self._warm_cache) for item in self.lookbacks]
+        capture = getattr(self.ctx, "_practice_capture", None)
+        if capture is not None:
+            capture.warming = capture.driver is self
+        try:
+            self.progress = [item.read(self.ctx, now, cache=self._warm_cache) for item in self.lookbacks]
+        finally:
+            if capture is not None:
+                capture.warming = False
         return all(item["ready"] for item in self.progress)
 
     def _fresh(self, stamp, now):
@@ -390,16 +397,23 @@ class Cadence:
             self._remember(key, watermark)
             return {"status": "warming", "series": self.progress}
         snapshot = {"input": payload, "series": self.progress, "session": self.preview}
+        capture = getattr(self.ctx, "_practice_capture", None)
+        observed = None
 
         def compute(inputs):
+            nonlocal observed
             result = callback(_readonly(inputs))
             if self.trigger.event_kind in {"fill", "position"} and result.get("proposal") is not None:
                 raise ValueError("execution feedback cannot propose recursively")
+            if capture is not None:
+                observed = (inputs, result)
             return result
 
         if self.ctx.session:
             from .decisions import decide
             result = decide(self.ctx, trigger_key=key, snapshot=snapshot, watermark=watermark, callback=compute)
+            if capture is not None:
+                capture.safely(capture.session_decision, (self, observed, result))
         else:
             occurrence = self.ctx.occurrence or {}
             if self.trigger.kind not in PERIODIC | {"seconds", "minutes"} or not occurrence.get("evaluation_id"):
@@ -426,6 +440,9 @@ class Cadence:
         """
         from .decisions import checkpoint
 
+        capture = getattr(self.ctx, "_practice_capture", None)
+        if capture is not None:
+            capture.safely(capture.session_driver, (self, "clock", data_reader is None, None))
         spec, session = self.trigger, self.ctx.session
         if not session or spec.kind not in PERIODIC | {"seconds", "minutes", "session"}:
             raise ValueError("a bound session and a clock trigger are required")
@@ -482,6 +499,8 @@ class Cadence:
             previous = slot
             boundary = first + timedelta(seconds=slot * step)
             if spec.missed == "skip" and not self._fresh(boundary, now):
+                if capture is not None:
+                    capture.block("clock_coverage_gap")
                 yield {"status": "skipped", "missed_slots": missed + 1}
                 continue
             if data_reader:
@@ -497,12 +516,16 @@ class Cadence:
             if stopped() or now >= cutoff:
                 return
             if not boundary <= now < boundary + timedelta(seconds=step) or data is None:
+                if capture is not None:
+                    capture.block("clock_coverage_gap")
                 yield {"status": "skipped", "missed_slots": missed + 1}
                 continue
             if spec.source == "latest_quote":
                 value = data.get("last_price")
                 if (not data.get("received_at") or type(value) not in (float, int)
                         or not math.isfinite(value) or value <= 0):
+                    if capture is not None:
+                        capture.block("clock_coverage_gap")
                     yield {"status": "skipped", "missed_slots": missed + 1}
                     continue
 
@@ -524,13 +547,20 @@ class Cadence:
                 return {"next_state": _plain(inputs["state"]), "proposal": None}
 
             outcome = self.dispatch(guarded, data=data, now=now)
+            if capture is not None and (missed or expired or outcome["status"] not in {"noop", "delivered"}):
+                capture.block("clock_coverage_gap")
             yield {**outcome, "missed_slots": missed + int(expired or outcome["status"] == "skipped")}
 
-    def stream(self, callback):
+    def stream(self, callback, *, mode="quote"):
         """Resume an ordered session from committed cursors. Any stream loss requires rebuilding."""
         from .decisions import checkpoint
+        capture = getattr(self.ctx, "_practice_capture", None)
+        if capture is not None:
+            capture.safely(capture.session_driver, (self, "stream", True, mode))
         if not self.ctx.session or not self.trigger.kind.endswith("_tick") or self._blocked:
             raise ValueError("a fresh tick cadence in a bound session is required")
+        if mode not in {"ltp", "quote", "full"}:
+            raise ValueError("invalid market tick mode")
         if self.preview.get("status") != "ready":
             raise RuntimeError("verified trading window unavailable")
         saved = checkpoint(self.ctx)
@@ -539,7 +569,7 @@ class Cadence:
         cursors = (saved.get("watermark") or {}).get("cursors")
         stream = self.ctx.client.stream_ticks(
             self.trigger.instruments, ordered=True, freshness_ms=self.trigger.freshness_ms,
-            backlog=self.trigger.backlog, cursors=cursors,
+            backlog=self.trigger.backlog, cursors=cursors, **({"mode": mode} if mode != "quote" else {}),
         )
         try:
             for event in stream:
@@ -548,8 +578,17 @@ class Cadence:
                 if not event.get("ticks"):
                     raise RuntimeError("ordered feed stopped")
                 for tick in event["ticks"]:
-                    yield self.dispatch(callback, data=tick)
+                    if capture is not None:
+                        capture.safely(capture.quotes, {"quotes": [tick]})
+                    result = self.dispatch(callback, data=tick)
+                    if capture is not None:
+                        capture.safely(capture.stream_result, result)
+                    yield result
             raise RuntimeError("ordered feed disconnected")
+        except Exception:
+            if capture is not None:
+                capture.block("ordered_feed_coverage_gap")
+            raise
         finally:
             self._blocked = True
             self._sample.clear()

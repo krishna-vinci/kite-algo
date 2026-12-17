@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import random
+import re
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -37,7 +38,7 @@ def _digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def _proposal_digest(proposal):
+def _proposal_digest(proposal, *, full=False):
     kind = proposal.get("target_kind")
     payload = proposal["payload"]
     coordinate = ("exchange", "tradingsymbol", "instrument_token", "reference_price")
@@ -48,8 +49,8 @@ def _proposal_digest(proposal):
     }.get(kind)
     if fields is None:
         raise CoverageError("unsupported recorded proposal kind")
-    target = {key: payload[key] for key in fields if key in payload}
-    if kind == "option_structure":
+    target = payload if full else {key: payload[key] for key in fields if key in payload}
+    if kind == "option_structure" and not full:
         target["legs"] = [{key: leg[key] for key in (*coordinate, "side", "ratio") if key in leg}
                           for leg in payload["legs"]]
 
@@ -62,7 +63,11 @@ def _proposal_digest(proposal):
             return [normalize(item) for item in value]
         return value
 
-    return _digest(_json({"target_kind": kind, "target": normalize(target)}))
+    body = {"target_kind": kind, "target": target}
+    if full:
+        identity = {"strategy_id", "account_scope", "strategy_run_id", "evaluation_id", "job_id", "payload", "target_kind"}
+        body["proposal_fields"] = {key: value for key, value in proposal.items() if key not in identity}
+    return _digest(_json(normalize(body)))
 
 
 def _time(value):
@@ -275,6 +280,7 @@ class _Simulation:
         self.evaluations = []
         self.evaluation_ids = set()
         self.request_keys = set()
+        self.investment_periods = set()
         self.blockers = []
         self.orders = []
         self.structures = {}
@@ -410,11 +416,28 @@ class _Simulation:
         if self.header.get("signal_only") is True:
             self.current["outcome"] = "signal_only"
             return {"status": "signal_only"}
+        payload = proposal["payload"]
+        if payload.get("protection_policy") or payload.get("max_loss"):
+            raise CoverageError("protection rules are only supported in signal replay")
+        requested_types = [payload, *payload.get("legs", [])]
+        if any(row.get("order_type", "MARKET") != "MARKET" or "limit_price" in row or "trigger_price" in row
+               for row in requested_types):
+            raise CoverageError("explicit order instructions are only supported in signal replay")
+        period = payload.get("investment_period")
+        if period is not None and (not isinstance(period, str) or not re.fullmatch(r"\d{4}-(?:0[1-9]|1[0-2])", period)
+                                   or period > self.now.astimezone(IST).strftime("%Y-%m") or payload.get("product") != "CNC"):
+            raise CoverageError("invalid recorded contribution period")
+        if period in self.investment_periods:
+            self.current["outcome"] = "refused"
+            self.current["reason"] = "contribution_period_already_planned"
+            return {"status": "refused", "refusal": "contribution_period_already_planned"}
         if self.orders:
             self.current["outcome"] = "refused_pending"
             return {"status": "refused", "refusal": "pending_simulated_execution"}
 
         targets, structure = self._targets(proposal)
+        if period is not None:
+            self.investment_periods.add(period)
         if structure is not None:
             risk_buffer = _number(self.header.get("option_margin_per_unit"), positive=True)
             intended_units = _integer(proposal["payload"]["structure_units"])
@@ -511,7 +534,8 @@ class _Simulation:
                     or frame.get("evaluation_id") != self.current["evaluation_id"]):
                 raise CoverageError("unbound paper outcome observation")
             proposal = self.current.get("proposal")
-            if (proposal is None or _proposal_digest(proposal) != frame.get("proposal_sha256")):
+            if (proposal is None or _proposal_digest(proposal, full=self.header.get("full_proposal_fingerprint") is True)
+                    != frame.get("proposal_sha256")):
                 raise CoverageError("replay proposal differs from observed paper proposal")
             self.paper_observations.append({"evaluation_id": frame["evaluation_id"], "available_at": now.isoformat(),
                                             "state": frame["state"], "proposal_sha256": frame["proposal_sha256"]})
@@ -525,7 +549,7 @@ class _Simulation:
             raise CoverageError("future or out-of-contract observation")
         if kind == "bar":
             interval = frame["interval"]
-            minutes = {"minute": 1, "5minute": 5, "15minute": 15}
+            minutes = {"minute": 1, "3minute": 3, "5minute": 5, "10minute": 10, "15minute": 15, "30minute": 30, "60minute": 60}
             start_at = _time(frame["ts"])
             if interval == "day":
                 close_at = _time(frame["session_close"])
@@ -629,6 +653,7 @@ def run_practice(source, header, frames):
             snapshot.write_bytes(source_bytes)
             simulation = _Simulation(header, scratch)
             main = load_strategy_main(str(snapshot))
+            frames = iter(frames)
             for frame in frames:
                 try:
                     if not isinstance(frame, dict):
@@ -641,6 +666,11 @@ def run_practice(source, header, frames):
                         simulation.now = now
                         simulation.journal.append({"event": "strategy_reloaded", "at": now.isoformat()})
                         continue
+                    if frame.get("type") == "session_start":
+                        from .practice_session_replay import replay_session
+
+                        replay_session(simulation, main, frame, frames)
+                        break
                     simulation.apply(frame, main)
                 except CoverageError as exc:
                     simulation.blockers.append(str(exc))

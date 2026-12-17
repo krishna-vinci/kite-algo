@@ -801,3 +801,5 @@ New work starts at `feccdc4`. [Verification and findings](../operations/autonomy
 - **C · Refuse to drop a nonempty session ledger during rollback.** An empty disposable ledger rolled back. A populated ledger rejected downgrade and retained its decision.
 
 - **B · Persist single backup intent and reconcile qualified short-only baskets.** Fake qualified venue tests covered lost create, rejection and deferred closure. A missing broker evidence contract keeps new Kite ATO creation off. Unverified legacy retirement cannot age out on a later empty order book.
+
+- **E · Record and replay bounded paper clock and ordered stream sessions.** 103 tests verified typed observation capture, quota, retention and replay. Complete proposal and state fingerprints detect divergent replay. Modeled fills remain distinct from observed paper requests.

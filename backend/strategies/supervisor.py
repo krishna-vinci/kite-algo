@@ -44,6 +44,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from backend.strategies import supervisor_process as proc
+from backend.strategies.practice_retention import DEFAULT_TAPE_BYTES, PracticeRetention
 from backend.strategies.supervisor_api import (
     LifecycleApiClient,
     SupervisorApiError,
@@ -65,6 +66,7 @@ ENV_ACCOUNT_SCOPE = "KITE_ALGO_ACCOUNT_SCOPE"
 ENV_MODE = "KITE_ALGO_MODE"
 ENV_PARAMS = "KITE_ALGO_PARAMS"
 ENV_SCRATCH = "KITE_ALGO_SCRATCH"
+ENV_PRACTICE_TAPE_LIMIT = "KITE_ALGO_PRACTICE_TAPE_LIMIT"
 
 _DEFAULT_SDK_PATH = str(Path(__file__).resolve().parents[2] / "sdk" / "python")
 
@@ -351,6 +353,8 @@ class HostedSupervisor:
         self._cleanup_jobs: set[str] = set()
         self._stopping = False
         self._prepare_workspace()
+        self._practice = PracticeRetention(self._workspace, clock=wall_clock)
+        self._next_practice_prune = 0.0
         self.health = SupervisorHealth(config.health_path())
 
     def _prepare_workspace(self) -> None:
@@ -382,6 +386,29 @@ class HostedSupervisor:
 
     def _scratch_path(self, job_id: str) -> Path:
         return self._workspace / "scratch" / job_id
+
+    def _attempt_scratch(self, job_id: str, attempt: int) -> Path:
+        return self._scratch_path(job_id if attempt == 1 else f"{job_id}.attempt-{attempt}")
+
+    def _finish_practice(self, job_id: str, attempt: int) -> None:
+        try:
+            self._practice.finish(self._attempt_scratch(job_id, attempt).name)
+        except (OSError, ValueError, KeyError, TypeError):
+            logger.warning("hosted_practice_retention_unavailable")
+
+    def _reserve_practice(self, env: Dict[str, str], launch: Dict[str, Any], scratch: Path) -> None:
+        options = (launch.get("params") or {}).get("practice_recording")
+        if launch.get("execution_mode") != "paper" or not isinstance(options, dict) or options.get("enabled") is not True:
+            return
+        size = options.get("max_bytes", DEFAULT_TAPE_BYTES)
+        env[ENV_PRACTICE_TAPE_LIMIT] = "0"
+        try:
+            if self._practice.reserve(scratch.name, size):
+                env[ENV_PRACTICE_TAPE_LIMIT] = str(size)
+                return
+        except (OSError, ValueError, KeyError, TypeError):
+            logger.warning("hosted_practice_retention_unavailable")
+        logger.warning("hosted_practice_recording_not_reserved")
 
     def _source_path(self, job_id: str, version_id: str) -> Path:
         return self._workspace / "source" / job_id / f"{version_id}.py"
@@ -789,6 +816,8 @@ class HostedSupervisor:
             self._report_process_cleanup(
                 record.job_id, epoch, attempt, process_state, lease_owner=record.lease_owner,
             )
+            if process_state == "confirmed" and process_result != "identity_lost":
+                self._finish_practice(record.job_id, attempt)
         elif record.phase not in {"claiming", "claim_refused", "api_unreachable"}:
             authority_ok = True
 
@@ -1215,7 +1244,7 @@ class HostedSupervisor:
             self._persist(record)
             return {"status": "authority_lost", "job_id": job_id, "reason": authority["reason"], **report}
 
-        scratch = self._scratch_path(job_id if attempt == 1 else f"{job_id}.attempt-{attempt}")
+        scratch = self._attempt_scratch(job_id, attempt)
         log_path = self._log_path(job_id, attempt)
         env = self._child_env(launch, scratch)
         try:
@@ -1239,6 +1268,7 @@ class HostedSupervisor:
             self._persist(record)
             return {"status": "interval_slot_missed", "job_id": job_id, **report}
 
+        self._reserve_practice(env, launch, scratch)
         try:
             handle = self._spawn(
                 self._child_command(source_path),
@@ -1304,6 +1334,8 @@ class HostedSupervisor:
             "group_terminated",
             "group_killed",
         }
+        if cleanup_confirmed:
+            self._finish_practice(job_id, attempt)
         result["process_cleanup_reported"] = self._report_process_cleanup(
             job_id, epoch, attempt, "confirmed" if cleanup_confirmed else "unresolved"
         )
@@ -1506,6 +1538,12 @@ class HostedSupervisor:
         logger.info("hosted_supervisor_started", extra={"lease_owner": self.config.lease_owner})
         self.health.record_start(lease_owner=self.config.lease_owner)
         while not self._stopping:
+            if self._monotonic() >= self._next_practice_prune:
+                self._next_practice_prune = self._monotonic() + 60
+                try:
+                    self._practice.prune()
+                except (OSError, ValueError, KeyError, TypeError):
+                    logger.warning("hosted_practice_retention_unavailable")
             try:
                 result = self.run_once()
             except Exception:  # pragma: no cover - keep the runner alive
