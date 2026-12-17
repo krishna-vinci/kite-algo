@@ -105,7 +105,7 @@ describe("BottomDeck", () => {
     // The account day P&L from /api/platform/status wins over the sum of positions.
     expect(await screen.findByText("−₹820")).toBeInTheDocument();
     const bar = screen.getByRole("button", { name: "Open the deck" });
-    expect(bar).toHaveTextContent(/2\s*active strategies/);
+    expect(bar).toHaveTextContent(/2\s*open runs/);
     expect(bar).toHaveTextContent(/1\s*working order/);
     // The same two failed checks the top bar counts.
     expect(await screen.findByLabelText(/2 problems: Live prices have stopped, An order has been open for too long/)).toBeInTheDocument();
@@ -127,7 +127,7 @@ describe("BottomDeck", () => {
     expect(screen.getByRole("tab", { name: /Positions/ })).toHaveTextContent("2");
     expect(within(screen.getByRole("tab", { name: /Positions/ })).queryByRole("img")).not.toBeInTheDocument();
     // Strategies counts the rows the dock shows: the finished one is left out.
-    await waitFor(() => expect(screen.getByRole("tab", { name: /Strategies/ })).toHaveTextContent("2"));
+    await waitFor(() => expect(screen.getByRole("tab", { name: /Runs/ })).toHaveTextContent("2"));
   });
 
   it("opens with the backtick key, remembers it, and lists working orders first", async () => {
@@ -151,13 +151,13 @@ describe("BottomDeck", () => {
     const user = userEvent.setup();
     window.localStorage.setItem("deck.state", JSON.stringify({ open: true, height: 300 }));
     renderDeck();
-    const tab = await screen.findByRole("tab", { name: /Strategies/ });
+    const tab = await screen.findByRole("tab", { name: /Runs/ });
     expect(tab).toHaveAttribute("aria-selected", "true");
     tab.focus();
     await user.keyboard("3");
     expect(screen.getByRole("tab", { name: /Orders/ })).toHaveAttribute("aria-selected", "true");
     await user.keyboard("1");
-    expect(screen.getByRole("tab", { name: /Strategies/ })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tab", { name: /Runs/ })).toHaveAttribute("aria-selected", "true");
   });
 
   it("restores the saved height and moves it with the keyboard within the limits", async () => {
@@ -197,10 +197,10 @@ describe("BottomDeck", () => {
   it("lists one row per active strategy with its result, nearest exit and state", async () => {
     window.localStorage.setItem("deck.state", JSON.stringify({ open: true, height: 300 }));
     renderDeck();
-    const list = await screen.findByRole("list", { name: "Active strategies" });
+    const list = await screen.findByRole("list", { name: "Open runs" });
     const condor = within(list).getByTestId("dock-s-condor");
-    expect(within(condor).getByRole("link", { name: "Iron condor" })).toHaveAttribute("href", "/strategies/s-condor");
-    expect(within(condor).getByText("Options trade")).toBeInTheDocument();
+    expect(within(condor).getByRole("button", { name: "Iron condor" })).toBeInTheDocument();
+    expect(within(condor).getByRole("link", { name: "Setup" })).toHaveAttribute("href", "/strategies/s-condor");
     expect(within(condor).getByText("Real money")).toBeInTheDocument();
     expect(within(condor).getAllByText("+₹208").length).toBe(2);
     expect(within(condor).getByText("Range lower 25,733, 45 pts away")).toBeInTheDocument();
@@ -261,7 +261,7 @@ describe("BottomDeck", () => {
     window.localStorage.setItem("deck.state", JSON.stringify({ open: true, height: 300 }));
     vi.mocked(fetchStrategiesOverviewV2).mockResolvedValue({ strategies: [codeRowV2({ tab: "paused", state: "paused", holdings: [] })] });
     const first = renderDeck();
-    expect(await screen.findByText("No active strategies.")).toBeInTheDocument();
+    expect(await screen.findByText("No open runs.")).toBeInTheDocument();
     first.unmount();
     vi.mocked(fetchStrategiesOverviewV2).mockRejectedValue(new Error("down"));
     renderDeck();

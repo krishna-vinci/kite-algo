@@ -51,7 +51,7 @@ function SummaryLine({ summary, stale }: Readonly<{ summary: DeckSummary; stale:
         </span>
       </span>
       <span className="tabular-nums text-muted-foreground">
-        {n(summary.activeStrategies)} <span className="max-sm:hidden">{summary.activeStrategies === 1 ? "active strategy" : "active strategies"}</span>
+        {n(summary.activeStrategies)} <span className="max-sm:hidden">{summary.activeStrategies === 1 ? "open run" : "open runs"}</span>
         <span className="sm:hidden">active</span>
       </span>
       <span className="tabular-nums text-muted-foreground">

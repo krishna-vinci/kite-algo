@@ -77,9 +77,9 @@ export function OptionsOverview({ row, onEdit }: Readonly<{ row: StrategyRowV2; 
   return (
     <>
       <div className="mt-1 grid border-y lg:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)] lg:divide-x max-lg:divide-y">
-        <section aria-label="Position" className="min-w-0 px-4 py-3.5">
+        <section aria-label="Open run" className="min-w-0 px-4 py-3.5">
           <header className="mb-2 flex min-h-8 items-center gap-3">
-            <h2 className="text-[15px] font-semibold">Position</h2>
+            <h2 className="text-[15px] font-semibold">Open run</h2>
             {lotsText(row) ? <span className="text-xs text-dim">{lotsText(row)}</span> : null}
             <span className="flex-1" />
             <Pnl value={row.pnl.unrealized ?? row.pnl.total} className="font-medium" />

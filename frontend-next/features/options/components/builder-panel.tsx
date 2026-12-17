@@ -1,7 +1,7 @@
 "use client";
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Panel } from "@/features/market/components/panel";
 import { Sized } from "@/features/options/components/sized";
@@ -17,10 +17,14 @@ import { draftFromDefaults, readExits, type ExitsDraft } from "@/features/option
 import { sigmaPoints, yearsToExpiry } from "@/features/options/lib/black-scholes";
 import { computePayoffProfile, type PayoffLeg } from "@/features/options/lib/payoff";
 import { buildPayoffView, netPremium } from "@/features/options/lib/payoff-view";
-import { PRACTICE, REAL_MONEY, fetchPracticeFunds, realMoneyUnavailable, startOnPractice, startOnRealMoney, type Money, type Started } from "@/features/options/lib/ready-made";
+import { LaunchPicker } from "@/features/options/components/launch-picker";
+import { useLaunchIdea } from "@/features/ideas/hooks/use-ideas";
+import { launchBody, launchProblem, type LaunchChoice } from "@/features/options/lib/launch";
+import { LIVE_SCOPE, PRACTICE, REAL_MONEY, fetchPracticeFunds, isLiveStructure, realMoneyUnavailable, setPracticeMoney, type Money } from "@/features/options/lib/ready-made";
+import { newIdempotencyKey } from "@/features/strategies/lib/format";
 import { detectStructure, metaOf, structureList } from "@/features/options/lib/structures";
 import { marginView, popPercent, rewardRisk } from "@/features/options/lib/summary";
-import { buildParams, launchName, premiumNeeded, suggestedMoney, tileParams, tradeProblem } from "@/features/options/lib/trade";
+import { buildParams, premiumNeeded, suggestedMoney, tileParams, tradeProblem } from "@/features/options/lib/trade";
 import { useHostedOptions } from "@/features/strategies/hooks/use-hosted-strategies-queries";
 import { previewErrorMessage } from "@/features/options/lib/preview-error";
 import { inMarketHours } from "@/lib/owner/market";
@@ -87,7 +91,9 @@ export function BuilderPanel({ legs, setLegs, underlying, pageExpiry, expiries, 
   // Real money starts from what the trade needs; null until the owner types their own amount.
   const [realTyped, setRealTyped] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
-  const [started, setStarted] = useState<Started | null>(null);
+  const [choice, setChoice] = useState<LaunchChoice>({ ideaId: null, newName: "", setupId: null, setupLabel: "" });
+  const launchKey = useRef<{ sig: string; key: string } | null>(null);
+  const launch = useLaunchIdea();
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
   const [sent, setSent] = useState<{ strategyId: string; real: boolean; startedNow: boolean } | null>(null);
@@ -186,23 +192,19 @@ export function BuilderPanel({ legs, setLegs, underlying, pageExpiry, expiries, 
     if (problem !== null || !structure || !("exits" in read)) return;
     const real = money === REAL_MONEY;
     const params = buildParams({ structure, underlying, legs: priced, fallbackExpiry, exits: read.exits, tag });
-    const pressed = new Date();
-    const open = inMarketHours(pressed);
+    const open = inMarketHours(new Date());
     setBusy(true);
     setFailure(null);
     try {
-      const begin = real ? startOnRealMoney : startOnPractice;
-      const id = await begin({
-        name: launchName(underlying, meta?.name ?? structure, priced, params.expiry, pressed),
-        params,
-        preview: serverView!,
-        moneyInr: Number(amountText),
-        accountScope: scope ?? "",
-        marketOpen: open,
-        started,
-        onStep: setStarted,
-      });
-      setSent({ strategyId: id, real, startedNow: open });
+      if (real && (params.lots !== 1 || !isLiveStructure(params.structure))) throw new Error("Real money takes one lot of a hedged trade.");
+      const account = real ? LIVE_SCOPE : (scope ?? "");
+      // The paper engine checks the paper account's own cash, so the number typed has to land there.
+      if (!real) await setPracticeMoney(account, Number(amountText));
+      const context = { money, accountScope: account, params };
+      const sig = JSON.stringify([context, choice, amountText]);
+      if (launchKey.current?.sig !== sig) launchKey.current = { sig, key: newIdempotencyKey("launch") };
+      const result = await launch.mutateAsync(launchBody(context, choice, Number(amountText), launchKey.current.key));
+      setSent({ strategyId: result.setup_id, real, startedNow: open });
       void queryClient.invalidateQueries({ queryKey: ownerKeys.strategies });
       void queryClient.invalidateQueries({ queryKey: ["strategies"] });
     } catch (error) {
@@ -212,6 +214,16 @@ export function BuilderPanel({ legs, setLegs, underlying, pageExpiry, expiries, 
       setConfirming(false);
     }
   }
+
+  const launchParams = ready && structure && "exits" in read ? buildParams({ structure, underlying, legs: priced, fallbackExpiry, exits: read.exits, tag }) : null;
+  const launchSig = launchParams ? JSON.stringify([money, scope, launchParams]) : "";
+  const liveContext = useMemo(
+    () => (launchParams ? { money, accountScope: money === REAL_MONEY ? LIVE_SCOPE : (scope ?? ""), params: launchParams } : null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [launchSig],
+  );
+  const launchContext = useSettled(liveContext, 400);
+  const launchProblemText = problem ?? launchProblem(choice);
 
   const exits = (
     <ExitsPanel
@@ -305,7 +317,8 @@ export function BuilderPanel({ legs, setLegs, underlying, pageExpiry, expiries, 
               amount={amountText}
               onAmount={money === REAL_MONEY ? setRealTyped : setPracticeMoneyText}
               need={need}
-              problem={problem}
+              problem={launchProblemText}
+              launch={<LaunchPicker context={launchContext} structure={structure} structureName={meta?.name ?? ""} choice={choice} onChoice={setChoice} />}
               realUnavailable={realUnavailable}
               confirming={confirming}
               onTrade={() => (money === REAL_MONEY ? setConfirming(true) : void trade())}

@@ -7,7 +7,7 @@ import type { Portfolio, PortfolioOrder, PortfolioPosition } from "@/lib/owner/t
 export type DeckTab = "positions" | "orders" | "strategies" | "alerts";
 
 export const DECK_TABS: { value: DeckTab; label: string; key: string }[] = [
-  { value: "strategies", label: "Strategies", key: "1" },
+  { value: "strategies", label: "Runs", key: "1" },
   { value: "positions", label: "Positions", key: "2" },
   { value: "orders", label: "Orders", key: "3" },
   { value: "alerts", label: "Alerts", key: "4" },

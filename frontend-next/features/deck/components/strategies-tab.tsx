@@ -6,11 +6,13 @@ import { useMemo, useState } from "react";
 
 import { ModeChip } from "@/components/shared/mode-chip";
 import { Button } from "@/components/ui/button";
+import { useRunDrawer } from "@/features/ideas/components/run-drawer";
+import { useSetupIndex, type SetupInfo } from "@/features/ideas/hooks/use-ideas";
 import { DeckState } from "@/features/deck/components/deck-parts";
 import { EditExitsSheet } from "@/features/strategies/components/edit-exits-sheet";
 import { ExitNowDialog } from "@/features/strategies/components/exit-now-dialog";
 import { PositionTable } from "@/features/strategies/components/options-overview";
-import { Pnl, StateLabel, TypeChip } from "@/features/strategies/components/strategy-parts";
+import { Pnl, StateLabel } from "@/features/strategies/components/strategy-parts";
 import { dockRows, nearestExitText, rowActions, stateView } from "@/features/strategies/lib/v2-model";
 import { units } from "@/lib/format";
 import type { StrategiesOverviewV2, StrategyRowV2 } from "@/lib/owner/strategies-v2";
@@ -43,7 +45,10 @@ function DockRow({
   onToggle,
   onExit,
   onEdit,
-}: Readonly<{ row: StrategyRowV2; expanded: boolean; onToggle: () => void; onExit: () => void; onEdit: () => void }>) {
+  info,
+}: Readonly<{ row: StrategyRowV2; expanded: boolean; onToggle: () => void; onExit: () => void; onEdit: () => void; info: SetupInfo | undefined }>) {
+  const { openRun } = useRunDrawer();
+  const title = info ? `${info.ideaName} · ${info.setup.label}` : row.name;
   const view = stateView(row);
   const actions = rowActions(row);
   const href = `/strategies/${encodeURIComponent(row.strategy_id)}`;
@@ -55,7 +60,7 @@ function DockRow({
           <button
             type="button"
             aria-expanded={expanded}
-            aria-label={`Show legs of ${row.name}`}
+            aria-label={`Show legs of ${title}`}
             onClick={onToggle}
             className="inline-flex size-6 items-center justify-center rounded text-muted-foreground hover:bg-secondary hover:text-foreground"
           >
@@ -63,11 +68,14 @@ function DockRow({
           </button>
         </div>
         <div className="col-start-2 row-start-1 min-w-0 @4xl:col-auto @4xl:row-auto">
-          <Link href={href} className="text-[13px] font-medium break-words hover:underline">
-            {row.name}
-          </Link>{" "}
+          <button
+            type="button"
+            onClick={() => openRun({ environment: row.mode === "live" ? "live" : "paper", strategyId: row.strategy_id })}
+            className="text-left text-[13px] font-medium break-words hover:underline"
+          >
+            {title}
+          </button>{" "}
           <span className="inline-flex items-center gap-1.5 align-middle">
-            <TypeChip kind={row.type} />
             <ModeChip mode={row.mode} />
           </span>
         </div>
@@ -85,12 +93,12 @@ function DockRow({
         </div>
         <div className={cn("col-span-2 col-start-2 row-start-4 mt-1 flex flex-wrap gap-1.5 @4xl:mt-0 @4xl:justify-end", AT_WIDE)}>
           {actions.edit === "exits" ? (
-            <Button size="sm" variant="outline" onClick={onEdit} aria-label={`Edit exits of ${row.name}`}>
+            <Button size="sm" variant="outline" onClick={onEdit} aria-label={`Edit exits of ${title}`}>
               Edit
             </Button>
           ) : actions.edit === "settings" ? (
             <Button size="sm" variant="outline" asChild>
-              <Link href={`${href}?tab=schedule`} aria-label={`Edit settings of ${row.name}`}>
+              <Link href={`${href}?tab=schedule`} aria-label={`Edit setup of ${title}`}>
                 Edit
               </Link>
             </Button>
@@ -102,13 +110,13 @@ function DockRow({
               className="border-loss text-loss hover:text-loss"
               onClick={onExit}
               disabled={actions.exiting}
-              aria-label={`Exit ${row.name} now`}
+              aria-label={`Exit ${title} now`}
             >
               Exit now
             </Button>
           ) : null}
           <Button size="sm" variant="outline" asChild>
-            <Link href={href}>Open</Link>
+            <Link href={info ? `${href}?idea=${encodeURIComponent(info.ideaId)}` : href}>Setup</Link>
           </Button>
         </div>
       </li>
@@ -168,6 +176,7 @@ export function StrategiesTab({ query, portfolio }: Readonly<{ query: Query; por
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
   const [exiting, setExiting] = useState<string | null>(null);
   const [editing, setEditing] = useState<string | null>(null);
+  const { index } = useSetupIndex();
   const all = query.data?.strategies ?? [];
 
   function toggle(id: string) {
@@ -184,15 +193,15 @@ export function StrategiesTab({ query, portfolio }: Readonly<{ query: Query; por
           <>
             <div aria-hidden className={cn(GRID, "hidden border-b px-4 py-1.5 text-xs text-dim lg:px-5 @4xl:grid")}>
               <span />
-              <span>Strategy</span>
+              <span>Run</span>
               <span className="text-right">P&amp;L today</span>
               <span className="text-right">Total</span>
               <span>Nearest exit</span>
               <span>State</span>
               <span />
             </div>
-            {rows.length === 0 ? <p className="border-b p-3 text-[13px] text-muted-foreground">No active strategies.</p> : null}
-            <ul aria-label="Active strategies">
+            {rows.length === 0 ? <p className="border-b p-3 text-[13px] text-muted-foreground">No open runs.</p> : null}
+            <ul aria-label="Open runs">
               {rows.map((row) => (
                 <DockRow
                   key={row.strategy_id}
@@ -201,6 +210,7 @@ export function StrategiesTab({ query, portfolio }: Readonly<{ query: Query; por
                   onToggle={() => toggle(row.strategy_id)}
                   onExit={() => setExiting(row.strategy_id)}
                   onEdit={() => setEditing(row.strategy_id)}
+                  info={index.get(row.strategy_id)}
                 />
               ))}
               {manual.length > 0 ? <ManualRow positions={manual} /> : null}

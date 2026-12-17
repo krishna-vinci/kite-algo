@@ -21,7 +21,7 @@ export default function JournalAnalyticsPage() {
   const now = useNow();
   const [mode, setMode] = useState<JournalEnvironment | null>(null);
   const [kind, setKind] = useState<StrategyType>("all");
-  const [group, setGroup] = useState<AnalyticsGroup>("template");
+  const [group, setGroup] = useState<AnalyticsGroup>("idea");
   const [start, setStart] = useState("");
   const [end, setEnd] = useState("");
 
@@ -43,7 +43,7 @@ export default function JournalAnalyticsPage() {
           { value: "all", label: "All kinds" }, { value: "options", label: "Options trade" }, { value: "code", label: "Code" },
         ]} onChange={setKind} />
         <Segmented label="Group by" value={group} options={[
-          { value: "template", label: "Options templates" }, { value: "strategy", label: "Each strategy" },
+          { value: "idea", label: "Strategies" }, { value: "template", label: "Options templates" }, { value: "strategy", label: "Each setup" },
         ]} onChange={setGroup} />
         <label className="text-xs text-muted-foreground">
           From

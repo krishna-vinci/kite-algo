@@ -1,12 +1,12 @@
 "use client";
 
 import Link from "next/link";
+import type { ReactNode } from "react";
 
 import { RealMoneyConfirm } from "@/features/options/components/real-money-confirm";
 import { Segmented } from "@/features/market/components/segmented";
 import type { PayoffLeg } from "@/features/options/lib/payoff";
 import { PRACTICE, REAL_MONEY, type Money } from "@/features/options/lib/ready-made";
-import { OPTIONS_READY_MADE } from "@/features/strategies/lib/examples";
 import { rupees } from "@/lib/format";
 import type { TradeTag } from "@/lib/options/types";
 
@@ -33,6 +33,8 @@ type Props = Readonly<{
   need: number | null;
   sent: { strategyId: string; real: boolean; startedNow: boolean } | null;
   practiceFunds: string | null;
+  /** Strategy and setup pickers, shown above the money. */
+  launch?: ReactNode;
 }>;
 
 /** Practice or real money, the plan or intuition tag, the most that can be lost in big type, and the button. */
@@ -42,16 +44,16 @@ export function TradePanel(p: Props) {
     return (
       <div role="status" className="flex flex-col gap-1.5 rounded-lg border p-3">
         <p className="text-[15px] font-semibold">
-          {p.sent.real ? (p.sent.startedNow ? "Sent. Approve it in Approvals." : "Saved. Approve it in Approvals.") : p.sent.startedNow ? "Started on practice" : "Saved for practice"}
+          {p.sent.real ? (p.sent.startedNow ? "Sent. Approve it in Approvals." : "Queued. Approve it in Approvals.") : p.sent.startedNow ? "Started on practice" : "Queued for practice"}
         </p>
         <p className="text-[13px] text-muted-foreground">
           {p.sent.real
             ? p.sent.startedNow
               ? "It enters only after you approve it. It also shows in the deck below."
-              : `Runs at ${OPTIONS_READY_MADE.atTime} on the next trading day, after you approve.`
+              : "It enters when the market opens, after you approve."
             : p.sent.startedNow
               ? "It runs on practice money and shows in the deck below."
-              : `Runs at ${OPTIONS_READY_MADE.atTime} on the next trading day.`}
+              : "It enters when the market opens."}
         </p>
         <div className="flex gap-4 text-[13px]">
           {p.sent.real ? (
@@ -60,7 +62,7 @@ export function TradePanel(p: Props) {
             </Link>
           ) : null}
           <Link href={`/strategies/${encodeURIComponent(p.sent.strategyId)}`} className="underline underline-offset-4">
-            Open the strategy
+            Open the setup
           </Link>
         </div>
       </div>
@@ -68,6 +70,7 @@ export function TradePanel(p: Props) {
   }
   return (
     <div className="flex flex-col gap-2 lg:sticky lg:bottom-0 lg:z-10 lg:-mx-4 lg:border-t lg:bg-background lg:px-4 lg:py-2.5">
+      {p.launch}
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
         <Segmented
           label="Money"

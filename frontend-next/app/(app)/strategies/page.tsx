@@ -1,7 +1,7 @@
 "use client";
 
-import { StrategiesListPage } from "@/features/strategies/components/strategies-list-page";
+import { IdeasListPage } from "@/features/ideas/components/ideas-list-page";
 
 export default function StrategiesPage() {
-  return <StrategiesListPage />;
+  return <IdeasListPage />;
 }

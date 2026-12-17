@@ -41,10 +41,15 @@ function cell(key: SortKey, metrics: PerformanceMetrics) {
 
 function RowName({ row, filters }: Readonly<{ row: AnalyticsRow; filters: string }>) {
   const single = row.strategy_ids.length === 1 ? row.strategy_ids[0] : null;
+  const href = row.key.startsWith("si_")
+    ? `/strategies/ideas/${encodeURIComponent(row.key)}`
+    : single
+      ? `/strategies/${encodeURIComponent(single)}?${filters}`
+      : null;
   return (
     <div className="min-w-[11rem]">
-      {single ? (
-        <Link href={`/strategies/${encodeURIComponent(single)}?${filters}`} className="font-medium hover:underline">
+      {href ? (
+        <Link href={href} className="font-medium hover:underline">
           {row.name}
         </Link>
       ) : (
@@ -52,7 +57,7 @@ function RowName({ row, filters }: Readonly<{ row: AnalyticsRow; filters: string
       )}
       <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
         <TypeChip kind={row.strategy_type === "code" ? "code" : "options_trade"} />
-        {row.strategy_ids.length > 1 ? <span className="text-xs text-dim">{row.strategy_ids.length} trades launched</span> : null}
+        {row.strategy_ids.length > 1 ? <span className="text-xs text-dim">{row.strategy_ids.length} setups</span> : null}
       </div>
     </div>
   );

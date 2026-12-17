@@ -13,6 +13,9 @@ import { useArchiveActions, usePauseResume } from "@/features/strategies/hooks/u
 import { hostedErrorMessage } from "@/features/strategies/lib/format";
 import { rowActions, stateView } from "@/features/strategies/lib/v2-model";
 import type { StrategyRowV2 } from "@/lib/owner/strategies-v2";
+import type { SetupInfo } from "@/features/ideas/hooks/use-ideas";
+import { lotsText } from "@/features/ideas/lib/model";
+import { percentOf } from "@/lib/journal/format";
 import type { ReactNode } from "react";
 
 /**
@@ -32,7 +35,10 @@ export function StrategyDetailHeader({
   onEdit,
   runControl,
   fallbackActions,
+  setup,
 }: Readonly<{
+  /** The strategy and setup this page belongs to, when known. It sets the title, the crumbs and the figures. */
+  setup?: SetupInfo | null;
   name: string;
   description: string | null | undefined;
   mode: string;
@@ -93,10 +99,17 @@ export function StrategyDetailHeader({
         <Link href="/strategies" className="mb-2 inline-flex items-center gap-1 text-muted-foreground hover:text-foreground">
           <ChevronLeftIcon className="size-4" aria-hidden />
           Strategies
-          {row ? <span className="text-dim"> / {row.type === "options_trade" ? "Options trade" : "Code"}</span> : null}
+          {setup ? (
+            <span className="text-dim">
+              {" / "}
+              <span className="hover:text-foreground">{setup.ideaName}</span>
+            </span>
+          ) : row ? (
+            <span className="text-dim"> / {row.type === "options_trade" ? "Options trade" : "Code"}</span>
+          ) : null}
         </Link>
         <PageHeader
-          title={name}
+          title={setup?.setup.label ?? name}
           badge={
             <span className="flex flex-wrap items-center gap-1.5">
               {row ? <TypeChip kind={row.type} /> : null}
@@ -104,10 +117,27 @@ export function StrategyDetailHeader({
               {view ? <StateLabel tone={view.tone} className="ml-1.5">{view.label}</StateLabel> : null}
             </span>
           }
-          description={row?.next_run_text || description}
+          description={setup ? [setup.ideaName, lotsText(setup.setup.lots)].filter(Boolean).join(" · ") : row?.next_run_text || description}
           actions={
             loading ? (
               <Skeleton className="h-12 w-52" />
+            ) : setup ? (
+              <dl className="flex gap-7" aria-label="Result of this setup">
+                <div>
+                  <dt className="text-xs text-muted-foreground">Net</dt>
+                  <dd className="text-xl font-semibold">
+                    <Pnl value={setup.setup.net} />
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-xs text-muted-foreground">Win rate</dt>
+                  <dd className="text-xl font-semibold tabular-nums">{percentOf(setup.setup.win_rate, 0)}</dd>
+                </div>
+                <div>
+                  <dt className="text-xs text-muted-foreground">Trades</dt>
+                  <dd className="text-xl font-semibold tabular-nums">{setup.setup.trades}</dd>
+                </div>
+              </dl>
             ) : row ? (
               <dl className="flex gap-7" aria-label="Result so far">
                 <div>
@@ -148,7 +178,7 @@ export function StrategyDetailHeader({
           {actions.edit === "settings" ? (
             <Button variant="outline" asChild>
               <Link href="?tab=schedule" scroll={false}>
-                Edit settings
+                Edit setup
               </Link>
             </Button>
           ) : null}

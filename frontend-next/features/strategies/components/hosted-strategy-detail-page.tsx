@@ -5,6 +5,8 @@ import { useState } from "react";
 import { ShieldPlusIcon } from "lucide-react";
 import { toast } from "sonner";
 
+import { RunHistory } from "@/features/ideas/components/setup-runs";
+import { useSetupIndex } from "@/features/ideas/hooks/use-ideas";
 import { ModeChip } from "@/components/shared/mode-chip";
 import { LoadError, LoadingRows, Section, Surface } from "@/components/shared/page";
 import { UrlTabs, type UrlTab } from "@/components/shared/url-tabs";
@@ -289,6 +291,8 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
   const timeline = useStrategyTimeline(strategyId);
   const [exiting, setExiting] = useState(false);
   const [editing, setEditing] = useState(false);
+  const setups = useSetupIndex();
+  const setup = setups.index.get(strategyId) ?? null;
 
   const strategy = strategyQuery.data;
   const versions = versionsQuery.data?.versions ?? [];
@@ -327,19 +331,26 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
     <RunNow strategy={strategy} versions={versions} jobs={jobs} />
   );
 
+  const history = (
+    <RunHistory strategyId={strategyId} environment={strategy.default_execution_mode === LIVE_MODE ? "live" : "paper"} />
+  );
   const tabs: UrlTab[] = [
     {
       value: "overview",
       label: "Overview",
       content:
         live && live.type === "options_trade" && live.holdings.length > 0 ? (
-          <OptionsOverview row={live} onEdit={() => setEditing(true)} />
+          <div className="flex flex-col gap-6">
+            <OptionsOverview row={live} onEdit={() => setEditing(true)} />
+            {history}
+          </div>
         ) : row ? (
           <div className="flex flex-col gap-8">
             <StrategyOverviewTab strategy={row} />
             <Section title="Latest" action={<Link href="?tab=activity" replace scroll={false} className="text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline">All events</Link>}>
               <TimelineFeed events={timeline.events} loading={timeline.isLoading} error={timeline.isError} onRetry={timeline.refetch} limit={3} />
             </Section>
+            {history}
           </div>
         ) : overview.isLoading ? (
           <Surface>
@@ -442,6 +453,7 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
         onExit={() => setExiting(true)}
         onEdit={() => setEditing(true)}
         runControl={runControl}
+        setup={setup}
         fallbackActions={
           <>
             {runControl}

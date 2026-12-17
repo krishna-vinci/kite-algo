@@ -100,6 +100,10 @@ export type JournalTrade = {
   tags: string[];
   incidents: TradeIncident[];
   notes: TradeNote[];
+  /** The strategy (idea) this trade's setup belongs to. Null or absent for an unlinked setup. */
+  idea_id?: string | null;
+  idea_name?: string | null;
+  setup_label?: string | null;
 };
 
 export type GroupTotals = { trades: number; wins: number; net: number };
@@ -174,7 +178,7 @@ export type StrategyPerformance = {
   metrics: PerformanceMetrics;
 };
 
-export type AnalyticsGroup = "strategy" | "template";
+export type AnalyticsGroup = "strategy" | "template" | "idea";
 
 export type AnalyticsRow = {
   key: string;

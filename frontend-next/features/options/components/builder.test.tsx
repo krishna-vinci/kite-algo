@@ -5,7 +5,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { BuilderPanel } from "@/features/options/components/builder-panel";
 import { CONFIRM_WORD } from "@/features/options/components/real-money-confirm";
-import { startOnPractice, startOnRealMoney } from "@/features/options/lib/ready-made";
+import { setPracticeMoney } from "@/features/options/lib/ready-made";
+import { fetchIdeas, launchIdea, matchSetup } from "@/lib/strategy-ideas/api";
 import { readyMadeRedirect } from "@/features/options/lib/redirect";
 import type { PayoffLeg } from "@/features/options/lib/payoff";
 import { fetchOptionChain, previewReadyMade } from "@/lib/options/api";
@@ -23,10 +24,10 @@ vi.mock("@/lib/options/api", () => ({
 }));
 vi.mock("@/features/options/lib/ready-made", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/features/options/lib/ready-made")>()),
-  startOnPractice: vi.fn(),
-  startOnRealMoney: vi.fn(),
+  setPracticeMoney: vi.fn().mockResolvedValue({ changed: true, available_funds: 1, blocked_funds: 0 }),
   fetchPracticeFunds: vi.fn().mockResolvedValue({ available_funds: 300000, blocked_funds: 0 }),
 }));
+vi.mock("@/lib/strategy-ideas/api", () => ({ fetchIdeas: vi.fn(), fetchIdea: vi.fn(), patchIdea: vi.fn(), matchSetup: vi.fn(), launchIdea: vi.fn() }));
 vi.mock("@/lib/owner/market", async (importOriginal) => ({ ...(await importOriginal<typeof import("@/lib/owner/market")>()), inMarketHours: vi.fn().mockReturnValue(true) }));
 vi.mock("@/features/strategies/hooks/use-hosted-strategies-queries", () => ({
   useHostedOptions: () => ({
@@ -80,8 +81,9 @@ describe("strategy builder", () => {
     vi.clearAllMocks();
     vi.mocked(fetchOptionChain).mockResolvedValue(CHAIN);
     vi.mocked(previewReadyMade).mockResolvedValue(PREVIEW);
-    vi.mocked(startOnPractice).mockResolvedValue("hs_practice");
-    vi.mocked(startOnRealMoney).mockResolvedValue("hs_real");
+    vi.mocked(fetchIdeas).mockResolvedValue({ items: [] });
+    vi.mocked(matchSetup).mockResolvedValue({ setup: null, suggested_label: "NIFTY · time exit 15:15" });
+    vi.mocked(launchIdea).mockResolvedValue({ idea_id: "si_1", setup_id: "hs_1", setup_label: "x", job_id: "j", next_run_at: null, idempotent: false });
   });
 
   it("fills the legs from the server's preview with one click on a tile", async () => {
@@ -177,19 +179,31 @@ describe("strategy builder", () => {
     const trade = screen.getByRole("button", { name: "Trade on practice" });
     await waitFor(() => expect(trade).toBeEnabled());
     await user.click(trade);
-    await waitFor(() => expect(startOnPractice).toHaveBeenCalled());
-    const input = vi.mocked(startOnPractice).mock.calls[0][0];
+    await waitFor(() => expect(launchIdea).toHaveBeenCalled());
+    const input = vi.mocked(launchIdea).mock.calls[0][0];
     expect(input.params).toMatchObject({
       structure: "iron_condor", underlying: "NIFTY", expiry: "2026-12-17", lots: 1, tag: "intuition",
       exits: { index_lower: 25650, index_upper: 26150, premium_stop_pct: 100, premium_target_pct: 50, trailing_pct: null, time_exit: "15:15", max_loss_inr: null },
     });
-    expect(input.params.legs).toHaveLength(4);
-    expect(input.params.legs?.[0]).toEqual({ option_type: "CE", strike: 26000, side: "SELL", lots: 1, expiry: "2026-12-17" });
-    expect(input.accountScope).toBe("kite:paper-1");
+    expect((input.params as { legs?: unknown[] }).legs).toHaveLength(4);
+    expect((input.params as { legs?: unknown[] }).legs?.[0]).toEqual({ option_type: "CE", strike: 26000, side: "SELL", lots: 1, expiry: "2026-12-17" });
+    expect(input).toMatchObject({ account_scope: "kite:paper-1", execution_mode: "paper", entry: { kind: "one_off" }, new_idea_name: "Iron condor" });
+    expect(setPracticeMoney).toHaveBeenCalledWith("kite:paper-1", 200000);
     expect(await screen.findByText("Started on practice")).toBeInTheDocument();
-    // Each launch gets its own name: the structure, its strikes, the expiry and the IST time it was pressed.
-    expect(input.name).toMatch(/^NIFTY iron condor 25600\/25800\/26000\/26200, 2026-12-17, \d\d:\d\d$/);
-    expect(startOnRealMoney).not.toHaveBeenCalled();
+  });
+
+  it("reuses the last strategy and the matching setup", async () => {
+    vi.mocked(fetchIdeas).mockResolvedValue({ items: [{ id: "si_9", name: "Condors", kind: "options", structure: "iron_condor", notes: null, status: "active", created_at: "", updated_at: "", setup_count: 1, open_run_count: 0, pnl_today: null, pnl_total: null, win_rate: null, state: "idle" }] });
+    vi.mocked(matchSetup).mockResolvedValue({ setup: { id: "hs_9", label: "NIFTY · time exit 15:15" }, suggested_label: "NIFTY · time exit 15:15" });
+    const user = userEvent.setup();
+    await fillCondor(user);
+    await user.click(await screen.findByRole("button", { name: "Plan" }));
+    expect(await screen.findByText("NIFTY · time exit 15:15 · reused")).toBeInTheDocument();
+    const trade = screen.getByRole("button", { name: "Trade on practice" });
+    await waitFor(() => expect(trade).toBeEnabled());
+    await user.click(trade);
+    await waitFor(() => expect(launchIdea).toHaveBeenCalled());
+    expect(vi.mocked(launchIdea).mock.calls[0][0]).toMatchObject({ idea_id: "si_9", setup_id: "hs_9" });
   });
 
   it("asks for the typed word before real money, then says it was sent for approval", async () => {
@@ -203,11 +217,11 @@ describe("strategy builder", () => {
     const dialog = await screen.findByRole("alertdialog", { name: "Confirm real money" });
     const confirm = within(dialog).getByRole("button", { name: "Confirm, real money" });
     expect(confirm).toBeDisabled();
-    expect(startOnRealMoney).not.toHaveBeenCalled();
+    expect(launchIdea).not.toHaveBeenCalled();
     await user.type(within(dialog).getByLabelText(`Type ${CONFIRM_WORD} to confirm`), "real");
     await user.click(confirm);
-    await waitFor(() => expect(startOnRealMoney).toHaveBeenCalledTimes(1));
-    expect(vi.mocked(startOnRealMoney).mock.calls[0][0]).toMatchObject({ moneyInr: 50000, marketOpen: true, params: { tag: "plan" } });
+    await waitFor(() => expect(launchIdea).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(launchIdea).mock.calls[0][0]).toMatchObject({ allocation_inr: 50000, execution_mode: "live", params: { tag: "plan" } });
     expect(await screen.findByText("Sent. Approve it in Approvals.")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Open Approvals" })).toHaveAttribute("href", "/strategies/approvals");
   });
@@ -222,10 +236,9 @@ describe("strategy builder", () => {
     const dialog = await screen.findByRole("alertdialog", { name: "Confirm real money" });
     await user.type(within(dialog).getByLabelText(`Type ${CONFIRM_WORD} to confirm`), "REAL");
     await user.click(within(dialog).getByRole("button", { name: "Confirm, real money" }));
-    await waitFor(() => expect(startOnRealMoney).toHaveBeenCalledTimes(1));
-    expect(vi.mocked(startOnRealMoney).mock.calls[0][0].marketOpen).toBe(false);
-    expect(await screen.findByText("Saved. Approve it in Approvals.")).toBeInTheDocument();
-    expect(screen.getByText("Runs at 10:00 on the next trading day, after you approve.")).toBeInTheDocument();
+    await waitFor(() => expect(launchIdea).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText("Queued. Approve it in Approvals.")).toBeInTheDocument();
+    expect(screen.getByText("It enters when the market opens, after you approve.")).toBeInTheDocument();
     vi.mocked(inMarketHours).mockReturnValue(true);
   });
 
