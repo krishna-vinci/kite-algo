@@ -1472,3 +1472,5 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
 - `backend/platform/settings.py` checks `expected_updated_at` under the existing settings write lock. The owner panel supplies the reviewed revision, including a null first write. A loss edit cannot change an existing lane map. Stale revisions return HTTP 409.
 
 - `backend/broker_api/session/restart_probe.py` checks the account profile, holdings, orders, position marks, margin availability and connected stream status for recovery. The API and market runtime compare the system session row version. A rotation invalidates evidence. A verified rotation wakes the order and trade readers. Deployed services must share the current schema and protocol.
+
+- `backend/strategies/live_adapter.py` supplies `before_send` for increasing option steps. `manual_intervention.py` treats a changed digest or generation as unarmed. A clean run can be explicitly armed again. Consent is never copied across a resize.

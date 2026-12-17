@@ -1372,12 +1372,26 @@ async def test_manual_intervention_arm_requires_the_reviewed_structure(session_f
         reviewed = _manual_arm(store.get_run(run_id))
         assert (await client.post(url, json={"action": "arm"})).status_code == 409
         assert (await client.post(url, json={**reviewed, "expected_structure_digest": "stale"})).status_code == 409
+        assert (await client.post(url, json=reviewed)).json()["armed"]
+        assert (await client.post(url, json=reviewed)).status_code == 409
         resized = store.get_run(run_id)
         resized.metadata["structure_generation"] = reviewed["expected_generation"] + 1
         store.save_run(resized)
         assert (await client.post(url, json=reviewed)).status_code == 409
         assert (await client.get(url)).json() == {"enabled": True, "armed": False, "incident": None}
         assert (await client.post(url, json=_manual_arm(store.get_run(run_id)))).json()["armed"]
+
+        from backend.strategies import manual_intervention as manual
+
+        manual.reconcile(session_factory, store, store.get_run(run_id),
+                         {"changed": True, "verified": True}, lambda: datetime.now(timezone.utc))
+        resized = store.get_run(run_id)
+        resized.metadata["structure_generation"] += 1
+        store.save_run(resized)
+        incident = store.get_run(run_id).metadata["manual_intervention"]["incident"]
+        assert incident["state"] == "waiting"
+        assert (await client.post(url, json=_manual_arm(resized))).status_code == 409
+        assert store.get_run(run_id).metadata["manual_intervention"]["incident"] == incident
 
 
 @pytest.mark.asyncio

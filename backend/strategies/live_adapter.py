@@ -2690,7 +2690,9 @@ class LivePlanAdapter:
             result = await self.intent_handler.handle(intent, context={
                 "plan_id": plan_id, "increases_exposure": bool(spec.increases_exposure), "on_claim": on_claim,
                 **({"send_guard": send_guard} if send_guard is not None else {}),
-                **({"before_send": before_send} if spec.product == "CNC" or not spec.increases_exposure else {}),
+                **({"before_send": before_send} if (
+                    spec.product == "CNC" or spec.lane == "option_structure" or not spec.increases_exposure
+                ) else {}),
                 **({"recovery_key": recovery_key} if recovery_key else {}),
             })
         except Exception as exc:  # noqa: BLE001 - transport uncertainty is not a retry

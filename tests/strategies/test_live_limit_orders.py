@@ -681,6 +681,46 @@ def test_entry_credit_scales_with_quantity_without_reuse(hedged_entry):
     assert option_entry_net_band_evidence(short, parent, [{**fill, "plan_id": "other"}]) == {}
 
 
+@pytest.mark.parametrize("dependent,blocked", [(False, True), (True, True), (True, False)])
+def test_option_increase_rechecks_incident_at_writer(hedged_entry, monkeypatch, dependent, blocked):
+    from contextlib import nullcontext
+    from backend.options.protection import backup_stop
+    from backend.strategies import financing, manual_intervention
+
+    class Broker(_FakeBroker):
+        async def handle(self, intent, *, context=None):
+            if blocked:
+                intervention.return_value = {"reason": "OPTION_MANUAL_INTERVENTION"}
+            if context.get("before_send"):
+                await context["before_send"](None)
+            return await super().handle(intent, context=context)
+
+    intervention = Mock(return_value=None)
+    monkeypatch.setattr(financing, "option_direction_conflict", Mock(return_value=None))
+    monkeypatch.setattr(manual_intervention, "manual_intervention_blocker", intervention)
+    monkeypatch.setattr(backup_stop, "backup_increase_blocker", Mock(return_value=None))
+    broker = Broker()
+    adapter = _adapter(broker=broker)
+    adapter.session_factory = nullcontext
+    adapter.barrier = Mock()
+    adapter.admission = SimpleNamespace(market_session_state=lambda *_: {"open": True})
+    parent, short, _ = hedged_entry
+    spec = replace(short if dependent else parent["step_spec"][0],
+                   product="NRML", broker_exchange="NFO", broker_symbol="OPTION")
+    plan = dict(parent, plan_kind="option_structure", strategy_id="stg-A", account_id="kite:A")
+    result = asyncio.run(adapter.dispatch_step(
+        plan, spec, binding={}, account_id="kite:A", strategy_id="stg-A",
+        quote=_quote(ltp=148.55, bid=148.55) if dependent else _quote(ltp=196.05, ask=196.05),
+    ))
+    intervention.assert_called_once_with(None, strategy_id="stg-A", account_id="kite:A")
+    if blocked:
+        assert result["state"] == "rejected" and result["detail"]["not_sent"]
+        assert result["detail"]["message"]["code"] == "OPTION_MANUAL_INTERVENTION"
+        assert not broker.intents
+    else:
+        assert result["state"] == "pending" and len(broker.intents_of("place_order")) == 1
+
+
 @pytest.mark.parametrize("net,reason", [
     (-100, None),
     (0, "Kite shows less of this position than the exit would close"),

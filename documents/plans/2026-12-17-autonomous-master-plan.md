@@ -795,3 +795,5 @@ New work starts at `feccdc4`. [Verification and findings](../operations/autonomy
 - **B · Prevent stale loss forms from reopening closed lanes.** Reproduced a pre-kill settings map replacing a subsequent closure. The owner UI now binds changes to the settings revision, with server-side rejection of stale edits and mixed policy and lane changes.
 
 - **C · Verify restored broker and stream identity before session recovery.** Tested invalidated credentials, delayed callbacks from a replaced ticker, transient probe retries, expired evidence and rotation on disposable PostgreSQL. Updated stream polling and account ingest wake-up. No real credentials used.
+
+- **B · Recheck option increases at handoff and invalidate outdated intervention consent.** The independent review found the option preflight was missing from actual dispatch and a resized run could show obsolete consent. Reproduced and fixed both. 64 tests and 11 subtests passed.

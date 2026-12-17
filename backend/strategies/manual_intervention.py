@@ -67,10 +67,14 @@ def binding(run):
     }
 
 
-def view(policy):
+def _matches_structure(policy, run):
+    return all(policy.get(k) == v for k, v in binding(run).items())
+
+
+def view(policy, run):
     incident = policy.get("incident")
-    return {"enabled": enabled(), "armed": bool(policy) and (incident or {}).get("state") != "resolved",
-            "incident": incident}
+    armed = bool(policy.get("armed_at")) and _matches_structure(policy, run) and (incident or {}).get("state") != "resolved"
+    return {"enabled": enabled(), "armed": armed, "incident": incident}
 
 
 def _check_scope(policy, scope):
@@ -125,7 +129,7 @@ def respond(factory, store, scope, *, action=None, incident_id=None,
         policy = run.metadata.get("manual_intervention") or {}
         _check_scope(policy, scope)
         if not action:
-            return view(policy)
+            return view(policy, run)
         if scope["execution_environment"] != "live" or not enabled():
             raise ValueError("Live intervention monitoring is disabled")
         now = clock()
@@ -136,8 +140,11 @@ def respond(factory, store, scope, *, action=None, incident_id=None,
                     or current["generation"] != str(expected_generation)
                     or current["structure_digest"] != expected_structure_digest):
                 raise ValueError("Option structure changed. Review the run before arming.")
-            if (incident_id or policy or run.status != "entered"
-                    or run.metadata.get("owner_exit_action") or unresolved_stage_claim(run.orders)):
+            if (incident_id or incident is not None or _matches_structure(policy, run)
+                    or run.status != "entered" or run.pending_legs or run.failed_legs
+                    or run.metadata.get("owner_exit_action") or unresolved_stage_claim(run.orders)
+                    or any(row.get("stage_digest") and row.get("state") in ("submitted", "partial")
+                           for row in run.orders)):
                 raise ValueError("Only a clean entered live structure can be armed")
             policy = {k: scope[k] for k in ("account_id", "strategy_id", "owner_id", "option_run_id")}
             policy.update(armed_at=now.isoformat(), **current)
@@ -157,13 +164,13 @@ def respond(factory, store, scope, *, action=None, incident_id=None,
                 or run.metadata.get("owner_exit_action") or unresolved_stage_claim(run.orders)
                 or any(row.get("stage_digest") and row.get("state") in ("submitted", "partial")
                        for row in run.orders)
-                or any(policy[k] != v for k, v in binding(run).items())
+                or not _matches_structure(policy, run)
             ):
                 raise ValueError("Exit evidence changed. Refresh the run.")
             incident.update(state="claimed" if action == "exit_now" else "takeover",
                             response=action, responded_at=now.isoformat(), actor=scope["owner_id"])
         _persist(db, run, policy)
-        return view(policy)
+        return view(policy, run)
 
 
 def reconcile(factory, store, observed, evidence, clock):
