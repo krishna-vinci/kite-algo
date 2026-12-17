@@ -244,8 +244,9 @@ async def test_account_close_drive_row_refusal_branches(case, expected, code):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["kite_unavailable", "cancel_workers", "position_reopened", "protected_error",
-                                  "expired_unknown", "expired_known", "expired_then_wait", "late_unknown"])
-async def test_account_close_drive_remaining_branches(case):
+                                  "expired_unknown", "expired_known", "expired_then_wait", "late_unknown",
+                                  "unresolved_basket", "unknown_inventory"])
+async def test_account_close_drive_remaining_branches(case, monkeypatch):
     import asyncio
     from datetime import datetime, timedelta, timezone
     from types import SimpleNamespace
@@ -254,6 +255,18 @@ async def test_account_close_drive_remaining_branches(case):
     from backend.execution.reduction.account_close import AccountCloseService, _key
     from backend.execution.reduction.executor import ReductionBlocked
     from backend.execution.reduction.models import BrokerPosition
+    from backend.options.protection import backup_stop
+
+    inventory = Mock(return_value=[])
+    monkeypatch.setattr(backup_stop, "backup_stop_exit_candidates", inventory)
+    if case == "unknown_inventory":
+        inventory.side_effect = OSError("inventory unavailable")
+    elif case == "unresolved_basket":
+        inventory.return_value = ["opt_run_basket"]
+        monkeypatch.setattr(backup_stop, "cancel_backup_stops", Mock(return_value=False))
+        stop = {"intent": {"name": "basket"}, "legs": [{"tradingsymbol": "HEDGE"}]}
+        run = SimpleNamespace(legs=[], metadata={"backup_stops": {"structure": stop}})
+        monkeypatch.setattr(backup_stop.DurableOptionRunStore, "get_run", Mock(return_value=run))
 
     now = datetime(2026, 12, 7, 6, tzinfo=timezone.utc)
     kite = object()
@@ -328,6 +341,9 @@ async def test_account_close_drive_remaining_branches(case):
     elif case == "protected_error":
         assert "Verify whether" in executor.alert.call_args.kwargs["message"]
         assert "HEDGE" in held_codes
+    elif case in {"unresolved_basket", "unknown_inventory"}:
+        assert held_codes["HEDGE"] == "OPTION_BACKUP_STOP_UNRESOLVED"
+        assert held_codes["FIRST"] == ("OPTION_BACKUP_STOP_UNRESOLVED" if case == "unknown_inventory" else "")
     else:
         expected = "HEDGE_PROTECTS_OPEN_SHORT" if case == "expired_known" else "UNKNOWN_HEDGE"
         assert held_codes["HEDGE"] == expected

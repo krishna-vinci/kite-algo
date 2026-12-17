@@ -1476,3 +1476,5 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
 - `backend/strategies/live_adapter.py` supplies `before_send` for increasing option steps. `manual_intervention.py` treats a changed digest or generation as unarmed. A clean run can be explicitly armed again. Consent is never copied across a resize.
 
 - The downgrade in `backend/alembic/versions/20261218_session_decisions.py` requires an empty ledger under an exclusive table lock. Keep a compatible reader and writer when decisions exist.
+
+- `backend/options/protection/backup_basket.py` checks qualified short-only baskets and binds exact child order IDs and fill evidence to one generation. A recorded trigger remains a staged exit obligation. Raw Kite has no qualified mapping and cannot create an alert even with the switch on. No automatic re-arm after an adjustment.

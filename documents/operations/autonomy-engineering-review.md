@@ -37,3 +37,18 @@ The opt-in restart path requires an account-scoped sample with a maximum lifetim
 `SESSION_DECISION_PG_TEST=1 PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated timeout 120 .venv/bin/python -m pytest tests/integration/test_session_decision_rollback_postgres.py -q -x --tb=short --show-capture=no` failed before guard, then passed 1 test with 1 existing warning. Empty downgrade exercised inside a rolled back transaction. Nonempty test seeds a no-op, the guard is independent of decision status.
 
 No deployment, external services or order actions. Root coordinates broader suites and docs. Writer test exercises dispatch with a fake intent handler. It does not exercise an external venue.
+
+## B · Persist single backup intent and reconcile qualified short-only baskets
+
+- `backend/options/protection/backup_stop.py` records one deterministic index alert intent under the run lock before create, recovers lost acknowledgements by name, rechecks the complete basket, tracks triggers and controls retirement. The production adapter lacks a qualified child-ID mapping. The environment switch alone cannot create a broker alert. Legacy post-delete evidence cannot expire into an empty next-day book.
+- `backend/options/protection/backup_basket.py` (new) verifies a fixed-direction short-only basket, owner, book and physical receipts. Rejects working orders, withheld fills, mismatched positions, attribution and ownership. Records confirmed order links, fills and retirement atomically.
+- `backend/api/services/protection_runtime.py` sends durable backup-trigger obligations through the existing owner claim and staged exit even if current quotes no longer trigger the rule.
+- `backend/execution/reduction/account_close.py` isolates all symbols of unresolved baskets.
+- `tests/options/test_backup_stop.py` exercises fake qualification, rollback, lost create, tampering, ambiguous child IDs, working LIMITs, incomplete ingestion, cross-day legacy evidence and mixed outcomes.
+- `tests/execution/reduction/test_account_close.py` supplies explicit alert inventory for prior branch fixtures and covers isolated and account-wide refusal. The first combined run stopped after 71 passes in `test_account_close_drive_remaining_branches[expired_unknown]` because the pre-existing mock store supplied no inventory for the Phase B guard.
+- `tests/integration/test_hosted_live_phase2b_protection_postgres.py` recovers a lost create and a rejected broker child against migrated PostgreSQL with a fake qualified venue. A subsequent poll did not send another order.
+
+`PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated timeout 120 .venv/bin/python -m pytest tests/options/test_backup_stop.py tests/execution/reduction/test_account_close.py tests/sdk/test_worker_protection_runtime.py -q -x --tb=short --show-capture=no` passed 122 tests, one SQLAlchemy warning. Earlier standalone backup check passed 21 after adding a fake user ID before simulated response loss.
+
+
+`PYTHON_DOTENV_DISABLED=1 RECONCILIATION_PG_ADMIN=postgresql://postgres:testonly@127.0.0.1:15433/postgres DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated timeout 180 .venv/bin/python -m pytest tests/integration/test_hosted_live_phase2b_protection_postgres.py -k 'rejected_ato_child or live_exit_attempts_backup_stop' -q -x --tb=short --show-capture=no --disable-warnings` passed 6 tests, 38 deselected, 8 warnings. Earlier `-k rejected_ato_child` passed once.

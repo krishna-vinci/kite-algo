@@ -15,7 +15,7 @@ from backend.api.services.protection import evaluate_backend_protection, validat
 from backend.broker_api.core.redis_events import publish_event
 from backend.broker_api.orders.autoslice import autoslice_order
 from backend.options.protection.backup_stop import (
-    backup_stop_exit_candidates, cancel_backup_stops,
+    backup_stop_exit_candidates, backup_triggered, cancel_backup_stops,
 )
 from backend.options.protection.expiry_policy import one_off_expiry_due
 from backend.options.protection.live_metrics import (
@@ -822,6 +822,19 @@ class WorkerProtectionRuntime:
         if option_run.status in FINISHED_OPTION_RUN_STATES:
             # A closed structure has nothing left to protect or measure.
             return False
+        # The condition may have cleared while the service was offline.
+        # A recorded trigger is a durable exit obligation, even if every
+        # child rejected. The staged adapter still checks retirement first.
+        if option_run.metadata.get("execution_environment") == "live" and backup_triggered(option_run):
+            if self._exit_in_progress(state):
+                structure = self._option_structure_identity(option_run, owner)
+                if structure is None:
+                    raise RuntimeError("OPTION_PROTECTION_STRUCTURE_UNKNOWN")
+                return await self._continue_structure_exit(run, runtime_state, state, owner, structure)
+            return await self._claim_option_exit(
+                run, runtime_state, state, owner, option_run,
+                triggered_rule="option:backup_ato", details={}, now=now,
+            )
         if owner.get("builder_one_off"):
             existing_exit = self._exit_in_progress(state)
             expiry_exit = existing_exit and state.get("triggered_rule") == "expiry"

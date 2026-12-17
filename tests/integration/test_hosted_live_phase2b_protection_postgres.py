@@ -2691,3 +2691,58 @@ def test_exitsv2_frozen_preview_triggers_live_staged_exit(
         for leg in legs
     )
     assert _pnl(closed).mtm == pytest.approx(expected_mtm)
+
+
+@pytest.mark.asyncio
+async def test_rejected_ato_child_after_restart_preserves_exit_obligation(pg, monkeypatch):
+    """The fake qualified venue can prove which rejected order the alert created."""
+    from unittest.mock import Mock
+    from sqlalchemy import text
+    from backend.options.execution.durable_store import DurableOptionRunStore
+    from backend.options.protection import backup_stop
+    from tests.options.test_backup_stop import FakeAlertKite
+
+    factory = pg["factory"]
+    symbol = "NIFTY26OCT25000CE"
+    seeded = _seed_live_run(factory, legs=[dict(symbol=symbol, token=900001, product="NRML", net_quantity=-75)],
+                            protection={}, structure={"structure_digest": "test-backup", "legs": []})
+    protection = dict(structure_digest="test-backup", underlying="NIFTY", protection_policy={"rules": [
+        {"metric": "index_ltp", "operator": "gte", "threshold": 25100, "role": "hard_stop"}]})
+    run = _seed_option_run(factory, worker_run_id=seeded["run_id"], strategy_id=seeded["strategy_id"],
+                           protection=protection, legs=[dict(leg_id="short", exchange="NFO", product="NRML",
+                           tradingsymbol=symbol, quantity=75, option_type="CE", transaction_type="SELL",
+                           instrument_token=900001)])
+    store = DurableOptionRunStore(session_factory=factory)
+    run.completed_legs = ["short"]
+    store.save_run(run)
+    _claim_owner(factory, run, seeded["run_id"], resolved_plan=protection)
+    kite = FakeAlertKite()
+    kite.get_gtts = lambda: []
+    kite.positions = lambda: _fake_kite_positions(factory, ACCOUNT, seeded_positions=True)
+    monkeypatch.setenv("OPTION_BACKUP_STOP_ENABLED", "1")
+    monkeypatch.setattr(backup_stop, "_kite_for_account", lambda _: kite)
+    monkeypatch.setattr(backup_stop, "alert_owner_nowait", Mock())
+    monkeypatch.setattr(backup_stop.KiteAlerts, "verified_child_ids", lambda *_: {"child": "short"})
+    kite.lose_create_reply = True
+    backup_stop.place_backup_stops(run, kite, session_factory=factory)
+    kite.alerts["alert-1"].update(user_id=ACCOUNT.removeprefix("kite:"), status="disabled", alert_count=1)
+    kite.history["alert-1"] = [{"uuid": "alert-1"}]
+    kite.orders = lambda: [dict(order_id="child", tradingsymbol=symbol, exchange="NFO", product="NRML",
+                                instrument_token=900001, transaction_type="BUY", quantity=75, status="REJECTED",
+                                pending_quantity=0, filled_quantity=0)]
+    monkeypatch.delenv("OPTION_BACKUP_STOP_ENABLED")
+    assert not backup_stop.cancel_backup_stops(run.strategy_run_id, kite, session_factory=factory, monitor_only=True)
+    assert backup_stop.backup_triggered(store.get_run(run.strategy_run_id))
+    with factory.begin() as db:
+        db.execute(text("""INSERT INTO public.order_state_projection
+            (account_id,order_id,latest_status,latest_event_timestamp,terminal,exchange,tradingsymbol,
+             product,instrument_token,transaction_type)
+            VALUES (:account,'child','REJECTED',now(),true,'NFO',:symbol,'NRML',900001,'BUY')
+        """), dict(account=ACCOUNT, symbol=symbol))
+    broker = _FakeBrokerBoundary()
+    runtime, _ = _runtime(factory, broker, pnl_legs=[], live_kite=kite)
+    assert (await runtime.evaluate_once())["triggered"] == 1
+    assert _placed_orders(broker) == [(symbol, "BUY", 75)]
+    assert not backup_stop.backup_pending(store.get_run(run.strategy_run_id))
+    assert (await runtime.evaluate_once())["triggered"] == 0
+    assert len(broker.placed) == 1

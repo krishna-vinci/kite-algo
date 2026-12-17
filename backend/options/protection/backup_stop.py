@@ -1,4 +1,4 @@
-"""Offline index-stop previews and reconciliation of legacy Kite option alerts."""
+"""Durable index-stop lifecycle and reconciliation of legacy Kite alerts."""
 
 from __future__ import annotations
 
@@ -6,7 +6,9 @@ import hashlib
 import json
 import logging
 import os
+from dataclasses import replace
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import inspect, text
 
@@ -52,6 +54,18 @@ def _not_found(exc):
 
 
 class KiteAlerts:
+    # Kite does not document an exhaustive alert-to-order mapping. Raw Kite
+    # stays server-only, even with the feature flag set. Qualification must
+    # provide a tested mapping and support complete basket read-back.
+    verified_child_ids = None
+
+    def create(self, intent):
+        if self.verified_child_ids is None:
+            raise ValueError("Broker backup is unqualified")
+        params = {k: v for k, v in intent.items() if k not in ("generation", "basket")}
+        params.update(type="ato", rhs_type="constant", basket=json.dumps(intent["basket"]))
+        return self.kite._request("backup_stop.alerts", "POST", params=params)
+
     def __init__(self, kite):
         self.kite = kite
         kite._routes.update(_ROUTES)
@@ -96,13 +110,16 @@ def _save(db, store, run):
 
 
 def index_backup_intent(run):
-    """Offline preview only. No broker create path until trigger attribution is proven."""
+    """Preview a fixed directional stop against the complete entered generation."""
     from backend.broker_api.instruments.instruments_repository import _UNDERLYING_CONFIG
     from backend.options.protection.runtime import normalize_protection_config, option_run_generation
     from backend.options.protection.staged_exit import StagedStructureExit
 
     if (run.metadata.get("execution_environment") != "live" or run.status != "entered"
             or run.metadata.get("backup_stop_exit_started") or run.metadata.get("backup_stops")
+            or run.metadata.get("owner_exit_action") or run.metadata.get("structure_generation_history")
+            or (run.metadata.get("manual_intervention") or {}).get("incident")
+            or StagedStructureExit.stage_records(run)
             or not run.metadata.get("account_id") or not (run.protection or {}).get("structure_digest")
             or not run.legs or len(run.legs) == 2 or run.pending_legs or run.failed_legs
             or any(t.get("phase", "entry") != "entry" for t in run.trades)):
@@ -111,7 +128,7 @@ def index_backup_intent(run):
     config = _UNDERLYING_CONFIG.get(underlying)
     if not config:
         return None
-    exchange, index_exchange, index = config
+    exchange, _, index = config
     rules = normalize_protection_config(run.protection)["rules"]
     if len(rules) != 1:
         return None
@@ -130,6 +147,7 @@ def index_backup_intent(run):
         qty = leg["quantity"]
         if (kind not in {"CE", "PE"} or side not in {"BUY", "SELL"}
                 or leg["exchange"] != exchange or not symbol.startswith(underlying) or not symbol.endswith(kind)
+                or not symbol[len(underlying):len(underlying) + 1].isdigit()
                 or leg["product"] not in {"NRML", "MIS"} or type(leg.get("instrument_token")) is not int
                 or leg["instrument_token"] <= 0 or leg["instrument_token"] in tokens
                 or type(qty) is not int or type(leg.get("lot_size")) is not int
@@ -151,23 +169,59 @@ def index_backup_intent(run):
     generation = option_run_generation(run)
     identity = [run.strategy_run_id, generation, run.protection["structure_digest"], rule, items]
     name = "KA backup " + hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:24]
-    return {"name": name, "generation": generation, "lhs_exchange": index_exchange,
+    return {"name": name, "generation": generation, "lhs_exchange": "INDICES",
             "lhs_tradingsymbol": index, "lhs_attribute": "LastTradedPrice",
             "operator": "<=" if rule["operator"] == "lte" else ">=", "rhs_constant": rule["threshold"],
             "basket": {"name": name, "type": "alert", "items": items}}
 
 
+def _still_authorized(run, stop):
+    unarmed = replace(run, metadata={**run.metadata, "backup_stops": {}})
+    return run.legs == stop["legs"] and index_backup_intent(unarmed) == stop["intent"]
+
+
 def place_backup_stops(run, kite=None, *, session_factory=SessionLocal):
-    """The feature flag permits notification only, never an order-capable alert."""
+    """Commit the intent before a single create. Recovery can only discover it."""
+    from backend.options.protection import backup_basket
+
     if not backup_stop_enabled():
         return
+    store = DurableOptionRunStore(session_factory=session_factory)
+    run_id = run.strategy_run_id
     try:
-        current = DurableOptionRunStore(session_factory=session_factory).get_run(run.strategy_run_id)
-        if index_backup_intent(current):
-            _alert("create", run.strategy_run_id)
+        with session_factory() as db:
+            current = store.get_run_in_session(db, run_id, for_update=True)
+            intent = index_backup_intent(current)
+            if not intent:
+                return
+            if KiteAlerts.verified_child_ids is None:
+                _alert("create", run_id)
+                return
+            client = KiteAlerts(kite if kite is not None else _kite_for_account(current.metadata["account_id"]))
+            stop = dict(intent=intent, name=intent["name"], legs=current.legs, state="creating",
+                        account_id=current.metadata["account_id"], requested_at=_now(),
+                        structure_digest=current.protection["structure_digest"])
+            stop["owner_run_id"] = backup_basket.preflight(db, current, client, _now())
+            current.metadata["backup_stops"] = {"structure": stop}
+            _save(db, store, current)
+            current = store.get_run_in_session(db, run_id, for_update=True)
+            if current.metadata.get("backup_stops") != {"structure": stop}:
+                return
+            # Revalidate after releasing the intent transaction. An exit that
+            # raced the commit can no longer authorize an overlapping create.
+            stop = current.metadata["backup_stops"]["structure"]
+            if (not backup_stop_enabled() or not _still_authorized(current, stop)
+                    or backup_basket.preflight(db, current, client, _now()) != stop["owner_run_id"]):
+                stop.update(state="not_sent", verified_retired_at=_now())
+                _save(db, store, current)
+                raise ValueError("Option structure changed before create")
+            stop["uuid"] = client.create(intent)["uuid"]
+            stop["state"] = "checking"
+            _save(db, store, current)
+        cancel_backup_stops(run_id, kite, session_factory=session_factory, monitor_only=True)
     except Exception:
-        logger.warning("Could not preview option backup for %s", run.strategy_run_id)
-        _alert("create", run.strategy_run_id)
+        logger.warning("Option backup unconfirmed for %s", run_id)
+        _alert("create", run_id)
 
 
 def backup_pending(run):
@@ -180,7 +234,7 @@ def backup_pending(run):
 
 def _triggered(alert):
     return bool(alert and (alert.get("triggered_at") or alert.get("last_triggered_at")
-                           or alert["status"] == "triggered"))
+                           or alert.get("alert_count") or alert["status"] == "triggered"))
 
 
 def _broker_clear(kite, stop):
@@ -204,7 +258,7 @@ def _inspect(client, stop):
     if not stop.get("uuid"):
         matches = client.find(stop["name"])
         if len(matches) != 1 or not matches[0].get("uuid"):
-            raise ValueError("Cannot uniquely resolve legacy backup alert")
+            raise ValueError("Cannot uniquely resolve backup alert")
         stop.update(uuid=matches[0]["uuid"], created_at=matches[0].get("created_at") or _now())
     uuid = stop["uuid"]
     alert = client.get(uuid)
@@ -213,6 +267,12 @@ def _inspect(client, stop):
     if _triggered(alert) or client.history(uuid):
         stop["triggered"] = True
     return alert
+
+
+def _same_session(stamp):
+    ist = ZoneInfo("Asia/Kolkata")
+    value = datetime.fromisoformat(stamp)
+    return bool(value.tzinfo and value.astimezone(ist).date() == datetime.fromisoformat(_now()).astimezone(ist).date())
 
 
 def _check_stop(client, stop, disarm):
@@ -232,7 +292,7 @@ def _check_stop(client, stop, disarm):
         if stop.get("triggered") or (after and after["status"] != "deleted"):
             return False
         stop.update(cancelled=True, deletion_checked_at=_now())
-    if not _broker_clear(client.kite, stop):
+    if not _same_session(stop["deletion_checked_at"]) or not _broker_clear(client.kite, stop):
         stop.setdefault("ambiguous_activity_at", _now())
         return False
     # A later empty daily order book cannot account for an earlier possible BUY.
@@ -242,8 +302,81 @@ def _check_stop(client, stop, disarm):
     return True
 
 
+def _basket_check(db, store, run, client, disarm):
+    """Retirement and fill attribution commit together under the run lock."""
+    from backend.options.protection import backup_basket
+
+    stop = run.metadata["backup_stops"]["structure"]
+    alert = _inspect(client, stop)
+    if alert and alert["status"] != "deleted":
+        backup_basket.readback(alert, stop)
+        if not disarm and not stop.get("triggered") and alert["status"] == "enabled":
+            if not _still_authorized(run, stop):
+                raise ValueError("Backup no longer matches the structure")
+            if len(client.find(stop["name"])) != 1:
+                raise ValueError("Duplicate option alert")
+            stop.update(state="armed", verified_at=_now())
+            _save(db, store, run)
+            return True
+        if not stop.get("triggered"):
+            if alert["status"] not in {"enabled", "disabled"}:
+                return False
+            if len(client.find(stop["name"])) != 1:
+                raise ValueError("Duplicate option alert")
+            client.delete(stop["uuid"])
+            stop["deletion_checked_at"] = _now()
+            alert = _inspect(client, stop)
+    if stop.get("triggered") and not stop.get("triggered_at"):
+        run.metadata["backup_stop_exit_started"] = True
+        stop.update(triggered_at=_now(), state="triggered")
+        _save(db, store, run)
+        run = store.get_run_in_session(db, run.strategy_run_id, for_update=True)
+        stop = run.metadata["backup_stops"]["structure"]
+        if stop.get("verified_retired_at"):
+            return True
+        alert = _inspect(client, stop)
+    if alert and alert["status"] not in {"deleted", "disabled"}:
+        return False
+    if any(item["uuid"] != stop["uuid"] for item in client.find(stop["name"])):
+        return False
+    if not stop.get("triggered") and not (stop.get("deletion_checked_at")
+                                          and _same_session(stop["deletion_checked_at"])):
+        return False
+    history = client.history(stop["uuid"])
+    if history and not stop.get("triggered"):
+        stop["triggered"] = True
+        run.metadata["backup_stop_exit_started"] = True
+        _save(db, store, run)
+        return False
+    if not backup_basket.reconcile(db, run, client, stop, history):
+        stop.update(state="working", verified_at=_now())
+        _save(db, store, run)
+        return False
+    if stop.get("triggered"):
+        if alert and alert["status"] == "disabled":
+            client.delete(stop["uuid"])
+            after = client.get(stop["uuid"])
+            if (after and after["status"] != "deleted") or client.history(stop["uuid"]) != history:
+                raise ValueError("Triggered backup retirement unconfirmed")
+        store._update_run_in_session(db, run)
+    stop.update(state="retired", verified_retired_at=_now(), triggered=False)
+    _save(db, store, run)
+    return True
+
+
+def backup_triggered(run):
+    stops = (getattr(run, "metadata", None) or {}).get("backup_stops")
+    return isinstance(stops, dict) and any(
+        isinstance(s, dict) and (s.get("triggered") or s.get("triggered_at")) for s in stops.values()
+    )
+
+
+def backup_symbols(stop):
+    return [leg["tradingsymbol"] for leg in stop["legs"]] if "intent" in stop else [stop["tradingsymbol"]]
+
+
 def cancel_backup_stops(run_id, kite=None, *, session_factory=SessionLocal, monitor_only=False):
-    """Reconcile legacy inventory irrespective of permission to arm new backups."""
+    """Reconcile outstanding inventory irrespective of permission to arm new backups."""
     from backend.strategies.execution_snapshot import FINISHED_OPTION_RUN_STATES
 
     store = DurableOptionRunStore(session_factory=session_factory)
@@ -252,17 +385,58 @@ def cancel_backup_stops(run_id, kite=None, *, session_factory=SessionLocal, moni
     try:
         with session_factory() as db:
             run = store.get_run_in_session(db, run_id, for_update=True)
-            if run.metadata.get("execution_environment") != "live" or not backup_pending(run):
+            if run.metadata.get("execution_environment") != "live":
+                return True
+            if not backup_pending(run):
+                if not monitor_only and backup_stop_enabled() and not run.metadata.get("backup_stop_exit_started"):
+                    run.metadata["backup_stop_exit_started"] = True
+                    _save(db, store, run)
                 return True
             if not isinstance(run.metadata["backup_stops"], dict):
                 raise ValueError("Invalid backup inventory")
             disarm = (not monitor_only or run.metadata.get("backup_stop_exit_started")
                       or run.status in FINISHED_OPTION_RUN_STATES | {"exiting", "partial_exit"})
+            basket = run.metadata["backup_stops"].get("structure", {}).get("intent")
+            if basket:
+                disarm = disarm or not backup_stop_enabled() or not _still_authorized(
+                    run, run.metadata["backup_stops"]["structure"])
             if disarm and not run.metadata.get("backup_stop_exit_started"):
                 run.metadata["backup_stop_exit_started"] = True
                 _save(db, store, run)
                 run = store.get_run_in_session(db, run_id, for_update=True)
+                if not backup_pending(run):
+                    return True
             client = KiteAlerts(kite if kite is not None else _kite_for_account(run.metadata["account_id"]))
+            if basket:
+                if len(run.metadata["backup_stops"]) != 1:
+                    raise ValueError("Mixed alert inventory")
+                stop = run.metadata["backup_stops"]["structure"]
+                affected.update(f"{leg['tradingsymbol']} x{leg['quantity']}" for leg in stop["legs"])
+                try:
+                    ok = _basket_check(db, store, run, client, disarm)
+                except Exception:
+                    db.rollback()
+                    run = store.get_run_in_session(db, run_id, for_update=True)
+                    current = run.metadata["backup_stops"]["structure"]
+                    if not current.get("verified_retired_at"):
+                        current.update(state="unknown")
+                        if stop.get("deletion_checked_at"):
+                            current["deletion_checked_at"] = stop["deletion_checked_at"]
+                        if stop.get("children"):
+                            current.setdefault("children", stop["children"])
+                        if stop.get("triggered"):
+                            current.update(triggered=True, triggered_at=stop.get("triggered_at") or _now())
+                            run.metadata["backup_stop_exit_started"] = True
+                            triggered.update(affected)
+                        _save(db, store, run)
+                    raise
+                if stop.get("triggered_at") or stop.get("triggered"):
+                    triggered.update(affected)
+                    for oid in stop.get("working", []):
+                        triggered.add(f"working order {oid}")
+                if ok:
+                    affected.clear()
+                return ok
             original = json.dumps(run.metadata)
             for leg_id in run.metadata["backup_stops"]:
                 stop = run.metadata["backup_stops"][leg_id]
@@ -329,14 +503,16 @@ def _pending_sql(db):
 
 
 def backup_increase_blocker(session, *, strategy_id, account_id):
-    """Legacy protection cannot be resized while its liability is outstanding."""
+    """Fence changes while coverage is outstanding or a triggered run still has residuals."""
     if DurableOptionRunStore._dialect_name(session) == "sqlite":
         inspector = inspect(session.connection())
         if "public" not in inspector.get_schema_names() or not inspector.has_table("option_run_states", schema="public"):
             return None
     run_id = session.execute(text(f"""
         SELECT strategy_run_id FROM public.option_run_states
-        WHERE metadata ->> 'execution_environment' = 'live' AND ({_pending_sql(session)})
+        WHERE metadata ->> 'execution_environment' = 'live' AND (({_pending_sql(session)})
+          OR (status NOT IN ('exited', 'settled')
+              AND metadata -> 'backup_stops' -> 'structure' ->> 'triggered_at' IS NOT NULL))
           AND metadata ->> 'account_id' = :account AND metadata ->> 'strategy_id' = :strategy
         LIMIT 1
     """), {"account": account_id, "strategy": strategy_id}).scalar_one_or_none()

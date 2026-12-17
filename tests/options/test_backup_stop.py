@@ -50,7 +50,7 @@ class FakeAlertKite:
                 return list(self.alerts.values())
             if method == "POST":
                 uuid = f"alert-{len(self.alerts) + 1}"
-                self.alerts[uuid] = {"uuid": uuid, "status": "enabled", **params}
+                self.alerts[uuid] = {"uuid": uuid, "status": "enabled", "user_id": "fake", "alert_count": 0, **params}
                 if self.lose_create_reply:
                     raise OSError("Kite created the alert but the reply was lost")
                 return self.alerts[uuid]
@@ -293,3 +293,156 @@ def test_index_preview_refuses_mixed_direction_and_never_splits_a_large_basket(f
     for index in range(5, 23):
         add(index, "SELL", "PE")
     assert not backup_stop.index_backup_intent(run)
+
+
+def test_unverified_legacy_activity_cannot_expire_out_of_the_daily_book(factory, kite, monkeypatch):
+    store, run_id = _legacy(factory, kite)
+    clock = Mock(return_value="2026-12-17T18:29:59+00:00")
+    monkeypatch.setattr(backup_stop, "_now", clock)
+    kite.orders = Mock(side_effect=[OSError("history unavailable"), []])
+    assert not backup_stop.cancel_backup_stops(run_id, kite, session_factory=factory)
+    clock.return_value = "2026-12-17T18:30:01+00:00"
+    assert not backup_stop.cancel_backup_stops(run_id, kite, session_factory=factory)
+    assert backup_stop.backup_pending(store.get_run(run_id))
+
+
+@pytest.fixture
+def qualified_basket(factory, kite, monkeypatch):
+    """The fake venue provides an exhaustive child receipt missing from raw Kite."""
+    from backend.options.protection import backup_basket
+    from backend.strategies.account_truth import AccountTruthStore
+
+    monkeypatch.setenv("OPTION_BACKUP_STOP_ENABLED", "1")
+    store = DurableOptionRunStore(session_factory=factory)
+    run = _run(store)
+    run.status = "entered"
+    run.protection = {"underlying": "NIFTY", "structure_digest": "digest", "rules": [
+        {"metric": "index_ltp", "operator": "gte", "threshold": 25100, "role": "hard_stop"}]}
+    run.legs[0]["option_type"] = "CE"
+    run.legs[1].update(option_type="PE", tradingsymbol="NIFTY30OCT24500PE")
+    run.legs.append(dict(run.legs[0], leg_id="other", tradingsymbol="NIFTY30OCT25500CE", instrument_token=44))
+    run.completed_legs = [leg["leg_id"] for leg in run.legs]
+    run.trades.append(dict(run.trades[1], leg_id="other"))
+    run = store.save_run(run)
+    monkeypatch.setattr(backup_basket.OptionProtectionOwnerStore, "read", lambda *_a, **_kw: {
+        "state": "active", "action_state": "none", "account_id": "kite:fake", "strategy_id": "one",
+        "execution_environment": "live", "owner_run_id": "worker", "policy": run.protection,
+    })
+    monkeypatch.setattr(AccountTruthStore, "verify_option_residual", lambda *_a, **_kw: None)
+    monkeypatch.setattr(backup_stop.KiteAlerts, "verified_child_ids",
+                        lambda self, uuid, history, intent: history[0]["confirmed_orders"])
+    kite.get_gtts = lambda: []
+    kite.book = [dict(exchange=leg["exchange"], tradingsymbol=leg["tradingsymbol"], product=leg["product"],
+                      instrument_token=leg["instrument_token"], quantity=75 if leg["transaction_type"] == "BUY" else -75,
+                      day_buy_quantity=75 if leg["transaction_type"] == "BUY" else 0,
+                      day_sell_quantity=75 if leg["transaction_type"] == "SELL" else 0) for leg in run.legs]
+    kite.positions = lambda: {"net": kite.book}
+    with factory.begin() as db:
+        db.connection().connection.driver_connection.executescript("""
+            CREATE TABLE public.order_state_projection (
+                account_id TEXT, order_id TEXT, latest_status TEXT, terminal INT, last_seen_filled_quantity INT,
+                dirty_for_trade_sync INT, needs_reconcile INT, transaction_type TEXT, exchange TEXT,
+                tradingsymbol TEXT, product TEXT, instrument_token INT);
+            CREATE TABLE public.order_trade_fills (
+                account_id TEXT, order_id TEXT, trade_id TEXT, price REAL, quantity INT, fill_timestamp INT,
+                transaction_type TEXT, exchange TEXT, tradingsymbol TEXT, product TEXT, instrument_token INT);
+            CREATE TABLE public.worker_live_execution_links (
+                account_id TEXT, broker_order_id TEXT, strategy_run_id TEXT, basket_execution_id TEXT,
+                trade_id TEXT, UNIQUE(account_id,broker_order_id));
+        """)
+    return store, run
+
+
+def test_one_qualified_basket_survives_lost_create_and_disable(qualified_basket, kite, factory, monkeypatch):
+    store, run = qualified_basket
+    kite.lose_create_reply = True
+    backup_stop.place_backup_stops(run, kite, session_factory=factory)
+    assert backup_stop.backup_pending(store.get_run(run.strategy_run_id))
+    backup_stop.place_backup_stops(run, kite, session_factory=factory)
+    assert backup_stop.cancel_backup_stops(run.strategy_run_id, kite, session_factory=factory, monitor_only=True)
+    stop = store.get_run(run.strategy_run_id).metadata["backup_stops"]["structure"]
+    assert stop["uuid"] == "alert-1" and stop["state"] == "armed"
+    (payload,) = [body for method, _, body in kite.events if method == "POST"]
+    assert payload["lhs_exchange"] == "INDICES"
+    items = json.loads(payload["basket"])["items"]
+    assert [item["tradingsymbol"] for item in items] == [SHORT, HEDGE]
+    assert all(item["params"]["transaction_type"] == "BUY" and item["params"]["market_protection"] == -1
+               for item in items)
+    monkeypatch.delenv("OPTION_BACKUP_STOP_ENABLED")
+    assert backup_stop.cancel_backup_stops(run.strategy_run_id, kite, session_factory=factory, monitor_only=True)
+    assert not kite.alerts and not backup_stop.backup_pending(store.get_run(run.strategy_run_id))
+
+
+@pytest.mark.parametrize("fault", ["quantity", "direction", "duplicate", "unknown_child", "order_count"])
+def test_unverified_basket_never_unblocks_exit(qualified_basket, kite, factory, fault):
+    store, run = qualified_basket
+    backup_stop.place_backup_stops(run, kite, session_factory=factory)
+    alert = kite.alerts["alert-1"]
+    if fault == "quantity":
+        basket = json.loads(alert["basket"])
+        basket["items"][0]["params"]["quantity"] = 50
+        alert["basket"] = basket
+    if fault == "direction":
+        alert["operator"] = "<="
+    if fault == "duplicate":
+        kite.alerts["b"] = {**alert, "uuid": "b"}
+        with factory.begin() as db:
+            db.execute(text("UPDATE public.option_run_states SET metadata=json_remove(metadata,'$.backup_stops.structure.uuid')"))
+    if fault == "unknown_child":
+        kite.history["alert-1"] = [{"confirmed_orders": {"a": "short"}}]
+        alert.update(status="disabled")
+    if fault == "order_count":
+        alert.update(status="disabled", alert_count=1)
+    assert not backup_stop.cancel_backup_stops(run.strategy_run_id, kite, session_factory=factory)
+    assert backup_stop.backup_pending(store.get_run(run.strategy_run_id))
+    assert not any(method == "DELETE" for method, _, _ in kite.events)
+
+
+@pytest.mark.asyncio
+async def test_triggered_basket_waits_for_limit_and_ingestion_then_drives_full_exit(
+    qualified_basket, kite, factory, monkeypatch,
+):
+    from datetime import datetime, timezone
+    from backend.options.protection.staged_exit import StagedStructureExit
+
+    store, run = qualified_basket
+    run_id = run.strategy_run_id
+    backup_stop.place_backup_stops(run, kite, session_factory=factory)
+    kite.alerts["alert-1"].update(status="disabled", alert_count=1)
+    kite.history["alert-1"] = [{"confirmed_orders": {"a": "short", "b": "other"}}]
+    orders = [dict(row, order_id=oid, status="COMPLETE" if oid == "a" else "OPEN", transaction_type="BUY",
+                   quantity=75, filled_quantity=75 if oid == "a" else 0,
+                   pending_quantity=0 if oid == "a" else 75, order_type="LIMIT")
+              for row, oid in zip((kite.book[0], kite.book[2]), ("a", "b"))]
+    kite.orders = lambda: orders
+    kite.trades = lambda: [dict(orders[0], trade_id="t1")]
+    kite.book[0].update(quantity=0, day_buy_quantity=75)
+    monkeypatch.delenv("OPTION_BACKUP_STOP_ENABLED")
+    assert not backup_stop.cancel_backup_stops(run_id, kite, session_factory=factory, monitor_only=True)
+    stop = store.get_run(run_id).metadata["backup_stops"]["structure"]
+    assert stop["working"] == ["b"] and stop["triggered_at"]
+    orders[1].update(status="REJECTED", pending_quantity=0)
+    assert not backup_stop.cancel_backup_stops(run_id, kite, session_factory=factory)
+    with factory.begin() as db:
+        for row in orders:
+            db.execute(text("""INSERT INTO public.order_state_projection VALUES
+                ('kite:fake',:order_id,:status,1,:filled_quantity,0,0,'BUY','NFO',:tradingsymbol,'NRML',:instrument_token)
+            """), row)
+        db.execute(text("""INSERT INTO public.order_trade_fills VALUES
+            ('kite:fake','a','t1',80,75,1,'BUY','NFO',:tradingsymbol,'NRML',42)"""), orders[0])
+    assert backup_stop.cancel_backup_stops(run_id, kite, session_factory=factory)
+    assert backup_stop.cancel_backup_stops(run_id, kite, session_factory=factory)
+    current = store.get_run(run_id)
+    assert not backup_stop.backup_pending(current) and backup_stop.backup_triggered(current)
+    assert StagedStructureExit.own_open_by_leg(current) == {"short": 0, "hedge": 75, "other": -75}
+    with factory() as db:
+        assert backup_stop.backup_increase_blocker(db, strategy_id="one", account_id="kite:fake")
+        assert db.execute(text("SELECT COUNT(*) FROM public.worker_live_execution_links")).scalar() == 2
+    runtime = _runtime(factory)
+    monkeypatch.setattr(runtime, "_option_run_store", lambda: store)
+    runtime._claim_option_exit = AsyncMock(return_value=True)
+    assert await runtime._evaluate_option_owner_run(
+        {}, {}, {}, {"option_run_id": run_id}, now=datetime.now(timezone.utc))
+    assert runtime._claim_option_exit.await_args.kwargs["triggered_rule"] == "option:backup_ato"
+    exits, _ = StagedStructureExit(session_factory=factory).plan_exit(current)
+    assert [(leg["tradingsymbol"], leg["quantity"]) for leg in exits] == [(HEDGE, 75)]

@@ -799,3 +799,5 @@ New work starts at `feccdc4`. [Verification and findings](../operations/autonomy
 - **B · Recheck option increases at handoff and invalidate outdated intervention consent.** The independent review found the option preflight was missing from actual dispatch and a resized run could show obsolete consent. Reproduced and fixed both. 64 tests and 11 subtests passed.
 
 - **C · Refuse to drop a nonempty session ledger during rollback.** An empty disposable ledger rolled back. A populated ledger rejected downgrade and retained its decision.
+
+- **B · Persist single backup intent and reconcile qualified short-only baskets.** Fake qualified venue tests covered lost create, rejection and deferred closure. A missing broker evidence contract keeps new Kite ATO creation off. Unverified legacy retirement cannot age out on a later empty order book.

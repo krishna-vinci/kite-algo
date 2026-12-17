@@ -522,7 +522,7 @@ class AccountCloseService:
             )
             op["progress"]["lanes_closed"] = True
         from backend.options.execution.durable_store import DurableOptionRunStore
-        from backend.options.protection.backup_stop import backup_stop_exit_candidates, cancel_backup_stops
+        from backend.options.protection.backup_stop import backup_stop_exit_candidates, backup_symbols, cancel_backup_stops
 
         blocked_symbols = set()
         inventory_unknown = False
@@ -534,7 +534,8 @@ class AccountCloseService:
                 if stale or not await asyncio.to_thread(cancel_backup_stops, run_id, kite, session_factory=factory):
                     run = await asyncio.to_thread(runs.get_run, run_id)
                     blocked_symbols.update(leg["tradingsymbol"] for leg in run.legs)
-                    blocked_symbols.update(stop["tradingsymbol"] for stop in run.metadata["backup_stops"].values())
+                    for stop in run.metadata["backup_stops"].values():
+                        blocked_symbols.update(backup_symbols(stop))
         except Exception:
             logger.warning("Could not sweep option backup stops for account close")
             inventory_unknown = True
