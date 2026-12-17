@@ -32,21 +32,22 @@ control) and never turns readable P&L into unreadable evidence.
 Fail-closed: an evidence source that cannot be read returns ``None`` so admission
 refuses an exposure-increasing plan instead of silently treating the limit as
 satisfied. Only the ACCOUNT-wide P&L is fail-closed this way when a cap is
-configured; an absent or unreadable settings row means "no cap configured",
-exactly as the live-lane gate treats an unreadable row as "no persisted policy".
+configured in automatic mode. An unreadable policy also blocks live increases.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import math
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal, DecimalException
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from sqlalchemy import bindparam, select, text
 
-from backend.platform.settings import read_live_settings
+from backend.platform.settings import SettingsUnavailable, read_live_settings
 from backend.shared.serialization import _row_mapping
 from backend.strategies.attribution import SqlAttributionStore
 from backend.strategies.attribution_models import StrategyRunBinding
@@ -552,39 +553,69 @@ def account_day_pnl_inr(
         if session is not None:
             session.close()
 
-    stamps = [
-        stamp
-        for stamp in (_as_datetime(_row_mapping(row).get("last_reconciled_at")) for row in rows)
-        if stamp is not None
-    ]
-    last_reconciled = max(stamps) if stamps else None
-    session_day = session_date(moment)
-    session_start = datetime.combine(session_day, SESSION_OPEN, IST)
-    if (
-        last_reconciled is None
-        or session_date(last_reconciled) != session_day
-        or last_reconciled < session_start
-        or moment - last_reconciled > POSITIONS_FRESHNESS
-    ):
-        return None
-
-    total_pnl = 0.0
+    session_start = datetime.combine(session_date(moment), SESSION_OPEN, IST)
+    # Sum in decimal before conversion so a multi-position loss at the
+    # threshold cannot become a smaller loss through binary rounding.
+    total_pnl = Decimal(0)
     for row in rows:
-        day_mtm = _as_float(_row_mapping(row).get("m2m"))
-        if day_mtm is None:
+        data = _row_mapping(row)
+        stamp = _as_datetime(data.get("last_reconciled_at"))
+        if stamp is None or stamp < session_start or stamp > moment or moment - stamp > POSITIONS_FRESHNESS:
             return None
-        total_pnl += float(day_mtm)
-    return total_pnl
+        try:
+            day_mtm = Decimal(str(data.get("m2m")))
+            if not day_mtm.is_finite():
+                return None
+            total_pnl += day_mtm
+        except DecimalException:
+            return None
+    return float(total_pnl) if rows and math.isfinite(total_pnl) else None
+
+
+@dataclass(frozen=True)
+class AccountLossPolicy:
+    mode: str
+    cap: Optional[float]
+
+    def blocking_cap(self) -> Optional[float]:
+        if self.mode == "unknown":
+            raise SettingsUnavailable("Account loss settings unavailable")
+        return self.cap if self.mode == "automatic" else None
+
+    def risk_view(self, pnl: Optional[float]) -> Dict[str, Any]:
+        if self.mode == "unknown":
+            state = "settings_unavailable"
+        elif self.mode == "disabled":
+            state = "disabled"
+        elif pnl is None:
+            state = "pnl_unavailable"
+        else:
+            state = "breached" if pnl <= -self.cap else "ok"
+        effect = "none"
+        if state not in ("disabled", "ok"):
+            effect = "notify" if self.mode == "alert_only" else "block_increases"
+        return {
+            "mode": self.mode, "state": state, "effect": effect,
+            "pnl_fresh": pnl is not None, "day_pnl_inr": pnl,
+            "cap_inr": self.cap, "cap_reached": effect == "block_increases",
+        }
+
+
+def account_loss_policy(session_factory=None) -> AccountLossPolicy:
+    try:
+        persisted = read_live_settings(session_factory, strict=True)
+    except SettingsUnavailable:
+        return AccountLossPolicy("unknown", None)
+    if persisted is None:
+        return AccountLossPolicy("disabled", None)
+    return AccountLossPolicy(persisted.account_daily_loss_mode, persisted.account_daily_loss_cap_inr)
 
 
 def account_daily_loss_cap_inr(
     *, session_factory: Optional[Callable[[], Any]] = None
 ) -> Optional[float]:
-    """The configured account-wide day-loss cap, or ``None`` when there is none."""
-    persisted = read_live_settings(session_factory)
-    if persisted is None:
-        return None
-    return persisted.account_daily_loss_cap_inr
+    """Only automatic mode contributes a threshold to the blocking gate."""
+    return account_loss_policy(session_factory).blocking_cap()
 
 
 def admission_daily_loss_evidence(
@@ -595,7 +626,7 @@ def admission_daily_loss_evidence(
     now: Optional[datetime] = None,
     cap_reader: Optional[Callable[..., Optional[float]]] = None,
     day_pnl_reader: Optional[Callable[..., Optional[float]]] = None,
-) -> Dict[str, Optional[float]]:
+) -> Dict[str, Any]:
     """The two daily-loss evidence axes for one plan, ready for ``evaluate``.
 
     The account-wide axes are read only for a LIVE plan and only when a cap is
@@ -605,7 +636,7 @@ def admission_daily_loss_evidence(
     account_id = str(plan.get("account_id") or "")
     strategy_id = str(plan.get("strategy_id") or "")
     live = str(environment or "live").lower() == "live"
-    evidence: Dict[str, Optional[float]] = {
+    evidence: Dict[str, Any] = {
         "realized_loss_inr": strategy_daily_realized_loss_inr(
             account_id=account_id,
             strategy_id=strategy_id,
@@ -616,15 +647,18 @@ def admission_daily_loss_evidence(
         "account_day_pnl_inr": None,
         "account_daily_loss_cap_inr": None,
     }
-    if not live or not account_id:
+    if not live:
         return evidence
-    read_cap = cap_reader or account_daily_loss_cap_inr
-    cap = read_cap(session_factory=session_factory)
+    try:
+        cap = (cap_reader or account_daily_loss_cap_inr)(session_factory=session_factory)
+    except SettingsUnavailable:
+        evidence["account_loss_settings_unavailable"] = True
+        return evidence
     evidence["account_daily_loss_cap_inr"] = cap
-    if cap is not None:
-        read_pnl = day_pnl_reader or account_day_pnl_inr
-        evidence["account_day_pnl_inr"] = read_pnl(
-            account_id=account_id, session_factory=session_factory
+    if cap is not None and account_id:
+        kwargs = dict(account_id=account_id, session_factory=session_factory)
+        evidence["account_day_pnl_inr"] = (
+            day_pnl_reader(**kwargs) if day_pnl_reader else account_day_pnl_inr(**kwargs, now=now)
         )
     return evidence
 

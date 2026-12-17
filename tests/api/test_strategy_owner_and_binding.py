@@ -1605,6 +1605,24 @@ class AdmissionOwnerApiTests(_ProposalApiHarness):
     def _with_env(self, client):
         return client
 
+    async def test_allocation_edit_preserves_daily_stop_until_explicitly_cleared(self):
+        sid, _ = await self._submitted()
+        repo, _ = self._worker_repo()
+        client = self._proposal_client(repo=repo)
+        try:
+            for fields, expected in [
+                ({"allocation_inr": 100000, "daily_loss_budget_inr": 500}, 500),
+                ({"allocation_inr": 100000}, 500),
+                ({"daily_loss_budget_inr": 0}, 0),
+                ({"daily_loss_budget_inr": None}, None),
+            ]:
+                response = await client.put(f"{BASE}/{sid}/admission-policy", json=fields)
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()["allocation_inr"], 100000)
+                self.assertEqual(response.json()["daily_loss_budget_inr"], expected)
+        finally:
+            self._stop_patches()
+
     async def test_admission_preview_does_not_reserve(self):
         sid, plan_id = await self._submitted()
         repo, _ = self._worker_repo()

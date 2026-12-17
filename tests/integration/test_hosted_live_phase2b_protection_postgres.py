@@ -1496,7 +1496,7 @@ def test_protection_caps_closes_to_kite_net_positions(pg, monkeypatch, short, he
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path,fail_delete", [("protection", False), ("protection", True), ("expiry", False), ("owner", False)])
+@pytest.mark.parametrize("path,fail_delete", [("protection", False), ("protection", True), ("expiry", False), ("owner", False), ("owner", True)])
 async def test_live_exit_attempts_backup_stop_cancellation_before_send(pg, monkeypatch, path, fail_delete):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, Mock
@@ -1514,7 +1514,7 @@ async def test_live_exit_attempts_backup_stop_cancellation_before_send(pg, monke
     kite.positions = lambda: _fake_kite_positions(factory, ACCOUNT, seeded_positions=True)
     kite.fail_delete = fail_delete
     seed_fake_alert(kite, factory, run_id, "NIFTY26OCT25000CE")
-    monkeypatch.setenv("OPTION_BACKUP_STOP_ENABLED", "true")
+    monkeypatch.delenv("OPTION_BACKUP_STOP_ENABLED", raising=False)
     monkeypatch.setattr(backup_stop, "_kite_for_account", lambda _: kite)
     alert = Mock()
     monkeypatch.setattr(backup_stop, "alert_owner_nowait", alert)
@@ -1527,7 +1527,7 @@ async def test_live_exit_attempts_backup_stop_cancellation_before_send(pg, monke
     monkeypatch.setattr(broker, "place_basket", place_basket)
     runtime, request = _runtime(factory, broker, pnl_legs=[], live_kite=kite)
     if path == "protection":
-        assert (await runtime.evaluate_once())["triggered"] == 1
+        assert (await runtime.evaluate_once())["triggered"] == int(not fail_delete)
     elif path == "expiry":
         now = datetime.now(timezone.utc).replace(hour=10, minute=0)
         owner_run, = await runtime.repo.list_protection_owners()
@@ -1546,14 +1546,18 @@ async def test_live_exit_attempts_backup_stop_cancellation_before_send(pg, monke
             request, factory, run=option_run,
             scope={"account_id": ACCOUNT, "execution_environment": "live"}, boundary=boundary,
         )
-        assert stage["submitted"]
-    first_order = next(i for i, (method, _, _) in enumerate(kite.events) if method == "ORDER")
-    assert kite.events[first_order - 2:first_order] == [
-        ("DELETE", "/alerts", {"uuid": "alert-1"}), ("GET", "/alerts/{uuid}", {"uuid": "alert-1"}),
-    ]
+        assert stage["submitted"] is not fail_delete
+        if fail_delete:
+            assert stage["reason"] == "OPTION_BACKUP_STOP_UNRESOLVED"
     if fail_delete:
+        assert not any(event[0] == "ORDER" for event in kite.events)
         assert alert.call_args.kwargs["key"] == f"option-backup-stop:cancel:{run_id}"
     else:
+        first_order = next(i for i, (method, _, _) in enumerate(kite.events) if method == "ORDER")
+        assert kite.events[first_order - 3:first_order] == [
+            ("DELETE", "/alerts", {"uuid": "alert-1"}), ("GET", "/alerts/{uuid}", {"uuid": "alert-1"}),
+            ("GET", "/alerts/{uuid}/history", {"uuid": "alert-1"}),
+        ]
         assert not kite.alerts
 
 

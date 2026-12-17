@@ -2266,6 +2266,27 @@ class LivePlanAdapter:
         from .market_session import is_gated_exchange
 
         exchange = leg["broker_exchange"] or leg["exchange"]
+        if spec.increases_exposure and spec.lane == "option_structure":
+            from .financing import option_direction_conflict
+            from backend.options.protection.backup_stop import backup_increase_blocker
+            from .manual_intervention import manual_intervention_blocker
+
+            def check_option_basket():
+                with self.session_factory() as db:
+                    conflict = option_direction_conflict(db, plan, execution_environment="live")
+                    if conflict:
+                        raise OrderNotSent(409, {"code": "OPTION_DIRECTION_CONFLICT", **conflict})
+                    for blocker in (manual_intervention_blocker, backup_increase_blocker):
+                        incident = blocker(db, strategy_id=plan["strategy_id"], account_id=plan["account_id"])
+                        if incident:
+                            raise OrderNotSent(409, {"code": incident["reason"], **incident})
+
+            try:
+                await asyncio.to_thread(check_option_basket)
+            except OrderNotSent:
+                raise
+            except Exception as exc:
+                raise OrderNotSent(409, "Option basket ownership could not be verified") from exc
         if spec.product == "CNC" and side == "BUY" and spec.increases_exposure:
             self._check_quote_at_handoff(plan, leg, quote)
             try:
@@ -2367,7 +2388,9 @@ class LivePlanAdapter:
                 account_held = account_capacity_held_inr(
                     db, account_id=account, execution_environment="live",
                 ) - float(reservation.get("reserved_notional_inr") or 0)
-                if cost + own_plan_pending + max(0.0, account_held) + account_uplift > cash:
+                from .shared_options import cash_buffer
+
+                if cost + own_plan_pending + max(0.0, account_held) + account_uplift > cash - cash_buffer(db, account, "live"):
                     raise OrderNotSent(409, over_budget)
                 db.execute(text("""
                     UPDATE public.order_request_steps
@@ -2622,12 +2645,6 @@ class LivePlanAdapter:
             },
         }
         intent = OrderIntent(intent_type="place_order", payload=payload, dedupe_key=step_ref)
-        if not spec.increases_exposure and spec.lane == "option_structure":
-            from backend.options.protection.backup_stop import backup_stop_enabled, cancel_backup_stops
-
-            option_run_id = (spec.detail.get("option") or {}).get("option_run_id")
-            if option_run_id and backup_stop_enabled():
-                await asyncio.to_thread(cancel_backup_stops, option_run_id, session_factory=self.session_factory)
         if execution_order is not None:
             # PRE-SEND evidence: the frozen reference, the observed quote, the
             # chosen price, the band and the tick are durable BEFORE the broker
@@ -2673,6 +2690,12 @@ class LivePlanAdapter:
             await self._send_preflight(kite, plan, leg, spec, quantity, side, quote, execution_order)
 
         try:
+            if spec.lane == "option_structure" and not option_entry and option.get("option_run_id"):
+                from backend.options.protection.backup_stop import cancel_backup_stops
+
+                if not await asyncio.to_thread(cancel_backup_stops, option["option_run_id"],
+                                               session_factory=self.session_factory):
+                    raise OrderNotSent(409, "OPTION_BACKUP_STOP_UNRESOLVED")
             result = await self.intent_handler.handle(intent, context={
                 "plan_id": plan_id, "increases_exposure": bool(spec.increases_exposure), "on_claim": on_claim,
                 **({"send_guard": send_guard} if send_guard is not None else {}),

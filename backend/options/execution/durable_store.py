@@ -87,17 +87,19 @@ class DurableOptionRunStore:
         # Lifecycle writes based on an earlier read preserve metadata managed
         # independently under the run lock.
         if cls._dialect_name(session) == "sqlite":
-            return """json_patch(json_remove(:metadata, '$.backup_stops', '$.backup_stop_exit_started', '$.trailing_stops', '$.owner_exit_action'), json_object(
+            return """json_patch(json_remove(:metadata, '$.backup_stops', '$.backup_stop_exit_started', '$.trailing_stops', '$.owner_exit_action', '$.manual_intervention'), json_object(
                 'backup_stops', json_extract(metadata, '$.backup_stops'),
                 'backup_stop_exit_started', json_extract(metadata, '$.backup_stop_exit_started'),
                 'trailing_stops', json_extract(metadata, '$.trailing_stops'),
+                'manual_intervention', json_extract(metadata, '$.manual_intervention'),
                 'owner_exit_action', json_extract(metadata, '$.owner_exit_action')
             ))"""
-        return """(CAST(:metadata AS jsonb) - ARRAY['backup_stops', 'backup_stop_exit_started', 'trailing_stops', 'owner_exit_action'])
+        return """(CAST(:metadata AS jsonb) - ARRAY['backup_stops', 'backup_stop_exit_started', 'trailing_stops', 'owner_exit_action', 'manual_intervention'])
         || jsonb_strip_nulls(jsonb_build_object(
             'backup_stops', metadata -> 'backup_stops',
             'backup_stop_exit_started', metadata -> 'backup_stop_exit_started',
             'trailing_stops', metadata -> 'trailing_stops',
+            'manual_intervention', metadata -> 'manual_intervention',
             'owner_exit_action', metadata -> 'owner_exit_action'
         ))"""
 
@@ -196,6 +198,7 @@ class DurableOptionRunStore:
         run.metadata.pop("backup_stop_exit_started", None)
         run.metadata.pop("trailing_stops", None)
         run.metadata.pop(OWNER_EXIT_ACTION, None)
+        run.metadata.pop("manual_intervention", None)
         owns_session = db is None
         session = db or self._session_factory()
         try:

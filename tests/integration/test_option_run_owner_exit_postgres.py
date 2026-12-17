@@ -131,7 +131,8 @@ class _TickRuntime:
 class _Env:
     """One strategy, its attribution binding and the entry plan the run names."""
 
-    def __init__(self, factory) -> None:
+    def __init__(self, factory, *, environment="paper") -> None:
+        self.environment = environment
         from sqlalchemy import text
 
         from backend.strategies.attribution import SqlAttributionStore
@@ -144,7 +145,7 @@ class _Env:
             owner_id=OWNER,
             name=f"ownerexit-{uuid.uuid4().hex[:6]}",
             description=None,
-            execution_mode="paper",
+            execution_mode=self.environment,
             job_kind="finite",
             account_scope=ACCOUNT,
             max_duration_s=21600,
@@ -158,9 +159,9 @@ class _Env:
                     "INSERT INTO public.algo_worker_runs (strategy_run_id, token_id, "
                     " template_id, account_scope, execution_mode, status) "
                     "VALUES (:run, 'tok-owner-exit', 'tpl-owner-exit', :account, "
-                    " 'paper', 'open')"
+                    " :environment, 'open')"
                 ),
-                {"run": self.worker_run, "account": ACCOUNT},
+                {"run": self.worker_run, "account": ACCOUNT, "environment": self.environment},
             )
             session.commit()
         SqlAttributionStore(session_factory=factory).bind_run(
@@ -168,7 +169,7 @@ class _Env:
             strategy_id=self.strategy_id,
             owner_id=OWNER,
             account_id=ACCOUNT,
-            execution_environment="paper",
+            execution_environment=self.environment,
             bound_by="test",
             binding_source="hosted_job",
         )
@@ -259,7 +260,7 @@ class _Env:
                 metadata={
                     "strategy_id": self.strategy_id,
                     "account_id": ACCOUNT,
-                    "execution_environment": "paper",
+                    "execution_environment": self.environment,
                     "worker_run_id": self.worker_run,
                     "plan_id": self.entry_plan_id,
                     "source": "hosted_plan_execution",
@@ -275,7 +276,7 @@ class _Env:
             option_run_id=run_id,
             strategy_id=self.strategy_id,
             account_id=ACCOUNT,
-            execution_environment="paper",
+            execution_environment=self.environment,
             phase="entry",
             worker_run_id=self.worker_run,
         )
@@ -697,3 +698,87 @@ async def test_owner_reply_lost_while_protection_triggers_survives_restart(pg, m
     leg = venue.attempts[0]["leg"]
     assert (leg["tradingsymbol"], leg["transaction_type"], leg["quantity"]) == (SHORT_SYMBOL, "BUY", 75)
     assert len(_distinct_stages(_run_row(factory, run_id))) == 1
+
+
+@pytest.mark.asyncio
+async def test_manual_intervention_recovers_first_deadline_and_claim(pg, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from sqlalchemy import text
+
+    from backend.api.services import manual_intervention as service, protection_runtime
+    from backend.api.services.option_run_repair import OwnerExitRecovery
+    from backend.options.execution.durable_store import DurableOptionRunStore
+    from backend.strategies.account_truth import AccountTruthStore
+    from backend.strategies.manual_intervention import manual_intervention_blocker
+
+    monkeypatch.setenv("KITE_MANUAL_INTERVENTION_ENABLED", "1")
+    factory = pg["factory"]
+    env = _Env(factory, environment="live")
+    run_id = env.seed_run(status="entered", trades=[
+        _open_trade("leg_short", "SELL"), _open_trade("leg_hedge", "BUY"),
+    ])
+    url = _exit_url(env.strategy_id, run_id).removesuffix("/exit") + "/manual-intervention"
+    store = DurableOptionRunStore(session_factory=factory)
+    old = store.get_run(run_id)
+    for token, leg in enumerate(old.legs, 1):
+        leg.update(instrument_token=token, lot_size=75)
+    store.save_run(old)
+    with factory() as db:
+        db.execute(text("""
+            INSERT INTO option_protection_owners(option_run_id,strategy_id,account_id,execution_environment,
+                owner_run_id,policy_version,policy) VALUES (:run,:strategy,:account,'live',:worker,'v1','{}')
+        """), {"run": run_id, "strategy": env.strategy_id, "account": ACCOUNT, "worker": env.worker_run})
+        for token, symbol, net in ((1, SHORT_SYMBOL, -75), (2, HEDGE_SYMBOL, 75)):
+            db.execute(text("""
+                INSERT INTO strategy_position_projection(account_id,strategy_id,execution_environment,
+                    identity_kind,identity_key,canonical_instrument_id,instrument_token,exchange,
+                    tradingsymbol,product,net_quantity,projection_version)
+                VALUES(:account,:strategy,'live','canonical',:symbol,gen_random_uuid(),:token,'NFO',:symbol,'NRML',:net,1)
+            """), {"account": ACCOUNT, "strategy": env.strategy_id, "symbol": symbol, "token": token, "net": net})
+        db.commit()
+
+    async with _client(factory, monkeypatch) as client:
+        assert (await client.post(url, json={"action": "arm"})).json()["armed"]
+        now = datetime.now(timezone.utc)
+        trade = dict(order_id="manual-h", trade_id="manual-t", exchange="NFO", product="NRML",
+                     instrument_token=2, tradingsymbol=HEDGE_SYMBOL, transaction_type="SELL",
+                     quantity=75, fill_timestamp=now.isoformat())
+        AccountTruthStore(factory).ingest_trades(account_id=ACCOUNT, trades=[trade])
+        order = dict(trade, status="COMPLETE", variety="regular", placed_by=ACCOUNT.split(":")[1],
+                     filled_quantity=75, cancelled_quantity=0, pending_quantity=0)
+        fake = dict(orders=[order], trades=[trade], gtts=[], alerts=[], holdings=[], positions={
+            ("NFO", SHORT_SYMBOL, "NRML"): SimpleNamespace(instrument_token=1, quantity=-75),
+        })
+        monkeypatch.setattr(service, "_read_broker", Mock(return_value=fake))
+        monkeypatch.setattr(service, "_notify", Mock())
+        submit = AsyncMock(return_value={"submitted": True})
+        monkeypatch.setattr(protection_runtime, "submit_worker_protection_structure_exit", submit)
+
+        async def restart():
+            request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace()))
+            recovery = OwnerExitRecovery(request, factory, clock=lambda: now)
+            assert await recovery.poll()
+            await asyncio.gather(*recovery.interventions.values())
+            return (await client.get(url)).json()["incident"]
+
+        first = await restart()
+        assert first["state"] == "waiting"
+        deadline = now + timedelta(seconds=60)
+        assert datetime.fromisoformat(first["deadline"]) == deadline
+        store.save_run(old)  # Stale lifecycle write cannot overwrite server-owned metadata.
+        now = deadline - timedelta(seconds=1)
+        assert (await restart())["deadline"] == first["deadline"]
+        submit.assert_not_awaited()
+        now = deadline
+        assert (await restart())["state"] == "claimed"
+        submit.assert_awaited_once()
+        store.save_run(old)
+        incident = (await client.get(url)).json()["incident"]
+        assert incident["state"] == "claimed" and incident["incident_id"] == first["incident_id"]
+        assert (await client.post(url, json={"action": "takeover", "incident_id": first["incident_id"]})).status_code == 409
+        with factory() as db:
+            blocker = manual_intervention_blocker(db, strategy_id=env.strategy_id, account_id=ACCOUNT)
+            assert blocker["incident_id"] == first["incident_id"]

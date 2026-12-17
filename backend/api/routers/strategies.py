@@ -1191,6 +1191,7 @@ async def put_admission_policy(
         updated_by=owner,
         allocation_inr=payload.allocation_inr,
         daily_loss_budget_inr=payload.daily_loss_budget_inr,
+        updated_fields=payload.model_fields_set,
     )
     return AdmissionPolicyResponse(**policy)
 
@@ -1852,6 +1853,10 @@ async def create_execution_grant(
             idempotency_key=payload.idempotency_key,
             version_id=payload.version_id,
             execution_environment=payload.execution_environment,
+            setup_loss_stop=payload.setup_loss_stop,
+            shared_options_funding=(
+                payload.shared_options_funding.model_dump() if payload.shared_options_funding else None
+            ),
             expires_at=payload.expires_at,
         )
     except AuthorizationError as exc:

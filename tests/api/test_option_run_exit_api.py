@@ -1285,3 +1285,197 @@ async def test_premium_stop_takes_over_stalled_owner_hedge_after_fill_proof(sess
     assert await runtime._evaluate_option_owner_run(worker, {}, state, owner, now=now)
     assert store.get_run(run_id).status == "exited"
     assert len(broker.calls) == 5
+
+
+def _manual_run(factory, strategy_id):
+    return _seed_run(
+        factory, strategy_id=strategy_id, environment="live",
+        legs=[dict(leg, instrument_token=i + 1, lot_size=25) for i, leg in enumerate(_legs())],
+        trades=[_trade("leg_short", "SELL"), _trade("leg_hedge", "BUY")],
+        metadata={"manual_intervention": {"armed_at": "forged"}},
+    )
+
+
+@pytest.mark.asyncio
+async def test_manual_intervention_requires_prior_owner_authority_and_honors_takeover(session_factory, monkeypatch):
+    from backend.strategies import manual_intervention as manual
+
+    store = DurableOptionRunStore(session_factory=session_factory)
+    monkeypatch.delenv("KITE_MANUAL_INTERVENTION_ENABLED", raising=False)
+    async with _client(session_factory, monkeypatch, store) as client:
+        strategy = await _strategy(client)
+        run_id = _manual_run(session_factory, strategy)
+        old = store.get_run(run_id)
+        url = f"{BASE}/{strategy}/option-runs/{run_id}/manual-intervention"
+        assert (await client.get(url)).json() == {"enabled": False, "armed": False, "incident": None}
+        assert (await client.post(url, json={"action": "arm"})).status_code == 409
+        monkeypatch.setenv("KITE_MANUAL_INTERVENTION_ENABLED", "1")
+        cross = await client.post(url, headers={"Origin": "https://evil.invalid"}, json={"action": "arm"})
+        assert cross.status_code == 403
+        assert (await client.post(url, json={"action": "arm"})).json()["armed"]
+        store.save_run(old)
+        assert manual.watched_runs(session_factory) == [run_id]
+        now = datetime.now(timezone.utc)
+        evidence = {"changed": True, "verified": True, "legs": [{"tradingsymbol": SHORT, "remaining": -25}]}
+        incident = manual.reconcile(session_factory, store, store.get_run(run_id), evidence, lambda: now)
+        with session_factory() as db:
+            assert manual.manual_intervention_blocker(db, strategy_id=strategy, account_id=ACCOUNT)
+            assert not manual.manual_intervention_blocker(db, strategy_id="other", account_id=ACCOUNT)
+        assert (await client.get(url)).json()["incident"]["state"] == "waiting"
+        assert (await client.post(url, json={"action": "takeover", "incident_id": "stale"})).status_code == 409
+        payload = {"action": "takeover", "incident_id": incident["incident_id"]}
+        accepted = await client.post(url, json=payload)
+        assert accepted.json()["incident"]["state"] == "takeover"
+        assert (await client.post(url, json=payload)).status_code == 409
+        latest = manual.reconcile(session_factory, store, store.get_run(run_id), evidence,
+                                  lambda: now + timedelta(minutes=10))
+        assert latest["state"] == "takeover" and latest["deadline"] == incident["deadline"]
+        assert not store.get_run(run_id).metadata.get("owner_exit_action")
+    async with _client(session_factory, monkeypatch, store, username="other") as other:
+        assert (await other.get(url)).status_code == 404
+    async with _client(session_factory, monkeypatch, store, username=None) as anonymous:
+        assert (await anonymous.post(url, json=payload)).status_code == 401
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("early", [False, True])
+async def test_manual_intervention_one_deadline_and_rechecked_handoff(session_factory, monkeypatch, early):
+    from backend.api.services import manual_intervention as service, protection_runtime
+    from backend.strategies import manual_intervention as manual
+
+    monkeypatch.setenv("KITE_MANUAL_INTERVENTION_ENABLED", "1")
+    store = DurableOptionRunStore(session_factory=session_factory)
+    async with _client(session_factory, monkeypatch, store) as client:
+        strategy = await _strategy(client)
+        run_id = _manual_run(session_factory, strategy)
+        url = f"{BASE}/{strategy}/option-runs/{run_id}/manual-intervention"
+        assert (await client.post(url, json={"action": "arm"})).json()["armed"]
+        now = datetime.now(timezone.utc)
+        recovery = SimpleNamespace(session_factory=session_factory, store=store, clock=lambda: now, request=object())
+        submit = AsyncMock(return_value={"submitted": True})
+        monkeypatch.setattr(protection_runtime, "submit_worker_protection_structure_exit", submit)
+        _seed_owner_row(session_factory, option_run_id=run_id, owner_run_id=WORKER_RUN)
+        with session_factory() as db:
+            db.execute(text("""UPDATE public.option_protection_owners SET strategy_id=:strategy,
+                execution_environment='live' WHERE option_run_id=:run"""), {"strategy": strategy, "run": run_id})
+            db.commit()
+        monkeypatch.setattr(service, "_notify", Mock(side_effect=OSError("offline")))
+        changed = {"changed": True, "verified": True, "legs": [{"tradingsymbol": HEDGE, "remaining": 0}]}
+        from backend.platform import owner_alerts
+
+        monitoring = Mock()
+        monkeypatch.setattr(owner_alerts, "alert_owner_nowait", monitoring)
+        observe = Mock(return_value=changed, side_effect=OSError("broker offline"))
+        monkeypatch.setattr(service, "_observe", observe)
+        await service.check_run(recovery, run_id)
+        monitoring.assert_called_once()
+        assert (await client.get(url)).json()["incident"] is None
+        observe.side_effect = None
+        await service.check_run(recovery, run_id)
+        incident = (await client.get(url)).json()["incident"]
+        assert datetime.fromisoformat(incident["deadline"]) == now + timedelta(seconds=60)
+        callback = {"incident_id": incident["incident_id"], "action": "exit_now"}
+        if early:
+            assert (await client.post(url, json=callback)).json()["incident"]["state"] == "claimed"
+        else:
+            now += timedelta(seconds=59)
+            await service.check_run(recovery, run_id)
+            now += timedelta(seconds=1)
+        submit.assert_not_awaited()
+        recovery.store = DurableOptionRunStore(session_factory=session_factory)
+        observe.side_effect = [changed, {"needs_action": "working_broker_order"}]
+        await service.check_run(recovery, run_id)
+        submit.assert_not_awaited()
+        assert (await client.post(url, json={**callback, "action": "takeover"})).status_code == 409
+        observe.side_effect = None
+        await service.check_run(recovery, run_id)
+        submit.assert_awaited_once()
+        assert submit.await_args.args[1]["owner_exit_option_run_id"] == run_id
+        observe.return_value = {**changed, "flat": True}
+        await service.check_run(recovery, run_id)
+        assert manual.watched_runs(session_factory) == []
+        assert (await client.get(url)).json()["incident"]["state"] == "flat"
+        assert (await client.post(url, json={**callback, "action": "resolve"})).status_code == 409
+        submit.assert_awaited_once()
+
+
+def test_manual_discrepancy_needs_unlinked_fills_exclusive_book_and_clear_inventory(session_factory, monkeypatch):
+    from backend.api.services.manual_intervention import _evidence
+    from backend.strategies import manual_intervention as manual
+    from backend.strategies.account_truth import AccountTruthStore
+    from backend.strategies.attribution_models import StrategyPositionProjection as Projection
+
+    monkeypatch.setenv("KITE_MANUAL_INTERVENTION_ENABLED", "1")
+    store = DurableOptionRunStore(session_factory=session_factory)
+    run_id = _manual_run(session_factory, "setup1")
+    scope = dict(strategy_id="setup1", option_run_id=run_id, execution_environment="live",
+                 owner_id="app:admin", account_id=ACCOUNT)
+    now = datetime.now(timezone.utc)
+    manual.respond(session_factory, store, scope, action="arm", clock=lambda: now - timedelta(minutes=1))
+    run = store.get_run(run_id)
+    with session_factory() as db:
+        db.execute(text("CREATE TABLE public.worker_live_execution_links(account_id TEXT, broker_order_id TEXT)"))
+        db.execute(text("CREATE TABLE public.kite_write_claim_orders(account_id TEXT, broker_order_id TEXT)"))
+        db.execute(text("""CREATE TABLE public.kite_write_claims(
+            account_id TEXT, broker_order_id TEXT, exchange TEXT, tradingsymbol TEXT, product TEXT,
+            state TEXT, filled_quantity INTEGER, fills_accounted_quantity INTEGER)"""))
+        db.execute(text("""CREATE TABLE public.account_positions(
+            account_id TEXT, instrument_token INTEGER, exchange TEXT, tradingsymbol TEXT, product TEXT,
+            net_quantity INTEGER, last_reconciled_at TEXT)"""))
+        for token, symbol, net in ((1, SHORT, -75), (2, HEDGE, 75)):
+            db.add(Projection(account_id=ACCOUNT, strategy_id="setup1", execution_environment="live",
+                              identity_kind="canonical", identity_key=symbol, canonical_instrument_id=symbol,
+                              product="NRML", instrument_token=token, exchange="NFO", tradingsymbol=symbol,
+                              net_quantity=net, projection_version=1))
+        db.commit()
+    close = dict(order_id="m1", trade_id="t1", exchange="NFO", product="NRML", instrument_token=2,
+                 tradingsymbol=HEDGE, transaction_type="SELL", quantity=75, fill_timestamp=now.isoformat())
+    order = dict(close, status="COMPLETE", placed_by="paper", variety="regular",
+                 pending_quantity=0, cancelled_quantity=0, filled_quantity=75)
+    snapshot = dict(positions={("NFO", SHORT, "NRML"): SimpleNamespace(instrument_token=1, quantity=-75)},
+                    orders=[order], trades=[close], alerts=[], gtts=[], holdings=[])
+    def observe():
+        return _evidence(session_factory, run, snapshot)
+    assert observe()["needs_action"] == "account_truth_mismatch"
+    truth = AccountTruthStore(session_factory)
+    truth.ingest_trades(account_id=ACCOUNT, trades=[close])
+    with session_factory() as db:
+        assert truth.recent_external_fill(db, run.metadata["manual_intervention"], {HEDGE})
+        assert not truth.recent_external_fill(db, run.metadata["manual_intervention"], {SHORT})
+    assert observe()["verified"] and not observe()["flat"]
+    snapshot["alerts"] = [{"type": "ato"}]
+    assert observe()["needs_action"] == "check_order_capable_alerts"
+    snapshot["alerts"] = []
+    order["status"] = "OPEN"
+    assert observe()["needs_action"] == "working_broker_order"
+    order["status"] = "COMPLETE"
+    with session_factory() as db:
+        db.execute(text("UPDATE strategy_position_projection SET strategy_id='sibling' WHERE instrument_token=1"))
+        db.commit()
+    assert observe()["needs_action"] == "shared_or_unattributed_position"
+    with session_factory() as db:
+        db.execute(text("UPDATE strategy_position_projection SET strategy_id='setup1' WHERE instrument_token=1"))
+        db.commit()
+    incident = manual.reconcile(session_factory, store, run, observe(), lambda: now)
+    assert incident["state"] == "waiting"
+    run = store.get_run(run_id)
+    run.status = "exited"
+    with session_factory() as db:
+        db.execute(text("UPDATE public.option_run_states SET status='exited'"))
+        db.execute(text("UPDATE strategy_position_projection SET net_quantity=0"))
+        db.execute(text("""INSERT INTO public.option_protection_owners(
+            option_run_id, strategy_id, account_id, execution_environment, state)
+            VALUES(:run, 'setup1', :account, 'live', 'released')"""), {"run": run_id, "account": ACCOUNT})
+        db.execute(text("INSERT INTO public.worker_live_execution_links VALUES(:account, 'm1')"), {"account": ACCOUNT})
+        for token, symbol in ((1, SHORT), (2, HEDGE)):
+            db.execute(text("INSERT INTO public.account_positions VALUES(:account,:token,'NFO',:symbol,'NRML',0,:stamp)"),
+                       {"account": ACCOUNT, "token": token, "symbol": symbol, "stamp": now.isoformat()})
+        db.commit()
+    manual.reconcile(session_factory, store, run, {"flat": True}, lambda: now)
+    with session_factory() as db:
+        assert manual.manual_intervention_blocker(db, strategy_id="setup1", account_id=ACCOUNT)
+    result = manual.respond(session_factory, store, scope, action="resolve",
+                            incident_id=incident["incident_id"], clock=lambda: now)
+    assert result["incident"]["resolved_by"] == "app:admin"
+    with session_factory() as db:
+        assert manual.manual_intervention_blocker(db, strategy_id="setup1", account_id=ACCOUNT) is None

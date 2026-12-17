@@ -422,6 +422,7 @@ def _option_plan(
     account=ACCOUNT,
     digest=OTHER_DIGEST,
     plan_id=None,
+    job_id=None,
 ):
     """A validated frozen ``option_structure`` ENTRY plan of this strategy."""
     plan_id = plan_id or str(uuid.uuid4())
@@ -443,7 +444,7 @@ def _option_plan(
                 account_id=str(account),
                 evaluation_id=f"eval-{proposal_id}",
                 evaluation_kind="run_now",
-                job_id=None,
+                job_id=job_id,
                 strategy_run_id=str(run_id),
                 target_kind="option_structure",
                 payload={"legs": legs, "phase": "entry"},
@@ -2899,6 +2900,48 @@ def _operator_client(world, *, username="admin"):
     for item in patches:
         item.start()
     return app, patches
+
+
+@pytest.mark.asyncio
+async def test_shared_option_grant_dispatches_a_pinned_paper_plan_without_fixed_allocation(world):
+    app, patches = _operator_client(world)
+    sid = world["strategy"].id
+    auth = world["authorization"]
+    auth.set_mode(OWNER, sid, "autonomous", actor=OWNER)
+    try:
+        async with _client(app) as client:
+            issued = await client.post(
+                f"/api/strategies/{sid}/authorization/grants",
+                json={
+                    "idempotency_key": "shared-option-1", "version_id": world["version"].id,
+                    "execution_environment": "paper",
+                    "shared_options_funding": {"policy_version": 1, "trading_budget_inr": 100000,
+                                               "investing_reserve_inr": 20000, "cash_buffer_inr": 5000},
+                },
+            )
+            assert issued.status_code == 200, issued.text
+            grant = issued.json()
+    finally:
+        for item in reversed(patches):
+            item.stop()
+
+    with world["factory"].begin() as session:
+        session.execute(text("CREATE TABLE public.paper_accounts(account_scope TEXT, currency TEXT, available_funds REAL)"))
+        session.execute(text("INSERT INTO public.paper_accounts VALUES (:scope, 'INR', 100000)"), {"scope": ACCOUNT})
+    plan_id = _option_plan(world["factory"], strategy=world["strategy"], job_id=world["job"].id)
+    service = world["service"]
+    request = service.create_for_job(
+        job=world["job"], plan_id=plan_id, idempotency_key="shared-paper-1", now=NOW,
+    )["request"]
+    assert request["status"] == "queued", request
+    assert request["grant_id"] == grant["grant_id"]
+    assert service.claim_next(limit=1, now=NOW)
+    result = await service.dispatch(request["request_id"], now=NOW)
+    assert result["status"] == "executed", result
+    assert world["executor"].calls == [{"plan_id": plan_id, "actor": OWNER}]
+    hold = world["pipeline"].reservation_for_plan(plan_id)
+    assert hold["reserved_notional_inr"] == 73500
+    assert hold["margin_evidence"]["shared_options_funding"]["available_inr"] == 75000
 
 
 @pytest.mark.asyncio

@@ -27,6 +27,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Dict, Mapping, Optional
 
 from sqlalchemy import select, text
@@ -94,6 +95,7 @@ class PersistedLaneSettings:
     updated_at: Optional[datetime]
     updated_by: Optional[str]
     account_daily_loss_cap_inr: Optional[float] = None
+    account_daily_loss_mode: str = "disabled"
 
 
 class _Unset:
@@ -105,25 +107,34 @@ class _Unset:
 UNSET = _Unset()
 
 
-def _as_cap(value: Any) -> Optional[float]:
-    """The cap as a float, or ``None``. A non-numeric value is not a cap."""
-    if value is None:
+class SettingsUnavailable(RuntimeError):
+    """The persisted policy could not be verified."""
+
+
+class InvalidLossPolicy(ValueError):
+    """A submitted mode and threshold do not describe a valid policy."""
+
+
+def _validated_cap(mode: str, value: Any) -> Optional[float]:
+    if mode == "disabled" and value is None:
         return None
+    if mode not in ("automatic", "alert_only") or value is None:
+        raise InvalidLossPolicy("Specify a threshold for automatic or alert_only, null for disabled")
     try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
+        amount = Decimal(str(value))
+        if amount.is_finite() and 0 <= amount < 10**16 and amount == amount.quantize(Decimal("0.01")):
+            return float(amount)
+    except InvalidOperation:
+        pass
+    raise InvalidLossPolicy("Use a nonnegative INR amount with at most two decimal places")
 
 
 def read_live_settings(
     session_factory: Optional[Callable[[], Any]] = None,
+    *,
+    strict: bool = False,
 ) -> Optional[PersistedLaneSettings]:
-    """The persisted settings row, or ``None`` when there is none.
-
-    An unreadable database (no table yet, no connection) is NOT an exception
-    raised at the caller: it reports ``None`` so the caller keeps the deployment
-    env allowlist it already had, which can only be narrower than "open".
-    """
+    """A verified absent row returns None. Risk readers require strict=True."""
     try:
         factory = platform_session_factory(session_factory)
         with factory() as session:
@@ -132,7 +143,7 @@ def read_live_settings(
                     PlatformLiveSetting.settings_id == LIVE_SETTINGS_SINGLETON_ID
                 )
             ).scalar_one_or_none()
-    except Exception as exc:  # noqa: BLE001 - an unreadable row is "no row"
+    except Exception as exc:  # noqa: BLE001 - strict readers must distinguish a failed read
         marker = type(exc).__name__
         if marker not in _WARNED_UNREADABLE:
             _WARNED_UNREADABLE.add(marker)
@@ -141,14 +152,22 @@ def read_live_settings(
                 "the deployment lane allowlist",
                 marker,
             )
+        if strict:
+            raise SettingsUnavailable("Account loss settings unavailable") from exc
         return None
     if row is None:
         return None
+    mode = row.account_daily_loss_mode
+    try:
+        cap = _validated_cap(mode, row.account_daily_loss_cap_inr)
+    except InvalidLossPolicy:
+        mode, cap = "unknown", None
     return PersistedLaneSettings(
         lanes=normalise_lanes(row.lanes),
         updated_at=row.updated_at,
         updated_by=row.updated_by,
-        account_daily_loss_cap_inr=_as_cap(getattr(row, "account_daily_loss_cap_inr", None)),
+        account_daily_loss_cap_inr=cap,
+        account_daily_loss_mode=mode,
     )
 
 
@@ -176,37 +195,52 @@ def _write_once(
     lanes: Dict[str, bool],
     *,
     account_daily_loss_cap_inr: Any,
+    account_daily_loss_mode: Any,
+    require_explicit_mode: bool,
     actor_id: str,
     reason: Optional[str],
     moment: datetime,
 ) -> tuple:
-    """Write the row and its audit row. Returns ``(previous_cap, stored_cap)``."""
+    """Write the row and its audit row. Returns the stored mode and cap."""
     row = session.execute(
         select(PlatformLiveSetting).where(
             PlatformLiveSetting.settings_id == LIVE_SETTINGS_SINGLETON_ID
         )
     ).scalar_one_or_none()
     previous = normalise_lanes(row.lanes) if row is not None else {}
-    previous_cap = (
-        _as_cap(getattr(row, "account_daily_loss_cap_inr", None)) if row is not None else None
-    )
-    cap = (
-        previous_cap
-        if account_daily_loss_cap_inr is UNSET
-        else _as_cap(account_daily_loss_cap_inr)
-    )
+    previous_cap = row.account_daily_loss_cap_inr if row else None
+    previous_mode = row.account_daily_loss_mode if row else "disabled"
+    previous_amount = float(previous_cap) if previous_cap is not None else None
+    cap = previous_cap if account_daily_loss_cap_inr is UNSET else account_daily_loss_cap_inr
+    mode = account_daily_loss_mode
+    if mode is UNSET:
+        mode = previous_mode
+        if row is None and cap is not None and not require_explicit_mode:
+            # Preserve trusted initial provisioning through the Python helper.
+            mode = "automatic"
+        elif account_daily_loss_cap_inr is not UNSET and mode != "automatic":
+            if cap != previous_amount:
+                raise InvalidLossPolicy("Specify account_daily_loss_mode to change the threshold")
+            cap = previous_cap
+    elif account_daily_loss_cap_inr is UNSET:
+        raise InvalidLossPolicy("Specify account_daily_loss_cap_inr with account_daily_loss_mode")
+    stored_cap = _validated_cap(mode, cap)
     if row is None:
         session.add(
             PlatformLiveSetting(
                 settings_id=LIVE_SETTINGS_SINGLETON_ID,
                 lanes=lanes,
                 account_daily_loss_cap_inr=cap,
+                account_daily_loss_mode=mode,
                 updated_by=actor_id,
                 updated_at=moment,
             )
         )
     else:
         row.lanes = lanes
+        if mode != previous_mode or stored_cap != previous_amount:
+            row.loss_alert_state = row.loss_alert_claimed_at = None
+        row.account_daily_loss_mode = mode
         row.account_daily_loss_cap_inr = cap
         row.updated_by = actor_id
         row.updated_at = moment
@@ -216,12 +250,14 @@ def _write_once(
             reason=(str(reason).strip() or None) if reason is not None else None,
             previous_lanes=previous,
             lanes=lanes,
+            previous_account_daily_loss_mode=previous_mode,
+            account_daily_loss_mode=mode,
             previous_account_daily_loss_cap_inr=previous_cap,
             account_daily_loss_cap_inr=cap,
             created_at=moment,
         )
     )
-    return previous_cap, cap
+    return mode, stored_cap
 
 
 def update_live_settings(
@@ -230,6 +266,8 @@ def update_live_settings(
     actor_id: str,
     reason: Optional[str] = None,
     account_daily_loss_cap_inr: Any = UNSET,
+    account_daily_loss_mode: Any = UNSET,
+    require_explicit_mode: bool = False,
     session_factory: Optional[Callable[[], Any]] = None,
     now: Optional[datetime] = None,
     on_write: Optional[Callable[[Any], None]] = None,
@@ -247,17 +285,18 @@ def update_live_settings(
         raise ValueError("actor_id is required to change live lane settings")
     moment = now or datetime.now(timezone.utc)
     factory = platform_session_factory(session_factory)
-    stored_cap: Optional[float] = _as_cap(account_daily_loss_cap_inr)
 
     for attempt in (1, 2):
         try:
             with factory() as session:
                 if session.get_bind().dialect.name == "postgresql":
                     session.execute(text("SELECT pg_advisory_xact_lock(hashtext('platform-live-settings'))"))
-                _previous_cap, stored_cap = _write_once(
+                stored_mode, stored_cap = _write_once(
                     session,
                     settings,
                     account_daily_loss_cap_inr=account_daily_loss_cap_inr,
+                    account_daily_loss_mode=account_daily_loss_mode,
+                    require_explicit_mode=require_explicit_mode,
                     actor_id=actor,
                     reason=reason,
                     moment=moment,
@@ -278,6 +317,7 @@ def update_live_settings(
         updated_at=moment,
         updated_by=actor,
         account_daily_loss_cap_inr=stored_cap,
+        account_daily_loss_mode=stored_mode,
     )
 
 

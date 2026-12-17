@@ -27,7 +27,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any, Optional
+from typing import Any, Literal, Optional
+
+from pydantic import BaseModel, ConfigDict
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
@@ -485,6 +487,55 @@ async def inspect_flatten(
     else:
         result = service.flatten_status(scope)
     return _flatten_body(result)
+
+
+class ManualInterventionAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["arm", "exit_now", "takeover", "resolve"]
+    incident_id: str | None = None
+
+
+def _intervention(request, session_factory, repo, owner, strategy_id, option_run_id, payload=None):
+    from datetime import datetime, timezone
+
+    from backend.api.services.option_run_repair import option_run_store
+    from backend.strategies.manual_intervention import respond
+
+    scope = option_run_repair_scope(repo, owner, strategy_id, option_run_id, session_factory)
+    try:
+        return respond(
+            session_factory, option_run_store(request, session_factory), scope,
+            clock=lambda: datetime.now(timezone.utc), **(payload.model_dump() if payload else {}),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.get("/{strategy_id}/option-runs/{option_run_id}/manual-intervention")
+def inspect_manual_intervention(
+    strategy_id: str, option_run_id: str, request: Request,
+    owner: str = Depends(require_strategy_owner),
+    repo: SqlAlchemyStrategyRepository = Depends(_repository),
+    session_factory: Any = Depends(_owner_actions_db),
+):
+    return _intervention(request, session_factory, repo, owner, strategy_id, option_run_id)
+
+
+@router.post("/{strategy_id}/option-runs/{option_run_id}/manual-intervention")
+async def respond_to_manual_intervention(
+    strategy_id: str, option_run_id: str, request: Request, payload: ManualInterventionAction,
+    owner: str = Depends(require_strategy_owner),
+    repo: SqlAlchemyStrategyRepository = Depends(_repository),
+    session_factory: Any = Depends(_owner_actions_db),
+):
+    enforce_same_origin(request)
+    result = await asyncio.to_thread(
+        _intervention, request, session_factory, repo, owner, strategy_id, option_run_id, payload,
+    )
+    recovery = getattr(request.app.state, "owner_exit_recovery", None)
+    if recovery is not None:
+        recovery.wake.set()
+    return result
 
 
 @router.get(

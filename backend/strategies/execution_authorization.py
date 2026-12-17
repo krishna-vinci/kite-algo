@@ -25,6 +25,8 @@ and nothing accepts an actor identity from a payload.
 from __future__ import annotations
 
 import hashlib
+import math
+import os
 import json
 import uuid
 from datetime import datetime, timezone
@@ -47,6 +49,11 @@ DEFAULT_AUTHORIZATION_MODE = "approval_based"
 
 #: Execution environments a grant can be bound to.
 GRANT_ENVIRONMENTS = ("paper", "dry_run", "live")
+
+
+def setup_loss_stop_supported() -> bool:
+    return all(os.getenv(name, "true").lower() in {"1", "true", "yes"}
+               for name in ("WORKER_PROTECTION_ENABLED", "ACCOUNT_INGEST_ENABLED"))
 
 
 def _utcnow() -> datetime:
@@ -158,7 +165,7 @@ class ExecutionAuthorizationService:
             ),
         }
 
-    def policy_snapshot(self, session: Any, strategy: Any) -> Dict[str, Any]:
+    def policy_snapshot(self, session: Any, strategy: Any, *, version: Any = None) -> Dict[str, Any]:
         """The exact policy basis a grant binds: admission + run protection.
 
         Neither half is invented here: the admission half is the owner's recorded
@@ -171,10 +178,36 @@ class ExecutionAuthorizationService:
                 StrategyAdmissionPolicy.strategy_id == str(strategy.id)
             )
         ).scalar_one_or_none()
-        return {
+        snapshot = {
             "admission": self._admission_evidence(row),
             "protection": self.protection_policy(strategy),
         }
+        # Issuance uses the exact requested version. Rechecks derive it from
+        # the active grant so an older grant cannot silently acquire consent.
+        if version is None and strategy.authorization_mode == "autonomous":
+            active = session.execute(
+                select(HostedStrategyVersion, HostedExecutionGrant.policy_snapshot)
+                .join(HostedExecutionGrant, HostedExecutionGrant.version_id == HostedStrategyVersion.id)
+                .where(
+                    HostedExecutionGrant.strategy_id == strategy.id,
+                    HostedExecutionGrant.status == "active",
+                    HostedStrategyVersion.strategy_id == strategy.id,
+                )
+                .order_by(HostedExecutionGrant.created_at.desc())
+                .limit(1)
+            ).one_or_none()
+            if active:
+                version, pinned = active
+                if "setup_loss_stop" in pinned:
+                    snapshot["setup_loss_stop"] = pinned["setup_loss_stop"]
+                if "shared_options_funding" in pinned:
+                    snapshot["shared_options_funding"] = pinned["shared_options_funding"]
+        if version is not None and (version.risk_policy or {}).get("naked_permitted") is True:
+            snapshot["uncovered_option_scope"] = {
+                "version_id": str(version.id),
+                "risk_policy": dict(version.risk_policy),
+            }
+        return snapshot
 
     @staticmethod
     def policy_hash_for(snapshot: Mapping[str, Any]) -> str:
@@ -205,15 +238,19 @@ class ExecutionAuthorizationService:
     def _policy_concrete(snapshot: Mapping[str, Any]) -> bool:
         """A grant needs a REAL capital basis; an unset limit is not a limit.
 
-        Only the recorded admission allocation is required, because that is the
-        one field the platform already treats as mandatory for a live strategy.
-        Nothing is inferred: a missing allocation refuses the grant instead of
-        inventing a user's capital.
+        The sole alternative to a fixed allocation is an owner-pinned
+        shared options policy. Mixing the two requires a fresh decision.
         """
         admission = dict(snapshot.get("admission") or {})
         allocation = admission.get("allocation_inr")
         try:
-            return allocation is not None and float(allocation) > 0
+            budget = admission.get("daily_loss_budget_inr")
+            if snapshot.get("shared_options_funding"):
+                return allocation is None and budget is None
+            return (
+                allocation is not None and math.isfinite(float(allocation)) and float(allocation) > 0
+                and (budget is None or (math.isfinite(float(budget)) and float(budget) >= 0))
+            )
         except (TypeError, ValueError):
             return False
 
@@ -370,6 +407,7 @@ class ExecutionAuthorizationService:
                 "policy_snapshot": snapshot,
                 "policy_hash": policy_hash,
                 "policy_concrete": self._policy_concrete(snapshot),
+                "setup_loss_stop_supported": setup_loss_stop_supported(),
                 "grant_usable": not reasons,
                 "blocking_reasons": reasons,
                 "evaluated_at": moment,
@@ -474,6 +512,8 @@ class ExecutionAuthorizationService:
         idempotency_key: str,
         version_id: str,
         execution_environment: str,
+        shared_options_funding: Optional[Mapping[str, Any]] = None,
+        setup_loss_stop: bool = False,
         expires_at: Optional[Any] = None,
         now: Optional[datetime] = None,
     ) -> Dict[str, Any]:
@@ -538,7 +578,40 @@ class ExecutionAuthorizationService:
                     }
                 )
 
-            snapshot = self.policy_snapshot(session, strategy)
+            snapshot = self.policy_snapshot(session, strategy, version=version)
+            if setup_loss_stop is not False:
+                if (setup_loss_stop is not True or environment != "live" or not setup_loss_stop_supported()
+                        or shared_options_funding is not None
+                        or (version.risk_policy or {}).get("allowed_structure_families")
+                        or (snapshot["admission"] or {}).get("daily_loss_budget_inr") is None):
+                    raise AuthorizationInputError({
+                        "message": "A setup loss stop needs a live, individually funded non-option grant "
+                                   "with a saved daily limit"
+                    })
+                snapshot["setup_loss_stop"] = {"policy_version": 1, "exit_product": "MIS"}
+            if shared_options_funding is not None:
+                from .models import StrategyIdeaLaunch
+                from .shared_options import KEY, normalize_policy
+                from backend.api.services.strategy_idea_launch import LEGACY_BUILDER_HASHES, _builder_version
+
+                risk = version.risk_policy or {}
+                if (not risk.get("allowed_structure_families")
+                        or version.source_sha256.startswith(LEGACY_BUILDER_HASHES)
+                        or version.source_sha256 == _builder_version()[1]
+                        or session.scalar(select(StrategyIdeaLaunch.setup_id).where(
+                            StrategyIdeaLaunch.setup_id == strategy.id
+                        ).limit(1))):
+                    raise AuthorizationInputError({"message": "Shared funding requires a code options version"})
+                if (snapshot["admission"] or {}).get("allocation_inr") is not None or (
+                    snapshot["admission"] or {}
+                ).get("daily_loss_budget_inr") is not None:
+                    raise AuthorizationPolicyIncomplete({
+                        "message": "Review and explicitly clear existing allocation and daily limits before opting in"
+                    })
+                try:
+                    snapshot[KEY] = normalize_policy(shared_options_funding, strategy.default_account_scope, environment)
+                except ValueError as exc:
+                    raise AuthorizationInputError({"message": str(exc)}) from exc
             policy_hash = self.policy_hash_for(snapshot)
             if not self._policy_concrete(snapshot):
                 raise AuthorizationPolicyIncomplete(
@@ -566,6 +639,8 @@ class ExecutionAuthorizationService:
                     }
                 )
             account_id = str(canonical.account_scope)
+            if snapshot["admission"] is not None and snapshot["admission"]["account_id"] != account_id:
+                raise AuthorizationPolicyIncomplete({"message": "admission account does not match strategy"})
 
             content = {
                 "strategy_id": str(strategy_id),
@@ -613,6 +688,18 @@ class ExecutionAuthorizationService:
 
             if environment == "live":
                 self._refuse_live_when_disabled(strategy_id=str(strategy_id))
+
+            if shared_options_funding is not None:
+                from .reservations import ReservationLedger
+                from .shared_options import shared_grants
+
+                ReservationLedger._lock_account(session, account_id)
+                if snapshot[KEY]["account_id"] != account_id or any(
+                    peer.policy_snapshot[KEY] != snapshot[KEY]
+                    for sid, peer in shared_grants(session, account_id, environment).items()
+                    if sid != str(strategy_id)
+                ):
+                    raise AuthorizationPolicyIncomplete({"message": "Conflicting shared funding for this account"})
 
             grant_id = str(uuid.uuid4())
             superseded = self._supersede_active(

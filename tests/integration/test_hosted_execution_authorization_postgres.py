@@ -1004,3 +1004,42 @@ class StaleFinishTests(_PgTestCase):
             "dispatching",
         )
         self.assertTrue(claim_id)
+
+
+class SetupDayStopTests(_PgTestCase):
+    def test_concurrent_setup_stop_survives_policy_edit_and_restart(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from datetime import time
+        from unittest.mock import patch
+
+        from backend.strategies.setup_loss import admission_check, observe
+
+        sf = self.make_db()
+        seed_strategy(sf)
+        now = NOW - timedelta(hours=4)
+        _exec(sf, "INSERT INTO account_ingest_state(account_id,last_complete_ingest_at) VALUES (:a,:t)",
+              {"a": ACCOUNT, "t": now})
+        auth = ExecutionAuthorizationService(sf)
+        auth.set_mode(OWNER, STRATEGY_ID, "autonomous", actor=OWNER)
+        _exec(sf, "UPDATE strategy_admission_policies SET daily_loss_budget_inr=0")
+        with patch.dict(os.environ, HOSTED_LIVE_ENABLED="true"):
+            auth.issue_grant(
+                OWNER, STRATEGY_ID, actor=OWNER, idempotency_key="stop-test-key",
+                version_id=f"ver-{STRATEGY_ID}", execution_environment="live", now=now, setup_loss_stop=True,
+            )
+        with patch("backend.strategies.market_session.verified_session_window", return_value=(time(9), time(16))):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                checks = list(pool.map(lambda _: observe(sf, ACCOUNT, STRATEGY_ID, now), range(2)))
+            self.assertTrue(checks[0].operation)
+            self.assertEqual(checks[0], checks[1])
+            self.assertEqual(_scalar(sf, "SELECT count(*) FROM setup_loss_breaches"), 1)
+            _exec(sf, "UPDATE strategy_admission_policies SET daily_loss_budget_inr=NULL")
+            self.assertEqual(observe(sf, ACCOUNT, STRATEGY_ID, now), checks[0])
+            _exec(sf, "UPDATE setup_loss_breaches SET resolved_at=:at", {"at": now})
+            self.assertEqual(observe(sf, ACCOUNT, STRATEGY_ID, now).operation, checks[0].operation)
+            tomorrow = now + timedelta(days=1)
+            self.assertEqual(admission_check(sf, ACCOUNT, STRATEGY_ID, tomorrow).refusal,
+                             "SETUP_DAILY_LOSS_UNAVAILABLE")
+            _exec(sf, "UPDATE account_ingest_state SET last_complete_ingest_at=:at", {"at": tomorrow})
+            auth.set_mode(OWNER, STRATEGY_ID, "approval_based", actor=OWNER)
+            self.assertFalse(observe(sf, ACCOUNT, STRATEGY_ID, tomorrow).active)

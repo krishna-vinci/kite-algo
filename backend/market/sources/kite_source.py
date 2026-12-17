@@ -57,39 +57,53 @@ class QuoteBatcher:
         self._interval = interval
         self._max_keys = max_keys
         self._waiters: list[tuple[list[str], asyncio.Future]] = []
+        self._protection: list[tuple[list[str], asyncio.Future]] = []
+        self._blocked_until = float("-inf")
         self._runner: asyncio.Task | None = None
         self._last_call = float("-inf")
         self.calls = 0
 
     async def request(
-        self, keys: list[str], call: Callable[[list[str]], Awaitable[dict[str, Any]]]
+        self, keys: list[str], call: Callable[[list[str]], Awaitable[dict[str, Any]]],
+        *, protection: bool = False,
     ) -> dict[str, Any]:
+        if time.monotonic() < self._blocked_until:
+            raise MarketSourceUnavailable("kite", "Quote throttle cooldown")
         loop = asyncio.get_running_loop()
         future: asyncio.Future = loop.create_future()
-        self._waiters.append((list(keys), future))
+        queue = self._protection if protection else self._waiters
+        queue.append((list(keys), future))
         if self._runner is None or self._runner.done():
             self._runner = asyncio.ensure_future(self._run(call))
         return await future
 
     async def _run(self, call: Callable[[list[str]], Awaitable[dict[str, Any]]]) -> None:
-        while self._waiters:
-            wait = self._last_call + self._interval - time.monotonic()
+        while self._protection or self._waiters:
+            wait = max(self._last_call + self._interval, self._blocked_until) - time.monotonic()
             if wait > 0:
                 await asyncio.sleep(wait)
             batch: list[tuple[list[str], asyncio.Future]] = []
             unique: dict[str, None] = {}
-            while self._waiters:
-                keys, future = self._waiters[0]
+            while self._protection or self._waiters:
+                queue = self._protection or self._waiters
+                keys, future = queue[0]
+                if future.done():
+                    queue.pop(0)
+                    continue
                 if batch and len(unique.keys() | set(keys)) > self._max_keys:
                     break
-                self._waiters.pop(0)
+                queue.pop(0)
                 batch.append((keys, future))
                 unique.update(dict.fromkeys(keys))
+            if not batch:
+                continue
             self._last_call = time.monotonic()
             self.calls += 1
             try:
                 result = await call(list(unique)[: self._max_keys])
             except Exception as exc:  # noqa: BLE001 - every merged caller sees the failure
+                if getattr(exc, "code", None) == 429 or getattr(exc, "status_code", None) == 429:
+                    self._blocked_until = time.monotonic() + 10.0
                 for _, future in batch:
                     if not future.done():
                         future.set_exception(exc)
@@ -190,7 +204,7 @@ class KiteSource:
             self._instruments = InstrumentsRepository()
         return self._instruments
 
-    async def quote(self, keys: list[str]) -> dict[str, dict[str, Any]]:
+    async def quote(self, keys: list[str], *, protection: bool = False) -> dict[str, dict[str, Any]]:
         """``kite.quote`` for ``EXCHANGE:SYMBOL`` keys, through the shared limiter/batcher."""
         if not keys:
             return {}
@@ -201,7 +215,7 @@ class KiteSource:
             return {str(k): dict(v) for k, v in dict(raw or {}).items() if isinstance(v, dict)}
 
         try:
-            return await self._batcher.request(keys, call)
+            return await self._batcher.request(keys, call, protection=protection)
         except Exception as exc:  # noqa: BLE001
             raise MarketSourceUnavailable("kite", f"kite quote failed: {exc}") from exc
 

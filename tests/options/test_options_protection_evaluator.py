@@ -670,3 +670,139 @@ def test_worker_protection_bounds_redis_wait_and_keeps_independent_index(monkeyp
     assert cancelled
     assert metrics["index_ltp"] == 22000 and "combined_premium" not in metrics
     assert "option_ltp:NIFTY22500CE" in errors and "option_ltp:NIFTY22300PE" in errors
+
+
+@pytest.fixture
+def protection_feed():
+    from datetime import timedelta
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from backend.options.protection.live_metrics import CachedTickLoader
+
+    run = _option_run()
+    run.status = "entered"
+    run.trades = [dict(leg, phase="entry") for leg in run.legs]
+    now = datetime(2026, 12, 17, 5, 0, tzinfo=timezone.utc)
+
+    def row(token, price, age=1):
+        stamp = now - timedelta(seconds=age)
+        return dict(instrument_token=token, last_price=price, timestamp=stamp, received_at=stamp,
+                    exchange_timestamp=stamp, last_trade_time=stamp)
+
+    local = {1: row(1, 22000), 101: row(101, 200, 20), 102: row(102, 80)}
+    redis = AsyncMock(return_value={})
+    rest = AsyncMock(return_value={"NFO:NIFTY22500CE": row(101, 140)})
+    loader = CachedTickLoader(local, redis, quotes=rest, clock=lambda: now)
+
+    def evaluate():
+        return asyncio.run(derive_live_option_protection_metrics(
+            run, index_token_resolver=AsyncMock(return_value=1),
+            index_tick_loader=loader, option_tick_loader=loader, now=now,
+        ))
+
+    return SimpleNamespace(run=run, row=row, local=local, redis=redis, rest=rest, evaluate=evaluate)
+
+
+def test_rest_marks_protect_known_levels_without_advancing_trailing_history(protection_feed):
+    feed = protection_feed
+    # Both legs missing. One read, with Kite wall time decoded as IST.
+    del feed.local[102]
+    feed.rest.return_value["NFO:NIFTY22300PE"] = feed.row(102, 80)
+    feed.rest.return_value["NFO:NIFTY22500CE"]["last_trade_time"] = "2026-12-17 10:29:59"
+    marks, errors = feed.evaluate()
+    feed.rest.assert_awaited_once_with(["NFO:NIFTY22500CE", "NFO:NIFTY22300PE"])
+    assert not errors and marks["strategy_mtm"] == -1500
+    assert marks["quote_coverage"]["status"] == "degraded"
+    assert marks["quote_coverage"]["legs"]["short_ce"] == {
+        "symbol": "NFO:NIFTY22500CE", "source": "rest", "age_seconds": 1.0,
+    }
+    assert feed.local[101]["last_price"] == 200 and 102 not in feed.local
+    assert "net_delta" not in marks
+    trail = dict(metric="strategy_mtm", role="trailing_stop", threshold=1000, operator="lte",
+                 activate_at=1000, trail_by=500)
+
+    def verdict(snapshot, previous=None):
+        return evaluate_option_protection_state(
+            run=feed.run, protection={"rules": [trail]}, metric_snapshot=snapshot, trailing_state=previous,
+        )
+
+    peak = verdict({"strategy_mtm": 1200, "open_quantity": 150})["trailing_state"]
+    high = dict(marks, strategy_mtm=4000)
+    assert not verdict(high)["trailing_state"]
+    assert verdict(high, peak)["trailing_state"] == peak
+    breached = verdict(marks, peak)
+    assert breached["triggered"] and not breached["trailing_observed"]
+
+
+@pytest.mark.parametrize("failure", ["missing", "wrong_token", "stale_trade", "future", "skew", "throttled"])
+def test_unverified_rest_marks_withhold_basket_and_leave_time_exit_active(protection_feed, failure):
+    feed = protection_feed
+    quote = feed.rest.return_value["NFO:NIFTY22500CE"]
+    if failure == "missing":
+        feed.rest.return_value = {}
+    elif failure == "wrong_token":
+        quote["instrument_token"] = 102
+    elif failure == "stale_trade":
+        quote["last_trade_time"] = feed.row(101, 140, 11)["timestamp"]
+    elif failure == "future":
+        quote["timestamp"] = feed.row(101, 140, -1)["timestamp"]
+    elif failure == "skew":
+        quote.update(feed.row(101, 140, 5))
+    else:
+        feed.rest.side_effect = RuntimeError("429")
+    metrics, errors = feed.evaluate()
+    assert metrics["quote_coverage"]["status"] == "unavailable"
+    assert "strategy_mtm" in errors and "strategy_mtm" not in metrics
+    assert "combined_premium" not in metrics and metrics["index_ltp"] == 22000
+    assert evaluate_option_protection_state(
+        run=feed.run, metric_snapshot=dict(metrics, nse_minutes=900),
+        protection={"rules": [{"metric": "nse_minutes", "operator": "gte", "threshold": 890}]},
+    )["triggered"]
+
+
+@pytest.mark.parametrize("source", ["local", "redis"])
+def test_recovered_stream_wins_over_late_rest_without_overwriting_cache(protection_feed, source):
+    feed = protection_feed
+
+    async def late(keys):
+        recovered = feed.row(101, 130, 0)
+        if source == "local":
+            feed.local[101] = recovered
+        else:
+            feed.redis.return_value = {101: recovered}
+        return {"NFO:NIFTY22500CE": feed.row(101, 999)}
+
+    feed.rest.side_effect = late
+    metrics, errors = feed.evaluate()
+    assert not errors and metrics["combined_premium"] == 50
+    assert metrics["quote_coverage"]["legs"]["short_ce"]["source"] == source
+    feed.evaluate()
+    feed.rest.assert_awaited_once()
+
+
+def test_worker_rest_reader_is_opt_in_and_uses_priority_batcher(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from backend.app.background import _protection_tick_loader
+    from backend.market.sources.kite_source import KiteSource
+
+    quote = AsyncMock(return_value={})
+    monkeypatch.setattr(KiteSource, "quote", quote)
+    monkeypatch.delenv("PROTECTION_REST_QUOTES", raising=False)
+    assert _protection_tick_loader(None).quotes is None
+    monkeypatch.setenv("PROTECTION_REST_QUOTES", "1")
+    reader = _protection_tick_loader(None)
+    asyncio.run(reader.quotes(["NFO:NIFTY22500CE"]))
+    quote.assert_awaited_once_with(["NFO:NIFTY22500CE"], protection=True)
+
+
+def test_rest_requires_confirmed_exposure_and_verified_fill_prices(protection_feed):
+    feed = protection_feed
+    del feed.run.trades[0]["price"]
+    metrics, errors = feed.evaluate()
+    assert "strategy_mtm" not in metrics and "fill prices" in errors["strategy_mtm"]
+    feed.run.trades.clear()
+    feed.rest.reset_mock()
+    assert "strategy_mtm" not in feed.evaluate()[0]
+    feed.rest.assert_not_awaited()

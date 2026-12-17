@@ -16,6 +16,7 @@ Skipped (not failed) when no database URL is configured.
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 import unittest
@@ -45,6 +46,7 @@ from backend.strategies.reservations import (  # noqa: E402
     CapacityExceeded,
     ClaimRequest,
     ReleaseForbidden,
+    OptionDirectionConflict,
     ReservationLedger,
 )
 
@@ -282,6 +284,9 @@ def seed_option_plan(
     sf,
     plan_id,
     *,
+    strategy_id="stg-A",
+    entry_legs=None,
+    job_id=None,
     option_run_id=OPT_RUN,
     generation=OPT_GEN,
     plan_hash="o" * 64,
@@ -296,17 +301,23 @@ def seed_option_plan(
         f'"option_run_id": "{option_run_id}", "based_on_generation": {int(generation)}'
         '}, "legs": []}'
     )
+    if entry_legs:
+        resolved = json.dumps({"target_kind": "option_structure", "option_run": {"phase": "entry"},
+                               "legs": entry_legs})
     _exec(
         sf,
         "INSERT INTO public.strategy_plans "
         "(plan_id, proposal_id, strategy_id, account_id, evaluation_id, evaluation_kind, "
-        " strategy_run_id, target_kind, payload, payload_sha256, proposal_status, "
+        " job_id, strategy_run_id, target_kind, payload, payload_sha256, proposal_status, "
         " plan_kind, plan_hash, logical_plan, resolved_plan, pinned_catalog_generation) "
-        "VALUES (:pid, gen_random_uuid(), 'stg-A', 'kite:A', :eid, 'run_now', 'run-1', "
+        "VALUES (:pid, gen_random_uuid(), :sid, 'kite:A', :eid, 'run_now', :job, :run, "
         " 'option_structure', '{}'::jsonb, 'sha', 'validated', "
         " 'option_structure', :hash, '{}'::jsonb, :resolved, :gen)",
         {
             "pid": plan_id,
+            "sid": strategy_id,
+            "job": job_id,
+            "run": f"run-{strategy_id}" if job_id else "run-1",
             "eid": f"eval-{plan_id}",
             "hash": plan_hash,
             "resolved": resolved,
@@ -335,14 +346,14 @@ def option_plan_dict(plan_id, *, option_run_id=OPT_RUN, generation=OPT_GEN, plan
     }
 
 
-def claim(ledger, plan_id, *, requirement=1000.0, allocation=10000.0, actor="app:owner"):
+def claim(ledger, plan_id, *, requirement=1000.0, allocation=10000.0, actor="app:owner", strategy_id="stg-A"):
     # The plan's money is held by one of its execution requests.
     seed_hold_holder(
-        ledger.session_factory, plan_id=plan_id, strategy_id="stg-A", account_id="kite:A"
+        ledger.session_factory, plan_id=plan_id, strategy_id=strategy_id, account_id="kite:A"
     )
     return ledger.claim(
         ClaimRequest(
-            plan_id=plan_id, strategy_id="stg-A", account_id="kite:A",
+            plan_id=plan_id, strategy_id=strategy_id, account_id="kite:A",
             evaluation_id=f"eval-{plan_id}", execution_environment="live",
             requirement_inr=requirement, valid_until=NOW + timedelta(hours=1),
             allocation_inr=allocation, actor_id=actor,
@@ -697,14 +708,17 @@ def _request_columns(sf) -> set:
 
 
 class TestCapacityRace(_PgTestCase):
-    def _race(self, ledger, plan_ids):
+    def _race(self, ledger, plan_ids, *, strategies=None):
         outcomes: list = []
         barrier = threading.Barrier(len(plan_ids))
 
         def attempt(plan_id):
             try:
                 barrier.wait(timeout=30)
-                outcomes.append(("ok", claim(ledger, plan_id, requirement=6000.0, allocation=10000.0)))
+                outcomes.append(("ok", claim(ledger, plan_id, requirement=6000.0, allocation=10000.0,
+                                             strategy_id=(strategies or {}).get(plan_id, "stg-A"))))
+            except OptionDirectionConflict as exc:
+                outcomes.append(("conflict", exc.detail))
             except CapacityExceeded as exc:
                 outcomes.append(("refused", exc.reason_code))
             except Exception as exc:  # noqa: BLE001
@@ -716,6 +730,98 @@ class TestCapacityRace(_PgTestCase):
         for thread in threads:
             thread.join(timeout=60)
         return outcomes
+
+    def test_opposing_last_leg_reserves_one_whole_option_structure(self):
+        sf = self.make_db()
+        seed_world(sf)
+        _exec(sf, "INSERT INTO public.strategies (id, owner_id, name, account_scope, status) "
+                  "VALUES ('stg-B', 'app:owner', 'B', 'kite:A', 'active')")
+        strategies = {OPT_1: "stg-A", OPT_2: "stg-B"}
+        for pid, owner in strategies.items():
+            legs = [{"instrument_id": symbol, "tradingsymbol": symbol, "broker_exchange": "NFO",
+                     "product": "NRML", "signed_quantity": qty, "reference_price": 40}
+                    for symbol, qty in [(f"hedge-{owner}", 75), ("COMMON", 75 if pid == OPT_1 else -75)]]
+            seed_option_plan(sf, pid, strategy_id=owner, entry_legs=legs)
+        outcomes = dict(self._race(ReservationLedger(session_factory=sf), list(strategies), strategies=strategies))
+        assert set(outcomes) == {"ok", "conflict"}, outcomes
+        assert outcomes["conflict"]["conflicting_plan_id"] == outcomes["ok"]["plan_id"]
+        assert outcomes["conflict"]["conflicting_strategy_id"] == outcomes["ok"]["strategy_id"]
+        assert outcomes["conflict"]["tradingsymbol"] == "COMMON"
+        assert _scalar(sf, "SELECT COUNT(*) FROM public.hosted_execution_requests WHERE hold_status='active'") == 1
+        assert _scalar(sf, "SELECT COUNT(*) FROM public.order_request_steps") == 0
+
+    def test_two_code_grants_compete_for_one_trading_budget(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from backend.strategies.execution_authorization import ExecutionAuthorizationService
+        from backend.strategies.models import HostedExecutionRequest, StrategyJob
+        from backend.strategies.repository import SqlAlchemyStrategyRepository
+
+        sf = self.make_db()
+        seed_world(sf)
+        _exec(sf, "INSERT INTO public.paper_accounts (account_scope, available_funds) VALUES ('kite:A', 50000)")
+        repo = SqlAlchemyStrategyRepository(sf)
+        auth = ExecutionAuthorizationService(sf)
+        pool = {"policy_version": 1, "trading_budget_inr": 10000,
+                "investing_reserve_inr": 2000, "cash_buffer_inr": 500}
+        claims = []
+        for pid in [OPT_1, OPT_2]:
+            setup = repo.create_strategy(
+                owner_id="app:owner", name=pid, description=None, execution_mode="paper", job_kind="finite",
+                account_scope="kite:A", max_duration_s=3600, progress_deadline_s=600, stale_exit_policy="none",
+            )
+            sid = setup.id
+            version = repo.create_version(
+                strategy_id=sid, source="print(1)", source_sha256="b" * 64,
+                parameters_schema={"type": "object"}, capabilities_snapshot={"schema_version": 1},
+                created_by="app:owner", risk_policy={"allowed_structure_families": ["vertical_spread"]},
+            )
+            auth.set_mode("app:owner", sid, "autonomous", actor="app:owner")
+            grant = auth.issue_grant(
+                "app:owner", sid, actor="app:owner", idempotency_key=f"key-{pid}", version_id=version.id,
+                execution_environment="paper", shared_options_funding=pool, now=NOW,
+            )["grant"]
+            with sf.begin() as session:
+                session.add(StrategyJob(
+                    id=f"job-{sid}", strategy_id=sid, version_id=version.id, owner_id="app:owner",
+                    account_scope="kite:A", job_kind="finite", execution_mode="paper", desired_state="started",
+                    run_id=f"run-{sid}", attempt=1, status="running", max_duration_s=3600, progress_deadline_s=600,
+                ))
+            legs = [{"instrument_id": sym, "tradingsymbol": sym, "broker_exchange": "NFO",
+                     "product": "NRML", "signed_quantity": qty, "reference_price": 40}
+                    for sym, qty in [("LONG", 75), ("SHORT", -75)]]
+            seed_option_plan(sf, pid, strategy_id=sid, job_id=f"job-{sid}", entry_legs=legs)
+            with sf.begin() as session:
+                session.add(HostedExecutionRequest(
+                    request_id=str(uuid.uuid4()), owner_id="app:owner", strategy_id=sid, canonical_strategy_id=sid,
+                    account_id="kite:A", execution_environment="paper", strategy_run_id=f"run-{sid}",
+                    job_id=f"job-{sid}", version_id=version.id, source_sha256=version.source_sha256,
+                    policy_hash=grant["policy_hash"], plan_id=pid, plan_hash="o" * 64, authorization_mode="autonomous",
+                    grant_id=grant["grant_id"], status="queued", idempotency_key=pid, request_hash="r" * 64,
+                ))
+            claims.append(ClaimRequest(
+                plan_id=pid, strategy_id=sid, account_id="kite:A", evaluation_id=f"eval-{pid}",
+                execution_environment="paper", requirement_inr=6000, valid_until=NOW + timedelta(hours=1),
+                account_capacity_inr=50000, margin_evidence=grant["policy_snapshot"],
+            ))
+
+        barrier = threading.Barrier(2)
+        ledger = ReservationLedger(session_factory=sf)
+
+        def race(request):
+            barrier.wait(timeout=30)
+            try:
+                return "ok", ledger.claim(request, now=NOW)
+            except CapacityExceeded as exc:
+                return "refused", exc.detail
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            result = dict(workers.map(race, claims))
+        assert set(result) == {"ok", "refused"}, result
+        assert result["refused"]["scope"] == "shared_trading_budget"
+        assert result["refused"]["shared_options_funding"]["available_inr"] == 4000
+        winner = next(c for c in claims if c.plan_id == result["ok"]["plan_id"])
+        assert ledger.claim(winner, now=NOW)["reservation_id"] == result["ok"]["reservation_id"]
+        assert _scalar(sf, "SELECT COUNT(*) FROM public.hosted_execution_requests WHERE hold_status='active'") == 1
 
     def test_two_plans_one_capacity_yields_exactly_one_reservation(self):
         sf = self.make_db()

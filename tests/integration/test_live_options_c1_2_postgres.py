@@ -705,7 +705,7 @@ async def test_live_options_resize_roll_and_protective_exit_end_to_end(
     """
     from backend.options.protection.ownership import option_protection_policy_version
     from backend.strategies.live_ingestion import LiveOutcomeConsumer
-    from tests.options.test_backup_stop import FakeAlertKite
+    from tests.options.test_backup_stop import FakeAlertKite, seed_fake_alert
 
     kite = FakeAlertKite()
     monkeypatch.setenv("OPTION_BACKUP_STOP_ENABLED", str(backup_enabled).lower())
@@ -743,10 +743,7 @@ async def test_live_options_resize_roll_and_protective_exit_end_to_end(
         }
         assert all(type(leg["instrument_token"]) is int for leg in entry["legs"])
         assert _owner_row_count(pg["factory"], run_id) == 1
-        if backup_enabled:
-            stop, = entry["metadata"]["backup_stops"].values()
-            assert (stop["tradingsymbol"], stop["quantity"], stop["trigger"]) == (OPT_SHORT, LOT, 4500.0)
-
+        assert not entry["metadata"].get("backup_stops")
         async def lane_fill(order_no, trade_id, quantity, side, symbol, token):
             _ingest_fill(
                 pg["factory"],
@@ -825,16 +822,19 @@ async def test_live_options_resize_roll_and_protective_exit_end_to_end(
             5, "TR-S5-ROLL-ACQ-HEDGE", rolled_size, "BUY", "NIFTY30NOV30000CE", 900004
         )
         assert counts["sequence_released"] >= 1, counts
+        if backup_enabled:
+            seed_fake_alert(kite, pg["factory"], run_id, OPT_SHORT)
         counts = await lane_fill(
             6, "TR-S5-ROLL-ACQ-SHORT", rolled_size, "SELL", "NIFTY30NOV25000CE", 900003
         )
         assert counts["sequence_released"] >= 1, counts
         if backup_enabled:
-            assert kite.events[-3:] == [
-                ("DELETE", "/alerts", {"uuid": "alert-1"}),
+            deletion = kite.events.index(("DELETE", "/alerts", {"uuid": "alert-1"}))
+            assert kite.events[deletion + 1:deletion + 3] == [
                 ("GET", "/alerts/{uuid}", {"uuid": "alert-1"}),
-                ("ORDER", OPT_SHORT, None),
+                ("GET", "/alerts/{uuid}/history", {"uuid": "alert-1"}),
             ]
+            assert ("ORDER", OPT_SHORT, None) in kite.events[deletion + 3:]
         counts = await lane_fill(
             7, "TR-S5-ROLL-REL-SHORT", rolled_size, "BUY", OPT_SHORT, OPT_SHORT_TOKEN
         )
@@ -2966,8 +2966,9 @@ async def test_interrupted_iron_condor_recovery_closes_both_hedges_once(
             ("DELETE", "/alerts", {"uuid": "alert-1"}),
             ("GET", "/alerts/{uuid}", {"uuid": "alert-1"}),
         ]
-        assert all(method == "ORDER" for method, _, _ in kite.events[4:])
-        assert len(kite.events) == 6
+        assert kite.events[4] == ("GET", "/alerts/{uuid}/history", {"uuid": "alert-1"})
+        assert all(method == "ORDER" for method, _, _ in kite.events[5:])
+        assert len(kite.events) == 7
         close_orders = [(symbol, "SELL", qty) for symbol, _, qty in hedge_orders]
         assert sent_orders() == sorted(hedge_orders + close_orders), DurableOptionRunStore(
             session_factory=factory,

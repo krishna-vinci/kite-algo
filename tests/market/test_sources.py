@@ -188,3 +188,42 @@ def test_option_quotes_batch_catalog_strikes_into_one_kite_quote() -> None:
     assert all(k.startswith("NFO:NIFTY") for k in client.calls[0][1])
     assert out["atm_strike"] == 22500.0 and [r["strike"] for r in out["chain"]] == [22450.0, 22500.0, 22550.0]
     assert out["chain"][0]["ce"]["ltp"] == 10.0
+
+
+def test_protection_gets_first_slot_and_cancelled_reads_are_skipped():
+    calls = []
+    batcher = QuoteBatcher(interval=0, max_keys=1)
+
+    async def read(keys):
+        calls.append(keys)
+        return {}
+
+    async def scenario():
+        ordinary = asyncio.create_task(batcher.request(["other"], read))
+        cancelled = asyncio.create_task(batcher.request(["cancelled"], read, protection=True))
+        stop = asyncio.create_task(batcher.request(["held"], read, protection=True))
+        await asyncio.sleep(0)
+        cancelled.cancel()
+        await asyncio.gather(ordinary, stop)
+
+    asyncio.run(scenario())
+    assert calls == [["held"], ["other"]]
+
+
+def test_throttle_blocks_shared_quote_reader_across_priorities():
+    class Throttle(Exception):
+        code = 429
+
+    async def throttled(keys):
+        raise Throttle()
+
+    batcher = QuoteBatcher(interval=0)
+
+    async def scenario():
+        with pytest.raises(Throttle):
+            await batcher.request(["held"], throttled, protection=True)
+        with pytest.raises(MarketSourceUnavailable, match="cooldown"):
+            await batcher.request(["other"], throttled)
+
+    asyncio.run(scenario())
+    assert batcher.calls == 1

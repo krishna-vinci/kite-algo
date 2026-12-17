@@ -265,6 +265,14 @@ class PaperPlanExecutor:
             # read it could close another structure or open a new exposure).
             option_target = None
             if plan_kind == "option_structure":
+                from backend.strategies.financing import increases_exposure, option_direction_conflict, plan_exposure
+
+                with self.session_factory() as session:
+                    exposure = plan_exposure(session, plan, execution_environment="paper")
+                    if increases_exposure(exposure):
+                        conflict = option_direction_conflict(session, plan, execution_environment="paper")
+                        if conflict:
+                            raise ExecutionRefusal("OPTION_DIRECTION_CONFLICT", conflict)
                 option_target = self._resolve_option_target(plan, binding)
                 steps_spec = self._option_run_steps(plan, option_target)
             else:

@@ -44,6 +44,7 @@ class PlatformLiveSettingsResponse(BaseModel):
     #: Which source answered for ``lanes``: the persisted row or the env default.
     lanes_source: Literal["db", "env"]
     #: The account-wide day-loss cap in INR, or ``None`` for "no cap configured".
+    account_daily_loss_mode: Literal["disabled", "alert_only", "automatic", "unknown"]
     account_daily_loss_cap_inr: Optional[float] = None
     account: PlatformAccountView
     updated_at: Optional[datetime] = None
@@ -54,9 +55,9 @@ class PlatformLiveSettingsUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     lanes: PlatformLanes
-    #: The account-wide day-loss cap. An ABSENT field preserves the stored value;
-    #: an explicit ``null`` clears it.
-    account_daily_loss_cap_inr: Optional[float] = Field(default=None, ge=0)
+    # Omit both to preserve policy. Changing mode requires an explicit threshold.
+    account_daily_loss_mode: Optional[Literal["disabled", "alert_only", "automatic"]] = None
+    account_daily_loss_cap_inr: Optional[float] = Field(default=None, ge=0, strict=True, allow_inf_nan=False)
     #: Recorded in the audit row. Optional, never a caller identity.
     reason: Optional[str] = Field(default=None, max_length=1000)
 
@@ -230,8 +231,11 @@ class PlatformRiskStatus(BaseModel):
     day_pnl_inr: Optional[float] = None
     #: The configured cap, or ``None`` when no cap is configured.
     cap_inr: Optional[float] = None
-    #: True when a cap is configured and the day P&L is at or below it - or could
-    #: not be read at all, since an unreadable cap evidence fails closed.
+    mode: Literal["disabled", "alert_only", "automatic", "unknown"]
+    state: Literal["disabled", "ok", "breached", "pnl_unavailable", "settings_unavailable"]
+    effect: Literal["none", "notify", "block_increases"]
+    pnl_fresh: bool
+    #: Backwards-compatible indicator for a block on new live exposure.
     cap_reached: bool = False
 
 

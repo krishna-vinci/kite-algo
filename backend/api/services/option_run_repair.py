@@ -574,18 +574,18 @@ async def submit_owner_exit_stage(
 
     metadata = dict(getattr(run, "metadata", None) or {})
     attribution_run_id = owner_exit_attribution_run_id(session_factory, run)
-    from backend.options.protection.backup_stop import backup_stop_enabled, cancel_backup_stops
+    from backend.options.protection.backup_stop import cancel_backup_stops
 
     async def cancel_backup(option_run_id):
         import asyncio
 
-        await asyncio.to_thread(cancel_backup_stops, option_run_id, session_factory=session_factory)
+        return await asyncio.to_thread(cancel_backup_stops, option_run_id, session_factory=session_factory)
 
     staged = StagedStructureExit(
         session_factory=session_factory,
         run_store=option_run_store(request, session_factory),
         place_orders=boundary,
-        before_exit=cancel_backup if scope.get("execution_environment") == "live" and backup_stop_enabled() else None,
+        before_exit=cancel_backup if scope.get("execution_environment") == "live" else None,
     )
     protection = dict(getattr(run, "protection", None) or {})
     return await staged.submit(
@@ -780,6 +780,7 @@ class OwnerExitRecovery:
         self.clock = clock
         self.wake = asyncio.Event()
         self.tasks = {}
+        self.interventions = {}
 
     def schedule(self, run_id, *, boundary=None):
         if run_id not in self.tasks:
@@ -801,10 +802,25 @@ class OwnerExitRecovery:
             else:
                 # The broker boundary can still be awaiting its acknowledgement.
                 await self._attention(run_id, "stage_send_unknown", sending_only=True)
-        return bool(active)
+        from backend.strategies import manual_intervention
+
+        if manual_intervention.enabled():
+            from backend.api.services.manual_intervention import check_run
+
+            def done(task):
+                self.interventions.pop(task.get_name(), None)
+                if not task.cancelled() and task.exception():
+                    logging.error("Option intervention check failed for %s", task.get_name())
+
+            for run_id in await asyncio.to_thread(manual_intervention.watched_runs, self.session_factory):
+                if run_id not in self.interventions:
+                    task = asyncio.create_task(check_run(self, run_id), name=run_id)
+                    self.interventions[run_id] = task
+                    task.add_done_callback(done)
+        return bool(active or self.interventions)
 
     async def stop(self):
-        tasks = tuple(self.tasks.values())
+        tasks = (*self.tasks.values(), *self.interventions.values())
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)

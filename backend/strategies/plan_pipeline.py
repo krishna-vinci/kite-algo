@@ -18,6 +18,7 @@ Two invariants are the reason this module exists rather than a second copy:
 
 from __future__ import annotations
 
+import math
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Mapping, Optional
 
@@ -251,8 +252,8 @@ def _basket_required_inr(
     account_scope: str,
     items: list[Any],
     *,
-    consider_positions: bool = True,
-) -> Optional[float]:
+    consider_positions: bool = False,
+) -> Optional[tuple[float, float]]:
     from backend.broker_api.orders.service import OrdersService
 
     basket = OrdersService().basket_margins(
@@ -262,10 +263,12 @@ def _basket_required_inr(
         corr_id=f"admission-{account_scope}",
         mode="compact",
     )
-    total = getattr(basket, "final", None)
-    if total is None or getattr(total, "total", None) is None:
+    # Do not borrow margin relief from a hedge owned by another setup.
+    initial = getattr(getattr(basket, "initial", None), "total", None)
+    final = getattr(getattr(basket, "final", None), "total", None)
+    if any(value is None or not math.isfinite(float(value)) or float(value) < 0 for value in (initial, final)):
         return None
-    return float(total.total)
+    return float(initial), float(final)
 
 
 def _option_available_funds(kite: Any) -> Optional[float]:
@@ -304,13 +307,15 @@ def option_live_margin_evidence(
             return None
         if (resolved.get("option_run") or {}).get("phase") == "exit":
             required = 0.0
-            final_required = 0.0
+            initial_required = final_required = 0.0
             peak_required = 0.0
             basis = "basket_final"
         else:
-            final_required = _basket_required_inr(kite, account_scope, items)
-            if final_required is None:
+            basket = _basket_required_inr(kite, account_scope, items)
+            if basket is None:
                 return None
+            initial_required, final_required = basket
+            peak_required = max(initial_required, final_required)
             old_legs = list(resolved.get("old_legs") or [])
             option_run = dict(resolved.get("option_run") or {})
             is_roll = str(option_run.get("phase") or "") == "adjust" and bool(old_legs)
@@ -321,18 +326,17 @@ def option_live_margin_evidence(
                         "LIVE_OPTION_ROLL_PEAK_UNAVAILABLE",
                         {"reason": "old_generation_items_unavailable"},
                     )
-                peak_required = _basket_required_inr(kite, account_scope, items + old_items)
-                if peak_required is None:
+                overlap = _basket_required_inr(kite, account_scope, items + old_items)
+                if overlap is None:
                     raise OptionMarginEvidenceRefusal(
                         "LIVE_OPTION_ROLL_PEAK_UNAVAILABLE",
                         {"reason": "overlap_basket_unavailable"},
                     )
-                required = max(float(final_required), float(peak_required))
+                required = peak_required = max(peak_required, *overlap)
                 basis = "roll_peak"
             else:
-                peak_required = float(final_required)
-                required = float(final_required)
-                basis = "basket_final"
+                required = peak_required
+                basis = "basket_initial" if initial_required > final_required else "basket_final"
         usable = _option_available_funds(kite)
         if usable is None:
             return None
@@ -349,6 +353,7 @@ def option_live_margin_evidence(
                 for leg in legs
             ],
             "breakdown": {
+                "initial_required_inr": initial_required,
                 "final_required_inr": final_required,
                 "peak_required_inr": peak_required,
             },
@@ -486,6 +491,10 @@ class PlanExecutionPipeline:
         return live_margin_evidence(account_scope, plan, session_factory=self.session_factory)
 
     def admit(self, plan: Mapping[str, Any], *, environment: str) -> Dict[str, Any]:
+        verdict, _ = self._admit_with_margin(plan, environment=environment)
+        return verdict
+
+    def _admit_with_margin(self, plan, *, environment):
         self._assert_option_structure_admissible(plan, environment=environment)
         from backend.strategies import daily_loss
 
@@ -498,13 +507,14 @@ class PlanExecutionPipeline:
             session_factory=self.session_factory,
             now=self._clock(),
         )
+        margin = self.margin(plan, environment)
         verdict = self.admission.evaluate(
             plan,
             execution_environment=environment,
-            margin_evidence=self.margin(plan, environment),
+            margin_evidence=margin,
             **evidence,
         )
-        return verdict.as_dict() if hasattr(verdict, "as_dict") else dict(verdict)
+        return (verdict.as_dict() if hasattr(verdict, "as_dict") else dict(verdict)), margin
 
     def _assert_option_structure_admissible(
         self, plan: Mapping[str, Any], *, environment: str
@@ -566,10 +576,15 @@ class PlanExecutionPipeline:
         """
         from datetime import timedelta
 
-        from backend.strategies.reservations import ClaimRequest
+        from backend.strategies.reservations import ClaimRequest, OptionDirectionConflict
 
         plan_id = str(plan.get("plan_id") or "")
-        verdict = self.admit(plan, environment=environment)
+        option = (plan.get("resolved_plan") or {}).get("target_kind") == "option_structure"
+        if option:
+            # Preserve the exact quote that passed admission on the hold.
+            verdict, margin = self._admit_with_margin(plan, environment=environment)
+        else:
+            verdict = self.admit(plan, environment=environment)
         if not bool(verdict.get("admitted")):
             raise PipelineRefusal(
                 "ADMISSION_REFUSED",
@@ -582,36 +597,41 @@ class PlanExecutionPipeline:
         # from the strategy's allocation: the ledger enforces both, so two
         # strategies cannot reserve the same actual account funds.
         account_capacity = admission_detail.get("account_available_inr")
-        margin = self.margin(plan, environment)
-        return self.ledger.claim(
-            ClaimRequest(
-                plan_id=plan_id,
-                strategy_id=str(plan.get("strategy_id") or ""),
-                account_id=str(plan.get("account_id") or ""),
-                evaluation_id=str(plan.get("evaluation_id") or plan_id),
-                execution_environment=environment,
-                requirement_inr=requirement,
-                valid_until=self._clock() + timedelta(seconds=int(validity_seconds)),
-                allocation_inr=policy.get("allocation_inr"),
-                account_capacity_inr=(
-                    None if account_capacity is None else float(account_capacity)
-                ),
-                # A staged CNC rebalance funds its increases from its own
-                # confirmed reductions, so the ledger defers that part of the
-                # account-funds claim instead of refusing it up front.
-                staged_increase_inr=(
-                    None
-                    if admission_detail.get("staged_increase_inr") is None
-                    else float(admission_detail["staged_increase_inr"])
-                ),
-                margin_evidence=margin,
-                margin_as_of=(margin or {}).get("as_of"),
-                actor_id=str(actor),
-                execution_request_id=(
-                    None if execution_request_id is None else str(execution_request_id)
-                ),
-            )
+        if not option:
+            margin = self.margin(plan, environment)
+        if admission_detail.get("shared_options_funding"):
+            margin = {**(margin or {}), "shared_options_funding": admission_detail["shared_options_funding"]}
+        claim = ClaimRequest(
+            plan_id=plan_id,
+            strategy_id=str(plan.get("strategy_id") or ""),
+            account_id=str(plan.get("account_id") or ""),
+            evaluation_id=str(plan.get("evaluation_id") or plan_id),
+            execution_environment=environment,
+            requirement_inr=requirement,
+            valid_until=self._clock() + timedelta(seconds=int(validity_seconds)),
+            allocation_inr=policy.get("allocation_inr"),
+            account_capacity_inr=(
+                None if account_capacity is None else float(account_capacity)
+            ),
+            # A staged CNC rebalance funds its increases from its own
+            # confirmed reductions, so the ledger defers that part of the
+            # account-funds claim instead of refusing it up front.
+            staged_increase_inr=(
+                None
+                if admission_detail.get("staged_increase_inr") is None
+                else float(admission_detail["staged_increase_inr"])
+            ),
+            margin_evidence=margin,
+            margin_as_of=(margin or {}).get("as_of"),
+            actor_id=str(actor),
+            execution_request_id=(
+                None if execution_request_id is None else str(execution_request_id)
+            ),
         )
+        try:
+            return self.ledger.claim(claim)
+        except OptionDirectionConflict as exc:
+            raise PipelineRefusal(exc.reason_code, {"plan_id": plan_id, **exc.detail}) from exc
 
     def approve(
         self,

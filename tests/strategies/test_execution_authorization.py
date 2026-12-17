@@ -438,6 +438,28 @@ def _evaluate(world, service, grant, **overrides):
     return service.evaluate(**payload)
 
 
+def test_uncovered_version_needs_consent_in_the_issued_grant(world):
+    repo, strategy, _, _, service = world
+    policy = {"naked_permitted": True, "allowed_structure_families": ["short_single"]}
+    version = repo.create_version(
+        strategy_id=strategy.id, source="print('v3')", source_sha256="c" * 64,
+        parameters_schema={"type": "object"}, capabilities_snapshot={"schema_version": 1},
+        created_by=OWNER, risk_policy=policy,
+    )
+    grant = _autonomous_grant(world, key="uncovered-scope", version=version)
+    scope = grant["grant"]["policy_snapshot"]["uncovered_option_scope"]
+    assert scope == {"version_id": version.id, "risk_policy": policy}
+    pinned = {"version_id": version.id, "source_sha256": version.source_sha256}
+    assert _evaluate(world, service, grant, **pinned)["authorized"]
+
+    # Recreate the snapshot format recorded before the explicit scope existed.
+    with repo.session_factory.begin() as session:
+        row = session.get(HostedExecutionGrant, grant["grant"]["grant_id"])
+        row.policy_snapshot = {k: v for k, v in row.policy_snapshot.items() if k != "uncovered_option_scope"}
+        row.policy_hash = service.policy_hash_for(row.policy_snapshot)
+    assert _evaluate(world, service, grant, **pinned)["refusal_code"] == "GRANT_POLICY_CHANGED"
+
+
 def test_evaluate_authorizes_only_the_exact_bound_work(world):
     repo, strategy, version, version2, service = world
     grant = _autonomous_grant(world, key="grant-key-5000", version=version)
@@ -547,3 +569,56 @@ def test_live_grant_is_refused_while_hosted_live_is_disabled(world, monkeypatch)
             execution_environment="live",
         )
     assert "LIVE_DISABLED" in str(info.value.as_detail())
+
+
+def test_shared_options_requires_explicit_code_grant_and_preserves_individual_limits(world):
+    repo, strategy, first, _, service = world
+    service.set_mode(OWNER, strategy.id, "autonomous", actor=OWNER)
+    pool = {"policy_version": 1, "trading_budget_inr": 10000.0,
+            "investing_reserve_inr": 2000.0, "cash_buffer_inr": 500.0}
+    version = repo.create_version(
+        strategy_id=strategy.id, source="print('spread')", source_sha256="d" * 64,
+        parameters_schema={"type": "object"}, capabilities_snapshot={"schema_version": 1},
+        created_by=OWNER, risk_policy={"allowed_structure_families": ["vertical_spread"]},
+    )
+
+    def issue(funding, pinned=version):
+        return service.issue_grant(
+            OWNER, strategy.id, actor=OWNER, idempotency_key="shared-grant",
+            version_id=pinned.id, execution_environment="paper", now=NOW, shared_options_funding=funding,
+        )
+
+    with pytest.raises(AuthorizationPolicyIncomplete):
+        issue(None)
+    with pytest.raises(AuthorizationInputError):
+        issue(pool, first)
+    with pytest.raises(AuthorizationInputError):
+        issue({**pool, "cash_buffer_inr": float("nan")})
+    grant = issue(pool)
+    snapshot = grant["grant"]["policy_snapshot"]
+    assert snapshot["shared_options_funding"] == {**pool, "account_id": ACCOUNT, "execution_environment": "paper"}
+    assert issue(pool)["idempotent"]
+    pins = {"version_id": version.id, "source_sha256": version.source_sha256}
+    assert _evaluate(world, service, grant, **pins)["authorized"]
+    _record_policy(repo.session_factory, strategy.id, allocation=None, daily_loss_budget_inr=0)
+    assert _evaluate(world, service, grant, **pins)["refusal_code"] == "GRANT_POLICY_CHANGED"
+    with pytest.raises(AuthorizationPolicyIncomplete):
+        issue(pool)
+
+
+def test_setup_loss_stop_requires_explicit_grant_and_pinned_threshold(world, monkeypatch):
+    _, strategy, version, _, service = world
+    service.set_mode(OWNER, strategy.id, "autonomous", actor=OWNER)
+    monkeypatch.setenv("HOSTED_LIVE_ENABLED", "true")
+    params = dict(actor=OWNER, idempotency_key="stop-v1-key", version_id=version.id, execution_environment="live")
+    _record_policy(service.session_factory, strategy.id)
+    with pytest.raises(AuthorizationInputError):
+        service.issue_grant(OWNER, strategy.id, **params, setup_loss_stop=True)
+    _record_policy(service.session_factory, strategy.id, daily_loss_budget_inr=0)
+    granted = service.issue_grant(OWNER, strategy.id, **params, setup_loss_stop=True)["grant"]
+    assert granted["policy_snapshot"]["setup_loss_stop"] == {"policy_version": 1, "exit_product": "MIS"}
+    assert service.policy_basis(OWNER, strategy.id)["policy_hash"] == granted["policy_hash"]
+    with pytest.raises(AuthorizationKeyConflict):
+        service.issue_grant(OWNER, strategy.id, **params)
+    legacy = service.issue_grant(OWNER, strategy.id, **{**params, "idempotency_key": "replacement-stop"})["grant"]
+    assert "setup_loss_stop" not in legacy["policy_snapshot"]

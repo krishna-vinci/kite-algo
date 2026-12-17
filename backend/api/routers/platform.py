@@ -75,7 +75,8 @@ from backend.api.services.kill_switch import (
 from backend.platform import trading_readiness
 from backend.platform.settings import (
     LIVE_LANE_KEYS,
-    UNSET,
+    InvalidLossPolicy,
+    SettingsUnavailable,
     read_live_settings,
     update_live_settings,
 )
@@ -123,7 +124,11 @@ def _platform_db(request: Request):
 
 def _settings_response(*, session_factory: Any) -> PlatformLiveSettingsResponse:
     source = os.environ
-    persisted = read_live_settings(session_factory)
+    try:
+        persisted = read_live_settings(session_factory, strict=True)
+        mode = persisted.account_daily_loss_mode if persisted else "disabled"
+    except SettingsUnavailable:
+        persisted, mode = None, "unknown"
     if persisted is not None:
         lanes = PlatformLanes(**persisted.lanes)
         lanes_source = "db"
@@ -143,6 +148,7 @@ def _settings_response(*, session_factory: Any) -> PlatformLiveSettingsResponse:
         live_enabled=hosted_live_enabled(source),
         lanes=lanes,
         lanes_source=lanes_source,
+        account_daily_loss_mode=mode,
         account_daily_loss_cap_inr=(
             persisted.account_daily_loss_cap_inr if persisted is not None else None
         ),
@@ -206,20 +212,17 @@ def update_live_settings_route(
     to be on for any live execution to happen.
     """
     enforce_same_origin(request)
-    # A lanes-only PUT must not silently clear a configured cap: the cap moves
-    # only when the caller names it (an explicit ``null`` clears it).
-    cap_update: Any = (
-        payload.account_daily_loss_cap_inr
-        if "account_daily_loss_cap_inr" in payload.model_fields_set
-        else UNSET
-    )
-    update_live_settings(
-        payload.lanes.model_dump(),
-        actor_id=owner,
-        reason=payload.reason,
-        account_daily_loss_cap_inr=cap_update,
-        session_factory=session_factory,
-    )
+    try:
+        update_live_settings(
+            payload.lanes.model_dump(),
+            actor_id=owner,
+            reason=payload.reason,
+            require_explicit_mode=True,
+            session_factory=session_factory,
+            **payload.model_dump(exclude_unset=True, exclude={"lanes", "reason"}),
+        )
+    except InvalidLossPolicy as exc:
+        raise HTTPException(422, str(exc)) from exc
     return _settings_response(session_factory=session_factory)
 
 

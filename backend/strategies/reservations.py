@@ -27,6 +27,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import uuid
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -122,6 +123,10 @@ class ReservationError(Exception):
 
 class CapacityExceeded(ReservationError):
     reason_code = "CAPACITY_EXCEEDED"
+
+
+class OptionDirectionConflict(ReservationError):
+    reason_code = "OPTION_DIRECTION_CONFLICT"
 
 
 class ReservationNotFound(ReservationError):
@@ -248,6 +253,7 @@ class ReservationLedger:
                 account_capacity_held_inr,
                 capacity_held,
                 increases_exposure,
+                option_direction_conflict,
                 plan_exposure,
             )
 
@@ -289,19 +295,33 @@ class ReservationLedger:
                 and str(plan_row.plan_kind) in CNC_REBALANCE_PLAN_KINDS
             )
             cnc_portfolio = portfolio_kind and all(leg.get("product") == "CNC" for leg in declared_legs)
-            if plan_row is not None and declared_legs and (portfolio_kind or request.requirement_inr == 0):
-                exposure = plan_exposure(
-                    session,
-                    {
-                        "plan_id": str(plan_row.plan_id),
-                        "strategy_id": str(plan_row.strategy_id),
-                        "account_id": str(plan_row.account_id),
-                        "plan_kind": str(plan_row.plan_kind),
-                        "logical_plan": dict(plan_row.logical_plan or {}),
-                        "resolved_plan": dict(plan_row.resolved_plan or {}),
-                    },
-                    execution_environment=request.execution_environment,
-                )
+            option_kind = plan_row is not None and plan_row.plan_kind == "option_structure"
+            if plan_row is not None and declared_legs and (portfolio_kind or option_kind or request.requirement_inr == 0):
+                persisted_plan = {
+                    "plan_id": str(plan_row.plan_id),
+                    "strategy_id": str(plan_row.strategy_id),
+                    "account_id": str(plan_row.account_id),
+                    "plan_kind": str(plan_row.plan_kind),
+                    "logical_plan": dict(plan_row.logical_plan or {}),
+                    "resolved_plan": dict(plan_row.resolved_plan or {}),
+                }
+                exposure = plan_exposure(session, persisted_plan, execution_environment=request.execution_environment)
+                if option_kind and increases_exposure(exposure):
+                    if plan_row.account_id != request.account_id or plan_row.strategy_id != request.strategy_id:
+                        raise HolderRequired({"plan_id": request.plan_id})
+                    conflict = option_direction_conflict(
+                        session, persisted_plan, execution_environment=request.execution_environment,
+                    )
+                    if conflict:
+                        raise OptionDirectionConflict(conflict)
+                    if request.execution_environment == "live" and request.account_capacity_inr is not None:
+                        from backend.strategies.admission import margin_max_age_seconds
+
+                        observed = _as_datetime(request.margin_as_of)
+                        if observed is None or ((now or _utcnow()) - observed).total_seconds() > margin_max_age_seconds():
+                            raise CapacityExceeded({"scope": "account_funds", "reason": "margin_quote_stale"})
+                        requirement_inr = max(requirement_inr, float(exposure["incremental_funding_inr"]))
+
                 # A coordinate the strategy HOLDS but cannot price, or a raw
                 # (unattributed) projection fact, is unknown evidence about the
                 # strategy's own book; refusing is the only honest answer. A plan
@@ -376,6 +396,49 @@ class ReservationLedger:
                         ),
                     }
                 )
+            from .shared_options import KEY, grant_matches_plan, headroom, investing, shared_grants
+
+            margin = dict(request.margin_evidence or {})
+            grants = shared_grants(session, request.account_id, request.execution_environment) if check_capacity else {}
+            own_grant = grants.get(request.strategy_id)
+            if KEY in margin and own_grant is None:
+                raise CapacityExceeded({"scope": KEY, "reason": "shared_grant_changed"})
+            if grants:
+                pool = next(iter(grants.values())).policy_snapshot[KEY]
+                if own_grant is not None:
+                    holder = self._holder_request(session, request)
+                    if (not option_kind or not declared_legs
+                            or not grant_matches_plan(session, own_grant, persisted_plan, moment)
+                            or holder.authorization_mode != "autonomous"
+                            or holder.grant_id != own_grant.grant_id or holder.policy_hash != own_grant.policy_hash
+                            or holder.version_id != own_grant.version_id
+                            or any((margin.get(KEY) or {}).get(k) != v for k, v in pool.items())):
+                        raise CapacityExceeded({"scope": KEY, "reason": "shared_grant_changed"})
+                    if request.execution_environment == "live":
+                        peak = margin.get("required_margin_inr")
+                        if (peak is None or not math.isfinite(float(peak)) or float(peak) < 0
+                                or margin.get("usable") != request.account_capacity_inr):
+                            raise CapacityExceeded({"scope": KEY, "reason": "margin_unavailable"})
+                        requirement_inr = max(requirement_inr, float(peak))
+                # The buffer applies to every setup. Only delivery investments
+                # can draw on the protected investing reserve.
+                needed = max(0.0, requirement_inr - float(staged_increase_inr or 0))
+                usable = request.account_capacity_inr
+                if request.execution_environment != "live":
+                    from .shared_options import paper_cash
+
+                    current_cash = paper_cash(session, request.account_id)
+                    usable = min(current_cash, usable) if current_cash is not None and usable is not None else current_cash
+                funding = headroom(
+                    session, pool, usable=usable, required=needed,
+                    is_investing=investing(plan_row.resolved_plan if plan_row else None),
+                )
+                if (funding["available_inr"] is None or not math.isfinite(requirement_inr)
+                        or (own_grant is not None and requirement_inr <= 0)
+                        or needed > funding["available_inr"]):
+                    raise CapacityExceeded({"scope": "shared_trading_budget", KEY: funding})
+                if own_grant is not None:
+                    margin[KEY] = funding
             if request.account_capacity_inr is not None and check_capacity:
                 account_held = account_capacity_held_inr(
                     session,
@@ -415,7 +478,7 @@ class ReservationLedger:
                 row.evaluation_id = str(request.evaluation_id)
             row.hold_status = "active"
             row.hold_notional_inr = requirement_inr
-            row.hold_margin_evidence = _json_safe(request.margin_evidence) or None
+            row.hold_margin_evidence = _json_safe(margin) or None
             row.hold_margin_as_of = request.margin_as_of
             row.hold_valid_until = request.valid_until
             row.hold_created_at = moment
@@ -528,13 +591,17 @@ class ReservationLedger:
             # The broker figure is account-wide. This plan's prior keyed
             # authorizations are not other plans' commitments, but they do spend
             # the same cash until real fills/dispositions replace them.
-            if competing + authorized_total + needed > float(account_capacity_inr):
+            from .shared_options import cash_buffer
+
+            protected = cash_buffer(session, row.account_id, row.execution_environment)
+            if competing + authorized_total + needed + protected > float(account_capacity_inr):
                 raise CapacityExceeded(
                     {
                         "account_id": str(row.account_id),
                         "strategy_id": str(row.strategy_id),
                         "execution_environment": str(row.execution_environment),
                         "scope": "account_funds_increase",
+                        "cash_buffer_inr": protected,
                         "reservation_id": str(row.request_id),
                         "account_capacity_inr": float(account_capacity_inr),
                         "competing_commitments_inr": competing,

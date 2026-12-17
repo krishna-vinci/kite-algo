@@ -3961,6 +3961,20 @@ CREATE TRIGGER trg_hosted_execution_audit_immutable
     BEFORE UPDATE OR DELETE ON public.hosted_execution_audit
     FOR EACH ROW EXECUTE FUNCTION forbid_hosted_execution_audit_mutation();
 
+CREATE TABLE IF NOT EXISTS public.setup_loss_breaches (
+    account_id TEXT NOT NULL,
+    strategy_id TEXT NOT NULL,
+    risk_day DATE NOT NULL,
+    grant_id TEXT NOT NULL REFERENCES public.hosted_execution_grants(grant_id),
+    operation_id TEXT NOT NULL UNIQUE,
+    threshold_inr DOUBLE PRECISION NOT NULL CHECK (threshold_inr >= 0),
+    net_inr DOUBLE PRECISION NOT NULL CHECK (net_inr <= -threshold_inr),
+    breached_at TIMESTAMPTZ NOT NULL,
+    resolved_at TIMESTAMPTZ,
+    notified_at TIMESTAMPTZ,
+    PRIMARY KEY (account_id, strategy_id, risk_day)
+);
+
 -- =========================================
 -- Platform live-lane settings (Phase 2 UX)
 -- =========================================
@@ -3975,6 +3989,15 @@ CREATE TABLE IF NOT EXISTS public.platform_live_settings (
     settings_id INTEGER PRIMARY KEY,
     lanes JSONB NOT NULL DEFAULT '{}'::jsonb,
     account_daily_loss_cap_inr NUMERIC(18,2),
+    account_daily_loss_mode TEXT NOT NULL DEFAULT 'disabled',
+    loss_alert_state TEXT,
+    loss_alert_claimed_at TIMESTAMPTZ,
+    CONSTRAINT ck_platform_account_loss_mode CHECK (
+        (account_daily_loss_mode = 'disabled' AND account_daily_loss_cap_inr IS NULL)
+        OR (account_daily_loss_mode IN ('alert_only', 'automatic')
+            AND account_daily_loss_cap_inr IS NOT NULL AND account_daily_loss_cap_inr >= 0
+            AND account_daily_loss_cap_inr < 1e16)
+    ),
     updated_by TEXT NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CONSTRAINT ck_platform_live_settings_singleton CHECK (settings_id = 1)
@@ -3986,6 +4009,8 @@ CREATE TABLE IF NOT EXISTS public.platform_live_settings_audit (
     reason TEXT,
     previous_lanes JSONB NOT NULL DEFAULT '{}'::jsonb,
     lanes JSONB NOT NULL DEFAULT '{}'::jsonb,
+    previous_account_daily_loss_mode TEXT,
+    account_daily_loss_mode TEXT,
     previous_account_daily_loss_cap_inr NUMERIC(18,2),
     account_daily_loss_cap_inr NUMERIC(18,2),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()

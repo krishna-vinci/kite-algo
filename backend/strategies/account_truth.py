@@ -407,6 +407,95 @@ class AccountTruthStore:
         return {str(row[0]) for row in rows}
 
 
+    def recent_external_fill(self, db, policy, symbols):
+        """Do not poll Kite for every healthy armed run. Start with the ingest journal."""
+        from sqlalchemy import bindparam
+
+        return db.execute(text("""
+            SELECT 1 FROM broker_trade_facts f
+            WHERE f.account_id=:account AND f.trade_timestamp >= :armed AND f.tradingsymbol IN :symbols
+              AND NOT EXISTS (SELECT 1 FROM public.worker_live_execution_links l
+                              WHERE l.account_id=f.account_id AND l.broker_order_id=f.broker_order_id)
+            LIMIT 1
+        """).bindparams(bindparam("symbols", expanding=True)), {
+            "account": policy["account_id"], "armed": datetime.fromisoformat(policy["armed_at"]),
+            "symbols": sorted(symbols),
+        }).first() is not None
+
+    def verify_option_residual(self, db, *, policy, legs, orders, trades):
+        """Only a uniquely attributed reduction with matched, unlinked trade facts qualifies."""
+        from backend.strategies.attribution_models import StrategyPositionProjection as Projection
+
+        account = policy["account_id"]
+        armed = datetime.fromisoformat(policy["armed_at"])
+        manual = self.manual_residual_by_coordinate(account_id=account, db=db)
+        broker_trades = {(str(t["order_id"]), str(t["trade_id"])): t for t in trades}
+        for leg in legs:
+            key = coordinate_of(leg)
+            expected, remaining = leg["expected"], leg["remaining"]
+            delta = remaining - expected
+            if abs(remaining) > abs(expected) or expected * remaining < 0:
+                return "excess_or_reversed_position"
+            if self.option_write_pending(db, account, leg):
+                return "unresolved_broker_write"
+            rows = db.execute(select(Projection).where(
+                Projection.account_id == account, Projection.execution_environment == "live",
+                Projection.exchange == key[1], Projection.tradingsymbol == key[2],
+                Projection.product == key[3], Projection.net_quantity != 0,
+            )).scalars().all()
+            if (len(rows) != int(bool(expected)) or any(
+                row.strategy_id != policy["strategy_id"] or row.net_quantity != expected
+                or row.instrument_token != key[0] or row.unresolved_reason for row in rows
+            )):
+                return "shared_or_unattributed_position"
+            if manual.get(key, 0) != delta:
+                return "account_truth_mismatch"
+            if not delta:
+                continue
+            facts = db.execute(select(BrokerTradeFact).where(
+                BrokerTradeFact.account_id == account, BrokerTradeFact.instrument_token == key[0],
+                BrokerTradeFact.exchange == key[1], BrokerTradeFact.tradingsymbol == key[2],
+                BrokerTradeFact.product == key[3], BrokerTradeFact.trade_timestamp >= armed,
+            )).scalars()
+            signed = 0
+            matched = {}
+            for fact in facts:
+                oid = fact.broker_order_id
+                # Unlike display-only residuals, absent linkage evidence cannot authorize a close.
+                if db.execute(text("""
+                    SELECT 1 FROM public.worker_live_execution_links WHERE account_id=:account AND broker_order_id=:oid
+                    UNION ALL SELECT 1 FROM public.kite_write_claim_orders WHERE account_id=:account AND broker_order_id=:oid
+                    UNION ALL SELECT 1 FROM public.kite_write_claims WHERE account_id=:account AND broker_order_id=:oid
+                """), {"account": account, "oid": oid}).first():
+                    continue
+                order = orders.get(oid, {})
+                trade = broker_trades.get((oid, fact.trade_id), {})
+                if (order.get("status") != "COMPLETE" or order.get("variety") != "regular"
+                        or order.get("placed_by") != account.removeprefix("kite:")
+                        or order.get("tag") or order.get("tags") or order.get("meta") or order.get("parent_order_id")
+                        or coordinate_of(order) != key or coordinate_of(trade) != key
+                        or trade.get("quantity") != fact.quantity or trade.get("transaction_type") != fact.transaction_type
+                        or order.get("transaction_type") != fact.transaction_type
+                        or order.get("pending_quantity") != 0 or order.get("cancelled_quantity") != 0
+                        or _signed(fact.transaction_type, fact.quantity) * delta <= 0):
+                    return "manual_fill_unverified"
+                signed += _signed(fact.transaction_type, fact.quantity)
+                matched[oid] = matched.get(oid, 0) + fact.quantity
+            if signed != delta or any(orders[oid].get("quantity") != qty or orders[oid].get("filled_quantity") != qty
+                                      for oid, qty in matched.items()):
+                return "manual_fill_unverified"
+        return None
+
+    @staticmethod
+    def option_write_pending(db, account, leg):
+        return db.execute(text("""
+            SELECT 1 FROM public.kite_write_claims
+            WHERE account_id=:account AND exchange=:exchange AND tradingsymbol=:tradingsymbol AND product=:product
+              AND (state IN ('pending','placed','working','unknown')
+                   OR (state='terminal' AND fills_accounted_quantity < filled_quantity))
+            LIMIT 1
+        """), {**leg, "account": account}).first() is not None
+
     # --------------------------------------------------------- adjustments
 
     def create_reclassification(self, **kwargs: Any) -> Dict[str, Any]:

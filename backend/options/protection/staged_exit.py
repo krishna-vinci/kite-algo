@@ -261,7 +261,7 @@ class StagedStructureExit:
         place_orders: Optional[Callable[..., Any]] = None,
         load_broker_positions: Optional[Callable[[str], Awaitable[dict[tuple[str, str, str], BrokerPosition]]]] = None,
         notify_broker_cap: Optional[Callable[[str], None]] = None,
-        before_exit: Optional[Callable[[str], Awaitable[None]]] = None,
+        before_exit: Optional[Callable[[str], Awaitable[bool]]] = None,
         clock: Optional[Callable[[], datetime]] = None,
         lease_seconds: float = 300.0,
     ) -> None:
@@ -1512,6 +1512,11 @@ class StagedStructureExit:
         refusal = owner_exit_stage_refusal(run, action_id)
         if refusal:
             return {"submitted": False, "complete": False, "reason": refusal, "orders": []}
+        if self._before_exit is not None:
+            if await self._before_exit(str(run.strategy_run_id)) is not True:
+                return {"submitted": False, "complete": False, "reason": "OPTION_BACKUP_STOP_UNRESOLVED",
+                        "option_run_id": str(run.strategy_run_id), "orders": []}
+            run = self._runs().get_run(str(run.strategy_run_id))
         if self._load_broker_positions is not None and run.status in ("exited", "settled"):
             return {"submitted": True, "complete": True, "reason": "run_flat", "orders": []}
         # A repaired stage can retain its receipts after an audited fill moves
@@ -1602,9 +1607,6 @@ class StagedStructureExit:
             self.reconcile_own_fills(run)
             run = self._runs().get_run(str(run.strategy_run_id))
         # 3. Derive the bounded actions for the current evidence.
-        if self._before_exit is not None:
-            await self._before_exit(str(run.strategy_run_id))
-            run = self._runs().get_run(str(run.strategy_run_id))
         records = self.stage_records(run)
         caps = []
         if self._load_broker_positions is None:

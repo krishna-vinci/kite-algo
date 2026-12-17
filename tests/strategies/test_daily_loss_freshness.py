@@ -135,3 +135,38 @@ def test_a_row_without_broker_m2m_is_unreadable():
         assert account_day_pnl_inr(account_id="kite:A", session_factory=factory, now=now) is None
     finally:
         engine.dispose()
+
+
+def test_one_fresh_position_does_not_validate_stale_future_or_nonfinite_rows():
+    now = datetime(2026, 9, 17, 4, 0, tzinfo=timezone.utc)
+    factory, engine = _factory_with_reconciled_at(now.isoformat())
+    try:
+        _add_row(engine, 2, realized=0, last=50, average=60, qty=10, m2m=1000, reconciled_at=now.isoformat())
+        for delta, value in [(-180, 1000), (10, 1000), (0, "NaN")]:
+            with engine.begin() as db:
+                db.execute(text("""
+                    UPDATE public.account_positions SET last_reconciled_at=:at, m2m=:value
+                    WHERE instrument_token=2
+                """), {"at": (now + timedelta(seconds=delta)).isoformat(), "value": value})
+            assert account_day_pnl_inr(account_id="kite:A", session_factory=factory, now=now) is None
+    finally:
+        engine.dispose()
+
+
+def test_exact_aggregate_threshold_across_two_positions():
+    from backend.strategies.daily_loss import AccountLossPolicy
+
+    now = datetime(2026, 9, 17, 4, 0, tzinfo=timezone.utc)
+    factory, engine = _factory_with_reconciled_at(now.isoformat())
+    try:
+        with engine.begin() as db:
+            db.execute(text("UPDATE public.account_positions SET m2m=-0.10"))
+        _add_row(engine, 2, realized=0, last=50, average=60, qty=10, m2m=-0.70, reconciled_at=now.isoformat())
+        pnl = account_day_pnl_inr(account_id="kite:A", session_factory=factory, now=now)
+        assert pnl == -0.80
+        for mode, effect in (("automatic", "block_increases"), ("alert_only", "notify"), ("disabled", "none")):
+            policy = AccountLossPolicy(mode, None if mode == "disabled" else 0.80)
+            assert policy.risk_view(pnl)["effect"] == effect
+            assert policy.risk_view(None)["effect"] == effect
+    finally:
+        engine.dispose()

@@ -45,6 +45,7 @@ _REASONS = {
     "HOLDINGS_NOT_TOUCHED": "Kite reports no open position. Check settled holdings separately in Kite.",
     "EXCHANGE_NOT_SUPPORTED": "This exchange is outside the supported reduction exchanges. Handle it in Kite.",
     "HEDGE_PROTECTS_OPEN_SHORT": "A short option on this underlying did not close and still needs its hedge.",
+    "OPTION_BACKUP_STOP_UNRESOLVED": "Verify outstanding Kite option alerts, orders and fills.",
     "UNKNOWN_HEDGE": "An open instrument could not be identified, so long option hedges were kept in place.",
     "COORDINATE_WORKING": "Earlier broker work still needs a confirmed and accounted outcome.",
     "POSITION_REMAINS": "Kite still shows exposure or working orders. Review the rows and confirm a fresh preview.",
@@ -520,19 +521,24 @@ class AccountCloseService:
                 on_write=mark_closed,
             )
             op["progress"]["lanes_closed"] = True
-        if not stale:
-            from backend.options.protection.backup_stop import (
-                backup_stop_enabled, backup_stop_exit_candidates, cancel_backup_stops,
-            )
+        from backend.options.execution.durable_store import DurableOptionRunStore
+        from backend.options.protection.backup_stop import backup_stop_exit_candidates, cancel_backup_stops
 
-            if backup_stop_enabled():
-                try:
-                    factory = self.store.session_factory
-                    run_ids = await asyncio.to_thread(backup_stop_exit_candidates, factory, account_id=account_id)
-                    for run_id in run_ids:
-                        await asyncio.to_thread(cancel_backup_stops, run_id, kite, session_factory=factory)
-                except Exception:
-                    logger.exception("Could not sweep option backup stops for account close")
+        blocked_symbols = set()
+        inventory_unknown = False
+        try:
+            factory = self.store.session_factory
+            runs = DurableOptionRunStore(session_factory=factory)
+            run_ids = await asyncio.to_thread(backup_stop_exit_candidates, factory, account_id=account_id)
+            for run_id in run_ids:
+                if stale or not await asyncio.to_thread(cancel_backup_stops, run_id, kite, session_factory=factory):
+                    run = await asyncio.to_thread(runs.get_run, run_id)
+                    blocked_symbols.update(leg["tradingsymbol"] for leg in run.legs)
+                    blocked_symbols.update(stop["tradingsymbol"] for stop in run.metadata["backup_stops"].values())
+        except Exception:
+            logger.warning("Could not sweep option backup stops for account close")
+            inventory_unknown = True
+        if not stale:
             await self._stop_gtts(op, kite)
         lock_gate = asyncio.Lock()
 
@@ -589,6 +595,9 @@ class AccountCloseService:
                         held = "UNKNOWN_HEDGE" if phase == 3 and missing else ""
                         if phase > 1 and row["underlying"] in failed_shorts:
                             held = "HEDGE_PROTECTS_OPEN_SHORT"
+                        if row["tradingsymbol"] in blocked_symbols or (
+                                inventory_unknown and row["exchange"] in {"NFO", "BFO"}):
+                            held = "OPTION_BACKUP_STOP_UNRESOLVED"
                         tasks[asyncio.create_task(run(row, held, gate))] = row
                     settling.update(tasks)
                     done, pending = await asyncio.wait(tasks, timeout=max(0, (deadline - self.clock()).total_seconds()))
@@ -659,11 +668,14 @@ class AccountCloseService:
             op["progress"].get(_key(row), {}).get("needs_settlement") for row in rows
         )
         gtt_failed = bool(op["progress"].get("gtt_failed"))
-        complete = not remaining and not working and not unsettled and not pending and not gtt_failed
+        backup_blocked = bool(blocked_symbols) or inventory_unknown
+        complete = not backup_blocked and not remaining and not working and not unsettled and not pending and not gtt_failed
         state = "complete" if complete else "working" if own_unsettled or pending else "blocked"
         code = {"complete": "", "working": "COORDINATE_WORKING",
                 "blocked": "OPERATION_STALE" if stale else "GTT_CANCEL_FAILED" if gtt_failed and not (
                     remaining or working) else "POSITION_REMAINS"}[state]
+        if backup_blocked:
+            code = "OPTION_BACKUP_STOP_UNRESOLVED"
         await self._save(op, {"code": code, "awaiting_settlement": state == "working"}, state=state)
         return self._response({**op, "state": state})
 
@@ -757,7 +769,7 @@ class AccountCloseService:
                 child = await asyncio.to_thread(self.store.child, step["authority_id"])
                 if child and (child["state"] in _CHILD_PENDING or not child["accounting_complete"]):
                     await verify_lock()
-                    await self.executor.resume(child["op_id"], settle_only=stale or timed_out or needs_settlement)
+                    await self.executor.resume(child["op_id"], settle_only=bool(held) or stale or timed_out or needs_settlement)
                     child = await asyncio.to_thread(self.store.child, step["authority_id"])
                 if child and (child["state"] in _CHILD_PENDING or not child["accounting_complete"]):
                     if needs_settlement:

@@ -296,29 +296,13 @@ def platform_account_scope(
 def account_risk_view(
     session_factory: Optional[Callable[[], Any]] = None,
 ) -> Dict[str, Any]:
-    """The account-wide day-loss cap and the broker day P&L it is tested against.
+    """Report broker P&L independently of whether the account policy acts on it."""
+    from backend.strategies.daily_loss import account_day_pnl_inr, account_loss_policy
 
-    No cap configured is an inert, honest ``cap_inr=None``. A cap that IS set
-    with an unreadable (or unnamed) account fails closed - ``cap_reached=True`` -
-    exactly as admission refuses an exposure-increasing plan in that state.
-    """
-    from backend.strategies.daily_loss import (
-        account_daily_loss_cap_inr,
-        account_day_pnl_inr,
-    )
-
-    cap = account_daily_loss_cap_inr(session_factory=session_factory)
-    if cap is None:
-        return {"day_pnl_inr": None, "cap_inr": None, "cap_reached": False}
+    policy = account_loss_policy(session_factory)
     account = platform_account_scope(session_factory)
-    if not account:
-        return {"day_pnl_inr": None, "cap_inr": cap, "cap_reached": True}
-    day_pnl = account_day_pnl_inr(account_id=account, session_factory=session_factory)
-    return {
-        "day_pnl_inr": day_pnl,
-        "cap_inr": cap,
-        "cap_reached": day_pnl is None or day_pnl <= -float(cap),
-    }
+    pnl = account_day_pnl_inr(account_id=account, session_factory=session_factory) if account else None
+    return policy.risk_view(pnl)
 
 
 async def redis_market_status() -> Optional[Mapping[str, Any]]:

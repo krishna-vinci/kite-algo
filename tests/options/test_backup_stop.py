@@ -34,6 +34,15 @@ class FakeAlertKite:
         self.fail_delete = False
         self.lose_create_reply = False
 
+    def positions(self):
+        return {"net": []}
+
+    def orders(self):
+        return []
+
+    def trades(self):
+        return []
+
     def _request(self, route, method, *, params=None, url_args=None):
         self.events.append((method, self._routes[route], params or url_args))
         if route == "backup_stop.alerts":
@@ -97,7 +106,7 @@ def _run(store, *, run_id="opt_run_backup", environment="live", quantity=75):
     created = store.create_run(OptionRunCreateRequest(
         strategy_run_id=run_id, strategy_name="spread", product="NRML",
         legs=[{**leg, "exchange": "NFO", "product": "NRML", "quantity": 75, "lot_size": 25} for leg in legs],
-        metadata={"execution_environment": environment, "account_id": "kite:fake",
+        metadata={"execution_environment": environment, "account_id": "kite:fake", "strategy_id": "one",
                   "backup_stops": {"short": {"uuid": "caller-supplied"}}},
     ))
     created.status = "entering"
@@ -110,6 +119,7 @@ def _run(store, *, run_id="opt_run_backup", environment="live", quantity=75):
 
 @pytest.fixture
 def kite(monkeypatch):
+    monkeypatch.setattr(backup_stop, "alert_owner_nowait", Mock())
     broker = FakeAlertKite()
     monkeypatch.setattr(backup_stop, "_kite_for_account", lambda _account: broker)
     return broker
@@ -127,113 +137,159 @@ def test_flag_off_has_no_alert_calls_on_entry_exit_or_sweep(monkeypatch, factory
     assert backup_stop.cancel_backup_stops(run.strategy_run_id, kite, session_factory=factory)
     assert "backup_stops" not in store.get_run(run.strategy_run_id).metadata
 
-    with factory.begin() as db:
-        db.execute(text("UPDATE public.option_run_states SET status = 'exited', metadata = :metadata"), {
-            "metadata": json.dumps({**run.metadata, "backup_stops": {"short": {"uuid": "leftover"}}}),
-        })
-    runtime = WorkerProtectionRuntime(
+    asyncio.run(_runtime(factory).evaluate_once())
+    assert kite.events == []
+
+
+def _runtime(factory):
+    return WorkerProtectionRuntime(
         repo=SimpleNamespace(session_factory=factory, list_protection_enabled_runs=AsyncMock(return_value=[])),
         pnl_loader=AsyncMock(), exit_submitter=AsyncMock(),
     )
-    asyncio.run(runtime.evaluate_once())
-    assert kite.events == []
 
 
-def test_live_filled_short_arms_once_and_stale_lifecycle_writes_preserve_it(monkeypatch, factory, kite):
-    monkeypatch.setenv("OPTION_BACKUP_STOP_ENABLED", "true")
-    monkeypatch.delenv("OPTION_BACKUP_STOP_MULTIPLE", raising=False)
+def _legacy(factory, kite, **fields):
     store = DurableOptionRunStore(session_factory=factory)
-    paper = _run(store, run_id="paper", environment="paper")
-    assert _enter(factory, store, paper) == "entered"
-    run = _run(store, quantity=25)
-    assert _enter(factory, store, run) == "entering"
-    assert kite.events == []
-
-    run.trades[1]["price"] = 100.95
-    run.trades.append({"leg_id": "short", "transaction_type": "SELL", "quantity": 50, "price": 101.06})
-    store.save_run(run)
+    run = _run(store)
     assert _enter(factory, store, run) == "entered"
-    assert _enter(factory, store, run) == "entering"  # CAS loser
-    entered = store.get_run(run.strategy_run_id)
-    backup_stop.place_backup_stops(entered, kite, session_factory=factory)
-    run.status = "exiting"
-    assert store.save_run_if_status(run, allowed_from=("entered",))
-    assert store.get_run(run.strategy_run_id).metadata["backup_stops"] == entered.metadata["backup_stops"]
-    stop, = entered.metadata["backup_stops"].values()
-    assert (stop["uuid"], stop["tradingsymbol"], stop["quantity"], stop["trigger"]) == (
-        "alert-1", SHORT, 75, 303.05,
-    )
-    assert stop["created_at"]
-    form, = [params for method, _, params in kite.events if method == "POST"]
-    assert form["lhs_tradingsymbol"] == SHORT
-    assert form["lhs_exchange"] == "NFO"
-    assert form["lhs_attribute"] == "LastTradedPrice"
-    assert form["operator"] == ">="
-    assert form["rhs_constant"] == 303.05
-    item, = json.loads(form["basket"])["items"]
-    assert item["tradingsymbol"] == SHORT
-    assert item["params"] == {
-        "transaction_type": "BUY", "product": "NRML", "order_type": "MARKET",
-        "validity": "DAY", "quantity": 75, "price": 0, "market_protection": -1, "variety": "regular",
-    }
+    kite.alerts["a"] = {"name": "legacy", "uuid": "a", "status": "enabled"}
+    stop = {"uuid": "a", "name": "legacy", "tradingsymbol": SHORT, "quantity": 75, **fields}
+    with factory.begin() as db:
+        db.execute(text("""UPDATE public.option_run_states
+            SET metadata = json_set(metadata, '$.backup_stops', json(:stops))"""),
+            {"stops": json.dumps({"short": stop})})
+    return store, run.strategy_run_id
+
+
+def test_only_exact_directional_index_stop_previews_an_unarmed_short_basket(monkeypatch, factory, kite):
+    monkeypatch.setenv("OPTION_BACKUP_STOP_ENABLED", "true")
+    store = DurableOptionRunStore(session_factory=factory)
+    run = _run(store)
+    assert _enter(factory, store, run) == "entered"
+    run = store.get_run(run.strategy_run_id)
+    rule = {"metric": "index_ltp", "operator": "gte", "threshold": 25100, "role": "hard_stop"}
+    run.protection = {"underlying": "NIFTY", "structure_digest": "digest", "rules": [rule]}
+    for leg in run.legs:
+        leg["option_type"] = "CE"
+    assert backup_stop.index_backup_intent(run) is None
+    run.legs = run.legs[:1]
+    run.trades = [trade for trade in run.trades if trade["leg_id"] == "short"]
+    assert backup_stop.index_backup_intent(run) is None  # original completed structure still has two legs
+    run.completed_legs = ["short"]
+    preview = backup_stop.index_backup_intent(run)
+    assert (preview["lhs_tradingsymbol"], preview["operator"], preview["rhs_constant"]) == ("NIFTY 50", ">=", 25100)
+    item, = preview["basket"]["items"]
+    assert item["params"] == {"transaction_type": "BUY", "product": "NRML", "order_type": "MARKET",
+                              "validity": "DAY", "quantity": 75, "price": 0,
+                              "market_protection": -1, "variety": "regular"}
+    store.save_run(run)
+    backup_stop.place_backup_stops(run, kite, session_factory=factory)
+    assert not kite.events and not store.get_run(run.strategy_run_id).metadata.get("backup_stops")
+    backup_stop.alert_owner_nowait.assert_called_once()
+    rule["metric"] = "strategy_mtm"
+    assert backup_stop.index_backup_intent(run) is None
+    rule["metric"] = "index_ltp"
+    run.trades[0]["quantity"] = 25
+    assert backup_stop.index_backup_intent(run) is None
 
 
 @pytest.mark.asyncio
-async def test_failed_cancel_retries_in_sweep_and_records_trigger(monkeypatch, factory, kite):
-    monkeypatch.setenv("OPTION_BACKUP_STOP_ENABLED", "true")
-    alert = Mock()
-    monkeypatch.setattr(backup_stop, "alert_owner_nowait", alert)
-    store = DurableOptionRunStore(session_factory=factory)
-    run = _run(store)
-    assert _enter(factory, store, run) == "entered"
-    run_id = run.strategy_run_id
-    kite.history["alert-1"] = [{"triggered_at": "now"}]
-    kite.alerts["alert-1"]["status"] = "disabled"
+async def test_disabled_legacy_disarm_retries_and_preserves_retirement(monkeypatch, factory, kite):
+    monkeypatch.delenv("OPTION_BACKUP_STOP_ENABLED", raising=False)
+    store, run_id = _legacy(factory, kite, uuid=None)
+    stale = store.get_run(run_id)
+    await _runtime(factory).evaluate_once()
+    assert kite.alerts and store.get_run(run_id).metadata["backup_stops"]["short"]["uuid"] == "a"
     kite.fail_delete = True
     assert not backup_stop.cancel_backup_stops(run_id, kite, session_factory=factory)
-    stop = store.get_run(run_id).metadata["backup_stops"]["short"]
-    assert stop["triggered"] is True and not stop.get("cancelled")
-    assert [(call.kwargs["key"], SHORT in call.kwargs["message"]) for call in alert.call_args_list] == [
-        (f"option-backup-stop:triggered:{run_id}", True),
-        (f"option-backup-stop:cancel:{run_id}", False),
-    ]
-
-    with factory.begin() as db:
-        db.execute(text("""
-            UPDATE public.option_run_states
-            SET status = 'exited', metadata = json_remove(metadata, '$.backup_stop_exit_started')
-        """))
-    runtime = WorkerProtectionRuntime(
-        repo=SimpleNamespace(session_factory=factory, list_protection_enabled_runs=AsyncMock(return_value=[])),
-        pnl_loader=AsyncMock(), exit_submitter=AsyncMock(),
-    )
     kite.fail_delete = False
-    await runtime.evaluate_once()
-    stop = store.get_run(run_id).metadata["backup_stops"]["short"]
-    assert stop["cancelled"] and stop["triggered"]
-    assert kite.events[-2:] == [
-        ("DELETE", "/alerts", {"uuid": "alert-1"}), ("GET", "/alerts/{uuid}", {"uuid": "alert-1"}),
-    ]
+    await _runtime(factory).evaluate_once()
+    store.save_run(stale)
+    assert store.get_run(run_id).metadata["backup_stops"]["short"]["verified_retired_at"]
+    assert not kite.alerts and not backup_stop.backup_stop_exit_candidates(factory)
     kite.events.clear()
-    await runtime.evaluate_once()
-    assert kite.events == []
-    runtime.exit_submitter.assert_not_called()
+    await _runtime(factory).evaluate_once()
+    assert not kite.events
 
 
-def test_ambiguous_create_keeps_entry_and_cancels_by_durable_name(monkeypatch, factory, kite):
-    monkeypatch.setenv("OPTION_BACKUP_STOP_ENABLED", "true")
-    alert = Mock()
-    monkeypatch.setattr(backup_stop, "alert_owner_nowait", alert)
-    kite.lose_create_reply = True
+@pytest.mark.asyncio
+async def test_independent_trigger_scan_never_infers_a_fill_from_flatness(factory, kite):
+    store, run_id = _legacy(factory, kite, cancelled=True)
+    kite.history["a"] = [{"triggered_at": "fake"}]
+    kite.orders = Mock(return_value=[])
+    assert (await _runtime(factory).evaluate_once())["errors"] == 1
+    run = store.get_run(run_id)
+    assert run.metadata["backup_stop_exit_started"] and run.metadata["backup_stops"]["short"]["triggered"]
+    assert SHORT in backup_stop.alert_owner_nowait.call_args.kwargs["message"]
+    assert not backup_stop.cancel_backup_stops(run_id, kite, session_factory=factory)
+    assert kite.orders.call_count == 2
+    assert backup_stop.backup_stop_exit_candidates(factory) == [run_id]
+
+
+@pytest.mark.parametrize("fault", ["missing", "history", "ambiguous", "resting", "fill", "positions", "race"])
+def test_uncertain_legacy_evidence_blocks_new_buy(factory, kite, fault):
+    store, run_id = _legacy(factory, kite, uuid=None if fault == "ambiguous" else "a")
+    if fault == "missing":
+        kite.alerts.clear()
+    elif fault == "history":
+        kite.history["a"] = None
+    elif fault == "ambiguous":
+        kite.alerts["b"] = {**kite.alerts["a"], "uuid": "b"}
+    elif fault == "positions":
+        kite.positions = lambda: {}
+    elif fault == "race":
+        kite.history = Mock()
+        kite.history.get.side_effect = [[], [{"triggered_at": "during delete"}]]
+    else:
+        activity = [{"tradingsymbol": SHORT, "transaction_type": "BUY", "order_type": "LIMIT", "status": "OPEN"}]
+        setattr(kite, "orders" if fault == "resting" else "trades", lambda: activity)
+    assert not backup_stop.cancel_backup_stops(run_id, kite, session_factory=factory)
+    assert backup_stop.backup_pending(store.get_run(run_id))
+    assert backup_stop.backup_stop_exit_candidates(factory, account_id="kite:fake") == [run_id]
+    if fault in {"resting", "fill"}:
+        kite.orders = kite.trades = lambda: []
+        assert not backup_stop.cancel_backup_stops(run_id, kite, session_factory=factory)
+        assert store.get_run(run_id).metadata["backup_stops"]["short"]["ambiguous_activity_at"]
+
+
+def test_unavailable_snapshot_after_verified_deletion_retries_without_another_delete(factory, kite):
+    store, run_id = _legacy(factory, kite)
+    kite.positions = Mock(side_effect=[OSError("timeout"), {"net": []}])
+    assert not backup_stop.cancel_backup_stops(run_id, kite, session_factory=factory)
+    with factory() as db:
+        assert backup_stop.backup_increase_blocker(db, strategy_id="one", account_id="kite:fake")["option_run_id"] == run_id
+        assert not backup_stop.backup_increase_blocker(db, strategy_id="other", account_id="kite:fake")
+    assert backup_stop.cancel_backup_stops(run_id, kite, session_factory=factory)
+    assert not backup_stop.backup_pending(store.get_run(run_id))
+    with factory() as db:
+        assert not backup_stop.backup_increase_blocker(db, strategy_id="one", account_id="kite:fake")
+    assert sum(method == "DELETE" for method, _, _ in kite.events) == 1
+
+
+def test_index_preview_refuses_mixed_direction_and_never_splits_a_large_basket(factory):
     store = DurableOptionRunStore(session_factory=factory)
     run = _run(store)
-    assert _enter(factory, store, run) == "entered"
-    assert alert.call_args.kwargs["key"] == f"option-backup-stop:create:{run.strategy_run_id}"
-    entered = store.get_run(run.strategy_run_id)
-    assert "uuid" not in entered.metadata["backup_stops"]["short"]
-    assert backup_stop.cancel_backup_stops(run.strategy_run_id, kite, session_factory=factory)
-    assert not kite.alerts
-    assert store.get_run(run.strategy_run_id).metadata["backup_stops"]["short"]["uuid"] == "alert-1"
-    kite.events.clear()
-    backup_stop.place_backup_stops(entered, kite, session_factory=factory)
-    assert not kite.events
+    run.status = "entered"
+    run.protection = {"underlying": "NIFTY", "structure_digest": "digest", "rules": [
+        {"metric": "index_ltp", "operator": "lte", "threshold": 25100, "role": "hard_stop"}]}
+    run.legs, run.trades, run.completed_legs = [], [], []
+
+    def add(index, side, kind):
+        leg_id = str(index)
+        run.legs.append(dict(leg_id=leg_id, instrument_token=index, quantity=75, lot_size=25,
+                             transaction_type=side, tradingsymbol=f"NIFTY30OCT{25000 + 50 * index}{kind}",
+                             option_type=kind, exchange="NFO", product="NRML"))
+        run.trades.append(dict(leg_id=leg_id, transaction_type=side, quantity=75))
+        run.completed_legs.append(leg_id)
+
+    add(1, "BUY", "CE")
+    add(2, "SELL", "PE")
+    add(3, "SELL", "PE")
+    preview = backup_stop.index_backup_intent(run)
+    assert preview["operator"] == "<=" and len(preview["basket"]["items"]) == 2
+    add(4, "SELL", "CE")
+    assert not backup_stop.index_backup_intent(run)
+    run.legs[-1].update(option_type="PE", tradingsymbol="NIFTY30OCT24900PE")
+    for index in range(5, 23):
+        add(index, "SELL", "PE")
+    assert not backup_stop.index_backup_intent(run)

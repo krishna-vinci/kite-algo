@@ -15,7 +15,7 @@ from backend.api.services.protection import evaluate_backend_protection, validat
 from backend.broker_api.core.redis_events import publish_event
 from backend.broker_api.orders.autoslice import autoslice_order
 from backend.options.protection.backup_stop import (
-    backup_stop_enabled, backup_stop_exit_candidates, cancel_backup_stops,
+    backup_stop_exit_candidates, cancel_backup_stops,
 )
 from backend.options.protection.expiry_policy import one_off_expiry_due
 from backend.options.protection.live_metrics import (
@@ -152,18 +152,28 @@ class WorkerProtectionRuntime:
         self._last_metric_persist: Dict[str, datetime] = {}
 
     async def evaluate_once(self) -> Dict[str, int]:
-        result = await self.evaluate_runs(None)
-        if backup_stop_enabled():
-            from backend.app.database import SessionLocal
-
-            factory = getattr(self.repo, "session_factory", None) or SessionLocal
-            try:
-                run_ids = await asyncio.to_thread(backup_stop_exit_candidates, factory)
-                for run_id in run_ids:
-                    await asyncio.to_thread(cancel_backup_stops, run_id, session_factory=factory)
-            except Exception:
-                logging.exception("Could not sweep option backup stops")
+        try:
+            result = await self.evaluate_runs(None)
+        except Exception:
+            await self._sweep_backups()
+            raise
+        result["errors"] += await self._sweep_backups()
         return result
+
+    async def _sweep_backups(self) -> int:
+        factory = getattr(self.repo, "session_factory", None)
+        if factory is None:
+            return 0
+        failures = 0
+        try:
+            run_ids = await asyncio.to_thread(backup_stop_exit_candidates, factory)
+            for run_id in run_ids:
+                if not await asyncio.to_thread(cancel_backup_stops, run_id, session_factory=factory, monitor_only=True):
+                    failures += 1
+        except Exception:
+            logging.warning("Could not sweep option backup stops")
+            failures += 1
+        return failures
 
     async def pending_runs(self) -> list[Dict[str, Any]]:
         """Return the deduplicated runs currently eligible for protection."""
@@ -1941,7 +1951,7 @@ async def submit_worker_protection_structure_exit(
         return await read_positions(kite)
 
     async def cancel_backup(option_run_id):
-        await asyncio.to_thread(cancel_backup_stops, option_run_id, session_factory=session_factory)
+        return await asyncio.to_thread(cancel_backup_stops, option_run_id, session_factory=session_factory)
 
     def notify_broker_cap(option_run_id):
         alert_owner_nowait(
@@ -2057,6 +2067,6 @@ async def submit_worker_protection_structure_exit(
         place_orders=place_orders,
         load_broker_positions=load_broker_positions,
         notify_broker_cap=notify_broker_cap,
-        before_exit=cancel_backup if backup_stop_enabled() else None,
+        before_exit=cancel_backup,
     )
     return await staged.submit(worker_run=run, trigger=state, retry_backoff_s=PROTECTION_STAGE_RETRY_BACKOFF_S)

@@ -250,3 +250,27 @@ async def test_writer_refusal_releases_claim_and_marks_intent_not_sent(monkeypat
     redis.set.assert_awaited_once()
     redis.eval.assert_awaited_once()
     assert redis.eval.await_args.args[-2:] == redis.set.await_args.args
+
+
+@pytest.mark.asyncio
+async def test_market_protection_zero_is_never_sent_and_conversions_keep_a_band(monkeypatch, started_kite_writer):
+    from unittest.mock import Mock
+
+    from backend.broker_api.orders.models import ModifyOrderRequest
+    from backend.broker_api.orders.service import OrdersService, default_market_protection
+
+    monkeypatch.setenv("KITE_DEFAULT_MARKET_PROTECTION", "0")
+    assert default_market_protection() == -1
+    with pytest.raises(ValueError, match="Market protection"):
+        _order("MARKET", market_protection=0)
+    with pytest.raises(ValueError, match="Market protection"):
+        ModifyOrderRequest(order_type="SL-M", trigger_price=20, market_protection=0)
+    with pytest.raises(ValueError, match="Market protection"):
+        ModifyOrderRequest(order_type="LIMIT", price=20, market_protection=2)
+    service = OrdersService()
+    put = Mock(return_value={"data": {"order_id": "fake"}})
+    monkeypatch.setattr(service, "_raw_request", put)
+    for change in ({"order_type": "MARKET"}, {"order_type": "SL-M", "trigger_price": 20, "market_protection": 3},
+                   {"order_type": "LIMIT", "price": 19}):
+        await service.modify_order(_recording_kite([]), "regular", "fake", ModifyOrderRequest(**change), "corr")
+    assert [row.kwargs["json"].get("market_protection") for row in put.call_args_list] == [-1, 3, None]

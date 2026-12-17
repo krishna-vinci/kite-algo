@@ -697,6 +697,15 @@ class AuthorizationModeResponse(BaseModel):
     changed: bool
 
 
+class SharedOptionsFundingRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False, strict=True)
+
+    policy_version: int = Field(ge=1, le=1)
+    trading_budget_inr: float = Field(gt=0)
+    investing_reserve_inr: float = Field(ge=0)
+    cash_buffer_inr: float = Field(ge=0)
+
+
 class ExecutionGrantRequest(BaseModel):
     """An owner's standing authorisation request.
 
@@ -710,6 +719,8 @@ class ExecutionGrantRequest(BaseModel):
     idempotency_key: str = Field(min_length=8, max_length=160)
     version_id: str = Field(min_length=1, max_length=128)
     execution_environment: Literal["paper", "dry_run", "live"]
+    shared_options_funding: Optional[SharedOptionsFundingRequest] = None
+    setup_loss_stop: bool = Field(default=False, strict=True)
     expires_at: Optional[datetime] = None
 
 
@@ -772,6 +783,7 @@ class AuthorizationStatusResponse(BaseModel):
     policy_hash: str
     policy_concrete: bool
     grant_usable: bool
+    setup_loss_stop_supported: bool = False
     blocking_reasons: List[str] = Field(default_factory=list)
     evaluated_at: Optional[datetime] = None
 

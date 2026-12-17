@@ -106,7 +106,10 @@ class AdmissionTestCase(unittest.TestCase):
             StrategyProjectionState,
         )
         from backend.strategies.models import (
+            HostedExecutionAudit,
             HostedExecutionGrant,
+            SetupLossBreach,
+            StrategyIdeaLaunch,
             HostedExecutionRequest,
             HostedExecutionRequestHoldEvent,
             HostedStrategy,
@@ -122,7 +125,10 @@ class AdmissionTestCase(unittest.TestCase):
                 StrategyPlan.__table__,
                 StrategyPlanOptionRun.__table__,
                 StrategyAdmissionPolicy.__table__,
+                HostedExecutionAudit.__table__,
                 HostedExecutionGrant.__table__,
+                SetupLossBreach.__table__,
+                StrategyIdeaLaunch.__table__,
                 HostedExecutionRequest.__table__,
                 HostedExecutionRequestHoldEvent.__table__,
                 OrderRequestStep.__table__,
@@ -1700,33 +1706,28 @@ class StrategyRiskPolicyTests(AdmissionTestCase):
             "OPTION_NAKED_REQUIRES_STOP",
         )
 
-    def test_a_permitted_naked_target_with_a_required_stop_is_admitted(self):
+    def test_uncovered_target_requires_both_version_permission_and_frozen_intent(self):
         self.policy(allocation_inr=1000000.0)
-        self.declare_risk_policy(
-            {
-                "allowed_structure_families": ["short_single"],
-                "protection": {"stop_required": True},
-            }
-        )
-        verdict = self._admitted(
-            self._option_plan(
-                self._short_call(),
-                protection_policy=self._index_exit_rule(),
-            )
-        )
-        # Unbounded: there is no numeric bound to check.
+        self.declare_risk_policy({
+            "allowed_structure_families": ["short_single"],
+            "naked_permitted": True,
+            "protection": {"stop_required": True},
+        })
+        for intent in (None, "true"):
+            self._refused(self._option_plan(
+                self._short_call(), protection_policy={**self._index_exit_rule(), "naked": intent},
+            ), "OPTION_NAKED_NOT_PERMITTED")
+        verdict = self._admitted(self._option_plan(
+            self._short_call(), protection_policy={**self._index_exit_rule(), "naked": True},
+        ))
         self.assertIsNone(verdict.detail["worst_case_loss_inr"])
 
-    def test_option_short_straddle_with_index_stop_is_admitted_without_naked_flag(self):
+    def test_option_short_straddle_stop_is_not_permission_to_go_uncovered(self):
         self.policy(allocation_inr=1000000.0)
         self.declare_risk_policy({"allowed_structure_families": ["straddle"]})
-        verdict = self._admitted(
-            self._option_plan(
-                self._short_straddle(), protection_policy=self._index_exit_rule()
-            )
-        )
-        self.assertEqual(verdict.detail["structure_family"], "straddle")
-        self.assertIsNone(verdict.detail["naked_permitted"])
+        self._refused(self._option_plan(
+            self._short_straddle(), protection_policy={**self._index_exit_rule(), "naked": True},
+        ), "OPTION_NAKED_NOT_PERMITTED")
 
     def test_option_short_straddle_without_exit_rule_requires_stop(self):
         self.policy(allocation_inr=1000000.0)
@@ -1961,6 +1962,50 @@ class StrategyRiskPolicyTests(AdmissionTestCase):
         )
         self.assertNotIn("risk_policy_applies", verdict.detail)
 
+    def test_dispatch_rechecks_the_second_leg_against_another_setups_partial_position(self):
+        self.policy(allocation_inr=1000000.0)
+        self.declare_risk_policy({"allowed_structure_families": ["vertical_spread"]})
+        plan = self._option_plan(self._vertical())
+        self._admitted(plan)
+        self.book_option_leg("opt-long-26000CE", -25)
+        with self.factory() as session:
+            session.execute(text("INSERT INTO strategies (id, owner_id, name, account_scope, status) "
+                                 "VALUES ('stg-B', 'app:o', 'B', 'kite:A', 'active')"))
+            session.execute(text("UPDATE strategy_position_projection SET strategy_id='stg-B', "
+                                 "tradingsymbol='NIFTY26OCT26000CE'"))
+            session.commit()
+        refused = self._refused(plan, "OPTION_DIRECTION_CONFLICT", exclude_plan_id="plan-1")
+        self.assertEqual(refused.detail["conflicting_strategy_id"], "stg-B")
+        self.assertEqual(refused.detail["tradingsymbol"], "NIFTY26OCT26000CE")
+        self.assertEqual(refused.detail["source"], "position")
+
+        # The writer rechecks the entire basket before even its first leg.
+        import asyncio
+        from types import SimpleNamespace
+        from backend.strategies.live_adapter import LivePlanAdapter, OrderNotSent
+
+        adapter = SimpleNamespace(session_factory=self.factory)
+        spec = SimpleNamespace(product="NRML", lane="option_structure", increases_exposure=True)
+        with self.assertRaises(OrderNotSent) as blocked:
+            asyncio.run(LivePlanAdapter._send_preflight(
+                adapter, None, plan, self._vertical()[0], spec, 75, "SELL", {}, None
+            ))
+        self.assertEqual(blocked.exception.detail["code"], "OPTION_DIRECTION_CONFLICT")
+        self.assertEqual(blocked.exception.detail["tradingsymbol"], "NIFTY26OCT26000CE")
+
+    def test_hedge_removal_while_the_short_remains_requires_renewed_authority(self):
+        self.policy(allocation_inr=1000000.0)
+        self.book_option_leg("opt-short-25000CE", -75)
+        self.book_option_leg("opt-long-26000CE", 75)
+        self.publish_state()
+        self.declare_risk_policy({"allowed_structure_families": ["short_single"]})
+        for naked in (False, True):
+            plan = self._option_plan(
+                [self._vertical()[0]], phase="adjust", option_run_id="run-opt", generation=1,
+                protection_policy={**self._index_exit_rule(), "naked": naked},
+            )
+            self._refused(plan, "OPTION_NAKED_NOT_PERMITTED")
+
     def test_a_risk_reducing_adjust_is_never_blocked_by_the_risk_policy(self):
         self.policy(allocation_inr=1000000.0)
         self.book_option_leg("opt-short-25000CE", -150)
@@ -1978,6 +2023,47 @@ class StrategyRiskPolicyTests(AdmissionTestCase):
         )
         self.assertTrue(verdict.admitted, verdict.detail)
         self.assertNotIn("risk_policy_applies", verdict.detail)
+
+    def test_shared_grant_respects_investing_cash_and_existing_loss_constraints(self):
+        from backend.strategies.execution_authorization import ExecutionAuthorizationService
+
+        self.declare_risk_policy({"allowed_structure_families": ["vertical_spread"]})
+        plan = self._option_plan(self._vertical())
+        authorization = ExecutionAuthorizationService(self.factory)
+        authorization.set_mode("app:o", "stg-A", "autonomous", actor="app:o")
+        pool = {"policy_version": 1, "trading_budget_inr": 90000,
+                "investing_reserve_inr": 20000, "cash_buffer_inr": 5000}
+        authorization.issue_grant(
+            "app:o", "stg-A", actor="app:o", idempotency_key="shared-budget", version_id="ver-stg-A",
+            execution_environment="paper", shared_options_funding=pool, now=NOW,
+        )
+
+        def evaluate(target, cash):
+            return self.service.evaluate(target, now=NOW, execution_environment="paper",
+                                         paper_funds={"available_funds": cash})
+
+        accepted = evaluate(plan, 98500)
+        self.assertTrue(accepted.admitted, accepted.detail)
+        self.assertEqual(accepted.detail["shared_options_funding"]["available_inr"], 73500)
+        self.assertEqual(accepted.detail["plan_requirement_inr"], 73500)
+        self.assertIsNone(accepted.detail["effective_max_loss_inr"])
+        self.assertEqual(evaluate(plan, 98499).refusal_reason, "SHARED_TRADING_BUDGET_EXCEEDED")
+        self.assertEqual(evaluate(plan, None).refusal_reason, "SHARED_TRADING_FUNDS_UNAVAILABLE")
+        limited = self._option_plan(self._vertical(), frozen_max_loss=5000)
+        self.assertEqual(evaluate(limited, 100000).refusal_reason, "OPTION_MAX_LOSS_EXCEEDED")
+        self.assertEqual(evaluate(self.plan(), 100000).refusal_reason, "SHARED_OPTIONS_POLICY_MISMATCH")
+        self._refused(plan, "ADMISSION_POLICY_MISSING")  # a paper grant grants no live access
+
+    def test_option_basket_margin_is_reserved_even_without_a_strategy_margin_limit(self):
+        self.policy(allocation_inr=1000000.0)
+        self.declare_risk_policy({"allowed_structure_families": ["vertical_spread"]})
+        plan = self._option_plan(self._vertical())
+        for usable, reason in [(30000, "MARGIN_UNAVAILABLE"), (35000, None)]:
+            verdict = self.service.evaluate(
+                plan, now=NOW, margin_evidence=self.margin(usable=usable, required_margin_inr=35000),
+            )
+            self.assertEqual(verdict.refusal_reason, reason)
+            self.assertEqual(verdict.detail["plan_requirement_inr"], 35000)
 
     def test_live_option_margin_limit_uses_required_margin_and_bites(self):
         self.policy(allocation_inr=1000000.0)
@@ -2190,13 +2276,13 @@ class LiveOptionMarginReaderTests(unittest.TestCase):
             resolved["old_legs"] = old_legs
         return {"plan_kind": "option_structure", "resolved_plan": resolved}
 
-    def test_entry_reads_final_basket_and_account_funds(self):
+    def test_entry_keeps_the_larger_initial_basket_requirement(self):
         from backend.strategies import plan_pipeline
 
         with mock.patch.object(
             plan_pipeline, "_live_kite_for_account", lambda *a, **k: object()
         ), mock.patch.object(
-            plan_pipeline, "_basket_required_inr", lambda *a, **k: 23456.0
+            plan_pipeline, "_basket_required_inr", lambda *a, **k: (34567.0, 23456.0)
         ), mock.patch.object(
             plan_pipeline, "_option_available_funds", lambda _kite: 123456.0
         ):
@@ -2205,8 +2291,8 @@ class LiveOptionMarginReaderTests(unittest.TestCase):
             )
 
         self.assertEqual(evidence["usable"], 123456.0)
-        self.assertEqual(evidence["required_margin_inr"], 23456.0)
-        self.assertEqual(evidence["margin_basis"], "basket_final")
+        self.assertEqual(evidence["required_margin_inr"], 34567.0)
+        self.assertEqual(evidence["margin_basis"], "basket_initial")
         self.assertEqual(evidence["breakdown"]["final_required_inr"], 23456.0)
 
     def test_roll_carrys_the_maximum_overlap_basket(self):
@@ -2217,7 +2303,7 @@ class LiveOptionMarginReaderTests(unittest.TestCase):
         ), mock.patch.object(
             plan_pipeline,
             "_basket_required_inr",
-            side_effect=[23456.0, 34567.0],
+            side_effect=[(24567.0, 23456.0), (34567.0, 31234.0)],
         ), mock.patch.object(
             plan_pipeline, "_option_available_funds", lambda _kite: 40000.0
         ):
@@ -2238,7 +2324,7 @@ class LiveOptionMarginReaderTests(unittest.TestCase):
         ), mock.patch.object(
             plan_pipeline,
             "_basket_required_inr",
-            side_effect=[23456.0, None],
+            side_effect=[(24567.0, 23456.0), None],
         ):
             with self.assertRaises(plan_pipeline.OptionMarginEvidenceRefusal) as ctx:
                 plan_pipeline.option_live_margin_evidence(
@@ -2387,6 +2473,16 @@ class DailyLossBudgetTests(AdmissionTestCase):
         )
         self.assertEqual(verdict.refusal_reason, "ACCOUNT_DAILY_LOSS_CAP_REACHED")
         self.assertEqual(verdict.detail["evidence"], "unavailable")
+
+    def test_unknown_account_settings_refuse_only_live_increases(self):
+        self.policy(allocation_inr=1000.0)
+        kwargs = dict(now=NOW, margin_evidence=self.margin(), account_loss_settings_unavailable=True)
+        verdict = self.service.evaluate(self.plan(), **kwargs)
+        self.assertEqual(verdict.refusal_reason, "ACCOUNT_LOSS_SETTINGS_UNAVAILABLE")
+        self.book(20)
+        self.publish_state()
+        reduction = self.service.evaluate(self.plan(), **kwargs)
+        self.assertTrue(reduction.admitted, reduction.detail)
 
     def test_the_account_cap_never_blocks_a_reduction(self):
         self.policy(allocation_inr=1000.0)

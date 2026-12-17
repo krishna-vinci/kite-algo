@@ -78,7 +78,7 @@ def default_market_protection() -> int:
     except (TypeError, ValueError):
         logger.warning("Invalid KITE_DEFAULT_MARKET_PROTECTION %r; using -1", raw)
         return -1
-    if not (-1 <= value <= 100):
+    if value != -1 and not 1 <= value <= 100:
         logger.warning("Out-of-range KITE_DEFAULT_MARKET_PROTECTION %r; using -1", raw)
         return -1
     return value
@@ -735,6 +735,8 @@ class OrdersService:
         logger.info("Modifying order", extra=log_ctx)
         try:
             payload = req.model_dump(exclude_none=True)
+            if req.order_type in (OrderType.MARKET, OrderType.SL_M) and req.market_protection is None:
+                payload["market_protection"] = default_market_protection()
             if parent_order_id:
                 payload['parent_order_id'] = parent_order_id
             

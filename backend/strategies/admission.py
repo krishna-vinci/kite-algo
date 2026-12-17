@@ -47,6 +47,11 @@ logger = logging.getLogger(__name__)
 #: the honest behaviour, and inventing the name is better than under-enforcing.
 ADMISSION_REFUSALS = (
     "ADMISSION_POLICY_MISSING",
+    "OPTION_DIRECTION_CONFLICT",
+    "SHARED_OPTIONS_POLICY_MISMATCH",
+    "SHARED_TRADING_FUNDS_UNAVAILABLE",
+    "SHARED_TRADING_BUDGET_EXCEEDED",
+    "OPTION_MANUAL_INTERVENTION",
     "MARKET_CLOSED",
     "MARKET_CALENDAR_UNAVAILABLE",
     "ALLOCATION_EXCEEDED",
@@ -115,6 +120,11 @@ def _as_float(value: Any) -> Optional[float]:
         return float(value)
     except (TypeError, ValueError):
         return None
+
+
+def _finite_evidence(value: Any) -> Optional[float]:
+    number = _as_float(value)
+    return number if number is not None and math.isfinite(number) else None
 
 
 def _min_optional(*values: Optional[float]) -> Optional[float]:
@@ -210,6 +220,7 @@ class AdmissionService:
         allocation_inr: Optional[float] = None,
         daily_loss_budget_inr: Optional[float] = None,
         allocation_only: bool = False,
+        updated_fields: Optional[set[str]] = None,
     ) -> Dict[str, Any]:
         session = self.session_factory()
         try:
@@ -224,13 +235,17 @@ class AdmissionService:
                 )
                 session.add(row)
             row.account_id = str(account_id)
-            row.allocation_inr = allocation_inr
-            if not allocation_only:
+            # Owner edits preserve omitted limits, including a legacy gross
+            # ceiling. Explicit zero and explicit null remain distinct.
+            if updated_fields is None or "allocation_inr" in updated_fields:
+                row.allocation_inr = allocation_inr
+            if updated_fields is None and not allocation_only:
                 row.per_instrument_notional_inr = None
                 row.gross_notional_inr = None
                 row.max_open_instruments = None
                 row.admissions_per_window = None
                 row.admission_window_seconds = None
+            if not allocation_only and (updated_fields is None or "daily_loss_budget_inr" in updated_fields):
                 row.daily_loss_budget_inr = daily_loss_budget_inr
             row.updated_by = str(updated_by)
             row.updated_at = _utcnow()
@@ -374,10 +389,15 @@ class AdmissionService:
                         StrategyPlan,
                         or_(
                             StrategyPlan.job_id == StrategyJob.id,
-                            StrategyPlan.strategy_run_id == StrategyJob.run_id,
+                            StrategyPlan.job_id.is_(None) & (StrategyPlan.strategy_run_id == StrategyJob.run_id),
                         ),
                     )
-                    .where(StrategyPlan.plan_id == plan_id)
+                    .where(
+                        StrategyPlan.plan_id == plan_id,
+                        StrategyPlan.strategy_id == StrategyJob.strategy_id,
+                        StrategyPlan.account_id == StrategyJob.account_scope,
+                        HostedStrategyVersion.strategy_id == StrategyJob.strategy_id,
+                    )
                     .order_by(StrategyJob.created_at.desc())
                     .limit(1)
                 ).scalar_one_or_none()
@@ -551,7 +571,7 @@ class AdmissionService:
         protection_policy = resolved.get("protection_policy")
         frozen_naked = bool(
             isinstance(protection_policy, Mapping)
-            and protection_policy.get("naked")
+            and protection_policy.get("naked") is True
         )
 
         # A leg without a strategy-supplied reference price takes its entry
@@ -635,6 +655,15 @@ class AdmissionService:
                 },
             )
 
+        if unhedged is not None and (
+            declared.get("naked_permitted") is not True or naked_permitted is not True or not frozen_naked
+        ):
+            return AdmissionVerdict(
+                False, "OPTION_NAKED_NOT_PERMITTED",
+                {**detail, **unhedged, "frozen_naked": frozen_naked,
+                 "reason": "uncovered_target_requires_version_permission_and_frozen_intent"},
+            )
+
         worst_loss = worst_case_loss_inr(legs)
         frozen_max_loss = self._frozen_max_loss(resolved)
         loss_ceiling = _min_optional(effective.get("max_loss_inr"), frozen_max_loss)
@@ -707,7 +736,7 @@ class AdmissionService:
             required_margin = None
             if isinstance(margin_evidence, Mapping):
                 required_margin = _as_float(margin_evidence.get("required_margin_inr"))
-            if required_margin is None:
+            if required_margin is None or not math.isfinite(required_margin) or required_margin < 0:
                 # No margin source is invented here: without evidence the limit
                 detail["margin_check"] = "unavailable"
                 return AdmissionVerdict(
@@ -982,6 +1011,7 @@ class AdmissionService:
         realized_loss_inr: Optional[float] = None,
         account_day_pnl_inr: Optional[float] = None,
         account_daily_loss_cap_inr: Optional[float] = None,
+        account_loss_settings_unavailable: bool = False,
         catalog_state: Optional[Mapping[str, Any]] = None,
         exclude_plan_id: Optional[str] = None,
         db: Optional[Any] = None,
@@ -1032,37 +1062,52 @@ class AdmissionService:
             )
 
         from backend.strategies.attribution import SqlAttributionStore
-        from backend.strategies.financing import capacity_held, increases_exposure, plan_exposure
+        from backend.strategies.financing import (
+            capacity_held, increases_exposure, option_direction_conflict, plan_exposure,
+        )
+        from backend.options.protection.backup_stop import backup_increase_blocker
+        from backend.strategies.manual_intervention import manual_intervention_blocker
 
         notional = self.plan_notional(plan)
         # The book and the reservation offsets must come from the same publication.
         with (nullcontext(db) if db is not None else self.session_factory()) as session:
             SqlAttributionStore._lock_projection(session, account_id, strategy_id, environment, shared=True)
             exposure = plan_exposure(session, plan, execution_environment=environment)
+            increasing = increases_exposure(exposure)
+            if increasing:
+                conflict = option_direction_conflict(session, plan, execution_environment=environment)
+                if conflict:
+                    return AdmissionVerdict(False, "OPTION_DIRECTION_CONFLICT", conflict)
+                if is_live:
+                    for blocker in (manual_intervention_blocker, backup_increase_blocker):
+                        incident = blocker(session, strategy_id=strategy_id, account_id=account_id)
+                        if incident:
+                            return AdmissionVerdict(False, incident["reason"], incident)
             capacity = capacity_held(
                 session, account_id=account_id, strategy_id=strategy_id,
                 execution_environment=environment, exclude_plan_id=exclude_plan_id,
             )
-        increasing = increases_exposure(exposure)
+        from .shared_options import KEY, grant_matches_plan, headroom, shared_grants
+
         policy = self.policy_for(strategy_id)
-        if policy is None:
-            if is_live and increasing:
-                # A live policy row is mandatory: without a recorded allocation
-                # there is nothing to enforce against, and an unenforced limit
-                # that looks enforced is worse than a refusal.
-                return AdmissionVerdict(
-                    False,
-                    "ADMISSION_POLICY_MISSING",
-                    {"strategy_id": strategy_id, "execution_environment": environment},
-                )
-        elif is_live and increasing and policy.get("allocation_inr") is None:
+        shared = None
+        if increasing:
+            with (nullcontext(db) if db is not None else self.session_factory()) as session:
+                grant = shared_grants(session, account_id, environment).get(strategy_id)
+                if grant is not None:
+                    if (not grant_matches_plan(session, grant, plan, moment)
+                            or (policy or {}).get("allocation_inr") is not None
+                            or (policy or {}).get("daily_loss_budget_inr") is not None):
+                        return AdmissionVerdict(False, "SHARED_OPTIONS_POLICY_MISMATCH", {"strategy_id": strategy_id})
+                    shared = grant.policy_snapshot[KEY]
+        if is_live and increasing and shared is None and (
+            policy is None or policy.get("account_id") != account_id
+            or _finite_evidence(policy.get("allocation_inr")) is None
+        ):
             return AdmissionVerdict(
-                False,
-                "ADMISSION_POLICY_MISSING",
-                {
-                    "strategy_id": strategy_id,
-                    "message": "A live strategy requires an allocation_inr in its admission policy",
-                },
+                False, "ADMISSION_POLICY_MISSING",
+                {"strategy_id": strategy_id, "execution_environment": environment,
+                 "message": "A live increase requires a recorded allocation or explicit shared options grant"},
             )
 
         resolved_for_roll = plan.get("resolved_plan") or {}
@@ -1238,15 +1283,24 @@ class AdmissionService:
             if projected > float(policy["allocation_inr"]):
                 return AdmissionVerdict(False, "ALLOCATION_EXCEEDED", detail)
 
-        if increasing and policy is not None and policy.get("daily_loss_budget_inr") is not None:
+        net_stop = False
+        if is_live and increasing:
+            from .setup_loss import admission_check
+
+            stop = admission_check(self.session_factory, account_id, strategy_id, moment)
+            if stop.refusal:
+                return AdmissionVerdict(False, stop.refusal, {**detail, "setup_loss_stop": True})
+            net_stop = stop.active
+
+        if increasing and not net_stop and policy is not None and policy.get("daily_loss_budget_inr") is not None:
             budget = float(policy["daily_loss_budget_inr"])
             detail.update(
                 {
-                    "daily_loss_budget_inr": budget,
-                    "realized_loss_inr": realized_loss_inr,
+                    "daily_loss_budget_inr": budget if math.isfinite(budget) else None,
+                    "realized_loss_inr": _finite_evidence(realized_loss_inr),
                 }
             )
-            if realized_loss_inr is None:
+            if detail["realized_loss_inr"] is None or not math.isfinite(budget):
                 # An unreadable attributed realized-loss source must not read as
                 # "the budget is satisfied". The caller passes None only when it
                 # could not obtain today's realized P&L for this strategy.
@@ -1275,17 +1329,24 @@ class AdmissionService:
                     },
                 )
 
+        if is_live and increasing and account_loss_settings_unavailable:
+            return AdmissionVerdict(
+                False,
+                "ACCOUNT_LOSS_SETTINGS_UNAVAILABLE",
+                {**detail, "message": "Account loss settings unavailable. Only reductions are allowed."},
+            )
+
         if is_live and increasing and account_daily_loss_cap_inr is not None:
             cap = float(account_daily_loss_cap_inr)
             detail.update(
                 {
-                    "account_daily_loss_cap_inr": cap,
-                    "account_day_pnl_inr": account_day_pnl_inr,
+                    "account_daily_loss_cap_inr": cap if math.isfinite(cap) else None,
+                    "account_day_pnl_inr": _finite_evidence(account_day_pnl_inr),
                 }
             )
             # Unknown evidence fails closed: with a cap configured, a broker day
             # P&L that cannot be read refuses new exposure like a reached cap.
-            evidence_unavailable = account_day_pnl_inr is None
+            evidence_unavailable = detail["account_day_pnl_inr"] is None or not math.isfinite(cap)
             cap_reached = evidence_unavailable or float(account_day_pnl_inr) <= -cap
             if cap_reached:
                 return AdmissionVerdict(
@@ -1384,14 +1445,14 @@ class AdmissionService:
                     _option_margin_refusal("MARGIN_UNAVAILABLE", plan),
                     {**detail, "message": "No authoritative margin evidence is available"},
                 )
-            as_of = margin.get("as_of")
+            as_of = _coerce_datetime(margin.get("as_of"))
             if as_of is None:
                 return AdmissionVerdict(
                     False,
                     _option_margin_refusal("MARGIN_QUOTE_STALE", plan),
                     {**detail, "message": "Margin evidence carries no as_of"},
                 )
-            age = (moment - _coerce_datetime(as_of)).total_seconds()
+            age = (moment - as_of).total_seconds()
             detail["margin_age_seconds"] = age
             if age > margin_max_age_seconds():
                 return AdmissionVerdict(
@@ -1399,7 +1460,17 @@ class AdmissionService:
                     _option_margin_refusal("MARGIN_QUOTE_STALE", plan),
                     {**detail, "margin_age_seconds": age, "max_age_seconds": margin_max_age_seconds()},
                 )
-            available = _as_float(margin.get("usable"))
+            available = _finite_evidence(margin.get("usable"))
+            if available is None:
+                return AdmissionVerdict(False, _option_margin_refusal("MARGIN_UNAVAILABLE", plan), detail)
+            if resolved_plan.get("target_kind") == "option_structure":
+                peak = _finite_evidence(margin.get("required_margin_inr"))
+                if peak is None or peak < 0:
+                    return AdmissionVerdict(False, _option_margin_refusal("MARGIN_UNAVAILABLE", plan), detail)
+                requirement = max(requirement, peak)
+                detail.update(plan_requirement_inr=requirement, margin_required_inr=peak)
+                if shared is None and policy is not None and requirement + pending > policy["allocation_inr"]:
+                    return AdmissionVerdict(False, "ALLOCATION_EXCEEDED", detail)
             detail["margin_available_inr"] = available
             # The ACCOUNT's own constraint, distinct from the strategy budget: the
             # pipeline hands this to the reservation ledger so two strategies can
@@ -1451,6 +1522,28 @@ class AdmissionService:
                     return AdmissionVerdict(
                         False, "MARGIN_UNAVAILABLE", {**detail, "required_inr": requirement}
                     )
+
+        if shared is not None:
+            with (nullcontext(db) if db is not None else self.session_factory()) as session:
+                usable = _finite_evidence(detail.get("account_available_inr"))
+                if not is_live:
+                    # Practice uses the persisted simulated account and the
+                    # frozen bounded loss as a conservative margin proxy.
+                    from .shared_options import paper_cash
+                    if usable is None:
+                        usable = paper_cash(session, account_id)
+                    loss = _finite_evidence(detail.get("worst_case_loss_inr"))
+                    if loss is None:
+                        return AdmissionVerdict(False, "SHARED_TRADING_FUNDS_UNAVAILABLE", detail)
+                    requirement = max(requirement, loss)
+                    detail.update(plan_requirement_inr=requirement, account_available_inr=usable)
+                funding = headroom(session, shared, usable=usable, required=requirement,
+                                   exclude_plan_id=exclude_plan_id)
+            detail[KEY] = funding
+            if funding["available_inr"] is None or requirement <= 0 or not math.isfinite(requirement):
+                return AdmissionVerdict(False, "SHARED_TRADING_FUNDS_UNAVAILABLE", detail)
+            if requirement > funding["available_inr"]:
+                return AdmissionVerdict(False, "SHARED_TRADING_BUDGET_EXCEEDED", detail)
 
         return AdmissionVerdict(True, None, detail)
 
@@ -1529,7 +1622,7 @@ def _plan_exchanges(plan: Mapping[str, Any]) -> List[str]:
     return exchanges
 
 
-def _coerce_datetime(value: Any) -> datetime:
+def _coerce_datetime(value: Any) -> Optional[datetime]:
     if isinstance(value, datetime):
         return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
     if isinstance(value, str):
@@ -1539,7 +1632,7 @@ def _coerce_datetime(value: Any) -> datetime:
             return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
         except ValueError:
             pass
-    return _utcnow()
+    return None
 
 
 def session_product_snapshot(products: Sequence[str]) -> Dict[str, Any]:

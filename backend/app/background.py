@@ -59,7 +59,9 @@ async def _trading_readiness_loop() -> None:
             await trading_readiness.entry_gate()
             await asyncio.sleep(trading_readiness.REFRESH_INTERVAL_S)
 
-    await asyncio.gather(_broker_probe_loop(), refresh())
+    from backend.platform.account_loss_alerts import monitor_loop
+
+    await asyncio.gather(_broker_probe_loop(), refresh(), monitor_loop(trading_readiness.REFRESH_INTERVAL_S))
 
 
 def _worker_protection_squareoff_schedule() -> dict[str, str]:
@@ -198,9 +200,27 @@ def _protection_tick_loader(market_data_runtime):
                 ticks[token] = tick
         return ticks
 
-    return CachedTickLoader(
-        market_data_runtime.latest_ticks if market_data_runtime is not None else {}, redis_ticks,
-    )
+    local = market_data_runtime.latest_ticks if market_data_runtime is not None else {}
+    if os.getenv("PROTECTION_REST_QUOTES") != "1":
+        return CachedTickLoader(local, redis_ticks)
+
+    from backend.market.sources.kite_source import KiteSource
+
+    async def system_client():
+        from backend.app.database import SessionLocal
+        from backend.options.execution.basket_margin import system_kite_client
+
+        client = await asyncio.to_thread(system_kite_client, SessionLocal)
+        if client is None:
+            raise RuntimeError("Protection quote session unavailable")
+        return client
+
+    source = KiteSource(client_factory=system_client)
+
+    async def protection_quotes(keys):
+        return await source.quote(keys, protection=True)
+
+    return CachedTickLoader(local, redis_ticks, quotes=protection_quotes)
 
 
 async def _worker_protection_loop(app: FastAPI):
@@ -262,6 +282,12 @@ async def _worker_protection_loop(app: FastAPI):
         index_tick_loader=cached_tick_loader,
         option_tick_loader=cached_tick_loader,
     )
+    from backend.strategies.setup_loss_monitor import SetupLossMonitor
+
+    loss_monitor = SetupLossMonitor(
+        getattr(repo, "session_factory", None), getattr(app.state, "reduction_executor", None),
+        getattr(market_data_runtime, "latest_ticks", {}),
+    )
     scheduler = ProtectionScheduler(runtime)
     scheduler.refresh_tokens()
     unsubscribe = []
@@ -269,6 +295,8 @@ async def _worker_protection_loop(app: FastAPI):
         unsubscribe.extend(
             [
                 market_data_runtime.add_tick_listener(scheduler.on_tick),
+                market_data_runtime.add_tick_listener(loss_monitor.wake),
+                market_data_runtime.add_order_update_listener(loss_monitor.wake),
                 market_data_runtime.add_order_update_listener(
                     scheduler.on_order_update
                 ),
@@ -279,6 +307,7 @@ async def _worker_protection_loop(app: FastAPI):
         "worker_protection", "starting", detail="Awaiting first protection sweep",
         meta={"interval_seconds": interval},
     )
+    loss_task = asyncio.create_task(loss_monitor.run(), name="setup-loss-monitor")
     try:
         while True:
             try:
@@ -309,6 +338,8 @@ async def _worker_protection_loop(app: FastAPI):
                 set_component_status("worker_protection", "degraded", detail=str(exc))
                 await asyncio.sleep(interval)
     finally:
+        loss_task.cancel()
+        await asyncio.gather(loss_task, return_exceptions=True)
         for remove_listener in unsubscribe:
             remove_listener()
 

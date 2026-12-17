@@ -100,14 +100,15 @@ async def test_kill_switch_closes_manual_and_attributed_quantity(context, monkey
             }], metadata={"execution_environment": "live", "account_id": ACCOUNT},
         ))
         seed_fake_alert(alerts, context.factory, run.strategy_run_id)
-        monkeypatch.setenv("OPTION_BACKUP_STOP_ENABLED", "true")
+        monkeypatch.delenv("OPTION_BACKUP_STOP_ENABLED", raising=False)
+        monkeypatch.setattr(context.kite, "trades", alerts.trades, raising=False)
         monkeypatch.setattr(context.kite, "_routes", alerts._routes, raising=False)
         monkeypatch.setattr(context.kite, "_request", alerts._request, raising=False)
         send = context.kite.place_order
 
         def place_order(**kwargs):
             assert not alerts.alerts
-            assert alerts.events[-1] == ("GET", "/alerts/{uuid}", {"uuid": "alert-1"})
+            assert alerts.events[-1] == ("GET", "/alerts/{uuid}/history", {"uuid": "alert-1"})
             return send(**kwargs)
 
         monkeypatch.setattr(context.kite, "place_order", place_order)
@@ -457,3 +458,33 @@ async def test_kill_switch_owner_end_still_accounts_an_accepted_order(context, m
         )
     assert closer.store.active_ids(context.clock(), closer.day()) == []
     assert len(context.kite.sent) == 1 and read_live_settings(context.factory).lanes["mis"]
+
+
+@pytest.mark.asyncio
+async def test_unresolved_legacy_alert_preserves_hedge_and_allows_independent_close(context, monkeypatch):
+    from backend.options.execution.durable_store import DurableOptionRunStore
+    from backend.options.execution.models import OptionRunCreateRequest
+    from tests.options.test_backup_stop import FakeAlertKite, HEDGE, SHORT, seed_fake_alert
+
+    multi_position_kite(context, monkeypatch, [
+        ("NFO", SHORT, "NRML", -75, "CE", "NIFTY"),
+        ("NFO", HEDGE, "NRML", 75, "CE", "NIFTY"),
+        ("NSE", "CASH", "MIS", 3, "EQ", ""),
+    ])
+    alerts = FakeAlertKite()
+    alerts.fail_delete = True
+    run = DurableOptionRunStore(session_factory=context.factory).create_run(OptionRunCreateRequest(
+        strategy_name="legacy backup", product="NRML", legs=[
+            {"leg_id": symbol, "tradingsymbol": symbol, "transaction_type": side, "lot_size": 75,
+             "quantity": 75, "product": "NRML", "exchange": "NFO"} for symbol, side in [(SHORT, "SELL"), (HEDGE, "BUY")]
+        ], metadata={"execution_environment": "live", "account_id": ACCOUNT},
+    ))
+    seed_fake_alert(alerts, context.factory, run.strategy_run_id)
+    monkeypatch.setattr(context.kite, "_routes", alerts._routes, raising=False)
+    monkeypatch.setattr(context.kite, "_request", alerts._request, raising=False)
+    monkeypatch.setattr("backend.options.protection.backup_stop.alert_owner_nowait", Mock())
+    monkeypatch.delenv("OPTION_BACKUP_STOP_ENABLED", raising=False)
+    response = await start(context, monkeypatch, account_close(context))
+    assert response["status"] != "complete"
+    assert [order["tradingsymbol"] for order in context.kite.sent] == ["CASH"]
+    assert ("DELETE", "/alerts", {"uuid": "alert-1"}) in alerts.events

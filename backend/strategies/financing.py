@@ -57,6 +57,7 @@ __all__ = [
     "free_headroom_inr",
     "increases_exposure",
     "opens_or_grows_exposure",
+    "option_direction_conflict",
     "plan_exposure",
     "staged_funding",
     "weight_target_quantity",
@@ -99,13 +100,106 @@ def _leg_key(leg: Mapping[str, Any]) -> Tuple[str, str]:
     )
 
 
+def _option_directions(resolved: Mapping[str, Any]):
+    """Frozen post-trade sides, never the side used to close a position."""
+    if str((resolved.get("option_run") or {}).get("phase") or "entry") == "exit":
+        return {}
+    directions = {}
+    for leg in resolved.get("legs") or ():
+        symbol = str(leg.get("broker_symbol") or leg.get("tradingsymbol") or "").upper()
+        coordinate = (str(leg.get("broker_exchange") or leg.get("exchange") or "").upper(),
+                      symbol, str(leg.get("product") or resolved.get("product") or "").upper())
+        quantity = leg.get("signed_quantity")
+        if quantity is None:
+            quantity = int(leg.get("quantity") or 0) * (-1 if leg.get("side") == "SELL" else 1)
+        if quantity:
+            directions[coordinate] = int(quantity)
+    return directions
+
+
+def option_direction_conflict(db, plan, *, execution_environment):
+    """One account lock at reservation serializes the entire basket across setups.
+
+    An active hold owns all frozen directions even before any step exists.
+    Consumption transfers ownership to the published book, never on time alone.
+    Unsettled live steps also fence work whose holder is no longer executable.
+    """
+    resolved = plan.get("resolved_plan") or {}
+    if resolved.get("target_kind") != "option_structure":
+        return None
+    requested = _option_directions(resolved)
+    if not requested:
+        return None
+    account = str(plan["account_id"])
+    strategy = str(plan["strategy_id"])
+    conflicts = []
+    hold, published = HostedExecutionRequest, StrategyProjectionState
+    pending = select(hold.plan_id).outerjoin(published, (
+        (published.account_id == hold.account_id)
+        & (published.strategy_id == hold.canonical_strategy_id)
+        & (published.execution_environment == hold.execution_environment)
+    )).where(
+        hold.account_id == account, hold.execution_environment == execution_environment,
+        hold.canonical_strategy_id != strategy,
+        hold.hold_status.in_(PENDING_COMMITMENT_STATUSES) | (
+            (hold.hold_status == "consumed") & (
+                hold.hold_consumed_at.is_(None) | published.last_rebuild_at.is_(None)
+                | published.content_sha256.is_(None) | (published.content_sha256 == "")
+                | (published.last_rebuild_at < hold.hold_consumed_at)
+            )
+        ),
+    )
+    if execution_environment == "live":
+        step = OrderRequestStep
+        pending = pending.union(select(step.plan_id).where(
+            step.account_id == account, step.execution_environment == execution_environment,
+            step.strategy_id != strategy,
+            step.state.not_in(("filled", "rejected", "no_op", "residual_abandoned")),
+        ))
+    for owner, plan_id, other in db.execute(select(
+        StrategyPlan.strategy_id, StrategyPlan.plan_id, StrategyPlan.resolved_plan,
+    ).where(
+        StrategyPlan.plan_id.in_(pending), StrategyPlan.account_id == account,
+        StrategyPlan.plan_kind == "option_structure",
+    )):
+        for key, quantity in _option_directions(other).items():
+            if requested.get(key, 0) * quantity < 0:
+                conflicts.append((key, owner, "pending", str(plan_id)))
+    # Read positions after the holds. A concurrent publication may transfer
+    # ownership from a consumed hold to the book between these statements.
+    projection = StrategyPositionProjection
+    positions = db.execute(select(
+        projection.exchange, projection.tradingsymbol, projection.product,
+        projection.strategy_id, projection.net_quantity,
+    ).where(
+        projection.account_id == account, projection.execution_environment == execution_environment,
+        projection.strategy_id != strategy, projection.net_quantity != 0,
+        projection.tradingsymbol.in_([symbol for _, symbol, _ in requested]),
+    ))
+    for exchange, symbol, product, owner, quantity in positions:
+        key = (exchange, symbol, product)
+        if requested.get(key, 0) * quantity < 0:
+            conflicts.append((key, owner, "position", ""))
+
+    if not conflicts:
+        return None
+    (exchange, symbol, product), owner, source, conflicting_plan = min(conflicts)
+    return {
+        "account_id": account, "exchange": exchange, "tradingsymbol": symbol, "product": product,
+        "conflicting_strategy_id": owner, "conflicting_plan_id": conflicting_plan or None,
+        "source": source, "message": "Another setup holds or has reserved the opposite option direction.",
+    }
+
+
 def opens_or_grows_exposure(target: Optional[int], current: Optional[int]) -> bool:
     """Unknown quantities, a larger absolute position or a reversal need admission."""
     return target is None or current is None or abs(target) > abs(current) or target * current < 0
 
 
 def increases_exposure(exposure: Mapping[str, Any]) -> bool:
-    return any(row["increases_exposure"] for row in exposure["per_instrument"])
+    return bool(exposure.get("option_risk_increase")) or any(
+        row["increases_exposure"] for row in exposure["per_instrument"]
+    )
 
 
 def _floor_to_lot(delta: int, lot: int) -> int:
@@ -400,9 +494,21 @@ def plan_exposure(
             }
         )
 
+    # A new run opens its own legs even if another run holds the same symbols.
+    # Removing a long can open uncovered risk without growing a single quantity.
+    option_risk_increase = False
+    if resolved.get("target_kind") == "option_structure":
+        from backend.strategies.risk_policy import unhedged_target
+
+        option_risk_increase = (option_phase or "entry") == "entry" or (
+            option_phase == "adjust" and unhedged_target(plan) is not None
+            and any(row["current_quantity"] > 0 and row["order_quantity"] < 0 for row in per_instrument)
+        )
+
     return {
         "execution_environment": str(execution_environment),
         "current_exposure_inr": current_exposure,
+        "option_risk_increase": option_risk_increase,
         "desired_exposure_inr": desired_exposure,
         "incremental_funding_inr": float(incremental),
         "plan_requirement_inr": float(incremental),

@@ -287,6 +287,7 @@ async def test_the_account_daily_loss_cap_round_trips_and_is_audited(
         f"{BASE}/live-settings",
         json={
             "lanes": lanes,
+            "account_daily_loss_mode": "automatic",
             "account_daily_loss_cap_inr": 5000.0,
             "reason": "owner set a 5k account-wide cap",
         },
@@ -314,11 +315,17 @@ async def test_the_account_daily_loss_cap_round_trips_and_is_audited(
     assert float(second.previous_account_daily_loss_cap_inr) == 5000.0
     assert float(second.account_daily_loss_cap_inr) == 5000.0
 
-    # ...while an explicit null clears it.
+    assert first.previous_account_daily_loss_mode == "disabled"
+    assert first.account_daily_loss_mode == second.account_daily_loss_mode == "automatic"
+
+    # Stale clients must never disable enforcement by clearing the cap.
+    legacy = await client.put(f"{BASE}/live-settings", json={"lanes": lanes, "account_daily_loss_cap_inr": None})
+    assert legacy.status_code == 422
     cleared = await client.put(
         f"{BASE}/live-settings",
         json={
             "lanes": {"cnc": True, "mis": False, "futures": False, "options": False},
+            "account_daily_loss_mode": "disabled",
             "account_daily_loss_cap_inr": None,
         },
     )
@@ -326,6 +333,11 @@ async def test_the_account_daily_loss_cap_round_trips_and_is_audited(
     third = _audit_rows(session_factory)[2]
     assert float(third.previous_account_daily_loss_cap_inr) == 5000.0
     assert third.account_daily_loss_cap_inr is None
+    assert third.previous_account_daily_loss_mode == "automatic"
+    assert third.account_daily_loss_mode == "disabled"
+    stale = await client.put(f"{BASE}/live-settings", json={"lanes": lanes, "account_daily_loss_cap_inr": 5000})
+    assert stale.status_code == 422
+    assert (await client.get(f"{BASE}/live-settings")).json()["account_daily_loss_mode"] == "disabled"
 
     # A negative cap is refused before it can be stored.
     negative = await client.put(
@@ -765,9 +777,11 @@ async def test_status_says_unknown_rather_than_guessing(
     }
     assert body["strategy_runner"] == {"state": "unknown", "last_seen_age_s": None}
     assert body["live"] == {"enabled": True, "lanes_open": []}
-    # No cap is configured (the settings store is unreadable), so the risk axis
-    # is inert rather than invented.
-    assert body["risk"] == {"day_pnl_inr": None, "cap_inr": None, "cap_reached": False}
+    # The settings store is readable and has no cap.
+    assert body["risk"] == {
+        "day_pnl_inr": None, "cap_inr": None, "cap_reached": False,
+        "mode": "disabled", "state": "disabled", "effect": "none", "pnl_fresh": False,
+    }
     assert body["runtime"] == {"loop_lag_ms": {"p50": 0.0, "p99": 0.0}}
 
 
@@ -858,7 +872,10 @@ async def test_status_reports_the_evidence_it_actually_has(
     assert body["strategy_runner"]["state"] == "ok"
     assert 10 <= body["strategy_runner"]["last_seen_age_s"] <= 20
     assert body["live"] == {"enabled": True, "lanes_open": ["mis"]}
-    assert body["risk"] == {"day_pnl_inr": None, "cap_inr": None, "cap_reached": False}
+    assert body["risk"] == {
+        "day_pnl_inr": None, "cap_inr": None, "cap_reached": False,
+        "mode": "disabled", "state": "disabled", "effect": "none", "pnl_fresh": False,
+    }
 
     # With the session gone the broker is EXPIRED (a fresh login is required),
     # which is a different answer from "unknown".
@@ -900,6 +917,7 @@ async def test_status_reports_the_account_day_pnl_and_the_cap_it_is_tested_again
 
     body = (await client.get(f"{BASE}/status")).json()
     assert body["risk"] == {
+        "mode": "automatic", "state": "ok", "effect": "none", "pnl_fresh": True,
         "day_pnl_inr": -4500.0,
         "cap_inr": 5000.0,
         "cap_reached": False,
@@ -1173,3 +1191,103 @@ async def test_account_close_owner_preview_confirm_and_status(app, client, monke
     assert (await client.get(f"{path}/preview")).status_code in (401, 403)
     assert (await client.get(f"{path}/ac_test")).status_code in (401, 403)
     assert (await client.post(path, json=body)).status_code in (401, 403)
+
+
+@pytest.mark.asyncio
+async def test_account_mode_legacy_updates_and_alert_only_increases(client, session_factory, gate_session, monkeypatch):
+    from backend.strategies import daily_loss
+
+    url = f"{BASE}/live-settings"
+    lanes = {"cnc": False, "mis": True, "futures": False, "options": False}
+    legacy = {"lanes": lanes, "account_daily_loss_cap_inr": 500}
+    assert (await client.put(url, json=legacy)).status_code == 422
+    for invalid in (None, True, 0.001):
+        payload = {**legacy, "account_daily_loss_mode": "automatic", "account_daily_loss_cap_inr": invalid}
+        assert (await client.put(url, json=payload)).status_code == 422
+    auto = await client.put(url, json={**legacy, "account_daily_loss_mode": "automatic"})
+    assert auto.status_code == 200
+    edited = await client.put(url, json={**legacy, "account_daily_loss_cap_inr": 200})
+    assert edited.json()["account_daily_loss_mode"] == "automatic"
+    assert edited.json()["account_daily_loss_cap_inr"] == 200
+    monkeypatch.setattr(daily_loss, "strategy_daily_realized_loss_inr", lambda **kw: 0)
+
+    def evidence():
+        return daily_loss.admission_daily_loss_evidence(
+            plan={"account_id": "kite:XJJ12345"}, environment="live", session_factory=session_factory
+        )
+
+    assert evidence()["account_daily_loss_cap_inr"] == 200
+    assert evidence()["account_day_pnl_inr"] is None
+    alert = await client.put(url, json={**legacy, "account_daily_loss_mode": "alert_only"})
+    assert alert.json()["account_daily_loss_mode"] == "alert_only"
+    assert (await client.put(url, json={**legacy, "account_daily_loss_cap_inr": 200})).status_code == 422
+    assert (await client.put(url, json={"lanes": lanes})).json()["account_daily_loss_mode"] == "alert_only"
+    assert evidence()["account_daily_loss_cap_inr"] is None
+    monkeypatch.setattr(daily_loss, "account_day_pnl_inr", lambda **kw: -500)
+    risk = platform_status.account_risk_view(session_factory)
+    assert risk["state"] == "breached" and risk["effect"] == "notify" and not risk["cap_reached"]
+    assert evidence()["account_daily_loss_cap_inr"] is None
+    disabled = await client.put(url, json={
+        "lanes": lanes, "account_daily_loss_mode": "disabled", "account_daily_loss_cap_inr": None,
+    })
+    assert disabled.status_code == 200
+    assert platform_status.account_risk_view(session_factory)["day_pnl_inr"] == -500
+    assert evidence()["account_daily_loss_cap_inr"] is None
+
+
+@pytest.mark.asyncio
+async def test_account_loss_alert_transition_retry_and_restart(session_factory, monkeypatch):
+    from backend.platform import account_loss_alerts as alerts
+
+    pnl = [100]
+    monkeypatch.setattr(alerts, "account_day_pnl_inr", lambda **kw: pnl[0])
+    send = AsyncMock()
+    monkeypatch.setattr(alerts.owner_alerts, "_send", send)
+    platform_settings.update_live_settings(
+        {}, actor_id=OWNER, session_factory=session_factory,
+        account_daily_loss_mode="alert_only", account_daily_loss_cap_inr=500,
+    )
+
+    async def observe(value):
+        pnl[0] = value
+        await alerts.monitor_account_loss(session_factory)
+
+    await observe(0)
+    send.assert_not_awaited()
+    await observe(-500)
+    platform_settings.update_live_settings({"mis": True}, actor_id=OWNER, session_factory=session_factory)
+    await observe(-600)
+    assert send.await_count == 1
+    assert _session_row(session_factory).loss_alert_state == "breached"
+    send.side_effect = RuntimeError("transport unavailable")
+    with pytest.raises(RuntimeError):
+        await observe(None)
+    await observe(None)
+    assert send.await_count == 2
+    with session_factory.begin() as session:
+        session.get(PlatformLiveSetting, 1).loss_alert_claimed_at = NOW - timedelta(days=3650)
+    send.side_effect = None
+    await observe(None)
+    assert _session_row(session_factory).loss_alert_state == "pnl_unavailable"
+    await observe(-100)
+    await observe(-10)
+    assert send.await_count == 4
+    assert "recovered" in send.await_args.kwargs["title"]
+    assert _session_row(session_factory).loss_alert_state == "ok"
+
+
+def test_unreadable_settings_are_never_an_absent_cap(monkeypatch):
+    from backend.strategies import daily_loss
+
+    def unavailable():
+        raise RuntimeError("no store")
+
+    monkeypatch.setattr(daily_loss, "strategy_daily_realized_loss_inr", lambda **kw: 0)
+    monkeypatch.setattr(platform_status, "platform_account_scope", lambda factory: "")
+    risk = platform_status.account_risk_view(unavailable)
+    assert risk["mode"] == "unknown" and risk["effect"] == "block_increases"
+    assert risk["cap_reached"] and risk["state"] == "settings_unavailable"
+    evidence = daily_loss.admission_daily_loss_evidence(
+        plan={"account_id": "kite:A"}, environment="live", session_factory=unavailable
+    )
+    assert evidence["account_loss_settings_unavailable"] is True

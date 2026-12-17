@@ -49,6 +49,9 @@ class PlatformLiveSetting(Base):
     #: The account-wide day-loss cap in INR, or NULL for "no cap configured".
     #: Enforced at admission against the broker's own day P&L, never here.
     account_daily_loss_cap_inr = Column(Numeric(18, 2), nullable=True)
+    account_daily_loss_mode = Column(Text, nullable=False, server_default="disabled")
+    loss_alert_state = Column(Text)
+    loss_alert_claimed_at = Column(DateTime(timezone=True))
     #: The server-derived actor (``app:<username>``) of the last change.
     updated_by = Column(Text, nullable=False)
     updated_at = Column(
@@ -59,6 +62,13 @@ class PlatformLiveSetting(Base):
         CheckConstraint(
             f"settings_id = {LIVE_SETTINGS_SINGLETON_ID}",
             name="ck_platform_live_settings_singleton",
+        ),
+        CheckConstraint(
+            "(account_daily_loss_mode = 'disabled' AND account_daily_loss_cap_inr IS NULL)"
+            " OR (account_daily_loss_mode IN ('alert_only', 'automatic')"
+            " AND account_daily_loss_cap_inr IS NOT NULL AND account_daily_loss_cap_inr >= 0"
+            " AND account_daily_loss_cap_inr < 1e16)",
+            name="ck_platform_account_loss_mode",
         ),
     )
 
@@ -78,6 +88,8 @@ class PlatformLiveSettingAudit(Base):
     reason = Column(Text, nullable=True)
     previous_lanes = Column(JSON, nullable=False, default=dict)
     lanes = Column(JSON, nullable=False, default=dict)
+    previous_account_daily_loss_mode = Column(Text)
+    account_daily_loss_mode = Column(Text)
     previous_account_daily_loss_cap_inr = Column(Numeric(18, 2), nullable=True)
     account_daily_loss_cap_inr = Column(Numeric(18, 2), nullable=True)
     created_at = Column(

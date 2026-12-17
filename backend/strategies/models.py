@@ -21,6 +21,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     Column,
+    Date,
     DateTime,
     Float,
     ForeignKey,
@@ -466,6 +467,23 @@ class StrategyJobLog(Base):
 # ---------------------------------------------------------------------------
 # Governed execution authorization (Phase 2)
 # ---------------------------------------------------------------------------
+
+
+class SetupLossBreach(Base):
+    """A live day stop survives job turnover, policy edits and grant replacement."""
+
+    __tablename__ = "setup_loss_breaches"
+
+    account_id = Column(Text, primary_key=True)
+    strategy_id = Column(Text, primary_key=True)
+    risk_day = Column(Date, primary_key=True)
+    grant_id = Column(Text, ForeignKey("hosted_execution_grants.grant_id"), nullable=False)
+    operation_id = Column(Text, nullable=False, unique=True)
+    threshold_inr = Column(Float, nullable=False)
+    net_inr = Column(Float, nullable=False)
+    breached_at = Column(DateTime(timezone=True), nullable=False)
+    resolved_at = Column(DateTime(timezone=True))
+    notified_at = Column(DateTime(timezone=True))
 
 
 class HostedExecutionGrant(Base):

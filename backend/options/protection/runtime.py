@@ -142,9 +142,13 @@ def evaluate_option_protection_state(
         metrics.pop("nse_minutes", None)
     trailing_rules = [rule for rule in rules if rule["role"] == "trailing_stop"]
     generation = option_run_generation(run) if trailing_rules and live_observation else None
+    # A snapshot can breach a previously committed stop. It cannot establish
+    # a new peak, arm a trail or reconstruct prices missed during a stream gap.
+    coverage = (metric_snapshot or {}).get("quote_coverage")
+    can_advance = generation is not None and (coverage is None or coverage.get("status") == "stream")
     next_trailing = (
         advance_trailing_state(metrics=metrics, rules=trailing_rules, state=previous_trailing, now=now, generation=generation)
-        if generation is not None
+        if can_advance
         else dict(previous_trailing)
     )
     active_trailing = {}
@@ -157,7 +161,7 @@ def evaluate_option_protection_state(
         "trailing_state": next_trailing,
         "trailing_updates": active_trailing,
         "trailing_changed": next_trailing != previous_trailing,
-        "trailing_observed": generation is not None and any(
+        "trailing_observed": can_advance and any(
             metrics.get(rule["metric"]) is not None for rule in trailing_rules
         ),
     }

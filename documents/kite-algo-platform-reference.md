@@ -631,7 +631,7 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 
 | Refusal | Condition |
 | --- | --- |
-| `ADMISSION_POLICY_MISSING` | An exposure-increasing live plan needs a policy with `allocation_inr`. |
+| `ADMISSION_POLICY_MISSING` | A live increase needs an allocation unless an explicit, eligible code-options grant provides shared funding. |
 | `ALLOCATION_EXCEEDED` | Post-plan exposure plus commitments outside the attributed book exceed the allocation. |
 
 - Admission, the live entry gate and execution classify from the attributed position and the frozen target.
@@ -639,8 +639,8 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   needs the entry controls (`backend/strategies/financing.py`).
 - Allocation reads use the tighter of the stored allocation and any legacy gross cap. Admission, reservation
   sizing, weights, grant comparison and the owner's policy view all use that amount. A missing allocation
-  stays missing. Saving a policy writes allocation and daily loss and clears the five retired fields, which
-  the API still accepts for older clients (`backend/strategies/{admission,attribution_models}.py`).
+  stays missing. Owner API edits preserve omitted limits and legacy ceilings. Only explicit null clears
+  an optional budget. Zero remains a limit (`backend/strategies/admission.py`).
 - `GET /api/strategies/{id}/proposals` serializes journal proposal UUIDs as strings
   (`backend/strategies/proposals.py`).
 
@@ -648,7 +648,7 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   - A strategy without a declared policy is refused with `STRATEGY_RISK_POLICY_MISSING`.
   - Other refusals: `OPTION_STRUCTURE_FAMILY_NOT_ALLOWED`, `OPTION_EXPIRY_POLICY_NOT_ALLOWED`,
     `OPTION_NAKED_NOT_PERMITTED`, `OPTION_NAKED_REQUIRES_STOP`, `OPTION_MAX_LOSS_EXCEEDED`, `STRATEGY_NOTIONAL_LIMIT_EXCEEDED`, `MARGIN_INSUFFICIENT`.
-  - Reducing exits and adjusts skip this gate.
+  - Genuine reductions skip this gate. Removing a hedge can increase uncovered exposure and require a new check.
 - **Live margin and funds.** Evidence must be no older than `ADMISSION_MARGIN_MAX_AGE_SECONDS` (60 s). The basket
   margin is `required_margin_inr`. Cash below the requirement is refused on increases, with staged funding for
   CNC rebalances. A reducing MARKET order can proceed without margin evidence or a fresh valuation quote and
@@ -659,14 +659,15 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     calendar day decides what is "today"), minus order-level charge estimates when the fill source records them. An
     exposure-INCREASING plan is refused with `DAILY_LOSS_BUDGET_EXCEEDED` once the realized loss reaches the budget;
     Unreadable evidence refuses increases with `DAILY_LOSS_BUDGET_UNAVAILABLE`.
-  - Account cap: the optional `account_daily_loss_cap_inr` (platform live settings, migration `20260926_000053`)
-    is tested against the broker's own day P&L: the sum of Kite's per-position `m2m` (day mark-to-market from the
-    last close; column added by migration `20260927_000056`) over the reconciled `account_positions` book, one row
-    per position. A row without `m2m` is unreadable evidence. An exposure-increasing
-    LIVE plan is refused with `ACCOUNT_DAILY_LOSS_CAP_REACHED` once the account loss reaches the cap; unreadable
-    evidence with a cap set refuses too (fail closed), and reductions are never blocked.
-  - `GET /api/platform/status` surfaces the cap state as `risk: {day_pnl_inr, cap_inr, cap_reached}`.
-  - There is **no automatic flatten** here; a reached cap only refuses new exposure.
+  - Account policy has disabled, alert-only and automatic modes. Migration `20261218_account_loss_modes`
+    preserves existing configured caps as automatic. `GET /api/platform/status` reports broker day P&L
+    from fresh reconciled `m2m` values independently of enforcement. Alert-only records and retries
+    transitions. Automatic refuses increases at the threshold or with missing evidence. Unreadable
+    settings also block new live risk. Account loss control never flattens positions.
+  - An individual live grant may opt into `setup_loss_stop` with an explicit daily budget. A breach
+    persists across restart. The independent monitor can request reductions for verified MIS books
+    only. Unresolved evidence, mixed option books and pending work require review. Legacy grants
+    retain their realized loss guard (`backend/strategies/{setup_loss,setup_loss_monitor}.py`).
 - **Market session gate.** Live orders require an open session on NSE, BSE, NFO, BFO and MCX. A closed market
   reports `MARKET_CLOSED`. An unreadable calendar reports `MARKET_CALENDAR_UNAVAILABLE`. The hosted writer
   rechecks the session for reductions before handoff. Paper uses its existing simulator rules.
@@ -1091,12 +1092,11 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   - Paper owner protection reads account-scoped paper order receipts and actual fill prices, claims the option run's
     exit transition, and releases ownership after confirmed flat. It can act after the hosted worker closes
     (`backend/options/protection/paper_exit.py:14`, `backend/api/services/protection_runtime.py:127-158,679-850`).
-- **Optional Kite backup stop.** `OPTION_BACKUP_STOP_ENABLED` defaults to false. Once live entry fills every leg,
-  each short gets a Kite ATO on its own last-traded price. The trigger is the short's entry VWAP times
-  `OPTION_BACKUP_STOP_MULTIPLE` (default `3.0`), rounded to ₹0.05. The ATO buys back the short in its original
-  product. Exit paths attempt cancellation before sending and the protection watchdog retries unconfirmed
-  cancellations. Trigger evidence raises an owner alert. ATO fills have no strategy attribution
-  (`backend/options/protection/backup_stop.py`).
+- **Kite backup alerts.** `OPTION_BACKUP_STOP_ENABLED` defaults to false and permits notification only.
+  `backend/options/protection/backup_stop.py` can preview a directional index stop with short buy-backs
+  only. Neutral and two-leg structures remain server-protected. No new ATO is placed. Existing alert
+  liabilities are checked even with the switch off. Unclear retirement or possible fills block overlapping
+  sends until reconciled. A fired alert has no verified mapping to all resulting broker orders.
 - **Owner policy with generic position rules: fixed** in Phase 0 (`2502123`). It was confirmed by
   `test_generic_owner_rules_do_not_block_a_resize`: metric-less rules made every resize-up or roll acquire
   "unreadable". `_option_protection_block` now skips metric-less rules; an unsupported option metric still fails
@@ -1441,3 +1441,7 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
 
 - Session jobs require verified calendar hours and a pinned schedule revision at launch. Older queued jobs without that revision stop for review. `backend/strategies/supervisor.py` sweeps orphans while siblings run. Cleanup uses bounded retries, with no automatic transfer of live authority. `backend/app/bootstrap.py` checks token changes every five seconds by default and wakes order reconciliation on verified rotation.
 - Hosted sessions can opt into the [SDK decision ledger](../sdk/python/README.md#durable-session-decisions). `backend/strategies/session_decisions.py` pins the active run, attempt, nonce and version. A callback may be repeated before commit. Only the committed envelope is delivered, and execution is a separate request. A pending decision blocks newer work. Apply `20261218_session_decisions` before the new API.
+
+- `backend/strategies/{financing,reservations,shared_options}.py` recheck competing directions on the account and product, including pending work. Shared funding requires a versioned grant with an explicit trading budget, investing reserve and cash buffer. The builder remains excluded. Existing grants receive no access by default.
+- `KITE_MANUAL_INTERVENTION_ENABLED=1` plus arming one entered generation permits the manual intervention workflow. A verified partial close can start a persisted 60-second deadline. Exit and takeover are scoped to the incident. Resolution requires terminal, reconciled evidence. `backend/api/services/manual_intervention.py` hands off to staged protection only after checking for competing activity.
+- `PROTECTION_REST_QUOTES=1` allows a fallback for held options through the shared batcher. `backend/options/protection/quote_fallback.py` validates timestamps, contract and cross-leg skew. Coverage is recorded under `protection_metrics.quote_coverage`. An HTTP mark cannot activate or advance a trailing peak.

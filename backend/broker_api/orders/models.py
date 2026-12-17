@@ -42,6 +42,16 @@ class Validity(str, Enum):
     IOC = "IOC"
     TTL = "TTL"
 
+
+def _validate_market_protection(order_type, protection):
+    if protection is None:
+        return
+    if order_type not in (OrderType.MARKET, OrderType.SL_M):
+        raise ValueError("Market protection is only allowed for MARKET and SL-M orders.")
+    if protection != -1 and not 1 <= protection <= 100:
+        raise ValueError("Market protection must be between 1 and 100, or -1.")
+
+
 class PlaceOrderRequest(BaseModel):
     exchange: Exchange
     tradingsymbol: str
@@ -79,11 +89,7 @@ class PlaceOrderRequest(BaseModel):
                 raise ValueError("validity_ttl must be between 1 and 365 for TTL validity.")
         if self.disclosed_quantity is not None and self.disclosed_quantity > self.quantity:
             raise ValueError("Disclosed quantity cannot be greater than total quantity.")
-        if self.market_protection is not None:
-            if self.order_type not in [OrderType.MARKET, OrderType.SL_M]:
-                raise ValueError("Market protection is only allowed for MARKET and SL-M orders.")
-            if not (-1 <= self.market_protection <= 100):
-                raise ValueError("Market protection must be between 0 and 100, or -1.")
+        _validate_market_protection(self.order_type, self.market_protection)
         return self
 
     @field_validator('tag')
@@ -99,6 +105,7 @@ class PlaceOrderResponse(BaseModel):
     order_id: str
 
 class ModifyOrderRequest(BaseModel):
+    market_protection: Optional[int] = None
     order_type: Optional[OrderType] = None
     price: Optional[float] = None
     trigger_price: Optional[float] = None
@@ -116,6 +123,7 @@ class ModifyOrderRequest(BaseModel):
             raise ValueError("Trigger_price must be greater than 0 and price must be 0 or None for SL-M orders.")
         if self.validity == Validity.TTL and (self.validity_ttl is None or self.validity_ttl <= 0):
             raise ValueError("validity_ttl must be greater than 0 for TTL validity.")
+        _validate_market_protection(self.order_type, self.market_protection)
         return self
 
 
