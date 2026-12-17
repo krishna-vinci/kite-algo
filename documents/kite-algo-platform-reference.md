@@ -1496,3 +1496,5 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
 - `backend/options/protection/backup_stop.py` records failed preflight as unsent while holding the run lock. A triggered, still-enabled verified basket must be disarmed before residual reconciliation. Untriggered retirement needs same-day evidence before and after broker reads.
 
 - `backend/strategies/{rolls,expiry_policy}.py` preserve the old-contract close after replacement proof even if warning and proof race. The owner can still stall a roll. `plan_pipeline.py` timestamps live funding at the start of broker reads. Admission, option reservation and staged funding checks reject future dates.
+
+- `documents/operations/worker-gateway.nginx.conf` distinguishes the host forwarding port from the application and the isolated relay. `tests/ops/test_worker_gateway.py` covers the policy with a real temporary nginx process and a synthetic HTTP and WebSocket upstream.

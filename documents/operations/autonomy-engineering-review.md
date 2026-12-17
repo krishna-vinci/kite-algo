@@ -198,3 +198,26 @@ Platform reference text. Expiry alerts preserve a fully proven old-contract rele
 Caller checks. backend/strategies/plan_pipeline.py:517–526 samples the earlier clock for daily-loss evidence only. Admission runs after the margin read and takes its own UTC timestamp at backend/strategies/admission.py:1088. The reservation at plan_pipeline.py:644 receives no pinned time and samples again after the account lock in reservations.py:321. backend/strategies/live_service.py:303–334 and 926–961 pass read evidence or a staged funding callback into the adapter. The production clock is a function, sampled again after the reads in live_adapter.py:1404 and 1585. No earlier timestamp is reused as a funding verdict time.
 
 The second stall caller is the owner API in backend/api/routers/strategies.py:1724. It keeps the existing ability to stall any open roll. Only the expiry caller passes before_release_only=True. After distinguishing those callers, `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated timeout 180 .venv/bin/python -m pytest tests/strategies/test_futures_margin_expiry.py tests/strategies/test_rolls.py tests/strategies/test_admission.py tests/strategies/test_live_submission_store.py tests/strategies/test_reservations.py tests/sdk/test_expiry_watch.py tests/api/test_strategy_owner_and_binding.py::RollWriteApiTests -q -x --tb=short --show-capture=no --disable-warnings` passed 207 and 15 subtests, 2 warnings. The previous 7 PostgreSQL tests exercised the same acquisition guard before that owner-only default was restored.
+
+## A · Exercise the worker gateway over HTTP and WebSocket
+
+### Changed files
+
+- `documents/operations/worker-gateway.nginx.conf` explains the three upstream placements. Compose maps host 18777 to finance-app 8777. The sandbox loopback relay on 8777 connects to the UNIX socket independently.
+- `tests/ops/test_worker_gateway.py` runs the checked-in gateway policy using real nginx and a synthetic loopback HTTP/WebSocket server with an OS-assigned ephemeral port. The fixture substitutes the UNIX socket location in a temporary directory and both upstream ports. It checks both worker route prefixes, denied non-worker routes, normalized upstream host, stripped cookies and spoofable forwarding headers, preserved worker authorization, WebSocket status 101 and an actual text frame.
+
+### Verification
+
+Downloaded Debian nginx 1.22.1 into the ignored local evidence area using `mkdir -p _local/autonomy/gateway-binaries && cd _local/autonomy/gateway-binaries && apt-get download nginx`. Extracted it there using `dpkg-deb -x nginx_1.22.1-9+deb12u12_amd64.deb .`. No system package was installed and no process was started outside the test fixture.
+
+```sh
+HOSTED_WORKER_GATEWAY_NGINX="$PWD/_local/autonomy/gateway-binaries/usr/sbin/nginx" PYTHON_DOTENV_DISABLED=1 .venv/bin/python -m pytest tests/ops/test_worker_gateway.py -q -x --tb=short -rs
+PYTHON_DOTENV_DISABLED=1 .venv/bin/python -m pytest tests/ops/test_worker_gateway.py -q -rs
+git diff --check -- documents/operations/worker-gateway.nginx.conf tests/ops/test_worker_gateway.py
+```
+
+The opt-in run passed one test. The default run skipped one test without starting a server. The diff check passed.
+
+### Evidence boundary
+
+This check exercises the gateway against an application stub on loopback. It leaves bwrap capability, runner socket access and real platform route authorization to their separate checks. No production port, container, application credentials, database or orders were touched.
