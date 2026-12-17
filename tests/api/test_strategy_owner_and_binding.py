@@ -2710,15 +2710,18 @@ class ExecutionOwnerApiTests(_ProposalApiHarness):
         plan for the old contract is not an acquisition plan.
         """
         with self.factory() as session:
-            for token, symbol in ((500, "NIFTY26OCTFUT"), (501, "NIFTY26SEPFUT")):
+            for token, symbol, expiry in (
+                (500, "NIFTY30OCTFUT", "2030-10-31"),
+                (501, "NIFTY30SEPFUT", "2030-09-26"),
+            ):
                 session.execute(
                     text(
                         "INSERT INTO public.instrument_catalog_records "
                         "(instrument_id, exchange, tradingsymbol, lifecycle_status, "
                         " instrument_type, expiry, lot_size, current_generation_id) "
-                        "VALUES (:iid, 'NFO', :symbol, 'active', 'FUT', '2026-10-29', 50, 'gen-2')"
+                        "VALUES (:iid, 'NFO', :symbol, 'active', 'FUT', :expiry, 50, 'gen-2')"
                     ),
-                    {"iid": f"inst-{token}", "symbol": symbol},
+                    {"iid": f"inst-{token}", "symbol": symbol, "expiry": expiry},
                 )
                 session.execute(
                     text(
@@ -2740,7 +2743,8 @@ class ExecutionOwnerApiTests(_ProposalApiHarness):
         repo, raw_token = self._worker_repo()
         client = self._proposal_client(repo=repo)
         try:
-            async def _propose(token, symbol, evaluation_id):
+            async def _propose(token, symbol, evaluation_id, *, role=None, peer=None):
+                binding = {"roll": {"role": role, "peer": peer}} if role else {}
                 response = await client.post(
                     PROPOSALS_BASE,
                     json=self._payload(
@@ -2748,6 +2752,7 @@ class ExecutionOwnerApiTests(_ProposalApiHarness):
                         evaluation_id=evaluation_id,
                         target_kind="target_futures",
                         payload={
+                            **binding,
                             "instrument_token": token,
                             "exchange": "NFO",
                             "tradingsymbol": symbol,
@@ -2762,8 +2767,29 @@ class ExecutionOwnerApiTests(_ProposalApiHarness):
                 self.assertEqual(response.status_code, 201, response.text)
                 return response.json()["plan"]["plan_id"]
 
-            acquire_plan = await _propose(500, "NIFTY26OCTFUT", "eval-acquire")
-            old_plan = await _propose(501, "NIFTY26SEPFUT", "eval-close")
+            peer = {"exchange": "NFO", "lots": 1, "side": "BUY", "reference_price": 1000.0}
+            acquire_plan = await _propose(
+                500, "NIFTY30OCTFUT", "eval-acquire", role="open_new",
+                peer={**peer, "instrument_token": 501, "tradingsymbol": "NIFTY30SEPFUT"},
+            )
+            old_plan = await _propose(
+                501, "NIFTY30SEPFUT", "eval-close", role="close_old",
+                peer={**peer, "instrument_token": 500, "tradingsymbol": "NIFTY30OCTFUT"},
+            )
+            plain = await _propose(500, "NIFTY30OCTFUT", "eval-plain")
+            # Neither a standalone target nor a substituted peer authorizes a roll.
+            for plan_id, old_id in ((plain, "inst-501"), (acquire_plan, "inst-502")):
+                unbound = await client.post(
+                    f"{BASE}/{sid}/rolls",
+                    json={
+                        "old_instrument_id": old_id,
+                        "new_instrument_id": "inst-500",
+                        "required_replacement_quantity": 50,
+                        "plan_id": plan_id,
+                    },
+                )
+                self.assertEqual(unbound.status_code, 409, unbound.text)
+                self.assertEqual(unbound.json()["detail"]["rejection_reason"], "ROLL_PLAN_MISMATCH")
 
             # 1 lot x the frozen lot (50) is the plan's quantity; a caller may not
             # lower the required replacement below it.
@@ -2792,12 +2818,15 @@ class ExecutionOwnerApiTests(_ProposalApiHarness):
             self.assertEqual(opened.json()["required_replacement_quantity"], 50)
             self.assertEqual(opened.json()["state"], "acquiring")
 
-            # The plan for the OLD contract is not an acquisition plan.
+            self.assertEqual(opened.json()["old_coordinate"]["expiry"], "2030-09-26")
+            self.assertEqual(opened.json()["new_coordinate"]["expiry"], "2030-10-31")
+
+            # Reversing the two IDs cannot turn a close into an acquisition.
             wrong = await client.post(
                 f"{BASE}/{sid}/rolls",
                 json={
-                    "old_instrument_id": "inst-502",
-                    "new_instrument_id": "inst-500",
+                    "old_instrument_id": "inst-500",
+                    "new_instrument_id": "inst-501",
                     "required_replacement_quantity": 50,
                     "plan_id": old_plan,
                 },

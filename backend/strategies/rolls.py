@@ -273,7 +273,12 @@ class RollStateMachine:
                     "message": "the plan belongs to another strategy or account",
                 }
             )
-        legs = list((row.resolved_plan or {}).get("legs") or [])
+        resolved = row.resolved_plan or {}
+        # Both halves freeze a peer. Reversing the requested IDs must not
+        # turn a close into a new acquisition.
+        if resolved.get("target_kind") != "target_futures" or (resolved.get("roll") or {}).get("role") != "open_new":
+            raise RollPlanMismatch({"plan_id": str(plan_id), "message": "A roll requires an open_new futures plan"})
+        legs = list(resolved.get("legs") or [])
         instruments = {str(leg.get("instrument_id") or "") for leg in legs}
         if str(old_instrument_id) in instruments:
             # A plan that carries the old contract is not an acquisition plan.
@@ -313,7 +318,7 @@ class RollStateMachine:
                     "message": "the approved plan names no replacement quantity",
                 }
             )
-        peers = (row.resolved_plan or {}).get("old_legs") or []
+        peers = resolved.get("old_legs") or []
         if len(peers) != 1 or peers[0].get("instrument_id") != str(old_instrument_id):
             raise RollPlanMismatch({"plan_id": str(plan_id), "message": "The old contract must match the frozen peer"})
 

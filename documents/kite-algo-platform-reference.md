@@ -1462,3 +1462,5 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
 
 - [Practice and replay](../examples/hosted_platform/autonomy/README.md) support trusted local source and a bounded opt-in `practice_recording` for one finite hosted paper evaluation starting flat. Replays use simulated fills. The job page distinguishes recorded acknowledgement, observed fills and estimated slippage from missing broker send times. It shows up to 20 current-run evaluations via the owner-only `execution-diagnostics` route.
 - On the setup page, arming binds the reviewed generation and structure digest. A takeover can be accepted before the incident deadline even during an evidence outage. The shared-funding switch requires explicit confirmation to clear limits and a separate grant. A conflicting active shared grant must be revoked first.
+
+- A linked futures roll must reference the frozen `open_new` acquisition and its matching old-contract peer. A plain futures target or reversed `close_old` cannot open a roll (`backend/strategies/rolls.py`).

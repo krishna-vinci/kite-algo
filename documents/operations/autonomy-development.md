@@ -255,3 +255,9 @@ done
 | `PYTHON_DOTENV_DISABLED=1 RECONCILIATION_PG_ADMIN=postgresql://postgres:testonly@127.0.0.1:15433/postgres timeout 90 .venv/bin/python -m pytest tests/integration/test_option_run_owner_exit_postgres.py::test_manual_intervention_recovers_first_deadline_and_claim -q -x` | 1 passed |
 | `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=sqlite:///:memory: timeout 60 .venv/bin/python -m pytest tests/strategies/test_execution_authorization.py -q -x` | 21 passed |
 | `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=sqlite:///:memory: timeout 60 .venv/bin/python -m pytest tests/strategies/test_execution_authorization.py tests/strategies/test_admission.py -q -x` | 130 passed |
+
+## G · Linked roll review
+
+`backend/strategies/rolls.py` now checks the purpose of the linked futures plan before comparing its contracts. `tests/api/test_strategy_owner_and_binding.py` originally supplied a standalone futures target and received HTTP 409 after the peer check. A real acquisition with its old-contract peer passed. The revised test also reproduced an HTTP 200 when the two IDs were reversed on a close plan. That request now fails along with a replaced peer or a mismatched quantity.
+
+`PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated timeout 120 .venv/bin/python -m pytest tests/api/test_strategy_owner_and_binding.py::ExecutionOwnerApiTests tests/api/test_strategy_owner_and_binding.py::RollReadApiTests tests/api/test_strategy_owner_and_binding.py::RollWriteApiTests tests/strategies/test_execution.py::ExecutorRollSeamTests tests/strategies/test_rolls.py tests/strategies/test_futures_compiler.py -q -x --tb=short --show-capture=no --disable-warnings` passed 71 tests. The original combined API run stopped at the standalone plan after 188 passes. See the final integration result below.
