@@ -1221,7 +1221,7 @@ class _ProtectionBasket:
         return _BasketResult(results)
 
 
-def _protection_runtime(factory, basket, *, now_fn=None):
+def _protection_runtime(factory, basket, *, now_fn=None, orders=None):
     """The production protection loop, with only the broker write faked."""
     from types import SimpleNamespace
 
@@ -1250,6 +1250,7 @@ def _protection_runtime(factory, basket, *, now_fn=None):
         original = getattr(worker_shared, "_load_live_kite_for_account", None)
         worker_shared._load_live_kite_for_account = lambda scope: SimpleNamespace(
             positions=lambda: _fake_kite_positions(factory, scope),
+            orders=orders,
         )
         try:
             return await submit_worker_protection_structure_exit(request, run, state)

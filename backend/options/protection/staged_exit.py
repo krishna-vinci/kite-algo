@@ -52,6 +52,7 @@ from backend.broker_api.instruments.instruments_repository import options_exchan
 import hashlib
 import json
 import uuid
+from time import monotonic
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence
 
@@ -260,6 +261,7 @@ class StagedStructureExit:
         run_store: Any = None,
         place_orders: Optional[Callable[..., Any]] = None,
         load_broker_positions: Optional[Callable[[str], Awaitable[dict[tuple[str, str, str], BrokerPosition]]]] = None,
+        load_broker_orders: Optional[Callable[[], Awaitable[list]]] = None,
         notify_broker_cap: Optional[Callable[[str], None]] = None,
         before_exit: Optional[Callable[[str], Awaitable[bool]]] = None,
         clock: Optional[Callable[[], datetime]] = None,
@@ -276,6 +278,7 @@ class StagedStructureExit:
         #: refused (never simulated).
         self._place_orders = place_orders
         self._load_broker_positions = load_broker_positions
+        self._load_broker_orders = load_broker_orders
         self._notify_broker_cap = notify_broker_cap
         self._before_exit = before_exit
         self._clock = clock or _utcnow
@@ -1305,7 +1308,7 @@ class StagedStructureExit:
             str(product or row.get("product") or "NRML"),
         )
 
-    def _plan_broker_exit(self, run, positions):
+    async def _plan_broker_exit(self, run, positions, *, account_id, observed_at):
         """Size planned closes against one Kite snapshot, consuming each coordinate once."""
         run_legs = {}
         for leg in self.known_run_legs(run):
@@ -1320,9 +1323,19 @@ class StagedStructureExit:
         buy_working, sell_working = self.outstanding_by_symbol(run)
         no_working_orders = not (buy_working or sell_working)
         no_broker_shorts = all(quantity >= 0 for quantity in broker_net.values())
+        shared_inventory = None
+        review = (not no_broker_shorts and no_working_orders and self.stage_records(run)
+                  and self.short_closure_state(run)[0])
+        if review:
+            from backend.options.protection.shared_exit import peer_inventory
+
+            shared_inventory = await peer_inventory(self, run, account_id, broker_net, observed_at)
+            no_broker_shorts = shared_inventory is not None
         if run.metadata.get(OWNER_EXIT_ACTION):
             no_broker_shorts = no_broker_shorts and self.short_closure_state(run)[0]
         orders, detail = self.plan_exit(run, broker_shorts_closed=no_broker_shorts and no_working_orders)
+        if review and not shared_inventory:
+            detail["reason"] = "shared_hedge_review_required"
         sendable, caps = [], []
         remaining = dict(broker_net)
         for order in orders:
@@ -1348,7 +1361,7 @@ class StagedStructureExit:
             if send_quantity:
                 sendable.append({**order, "product": key[2], "quantity": send_quantity})
         flat = no_working_orders and (not any(broker_net.values()) or (self.run_is_flat(run) and no_broker_shorts))
-        return sendable, detail, caps, flat
+        return sendable, detail, caps, flat, shared_inventory
 
     def _broker_and_ledger_flat(self, run, positions):
         legs = self.known_run_legs(run)
@@ -1609,13 +1622,17 @@ class StagedStructureExit:
         # 3. Derive the bounded actions for the current evidence.
         records = self.stage_records(run)
         caps = []
+        shared_inventory = None
         if self._load_broker_positions is None:
             orders, detail = self.plan_exit(run)
             flat = self.run_is_flat(run)
         else:
             try:
+                observed_at = monotonic()
                 positions = await self._load_broker_positions(account_id)
-                orders, detail, caps, flat = self._plan_broker_exit(run, positions)
+                orders, detail, caps, flat, shared_inventory = await self._plan_broker_exit(
+                    run, positions, account_id=account_id, observed_at=observed_at,
+                )
             except (PositionsUnavailable, MetadataMissing) as exc:
                 return {
                     "submitted": False, "complete": False, "orders": [],
@@ -1723,14 +1740,11 @@ class StagedStructureExit:
                         "submitted": False, "complete": False, "reason": "option_run_state_changed",
                         "option_run_id": str(run.strategy_run_id), "orders": [],
                     }
+            review = detail.get("reason") == "shared_hedge_review_required"
             return {
-                "submitted": True,
+                "submitted": not review,
                 "complete": flat,
-                "reason": (
-                    str(detail.get("reason") or "structure_flat")
-                    if flat
-                    else "no_permitted_action"
-                ),
+                "reason": str(detail.get("reason") or "structure_flat") if flat or review else "no_permitted_action",
                 "option_run_id": str(run.strategy_run_id),
                 "orders": [],
                 "detail": {**detail, "broker_position_caps": caps} if caps else detail,
@@ -1833,14 +1847,25 @@ class StagedStructureExit:
             # ATOMIC: one sender owns the stage. The run's row lock makes the
             # "is another claim live?" check and the insert one decision, so two
             # submitters that derived the same stage cannot both reach the broker.
-            won, holder = self._runs().claim_stage(
-                str(run.strategy_run_id), claim, now=self._clock(), expected_stage_records=len(records)
-            )
+            run_id = str(run.strategy_run_id)
+            if shared_inventory:
+                from backend.options.protection.shared_exit import fresh, verified_peer_inventory
+
+                claim["peer_inventory_verified"] = True
+                won, holder = await asyncio.to_thread(
+                    self._runs().claim_stage, run_id, claim, now=self._clock(), expected_stage_records=len(records),
+                    preclaim_check=lambda db: verified_peer_inventory(self, db, run, account_id, *shared_inventory),
+                )
+            else:
+                won, holder = self._runs().claim_stage(
+                    run_id, claim, now=self._clock(), expected_stage_records=len(records)
+                )
             if not won:
                 return {
                     "submitted": False,
                     "complete": False,
-                    "reason": "stage_claimed_by_other",
+                    "option_run_id": run_id,
+                    "reason": "shared_hedge_review_required" if shared_inventory and not holder else "stage_claimed_by_other",
                     "stage_digest": str((holder or {}).get("stage_digest") or digest),
                     "holder": {
                         "owner": str((holder or {}).get("owner") or ""),
@@ -1854,14 +1879,26 @@ class StagedStructureExit:
             return {
                 "submitted": False,
                 "complete": False,
-                "reason": "stage_claim_failed",
-                "error": str(exc),
+                "option_run_id": run_id,
+                "reason": "shared_hedge_review_required" if shared_inventory else "stage_claim_failed",
+                "error": type(exc).__name__ if shared_inventory else str(exc),
                 "stage_digest": digest,
                 "orders": orders,
                 "detail": detail,
             }
         if first_cap and self._notify_broker_cap is not None:
             self._notify_broker_cap(str(run.strategy_run_id))
+        if shared_inventory and not fresh(observed_at):
+            # Commit itself may have consumed the remaining freshness budget.
+            # The boundary has not been called, so this is a proven no-send.
+            self._record_stage(run_id, {
+                **claim, "state": STAGE_REJECTED, "reason": "peer_inventory_expired",
+                "leg_outcomes": [{"state": "not_sent", "client_order_ref": leg["client_order_ref"]}
+                                 for leg in legs],
+                "resolved_at": self._clock().isoformat(),
+            })
+            return {"submitted": False, "complete": False, "option_run_id": run_id,
+                    "reason": "shared_hedge_review_required", "orders": []}
         try:
             result = self._place_orders(
                 account_id=account_id,

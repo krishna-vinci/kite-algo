@@ -20,6 +20,24 @@ def test_a_rejected_stage_waits_only_inside_the_backoff_window():
     assert not _resolved_within({}, 30)
 
 
+@pytest.mark.asyncio
+async def test_shared_hedge_times_out_before_claiming_an_order(monkeypatch):
+    import asyncio
+    from backend.options.protection import shared_exit
+
+    monkeypatch.setenv("OPTION_SHARED_HEDGE_RELEASE_ENABLED", "1")
+    monkeypatch.setattr(shared_exit, "_MAX_SNAPSHOT_AGE_S", 0.05)
+    blocked = asyncio.Event()
+    load = AsyncMock(side_effect=blocked.wait)
+    path = StagedStructureExit(session_factory=Mock(), load_broker_orders=load)
+    result = await asyncio.wait_for(
+        shared_exit.peer_inventory(path, Mock(), "kite:test", {}, shared_exit.monotonic()), timeout=1,
+    )
+    assert result is None
+    load.assert_awaited_once()
+    path.session_factory.assert_not_called()
+
+
 @pytest.fixture
 def live_exit():
     symbol = "NIFTY26D2225800CE"
@@ -105,6 +123,36 @@ def live_exit():
             moved_result.mappings.return_value.all.return_value = staged.order_fills.return_value[order_id]
 
     return submit, previous_attempt, place_orders, store, ingest_fills, claim_rows
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["expired", "exception", "expired_after_commit"])
+async def test_shared_hedge_preclaim_refusal_is_run_scoped(live_exit, monkeypatch, failure):
+    from backend.options.protection import shared_exit
+
+    submit, _, place, store, _, _ = live_exit
+    monkeypatch.setenv("OPTION_SHARED_HEDGE_RELEASE_ENABLED", "1")
+    original = StagedStructureExit._plan_broker_exit
+
+    async def stale(*args, **kwargs):
+        planned = await original(*args, **kwargs)
+        return (*planned[:4], ({}, [], kwargs["observed_at"] - 6))
+
+    def claim(*args, **kwargs):
+        if failure == "exception":
+            raise RuntimeError("unavailable")
+        if failure == "expired_after_commit":
+            return True, None
+        return kwargs["preclaim_check"](Mock()), None
+
+    monkeypatch.setattr(StagedStructureExit, "_plan_broker_exit", stale)
+    if failure == "expired_after_commit":
+        monkeypatch.setattr(shared_exit, "monotonic", lambda: float("inf"))
+    store.claim_stage.side_effect = claim
+    result = await submit()
+    assert result["option_run_id"] == "opt_run_test" and result["reason"] == "shared_hedge_review_required"
+    assert not result["submitted"]
+    place.assert_not_called()
 
 
 @pytest.mark.asyncio

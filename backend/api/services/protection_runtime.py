@@ -1962,6 +1962,9 @@ async def submit_worker_protection_structure_exit(
             raise PositionsUnavailable("live Kite session is unavailable") from exc
         return await read_positions(kite)
 
+    async def load_broker_orders():
+        return await asyncio.to_thread(kite.orders)
+
     async def cancel_backup(option_run_id):
         return await asyncio.to_thread(cancel_backup_stops, option_run_id, session_factory=session_factory)
 
@@ -2078,7 +2081,18 @@ async def submit_worker_protection_structure_exit(
         session_factory=session_factory,
         place_orders=place_orders,
         load_broker_positions=load_broker_positions,
+        load_broker_orders=load_broker_orders,
         notify_broker_cap=notify_broker_cap,
         before_exit=cancel_backup,
     )
-    return await staged.submit(worker_run=run, trigger=state, retry_backoff_s=PROTECTION_STAGE_RETRY_BACKOFF_S)
+    result = await staged.submit(worker_run=run, trigger=state, retry_backoff_s=PROTECTION_STAGE_RETRY_BACKOFF_S)
+    if result.get("reason") == "shared_hedge_review_required":
+        option_run_id = result.get("option_run_id")
+        alert_owner_nowait(
+            key=f"option-protection:shared-hedge:{option_run_id}",
+            title="Option hedge retained",
+            message=f"Run {option_run_id}. Kite still shows a short. Check both setups, open orders and fills "
+                    "before releasing the remaining hedge.",
+            tags=["warning"],
+        )
+    return result

@@ -860,6 +860,7 @@ class DurableOptionRunStore:
         *,
         now: Any = None,
         expected_stage_records: Optional[int] = None,
+        preclaim_check: Optional[Callable[[Any], bool]] = None,
     ) -> tuple[bool, Optional[dict]]:
         """Atomically claim the run's single in-flight exit stage.
 
@@ -892,6 +893,9 @@ class DurableOptionRunStore:
                 if len(stage_records) != expected_stage_records:
                     session.rollback()
                     return False, stage_records[-1] if stage_records else None
+            if preclaim_check is not None and not preclaim_check(session):
+                session.rollback()
+                return False, None
             run.orders.extend([dict(claim)])
             self._update_run_in_session(session, run)
             session.commit()
