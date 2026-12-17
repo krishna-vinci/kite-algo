@@ -294,3 +294,17 @@ raise SystemExit(pytest.main(["tests/api/test_option_run_exit_api.py::test_one_o
 - Final scoped recovery fixture, using the same commands above, passed the injected race (1 in 8.34 s) and all 19 tests in 14.10 s. Only temporary SQLite databases used.
 
 `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated .venv/bin/python -m pytest tests/strategies/test_execution_authorization.py tests/strategies/test_admission.py tests/api/test_strategy_owner_and_binding.py tests/api/test_hosted_execution_requests.py tests/api/test_option_run_exit_api.py tests/api/test_platform_routes.py -q -x --tb=short --show-capture=no -rs` passed 337 tests and 9 subtests twice after the corrections. The final run scoped the file-backed fixture to the one threaded recovery case and took 74.93 seconds. Both warnings concern SQLAlchemy's older `declarative_base` import.
+
+## D3 · Protection timing breakdown
+
+`tests/integration/test_setup_load_postgres.py` now reports time from scheduled wake-up to the start of the check and time spent in the evaluator separately. It still measures the full interval from scheduled wake-up through completion. Exceptions in the protection thread now fail the benchmark.
+
+`PYTHONPATH=sdk/python SETUP_LOAD_PG_TEST=1 PYTHON_DOTENV_DISABLED=1 DATABASE_URL=sqlite:///:memory: timeout 90 .venv/bin/python -m pytest tests/integration/test_setup_load_postgres.py -q -x -s --tb=short` passed one functional test with one Alembic warning on disposable PostgreSQL. All 155 decisions committed, zero blocked, zero missed 10 ms deadlines. Tick commit p95 was 92.555 ms and p99 was 111.948 ms.
+
+| Time in ms | Baseline p99 | Loaded p99 | Loaded maximum |
+|---|---:|---:|---:|
+| Scheduled wake-up to completion | 0.379 | 0.962 | 4.469 |
+| Wake-up delay | 0.189 | 0.867 | 4.389 |
+| Evaluator | 0.222 | 0.180 | 0.293 |
+
+**Release check failed.** Total p99 increased by 154% against the 10% limit. Wake-up delay dominated this sample. Percentiles for the two components can occur on different iterations. The short test cannot identify a production bottleneck. Retain the total-time criterion and measure scheduling delay, event-loop delay and database waits on the deployment candidate during peak replay and a full session.

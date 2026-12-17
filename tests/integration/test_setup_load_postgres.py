@@ -7,8 +7,9 @@ import platform
 import resource
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from threading import Event, Thread
+from threading import Event
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -89,12 +90,27 @@ def _protection(done, samples):
             for i in range(5)]
     due = time.perf_counter()
     while not done.is_set():
+        woke = time.perf_counter()
         result = evaluate_backend_protection(config, state={}, positions=legs, heartbeat_age_sec=0,
                                              now=datetime.now(timezone.utc), squareoff_schedule={})
         assert not result.get("errors")
-        samples.append(time.perf_counter() - due)
+        finished = time.perf_counter()
+        samples.append((finished - due, woke - due, finished - woke))
         due += .01
         done.wait(max(0, due - time.perf_counter()))
+
+
+@contextmanager
+def _probe():
+    stop, samples = Event(), []
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        probe = pool.submit(_protection, stop, samples)
+        try:
+            yield samples
+        finally:
+            stop.set()
+            probe.result()
+    assert samples
 
 
 def _dispatch(cadence, received, stamp, seq):
@@ -120,24 +136,16 @@ def test_mixed_setup_load(pg, request):
         factory = sessionmaker(bind=engine)
     start = datetime.now(timezone.utc)
     setups = [_setup(factory, i, start) for i in range(20)]
-    baseline, loaded = [], []
-    stop = Event()
-    thread = Thread(target=_protection, args=(stop, baseline))
-    thread.start()
-    time.sleep(1.5)
-    stop.set()
-    thread.join()
-    stop.clear()
-    thread = Thread(target=_protection, args=(stop, loaded))
-    thread.start()
-    futures, blocked, offered, seq, pending = [], set(), 0, 0, {}
-    cpu = time.process_time()
-    # The first slot opens after fixture setup and baseline collection.
-    first = datetime.now(timezone.utc).isoformat()
-    for setup in setups:
-        setup.preview["first_at"] = first
-    began = time.perf_counter()
-    try:
+    with _probe() as baseline:
+        time.sleep(1.5)
+    with _probe() as loaded:
+        futures, blocked, offered, seq, pending = [], set(), 0, 0, {}
+        cpu = time.process_time()
+        # The first slot opens after fixture setup and baseline collection.
+        first = datetime.now(timezone.utc).isoformat()
+        for setup in setups:
+            setup.preview["first_at"] = first
+        began = time.perf_counter()
         with ThreadPoolExecutor(max_workers=2) as pool:
             for rate in (2, 4):
                 for tick in range(3 * rate):
@@ -156,9 +164,6 @@ def test_mixed_setup_load(pg, request):
                     time.sleep(max(0, received + 1 / rate - time.perf_counter()))
             drain = time.perf_counter()
         drained = time.perf_counter()
-    finally:
-        stop.set()
-        thread.join()
     results = [(i, *future.result()) for i, future in futures]
     with factory() as db:
         count = db.scalar(text("SELECT count(*) FROM hosted_session_decisions WHERE status='noop'"))
@@ -172,6 +177,13 @@ def test_mixed_setup_load(pg, request):
         "offered": offered, "blocked": offered - count, "commits": count, "ledger_row_writes": count * 2,
         "drain_ms": round(1000 * (drained - drain), 3), "queue_ms": _stats([r[1] for r in results]),
         "commit_ms": _stats([r[2] for r in results]), "tick_commit_ms": _stats([r[2] for r in results if r[0] < 5]),
-        "protection_baseline_ms": _stats(baseline), "protection_loaded_ms": _stats(loaded),
-        "missed_10ms": sum(t > .01 for t in loaded),
+        # Compare the original end-to-end p99 against the 10% budget. Component
+        # percentiles diagnose delay and cannot be summed to recover the total.
+        "protection_baseline_ms": _stats([s[0] for s in baseline]),
+        "protection_loaded_ms": _stats([s[0] for s in loaded]),
+        "wake_lag_baseline_ms": _stats([s[1] for s in baseline]),
+        "wake_lag_loaded_ms": _stats([s[1] for s in loaded]),
+        "evaluator_baseline_ms": _stats([s[2] for s in baseline]),
+        "evaluator_loaded_ms": _stats([s[2] for s in loaded]),
+        "missed_10ms": sum(total > .01 for total, _, _ in loaded),
     }, sort_keys=True))
