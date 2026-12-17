@@ -792,6 +792,8 @@ class HostedSupervisor:
             epoch, attempt = int(record.lease_epoch), int(record.attempt)
             if process_result == "identity_lost":
                 state = self._state_or_none(record.job_id, epoch, attempt, lease_owner=record.lease_owner) or {}
+                if state.get("process_cleanup_state") == "confirmed":
+                    self._finish_practice(record.job_id, attempt)
                 if state.get("status") in self._TERMINAL_STATUSES:
                     return {"resolved": True, "process": process_result, "notes": notes}
                 if record.is_lost_cleanup() or state.get("process_cleanup_state") != "confirmed":
@@ -816,7 +818,10 @@ class HostedSupervisor:
             self._report_process_cleanup(
                 record.job_id, epoch, attempt, process_state, lease_owner=record.lease_owner,
             )
-            if process_state == "confirmed" and process_result != "identity_lost":
+            if process_state == "confirmed" and (
+                record.identity and process_result != "identity_lost"
+                or record.phase in {"claiming", "claimed", "prepared"}
+            ):
                 self._finish_practice(record.job_id, attempt)
         elif record.phase not in {"claiming", "claim_refused", "api_unreachable"}:
             authority_ok = True
@@ -1292,6 +1297,8 @@ class HostedSupervisor:
                 **({"require_isolation": True} if attempt > 1 and launch["execution_mode"] == "live" else {}),
             )
         except Exception as exc:
+            if isinstance(exc, proc.SpawnNotStarted) and env.get(ENV_PRACTICE_TAPE_LIMIT) not in {None, "0"}:
+                self._finish_practice(job_id, attempt)
             report = self._fail_closed(job_id, epoch, attempt, reason="spawn_failed")
             record.phase = "cleanup_required" if report["cleanup_required"] else "failed_closed"
             record.error = str(exc)

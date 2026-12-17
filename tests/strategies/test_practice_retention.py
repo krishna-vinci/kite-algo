@@ -3,6 +3,8 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from backend.strategies.practice_retention import PracticeRetention, TAPE_NAME
 from backend.strategies.supervisor import ENV_PRACTICE_TAPE_LIMIT, HostedSupervisor, SupervisorConfig
 
@@ -48,12 +50,12 @@ def test_retention_leaves_replaced_tape_and_link_target_alone(tmp_path, monkeypa
     folder = scratch / "one"
     folder.mkdir()
     finished = folder / TAPE_NAME
-    finished.write_bytes(b"completed")
     protected = tmp_path / "protected"
     protected.write_bytes(b"keep")
     monkeypatch.setenv("HOSTED_PRACTICE_RETENTION_SECONDS", "1")
     manager = PracticeRetention(tmp_path, clock=lambda: now)
     assert manager.reserve("one", 1024)
+    finished.write_bytes(b"completed")
     manager.finish("one")
     finished.unlink()
     finished.symlink_to(protected)
@@ -61,6 +63,13 @@ def test_retention_leaves_replaced_tape_and_link_target_alone(tmp_path, monkeypa
     manager.prune()
     assert finished.is_symlink()
     assert protected.read_bytes() == b"keep"
+    other = scratch / "unmanaged"
+    other.mkdir()
+    old = other / TAPE_NAME
+    old.write_bytes(b"earlier recording")
+    assert not manager.reserve("unmanaged", 1024)
+    manager.prune()
+    assert old.read_bytes() == b"earlier recording"
 
 
 def test_supervisor_reserves_only_opted_in_paper_tapes(tmp_path, monkeypatch):
@@ -78,3 +87,61 @@ def test_supervisor_reserves_only_opted_in_paper_tapes(tmp_path, monkeypatch):
     supervisor._reserve_practice(live, {**launch, "execution_mode": "live"},
                                  supervisor._attempt_scratch("three", 1))
     assert live == {}
+
+
+@pytest.mark.parametrize("launch_proven_absent", [True, False])
+def test_supervisor_reclaims_only_proven_unstarted_attempt(tmp_path, monkeypatch, caplog, launch_proven_absent):
+    from tests.strategies.test_supervisor import FakeApi, _supervisor
+
+    api = FakeApi()
+    prepare = api.prepare
+
+    def launch(job_id, **kwargs):
+        return {**prepare(job_id, **kwargs), "params": {"practice_recording": {"enabled": True, "max_bytes": 1024}}}
+
+    api.prepare = launch
+    supervisor = _supervisor(tmp_path, api)
+    monkeypatch.setenv("HOSTED_PRACTICE_QUOTA_BYTES", "1024")
+    if launch_proven_absent:
+        monkeypatch.setenv("HOSTED_SUPERVISOR_CHILD_ISOLATION", "bwrap")
+        monkeypatch.delenv("HOSTED_SUPERVISOR_WORKER_SOCKET", raising=False)
+    else:
+        def interrupted(*_, **__):
+            raise OSError("the caller lost track of spawn")
+
+        supervisor._spawn = interrupted
+    assert supervisor.run_once()["status"] == "spawn_failed"
+    record, = supervisor._load_records()
+    assert "supervisor_attempt_record_unreadable" not in caplog.text
+    if not launch_proven_absent:
+        # When a first fence also failed, the next supervisor can clear
+        # authority without proving a child was never launched.
+        record.phase = "cleanup_required"
+        supervisor._persist(record)
+        supervisor.startup_recover()
+    assert supervisor._practice.reserve("replacement", 1024) is launch_proven_absent
+
+
+def test_supervisor_starts_retention_on_confirmed_child_exit(tmp_path, monkeypatch):
+    from tests.strategies.test_supervisor import FakeApi, _supervisor
+
+    api = FakeApi()
+    prepare = api.prepare
+
+    def launch(job_id, **kwargs):
+        return {**prepare(job_id, **kwargs), "params": {"practice_recording": {"enabled": True, "max_bytes": 1024}}}
+
+    api.prepare = launch
+    supervisor = _supervisor(tmp_path, api)
+    supervisor.child_script = f"from pathlib import Path; Path({TAPE_NAME!r}).write_text('fixture tape')"
+    monkeypatch.setenv("HOSTED_PRACTICE_QUOTA_BYTES", "1024")
+    monkeypatch.setenv("HOSTED_PRACTICE_RETENTION_SECONDS", "60")
+    now = datetime.now(timezone.utc)
+    supervisor._practice.clock = lambda: now
+    assert supervisor.run_once()["stop"] == "exited"
+    tape = supervisor._attempt_scratch("hsj_1", 1) / TAPE_NAME
+    assert tape.read_text() == "fixture tape"
+    assert not supervisor._practice.reserve("replacement", 1024)
+    now += timedelta(seconds=61)
+    assert supervisor._practice.reserve("replacement", 1024)
+    assert not tape.exists()

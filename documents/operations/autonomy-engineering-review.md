@@ -353,3 +353,18 @@ The hosted cadence SDK rechecks tick and event freshness after warm-up and befor
 Timestamp freshness is checked as the SDK submits, with existing server authority and session checks still in force. The SDK comparison does not guarantee on-wire transit or broker latency. These checks use fixtures and disposable PostgreSQL. Real-market paper observation and representative protection capacity remain separate evidence.
 
 The ledger and lifecycle fixtures are in `63bff94`. `AUTONOMY_MATRIX_PG_TEST=1 SESSION_DECISION_PG_TEST=1 PYTHONPATH=sdk/python PYTHON_DOTENV_DISABLED=1 DATABASE_URL=sqlite:///:memory: timeout 230 .venv/bin/python -m pytest tests/integration/test_session_decision_rollback_postgres.py tests/integration/test_autonomy_trigger_matrix_postgres.py -q -x --tb=short --show-capture=no` passed 170 tests, including 169 trigger cases and one disposable PostgreSQL rollback check.
+
+## E · Keep recording quota tied to confirmed process cleanup
+
+- `backend/strategies/supervisor_process.py` marks failures proven to precede a strategy launch, including invalid isolation configuration and standard exec refusals. Injected launch functions and failures after a process may exist carry no proof of absence.
+- `backend/strategies/supervisor.py` releases the reservation after proven prelaunch failure, known process cleanup or an independently recorded attempt-specific cleanup confirmation. Identity-less cleanup only fences authority and leaves an ambiguous recording reservation charged.
+- `backend/strategies/practice_retention.py` keeps its private state outside the attempt-record scan. It refuses ownership of previously unmanaged tapes and verifies inode, size and modification time before expiry.
+- `tests/strategies/test_practice_retention.py` tests a real preflight refusal, an ambiguous launch followed by supervisor cleanup, a harmless child exiting normally, old recordings and replaced paths.
+
+```sh
+PYTHONPATH=sdk/python PYTHON_DOTENV_DISABLED=1 DATABASE_URL=sqlite:///:memory: .venv/bin/python -m pytest tests/strategies/test_practice_retention.py tests/strategies/test_supervisor.py tests/strategies/test_supervisor_process.py tests/sdk/test_worker_practice_capture.py -q -x --tb=short -rs
+```
+
+72 passed, 2 skipped in 8.07 seconds. The skips require root UID/GID switching or the opt-in Linux namespace test. All writes were to fixture workspaces. No deployment or account access.
+
+`git diff --check` passed on all four E files. The earlier C changes to both supervisor files are preserved.

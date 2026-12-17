@@ -827,3 +827,5 @@ New work starts at `feccdc4`. [Verification and findings](../operations/autonomy
 - **C · Fence retired workers and gate same-run session recovery.** After confirmed isolated child death, only an explicitly allowed, checkpointed and flat live session can retry within the recovery window. Independent review caught stale plans, reused run identities, late fills and an evaluation mislabeled as scheduled. Regressions include 41 lifecycle database tests. A host outage with unverified death, exposure or an unresolved receipt requires reconciliation. Disabled by default.
 
 - **D · Reject expired callbacks and skip already settled periods.** The SDK checks input freshness after warm-up, on claim and before committing. It skips completed weekly and monthly triggers using the C ledger rules. Forty-two SDK checks, 169 simulated scenarios and the separate rollback check passed.
+
+- **E · Keep recording quota tied to confirmed process cleanup.** Confirmed prelaunch refusals release recording quota. A child that might still be running retains its charge. Existing unmanaged tapes stay untouched. Seventy-two tests passed with two host-dependent skips.

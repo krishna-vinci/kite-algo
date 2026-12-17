@@ -21,11 +21,13 @@ class PracticeRetention:
     def __init__(self, workspace: Path, *, clock):
         self.workspace = workspace
         self.clock = clock
-        self.state_path = workspace / "attempts" / ".practice-retention.json"
-        self.lock_path = workspace / "attempts" / ".practice-retention.lock"
+        self.registry = workspace / "practice"
+        self.state_path = self.registry / "retention.json"
+        self.lock_path = self.registry / "retention.lock"
 
     @contextmanager
     def _state(self):
+        self.registry.mkdir(mode=0o700, exist_ok=True)
         with self.lock_path.open("ab") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
@@ -63,7 +65,7 @@ class PracticeRetention:
                 with self._scratch(name) as fd:
                     info = os.stat(TAPE_NAME, dir_fd=fd, follow_symlinks=False)
                     if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                            or [info.st_dev, info.st_ino] != entry.get("identity")):
+                            or [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns] != entry.get("identity")):
                         continue
                     os.unlink(TAPE_NAME, dir_fd=fd)
             except FileNotFoundError:
@@ -79,6 +81,15 @@ class PracticeRetention:
         with self._state() as state:
             self._prune(state, now)
             if name in state or len(state) >= _MAX_RECORDS or sum(e["bytes"] for e in state.values()) + size > limit:
+                return False
+            try:
+                with self._scratch(name) as fd:
+                    os.stat(TAPE_NAME, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                # An older unmanaged tape remains evidence. A new reservation
+                # must never attach expiry to a file it did not own.
                 return False
             # Expiry starts only after the supervisor can confirm the process stopped.
             state[name] = {"bytes": size}
@@ -103,7 +114,7 @@ class PracticeRetention:
                 return
             if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
                 entry.update(bytes=max(1024, info.st_size), expires_at=self.clock().timestamp() + retention,
-                             identity=[info.st_dev, info.st_ino])
+                             identity=[info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns])
 
     def prune(self):
         if self.state_path.exists():
