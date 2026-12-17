@@ -3,6 +3,7 @@ import type { OptionBackupProtection } from "@/lib/hosted-strategies/types";
 function backupStatus(protection: OptionBackupProtection | null | undefined) {
   switch (protection?.state) {
     case "server_only":
+      if (protection.reason === "trigger_reconciled") return "Kite alert triggered and retired. Run closed in platform records.";
       return protection.reason === "paper_run" ? "Paper simulation. No Kite backup." : "Server only. No confirmed Kite backup.";
     case "triggered":
       return protection.reason === "residual_exit_pending" ? "Kite alert triggered. Remaining exit pending."

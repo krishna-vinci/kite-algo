@@ -897,10 +897,12 @@ function OptionRunsCoverageWarning({ coverageReason }: Readonly<{ coverageReason
     <Alert variant="destructive" data-testid="option-runs-coverage-warning">
       <AlertTitle>This list may be incomplete</AlertTitle>
       <AlertDescription>
-        <span>
+        {coverageReason === "option_backup_inventory_truncated" ? (
+          <span>Some runs with possible backup protection are missing from this list.</span>
+        ) : <span>
           The app could not read every options position for this strategy
           {coverageReason ? ` (${coverageReason})` : ""}. A short or empty list does not mean nothing is open. Try again, or check Kite.
-        </span>
+        </span>}
       </AlertDescription>
     </Alert>
   );

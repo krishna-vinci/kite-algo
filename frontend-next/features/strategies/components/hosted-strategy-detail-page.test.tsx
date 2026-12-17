@@ -298,7 +298,7 @@ describe("HostedStrategyDetailPage run-now gating", () => {
     prime({});
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     vi.mocked(fetchOptionRuns).mockResolvedValueOnce({
-      strategy_id: "s-1", coverage: "unknown", coverage_reason: "position_evidence_missing",
+      strategy_id: "s-1", coverage: "unknown", coverage_reason: "option_backup_inventory_truncated",
       runs: [{
         option_run_id: "run-1", status: "exited", structure_generation: 1, structure_digest: "",
         underlying: "NIFTY", expiry: "2026-12-24", product: "NRML", protective_exit_unresolved: false,
@@ -309,13 +309,49 @@ describe("HostedStrategyDetailPage run-now gating", () => {
     searchMock.value = "tab=setup";
     try {
       renderPage(<HostedStrategyDetailPage strategyId="s-1" />, client);
-      expect(await screen.findByText("Backup inventory could not be fully checked.")).toBeInTheDocument();
+      expect(await screen.findByText("Some runs with possible backup protection are missing from this list.")).toBeInTheDocument();
       expect(screen.getByText("Kite alert retirement unconfirmed.")).toBeInTheDocument();
       expect(screen.getByRole("link", { name: "Review option positions" })).toHaveAttribute("href", "?tab=advanced");
       await act(async () => { await client.refetchQueries({ queryKey: hostedKeys.optionRuns("s-1") }); });
       await waitFor(() => expect(screen.queryByText("Kite alert retirement unconfirmed.")).not.toBeInTheDocument());
       expect(screen.getByText("Backup inventory could not be fully checked.")).toBeInTheDocument();
     } finally {
+      searchMock.value = "";
+    }
+  });
+
+  it("labels scoped inventory and withholds the empty result while stale or offline", async () => {
+    prime({});
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const key = hostedKeys.optionRuns("s-1");
+    const oldInventory = { strategy_id: "s-1", coverage: "complete", coverage_reason: "", runs: [{
+      option_run_id: "closed-run", status: "exited", structure_generation: 1, structure_digest: "",
+      underlying: "NIFTY", expiry: "2026-12-24", product: "NRML", protective_exit_unresolved: false,
+      coverage: "complete", legs: [], repairable: false, protection_owner: null,
+      backup_protection: { state: "server_only" as const, reason: "trigger_reconciled", observed_at: null },
+    }] };
+    client.setQueryData(key, oldInventory, { updatedAt: Date.now() - 120_000 });
+    vi.mocked(fetchOptionRuns).mockImplementationOnce(() => new Promise(() => {}));
+    const connection = vi.spyOn(window.navigator, "onLine", "get").mockReturnValue(true);
+    const empty = "No option run with open or unresolved backup status was listed in this mode.";
+    searchMock.value = "tab=setup";
+    try {
+      renderPage(<HostedStrategyDetailPage strategyId="s-1" />, client);
+      expect(await screen.findByText(/Default mode · Practice · Inventory read 2 min ago/)).toBeInTheDocument();
+      expect(screen.getByText(/Backup inventory is out of date/)).toBeInTheDocument();
+      expect(screen.queryByText(empty)).not.toBeInTheDocument();
+
+      act(() => { client.setQueryData(key, oldInventory); });
+      expect(await screen.findByText(empty)).toBeInTheDocument();
+      act(() => {
+        connection.mockReturnValue(false);
+        window.dispatchEvent(new Event("offline"));
+      });
+      expect(await screen.findByText(/Coverage refresh paused/)).toBeInTheDocument();
+      expect(screen.queryByText(empty)).not.toBeInTheDocument();
+    } finally {
+      connection.mockRestore();
+      window.dispatchEvent(new Event("online"));
       searchMock.value = "";
     }
   });

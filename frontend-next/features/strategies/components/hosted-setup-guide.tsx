@@ -2,18 +2,29 @@
 
 import Link from "next/link";
 import { useMutation } from "@tanstack/react-query";
-import type { ReactNode } from "react";
+import { useSyncExternalStore, type ReactNode } from "react";
 
 import { Button } from "@/components/ui/button";
 import { OptionBackupStatus } from "@/features/strategies/components/option-backup-status";
 import { RunNow } from "@/features/strategies/components/run-now-dialog";
-import { useAuthorization, useHostedJob, useHostedSchedule } from "@/features/strategies/hooks/use-hosted-strategies-queries";
+import { useAuthorization, useHostedJob, useHostedSchedule, type useOptionRuns } from "@/features/strategies/hooks/use-hosted-strategies-queries";
 import { jobStatusLabel, scheduleCadenceLabel } from "@/features/strategies/lib/format";
-import { environmentLabel } from "@/features/strategies/lib/modes";
-import { dayAndTime, plainWord } from "@/lib/format";
+import { environmentLabel, executionModeLabel } from "@/features/strategies/lib/modes";
+import { age, dayAndTime, plainWord } from "@/lib/format";
 import { checkSourceReadiness } from "@/lib/hosted-strategies/api";
-import type { HostedJobSummary, HostedStrategy, HostedVersion, OptionRunList } from "@/lib/hosted-strategies/types";
+import type { HostedJobSummary, HostedStrategy, HostedVersion } from "@/lib/hosted-strategies/types";
 import { useNow } from "@/lib/owner/queries";
+
+function subscribeToConnection(listener: () => void) {
+  window.addEventListener("online", listener);
+  window.addEventListener("offline", listener);
+  return () => {
+    window.removeEventListener("online", listener);
+    window.removeEventListener("offline", listener);
+  };
+}
+
+const BACKUP_INVENTORY_FRESH_SECONDS = 60;
 
 function Step({ title, action, children }: Readonly<{ title: string; action?: ReactNode; children: ReactNode }>) {
   return (
@@ -31,10 +42,11 @@ export function HostedSetupGuide({ strategy, versions, jobs, optionRuns }: Reado
   strategy: HostedStrategy;
   versions: HostedVersion[];
   jobs: HostedJobSummary[];
-  optionRuns?: OptionRunList | null;
+  optionRuns?: Pick<ReturnType<typeof useOptionRuns>, "data" | "dataUpdatedAt" | "isError" | "isPaused" | "isPending" | "isFetching" | "refetch">;
 }>) {
   const id = strategy.strategy_id;
   const now = useNow();
+  const online = useSyncExternalStore(subscribeToConnection, () => navigator.onLine, () => true);
   const scheduleQuery = useHostedSchedule(id);
   const authorization = useAuthorization(id);
   const schedule = scheduleQuery.isError ? null : scheduleQuery.data;
@@ -65,7 +77,11 @@ export function HostedSetupGuide({ strategy, versions, jobs, optionRuns }: Reado
     typeof configuredTrigger.kind === "string" ? plainWord(configuredTrigger.kind) : null;
   const scheduled = Boolean(schedule?.enabled && !schedule.manually_paused && strategy.status === "active");
   const practiceMatches = version && practiceQuery.data?.version_id === version.version_id;
-  const runsWithBackupStatus = optionRuns?.runs.filter((run) =>
+  const backupAge = optionRuns?.dataUpdatedAt ? Math.max(0, (now.getTime() - optionRuns.dataUpdatedAt) / 1000) : null;
+  const backupPaused = !online || optionRuns?.isPaused;
+  const backupData = !backupPaused && !optionRuns?.isError && backupAge !== null && backupAge <= BACKUP_INVENTORY_FRESH_SECONDS
+    ? optionRuns?.data : undefined;
+  const runsWithBackupStatus = backupData?.runs.filter((run) =>
     (run.status !== "exited" && run.status !== "settled") ||
     (run.backup_protection && run.backup_protection.state !== "server_only"),
   ) ?? [];
@@ -137,16 +153,26 @@ export function HostedSetupGuide({ strategy, versions, jobs, optionRuns }: Reado
                   ? ` until ${dayAndTime(grant.expires_at, now)}` : ""}.
               </p> : <p>Review the allocation, exits and grant for the scheduled version before enabling autonomous trading.</p>}
         </Step>
-        {optionRuns !== undefined ? (
-          <Step title="Backup protection" action={runsWithBackupStatus.length ? (
-            <Button variant="outline" size="sm" asChild><Link href="?tab=advanced">Review option positions</Link></Button>
-          ) : undefined}>
-            {!optionRuns || optionRuns.coverage === "unknown" ? <p>Backup inventory could not be fully checked.</p> : null}
+        {optionRuns ? (
+          <Step title="Backup protection" action={<>
+            <Button variant="outline" size="sm" disabled={backupPaused || optionRuns.isFetching}
+              onClick={() => void optionRuns.refetch()}>Refresh coverage</Button>
+            {runsWithBackupStatus.length ? (
+              <Button variant="outline" size="sm" asChild><Link href="?tab=advanced">Review option positions</Link></Button>
+            ) : null}
+          </>}>
+            <p>Default mode · {executionModeLabel(strategy.default_execution_mode)}{backupAge !== null ? ` · Inventory read ${age(backupAge)} ago` : ""}</p>
+            {backupPaused ? <p>Coverage refresh paused. Reconnect to check current coverage.</p>
+              : optionRuns.isPending ? <p>Reading backup inventory…</p>
+              : optionRuns.isError ? <p>Backup inventory could not be fully checked.</p>
+              : !backupData ? <p>Backup inventory is out of date. Refresh to check current coverage.</p>
+              : backupData.coverage_reason === "option_backup_inventory_truncated" ? <p>Some runs with possible backup protection are missing from this list.</p>
+              : backupData.coverage === "unknown" ? <p>Backup inventory could not be fully checked.</p> : null}
             {runsWithBackupStatus.length ? <ul className="space-y-1">
               {runsWithBackupStatus.map((run) => <li key={run.option_run_id}>
                 {run.underlying} · {run.expiry} · <OptionBackupStatus protection={run.backup_protection} />
               </li>)}
-            </ul> : optionRuns && optionRuns.coverage !== "unknown" ? <p>No current option run is listed.</p> : null}
+            </ul> : backupData && backupData.coverage !== "unknown" ? <p>No option run with open or unresolved backup status was listed in this mode.</p> : null}
           </Step>
         ) : null}
       </ol>

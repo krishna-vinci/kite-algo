@@ -524,3 +524,24 @@ The order and the venue are simulated. The fixture isolates Redis, automatic pro
 `PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated timeout 120 .venv/bin/python -m pytest tests/api/test_strategy_option_runs_api.py tests/options/test_backup_stop.py tests/strategies/test_execution_snapshot_option_runs.py -q -x --tb=short --show-capture=no --disable-warnings` passed 51, 2 warnings. Initial run stopped at 3 passed and one exact scope assertion pending its new owner_report keyword. Updated that expected scope and reran successfully.
 
 The option run owner list reports one account and environment. Active work comes first, then finished runs with unresolved backups, then history. When unresolved backups exceed the remaining slots the response warns that the inventory is incomplete. This display priority has no effect on the work snapshot used to authorize execution. Scope defaults to the canonical account (hosted account fallback) and strategy execution mode. No new field, broker request, live proof or deployment.
+
+## E · Display the scope and age of backup inventory
+
+- `frontend-next/features/strategies/components/hosted-setup-guide.tsx` labels coverage with the setup’s default execution mode and the last inventory read age. It withholds current and empty claims on errors, paused or offline reads, and stale data. Refresh coverage uses the existing owner query.
+- `frontend-next/features/strategies/components/hosted-strategy-detail-page.tsx` passes existing query state and refresh to the guide.
+- `frontend-next/features/strategies/components/option-backup-status.tsx` describes a reconciled trigger historically. Closure is attributed to platform records.
+- `frontend-next/features/strategies/components/hosted-options-panel.tsx` describes the explicit backup inventory truncation response in Advanced.
+- `frontend-next/features/strategies/components/hosted-options-panel.test.tsx` covers historical trigger wording.
+- `frontend-next/features/strategies/components/hosted-strategy-detail-page.test.tsx` covers default scope, evidence age, stale and offline behavior, incomplete inventory, and failed refresh.
+
+### Tests
+
+Commands ran in `frontend-next/`.
+
+- `npx vitest run features/strategies/components/hosted-options-panel.test.tsx features/strategies/components/hosted-strategy-detail-page.test.tsx` passed 28 tests across 2 files.
+- `npx eslint features/strategies/components/option-backup-status.tsx features/strategies/components/hosted-options-panel.tsx features/strategies/components/hosted-options-panel.test.tsx features/strategies/components/hosted-setup-guide.tsx features/strategies/components/hosted-strategy-detail-page.tsx features/strategies/components/hosted-strategy-detail-page.test.tsx` passed with zero errors and two existing unused-variable warnings, `jobs` at `hosted-options-panel.test.tsx:565` and `reset` at `hosted-options-panel.tsx:1269`.
+- `npx tsc --noEmit` passed.
+
+### Boundaries
+
+The owner route uses the hosted strategy's default execution mode and strategy account scope. The displayed age is the age of the inventory response. The freshness cutoff is 60 seconds, evaluated on the existing 30-second page clock. The guide responds immediately to an offline event or a paused request. It adds no periodic fetches or broker requests. Live and deployed verification remain pending.

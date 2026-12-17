@@ -1523,3 +1523,5 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
 - `tests/integration/test_autonomy_milestone_postgres.py` replays `LiveJournalProjector` twice for the recovered ETF entry and checks the worker context and a single owner-scoped trade via `StrategyJournal`. Automatic projection timing and live venue behavior remain unqualified.
 
 - `backend/strategies/execution_snapshot.py` gives pending backup records priority over ordinary finished history on owner reads. Overflow reports unknown coverage. The API requires matching account and environment evidence. This option does not change admission.
+
+- `frontend-next/features/strategies/components/hosted-setup-guide.tsx` reports inventory age for the default execution mode. It checks a 60-second limit on the existing 30-second UI clock, responds to connectivity loss and reuses the owner read on refresh. A record of retired protection is historical.

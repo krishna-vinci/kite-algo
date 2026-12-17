@@ -845,3 +845,5 @@ New work starts at `feccdc4`. [Verification and findings](../operations/autonomy
 - **A · Trace a recovered ETF fill through the owner journal.** A single migrated database trace ties the ETF setup, worker attempt, decision, plan, request, broker claim, simulated order and fill to five owned units and one journal trade after two projector passes. This extends the milestone evidence. The simulated option basket still cannot certify live exit claim linkage.
 
 - **B · Keep unresolved backups visible when option history is truncated.** An independent review found unresolved backups could disappear behind 50 historical rows. Owner reports prioritize active work and pending backups, signal truncation, and refuse contradictory account evidence. Execution and admission retain their original limits. Fifty-one tests and one database regression passed.
+
+- **E · Display the scope and age of backup inventory.** Setup labels the environment, offers a refresh and withholds current coverage when offline, paused or stale. Advanced distinguishes closed historical triggers. Twenty-eight UI tests and type checking passed. Two existing lint warnings remain.

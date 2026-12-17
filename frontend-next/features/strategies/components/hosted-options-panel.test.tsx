@@ -159,12 +159,16 @@ it("shows recorded backup coverage for each option run without treating an overd
       optionRun({ backup_protection: { state: "unverified", reason: "readback_overdue", observed_at: null } }),
       optionRun({ option_run_id: "paper", backup_protection: { state: "server_only", reason: "paper_run", observed_at: null } }),
       optionRun({ option_run_id: "legacy" }),
+      optionRun({ option_run_id: "retired", status: "exited", backup_protection: {
+        state: "server_only", reason: "trigger_reconciled", observed_at: "2026-12-18T05:00:00Z",
+      } }),
     ],
   });
   renderPanel();
   expect(await screen.findByText("Kite backup check is overdue.")).toBeInTheDocument();
   expect(screen.getByText("Paper simulation. No Kite backup.")).toBeInTheDocument();
   expect(screen.getByText("Backup status unavailable.")).toBeInTheDocument();
+  expect(screen.getByText("Kite alert triggered and retired. Run closed in platform records.")).toBeInTheDocument();
 });
 
 describe("hosted options panel: repair panel", () => {
