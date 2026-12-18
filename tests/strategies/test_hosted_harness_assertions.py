@@ -16,9 +16,61 @@ that proves nothing:
 from __future__ import annotations
 
 import importlib.util
+from datetime import date
 from pathlib import Path
 
 EXAMPLES = Path(__file__).resolve().parents[2] / "examples" / "hosted_platform"
+
+
+def test_synthetic_options_roll_to_a_distinct_future_catalog_month():
+    from examples.hosted_platform.run_phase5_acceptance import SCENARIOS, STORAGE, _fixture_expiries
+
+    assert _fixture_expiries(date(2026, 12, 31)) == ["2027-01-26", "2027-02-23"]
+    front, next_month = STORAGE["option_expiries"]
+    assert date.today() < date.fromisoformat(front) < date.fromisoformat(next_month)
+    scenario = SCENARIOS["options_dynamic_resize_roll"]
+    assert (scenario["initial_expiry"], scenario["rolled_expiry"]) == (front, next_month)
+    roll = next(job for job in scenario["recurring_jobs"] if job["phase"] == "roll")
+    assert roll["params"]["roll_to_expiry"] == next_month
+
+
+def test_synthetic_options_support_per_contract_freeze_evidence():
+    from backend.options.market.freshness import option_chain_freeze_evidence
+    from backend.options.market.service import OptionsMarketService
+    from examples.hosted_platform.run_phase5_acceptance import STORAGE, SyntheticMarket, SyntheticOptionManager
+
+    service = OptionsMarketService(SyntheticOptionManager(SyntheticMarket()))
+    expiry = STORAGE["option_expiries"][0]
+    tokens = STORAGE["option_tokens"][(expiry, 22500)]
+    legs = [{"instrument_id": side, "broker_token": token} for side, token in tokens.items()]
+    evidence = option_chain_freeze_evidence(
+        service, {"resolved_plan": {"underlying": "NIFTY", "expiry": expiry, "legs": legs}},
+    )
+    assert set(evidence["legs"]) == {"ce", "pe"}
+    for leg in evidence["legs"].values():
+        assert leg["greek_updated_at"] == evidence["snapshot_updated_at"]
+
+
+def test_autonomous_spread_requires_both_children_to_act_on_the_same_paper_grant():
+    from examples.hosted_platform.run_phase5_acceptance import _automatic_spread_failures
+
+    grant = dict(grant_id="g", execution_environment="paper", account_id="kite:paper-test",
+                 strategy_id="s", source_sha256="source", version_id="v", policy_hash="policy")
+    automatic = dict(grant, authorization_mode="autonomous", status="executed", decision_kind="automatic")
+    probe = dict(authorization_mode="autonomous", status="refused", refusal_code="OPTION_STRUCTURE_ALREADY_OPEN")
+    entry = dict(automatic, strategy_run_id="child1", plan_id="p1")
+    close = dict(automatic, strategy_run_id="child2", plan_id="p2")
+    phases = [
+        dict(phase="entry", run_id="child1", approvals=0, requests=[entry]),
+        dict(phase="close", run_id="child2", approvals=0, requests=[probe, close]),
+    ]
+    edges = [dict(phase="entry", plan_id="p1"), dict(phase="exit", plan_id="p2")]
+    assert not _automatic_spread_failures(phases, edges, grant)
+    for key in (*grant, "plan_id", "strategy_run_id", "decision_kind", "authorization_mode"):
+        changed = dict(phases[1], requests=[probe, dict(close, **{key: "other"})])
+        assert _automatic_spread_failures([phases[0], changed], edges, grant), key
+    assert _automatic_spread_failures([dict(phases[0], approvals=1), phases[1]], edges, grant)
+    assert _automatic_spread_failures([phases[0], dict(phases[1], requests=[close])], edges, grant)
 
 
 def _load_assertions():

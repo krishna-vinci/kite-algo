@@ -75,6 +75,18 @@ def account_for(label: str) -> str:
     """
     return f"kite:paper-{label}"
 
+
+def _fixture_expiries(today: date) -> List[str]:
+    """Two distinct, future synthetic contract months, even at year-end."""
+    first = today.replace(day=1)
+    expiries = []
+    for _ in range(2):
+        first = (first + timedelta(days=32)).replace(day=1)
+        last = (first + timedelta(days=32)).replace(day=1) - timedelta(days=1)
+        expiries.append((last - timedelta(days=(last.weekday() - 1) % 7)).isoformat())
+    return expiries
+
+
 STORAGE: Dict[str, Any] = {
     "generation": str(uuid.uuid4()),
     "instruments": {
@@ -106,7 +118,7 @@ STORAGE: Dict[str, Any] = {
     # Two expiries: the front month, and the NEXT one a governed expiry roll moves
     # the structure onto. Both are real catalog rows with their own broker tokens,
     # so a roll acquires a different instrument rather than the same one renamed.
-    "option_expiries": ["2026-10-29", "2026-11-26"],
+    "option_expiries": _fixture_expiries(date.today()),
     #: ``(expiry, strike) -> {"ce": token, "pe": token}``.
     "option_tokens": {},
 }
@@ -453,10 +465,11 @@ class SyntheticMarket:
 
     def option_snapshot(self, underlying: str) -> Dict[str, Any]:
         spot = float(STORAGE["prices"][256265])
+        observed_at = datetime.now(timezone.utc).isoformat()
         per_expiry = {
             expiry: {
                 "atm_strike": 22500,
-                "rows": self._expiry_rows(expiry, spot=spot),
+                "rows": self._expiry_rows(expiry, spot=spot, observed_at=observed_at),
                 "forward": spot,
                 "sigma_expiry": 0.14,
             }
@@ -465,12 +478,12 @@ class SyntheticMarket:
         return {
             "underlying": underlying.upper(),
             "spot_ltp": spot,
-            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "updated_at": observed_at,
             "expiries": list(STORAGE["option_expiries"]),
             "per_expiry": per_expiry,
         }
 
-    def _expiry_rows(self, expiry: str, *, spot: float) -> List[Dict[str, Any]]:
+    def _expiry_rows(self, expiry: str, *, spot: float, observed_at: str) -> List[Dict[str, Any]]:
         code = _option_expiry_code(expiry)
         rows = []
         for strike in STORAGE["option_strikes"]:
@@ -480,6 +493,7 @@ class SyntheticMarket:
                     "strike": strike,
                     "CE": {
                         "token": tokens["ce"],
+                        "updated_at": observed_at,
                         "tsym": f"NIFTY{code}{strike}CE",
                         "ltp": self.option_price(tokens["ce"]),
                         "oi": 1200,
@@ -492,6 +506,7 @@ class SyntheticMarket:
                     },
                     "PE": {
                         "token": tokens["pe"],
+                        "updated_at": observed_at,
                         "tsym": f"NIFTY{code}{strike}PE",
                         "ltp": self.option_price(tokens["pe"]),
                         "oi": 1300,
@@ -988,7 +1003,7 @@ SCENARIOS: Dict[str, Dict[str, Any]] = {
                     "stale_basis_probe": True,
                 },
             },
-            {"phase": "roll", "params": {"roll_to_expiry": "2026-11-26"}},
+            {"phase": "roll", "params": {"roll_to_expiry": STORAGE["option_expiries"][1]}},
             {"phase": "exit", "params": {"exit_position": True}},
         ],
         "params": {
@@ -1009,8 +1024,8 @@ SCENARIOS: Dict[str, Dict[str, Any]] = {
         "entered_after_adjust": [1, 2],
         "expected_final_status": "exited",
         "expected_edges": {"entry": 1, "adjust": 2, "exit": 1},
-        "initial_expiry": "2026-10-29",
-        "rolled_expiry": "2026-11-26",
+        "initial_expiry": STORAGE["option_expiries"][0],
+        "rolled_expiry": STORAGE["option_expiries"][1],
         "option_lot_size": 50,
     },
     "universe_equal_weight": {
@@ -1262,6 +1277,17 @@ SCENARIOS: Dict[str, Dict[str, Any]] = {
         "expects_deferral": True,
         "child_markers": ["off the monthly rebalance session; no entry", "regime RISK_ON"],
     },
+}
+
+# Explicit --only opt-in. The original rehearsal continues to require a human
+# decision on both jobs, using a separate strategy and paper account.
+SCENARIOS["options_autonomous_restart_hold_close"] = {
+    **SCENARIOS["options_restart_hold_close"],
+    "stale_exit_policy": "exit_on_worker_stale",
+    "protection_handover": True,
+    "opt_in": True,
+    "autonomous": True,
+    "expects_manual": False,
 }
 
 
@@ -2411,6 +2437,36 @@ def run_momentum_recurring_scenario(
     return scenario
 
 
+def _automatic_spread_failures(phases, edges, grant):
+    """Bind each executed request to this paper grant and its own child and edge."""
+    failures = []
+    if not grant.get("grant_id") or grant.get("execution_environment") != "paper":
+        return ["missing pinned paper grant"]
+    if len({p.get("run_id") for p in phases if p.get("run_id")}) != 2:
+        failures.append("entry and close must use distinct child runs")
+    for phase, edge in (("entry", "entry"), ("close", "exit")):
+        job = next((p for p in phases if p["phase"] == phase), {})
+        requests = job.get("requests") or []
+        if job.get("approvals") != 0 or any(r["authorization_mode"] != "autonomous" for r in requests):
+            failures.append(f"{phase}: owner approval path used")
+        expected = ["executed"] if phase == "entry" else ["refused", "executed"]
+        if [r["status"] for r in requests] != expected or (
+            phase == "close" and requests[0].get("refusal_code") != "OPTION_STRUCTURE_ALREADY_OPEN"
+        ):
+            failures.append(f"{phase}: unexpected request sequence")
+        executed = [r for r in requests if r["status"] == "executed"]
+        plans = [row["plan_id"] for row in edges if row["phase"] == edge]
+        if len(executed) != 1 or plans != [executed[0]["plan_id"]]:
+            failures.append(f"{phase}: expected one executed request matching the {edge} edge")
+            continue
+        request = executed[0]
+        if (request.get("decision_kind") != "automatic" or not job.get("run_id")
+                or request.get("strategy_run_id") != job["run_id"]
+                or any(not value or request.get(key) != value for key, value in grant.items())):
+            failures.append(f"{phase}: automatic decision does not match its child and pinned grant")
+    return failures
+
+
 def run_options_recurring_scenario(
     label: str,
     spec: Dict[str, Any],
@@ -2473,6 +2529,23 @@ def run_options_recurring_scenario(
         json={"allocation_inr": float(spec.get("allocation_inr") or 500000.0)},
     )
 
+    grant = None
+    if spec["autonomous"]:
+        operator.put(
+            f"/api/strategies/{strategy_id}/authorization",
+            json={"mode": "autonomous", "reason": "phase5 paper spread rehearsal"},
+        )
+        issued = operator.post(
+            f"/api/strategies/{strategy_id}/authorization/grants",
+            json={"idempotency_key": f"spread-grant-{strategy_id}", "version_id": version_id,
+                  "execution_environment": "paper"},
+        )
+        grant = dict(strategy_id=strategy_id, account_id=account, version_id=version_id,
+                     source_sha256=version["source_sha256"], execution_environment="paper",
+                     policy_hash=issued["policy_hash"], grant_id=issued["grant_id"])
+        if issued["status"] != "active" or any(issued.get(k) != v or not v for k, v in grant.items()):
+            raise AssertionError("paper spread grant did not bind the expected setup and version")
+
     failures: List[str] = []
     jobs_evidence: List[Dict[str, Any]] = []
     phases: List[Dict[str, Any]] = []
@@ -2534,10 +2607,15 @@ def run_options_recurring_scenario(
         #: child's own worker run exists AND this strategy has an active owner
         #: row, so it shows the predecessor owning the structure while it holds.
         during_run_checkpoint: Optional[Dict[str, Any]] = None
+        unexpected_approval = False
         while time.monotonic() < deadline:
             for row in _requests_for(session_factory, strategy_id):
                 status = str(row["status"])
                 if status == "awaiting_approval":
+                    if spec["autonomous"]:
+                        failures.append(f"{phase}: autonomous request unexpectedly needs owner approval")
+                        unexpected_approval = True
+                        break
                     if orders_before_approval is None:
                         orders_before_approval = len(_paper_orders(session_factory, account))
                     # The owner's decision goes through the REAL HTTP route while
@@ -2554,6 +2632,8 @@ def run_options_recurring_scenario(
                 elif status == "queued":
                     _dispatch_once(app)
                     _publish_positions(operator, strategy_id)
+            if unexpected_approval:
+                break
             if spec.get("protection_handover") and during_run_checkpoint is None:
                 phase_run_id = _job_run_id(session_factory, job_id)
                 if phase_run_id:
@@ -2632,12 +2712,12 @@ def run_options_recurring_scenario(
         ]
         if child_exited and pending:
             failures.append(f"{phase}: the child exited with non-terminal requests {pending!r}")
-        if not approvals_while_child_alive:
+        if not spec["autonomous"] and not approvals_while_child_alive:
             failures.append(
                 f"{phase}: no owner approval reached the platform while the "
                 "attempt that waited for it was alive"
             )
-        if orders_before_approval != orders_before:
+        if not spec["autonomous"] and orders_before_approval != orders_before:
             failures.append(
                 f"{phase}: orders existed before the owner's decision "
                 f"({(orders_before_approval or 0) - orders_before} new since this "
@@ -2671,6 +2751,7 @@ def run_options_recurring_scenario(
                 "job_index": job_index,
                 "run_id": job_run_id,
                 "child_exited": child_exited,
+                "approvals": approvals_while_child_alive,
                 "params": dict(params),
                 "requests": job_requests,
                 "orders": _paper_orders(session_factory, account)[orders_before:],
@@ -2739,13 +2820,16 @@ def run_options_recurring_scenario(
 
     if spec.get("protection_handover"):
         failures.extend(_protection_handover_failures(protection_checkpoints, phases))
+    if grant is not None:
+        failures.extend(_automatic_spread_failures(phases, option_runs, grant))
 
     for failure in failures:
         fail(f"{label}_acceptance", AssertionError(failure))
 
     scenario = {
         "strategy_id": strategy_id,
-        "autonomous": False,
+        "autonomous": spec["autonomous"],
+        "paper_grant": grant,
         "phases": phases,
         "requests_total": requests_so_far,
         "option_runs": option_runs,
@@ -2757,7 +2841,7 @@ def run_options_recurring_scenario(
     RESULT["scenarios"][label] = scenario
     step(
         f"{label}_finished",
-        evaluations=len(phases),
+        evaluations=len(jobs_evidence),
         option_runs=len(distinct_runs),
         duplicate_entry_refusals=len(probe),
     )
@@ -3534,7 +3618,8 @@ def _requests_for(session_factory, strategy_id: str) -> List[Dict[str, Any]]:
             for row in session.execute(
                 text(
                     "SELECT request_id, plan_id, status, authorization_mode, decision_kind"
-                    ", refusal_code"
+                    ", refusal_code, grant_id, strategy_id, account_id, execution_environment,"
+                    " strategy_run_id, version_id, source_sha256, policy_hash"
                     "  FROM hosted_execution_requests WHERE strategy_id = :sid ORDER BY created_at"
                 ),
                 {"sid": strategy_id},
@@ -3785,6 +3870,16 @@ def _collect_scenario_evidence(
 
     with session_factory() as session:
         evidence: Dict[str, Any] = {
+            "proposal_refusals": [
+                dict(row)
+                for row in session.execute(
+                    text(
+                        "SELECT evaluation_id, reason_code, detail FROM strategy_proposal_journal"
+                        " WHERE strategy_id = :sid AND event = 'validation_refused' ORDER BY created_at"
+                    ),
+                    {"sid": strategy_id},
+                ).mappings()
+            ],
             "requests": [
                 dict(row)
                 for row in session.execute(
@@ -3879,7 +3974,7 @@ def _collect_scenario_evidence(
                 dict(row)
                 for row in session.execute(
                     text(
-                        "SELECT b.option_run_id, b.phase, s.status AS run_status,"
+                        "SELECT b.plan_id, b.option_run_id, b.phase, s.status AS run_status,"
                         " s.product, s.legs, s.completed_legs"
                         "  FROM public.strategy_plan_option_runs b"
                         "  JOIN option_run_states s ON s.strategy_run_id = b.option_run_id"
@@ -3897,12 +3992,12 @@ def scenario_recovery(session_factory) -> Dict[str, Any]:
     """The restart matrix through the real recovery service on PostgreSQL.
 
     Four abandoned claims for four different plans: nothing sent (a withheld
-    live claim), accepted (a broker order id), authoritatively rejected (a
+    claim), accepted (a broker order id), authoritatively rejected (a
     post-send rejection with broker evidence), and uncertain (a ``releasing``
     claim with no outcome). Each answer must be the one the evidence supports,
     and nothing may be replayed.
     """
-    from sqlalchemy import text
+    from sqlalchemy import event, text
 
     from backend.strategies.execution_requests import ExecutionRequestService
     from backend.strategies.models import HostedExecutionRequest
@@ -4062,7 +4157,27 @@ def scenario_recovery(session_factory) -> Dict[str, Any]:
                 )
         session.commit()
 
-    counts = service.recover_abandoned_claims(timeout_seconds=60, now=now)
+    # A readable, empty paper book proves no order was placed. Rehearse
+    # unresolved dispatches by making that independent evidence unavailable
+    # for just these two plans. All recovery logic and writes remain real.
+    unavailable = {plans[name]: name for name in ("withheld", "uncertain")}
+    failed_reads = set()
+
+    def interrupt_book_read(conn, cursor, statement, parameters, context, executemany):
+        if "FROM paper_orders" in statement and isinstance(parameters, Mapping):
+            name = unavailable.get(parameters.get("plan"))
+            if name:
+                failed_reads.add(name)
+                raise OSError("fixture paper book unavailable")
+
+    engine = session_factory.kw["bind"]
+    event.listen(engine, "before_cursor_execute", interrupt_book_read)
+    try:
+        counts = service.recover_abandoned_claims(timeout_seconds=60, now=now)
+    finally:
+        event.remove(engine, "before_cursor_execute", interrupt_book_read)
+    if failed_reads != set(unavailable.values()):
+        raise AssertionError(f"missing paper book outage probes: {failed_reads}")
     statuses = {
         name: str(service.get(request_id)["status"]) for name, request_id in requests.items()
     }
@@ -4088,6 +4203,7 @@ def scenario_recovery(session_factory) -> Dict[str, Any]:
         "counts": counts,
         "statuses": statuses,
         "outcome_states": outcomes,
+        "unavailable_book_reads": sorted(failed_reads),
         "still_dispatching": remaining,
     }
     acceptance = assert_recovery(scenario)
@@ -4183,7 +4299,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             return not selected or label in selected
 
         for label, spec in SCENARIOS.items():
-            if not wanted(label):
+            if not wanted(label) or (spec.get("opt_in") and label not in selected):
                 continue
             if spec.get("not_scored"):
                 # An example the harness does not drive end to end is recorded as a

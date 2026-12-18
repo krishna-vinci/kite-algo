@@ -25,6 +25,48 @@ ETF = "NIFTYBEES"
 OWNER = "app:admin"
 
 
+@pytest.mark.asyncio
+async def test_writer_handoff_retains_lock_while_quiesced_and_preserves_budget(pg):
+    """Two real advisory-lock contenders, simulated dispatch only."""
+    from backend.broker_api.orders.writer import KiteWriteNotSent, KiteWriter, connect_writer_database
+
+    old, new = KiteWriter(retry_seconds=0.05), KiteWriter(retry_seconds=0.05)
+    attempted = asyncio.Event()
+    sends = []
+
+    async def connect():
+        return await connect_writer_database(pg["dsn"])
+
+    async def await_owner(writer):
+        async with asyncio.timeout(5):
+            while not writer.owns_writer_lock():
+                await asyncio.sleep(0.01)
+
+    try:
+        old.start(connect)
+        await await_owner(old)
+        await old.execute("simulated", "one", lambda: sends.append("one"), priority="reduction")
+        await old.quiesce()
+        new.start(connect, on_ownership=lambda owned: attempted.set())
+        # start() reports the initial state before the first election.
+        attempted.clear()
+        await asyncio.wait_for(attempted.wait(), 5)
+        assert old.owns_writer_lock() and not new.owns_writer_lock()
+        for writer in (old, new):
+            with pytest.raises(KiteWriteNotSent):
+                await writer.execute("simulated", "blocked", lambda: sends.append("blocked"))
+        await old.stop()
+        await await_owner(new)
+        assert not old.owns_writer_lock()
+        await new.execute("simulated", "two", lambda: sends.append("two"), priority="reduction")
+        assert sends == ["one", "two"]
+        with pg["factory"]() as db:
+            assert db.scalar(text("SELECT count FROM public.kite_write_budget")) == 2
+    finally:
+        await new.stop()
+        await old.stop()
+
+
 def catalog(factory):
     generation = options._seed_catalog(factory)["generation"]
     with factory.begin() as db:

@@ -854,3 +854,91 @@ Test commands and results overlap. All PostgreSQL runs used only disposable data
 - `cd frontend-next && npx --no-install vitest run features/strategies/lib/modes.test.ts features/strategies/components/hosted-strategy-detail-page.test.tsx` — 37 passed
 - `cd frontend-next && npx --no-install eslint features/strategies/lib/modes.ts features/strategies/lib/modes.test.ts` — Passed
 - `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated RECONCILIATION_PG_ADMIN=postgresql://postgres:testonly@127.0.0.1:15433/postgres timeout --signal=INT 1100 .venv/bin/python -m pytest tests/integration/test_hosted_live_phase2b_protection_postgres.py -v --tb=short --show-capture=no --disable-warnings > /tmp/kite-h1-test_hosted_live_phase2b_protection_postgres-py.log 2>&1; result=$?; tail -18 /tmp/kite-h1-test_hosted_live_phase2b_protection_postgres-py.log; exit $result` — 45 passed and the lost-reply test blocked before reaching the simulated broker initially. After supplying synthetic order-book and contract identity evidence, all 46 passed on the final run.
+
+### Stage 6c · Offline rehearsal
+
+**Local rehearsal only.** No containers, deployed services, production data or broker activity. The real supervisor and loopback API ran two synthetic paper spreads on separate accounts. Each used two distinct worker runs. Each opened once, refused a duplicate with `OPTION_STRUCTURE_ALREADY_OPEN` and exited once. The approval-based run required two simulated owner approvals. The autonomous run had no approval clicks and two automatic executions bound to the same paper grant, version, policy and matching plan edges. Protection stayed with the first run after its worker exited. The second run inherited that same structure. The previous run then failed resolution with `option_run_binding_conflict`. The final checkpoint had no active owner after closure. These were supervised test jobs with a requested exit. They do not prove crash recovery of an open book or stop firing on a real feed. A separate abandoned-claim rehearsal classified one acceptance, one rejection and two unresolved attempts. Notification delivery failed in this offline setup. Redis was deliberately unavailable and the local alert destination was unset. This rehearsal is separate from the five live-data practice sessions.
+
+- `examples/hosted_platform/run_phase5_acceptance.py` generates future synthetic months and timestamps both sides of each synthetic chain. Adds the explicit `--only options_autonomous_restart_hold_close` scenario, captures refusal details and makes the paper order read unavailable only for the two uncertain outcomes. An empty readable paper book is positive evidence of no dispatch.
+- `tests/strategies/test_hosted_harness_assertions.py` checks the calendar rollover and the synthetic timestamps against the freeze validator. Also rejects a mismatched grant, plan, child run or approval path.
+- `tests/integration/test_autonomy_milestone_postgres.py` exercises two writer instances contending for the same real advisory lock. Quiescing the old writer prevents new sends, keeps out its replacement until shutdown and transfers a persisted budget of two simulated writes across ownership.
+
+In a separate isolation test the Linux child ran with a fixture gateway. The session rollback test refused to discard nonempty decisions. These prove specific mechanisms. A full version rollback with real deployment packaging, open obligations, broker truth and revalidated grants remains outstanding.
+
+Combined temporary evidence `phase5-20261218T072955Z.json` had SHA-256 `37d21c9dc2d991dd1f02ea02bd099b5d4b58bed0b3ec05b77fe2a5980eec6a46`. The first diagnostic counted a final state snapshot as a third evaluation. The final report counts only the two child jobs per spread. Raw temporary logs are outside the repository.
+
+Test commands and results overlap. All PostgreSQL runs used only disposable databases on port 15433.
+
+- `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated timeout 130 .venv/bin/python -m pytest tests/ops/test_watchdog.py tests/ops/test_supervisor_packaging.py tests/ops/test_autonomy_qualification.py tests/api/test_platform_routes.py tests/broker_api/test_kite_session.py -q --tb=short --disable-warnings` — 95 passed
+- `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated HOSTED_ISOLATION_TEST=1 timeout 120 .venv/bin/python -m pytest tests/strategies/test_supervisor_process.py -k isolat -q --tb=short --disable-warnings` — 2 passed, 8 deselected
+- `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated RECONCILIATION_PG_ADMIN=postgresql://postgres:testonly@127.0.0.1:15433/postgres HOSTED_FOUNDATION_PG_URL=postgresql://postgres:testonly@127.0.0.1:15433/postgres timeout --signal=INT 1100 .venv/bin/python -m pytest tests/integration/test_hosted_supervisor_lifecycle_postgres.py -k 'restart or orphan_recovery' -v --tb=short --show-capture=no --disable-warnings > /tmp/kite-h1-test_hosted_supervisor_lifecycle_postgres-py.log 2>&1; result=$?; tail -18 /tmp/kite-h1-test_hosted_supervisor_lifecycle_postgres-py.log; exit $result` — 31 passed, 15 deselected
+- `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated RECONCILIATION_PG_ADMIN=postgresql://postgres:testonly@127.0.0.1:15433/postgres AUTONOMY_MATRIX_PG_TEST=1 SESSION_DECISION_PG_TEST=1 timeout --signal=INT 1100 .venv/bin/python -m pytest tests/integration/test_autonomy_trigger_matrix_postgres.py tests/integration/test_autonomy_milestone_postgres.py -v --tb=short --show-capture=no --disable-warnings > /tmp/kite-h1-test_autonomy_milestone_postgres-py.log 2>&1; result=$?; tail -18 /tmp/kite-h1-test_autonomy_milestone_postgres-py.log; exit $result` — 170 passed, including 169 simulated trigger cases and the synthetic recovery milestone. These do not exercise every real broker path.
+- `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated RECONCILIATION_PG_ADMIN=postgresql://postgres:testonly@127.0.0.1:15433/postgres timeout --signal=INT 1100 .venv/bin/python -m pytest tests/integration/test_autonomy_milestone_postgres.py -v --tb=short --show-capture=no --disable-warnings > /tmp/kite-h1-test_autonomy_milestone_postgres-py.log 2>&1; result=$?; tail -18 /tmp/kite-h1-test_autonomy_milestone_postgres-py.log; exit $result` — 2 passed including the lock transfer and budget continuity test
+- `.venv/bin/python -c 'from scripts.autonomy_qualification import template,build_report; from pathlib import Path; r=build_report(template(),Path(".")); print(r["status"],r["authorizes_live"],len(r["candidates"])); assert not r["authorizes_live"] and all(c["status"]=="unqualified" for c in r["candidates"])'` — All 13 empty actions unqualified, authorizes_live false
+- `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated .venv/bin/python -m pytest tests/strategies/test_hosted_harness_assertions.py -q --tb=short` — 30 passed initially. All 31 passed with grant and run binding assertions.
+**Diagnostic exposed missing contract-level Greek timestamps.**
+
+```sh
+PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated ACCEPTANCE_ADMIN_DSN=postgresql://postgres:testonly@127.0.0.1:15433/postgres timeout 650 .venv/bin/python -c 'import tempfile, pathlib
+from examples.hosted_platform import run_phase5_acceptance as harness
+base = pathlib.Path(tempfile.mkdtemp(prefix="kite-h1-paper-"))
+harness.WORKSPACE = base / "workspace"
+harness.EVIDENCE_DIR = base / "evidence"
+raise SystemExit(harness.main(["--only","options_restart_hold_close","--timeout","180"]))' > /tmp/kite-h1-acceptance.log 2>&1; result=$?; tail -9 /tmp/kite-h1-acceptance.log; exit $result
+```
+
+**First attempts exposed expired test contracts, an empty order book in place of a failed read and missing timestamps. Both repaired scenarios then passed.**
+
+```sh
+PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated ACCEPTANCE_ADMIN_DSN=postgresql://postgres:testonly@127.0.0.1:15433/postgres timeout 650 .venv/bin/python -c 'import tempfile, pathlib
+from examples.hosted_platform import run_phase5_acceptance as harness
+base = pathlib.Path(tempfile.mkdtemp(prefix="kite-h1-paper-"))
+harness.WORKSPACE = base / "workspace"
+harness.EVIDENCE_DIR = base / "evidence"
+raise SystemExit(harness.main(["--only","options_restart_hold_close,recovery","--timeout","180"]))' > /tmp/kite-h1-acceptance.log 2>&1; result=$?; tail -9 /tmp/kite-h1-acceptance.log; exit $result
+```
+
+**Autonomous paper scenario passed in isolation**
+
+```sh
+PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated ACCEPTANCE_ADMIN_DSN=postgresql://postgres:testonly@127.0.0.1:15433/postgres timeout 650 .venv/bin/python -c 'import tempfile, pathlib
+from examples.hosted_platform import run_phase5_acceptance as harness
+base = pathlib.Path(tempfile.mkdtemp(prefix="kite-h1-paper-"))
+harness.WORKSPACE = base / "workspace"
+harness.EVIDENCE_DIR = base / "evidence"
+raise SystemExit(harness.main(["--only","options_autonomous_restart_hold_close","--timeout","180"]))' > /tmp/kite-h1-autonomous.log 2>&1; result=$?; tail -9 /tmp/kite-h1-autonomous.log; exit $result
+```
+
+**All three scenarios passed together. Redis event publication and owner notification delivery were not exercised successfully.**
+
+```sh
+PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated ACCEPTANCE_ADMIN_DSN=postgresql://postgres:testonly@127.0.0.1:15433/postgres timeout 650 .venv/bin/python -c 'import tempfile, pathlib
+from examples.hosted_platform import run_phase5_acceptance as harness
+base = pathlib.Path(tempfile.mkdtemp(prefix="kite-h1-paper-"))
+harness.WORKSPACE = base / "workspace"
+harness.EVIDENCE_DIR = base / "evidence"
+raise SystemExit(harness.main(["--only","options_restart_hold_close,options_autonomous_restart_hold_close,recovery","--timeout","180"]))' > /tmp/kite-h1-combined.log 2>&1; result=$?; tail -9 /tmp/kite-h1-combined.log; exit $result
+```
+
+**Protection transfer passed on the autonomous paper account before enabling the checks permanently in the opt-in scenario.**
+
+```sh
+PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated ACCEPTANCE_ADMIN_DSN=postgresql://postgres:testonly@127.0.0.1:15433/postgres timeout 650 .venv/bin/python -c 'import tempfile, pathlib
+from examples.hosted_platform import run_phase5_acceptance as harness
+base = pathlib.Path(tempfile.mkdtemp(prefix="kite-h1-paper-"))
+harness.WORKSPACE = base / "workspace"
+harness.EVIDENCE_DIR = base / "evidence"
+harness.SCENARIOS["options_autonomous_restart_hold_close"].update(stale_exit_policy="exit_on_worker_stale", protection_handover=True)
+raise SystemExit(harness.main(["--only","options_autonomous_restart_hold_close","--timeout","180"]))' > /tmp/kite-h1-autoowner.log 2>&1; result=$?; tail -9 /tmp/kite-h1-autoowner.log; exit $result
+```
+
+**All three scenarios passed again with protection ownership checks enabled. The 31 harness assertions also passed again.**
+
+```sh
+PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated ACCEPTANCE_ADMIN_DSN=postgresql://postgres:testonly@127.0.0.1:15433/postgres timeout 650 .venv/bin/python -c 'import tempfile, pathlib
+from examples.hosted_platform import run_phase5_acceptance as harness
+base = pathlib.Path(tempfile.mkdtemp(prefix="kite-h1-paper-"))
+harness.WORKSPACE = base / "workspace"
+harness.EVIDENCE_DIR = base / "evidence"
+raise SystemExit(harness.main(["--only","options_restart_hold_close,options_autonomous_restart_hold_close,recovery","--timeout","180"]))' > /tmp/kite-h1-final-owner.log 2>&1; result=$?; tail -9 /tmp/kite-h1-final-owner.log; exit $result
+```
