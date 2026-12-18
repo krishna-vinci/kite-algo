@@ -1277,3 +1277,30 @@ umask 022; PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgre
 PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated .venv/bin/python -m pytest tests/strategies/test_market_session.py tests/strategies/test_mis_squareoff_harness.py tests/strategies/test_schedule_next_occurrence.py tests/options/test_expiry_policy.py tests/options/test_options_market_expiry_selectors.py -q -rs --tb=short --disable-warnings
 PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated .venv/bin/python -B /tmp/kite-pilot-ops.uh1NhC/watchdog_route_drill.py
 ```
+
+## Stage 6n · One hosted worker at twice the recorded peak
+
+**Pass for the one-worker diagnostic. Keep the release hold.** The same 4,785 NIFTY arrival offsets used in 6j were played over 600 seconds. All 4,785 callbacks committed one consecutive no-op each. The final state, revision and cursor agreed at 4,785. Zero queue drops, gaps, pending triggers or execution requests. On 23 occasions the next input arrived before the worker received the prior response. It continued each time, including beyond updates 234 and 235, which reached the ledger timestamp in 46.161 and 38.758 ms.
+
+| From scheduled arrival, milliseconds | p50 | p95 | p99 | Maximum |
+| --- | ---: | ---: | ---: | ---: |
+| PostgreSQL row timestamp | 39.259 | 61.969 | 88.539 | 169.798 |
+| API commit response ready | 43.156 | 73.781 | 104.563 | 182.565 |
+| SDK received the receipt | 43.722 | 74.365 | 105.151 | 183.107 |
+
+The row timestamp is recorded within the transaction. Worker receipt includes the return path after commit. Use that last row for observed worker latency. The child issued 118 successful progress requests. The fixture independently called the supervisor heartbeat service 19 times every 30 seconds with a 120-second lease. Both timestamps persisted. A separate six-second smoke passed 48/48 and the earlier 70-second slice on de8f112 passed 558/558.
+
+**Method and limits.** The immutable 7c7b5cb SDK ran on CPython 3.14.0 in a child process against a loopback CPython 3.11.2 API, with worker authorization, SSE, ordered market queue, the observation callback from `paper_session_capture.py` and disposable PostgreSQL. The replay used synthetic prices, sequence numbers, calendar and instruments. No order-producing callbacks, Go feed, Redis, gateway, actual supervisor process or broker were involved. The original recording cannot demonstrate price-dependent behavior or original feed completeness. The spread and ETF used separate synthetic markets in 6l. This result does not measure simultaneous exits, protection latency or capacity across setups. The 6j mixed-load and protection limits still apply.
+
+**Fixture correction.** The first timing fixture supplied a protocol-zero socket. The installed asyncio stack omitted TCP_NODELAY. A standalone HTTP probe reproduced approximately 44 ms per response versus 0.8–0.9 ms with explicit IPPROTO_TCP, matching the protocol used by Uvicorn's normal host/port listener. Only the scratch listener changed. The old 6j overload results were not rerated.
+
+**Evidence.** Local-only artifacts under `_local/autonomy/pilot-sdk-replay/`. Input SHA-256 `3b442191acb5086a2db32118a5f11daf4e30d340a2dee8e3cd788ebbf69e77d9`. Full log SHA-256 `dbea9d6d335c0a54e8ef7108ad929d096dc834131d9f77768e65e16621f2c00c`. Each replay command passed one targeted check. The master §5.7 and this report record the results.
+
+```sh
+scratch=/home/krishna/kite-algo/_local/autonomy/pilot-sdk-replay
+/bin/sh "$scratch/run.sh" /home/krishna/kite-algo/_local/autonomy/h1-e20eec3.bOOEXQ/de8f112/source de8f11283f405ada53281fa7b85b1da57e23e3f1 70
+/bin/sh "$scratch/run.sh" "$scratch/candidate-7c7b5cb" 7c7b5cbed509e2c840ab518ce85012d10dbdff2e 6
+/bin/sh "$scratch/run.sh" "$scratch/candidate-7c7b5cb" 7c7b5cbed509e2c840ab518ce85012d10dbdff2e 600
+PYTHONDONTWRITEBYTECODE=1 PYTHON_DOTENV_DISABLED=1 .venv/bin/python -B "$scratch/http_probe.py"
+PYTHONDONTWRITEBYTECODE=1 PYTHON_DOTENV_DISABLED=1 TCP_EXPLICIT=1 .venv/bin/python -B "$scratch/http_probe.py"
+```
