@@ -216,6 +216,7 @@ export type HostedTargets = {
  * says anything decides the book shown first. If that is a test-only or unknown mode the first book is practice,
  * never a live default further down; a confirmed live book stays a selectable, labelled choice. A schedule that
  * could not be read warns about possible real orders but adds no book to choose.
+ * A stopped job can leave positions. Its book stays selectable without becoming primary.
  */
 export function hostedTargets({ defaultMode, schedule, scheduleUnknown, jobs }: {
   defaultMode: string;
@@ -229,7 +230,7 @@ export function hostedTargets({ defaultMode, schedule, scheduleUnknown, jobs }: 
   const decider = chain.find((mode) => String(mode ?? "").trim() !== "");
   const primary = hostedScopeOf(decider) ?? PAPER_MODE;
   const scopes = new Set<HostedScope>([primary]);
-  for (const mode of chain) {
+  for (const mode of [...chain, ...(jobs ?? []).map((job) => job.execution_mode)]) {
     const scope = hostedScopeOf(mode);
     if (scope) scopes.add(scope);
   }

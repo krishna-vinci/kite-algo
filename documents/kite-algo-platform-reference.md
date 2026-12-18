@@ -1571,3 +1571,9 @@ Money can pin the optional account split alongside an individual allocation. The
 ### Protection under load · 18 December 2026
 
 `WorkerProtectionRuntime` retains the lock of the individual run while giving the evaluation slot back ahead of paced live structure submissions. Up to three live structure calls proceed at once, capped by the configured evaluation concurrency. Paper keeps the existing evaluation bound. The writer retains its admission, rate and final ownership checks. Session decisions use a lighter previous-state read, and no-op commits condition the update on the full binding, trigger and revision. [Qualification measurements](operations/autonomy-engineering-review.md#stage-6a--latency) still fail the timer regression limit.
+
+### Option handoff and action scope · 18 December 2026
+
+- A dependent entry short needs confirmed ledger fills and fresh hedge inventory at writer preflight. The adapter checks the frozen contract, quantities, working orders, prior sales, pending closes, release deadline, exit state and quote freshness. It repeats local entry and quote guards at the writer callback. The final broker read and actual send remain separate operations.
+- Governed option reductions check pending orders and fills at handoff. An empty or incomplete inventory cannot by itself prove a short closed, a hedge releasable or a structure flat. Verified manual closure information survives incident refreshes. A replacement lot cannot be used by that old exit. See `entry_abort.py`, `live_adapter.py`, `manual_intervention.py` and `staged_exit.py`.
+- `OwnerActionsService.flatten` checks that the requested book matches its pinned account before any job stop, approval withdrawal or durable Flatten operation. Active jobs and approvals are selected by account and environment. The frontend also keeps confirmed books in the loaded job history selectable after the worker ends. The primary view still follows the active job, schedule and default.

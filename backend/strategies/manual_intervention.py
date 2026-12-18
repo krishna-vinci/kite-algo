@@ -71,6 +71,18 @@ def _matches_structure(policy, run):
     return all(policy.get(k) == v for k, v in binding(run).items())
 
 
+def _closed_legs(legs):
+    return {(leg["exchange"], leg["tradingsymbol"], leg["product"]): leg
+            for leg in legs if leg.get("expected") and leg.get("remaining") == 0}
+
+
+def closed_legs(incident):
+    """Previously verified closures fence replacement inventory, never authorize a send."""
+    # Before the durable list existed, the last verified observation was all we kept.
+    previous = incident.get("legs") if incident.get("detected_at") and not incident.get("needs_action") else None
+    return _closed_legs(incident.get("closed_legs") or previous or [])
+
+
 def view(policy, run):
     incident = policy.get("incident")
     matches = _matches_structure(policy, run)
@@ -199,6 +211,14 @@ def reconcile(factory, store, observed, evidence, clock):
         if not incident:
             incident = policy["incident"] = {"incident_id": str(uuid4()), "state": "review"}
         before = json.dumps(incident, sort_keys=True)
+        closed = closed_legs(incident)
+        if evidence.get("verified"):
+            closed.update(_closed_legs(evidence.get("legs") or []))
+        if closed:
+            incident["closed_legs"] = list(closed.values())
+            if any(leg.get("remaining") and (leg["exchange"], leg["tradingsymbol"], leg["product"]) in closed
+                   for leg in evidence.get("legs") or []):
+                evidence = {**evidence, "needs_action": "manual_leg_reopened"}
         if evidence.get("verified") and incident["state"] == "review":
             incident.update(state="waiting", detected_at=now.isoformat(),
                             deadline=(now + timedelta(seconds=60)).isoformat())

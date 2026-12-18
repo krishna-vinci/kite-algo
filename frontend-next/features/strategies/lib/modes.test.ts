@@ -209,6 +209,13 @@ describe("hostedTargets", () => {
     expect(hostedTargets({ ...base, jobs: [job({ status: "stopped", execution_mode: "live" })] }).primary).toBe("paper");
   });
 
+  it("keeps a stopped live job's book selectable without changing the test-only default", () => {
+    const targets = hostedTargets({
+      ...base, defaultMode: "dry_run", jobs: [job({ status: "stopped", execution_mode: "live" })],
+    });
+    expect(targets).toMatchObject({ primary: "paper", scopes: ["paper", "live"], realOrders: true, mixed: true });
+  });
+
   it("never reads a test-only or unknown mode as live, and flags an unreadable schedule", () => {
     const none = hostedTargets({ ...base, defaultMode: "dry_run" });
     expect(none).toMatchObject({ primary: "paper", scopes: ["paper"], realOrders: false, mixed: false });

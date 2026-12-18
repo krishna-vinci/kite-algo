@@ -2559,6 +2559,7 @@ async def test_a_released_reservation_blocks_the_gated_release_by_name(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("abort", [
     "owner_lost", "hedge_gone", "writer_race", "protection", "owner_claim", "claim", "kill_switch",
+    "queued_hedge_gone", "queued_hedge_held",
 ])
 async def test_an_entry_whose_job_died_after_the_hedge_fill_closes_the_hedge_and_never_sends_the_short(
     pg, live_env, _margin_boundary, monkeypatch, abort,
@@ -2584,11 +2585,26 @@ async def test_an_entry_whose_job_died_after_the_hedge_fill_closes_the_hedge_and
     broker_calls = []
 
     class _Broker:
+        def positions(self):
+            if abort == "queued_hedge_gone":
+                return {"net": []}
+            return _fake_kite_positions(pg["factory"], live_env["account_scope"])
+
+        def orders(self):
+            return [dict(exchange="NFO", product="NRML", tradingsymbol=OPT_HEDGE,
+                         instrument_token=OPT_HEDGE_TOKEN, transaction_type="BUY", status="COMPLETE",
+                         order_id="O-1", filled_quantity=75)]
+
         async def handle(self, intent, *, context=None):
             if abort == "writer_race" and intent.payload["order"]["transaction_type"] == "SELL":
                 record_protection_fill()
                 with pg["factory"].begin() as session:
                     context["on_claim"](session, "writer-race")
+            if abort.startswith("queued_") and intent.payload["order"]["transaction_type"] == "SELL":
+                with pg["factory"].begin() as session:
+                    context["on_claim"](session, "queued-short")
+                await context["before_send"](self)
+                context["send_guard"]()
             broker_calls.append(intent)
             return {"result": {"order_id": f"O-{len(broker_calls)}"}}
 
@@ -2635,7 +2651,15 @@ async def test_an_entry_whose_job_died_after_the_hedge_fill_closes_the_hedge_and
                 "source": "hosted_option_protection_ingestion",
             }], dedupe_key="dedupe_key")
 
-        if abort == "hedge_gone":
+        if abort == "queued_hedge_held":
+            assert (await executor.release_sequence())["released"] == 1, short_step()
+            assert len(broker_calls) == 2 and short_step()["state"] == "pending"
+            return
+        elif abort == "queued_hedge_gone":
+            assert (await executor.release_sequence())["released"] == 0, short_step()
+            assert store.get_run(option_run_id).status == "exiting", short_step()
+            reason = HEDGE_GONE
+        elif abort == "hedge_gone":
             original_quote = executor._quote_reader
             with monkeypatch.context() as patch:
                 patch.setattr(executor, "_quote_reader", lambda leg: {

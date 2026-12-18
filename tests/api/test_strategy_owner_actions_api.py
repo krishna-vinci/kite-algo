@@ -1212,6 +1212,7 @@ def _seed_job(
     owner_id="app:admin",
     handoff_at=None,
     attempt=1,
+    execution_mode="paper",
 ):
     """A hosted job through the REAL repository, then its live status."""
     from backend.strategies import service as strategy_service
@@ -1231,7 +1232,7 @@ def _seed_job(
         version_id=version.id,
         owner_id=owner_id,
         job_kind="finite",
-        execution_mode="paper",
+        execution_mode=execution_mode,
         params={},
         attempt=int(attempt),
     )
@@ -1260,6 +1261,7 @@ def _seed_approval(
     account=ACCOUNT,
     request_status="queued",
     refusal_code=None,
+    environment="paper",
 ):
     """One durable ACTIVE owner approval, held on its execution request row."""
     now = datetime.now(timezone.utc)
@@ -1268,6 +1270,7 @@ def _seed_approval(
         plan_id=str(plan_id),
         strategy_id=str(strategy_id),
         account_id=account,
+        execution_environment=environment,
         owner_id="app:admin",
         plan_hash="hash-approved",
         request_id=f"holder-{approval_id}",
@@ -1834,6 +1837,45 @@ async def test_flatten_refuses_while_a_running_evaluation_cannot_be_proven_stopp
         {"strategy": strategy_id},
     )
     assert "flatten_stop_evaluator" in [row["reason_code"] for row in journal]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("environment", ["paper", "dry_run"])
+async def test_wrong_book_flatten_cannot_stop_a_live_job(session_factory, monkeypatch, environment):
+    account = "kite:liveuser"
+    monkeypatch.setenv("HOSTED_STRATEGY_ACCOUNT_SCOPES", account)
+    async with _client(session_factory, monkeypatch) as client:
+        strategy_id = await _create_live_strategy(client, account)
+        _seed_job(session_factory, strategy_id=strategy_id, execution_mode="live")
+        response = await client.post(
+            _flatten_url(strategy_id), params={"environment": environment},
+            json={"reason": "owner_flatten", "stop_evaluator": True},
+        )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["rejection_reason"] == "FLATTEN_ENVIRONMENT_MISMATCH"
+    assert _rows(session_factory, "SELECT status FROM strategy_jobs")[0]["status"] == "queued"
+    assert _rows(session_factory, "SELECT operation_id FROM strategy_flatten_operations") == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("account", [ACCOUNT, "kite:liveuser"])
+async def test_flatten_ignores_dry_run_job_and_approval_in_the_same_account(session_factory, monkeypatch, account):
+    monkeypatch.setenv("HOSTED_STRATEGY_ACCOUNT_SCOPES", account)
+    async with _client(session_factory, monkeypatch) as client:
+        strategy_id = await _create(client) if account == ACCOUNT else await _create_live_strategy(client, account)
+        _seed_job(session_factory, strategy_id=strategy_id, execution_mode="dry_run")
+        _seed_plan(session_factory, strategy_id=strategy_id, plan_id="plan-approved",
+                   resolved=_resolved_plan(), account=account, environment="dry_run")
+        _seed_approval(session_factory, strategy_id=strategy_id, environment="dry_run", account=account)
+        response = await _post_flatten(client, strategy_id)
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "complete"
+    assert body["stop"]["jobs"] == body["stop"]["approvals"] == []
+    assert _rows(session_factory, "SELECT status FROM strategy_jobs")[0]["status"] == "queued"
+    assert _rows(session_factory, "SELECT approval_status FROM hosted_execution_requests")[0]["approval_status"] == "active"
 
 
 @pytest.mark.asyncio
@@ -2805,7 +2847,7 @@ async def test_live_flatten_withdraws_the_approval_of_a_withheld_sell(session_fa
         strategy_id = await _create_live_strategy(client, account)
     _seed_plan(session_factory, strategy_id=strategy_id, plan_id="plan-approved", resolved=_resolved_plan(),
                account=account)
-    _seed_approval(session_factory, strategy_id=strategy_id, account=account)
+    _seed_approval(session_factory, strategy_id=strategy_id, account=account, environment="live")
     _seed_live_claim(session_factory, strategy_id=strategy_id, plan_id="plan-approved", account=account,
                      order_id="", state="withheld")
     with session_factory.begin() as db:

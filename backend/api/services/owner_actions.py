@@ -43,6 +43,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from fastapi import HTTPException
 from sqlalchemy import select, text
 
+from backend.algo_runtime.account_scope import parse_account_scope
 from backend.api.services.hosted_strategy_authz import authorize_account_scope
 from backend.broker_api.orders.projection_status import DERIVED_ORDER_STATUSES
 from backend.options.execution.repair import (
@@ -63,7 +64,7 @@ from backend.strategies.attribution_models import (
     StrategyRunBinding,
 )
 from backend.strategies.financing import opens_or_grows_exposure
-from backend.strategies.models import HostedExecutionRequest
+from backend.strategies.models import HostedExecutionRequest, StrategyJob
 from backend.strategies.live_states import LIVE_UNRESOLVED_STATES
 
 #: Coverage verdict. ``unknown`` means the list is NOT complete.
@@ -113,9 +114,9 @@ DEAD_SUBMISSION_EVALUATION_ACTIVE = "DEAD_SUBMISSION_EVALUATION_ACTIVE"
 
 # ---- flatten (B2.6b S3, §3) -----------------------------------------------
 
-#: The one pre-action refusal: flatten may not start while a live evaluation
-#: authority could still place work, and nothing is moved when it is returned.
+#: Flatten needs a matching book and proof its evaluator cannot still trade.
 FLATTEN_EVALUATION_ACTIVE = "FLATTEN_EVALUATION_ACTIVE"
+FLATTEN_ENVIRONMENT_MISMATCH = "FLATTEN_ENVIRONMENT_MISMATCH"
 #: Unanswered work the platform cannot resolve on its own must be dispositioned
 #: first (§3 step 2): flatten never guesses whether an order exists.
 DEAD_SUBMISSION_UNRESOLVED = "DEAD_SUBMISSION_UNRESOLVED"
@@ -2261,30 +2262,27 @@ class OwnerActionsService:
 
         Two sources, both the platform's own: the hosted job ledger
         (``queued`` / ``starting`` / ``running``) and an ACTIVE approval for the
-        strategy in this account - the record S1's dead-submission path already
-        treats as evaluation authority. An unreadable read is ``None``, never an
-        absence of authority, so the caller refuses instead of flattening a book
-        something else may still be trading.
+        strategy in this account and environment. An unreadable read is
+        ``None``, so the caller refuses to flatten a potentially active book.
         """
         jobs: Optional[List[Any]] = None
         owner_id = str(scope.get("owner_id") or "")
-        if self.repository is not None and owner_id:
-            try:
-                rows = self.repository.list_jobs_for_strategy(
-                    owner_id, str(scope["strategy_id"]), limit=200
-                )
-            except Exception:  # noqa: BLE001 - unreadable authority is not absent
-                rows = None
-            if rows is not None:
-                jobs = [
-                    row
-                    for row in rows
-                    if str(getattr(row, "status", "") or "") in ACTIVE_JOB_STATUSES
-                ]
         approvals: Optional[List[str]] = None
         ignored_approvals: List[Dict[str, Any]] = []
         try:
             with self.session_factory() as session:
+                # Active jobs may predate the latest page of job history. Read
+                # the exact book both before stopping and when proving it quiet.
+                if self.repository is not None and owner_id:
+                    jobs = session.execute(
+                        select(StrategyJob).where(
+                            StrategyJob.owner_id == owner_id,
+                            StrategyJob.strategy_id == str(scope["strategy_id"]),
+                            StrategyJob.account_scope == str(scope["account_id"]),
+                            StrategyJob.execution_mode == str(scope["execution_environment"]),
+                            StrategyJob.status.in_(ACTIVE_JOB_STATUSES),
+                        )
+                    ).scalars().all()
                 rows = session.execute(
                     select(
                         HostedExecutionRequest.approval_id,
@@ -2292,6 +2290,7 @@ class OwnerActionsService:
                     ).where(
                         HostedExecutionRequest.canonical_strategy_id == str(scope["strategy_id"]),
                         HostedExecutionRequest.account_id == str(scope["account_id"]),
+                        HostedExecutionRequest.execution_environment == str(scope["execution_environment"]),
                         HostedExecutionRequest.approval_status == "active",
                     )
                 ).all()
@@ -3479,6 +3478,14 @@ class OwnerActionsService:
         return out
 
     async def flatten(self, scope: Mapping[str, Any], *, reason: str, stop_evaluator: bool, actor: str):
+        # Dry runs have no tradable book. Reject mismatches before opening a
+        # durable operation, stopping an evaluator or withdrawing approvals.
+        try:
+            book = parse_account_scope(scope["account_id"]).mode
+        except ValueError as exc:
+            raise OwnerActionRefusal(FLATTEN_ENVIRONMENT_MISMATCH) from exc
+        if scope["execution_environment"] != book:
+            raise OwnerActionRefusal(FLATTEN_ENVIRONMENT_MISMATCH)
         if scope["execution_environment"] != "live":
             return await self._run_flatten(scope, reason=reason, stop_evaluator=stop_evaluator, actor=actor)
 

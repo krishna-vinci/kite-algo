@@ -684,18 +684,66 @@ def test_entry_credit_scales_with_quantity_without_reuse(hedged_entry):
     assert option_entry_net_band_evidence(short, parent, [{**fill, "plan_id": "other"}]) == {}
 
 
-@pytest.mark.parametrize("dependent,blocked", [(False, True), (True, True), (True, False)])
-def test_option_increase_rechecks_incident_at_writer(hedged_entry, monkeypatch, dependent, blocked):
+@pytest.mark.parametrize("dependent,change,reason", [
+    (False, "incident", "OPTION_MANUAL_INTERVENTION"),
+    (True, "incident", "OPTION_MANUAL_INTERVENTION"),
+    (True, "held", None),
+    (True, "sold", "OPTION_HEDGE_NO_LONGER_HELD"),
+    (True, "selling", "OPTION_HEDGE_UNVERIFIED"),
+    (True, "repurchased", "OPTION_HEDGE_UNVERIFIED"),
+    (True, "prior_cycle", None),
+    (True, "pending_close", "OPTION_HEDGE_UNVERIFIED"),
+    (True, "expired", "OPTION_SHORT_RELEASE_DEADLINE_EXCEEDED"),
+    (True, "exiting", "OPTION_RUN_EXITING"),
+    (False, "stale", "OPTION_ENTRY_QUOTE_STALE"),
+    (False, "future", "OPTION_ENTRY_QUOTE_STALE"),
+])
+def test_option_increase_rechecks_incident_at_writer(hedged_entry, monkeypatch, dependent, change, reason):
     from contextlib import nullcontext
+    from backend.broker_api.orders import admission
+    from backend.options.execution import entry_abort
     from backend.options.protection import backup_stop
     from backend.strategies import financing, manual_intervention
 
+    parent, short, fill = hedged_entry
+    hedge = parent["step_spec"][0]
+    hedge.detail["option"]["broker_token"] = 42
+    parent["step_spec"][0] = replace(hedge, broker_exchange="NFO", broker_symbol="HEDGE", product="NRML")
+    parent["detail"]["legs"]["1"]["filled_at"] = NOW.isoformat()
+    run = SimpleNamespace(strategy_run_id="option-run", status="entering", metadata={}, trades=[fill])
+    db = Mock(scalar=Mock(return_value=None))
+    position = dict(exchange="NFO", tradingsymbol="HEDGE", product="NRML", instrument_token=42,
+                    quantity=75, day_buy_quantity=75, day_sell_quantity=0)
+    orders = []
+    if change == "selling":
+        orders.append({**position, "transaction_type": "SELL", "status": "OPEN"})
+    if change in ("repurchased", "prior_cycle"):
+        position.update(day_sell_quantity=75, day_buy_quantity=150)
+        sale = NOW + timedelta(seconds=1 if change == "repurchased" else -60)
+        orders.append({**position, "transaction_type": "SELL", "status": "COMPLETE",
+                       "filled_quantity": 75, "exchange_update_timestamp": sale})
+    kite = SimpleNamespace(positions=lambda: {"net": [] if change == "sold" else [position]}, orders=lambda: orders)
+    monkeypatch.setattr(LivePlanSequence, "get_execution", lambda *args, **kwargs: parent)
+    monkeypatch.setattr(DurableOptionRunStore, "get_run_in_session", lambda *args: run)
+    monkeypatch.setattr(entry_abort, "request_entry_exit", Mock())
+    monkeypatch.setattr(admission, "open_claims", Mock(return_value=[{"side": "SELL"}] if change == "pending_close" else []))
+    monkeypatch.setenv("OPTION_SHORT_RELEASE_DEADLINE_SECONDS", "60")
+
     class Broker(_FakeBroker):
         async def handle(self, intent, *, context=None):
-            if blocked:
+            context["on_claim"](db, "claim")
+            if change == "incident":
                 intervention.return_value = {"reason": "OPTION_MANUAL_INTERVENTION"}
-            if context.get("before_send"):
-                await context["before_send"](None)
+            if change == "expired":
+                adapter._clock = lambda: NOW + timedelta(seconds=60)
+            await context["before_send"](kite)
+            if change == "exiting":
+                run.metadata[entry_abort.EXIT_MARKER] = {"reason": "owner"}
+            if change == "stale":
+                adapter._clock = lambda: NOW + timedelta(seconds=6)
+            if change == "future":
+                adapter._clock = lambda: NOW - timedelta(seconds=6)
+            context["send_guard"]()
             return await super().handle(intent, context=context)
 
     intervention = Mock(return_value=None)
@@ -704,11 +752,11 @@ def test_option_increase_rechecks_incident_at_writer(hedged_entry, monkeypatch, 
     monkeypatch.setattr(backup_stop, "backup_increase_blocker", Mock(return_value=None))
     broker = Broker()
     adapter = _adapter(broker=broker)
-    adapter.session_factory = nullcontext
+    adapter.session_factory = lambda: nullcontext(db)
+    adapter.submissions.fence_placement = Mock()
     adapter._check_trading_funding = Mock()
     adapter.barrier = Mock()
     adapter.admission = SimpleNamespace(market_session_state=lambda *_: {"open": True})
-    parent, short, _ = hedged_entry
     spec = replace(short if dependent else parent["step_spec"][0],
                    product="NRML", broker_exchange="NFO", broker_symbol="OPTION")
     plan = dict(parent, plan_kind="option_structure", strategy_id="stg-A", account_id="kite:A")
@@ -716,10 +764,14 @@ def test_option_increase_rechecks_incident_at_writer(hedged_entry, monkeypatch, 
         plan, spec, binding={}, account_id="kite:A", strategy_id="stg-A",
         quote=_quote(ltp=148.55, bid=148.55) if dependent else _quote(ltp=196.05, ask=196.05),
     ))
-    intervention.assert_called_once_with(None, strategy_id="stg-A", account_id="kite:A")
-    if blocked:
+    intervention.assert_called_once_with(db, strategy_id="stg-A", account_id="kite:A")
+    if reason:
         assert result["state"] == "rejected" and result["detail"]["not_sent"]
-        assert result["detail"]["message"]["code"] == "OPTION_MANUAL_INTERVENTION"
+        if change == "incident":
+            assert result["detail"]["message"]["code"] == reason
+        else:
+            assert result["detail"]["reason_code"] == reason
+            entry_abort.request_entry_exit.assert_called_once()
         assert not broker.intents
     else:
         assert result["state"] == "pending" and len(broker.intents_of("place_order")) == 1
@@ -797,11 +849,13 @@ def test_trading_increase_rechecks_reserved_funding_at_writer(monkeypatch, case,
     (-100, "clear", None),
     (-100, "shared", "OPTION_CONTRACT_OWNERSHIP_CONFLICT"),
     (-100, "unknown", "Option contract ownership could not be verified"),
-    (0, "clear", "Kite shows less of this position than the exit would close"),
-    (None, "clear", "Kite positions could not be verified"),
+    (0, "clear", "EXIT_POSITION_CHANGED"),
+    (None, "clear", "EXIT_EVIDENCE_UNAVAILABLE"),
+    (-100, "manual_buy", "BROKER_ORDER_WORKING"),
 ])
 def test_live_option_reduction_checks_kite_before_placing(monkeypatch, net, ownership, reason):
     from contextlib import nullcontext
+    from backend.broker_api.orders import admission
     from backend.options.protection import backup_stop, shared_exit
 
     coordinate = ("NFO", "OPTION", "NRML")
@@ -809,9 +863,14 @@ def test_live_option_reduction_checks_kite_before_placing(monkeypatch, net, owne
                  side_effect=OSError() if ownership == "unknown" else None)
     monkeypatch.setattr(shared_exit, "overlapping_contracts", peers)
     monkeypatch.setattr(backup_stop, "cancel_backup_stops", Mock(return_value=True))
+    pending = []
+    monkeypatch.setattr(admission, "open_claims", lambda *_args, **_kwargs: pending)
 
     class Broker(_FakeBroker):
         async def handle(self, intent, *, context=None):
+            order = intent.payload["order"]
+            pending.append({"state": "pending", "side": "BUY", "broker_order_id": None,
+                            "filled_quantity": 0, "client_order_ref": order["attribution"]["client_order_ref"]})
             await context["before_send"](kite)
             return await super().handle(intent, context=context)
 
@@ -819,7 +878,9 @@ def test_live_option_reduction_checks_kite_before_placing(monkeypatch, net, owne
         "exchange": "NFO", "tradingsymbol": "OPTION", "product": "NRML",
         "instrument_token": 42, "quantity": net, "day_buy_quantity": 0, "day_sell_quantity": 100,
     }]}
-    kite = SimpleNamespace(positions=Mock(return_value=positions, side_effect=OSError() if net is None else None))
+    manual = dict(exchange="NFO", tradingsymbol="OPTION", product="NRML", status="OPEN", transaction_type="BUY")
+    kite = SimpleNamespace(positions=Mock(return_value=positions, side_effect=OSError() if net is None else None),
+                           orders=lambda: [manual] if ownership == "manual_buy" else [])
     broker = Broker()
     adapter = _adapter(broker=broker)
     adapter.session_factory = nullcontext
@@ -835,8 +896,11 @@ def test_live_option_reduction_checks_kite_before_placing(monkeypatch, net, owne
         {"plan_id": "plan-1", "plan_kind": "option_structure", "strategy_id": "stg-A", "account_id": "kite:A"}, spec,
         binding={"strategy_run_id": "run-1"}, account_id="kite:A", strategy_id="stg-A",
     ))
-    kite.positions.assert_called_once_with()
-    if net == -100:
+    if ownership == "manual_buy":
+        kite.positions.assert_not_called()
+    else:
+        kite.positions.assert_called_once_with()
+    if net == -100 and ownership != "manual_buy":
         peers.assert_called_once_with(None, account_id="kite:A", coordinates={coordinate},
                                       strategy_id="stg-A", option_run_id="opt-A")
     if reason is None:

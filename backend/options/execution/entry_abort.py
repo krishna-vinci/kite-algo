@@ -21,8 +21,10 @@ OWNER_EXIT = "OPTION_ENTRY_CANCELLED_BY_OWNER"
 PROTECTION_EXIT = "OPTION_RUN_EXITING"
 KILL_SWITCH_EXIT = "OPTION_ENTRY_CANCELLED_BY_KILL_SWITCH"
 HEDGE_GONE = "OPTION_HEDGE_NO_LONGER_HELD"
+HEDGE_UNVERIFIED = "OPTION_HEDGE_UNVERIFIED"
+STALE_ENTRY_QUOTE = "OPTION_ENTRY_QUOTE_STALE"
 SHORT_RELEASE_EXPIRED = "OPTION_SHORT_RELEASE_DEADLINE_EXCEEDED"
-ENTRY_RELEASE_ABORT_REASONS = (HEDGE_GONE, PROTECTION_EXIT, SHORT_RELEASE_EXPIRED)
+ENTRY_RELEASE_ABORT_REASONS = (HEDGE_GONE, HEDGE_UNVERIFIED, STALE_ENTRY_QUOTE, PROTECTION_EXIT, SHORT_RELEASE_EXPIRED)
 EXIT_MARKER = "interrupted_entry_exit"
 
 
@@ -67,6 +69,58 @@ def entry_short_stop_reason(run, parent, spec, *, now, session, require_confirme
             filled_at = max(datetime.fromisoformat(value) for value in fill_times)
             if now - filled_at >= timedelta(seconds=short_release_deadline_seconds()):
                 return SHORT_RELEASE_EXPIRED
+    return None
+
+
+def broker_hedge_stop_reason(session, account, parent, spec, positions, orders):
+    """A confirmed fill may already have been sold or have a sell queued in Kite."""
+    from backend.broker_api.core.timestamps import parse_kite_timestamp
+    from backend.broker_api.orders.admission import TERMINAL_ORDER_STATUSES, open_claims
+
+    if not isinstance(orders, list) or any(not isinstance(row, dict) or not row.get("tradingsymbol") for row in orders):
+        return HEDGE_UNVERIFIED
+    steps = {step.step_no: step for step in parent["step_spec"]}
+    for number in spec.depends_on:
+        hedge = steps[number]
+        option = hedge.detail["option"]
+        key = hedge.broker_exchange or hedge.exchange, hedge.broker_symbol or hedge.tradingsymbol, hedge.product
+        token = option.get("broker_token")
+        fill = parent["detail"]["legs"][str(number)]
+        if (hedge.side != "BUY" or hedge.quantity <= 0 or option.get("phase") != "entry"
+                or option.get("option_run_id") != spec.detail["option"]["option_run_id"]
+                or type(token) is not int or token <= 0 or not (fill.get("filled_at") or fill.get("at"))):
+            return HEDGE_UNVERIFIED
+        held = positions.get(key)
+        if not held or held.instrument_token != token or held.quantity != hedge.current_quantity + hedge.quantity:
+            return HEDGE_GONE
+        sold = 0
+        for order in orders:
+            if order["tradingsymbol"] != key[1]:
+                continue
+            if not order.get("exchange") or not order.get("product"):
+                return HEDGE_UNVERIFIED
+            if (order["exchange"], order["product"]) != (key[0], key[2]):
+                continue
+            if order.get("status") not in TERMINAL_ORDER_STATUSES or order.get("instrument_token") != token:
+                return HEDGE_UNVERIFIED
+            if order.get("transaction_type") == "SELL":
+                # A manual sell plus repurchase can leave the same net. Only
+                # sales conclusively predating this hedge belong to a prior cycle.
+                if type(order.get("filled_quantity")) is not int or order["filled_quantity"] < 0:
+                    return HEDGE_UNVERIFIED
+                if order["filled_quantity"]:
+                    sale = parse_kite_timestamp(order.get("exchange_update_timestamp"))
+                    bought = parse_kite_timestamp(fill.get("filled_at"))
+                    if sale is None or bought is None or sale >= bought.replace(microsecond=0):
+                        return HEDGE_UNVERIFIED
+                sold += order["filled_quantity"]
+            elif order.get("transaction_type") != "BUY":
+                return HEDGE_UNVERIFIED
+        # A just-filled manual sell may lead the positions snapshot.
+        if sold != held.day_sell_quantity or any(claim["side"] != "BUY" for claim in open_claims(
+            session, account_id=account, exchange=key[0], tradingsymbol=key[1], product=key[2],
+        )):
+            return HEDGE_UNVERIFIED
     return None
 
 

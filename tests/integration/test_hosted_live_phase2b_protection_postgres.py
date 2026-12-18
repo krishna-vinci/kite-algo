@@ -1449,8 +1449,12 @@ def _single_short_env(pg):
         pg["factory"],
         worker_run_id=seeded["run_id"],
         strategy_id=seeded["strategy_id"],
-        short_symbol="NIFTY26OCT25000CE",
-        hedge_symbol="NIFTY26OCT30000CE",
+        legs=[
+            dict(leg_id="leg-short", transaction_type="SELL", quantity=75, exchange="NFO", product="NRML",
+                 tradingsymbol="NIFTY26OCT25000CE", instrument_token=900001),
+            dict(leg_id="leg-hedge", transaction_type="BUY", quantity=75, exchange="NFO", product="NRML",
+                 tradingsymbol="NIFTY26OCT30000CE", instrument_token=900002),
+        ],
     )
     return broker, seeded, option_run
 
@@ -1469,12 +1473,13 @@ def _stage_states(pg, run_id: str) -> list:
 @pytest.mark.parametrize(
     ("short", "hedge", "expected"),
     [
-        (0, 75, [("NIFTY26OCT30000CE", "SELL", 75)]),
+        (None, 75, []),
+        (0, 75, []),
         (0, 0, []),
         (-42, 75, [("NIFTY26OCT25000CE", "BUY", 40)]),
         (-75, 0, [("NIFTY26OCT25000CE", "BUY", 75)]),
     ],
-    ids=["short-closed", "everything-closed", "partial-close", "hedge-closed"],
+    ids=["missing-short", "short-zero", "everything-zero", "partial-close", "hedge-closed"],
 )
 def test_protection_caps_closes_to_kite_net_positions(pg, monkeypatch, short, hedge, expected):
     from types import SimpleNamespace
@@ -1486,6 +1491,7 @@ def test_protection_caps_closes_to_kite_net_positions(pg, monkeypatch, short, he
     snapshot = _fake_kite_positions(pg["factory"], ACCOUNT, seeded_positions=True)
     for row in snapshot["net"]:
         row["quantity"] = short if row["instrument_token"] == 900001 else hedge
+    snapshot["net"] = [row for row in snapshot["net"] if row["quantity"] is not None]
     kite = SimpleNamespace(positions=lambda: snapshot)
     alerts = []
     monkeypatch.setattr("backend.api.services.protection_runtime.alert_owner_nowait", lambda **kw: alerts.append(kw))
@@ -1494,7 +1500,8 @@ def test_protection_caps_closes_to_kite_net_positions(pg, monkeypatch, short, he
 
     assert asyncio.run(runtime.evaluate_once())["errors"] == 0
     assert _placed_orders(broker) == expected
-    # Fake broker fills the stage, but has no app fill for the external close.
+    # Only the app's own buy-back can be proven. A later empty snapshot
+    # cannot establish what happened to the other quantities.
     for symbol, side, quantity in expected:
         token = 900001 if side == "BUY" else 900002
         _ingest_platform_order_fill(
@@ -1506,11 +1513,12 @@ def test_protection_caps_closes_to_kite_net_positions(pg, monkeypatch, short, he
     assert asyncio.run(runtime.evaluate_once())["errors"] == 0
     assert _placed_orders(broker) == expected
     recorded = DurableOptionRunStore(session_factory=pg["factory"]).get_run(option_run.strategy_run_id)
-    assert recorded.status == "exited"
-    assert recorded.metadata["protection_exit_evidence"] == "broker_positions_flat"
+    assert recorded.status == "entered"
+    assert "protection_exit_evidence" not in recorded.metadata
     assert len(recorded.trades) == len(option_run.trades) + len(expected)
-    assert _owner_row(pg["factory"], option_run.strategy_run_id)["state"] == "released"
-    assert _protection_state(pg, seeded["run_id"])["structure_exit_complete"] is True
+    assert _owner_row(pg["factory"], option_run.strategy_run_id)["state"] == "active"
+    assert _protection_state(pg, seeded["run_id"])["structure_exit_complete"] is False
+    assert any(alert["key"].startswith("option-protection:ownership:") for alert in alerts)
     cap_alerts = [alert for alert in alerts if alert["key"].startswith("option-protection:broker-cap:")]
     assert len(cap_alerts) == 1, alerts
 
@@ -1878,6 +1886,8 @@ def test_a_post_acceptance_timeout_via_orders_service_is_never_retried(pg, monke
     clock = _MoveableClock(datetime.now(timezone.utc))
     live_kite = _AcceptThenLoseResponseKite()
     live_kite.positions = lambda: _fake_kite_positions(pg["factory"], ACCOUNT, seeded_positions=True)
+    # The queued exit must verify the order book before the simulated lost reply.
+    live_kite.orders = lambda: []
     redis = _FakeAsyncRedis()
     # Point durable writes at the scratch database and idempotency at fake Redis.
     monkeypatch.setattr("backend.app.database.SessionLocal", pg["factory"])
@@ -1917,7 +1927,7 @@ def test_a_post_acceptance_timeout_via_orders_service_is_never_retried(pg, monke
     first = asyncio.run(evaluate())
     assert first["errors"] == 0, first
     # The broker DID take the order; the platform never got the reference back.
-    assert len(live_kite.placed) == 1, live_kite.placed
+    assert len(live_kite.placed) == 1, _protection_state(pg, seeded["run_id"])
     # The pre-send record the order path wrote is idless and marked failed.
     intent = _latest_live_order_intent(pg)
     assert intent is not None, "the production order path wrote no pre-send record"

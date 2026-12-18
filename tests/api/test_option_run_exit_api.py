@@ -1552,6 +1552,15 @@ def test_manual_discrepancy_needs_unlinked_fills_exclusive_book_and_clear_invent
         db.commit()
     incident = manual.reconcile(session_factory, store, run, observe(), lambda: now)
     assert incident["state"] == "waiting"
+    # A later external buy restores the old numerical net. Retain the
+    # authenticated manual sale across refreshes, even after a restart.
+    restored = [dict(leg, remaining=leg["expected"]) for leg in incident["legs"]]
+    for _ in range(2):
+        latest = manual.reconcile(session_factory, store, store.get_run(run_id),
+                                  {"changed": False, "legs": restored}, lambda: now)
+        assert latest["needs_action"] == "manual_leg_reopened"
+        proof, = latest["closed_legs"]
+        assert (proof["tradingsymbol"], proof["expected"], proof["remaining"]) == (HEDGE, 75, 0)
     run = store.get_run(run_id)
     run.status = "exited"
     with session_factory() as db:

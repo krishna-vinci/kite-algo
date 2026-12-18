@@ -87,7 +87,9 @@ def live_exit():
     staged.order_fills = Mock(return_value={})
     staged.order_terminal_status = Mock(return_value={})
 
-    async def submit(action_id=None):
+    async def submit(action_id=None, *, snapshot=None):
+        if snapshot is not None:
+            load_positions.return_value = snapshot
         return await staged.submit(
             worker_run={"strategy_run_id": "worker-test", "account_scope": "kite:test"},
             trigger={"status": "triggered"},
@@ -134,6 +136,10 @@ def live_exit():
     ("peer", 1, "OPTION_EXIT_OWNERSHIP_UNVERIFIED"),
     ("filled", 1, "OPTION_EXIT_QUANTITY_CHANGED"),
     ("short", 1, "OPTION_EXIT_SHORT_NOT_CLOSED"),
+    ("manual_short_closed", None, None),
+    ("manual_short_missing", 1, "OPTION_EXIT_SHORT_NOT_CLOSED"),
+    ("manual_short_stale", 1, "OPTION_EXIT_SHORT_NOT_CLOSED"),
+    ("replacement", 1, "OPTION_EXIT_OWNERSHIP_UNVERIFIED"),
 ])
 async def test_queued_protection_rechecks_each_leg(live_exit, monkeypatch, change, index, reason):
     from types import SimpleNamespace
@@ -153,9 +159,20 @@ async def test_queued_protection_rechecks_each_leg(live_exit, monkeypatch, chang
     if change == "net_shrank":
         for item in net:
             item.update(quantity=130, day_buy_quantity=130)
-    if change == "short":
+    if change == "short" or change.startswith("manual_short_"):
         run.legs.append(dict(run.legs[0], leg_id="short", tradingsymbol="NIFTY26D2225700CE",
                              instrument_token=1236, transaction_type="SELL"))
+    if change.startswith("manual_short_"):
+        run.trades.append(dict(leg_id="short", transaction_type="SELL", quantity=65))
+        run.protection = {"structure_digest": "current"}
+        net.append(dict(net[0], tradingsymbol="NIFTY26D2225700CE", instrument_token=1236,
+                        quantity=0, day_sell_quantity=65))
+        run.metadata["manual_intervention"] = dict(
+            account_id="kite:test", option_run_id=run.strategy_run_id, generation="1",
+            structure_digest="current", armed_at="2026-12-18T05:00:00+00:00",
+            incident=dict(state="claimed", incident_id="observed", detected_at="2026-12-18T05:01:00+00:00",
+                          legs=[dict(net[-1], expected=-65, remaining=0)]),
+        )
     kite = Mock()
     kite.positions.return_value = {"net": net}
     kite.orders.return_value = []
@@ -187,6 +204,15 @@ async def test_queued_protection_rechecks_each_leg(live_exit, monkeypatch, chang
                 elif change == "short":
                     net.append(dict(net[0], tradingsymbol="NIFTY26D2225700CE", instrument_token=1236,
                                     quantity=-5, day_buy_quantity=0, day_sell_quantity=5))
+                elif change == "manual_short_missing":
+                    net.pop()
+                elif change == "manual_short_stale":
+                    run.metadata["structure_generation"] = 2
+                elif change == "replacement":
+                    run.metadata["manual_intervention"] = dict(incident=dict(
+                        detected_at="2026-12-18T05:01:00+00:00", state="waiting",
+                        legs=[dict(net[1], expected=65, remaining=0)],
+                    ))
                 else:
                     run.trades.append(dict(leg_id=run.orders[-1]["legs"][i]["leg_id"],
                                            transaction_type="SELL", quantity=5))
@@ -210,6 +236,59 @@ async def test_queued_protection_rechecks_each_leg(live_exit, monkeypatch, chang
     assert blocked == ([] if index is None else [(index, reason)])
     assert sent == ([0, 1] if index is None else [1 - index])
     assert kite.positions.call_count == 3  # initial sizing plus one check for each queued leg
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("snapshot", ["missing_short", "explicit_zero", "empty"])
+async def test_open_short_needs_closure_evidence_before_hedge_or_completion(live_exit, snapshot):
+    submit, _, place, store, _, _ = live_exit
+    run = store.get_run.return_value
+    short = dict(run.legs[0], leg_id="short", tradingsymbol="NIFTY26D2225700CE",
+                 instrument_token=1236, transaction_type="SELL")
+    run.legs.append(short)
+    run.trades.append(dict(short, quantity=65))
+    positions = {}
+    if snapshot != "empty":
+        hedge = run.legs[0]["tradingsymbol"]
+        positions["NFO", hedge, "NRML"] = BrokerPosition("NFO", hedge, 1234, "NRML", 65, 65, 0)
+    if snapshot == "explicit_zero":
+        symbol = short["tradingsymbol"]
+        positions["NFO", symbol, "NRML"] = BrokerPosition("NFO", symbol, 1236, "NRML", 0, 0, 0)
+    result = await submit(snapshot=positions)
+    assert not result["complete"] and not result["submitted"]
+    assert result["reason"] == "option_ownership_unverified"
+    assert run.status == "entered"
+    place.assert_not_awaited()
+    store.claim_stage.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("short_open", [False, True])
+async def test_manual_close_never_retargets_replacement_hedge(live_exit, short_open):
+    submit, _, place, store, _, _ = live_exit
+    run = store.get_run.return_value
+    hedge = run.legs[0]
+    run.metadata["manual_intervention"] = dict(incident=dict(
+        state="claimed", needs_action="manual_leg_reopened",
+        closed_legs=[dict(hedge, expected=65, remaining=0)],
+        legs=[dict(hedge, expected=65, remaining=65)],
+    ))
+    symbol = hedge["tradingsymbol"]
+    positions = {("NFO", symbol, "NRML"): BrokerPosition("NFO", symbol, 1234, "NRML", 65, 130, 65)}
+    if short_open:
+        short = dict(hedge, leg_id="short", tradingsymbol="NIFTY26D2225700CE",
+                     instrument_token=1236, transaction_type="SELL")
+        run.legs.append(short)
+        run.trades.append(dict(short, quantity=65))
+        symbol = short["tradingsymbol"]
+        positions["NFO", symbol, "NRML"] = BrokerPosition("NFO", symbol, 1236, "NRML", -65, 0, 65)
+    result = await submit(snapshot=positions)
+    assert not result["complete"] and result["detail"]["reason"] == "option_ownership_unverified"
+    if short_open:
+        leg, = place.await_args.kwargs["legs"]
+        assert (leg["leg_id"], leg["transaction_type"], leg["quantity"]) == ("short", "BUY", 65)
+    else:
+        place.assert_not_awaited()
 
 
 @pytest.mark.asyncio

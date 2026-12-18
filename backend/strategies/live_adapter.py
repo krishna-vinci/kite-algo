@@ -1327,7 +1327,7 @@ class LivePlanAdapter:
         if as_of is None:
             raise LiveRefusal("LIVE_QUOTE_MISSING", {"plan_id": plan_id, "message": "quote carries no timestamp"})
         age = (self._clock() - as_of).total_seconds()
-        if age > self.quote_max_age_seconds:
+        if not 0 <= age <= self.quote_max_age_seconds:
             raise LiveRefusal(
                 "LIVE_QUOTE_STALE",
                 {"plan_id": plan_id, "age_seconds": age, "as_of": as_of.isoformat()},
@@ -2259,7 +2259,7 @@ class LivePlanAdapter:
             if portfolio_send_fenced(db, str(plan["plan_id"])):
                 raise OrderNotSent(409, "SUBMISSION_FENCED")
 
-    async def _send_preflight(self, kite, plan, leg, spec, quantity, side, quote, execution_order, *, roll_close_order=None):
+    async def _send_preflight(self, kite, plan, leg, spec, quantity, side, quote, execution_order, *, reduction_order=None):
         from .market_session import is_gated_exchange
 
         exchange = leg["broker_exchange"] or leg["exchange"]
@@ -2306,18 +2306,29 @@ class LivePlanAdapter:
 
         if not spec.increases_exposure:
             await asyncio.to_thread(self._check_reduction_size, plan, leg, spec.target_quantity, quantity, side)
-            if roll_close_order is not None:
-                await self._check_roll_close_at_handoff(kite, plan, roll_close_order, quantity if side == "SELL" else -quantity)
+            if reduction_order is not None and spec.lane != "option_structure":
+                await self._check_roll_close_at_handoff(kite, plan, reduction_order, quantity if side == "SELL" else -quantity)
                 return
             option = spec.detail.get("option") or {}
-            if spec.product != "CNC":
-                token = option.get("broker_token")
-                if token is not None:
-                    leg = {**leg, "broker_token": token}
-                await self._check_broker_reduction(kite, plan, leg, exchange, spec.product, quantity, side)
             if spec.lane == "option_structure":
+                from backend.broker_api.orders.exit_preflight import check_exit_at_handoff
+                from backend.broker_api.orders.models import PlaceOrderRequest
+
                 coordinate = (exchange, leg.get("broker_symbol") or leg["tradingsymbol"], spec.product)
-                await asyncio.to_thread(self._check_option_exit_ownership, plan, coordinate, option.get("option_run_id"))
+                try:
+                    async with asyncio.timeout(3):
+                        await check_exit_at_handoff(
+                            self.session_factory, kite, plan["account_id"],
+                            PlaceOrderRequest.model_validate(reduction_order),
+                            instrument_token=self._reduction_token(plan, leg, coordinate, option.get("broker_token")),
+                        )
+                        await asyncio.to_thread(self._check_option_exit_ownership, plan, coordinate, option.get("option_run_id"))
+                except OrderNotSent:
+                    raise
+                except Exception as exc:
+                    raise OrderNotSent(409, "EXIT_EVIDENCE_UNAVAILABLE") from exc
+            elif spec.product != "CNC":
+                await self._check_broker_reduction(kite, plan, leg, exchange, spec.product, quantity, side)
 
     def _check_trading_funding(self, kite, plan, spec):
         import math
@@ -2630,6 +2641,18 @@ class LivePlanAdapter:
             token=token, instrument_id=leg["instrument_id"], quantity=quantity, clock=self._clock,
         )
 
+    def _reduction_token(self, plan, leg, coordinate, token):
+        if token is None:
+            matching = [
+                frozen for frozen in self._legs(plan)
+                if str(frozen.get("instrument_id")) == leg["instrument_id"]
+                and (frozen.get("broker_exchange") or frozen.get("exchange"),
+                     frozen.get("broker_symbol") or frozen.get("tradingsymbol"), frozen.get("product")) == coordinate
+            ]
+            if len(matching) == 1:
+                token = matching[0].get("broker_token")
+        return token
+
     async def _check_broker_reduction(self, kite, plan, leg, exchange, product, quantity, side):
         from backend.execution.reduction.positions import PositionsUnavailable, read_positions
 
@@ -2640,17 +2663,7 @@ class LivePlanAdapter:
             raise OrderNotSent(409, "Kite positions could not be verified") from exc
         row = positions.get((exchange, symbol, product))
         if row is not None:
-            expected_token = leg.get("broker_token")
-            if expected_token is None:
-                matching = [
-                    frozen for frozen in self._legs(plan)
-                    if str(frozen.get("instrument_id")) == leg["instrument_id"]
-                    and frozen.get("product") == product
-                    and (frozen.get("broker_exchange") or frozen.get("exchange")) == exchange
-                    and (frozen.get("broker_symbol") or frozen.get("tradingsymbol")) == symbol
-                ]
-                if len(matching) == 1:
-                    expected_token = matching[0].get("broker_token")
+            expected_token = self._reduction_token(plan, leg, (exchange, symbol, product), leg.get("broker_token"))
             try:
                 token = int(expected_token)
             except (TypeError, ValueError, OverflowError) as exc:
@@ -2691,7 +2704,8 @@ class LivePlanAdapter:
         """
         from .live_sequence import LANE_MIS, RULE_IMMEDIATE, RULE_MIS_SQUAREOFF, RULE_ROLL_CLOSE_RELEASED
         from backend.options.execution.entry_abort import (
-            ENTRY_RELEASE_ABORT_REASONS, EXIT_MARKER, PROTECTION_EXIT, entry_short_stop_reason,
+            ENTRY_RELEASE_ABORT_REASONS, EXIT_MARKER, HEDGE_UNVERIFIED, PROTECTION_EXIT, STALE_ENTRY_QUOTE,
+            broker_hedge_stop_reason, entry_short_stop_reason,
             is_dependent_entry_short, protection_exit_started, request_entry_exit,
         )
         from backend.options.execution.durable_store import DurableOptionRunStore
@@ -2717,6 +2731,8 @@ class LivePlanAdapter:
         immediate_mis = spec.lane == LANE_MIS and spec.release_rule == RULE_IMMEDIATE
         option = (spec.detail or {}).get("option") or {}
         option_entry = bool(spec.increases_exposure and option.get("phase") == "entry")
+        option_increase = spec.lane == "option_structure" and spec.increases_exposure
+        option_reduction = spec.lane == "option_structure" and not spec.increases_exposure
         entry_reply_guard = {"awaiting_reply": True} if option_entry else {}
         reply_guard = (
             {"awaiting_reply": True}
@@ -2844,11 +2860,11 @@ class LivePlanAdapter:
                 },
             },
         }
-        if roll_close:
+        if roll_close or option_reduction:
             from backend.broker_api.orders.live_order_intents import make_client_order_ref
 
             payload["order"]["attribution"]["client_order_ref"] = make_client_order_ref(
-                str(binding["strategy_run_id"])
+                str(binding.get("strategy_run_id") or "")
             )
         intent = OrderIntent(intent_type="place_order", payload=payload, dedupe_key=step_ref)
         if execution_order is not None:
@@ -2865,6 +2881,23 @@ class LivePlanAdapter:
                 awaiting_reply=True,
             )
 
+        def check_entry(db):
+            run = DurableOptionRunStore(session_factory=self.session_factory).get_run_in_session(
+                db, option["option_run_id"],
+            )
+            if is_dependent_entry_short(spec):
+                from backend.strategies.live_sequence import LivePlanSequence
+
+                parent = LivePlanSequence(session_factory=self.session_factory).get_execution(plan_id, db=db)
+                reason = entry_short_stop_reason(run, parent or {}, spec, now=self._clock(),
+                                                 session=db, require_confirmed=True)
+                if reason:
+                    raise OrderNotSent(409, reason)
+                return parent
+            if (run.status != "entering" or run.metadata.get(EXIT_MARKER)
+                    or protection_exit_started(db, run.strategy_run_id)):
+                raise OrderNotSent(409, PROTECTION_EXIT)
+
         def on_claim(db, claim_id):
             self._check_portfolio_send_fence(db, plan)
             if recovery_key and not db.execute(text("""
@@ -2877,28 +2910,56 @@ class LivePlanAdapter:
             if option_entry:
                 # The submission row is locked. An exit takes the same lock
                 # before fencing sends and recording its transition on the run.
-                run = DurableOptionRunStore(session_factory=self.session_factory).get_run_in_session(
-                    db, option["option_run_id"],
-                )
-                if is_dependent_entry_short(spec):
-                    from backend.strategies.live_sequence import LivePlanSequence
+                check_entry(db)
 
-                    parent = LivePlanSequence(session_factory=self.session_factory).get_execution(plan_id, db=db)
-                    reason = entry_short_stop_reason(run, parent or {}, spec, now=self._clock(),
-                                                     session=db, require_confirmed=True)
-                    if reason:
-                        raise OrderNotSent(409, reason)
-                elif (run.status != "entering" or run.metadata.get(EXIT_MARKER)
-                        or protection_exit_started(db, run.strategy_run_id)):
-                    raise OrderNotSent(409, PROTECTION_EXIT)
+        def verify_hedges(positions, orders):
+            with self.session_factory() as db:
+                parent = check_entry(db)
+                reason = broker_hedge_stop_reason(db, account_id, parent, spec, positions, orders)
+                if reason:
+                    raise OrderNotSent(409, reason)
+
+        def check_option_quote():
+            try:
+                self._check_quote(plan, leg, quote or {})
+            except LiveRefusal as exc:
+                raise OrderNotSent(409, STALE_ENTRY_QUOTE) from exc
+
+        def option_send_guard():
+            # The writer can wait for quota even after a successful preflight.
+            if send_guard is not None:
+                send_guard()
+            if option_entry:
+                try:
+                    with self.session_factory() as db:
+                        check_entry(db)
+                except OrderNotSent:
+                    raise
+                except Exception as exc:
+                    raise OrderNotSent(409, HEDGE_UNVERIFIED) from exc
+            check_option_quote()
 
         async def before_send(kite):
             await self._send_preflight(
                 kite, plan, leg, spec, quantity, side, quote, execution_order,
-                **({"roll_close_order": payload["order"]} if roll_close else {}),
+                **({"reduction_order": payload["order"]} if roll_close or option_reduction else {}),
             )
             if roll_role == "open_new":
                 await self._check_roll_open_at_handoff(kite, plan, spec, quantity, side)
+            if option_entry and is_dependent_entry_short(spec):
+                from backend.execution.reduction.positions import read_positions
+
+                try:
+                    async with asyncio.timeout(3):
+                        orders = await asyncio.to_thread(kite.orders)
+                        positions = await read_positions(kite)
+                        await asyncio.to_thread(verify_hedges, positions, orders)
+                except OrderNotSent:
+                    raise
+                except Exception as exc:
+                    raise OrderNotSent(409, HEDGE_UNVERIFIED) from exc
+            if option_increase:
+                check_option_quote()
 
         try:
             if spec.lane == "option_structure" and not option_entry and option.get("option_run_id"):
@@ -2907,9 +2968,10 @@ class LivePlanAdapter:
                 if not await asyncio.to_thread(cancel_backup_stops, option["option_run_id"],
                                                session_factory=self.session_factory):
                     raise OrderNotSent(409, "OPTION_BACKUP_STOP_UNRESOLVED")
+            guard = option_send_guard if option_increase else send_guard
             result = await self.intent_handler.handle(intent, context={
                 "plan_id": plan_id, "increases_exposure": bool(spec.increases_exposure), "on_claim": on_claim,
-                **({"send_guard": send_guard} if send_guard is not None else {}),
+                **({"send_guard": guard} if guard is not None else {}),
                 "before_send": before_send,
                 **({"recovery_key": recovery_key} if recovery_key else {}),
             })

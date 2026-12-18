@@ -66,6 +66,7 @@ from backend.execution.reduction.models import BrokerPosition
 from backend.execution.reduction.positions import PositionsUnavailable
 from backend.execution.reduction.sizing import size_reduction, unreserved_quantity
 from backend.options.execution.durable_store import OWNER_EXIT_ACTION, owner_exit_stage_refusal
+from backend.strategies.manual_intervention import closed_legs
 
 #: Stage states. ``sending`` is the durable pre-send claim; the others are the
 #: outcomes it resolves to. An unresolved ``sending`` stage NEVER re-sends.
@@ -1308,6 +1309,37 @@ class StagedStructureExit:
             str(product or row.get("product") or "NRML"),
         )
 
+    def _unclosed_legs(self, run, positions, account_id):
+        """A snapshot caps a close. It cannot erase a liability in the run's ledger."""
+        open_legs = {key: qty for key, qty in self.own_open_by_leg(run).items() if qty}
+        policy = run.metadata.get("manual_intervention") or {}
+        incident = policy.get("incident") or {}
+        if not open_legs or not incident or run.metadata.get(OWNER_EXIT_ACTION):
+            return open_legs
+
+        # Only the intervention monitor matches external fills against broker
+        # orders, trades and account truth. Reconfirm each such zero at handoff.
+        from backend.strategies.manual_intervention import binding
+
+        if (not policy.get("armed_at") or not policy.get("structure_digest")
+                or policy.get("account_id") != account_id
+                or policy.get("option_run_id") != run.strategy_run_id
+                or any(policy.get(k) != v for k, v in binding(run).items())
+                or not incident.get("incident_id") or not incident.get("detected_at") or incident.get("needs_action")
+                or incident.get("state") not in ("waiting", "takeover", "claimed", "flat")):
+            return open_legs
+        observed = {self._coordinate(row): row for row in incident.get("legs") or []}
+        for leg in self.known_run_legs(run):
+            key = self._coordinate(leg, run.product)
+            row = positions.get(key)
+            proof = observed.get(key)
+            leg_id = leg.get("leg_id")
+            if (row and row.quantity == 0 and proof and proof.get("remaining") == 0
+                    and proof.get("instrument_token") == row.instrument_token == leg.get("instrument_token")
+                    and leg_id in open_legs and proof.get("expected") == open_legs[leg_id]):
+                del open_legs[leg_id]
+        return open_legs
+
     async def _plan_broker_exit(self, run, positions, *, account_id, observed_at):
         """Size planned closes against one Kite snapshot, consuming each coordinate once."""
         run_legs = {}
@@ -1331,13 +1363,21 @@ class StagedStructureExit:
 
             shared_inventory = await peer_inventory(self, run, account_id, broker_net, observed_at)
             no_broker_shorts = shared_inventory is not None
-        if run.metadata.get(OWNER_EXIT_ACTION):
-            no_broker_shorts = no_broker_shorts and self.short_closure_state(run)[0]
-        orders, detail = self.plan_exit(run, broker_shorts_closed=no_broker_shorts and no_working_orders)
+        unclosed = self._unclosed_legs(run, positions, account_id)
+        shorts_closed = no_broker_shorts and not any(qty < 0 for qty in unclosed.values())
+        orders, detail = self.plan_exit(run, broker_shorts_closed=shorts_closed and no_working_orders)
         if review and not shared_inventory:
             detail["reason"] = "shared_hedge_review_required"
         sendable, caps = [], []
         remaining = dict(broker_net)
+        # A manual round trip can restore the original net while the new lot
+        # belongs to someone else. Fence just the affected coordinates.
+        incident = (run.metadata.get("manual_intervention") or {}).get("incident") or {}
+        reopened = {key for key in closed_legs(incident) if broker_net.get(key)}
+        if reopened:
+            detail["reason"] = "option_ownership_unverified"
+            for key in reopened:
+                remaining[key] = 0
         for order in orders:
             key = self._coordinate(order)
             side = order["transaction_type"]
@@ -1376,7 +1416,11 @@ class StagedStructureExit:
                     detail["reason"] = "option_ownership_unverified"
                     detail["shared_contracts"] = sorted(key[1] for key in shared)
                     sendable = [order for order in sendable if self._coordinate(order) not in shared]
-        flat = no_working_orders and (not any(broker_net.values()) or (self.run_is_flat(run) and no_broker_shorts))
+        if unclosed and not sendable and no_working_orders and caps:
+            detail["reason"] = "option_ownership_unverified"
+        flat = not reopened and not unclosed and no_working_orders and (
+            not any(broker_net.values()) or (self.run_is_flat(run) and no_broker_shorts)
+        )
         return sendable, detail, caps, flat, shared_inventory
 
     def check_leg_at_handoff(self, *, account_id, worker_run_id, option_run_id, idempotency_key,
@@ -1406,6 +1450,9 @@ class StagedStructureExit:
             raise OrderNotSent(409, "OPTION_EXIT_STAGE_CHANGED")
 
         key = self._coordinate(leg)
+        incident = (run.metadata.get("manual_intervention") or {}).get("incident") or {}
+        if key in closed_legs(incident):
+            raise OrderNotSent(409, "OPTION_EXIT_OWNERSHIP_UNVERIFIED")
         if key not in positions or positions[key].quantity != leg.get("broker_net_quantity"):
             raise OrderNotSent(409, "EXIT_POSITION_CHANGED")
         known = self.known_run_legs(run)
@@ -1435,7 +1482,8 @@ class StagedStructureExit:
             raise OrderNotSent(409, "OPTION_EXIT_OWNERSHIP_UNVERIFIED")
         elif not buy:
             shorts = {self._coordinate(item, run.product) for item in known if item["transaction_type"] == "SELL"}
-            if (any(k in positions and positions[k].quantity < 0 for k in coordinates)
+            if (any(qty < 0 for qty in self._unclosed_legs(run, positions, account_id).values())
+                    or any(k in positions and positions[k].quantity < 0 for k in coordinates)
                     or any(self._coordinate(row) in shorts and row.get("status") not in TERMINAL_ORDER_STATUSES
                            for row in orders)):
                 raise OrderNotSent(409, "OPTION_EXIT_SHORT_NOT_CLOSED")
