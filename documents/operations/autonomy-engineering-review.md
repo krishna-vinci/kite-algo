@@ -963,3 +963,17 @@ Test commands and results overlap. All PostgreSQL runs used only disposable data
 - `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated SESSION_DECISION_PG_TEST=1 .venv/bin/python -m pytest tests/integration/test_session_decision_rollback_postgres.py -q --tb=short` — 2 passed. Initial pending-only check also passed.
 - `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated .venv/bin/python -m pytest tests/ops/test_watchdog.py tests/platform/test_owner_alerts.py -q --tb=short` — 13 passed, 2 loopback tests skipped
 - `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated KITE_TEST_NTFY_LOOPBACK=1 .venv/bin/python -m pytest tests/ops/test_watchdog.py tests/platform/test_owner_alerts.py -q --tb=short` — 15 passed including both loopback tests
+
+### Stage 6f · Peak capture
+
+**No qualifying market trace found locally.** The checked-in example captures and test data cannot stand in for the intended feed at a busy time. The [capture procedure](autonomy-qualification.md#capture-a-peak) now uses the same ordered SDK endpoint as a worker. It needs separately provisioned market-only access and a 20-minute representative window. No remote stream was opened.
+
+- `scripts/ops/capture_peak_offsets.py` accepts a worker credential through a hidden prompt and requests only the ordered market stream. It writes relative milliseconds to a new file, preserves same-millisecond events and prints a digest and unreviewed summary. Stale or reconstructed data, an observed shard changing epoch, a disconnect, missing edge coverage or an aggregate gap over five seconds prevent export.
+- `tests/ops/test_capture_peak_offsets.py` checks synthetic frames, clock and gap failures, digest, duplicate timestamps, output protection, error redaction and the actual SDK parser against an in-memory stream.
+- `.gitignore` includes just the new utility under the ignored operations directory.
+- `documents/operations/autonomy-qualification.md` adds the reviewed capture steps. The existing qualification thresholds and replay checks are unchanged.
+
+Test commands and results overlap. All PostgreSQL runs used only disposable databases on port 15433.
+
+- `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated .venv/bin/python -m pytest tests/ops/test_capture_peak_offsets.py -q -x --tb=short` — 17 passed initially and 18 passed after adding the internal gap check
+- `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated KITE_TEST_NTFY_LOOPBACK=1 .venv/bin/python -m pytest tests/ops/test_capture_peak_offsets.py tests/ops/test_autonomy_qualification.py tests/ops/test_watchdog.py tests/platform/test_owner_alerts.py -q --tb=short` — 64 passed initially and 65 passed on the final combined run

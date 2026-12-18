@@ -1581,3 +1581,7 @@ Money can pin the optional account split alongside an individual allocation. The
 ### Offline paper rehearsal · 18 December 2026
 
 In `examples/hosted_platform/run_phase5_acceptance.py`, select `--only options_autonomous_restart_hold_close` explicitly for the synthetic paper spread with a pinned grant. The harness checks two worker identities, grant and plan bindings, no approvals, duplicate refusal, protection transfer and one completed exit. The default approval-based restart scenario still requires two approvals. The second child requests the exit. The handover check tests which worker can resolve the structure. It does not fire a live stop. See [the exact offline commands and results](operations/autonomy-engineering-review.md#stage-6c--offline-rehearsal).
+
+### Market arrival capture · 18 December 2026
+
+`scripts/ops/capture_peak_offsets.py` consumes the ordered tick stream through the SDK for a preselected 20-minute window. Its only API request uses `market:stream` (`backend/api/routers/worker_market.py`, `stream_worker_market_ticks`). A trusted operator must supply a market-only credential. It emits relative arrival times for the offline load harness. See [usage, coverage and review requirements](operations/autonomy-qualification.md#capture-a-peak). A valid file alone cannot establish a real or representative peak.

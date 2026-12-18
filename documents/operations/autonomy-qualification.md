@@ -76,7 +76,7 @@ Run [the disposable PostgreSQL load harness](../../tests/integration/test_setup_
 | Field on the load artifact | File and measurement |
 | --- | --- |
 | `soak` | Raw metrics for `SETUP_LOAD_SECONDS` equal to the full verified window in seconds, with `SETUP_LOAD_PEAK_OFFSETS` unset. The example above needs 22,500 seconds. The harness runs at 2 Hz for the first half and 4 Hz for the remainder. |
-| `peak_offsets` | The original redacted recorded peak as an ordered JSON array of integer millisecond offsets in [0, 1200000). Retain the original capture reference and reviewer. The first and last arrivals must be within two seconds of the respective boundaries. |
+| `peak_offsets` | The original redacted recorded peak as an ordered JSON array of integer millisecond offsets in [0, 1200000). Retain the original capture reference and reviewer. The first and last arrivals must be within two seconds of the respective boundaries. See [Capture a peak](#capture-a-peak). |
 | `peak` | Raw `recorded_2x` metrics with `SETUP_LOAD_PEAK_OFFSETS` pointing to that file. The harness compresses 20 minutes into 600 seconds and records the SHA-256 of the bytes it consumed as `peak_offsets_sha256`. The report requires the same digest in `peak_offsets`. |
 
 Each run needs the exact `scheduled_seconds` and at least that many elapsed `seconds`, with up to five extra seconds for draining. Smoke tests cannot qualify. The checker calculates the expected offers from five stream consumers per sample, ten interval and event consumers per second and five scheduled decisions. It requires all offers committed, two ledger writes per commit, and zero `gaps`, `blocked` and `missed_10ms`. Keep host, CPU, memory, drain and queue evidence. Report p50, p95, p99 and maximum for queue, commit, tick commit, and both protection timing distributions.
@@ -100,3 +100,19 @@ Populate `proofs.lifecycle` with `approval` and `evidence` references. For H1a u
 - All proofs require `preflight_verified`, `no_duplicate_effects`, `no_unexplained_exposure` and `no_unresolved_claims`. Lifecycle and supervised trigger also require `orders_trades_book_charges_journal_matched`, `next_session_reconciled` and the shape checks in `PROOFS` in [the command](../../scripts/autonomy_qualification.py). Arm/disarm requires `armed_read_back_disarmed` and `no_orphan_alerts`.
 
 Before any separately authorized proof, verify one writer, login, feed, calendar, clock, open orders, positions and holdings, protected residuals, cash, loss policy, authorization, alerts, independent owner access, and rollback readiness. Any uncertainty blocks the start. The command prints abort and rollback checklists with every outcome. Retain the report and manual review alongside the exact artifacts. Rollout of an approved setup or action remains a separate release decision.
+
+### Capture a peak
+
+Choose a representative busy 20-minute market window and instrument set before starting. Use an authorized test feed and a worker token scoped to `market:stream`. The helper uses only the ordered ticks endpoint. It cannot inspect the permissions granted to the token. Use a trusted HTTPS origin and supply the worker credential at the hidden terminal prompt. Do not save it with evidence.
+
+Start before the window so the stream can observe each instrument. Repeat the public instrument argument for each instrument under review. Supply an offset-aware ISO start time and a new output filename.
+
+```sh
+PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. .venv/bin/python -m scripts.ops.capture_peak_offsets \
+  --base-url "$WORKER_ORIGIN" --start "$WINDOW_START" \
+  --instrument-token "$INSTRUMENT_ID" --output "$NEW_OFFSETS_FILE"
+```
+
+The helper looks for each requested instrument before, inside and after the window. It rejects stale or reconstructed frames, disconnects, epoch changes on an observed shard and backwards observations. The server checks shard continuity before filtering by instrument, so gaps between two selected sequence numbers can be legitimate. Same-millisecond arrivals are preserved. No prices or order data go into the offsets file.
+
+Keep the printed digest, count and window with the original source reference, scope and independent review. A successful capture is unreviewed. Confirm the feed was representative and complete before replay. The load harness delivers each arrival to five consumers. Do not thin arrivals to pass the budget. If a setup cannot keep up, record the failure and retain the original trace.

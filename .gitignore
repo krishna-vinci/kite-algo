@@ -70,6 +70,7 @@ scripts/*
 scripts/ops/*
 !scripts/ops/pg_backup.sh
 !scripts/ops/watchdog.py
+!scripts/ops/capture_peak_offsets.py
 
 # Agent Skills
 .agents/
