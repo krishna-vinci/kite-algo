@@ -301,6 +301,24 @@ class ReductionExecutor:
     def _uses_holdings(op):
         return op["product"] == "CNC" and bool(op["strategy_id"]) and op["authority_kind"] == "owner_flatten"
 
+    def _check_option_ownership(self, op):
+        from backend.options.protection.shared_exit import overlapping_contracts
+        from .option_stage import OWNER_OPTION_REDUCTION
+
+        # run_id identifies the worker. Only the owner option authority binds
+        # its parent to the exact option run being reduced.
+        run_id = op["parent_id"] if op["authority_kind"] == OWNER_OPTION_REDUCTION else None
+        try:
+            with self.store.session_factory() as db:
+                shared = overlapping_contracts(
+                    db, account_id=op["account_id"], coordinates={self._coordinate(op)},
+                    strategy_id=op["strategy_id"], option_run_id=run_id,
+                )
+        except Exception as exc:
+            raise ReductionBlocked("STRATEGY_BOOK_UNAVAILABLE") from exc
+        if shared:
+            raise ReductionBlocked("OPTION_CONTRACT_OWNERSHIP_CONFLICT")
+
     async def _sizing(self, op, kite, instrument, *, placement_tag=None):
         own = unreserved_quantity(await self._own_quantity(op), op["retained_own_qty"])
         remaining = None if op["target_qty"] is None else max(0, op["target_qty"] - op["filled_qty"])
@@ -328,8 +346,11 @@ class ReductionExecutor:
                                     original_side=op["close_side"], lot_size=instrument.lot_size, attributed=bool(op["strategy_id"]))
             if sizing.outcome != "send":
                 return sizing, own, broker
-            if op["strategy_id"] and not is_account_close(op["authority_kind"]) and phase_of(row, instrument) > 1:
-                await self.per_strategy_hedge_block(op, kite, instrument, positions, placement_tag)
+            if op["strategy_id"] and not is_account_close(op["authority_kind"]):
+                if instrument.instrument_type in {"CE", "PE"}:
+                    await self._db(self._check_option_ownership, op)
+                if phase_of(row, instrument) > 1:
+                    await self.per_strategy_hedge_block(op, kite, instrument, positions, placement_tag)
             midnight = datetime.combine(self.clock().astimezone(sessions.IST).date(), time.min, sessions.IST)
             accounted = await self._db(self.store.accounted_today, op, sizing.side, midnight, midnight + timedelta(days=1))
             day_quantity = (row.day_sell_quantity if sizing.side == "SELL" else row.day_buy_quantity) if row else 0

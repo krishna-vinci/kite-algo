@@ -5,6 +5,43 @@ import pytest
 from backend.execution.reduction.sizing import size_reduction
 
 
+@pytest.mark.asyncio
+async def test_owner_option_rechecks_sibling_before_buyback_without_changing_account_close(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from backend.execution.reduction.executor import ReductionBlocked, ReductionExecutor
+    from backend.execution.reduction.option_stage import OWNER_OPTION_REDUCTION
+    from backend.options.protection import shared_exit
+
+    coordinate = ("NFO", "OPTION", "NRML")
+    peers = Mock(side_effect=[set(), {coordinate}, OSError()])
+    monkeypatch.setattr(shared_exit, "overlapping_contracts", peers)
+    op = dict(exchange="NFO", tradingsymbol="OPTION", product="NRML", instrument_token=42,
+              account_id="kite:A", strategy_id="stg-A", parent_id="opt-A", authority_kind=OWNER_OPTION_REDUCTION,
+              retained_own_qty=0, target_qty=65, filled_qty=0, close_side="BUY")
+    kite = SimpleNamespace(positions=lambda: {"net": [
+        dict(op, quantity=-65, day_buy_quantity=65, day_sell_quantity=130),
+    ]})
+    instrument = SimpleNamespace(instrument_type="PE", lot_size=65)
+    executor = ReductionExecutor(session_factory=nullcontext, kite_for_account=None, orders_service=None,
+                                 attribution_service=None, catalog=Mock())
+    executor._own_quantity = AsyncMock(return_value=-65)
+    executor.store.accounted_today = Mock(return_value=0)
+
+    assert (await executor._sizing(op, kite, instrument))[0].quantity == 65
+    with pytest.raises(ReductionBlocked, match="OPTION_CONTRACT_OWNERSHIP_CONFLICT"):
+        await executor._sizing(op, kite, instrument, placement_tag="queued")
+    peers.assert_called_with(None, account_id="kite:A", coordinates={coordinate},
+                             strategy_id="stg-A", option_run_id="opt-A")
+    with pytest.raises(ReductionBlocked, match="STRATEGY_BOOK_UNAVAILABLE"):
+        await executor._sizing(op, kite, instrument, placement_tag="queued")
+    account = dict(op, authority_kind="account_close", parent_id="ac_1")
+    assert (await executor._sizing(account, kite, instrument))[0].quantity == 65
+    assert peers.call_count == 3
+
+
 @pytest.mark.parametrize(
     "remaining,own,broker,original_side,lot_size,attributed,outcome,quantity,side",
     [

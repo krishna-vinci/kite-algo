@@ -1,19 +1,106 @@
-"""Proof that a shared option short belongs entirely to other hedged setups."""
+"""Find competing live option owners before sizing an account-netted exit."""
 
 import asyncio
+import json
 import os
 from collections import Counter
 from time import monotonic
+from types import SimpleNamespace
 
-from sqlalchemy import text
+from sqlalchemy import inspect, select, text
 
 from backend.broker_api.orders.admission import open_claims
 from backend.options.protection.backup_stop import backup_pending
 from backend.strategies.account_truth import AccountTruthStore
 from backend.strategies.attribution import SqlAttributionStore
+from backend.strategies.attribution_models import StrategyPositionProjection
 
 
 _MAX_SNAPSHOT_AGE_S = 5.0
+
+
+def active_contract_owners(db, *, account_id, coordinates, option_run_id=None):
+    """Entry bindings survive worker replacement. A run may share its strategy with a peer."""
+    from backend.options.protection.staged_exit import StagedStructureExit
+
+    dialect = db.get_bind().dialect.name
+    if dialect == "sqlite":
+        # SQLite fixtures may have only a published book, without the attached run store.
+        conn = db.connection()
+        if "public" not in inspect(conn).get_schema_names() or not inspect(conn).has_table(
+            "option_run_states", schema="public"
+        ):
+            return {}
+    # Scope the expensive JSON reads to the affected contracts, including
+    # old roll generations. SQLite stores these documents as text.
+    scope = ""
+    if dialect == "postgresql":
+        scope = """
+          AND EXISTS (
+              SELECT FROM jsonb_array_elements(
+                  r.legs || coalesce(jsonb_path_query_array(
+                      r.metadata, '$.structure_generation_history[*].legs[*]'
+                  ), '[]'::jsonb)
+              ) AS leg WHERE leg->>'tradingsymbol' = ANY(:symbols)
+          )
+        """
+    rows = db.execute(text(f"""
+        SELECT b.option_run_id, b.strategy_id, r.product, r.legs, r.metadata, r.trades
+        FROM public.strategy_plan_option_runs b
+        JOIN public.option_run_states r ON r.strategy_run_id = b.option_run_id
+        WHERE b.account_id = :account AND b.execution_environment = 'live'
+          AND b.phase = 'entry' AND r.status NOT IN ('exited', 'settled')
+          {scope}
+        ORDER BY b.option_run_id
+    """), {"account": account_id, "symbols": [key[1] for key in coordinates]}).mappings()
+
+    def decoded(value):
+        return json.loads(value) if isinstance(value, str) else value
+
+    owners = {}
+    for row in rows:
+        if row["option_run_id"] == option_run_id:
+            continue
+        peer = SimpleNamespace(legs=decoded(row["legs"]), metadata=decoded(row["metadata"]),
+                               trades=decoded(row["trades"]))
+        current = {leg["leg_id"] for leg in peer.legs}
+        remaining = StagedStructureExit.own_open_by_leg(peer)
+        for leg in StagedStructureExit.known_run_legs(peer):
+            if leg["leg_id"] not in current and not remaining.get(leg["leg_id"]):
+                continue  # A fully released generation no longer owns this contract.
+            key = StagedStructureExit._coordinate(leg, row["product"])
+            if key in coordinates:
+                owners[key] = row["strategy_id"]
+    return owners
+
+
+def overlapping_contracts(db, *, account_id, coordinates, strategy_id=None, option_run_id=None):
+    """Consult both run ledgers and published books. Neither alone covers every owner."""
+    conflicts = set(active_contract_owners(
+        db, account_id=account_id, coordinates=coordinates, option_run_id=option_run_id,
+    ))
+    if option_run_id and not strategy_id:
+        strategy_id = db.execute(text("""
+            SELECT strategy_id FROM public.strategy_plan_option_runs
+            WHERE account_id=:account AND execution_environment='live'
+              AND phase='entry' AND option_run_id=:run
+        """), {"account": account_id, "run": option_run_id}).scalar_one_or_none()
+    book = StrategyPositionProjection
+    rows = db.execute(select(book.exchange, book.tradingsymbol, book.product).where(
+        book.account_id == account_id, book.execution_environment == "live",
+        book.strategy_id != strategy_id, book.net_quantity != 0,
+        book.tradingsymbol.in_([key[1] for key in coordinates]),
+    ))
+    conflicts.update(tuple(row) for row in rows if tuple(row) in coordinates)
+    return conflicts
+
+
+def run_conflicts(factory, run, account_id, coordinates):
+    with factory() as db:
+        if db.get_bind().dialect.name == "postgresql":
+            db.execute(text("SET LOCAL statement_timeout = '1s'"))
+        return overlapping_contracts(db, account_id=account_id, coordinates=coordinates,
+                                     option_run_id=run.strategy_run_id)
 
 
 def enabled():
@@ -157,7 +244,14 @@ def verified_peer_inventory(exit_path, db, run, account, broker, rows, observed_
             net[key] = opened[leg["leg_id"]]
         if owner.option_run_id == run.strategy_run_id:
             short = next(k for k in net if contracts[k][1] == "SELL")
-            if held != run or net[short] != 0 or any(qty < 0 for qty in net.values()):
+            if held != run or net[short] > 0:
+                return False
+            if net[short] < 0:
+                # Legacy first close. Prove the entire spread, before any stage,
+                # independently of whether the account net could cover this BUY.
+                if exit_path.stage_records(held) or sum(net.values()) != 0:
+                    return False
+            elif any(qty < 0 for qty in net.values()):
                 return False
         else:
             if owner.action_state != "none" or exit_path.stage_records(held):

@@ -1360,6 +1360,22 @@ class StagedStructureExit:
                              "side": side, "requested_quantity": quantity, "quantity": send_quantity})
             if send_quantity:
                 sendable.append({**order, "product": key[2], "quantity": send_quantity})
+        if sendable and not shared_inventory:
+            from backend.options.protection.shared_exit import peer_inventory, run_conflicts
+
+            keys = {self._coordinate(order) for order in sendable}
+            try:
+                shared = await asyncio.to_thread(run_conflicts, self.session_factory, run, account_id, keys)
+            except Exception:
+                # Unavailable ownership evidence cannot be interpreted as an empty peer book.
+                return [], {"reason": "option_ownership_unverified"}, [], False, None
+            if shared:
+                if no_working_orders and all(order["transaction_type"] == "BUY" for order in sendable):
+                    shared_inventory = await peer_inventory(self, run, account_id, broker_net, observed_at)
+                if not shared_inventory:
+                    detail["reason"] = "option_ownership_unverified"
+                    detail["shared_contracts"] = sorted(key[1] for key in shared)
+                    sendable = [order for order in sendable if self._coordinate(order) not in shared]
         flat = no_working_orders and (not any(broker_net.values()) or (self.run_is_flat(run) and no_broker_shorts))
         return sendable, detail, caps, flat, shared_inventory
 
@@ -1740,7 +1756,7 @@ class StagedStructureExit:
                         "submitted": False, "complete": False, "reason": "option_run_state_changed",
                         "option_run_id": str(run.strategy_run_id), "orders": [],
                     }
-            review = detail.get("reason") == "shared_hedge_review_required"
+            review = detail.get("reason") in ("shared_hedge_review_required", "option_ownership_unverified")
             return {
                 "submitted": not review,
                 "complete": flat,
@@ -1843,6 +1859,8 @@ class StagedStructureExit:
             claim["action_id"] = action_id
         if caps:
             claim["broker_position_caps"] = caps
+        shared_refusal = ("option_ownership_unverified" if any(leg["transaction_type"] == "BUY" for leg in legs)
+                          else "shared_hedge_review_required")
         try:
             # ATOMIC: one sender owns the stage. The run's row lock makes the
             # "is another claim live?" check and the insert one decision, so two
@@ -1865,7 +1883,7 @@ class StagedStructureExit:
                     "submitted": False,
                     "complete": False,
                     "option_run_id": run_id,
-                    "reason": "shared_hedge_review_required" if shared_inventory and not holder else "stage_claimed_by_other",
+                    "reason": shared_refusal if shared_inventory and not holder else "stage_claimed_by_other",
                     "stage_digest": str((holder or {}).get("stage_digest") or digest),
                     "holder": {
                         "owner": str((holder or {}).get("owner") or ""),
@@ -1880,7 +1898,7 @@ class StagedStructureExit:
                 "submitted": False,
                 "complete": False,
                 "option_run_id": run_id,
-                "reason": "shared_hedge_review_required" if shared_inventory else "stage_claim_failed",
+                "reason": shared_refusal if shared_inventory else "stage_claim_failed",
                 "error": type(exc).__name__ if shared_inventory else str(exc),
                 "stage_digest": digest,
                 "orders": orders,
@@ -1898,7 +1916,7 @@ class StagedStructureExit:
                 "resolved_at": self._clock().isoformat(),
             })
             return {"submitted": False, "complete": False, "option_run_id": run_id,
-                    "reason": "shared_hedge_review_required", "orders": []}
+                    "reason": shared_refusal, "orders": []}
         try:
             result = self._place_orders(
                 account_id=account_id,

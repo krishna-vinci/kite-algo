@@ -732,6 +732,12 @@ class TestCapacityRace(_PgTestCase):
         return outcomes
 
     def test_opposing_last_leg_reserves_one_whole_option_structure(self):
+        self._assert_last_leg_conflict(-75)
+
+    def test_same_direction_last_leg_reserves_one_whole_live_option_structure(self):
+        self._assert_last_leg_conflict(75)
+
+    def _assert_last_leg_conflict(self, peer_quantity):
         sf = self.make_db()
         seed_world(sf)
         _exec(sf, "INSERT INTO public.strategies (id, owner_id, name, account_scope, status) "
@@ -740,7 +746,7 @@ class TestCapacityRace(_PgTestCase):
         for pid, owner in strategies.items():
             legs = [{"instrument_id": symbol, "tradingsymbol": symbol, "broker_exchange": "NFO",
                      "product": "NRML", "signed_quantity": qty, "reference_price": 40}
-                    for symbol, qty in [(f"hedge-{owner}", 75), ("COMMON", 75 if pid == OPT_1 else -75)]]
+                    for symbol, qty in [(f"hedge-{owner}", 75), ("COMMON", 75 if pid == OPT_1 else peer_quantity)]]
             seed_option_plan(sf, pid, strategy_id=owner, entry_legs=legs)
         outcomes = dict(self._race(ReservationLedger(session_factory=sf), list(strategies), strategies=strategies))
         assert set(outcomes) == {"ok", "conflict"}, outcomes

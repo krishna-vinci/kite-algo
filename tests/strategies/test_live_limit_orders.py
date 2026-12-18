@@ -721,12 +721,23 @@ def test_option_increase_rechecks_incident_at_writer(hedged_entry, monkeypatch, 
         assert result["state"] == "pending" and len(broker.intents_of("place_order")) == 1
 
 
-@pytest.mark.parametrize("net,reason", [
-    (-100, None),
-    (0, "Kite shows less of this position than the exit would close"),
-    (None, "Kite positions could not be verified"),
+@pytest.mark.parametrize("net,ownership,reason", [
+    (-100, "clear", None),
+    (-100, "shared", "OPTION_CONTRACT_OWNERSHIP_CONFLICT"),
+    (-100, "unknown", "Option contract ownership could not be verified"),
+    (0, "clear", "Kite shows less of this position than the exit would close"),
+    (None, "clear", "Kite positions could not be verified"),
 ])
-def test_live_option_reduction_checks_kite_before_placing(net, reason):
+def test_live_option_reduction_checks_kite_before_placing(monkeypatch, net, ownership, reason):
+    from contextlib import nullcontext
+    from backend.options.protection import backup_stop, shared_exit
+
+    coordinate = ("NFO", "OPTION", "NRML")
+    peers = Mock(return_value={coordinate} if ownership == "shared" else set(),
+                 side_effect=OSError() if ownership == "unknown" else None)
+    monkeypatch.setattr(shared_exit, "overlapping_contracts", peers)
+    monkeypatch.setattr(backup_stop, "cancel_backup_stops", Mock(return_value=True))
+
     class Broker(_FakeBroker):
         async def handle(self, intent, *, context=None):
             await context["before_send"](kite)
@@ -739,19 +750,23 @@ def test_live_option_reduction_checks_kite_before_placing(net, reason):
     kite = SimpleNamespace(positions=Mock(return_value=positions, side_effect=OSError() if net is None else None))
     broker = Broker()
     adapter = _adapter(broker=broker)
+    adapter.session_factory = nullcontext
     adapter.position_reader = lambda **_kwargs: -100
     adapter.admission = SimpleNamespace(market_session_state=lambda *_args: {"open": True})
     adapter.barrier = SimpleNamespace(record_work_event_once=Mock())
     spec = replace(
         _spec(lane="option_structure", release_rule=RULE_IMMEDIATE, depends_on=()),
         broker_exchange="NFO", broker_symbol="OPTION", product="NRML", current_quantity=-100,
-        target_quantity=0, increases_exposure=False, detail={"option": {"broker_token": 42}},
+        target_quantity=0, increases_exposure=False, detail={"option": {"broker_token": 42, "option_run_id": "opt-A"}},
     )
     outcome = asyncio.run(adapter.dispatch_step(
-        {"plan_id": "plan-1", "plan_kind": "option_structure"}, spec,
+        {"plan_id": "plan-1", "plan_kind": "option_structure", "strategy_id": "stg-A", "account_id": "kite:A"}, spec,
         binding={"strategy_run_id": "run-1"}, account_id="kite:A", strategy_id="stg-A",
     ))
     kite.positions.assert_called_once_with()
+    if net == -100:
+        peers.assert_called_once_with(None, account_id="kite:A", coordinates={coordinate},
+                                      strategy_id="stg-A", option_run_id="opt-A")
     if reason is None:
         assert outcome["state"] == "pending"
         assert broker.intents_of("place_order")[0].payload["order"]["quantity"] == 100

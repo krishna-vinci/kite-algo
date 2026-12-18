@@ -44,6 +44,7 @@ from backend.strategies.attribution_models import (
     OrderRequestStep,
     StrategyPlan,
     StrategyPlanExecutionEvent,
+    StrategyPlanOptionRun,
     StrategyPositionProjection,
     StrategyProjectionState,
 )
@@ -120,6 +121,10 @@ def _option_directions(resolved: Mapping[str, Any]):
 def option_direction_conflict(db, plan, *, execution_environment):
     """One account lock at reservation serializes the entire basket across setups.
 
+    Live setups cannot share a contract and product. A manual close can make
+    one setup's expected quantity indistinguishable from a sibling's broker
+    balance. Paper fills remain attributable and only opposing sides conflict.
+
     An active hold owns all frozen directions even before any step exists.
     Consumption transfers ownership to the published book, never on time alone.
     Unsettled live steps also fence work whose holder is no longer executable.
@@ -133,6 +138,11 @@ def option_direction_conflict(db, plan, *, execution_environment):
     account = str(plan["account_id"])
     strategy = str(plan["strategy_id"])
     conflicts = []
+    live = execution_environment == "live"
+
+    def conflicts_with(key, quantity):
+        return key in requested and (live or requested[key] * quantity < 0)
+
     hold, published = HostedExecutionRequest, StrategyProjectionState
     pending = select(hold.plan_id).outerjoin(published, (
         (published.account_id == hold.account_id)
@@ -149,7 +159,7 @@ def option_direction_conflict(db, plan, *, execution_environment):
             )
         ),
     )
-    if execution_environment == "live":
+    if live:
         step = OrderRequestStep
         pending = pending.union(select(step.plan_id).where(
             step.account_id == account, step.execution_environment == execution_environment,
@@ -163,7 +173,7 @@ def option_direction_conflict(db, plan, *, execution_environment):
         StrategyPlan.plan_kind == "option_structure",
     )):
         for key, quantity in _option_directions(other).items():
-            if requested.get(key, 0) * quantity < 0:
+            if conflicts_with(key, quantity):
                 conflicts.append((key, owner, "pending", str(plan_id)))
     # Read positions after the holds. A concurrent publication may transfer
     # ownership from a consumed hold to the book between these statements.
@@ -178,8 +188,26 @@ def option_direction_conflict(db, plan, *, execution_environment):
     ))
     for exchange, symbol, product, owner, quantity in positions:
         key = (exchange, symbol, product)
-        if requested.get(key, 0) * quantity < 0:
+        if conflicts_with(key, quantity):
             conflicts.append((key, owner, "position", ""))
+
+    if live and not conflicts:
+        from backend.options.protection.shared_exit import active_contract_owners
+
+        # An entry has no run id until execution. Only its own durable edge
+        # exempts it at handoff. An adjustment may name its existing run.
+        binding = StrategyPlanOptionRun
+        target = resolved.get("option_run") or {}
+        own_run = db.scalar(select(binding.option_run_id).where(
+            binding.account_id == account, binding.strategy_id == strategy,
+            binding.execution_environment == "live", binding.phase == "entry",
+            (binding.option_run_id == target.get("option_run_id") if target.get("phase") == "adjust"
+             else binding.plan_id == plan.get("plan_id")),
+        ))
+        owners = active_contract_owners(
+            db, account_id=account, coordinates=set(requested), option_run_id=own_run,
+        )
+        conflicts.extend((key, owner, "active_run", "") for key, owner in owners.items())
 
     if not conflicts:
         return None
@@ -187,7 +215,9 @@ def option_direction_conflict(db, plan, *, execution_environment):
     return {
         "account_id": account, "exchange": exchange, "tradingsymbol": symbol, "product": product,
         "conflicting_strategy_id": owner, "conflicting_plan_id": conflicting_plan or None,
-        "source": source, "message": "Another setup holds or has reserved the opposite option direction.",
+        "source": source,
+        "message": ("Another live run holds or has reserved this option contract and product."
+                    if live else "Another setup holds or has reserved the opposite option direction."),
     }
 
 

@@ -265,6 +265,19 @@ async def test_scheduled_etf_and_spread_recover_original_work(pg, live_env, mis_
                 client, worker, frozen[worker["strategy_id"]], key=f"milestone-{name}"
             )
 
+        # Seed inventory admitted by the previous policy. The current policy
+        # must refuse this second spread even before its first leg is sent.
+        from backend.strategies import financing
+
+        with env.factory() as db:
+            plan = db.execute(text("""
+                SELECT plan_id, strategy_id, account_id, resolved_plan FROM public.strategy_plans
+                WHERE plan_id=:plan
+            """), {"plan": frozen[workers["spread"]["strategy_id"]]}).mappings().one()
+            conflict = financing.option_direction_conflict(db, plan, execution_environment="live")
+            assert conflict["conflicting_strategy_id"] == peer["strategy_id"]
+        current_policy = financing.option_direction_conflict
+        monkeypatch.setattr(financing, "option_direction_conflict", lambda *args, **kwargs: None)
         investing, trading = await asyncio.gather(request(ETF), request("spread"))
         assert investing["status"] == trading["status"] == "queued", (investing, trading)
 
@@ -334,6 +347,7 @@ async def test_scheduled_etf_and_spread_recover_original_work(pg, live_env, mis_
         assert len(venue.calls) == 3
         assert (await fill(spread, "hedge", 35, continuation=True))["sequence_released"] == 1
         assert (await fill(spread, "short", options.LOT))["filled"] == 1
+        monkeypatch.setattr(financing, "option_direction_conflict", current_policy)
         assert (await env.executor.release_sequence())["released"] == 0
         assert [(call.payload["order"]["tradingsymbol"], call.payload["order"]["transaction_type"])
                 for call, _ in venue.calls] == [(options.OPT_HEDGE, "BUY"), (options.OPT_SHORT, "SELL")] * 2
@@ -394,7 +408,25 @@ async def test_scheduled_etf_and_spread_recover_original_work(pg, live_env, mis_
                 quantity=options.LOT, side=side, symbol=symbol, token=token,
             )
 
-        await evaluate(1)
+        # A manual BUY leaves exactly one setup's expected short in the account.
+        # Even with the peer proof enabled this is not proof of which lot remains.
+        await evaluate(0)
+        positions = structures._fake_kite_positions
+        with monkeypatch.context() as patch:
+            patch.setenv("OPTION_SHARED_HEDGE_RELEASE_ENABLED", "1")
+            for bought in (options.LOT, options.LOT // 2):
+                def manual_close(factory, account):
+                    snapshot = positions(factory, account)
+                    short, = [row for row in snapshot["net"] if row["tradingsymbol"] == options.OPT_SHORT]
+                    assert short["quantity"] == -2 * options.LOT
+                    short["quantity"] += bought
+                    short["day_buy_quantity"] += bought
+                    return snapshot
+
+                patch.setattr(structures, "_fake_kite_positions", manual_close)
+                await evaluate(0)
+            patch.setattr(structures, "_fake_kite_positions", positions)
+            await evaluate(1)
         confirm(spread_run, options.OPT_SHORT, "BUY", options.OPT_SHORT_TOKEN)
 
         # The same fully reconciled evidence is insufficient without opt-in.
@@ -422,8 +454,6 @@ async def test_scheduled_etf_and_spread_recover_original_work(pg, live_env, mis_
             await evaluate(1)
 
         # Extra broker exposure cannot be explained by the sibling's owned book.
-        positions = structures._fake_kite_positions
-
         def drift(factory, account):
             snapshot = positions(factory, account)
             short, = [row for row in snapshot["net"] if row["tradingsymbol"] == options.OPT_SHORT]

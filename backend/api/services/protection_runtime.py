@@ -2099,7 +2099,17 @@ async def submit_worker_protection_structure_exit(
         before_exit=cancel_backup,
     )
     result = await staged.submit(worker_run=run, trigger=state, retry_backoff_s=PROTECTION_STAGE_RETRY_BACKOFF_S)
-    if result.get("reason") == "shared_hedge_review_required":
+    if (result.get("reason") == "option_ownership_unverified"
+            or (result.get("detail") or {}).get("reason") == "option_ownership_unverified"):
+        option_run_id = result.get("option_run_id")
+        alert_owner_nowait(
+            key=f"option-protection:ownership:{option_run_id}",
+            title="Option exit needs ownership review",
+            message=f"Run {option_run_id}. Exit withheld for unverified contracts. "
+                    "Reconcile positions, orders and fills across setups in Kite.",
+            tags=["warning"],
+        )
+    elif result.get("reason") == "shared_hedge_review_required":
         option_run_id = result.get("option_run_id")
         alert_owner_nowait(
             key=f"option-protection:shared-hedge:{option_run_id}",

@@ -1460,6 +1460,38 @@ async def test_manual_intervention_one_deadline_and_rechecked_handoff(session_fa
         submit.assert_awaited_once()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("peer_strategy", ["setup1", "setup2"])
+async def test_matching_broker_net_cannot_identify_either_shared_short(session_factory, peer_strategy):
+    from backend.api.services.manual_intervention import _evidence
+    from backend.execution.reduction.models import BrokerPosition
+    from backend.options.protection.staged_exit import StagedStructureExit
+
+    # Two runs of 75 each, then an unassigned BUY of 75. Reopen the store
+    # for each exit attempt, with no published positions to reveal the peer.
+    positions = {("NFO", SHORT, "NRML"): BrokerPosition("NFO", SHORT, 1, "NRML", -75, 75, 150)}
+    send = AsyncMock()
+    for worker, strategy in ((WORKER_RUN, "setup1"), (SUCCESSOR_RUN, peer_strategy)):
+        _seed_run(session_factory, strategy_id=strategy, environment="live", option_run_id=f"opt-{worker}",
+                  worker_run_id=worker, legs=[dict(_legs()[0], instrument_token=1, lot_size=25)],
+                  trades=[_trade("leg_short", "SELL")])
+    for worker in (WORKER_RUN, SUCCESSOR_RUN):
+        store = DurableOptionRunStore(session_factory=session_factory)
+        run = store.get_run(f"opt-{worker}")
+        run.metadata["manual_intervention"] = {"account_id": ACCOUNT}
+        evidence = _evidence(session_factory, run, {"positions": positions})
+        assert evidence["changed"] and evidence["needs_action"] == "shared_or_unattributed_position"
+        engine = StagedStructureExit(session_factory=session_factory, run_store=store, place_orders=send,
+                                     load_broker_positions=AsyncMock(return_value=positions))
+        engine.resolve_run_for_worker_run = Mock(return_value=(run, {}))
+        reply = await engine.submit(worker_run={"strategy_run_id": worker, "account_scope": ACCOUNT},
+                                    trigger={"status": "triggered"})
+        assert not reply["submitted"] and reply["reason"] == "option_ownership_unverified"
+        assert reply["detail"]["shared_contracts"] == [SHORT]
+        assert not store.get_run(run.strategy_run_id).orders
+    send.assert_not_awaited()
+
+
 def test_manual_discrepancy_needs_unlinked_fills_exclusive_book_and_clear_inventory(session_factory, monkeypatch):
     from backend.api.services.manual_intervention import _evidence
     from backend.strategies import manual_intervention as manual

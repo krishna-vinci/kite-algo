@@ -618,3 +618,39 @@ Seven passed. These six fixture failures are excluded from the verified count. T
 | `test_worker_gtt_provider_unavailable_is_normalized` | Line 5560, same missing mock path. |
 | `test_worker_gtt_routes_accept_legacy_actions_and_place_trigger` | Line 5485, same missing mock path. |
 | `test_worker_run_read_surface_includes_health_fields` | Line 5423, the fixture expected a heartbeat age of 600 seconds and received 19493327. |
+
+### P0 option ownership · 18 December 2026
+
+The reviewed case is two governed runs sharing a live option contract. No live venue, production data, container or deployment participated. See [master §5.4](../plans/2026-12-17-autonomous-master-plan.md#54-conditional-review-and-option-ownership-remediation--18-december-2026) for operating limits and release gates.
+
+| Changed file | Scope |
+|---|---|
+| `backend/strategies/financing.py` | Refuse competing live holds, outstanding steps, published lots and overlapping bound runs, including same-side exposure. |
+| `backend/options/protection/shared_exit.py` | Read active and historical contracts plus competing published lots. Require independent peer evidence for an opt-in legacy first close. |
+| `backend/options/protection/staged_exit.py` | Withhold ambiguous legs, preserve independent closes and distinguish a withheld short from a retained hedge. |
+| `backend/api/services/manual_intervention.py` | Inspect siblings before treating equal quantities as unchanged. |
+| `backend/api/services/protection_runtime.py` | Alert on withheld option exits. |
+| `backend/execution/reduction/executor.py` | Check attributed option reductions on sizing and writer preflight. Preserve aggregate account close. |
+| `backend/strategies/live_adapter.py` | Check governed option reductions at handoff. |
+| `backend/api/routers/worker_execution.py` | Check attributed option inventory before building a legacy worker exit basket. |
+| `tests/strategies/test_admission.py` | Exercise pending work, product separation, active bindings and same-direction refusal. |
+| `tests/integration/test_admission_approvals_postgres.py` | Race two setups reserving the same live leg. |
+| `tests/api/test_option_run_exit_api.py` | Replay matching broker net for each stale run, within and across setups. |
+| `tests/integration/test_autonomy_milestone_postgres.py` | Exercise legacy manual interference and a clean two-spread exit against disposable PostgreSQL. |
+| `tests/options/test_staged_exit_backoff.py` | Accept ORM reads in the existing stage fixture. |
+| `tests/api/test_algo_worker_api.py` | Check legacy worker refusal against a real SQLite strategy book. |
+| `tests/execution/reduction/test_sizing.py` | Exercise changing peers and unavailable evidence at sizing. |
+| `tests/strategies/test_live_limit_orders.py` | Check the send boundary when ownership is disputed or unreadable. |
+| `documents/kite-algo-platform-reference.md` | Record the guard, proof limits and queued basket gap. |
+| `documents/plans/2026-12-17-autonomous-master-plan.md` | Record the conditional review and remediation sequence. |
+| `documents/operations/autonomy-engineering-review.md` | Preserve commands and coverage boundaries. |
+
+The runs overlap. The broad count includes the pre-existing unawaited worker methods described above. The focused follow-up excludes their class. Initial fixture failures from the new ORM query and SQLite schema lookup were corrected. The broader run preceded the PostgreSQL query filter and final refusal wording. The targeted reruns cover those changes.
+
+| Exact command | Outcome |
+|---|---|
+| `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated .venv/bin/python -m pytest tests/options/ tests/strategies/ tests/execution/reduction/ tests/api/test_option_run_exit_api.py tests/api/test_algo_worker_api.py -q --tb=short --disable-warnings` | 2,047 passed, 79 subtests passed, 170 skipped |
+| `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated .venv/bin/python -m pytest tests/options/test_staged_exit_backoff.py tests/api/test_option_run_exit_api.py tests/strategies/test_admission.py tests/strategies/test_live_limit_orders.py tests/execution/reduction/test_sizing.py tests/api/test_algo_worker_api.py -k 'not AlgoWorkerRepositoryMappingTests' -q --tb=short --disable-warnings` | 367 passed, 20 subtests passed, 21 deselected |
+| `ADMISSION_PG_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated .venv/bin/python -m pytest tests/integration/test_admission_approvals_postgres.py::TestCapacityRace -q -x --tb=short -k 'last_leg or compete_for_one_trading_budget'` | 3 passed, 2 deselected |
+| `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated RECONCILIATION_PG_ADMIN=postgresql://postgres:testonly@127.0.0.1:15433/postgres .venv/bin/python -m pytest tests/integration/test_autonomy_milestone_postgres.py tests/integration/test_live_options_c1_2_postgres.py::test_live_options_resize_roll_and_protective_exit_end_to_end tests/integration/test_live_options_c1_2_postgres.py::test_live_protective_exit_restart_never_creates_a_second_stage -q --tb=short` | 4 passed |
+| `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated A1_EXECUTOR_PG_TEST=1 .venv/bin/python -m pytest tests/execution/reduction/test_executor_postgres.py -k 'owner_option_executor or strategy_long_option' -q --tb=short` | 7 passed, 136 deselected |

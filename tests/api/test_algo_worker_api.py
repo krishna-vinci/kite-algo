@@ -6089,6 +6089,46 @@ if __name__ == "__main__":
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("strategy", [None, "stg-A"])
+async def test_worker_exit_refuses_peer_option_with_matching_broker_net(monkeypatch, strategy):
+    from backend.api.routers import worker_execution
+    from backend.strategies.attribution_models import StrategyPositionProjection, StrategyRunBinding
+
+    coordinate = ("NFO", "NIFTY26D2225800CE", "NRML")
+    repo = _sqlite_algo_worker_repo()
+    with repo.session_factory.begin() as db:
+        StrategyRunBinding.__table__.create(db.connection())
+        StrategyPositionProjection.__table__.create(db.connection())
+        if strategy:
+            db.add(StrategyRunBinding(strategy_id=strategy, account_id="kite:A", strategy_run_id="worker-A",
+                                      execution_environment="live", owner_id="app:o", bound_by="app:o",
+                                      binding_source="hosted_job"))
+        db.add(StrategyPositionProjection(
+            strategy_id="stg-B", account_id="kite:A", execution_environment="live", identity_kind="raw",
+            identity_key="42", instrument_token=42, exchange="NFO", tradingsymbol=coordinate[1],
+            product="NRML", net_quantity=-65, projection_version=1,
+        ))
+    repo.update_live_exit_attempt = AsyncMock()
+    monkeypatch.setattr(worker_execution, "_load_live_kite_for_account", Mock())
+    monkeypatch.setattr(worker_execution, "_refresh_live_account_state", AsyncMock(return_value={}))
+    monkeypatch.setattr(worker_execution, "_live_run_legs", AsyncMock(return_value=[
+        dict(exchange="NFO", tradingsymbol=coordinate[1], product="NRML", instrument_token=42,
+             net_quantity=-65, broker_net_quantity=-65),
+    ]))
+    service = SimpleNamespace(place_basket=AsyncMock())
+    state = SimpleNamespace(algo_worker_repository=repo, algo_worker_orders_service=service)
+    with pytest.raises(HTTPException) as blocked:
+        await worker_execution._exit_live_worker_run(
+            request=SimpleNamespace(app=SimpleNamespace(state=state), headers={}), token=Mock(),
+            run=dict(strategy_run_id="worker-A", account_scope="kite:A", status="open"),
+            payload=WorkerExitRequest(reason="test", dry_run=False),
+        )
+    assert blocked.value.status_code == 409 and blocked.value.detail == "OPTION_CONTRACT_OWNERSHIP_CONFLICT"
+    repo.update_live_exit_attempt.assert_not_awaited()
+    service.place_basket.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_worker_exit_priority_uses_the_attributed_coordinate_and_available_quantity(monkeypatch):
     from backend.api.routers import worker_execution
 

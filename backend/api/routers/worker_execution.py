@@ -284,6 +284,29 @@ def _validate_live_exit_legs(
                 detail = reconciliation_detail(leg) or detail
             raise HTTPException(status_code=409, detail=detail)
 
+
+def _check_worker_option_ownership(repo, strategy_run_id, account_id, coordinates):
+    from backend.options.protection.shared_exit import overlapping_contracts
+    from backend.strategies.attribution import SqlAttributionStore
+
+    try:
+        with repo.session_factory() as db:
+            binding = SqlAttributionStore(session_factory=repo.session_factory).run_binding(
+                strategy_run_id=strategy_run_id, db=db, strict=True,
+            )
+            if binding and (binding["account_id"] != account_id or binding["execution_environment"] != "live"):
+                raise ValueError("Worker account binding mismatch")
+            # An unbound worker has no right to any strategy's attributed lot.
+            shared = overlapping_contracts(
+                db, account_id=account_id, coordinates=coordinates,
+                strategy_id=binding["strategy_id"] if binding else None,
+            )
+    except Exception as exc:
+        raise HTTPException(409, "Option contract ownership could not be verified") from exc
+    if shared:
+        raise HTTPException(409, "OPTION_CONTRACT_OWNERSHIP_CONFLICT")
+
+
 def _exit_reconciliation_detail(request: Request, account_id: str):
     """Name the reconciliation state when a full exit is blocked by a manual residual.
 
@@ -624,6 +647,13 @@ async def _exit_live_worker_run(*, request: Request, token: WorkerToken, run: Di
     if restart:
         exit_idempotency_key = f"live-exit:{attempt_id}"
     _validate_live_exit_legs(legs, reconciliation_detail=_exit_reconciliation_detail(request, account_id))
+    # Legacy run legs carry the broker symbol, without instrument type.
+    options = {
+        (leg["exchange"], leg["tradingsymbol"], leg["product"]) for leg in legs
+        if leg["exchange"] in {"NFO", "BFO"} and leg["tradingsymbol"].endswith(("CE", "PE"))
+    }
+    if options:
+        await asyncio.to_thread(_check_worker_option_ownership, repo, strategy_run_id, account_id, options)
 
     attribution = _live_attribution_for_worker_intent(
         token=token,

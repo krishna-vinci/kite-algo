@@ -1976,11 +1976,64 @@ class StrategyRiskPolicyTests(AdmissionTestCase):
         self.assertNotIn("risk_policy_applies", verdict.detail)
 
     def test_dispatch_rechecks_the_second_leg_against_another_setups_partial_position(self):
+        self._assert_second_leg_conflict(-25)
+
+    def test_live_same_side_overlap_is_refused_at_admission_and_writer_only_for_the_same_product(self):
+        self._assert_second_leg_conflict(25)
+        with self.factory.begin() as session:
+            session.execute(text("UPDATE strategy_position_projection SET product='MIS'"))
+        self._admitted(self._option_plan(self._vertical()))
+
+    def test_uncertain_live_option_step_keeps_the_contract_after_the_hold_is_released(self):
+        self.policy(allocation_inr=1000000.0)
+        self.declare_risk_policy({"allowed_structure_families": ["vertical_spread"]})
+        plan = self._option_plan(self._vertical())
+        with self.factory.begin() as session:
+            session.execute(text("INSERT INTO strategies (id, owner_id, name, account_scope, status) "
+                                 "VALUES ('stg-B', 'app:o', 'B', 'kite:A', 'active')"))
+        self.reserve(100, strategy_id="stg-B", plan_id="peer", status="released")
+        with self.factory.begin() as session:
+            session.execute(text("UPDATE strategy_plans SET plan_kind='option_structure', "
+                                 "target_kind='option_structure', resolved_plan=:plan "
+                                 "WHERE plan_id='peer'"), {"plan": json.dumps(plan["resolved_plan"])})
+            session.execute(text("INSERT INTO order_request_steps "
+                                 "(submission_id, plan_id, step_no, step_ref, strategy_id, account_id, "
+                                 " execution_environment, state) "
+                                 "VALUES ('step', 'peer', 1, 'ref', 'stg-B', 'kite:A', 'live', 'uncertain')"))
+        refused = self._refused(plan, "OPTION_DIRECTION_CONFLICT")
+        self.assertEqual(refused.detail["conflicting_plan_id"], "peer")
+        self.assertEqual(refused.detail["source"], "pending")
+        with self.factory.begin() as session:
+            session.execute(text("UPDATE order_request_steps SET state='rejected' WHERE plan_id='peer'"))
+        self._admitted(plan)
+
+    def test_only_the_bound_live_run_may_continue_on_an_unpublished_option_contract(self):
+        from backend.strategies.financing import option_direction_conflict
+
+        self._seed_opening_plan(old_instrument_id="opt-short-25000CE", price=100.0)
+        with self.factory.begin() as session:
+            session.execute(text("CREATE TABLE public.strategy_plan_option_runs AS "
+                                 "SELECT * FROM main.strategy_plan_option_runs"))
+            session.execute(text("CREATE TABLE public.option_run_states "
+                                 "(strategy_run_id TEXT, product TEXT, status TEXT, legs TEXT, metadata TEXT, trades TEXT)"))
+            session.execute(text("INSERT INTO public.option_run_states "
+                                 "VALUES ('run-opt', 'NRML', 'entered', :legs, '{}', '[]')"),
+                            {"legs": json.dumps([dict(self._vertical()[0], leg_id="short")])})
+
+            def conflict(**kwargs):
+                plan = self._option_plan(self._vertical(), **kwargs)
+                return option_direction_conflict(session, plan, execution_environment="live")
+
+            self.assertEqual(conflict()["source"], "active_run")
+            self.assertIsNone(conflict(plan_id="plan-open"))
+            self.assertIsNone(conflict(phase="adjust", option_run_id="run-opt", generation=1))
+
+    def _assert_second_leg_conflict(self, quantity):
         self.policy(allocation_inr=1000000.0)
         self.declare_risk_policy({"allowed_structure_families": ["vertical_spread"]})
         plan = self._option_plan(self._vertical())
         self._admitted(plan)
-        self.book_option_leg("opt-long-26000CE", -25)
+        self.book_option_leg("opt-long-26000CE", quantity)
         with self.factory() as session:
             session.execute(text("INSERT INTO strategies (id, owner_id, name, account_scope, status) "
                                  "VALUES ('stg-B', 'app:o', 'B', 'kite:A', 'active')"))

@@ -1264,6 +1264,14 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
 
 ## 12. Known gaps, ranked by production risk
 
+**Option ownership · PARTIAL (18 Dec 2026).** Governed live increases now refuse shared
+contracts in either direction. Existing ambiguous ownership requires reconciliation. Protection
+and legacy worker baskets can still wait in the writer after sizing. A manual trade during that
+wait can invalidate the exit. Per-leg writer revalidation remains open. Unbound raw worker orders
+and trades outside the platform can lack a strategy book. Keep these separate from hosted option
+contracts. See `backend/options/protection/shared_exit.py`, `backend/api/routers/worker_execution.py`
+and `backend/api/services/protection_runtime.py`.
+
 1. **Real-money coverage is options only.** Options have real-money evidence (15-16 Dec: owner exit, index stop,
    kill switch, time exit, premium stop after restart, premium target, trailing, max loss cap, network drop, token
    expiry, rollback drill). Stocks CNC/MIS and futures are still fake-broker only.
@@ -1444,7 +1452,7 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
 - Session jobs require verified calendar hours and a pinned schedule revision at launch. Older queued jobs without that revision stop for review. `backend/strategies/supervisor.py` sweeps orphans while siblings run. Cleanup uses bounded retries, with no automatic transfer of live authority. `backend/app/bootstrap.py` checks token changes every five seconds by default and wakes order reconciliation on verified rotation.
 - Hosted sessions can opt into the [SDK decision ledger](../sdk/python/README.md#durable-session-decisions). `backend/strategies/session_decisions.py` pins the active run, attempt, nonce and version. A callback may be repeated before commit. Only the committed envelope is delivered, and execution is a separate request. A pending decision blocks newer work. Apply `20261218_session_decisions` before the new API.
 
-- `backend/strategies/{financing,reservations,shared_options}.py` recheck competing directions on the account and product, including pending work. Shared funding requires a versioned grant with an explicit trading budget, investing reserve and cash buffer. The builder remains excluded. Existing grants receive no access by default.
+- `backend/strategies/{financing,reservations,live_adapter}.py` check new governed live option exposure at admission, reservation and writer preflight. A competing setup's reservation, unsettled step or published position blocks the same account, exchange, contract and product in either direction. Active option runs are checked separately, including other runs of the same setup. Paper retains its opposite-direction rule. Shared funding in `backend/strategies/shared_options.py` requires a versioned grant with an explicit trading budget, investing reserve and cash buffer. The builder remains excluded from shared funding. Existing grants receive no access by default.
 - `KITE_MANUAL_INTERVENTION_ENABLED=1` plus arming one entered generation permits the manual intervention workflow. A verified partial close can start a persisted 60-second deadline. Exit and takeover are scoped to the incident. Resolution requires terminal, reconciled evidence. `backend/api/services/manual_intervention.py` hands off to staged protection only after checking for competing activity.
 - `PROTECTION_REST_QUOTES=1` allows a fallback for held options through the shared batcher. `backend/options/protection/quote_fallback.py` validates timestamps, contract and cross-leg skew. Coverage is recorded under `protection_metrics.quote_coverage`. An HTTP mark cannot activate or advance a trailing peak.
 
@@ -1460,7 +1468,8 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
 
 - `tests/integration/test_autonomy_trigger_matrix_postgres.py` exercises the 13 trigger kinds against 12 injected failures and a clean control each. Its simulated service boundaries cannot qualify unattended execution. The [development log](operations/autonomy-development.md) separates these checks from the five-session requirement.
 
-- `OPTION_SHARED_HEDGE_RELEASE_ENABLED=1` allows a narrow server protection path for identical, unchanged two-leg spreads after the requesting run’s short has closed. `backend/options/protection/shared_exit.py` requires complete fresh order and position evidence, no manual residual or unresolved liability, consistent owner bindings and exact per-run trade quantities. It rechecks at the stage claim. Unverified inventory retains the hedge for owner review. Default off.
+- A matching broker net alone cannot establish ownership. `backend/options/protection/shared_exit.py` checks other active runs and published books for staged protection, intervention, governed option reductions, owner reductions and legacy option exit baskets. Unverified staged closes require review. Independent unshared shorts can still close.
+- For legacy overlapping spreads only, `OPTION_SHARED_HEDGE_RELEASE_ENABLED=1` allows server protection to verify an initial short buy-back and separately verify hedge release after closure. Default off. Only identical, unchanged paired spreads can qualify. Proof requires fresh complete order and position evidence, no manual residual or unresolved liability, consistent owner bindings and exact per-run trade quantities. It runs again at the stage claim. A partial or failed first buy-back on shared inventory requires owner review before any retry. This exception never authorizes new overlapping entries.
 
 - [Practice and replay](../examples/hosted_platform/autonomy/README.md) support trusted local source and a bounded opt-in `practice_recording` for one finite hosted paper evaluation starting flat. Replays use simulated fills. The job page distinguishes recorded acknowledgement, observed fills and estimated slippage from missing broker send times. It shows up to 20 current-run evaluations via the owner-only `execution-diagnostics` route.
 - On the setup page, arming binds the reviewed generation and structure digest. A takeover can be accepted before the incident deadline even during an evidence outage. The shared-funding switch requires explicit confirmation to clear limits and a separate grant. A conflicting active shared grant must be revoked first.

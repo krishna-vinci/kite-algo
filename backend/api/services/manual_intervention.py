@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 from urllib.parse import quote
 
-from sqlalchemy import text
-
 from backend.options.protection.backup_stop import backup_pending
+from backend.options.protection.shared_exit import run_conflicts
 from backend.options.protection.staged_exit import StagedStructureExit, unresolved_stage_claim
 from backend.strategies import manual_intervention as intervention
 from backend.strategies.account_truth import AccountTruthStore
@@ -75,6 +73,10 @@ def _evidence(factory, run, snapshot):
                          remaining=row.quantity if row else 0))
     changed = [leg for leg in legs if leg["remaining"] != leg["expected"]]
     result = {"legs": legs, "changed": bool(changed)}
+    # An external fill can leave the aggregate exactly equal to our stale
+    # ledger. Never infer an unchanged or verified run from that coincidence.
+    if run_conflicts(factory, run, account, seen):
+        return {**result, "changed": True, "needs_action": "shared_or_unattributed_position"}
     if not changed and not policy.get("incident"):
         return result
     if not legs or any(policy[k] != v for k, v in intervention.binding(run).items()):
@@ -99,16 +101,6 @@ def _evidence(factory, run, snapshot):
             return {**result, "needs_action": "conflicting_order_snapshots"}
         relevant[oid] = order
     with factory() as db:
-        siblings = db.execute(text("""
-            SELECT r.legs FROM public.option_run_states r
-            JOIN public.strategy_plan_option_runs b ON b.option_run_id=r.strategy_run_id
-            WHERE b.phase='entry' AND b.account_id=:account AND b.execution_environment='live'
-              AND r.strategy_run_id<>:run AND r.status NOT IN ('exited', 'settled')
-        """), {"account": account, "run": run.strategy_run_id}).scalars()
-        for raw in siblings:
-            sibling = json.loads(raw) if isinstance(raw, str) else raw
-            if any(leg["tradingsymbol"] in symbols for leg in sibling):
-                return {**result, "needs_action": "shared_or_unattributed_position"}
         reason = AccountTruthStore(factory).verify_option_residual(
             db, policy=policy, legs=legs, orders=relevant, trades=snapshot["trades"],
         )

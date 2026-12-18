@@ -2298,11 +2298,29 @@ class LivePlanAdapter:
 
         if not spec.increases_exposure:
             await asyncio.to_thread(self._check_reduction_size, plan, leg, spec.target_quantity, quantity, side)
+            option = spec.detail.get("option") or {}
             if spec.product != "CNC":
-                token = (spec.detail.get("option") or {}).get("broker_token")
+                token = option.get("broker_token")
                 if token is not None:
                     leg = {**leg, "broker_token": token}
                 await self._check_broker_reduction(kite, plan, leg, exchange, spec.product, quantity, side)
+            if spec.lane == "option_structure":
+                coordinate = (exchange, leg.get("broker_symbol") or leg["tradingsymbol"], spec.product)
+                await asyncio.to_thread(self._check_option_exit_ownership, plan, coordinate, option.get("option_run_id"))
+
+    def _check_option_exit_ownership(self, plan, coordinate, run_id):
+        from backend.options.protection.shared_exit import overlapping_contracts
+
+        try:
+            with self.session_factory() as db:
+                shared = overlapping_contracts(
+                    db, account_id=plan["account_id"], coordinates={coordinate},
+                    strategy_id=plan["strategy_id"], option_run_id=run_id,
+                )
+        except Exception as exc:
+            raise OrderNotSent(409, "Option contract ownership could not be verified") from exc
+        if shared:
+            raise OrderNotSent(409, "OPTION_CONTRACT_OWNERSHIP_CONFLICT")
 
     def _check_quote_at_handoff(self, plan, leg, quote):
         try:

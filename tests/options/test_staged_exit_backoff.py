@@ -72,7 +72,7 @@ def live_exit():
     claim_rows = claim_result.mappings.return_value
     moved_result = Mock()
     moved_result.mappings.return_value.all.return_value = []
-    execute.side_effect = lambda sql, _: moved_result if "journal_fill_reassignments" in str(sql) else claim_result
+    execute.side_effect = lambda sql, _=None: moved_result if "journal_fill_reassignments" in str(sql) else claim_result
     place_orders = AsyncMock(return_value={"legs": [{"index": 0, "order_id": "close-1"}]})
 
     def positions(net):
