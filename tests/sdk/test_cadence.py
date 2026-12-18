@@ -349,6 +349,55 @@ def test_stream_rebuild_is_state_only_and_only_live_tick_reaches_decision(ctx, s
     stream.close()
 
 
+@pytest.mark.parametrize("recorded", [True, False])
+def test_stream_reports_progress_on_live_ticks_and_stops_if_it_is_not_recorded(ctx, monkeypatch, recorded):
+    clock_context(ctx)
+    cadence = bind(ctx, "received_tick", instruments=[9])
+    elapsed = 0
+    reports = []
+    closed = False
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(OPEN.timestamp() + elapsed, tz)
+
+    monkeypatch.setattr(cadence_module, "datetime", Clock)
+    monkeypatch.setattr(cadence_module, "time", SimpleNamespace(monotonic=lambda: elapsed))
+
+    def progress(note):
+        reports.append((elapsed, note))
+        return {"recorded": recorded}
+
+    def ticks(*args, **kwargs):
+        nonlocal closed, elapsed
+        try:
+            for seq, elapsed in enumerate((0, 1, 4, 5, 6), 1):
+                yield {"ticks": [{
+                    "instrument_token": 9, "received_at": Clock.now(timezone.utc).isoformat(),
+                    "sequence": seq, "feed_epoch": "123", "shard_id": 1, "cursors": {"1": ["123", seq]},
+                }]}
+        finally:
+            closed = True
+
+    ctx.progress = progress
+    ctx.client.stream_ticks = ticks
+    callback = Mock(return_value={"next_state": {}, "proposal": None})
+    stream = cadence.stream(callback)
+    assert reports == []
+    if recorded:
+        assert [next(stream)["status"] for _ in range(5)] == ["noop"] * 5
+        assert reports == [(0, "cadence stream"), (5, "cadence stream")]
+        assert callback.call_count == 5
+        stream.close()
+    else:
+        with pytest.raises(RuntimeError, match="hosted progress was not recorded"):
+            next(stream)
+        ctx.client.begin_decision.assert_not_called()
+        callback.assert_not_called()
+    assert closed
+
+
 def test_clock_resumes_without_replaying_slots_and_reports_liveness(ctx):
     controls = clock_context(ctx, seconds=12, slot=0)
     cadence = bind(ctx, "seconds", source="latest_quote", every=2, instruments=[9])

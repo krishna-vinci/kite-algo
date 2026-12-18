@@ -544,6 +544,14 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 - **Imports and logs.** The package root defers client imports until they are requested. Hosted startup still loads the sync transport when attaching to a run. `ManagedRun.log_decision_event` forwards the attached session nonce. Pass `decision_type`, `action` and `summary` to `ctx.log_decision`. Strategy attribution returns `account_id` (`__init__.py`, `managed_run.py`, `examples/hosted_platform/autonomy/recipes.py`).
 - **Entry point.** `main(ctx)` receives a `ChildContext` with params, client, run, scratch, `execution_mode`,
   `progress`, `request_execution` and `owned_work` (`hosted.py:36-58,134-144`).
+- **Hosted targets** (`hosted.py:157-250`). `ctx.propose_and_execute_once(kind, payload)` derives the
+  account and evaluation from the claimed run or scheduled occurrence. A new Run now job is a new
+  evaluation. Market sessions use `ctx.request_decision_execution(decision)` after validation.
+  `ctx.wait_for_execution(request_id)` polls a single receipt and reports worker progress. The default
+  90-second deadline stops new polls. A timeout leaves the request intact. Inspect the book for fills.
+  `Cadence.stream` checks worker progress on the first live input and at five-second intervals while
+  inputs arrive. A refused progress write stops dispatch. Idle time and replay do not simulate progress
+  (`cadence.py:748-809`).
 - **Data** (`market:read`/`market:stream`, from the `data` capability):
   - quotes, candles, history, indicators, index constituents, calendar and ticker search
   - read-only market analysis: `get_market_indices`, `get_market_candles`, `get_market_movers`,
@@ -570,6 +578,8 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 
 | Example | What it shows |
 | --- | --- |
+| `autonomy/h1_paper_spread.py` | Paper Run now on a fresh book, NIFTY bull call spread with a 20% premium stop and time exit by 15:10 IST. |
+| `autonomy/monthly_etf.py` | Paper NSE session, first eligible session each month, five minutes after open with a 15-minute catch-up window. Adds units to owned NIFTYBEES CNC quantity. |
 | `index_indicator_strategy.py` | An index plus indicator signal trades one instrument through proposal → request → wait |
 | `index_universe_equal_weight.py` | An owner universe driving an equal-weight rebalance |
 | `nifty500_momentum.py` | A momentum portfolio with a breadth gate; calendar-aware |

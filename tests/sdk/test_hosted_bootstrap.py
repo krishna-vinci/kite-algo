@@ -384,6 +384,195 @@ def test_child_context_exposes_the_hosted_surface(tmp_path):
     assert calls[5] == ("option_chain", "NIFTY", "2026-10-06")
 
 
+_HOSTED_BINDING = {
+    "strategy_id": "hs_1", "account_id": "kite:paper",
+    "execution_environment": "paper", "binding_source": "hosted_job",
+}
+
+
+def _authoring_context(tmp_path, monkeypatch, hosted, binding=_HOSTED_BINDING):
+    _set_child_env(monkeypatch, tmp_path)
+    detail = {
+        **_RUN_DETAIL,
+        "runtime_state": {"hosted": hosted},
+        "strategy_attribution": binding,
+    }
+    monkeypatch.setattr("kite_algo_worker.client.KiteAlgoWorkerClient.get_run", lambda self, run_id: detail)
+    return hosted_bootstrap.build_context()
+
+
+@pytest.mark.parametrize(("hosted", "evaluation_kind", "evaluation_id"), [
+    ({"job_id": "job-1", "occurrence_key": "manual:hs_1:go"}, "run_now", "run:run-1"),
+    ({
+        "job_id": "job-1", "occurrence_key": "sch-1:2026-10-10",
+        "evaluation_kind": "scheduled_occurrence", "evaluation_id": "sched:sch-1:2026-10-10",
+    }, "scheduled_occurrence", "sched:sch-1:2026-10-10"),
+])
+def test_propose_and_execute_once_uses_bound_identity(tmp_path, monkeypatch, hosted, evaluation_kind, evaluation_id):
+    ctx = _authoring_context(tmp_path, monkeypatch, hosted)
+    calls = []
+
+    def request(self, method, path, *, json, headers):
+        calls.append((method, path, json, headers))
+        if path == "/worker/proposals":
+            return {"status": "validated", "plan": {"plan_id": "plan-1"}}
+        return {"request_id": "request-1", "status": "awaiting_approval"}
+
+    monkeypatch.setattr(type(ctx.client), "_request", request)
+    payload = {"target_quantity": 1}
+    first = ctx.propose_and_execute_once("single_instrument", payload)
+    assert ctx.propose_and_execute_once("single_instrument", payload) == first
+    assert first["execution_request"]["status"] == "awaiting_approval"
+    assert calls[:2] == calls[2:]
+    assert calls[:2] == [
+        ("POST", "/worker/proposals", {
+            "strategy_run_id": "run-1", "strategy_id": "hs_1", "account_scope": "kite:paper",
+            "evaluation_kind": evaluation_kind, "evaluation_id": evaluation_id,
+            "target_kind": "single_instrument", "payload": payload,
+        }, {"X-Worker-Session-Nonce": "wsn_1"}),
+        ("POST", "/worker/executions", {
+            "strategy_run_id": "run-1", "plan_id": "plan-1", "idempotency_key": evaluation_id,
+        }, {"X-Worker-Session-Nonce": "wsn_1"}),
+    ]
+
+
+def test_propose_and_execute_once_returns_proposal_refusal_without_a_request(tmp_path, monkeypatch):
+    ctx = _authoring_context(tmp_path, monkeypatch, {"job_id": "job-1"})
+    refusal = {"rejection_reason": "CAPACITY_EXCEEDED"}
+
+    def request(self, method, path, *, json, headers):
+        assert path == "/worker/proposals"
+        return {"status": "refused", "refusal": refusal}
+
+    monkeypatch.setattr(type(ctx.client), "_request", request)
+    assert ctx.propose_and_execute_once("single_instrument", {}) == {
+        "refusal": refusal, "execution_request": None,
+    }
+
+
+@pytest.mark.parametrize(("hosted", "binding", "message"), [
+    ({"job_id": "job-1"}, None, "matching strategy attribution"),
+    ({"job_id": "job-1"}, {**_HOSTED_BINDING, "account_id": "kite:other"}, "matching strategy attribution"),
+    ({"job_id": "job-1", "evaluation_kind": "session_occurrence"}, _HOSTED_BINDING, "Use cadence decisions"),
+    ({"job_id": "job-1", "evaluation_kind": "scheduled_occurrence"}, _HOSTED_BINDING, "incomplete"),
+    ({"job_id": "job-1", "occurrence_key": "sch-1:2026-10-10"}, _HOSTED_BINDING, "unsupported"),
+])
+def test_propose_and_execute_once_rejects_invalid_context(tmp_path, monkeypatch, hosted, binding, message):
+    ctx = _authoring_context(tmp_path, monkeypatch, hosted, binding)
+
+    def unexpected_request(*args, **kwargs):
+        pytest.fail("An invalid context reached the worker API")
+
+    monkeypatch.setattr(type(ctx.client), "_request", unexpected_request)
+    with pytest.raises(ValueError, match=message):
+        ctx.propose_and_execute_once("single_instrument", {})
+
+
+def test_request_decision_execution_checks_and_reuses_the_decision_identity(tmp_path, monkeypatch):
+    ctx = _authoring_context(tmp_path, monkeypatch, {
+        "job_id": "job-1", "evaluation_kind": "session_occurrence",
+        "evaluation_id": "session:sch-1:2026-10-10:0",
+        "schedule_id": "sch-1", "session_date": "2026-10-10",
+        "opens_at": "2026-10-10T03:45:00+00:00", "closes_at": "2026-10-10T10:00:00+00:00",
+    })
+    calls = []
+
+    def request(self, method, path, *, json, headers):
+        calls.append((method, path, json, headers))
+        return {"request_id": "request-1"}
+
+    monkeypatch.setattr(type(ctx.client), "_request", request)
+    decision = {
+        "status": "delivered", "evaluation_id": "session:sch-1:2026-10-10:0",
+        "strategy_run_id": "run-1", "execution_environment": "paper",
+        "proposal_result": {
+            "status": "validated", "proposal_id": "proposal-1",
+            "plan": {
+                "proposal_id": "proposal-1", "plan_id": "plan-1",
+                "account_id": "kite:paper", "strategy_id": "hs_1",
+            },
+        },
+    }
+    with pytest.raises(ValueError, match="delivered, validated plan"):
+        ctx.request_decision_execution({**decision, "strategy_run_id": "another-run"})
+    first = ctx.request_decision_execution(decision)
+    assert ctx.request_decision_execution(decision) == first == {"request_id": "request-1"}
+    assert len(calls) == 2 and calls[0] == calls[1]
+    method, path, body, headers = calls[0]
+    assert (method, path) == ("POST", "/worker/executions")
+    assert body["idempotency_key"].startswith("session-decision:")
+    assert headers == {"X-Worker-Session-Nonce": "wsn_1"}
+
+
+def test_wait_for_execution_reports_pending_progress_and_returns_terminal_receipt(tmp_path, monkeypatch):
+    now = 10.0
+    observations = iter([
+        {"status": "awaiting_approval", "next_action": "waiting for owner approval"},
+        {"status": "queued"},
+        {"status": "dispatching"},
+        {"status": "dispatch_unresolved", "terminal": True, "refusal_code": "KITE_WRITE_OUTCOME_UNKNOWN"},
+    ])
+    notes = []
+    reads = []
+
+    class FakeRun:
+        def execution_request(self, request_id):
+            reads.append(request_id)
+            return next(observations)
+
+        def progress(self, note):
+            notes.append(note)
+            return {"recorded": True}
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(hosted_bootstrap, "monotonic", lambda: now)
+    monkeypatch.setattr(hosted_bootstrap, "sleep", sleep)
+    ctx = ChildContext({}, None, FakeRun(), tmp_path, "hosted:hs_1", "paper", "run-1")
+
+    result = ctx.wait_for_execution("request-1", timeout=7)
+
+    assert result["refusal_code"] == "KITE_WRITE_OUTCOME_UNKNOWN"
+    assert reads == ["request-1"] * 4
+    assert notes == [
+        "waiting for owner approval", "Execution request request-1: queued", "Execution request request-1: dispatching",
+    ]
+    assert now == 16
+
+
+def test_wait_for_execution_timeout_does_not_poll_after_deadline(tmp_path, monkeypatch):
+    now = 10.0
+    polls = []
+
+    class FakeRun:
+        def execution_request(self, request_id):
+            polls.append(now)
+            return {"status": "awaiting_approval"}
+
+        def progress(self, note):
+            return {"recorded": True}
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(hosted_bootstrap, "monotonic", lambda: now)
+    monkeypatch.setattr(hosted_bootstrap, "sleep", sleep)
+    ctx = ChildContext({}, None, FakeRun(), tmp_path, "hosted:hs_1", "paper", "run-1")
+
+    with pytest.raises(TimeoutError, match="request-1 is still awaiting_approval after 3s"):
+        ctx.wait_for_execution("request-1", timeout=3)
+    assert polls == [10, 12]
+    assert now == 13
+
+    monkeypatch.setattr(ctx.run, "progress", lambda note: {"recorded": False})
+    with pytest.raises(RuntimeError, match="progress was not recorded"):
+        ctx.wait_for_execution("request-1", timeout=3)
+    assert polls == [10, 12, 13]
+
+
 def test_raw_mutations_are_labelled_external_only():
     from kite_algo_worker.client import KiteAlgoWorkerClient
     from kite_algo_worker.managed_run import ManagedRun

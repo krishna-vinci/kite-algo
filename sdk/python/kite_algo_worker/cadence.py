@@ -750,6 +750,7 @@ class Cadence:
 
         A verified gap is replayed separately from the live callback. A missing
         reducer or incomplete history stops the stream before any new decision.
+        Live inputs report worker progress at most once every five seconds.
         """
         from .decisions import checkpoint
         capture = getattr(self.ctx, "_practice_capture", None)
@@ -770,6 +771,7 @@ class Cadence:
             backlog=self.trigger.backlog, cursors=cursors, **({"mode": mode} if mode != "quote" else {}),
         )
         rebuilding = 0
+        progress_due = None
         try:
             for event in stream:
                 now = instant(datetime.now(timezone.utc))
@@ -791,6 +793,10 @@ class Cadence:
                                 or tick.get("exchange_timestamp") and not self._fresh(tick["exchange_timestamp"], now)):
                             raise RuntimeError("ordered feed expired during reconstruction")
                         rebuilding = 0
+                    if progress_due is None or time.monotonic() >= progress_due:
+                        if self.ctx.progress("cadence stream").get("recorded") is not True:
+                            raise RuntimeError("hosted progress was not recorded")
+                        progress_due = time.monotonic() + 5
                     if capture is not None:
                         capture.safely(capture.quotes, {"quotes": [tick]})
                     result = self.dispatch(callback, data=tick)

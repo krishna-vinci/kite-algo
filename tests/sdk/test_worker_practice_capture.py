@@ -69,6 +69,9 @@ def setup(tmp_path):
     class Run:
         proposals = []
 
+        def progress(self, note):
+            return {"recorded": True}
+
         def owned_work(self):
             return {"coverage": "known", "pending": False, "positions": []}
 

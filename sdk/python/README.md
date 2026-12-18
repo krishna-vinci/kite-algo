@@ -6,51 +6,35 @@ Kite Algo is a self-hosted algorithmic trading platform for Zerodha/Kite workflo
 
 ## Hosted strategies (start here)
 
-A hosted (deployable) strategy is one Python file with `def main(ctx)`. It
-DECIDES; the platform admits, approves and executes. Everything a strategy
-needs is on `ctx`:
+A hosted strategy is one Python file with `def main(ctx)`. It reads market
+data and proposes targets. The platform checks the proposal, governs execution
+and tracks fills and protection. Enable the version's data and trade
+capabilities for the two paper examples below.
+The convenience methods below require an SDK from this checkout and a hosted
+runner built with it.
 
 | Need | Call |
 | --- | --- |
 | Parameters | `ctx.params` |
 | Market data | `ctx.quotes([...])`, `ctx.candles(instrument, interval, lookback)`, `ctx.option_chain("NIFTY")` |
-| Decide | `ctx.propose(payload)` → frozen plan (places nothing) |
-| Execute (governed) | `ctx.request_execution(plan_id, idempotency_key=...)` or `ctx.propose_and_execute(payload, idempotency_key=...)` |
-| Your own book | `ctx.owned_work()`, `ctx.execution_requests()` |
-| Explain | `ctx.log_decision(summary=...)`, `ctx.progress("...")` |
-| Session jobs | `ctx.session` (`market_open()`, `next_evaluation_id()`) |
+| One finite evaluation | `ctx.propose_and_execute_once(target_kind, payload)` builds the proposal from your hosted binding and requests execution of the frozen plan |
+| Running market session | `ctx.cadence(trigger)` drives durable callbacks. `ctx.request_decision_execution(decision)` requests a validated plan. |
+| Check execution | `ctx.wait_for_execution(request_id)` polls the request with a timeout. `ctx.owned_work()` reads the verified strategy book. |
+| Explain | `ctx.log_decision(decision_type="note", action="observe", summary="...")`, `ctx.progress("...")` |
 
-```python
-def main(ctx):
-    params = dict(ctx.params or {})
-    symbol = str(params.get("tradingsymbol") or "RELIANCE")
-    exchange = str(params.get("exchange") or "NSE")
-    quantity = int(params.get("quantity") or 1)
-    account_scope = str(ctx.run.run.get("account_scope") or ctx.run.config.account_scope)
-    ctx.quotes([f"{exchange}:{symbol}"])
-    payload = {
-        "evaluation_kind": "run_now",
-        "strategy_run_id": ctx.run_id,
-        "strategy_id": str(params["strategy_id"]),
-        "account_scope": account_scope,
-        "target_kind": "single_instrument",
-        "evaluation_id": f"{ctx.run_id}:entry",
-        "payload": {
-            "instrument_token": int(params.get("instrument_token") or 738561),
-            "exchange": exchange,
-            "tradingsymbol": symbol,
-            "product": str(params.get("product") or "CNC"),
-            "reference_price": float(params.get("reference_price") or 1.0),
-            "target_quantity": quantity,
-        },
-    }
-    ctx.propose_and_execute(payload, idempotency_key=f"{ctx.run_id}:entry")
-    return 0
-```
+- **One paper options spread.** Use [`h1_paper_spread.py`](../../examples/hosted_platform/autonomy/h1_paper_spread.py) and its [parameter schema](../../examples/hosted_platform/autonomy/h1_paper_spread.schema.json) in a fresh paper setup. Use **Run now** with a finite job during the verified session and before its time exit. Set `enter_above` to your NIFTY entry level and optionally set `lots` (default 1) and `expiry` (default `next_week`). The version needs an options risk policy with `allowed_structure_families: ["vertical_spread"]`, `expiry_policy: ["exit_before_cutoff"]` and `naked_permitted: false`. The ready-made preview selects and prices a bull call spread. The server keeps its exits, including the example's 20% premium stop and time exit, after the worker finishes.
+- **One monthly paper ETF purchase.** Use [`monthly_etf.py`](../../examples/hosted_platform/autonomy/monthly_etf.py) and its [parameter schema](../../examples/hosted_platform/autonomy/monthly_etf.schema.json) in a paper NSE market-session schedule with **finite** jobs starting at the open. Set `units_per_month` to the number of NIFTYBEES units to add. It uses the first verified NSE session on or after the first of each month. The decision is due five minutes after the open with a 15-minute catch-up window. It requires a fresh quote and a known strategy book without pending work. The callback proposes the current owned CNC units plus the new units as an absolute target. A skipped purchase is logged. The example does not try again later in the month.
 
-`place_order`, `place_basket`, brackets, GTT, `patch_risk` and `exit_run` on the
-raw client are for **external worker runs only**; a hosted child calling them is
-refused with `HOSTED_RAW_MUTATION_FORBIDDEN`.
+Paper requests require owner approval by default. Set the spread's job duration
+to at least two minutes. Approve only while the child is waiting and before
+the time exit. Reject late approvals. The examples stop starting polls after
+90 seconds or sooner for the spread near its exit. In-flight HTTP calls retain
+their own timeout. A timeout does not cancel the request. Check the strategy
+book or option run for fills before retrying. Use the hosted paper runtime.
+Local replay does not cover the options preview or the ETF's custom clock reader.
+
+Raw order, bracket, GTT and exit calls on the client are restricted to external
+worker runs. The hosted API refuses them with `HOSTED_RAW_MUTATION_FORBIDDEN`.
 
 ### Durable session decisions
 

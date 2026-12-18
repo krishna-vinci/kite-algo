@@ -1214,3 +1214,44 @@ PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postg
 ```
 
 424 passed, one optional missing-dependency case skipped because the dependencies were installed. This included the initial 6l changes in the worktree. The updated authoring checks follow below.
+
+## Stage 6l · Hosted paper examples
+
+- `sdk/python/kite_algo_worker/hosted.py` derives a finite evaluation from the hosted identity, delegates session execution to the durable SDK and polls a single request. An unrecorded progress update stops polling. Transport timeouts still apply.
+- `sdk/python/kite_algo_worker/cadence.py` reports progress from active tick input at most once per five seconds. The supervisor heartbeat alone cannot establish child progress. There is no synthetic idle or reconstruction heartbeat.
+- `sdk/python/README.md` explains the two workflows and approval deadlines. A finite request can outlive the worker's wait. Reject late approvals.
+- `examples/hosted_platform/autonomy/h1_paper_spread.py` runs one fresh paper NIFTY bull call spread with premium and time exits.
+- `examples/hosted_platform/autonomy/h1_paper_spread.schema.json` describes index threshold, lots and expiry.
+- `examples/hosted_platform/autonomy/monthly_etf.py` sets an absolute target from verified CNC holdings plus the requested monthly units.
+- `examples/hosted_platform/autonomy/monthly_etf.schema.json` requires a positive integer monthly increment.
+- `tests/sdk/test_hosted_bootstrap.py` checks identity, requests, progress, terminal outcomes and timeout.
+- `tests/sdk/test_paper_strategy_examples.py` checks paper-only guards, the actual ready-made builder and monthly decision inputs against synthetic API replies.
+- `tests/sdk/test_cadence.py` covers stream progress timing and refusal before the next claim.
+- `tests/sdk/test_worker_practice_capture.py` acknowledges progress in the capture fixture.
+- The platform reference §§4.5–4.6, master §5.7 and this record describe behavior and proof limits.
+
+**Isolated rehearsal.** The first spread attempt returned early on a queued request, leaving a recovery block. Waiting for a terminal receipt let both final child processes finish with job status `stopped`, no recovery block and one request each. Both used the phase 5 harness, scratch PostgreSQL, a real local HTTP API, supervisor and SDK child, paper grant, synthetic clock, calendar and chain. The fixture used `nearest` for an available later expiry and two 50-unit lots. Only the 20% premium stop and 15:10 IST time exit were active. After the child exited, a simulated adverse price in one run and a clock crossing from 15:09:58 to 15:10:01 in another produced one 100-unit short buy-back each. A new protection runtime loaded the durable state, closed the 100-unit hedge and stayed flat on repeated evaluation. Redis broadcasts were unavailable by design.
+
+**Monthly ETF.** Two independent ASGI and PostgreSQL probes used a synthetic January holiday, first session January 4 and 09:24 IST catch-up. The actual SDK submitted a target of nine from seven published units. Rejection produced no new order. In the approved paper probe the dispatcher and paper executor produced one simulated buy of two at ₹100.25. A new run with a different schedule ID returned `decision_already_completed` in both cases. Neither probe uses market prices from the timing trace.
+
+**Verification.** SDK directory 426 passed, one skipped because the numerical dependencies were present. The isolated wheel built locally at the existing version, installed into a scratch directory and passed 49 focused tests. No release was published. The following local commands include scratch probes, which are retained on this workstation only. Both spread checks and both ETF checks passed.
+
+```sh
+PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest tests/sdk/ -q --tb=short --disable-warnings -rs
+set -eu
+work=$(mktemp -d /home/krishna/kite-algo/_local/autonomy/sdk-pilot.K6sEUU/wheel.XXXXXX)
+echo "$work"
+export PYTHON_DOTENV_DISABLED=1 PYTHONDONTWRITEBYTECODE=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated
+git ls-files -z -- sdk/python/README.md sdk/python/pyproject.toml ':(glob)sdk/python/kite_algo_worker/**/*.py' | tar -cf - --null -T - | tar -xf - -C "$work"
+.venv/bin/python -m pip wheel --no-deps --no-build-isolation --no-index "$work/sdk/python" -w "$work"
+.venv/bin/python -m pip install --no-deps --no-index --target "$work/install" "$work"/*.whl
+PYTHONPATH="$work/install:." .venv/bin/python -c 'import os, sys, pathlib, kite_algo_worker as k
+assert pathlib.Path(k.__file__).is_relative_to(sys.argv[1]), k.__file__
+assert "requests" not in sys.modules and "httpx" not in sys.modules
+from kite_algo_worker.hosted import ChildContext
+assert all(hasattr(ChildContext, attr) for attr in ("propose_and_execute_once", "request_decision_execution", "wait_for_execution"))
+import pytest
+raise SystemExit(pytest.main(["tests/sdk/test_hosted_bootstrap.py","tests/sdk/test_paper_strategy_examples.py","tests/sdk/test_worker_sdk_proposals.py","-q","--tb=short","--disable-warnings"]))' "$work/install"
+/usr/bin/env -i HOME=/home/krishna/kite-algo/_local/autonomy/sdk-pilot.K6sEUU PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated ACCEPTANCE_ADMIN_DSN=postgresql://postgres:testonly@127.0.0.1:15433/postgres timeout 145 .venv/bin/python /home/krishna/kite-algo/_local/autonomy/sdk-pilot.K6sEUU/h1stop.py && /usr/bin/env -i HOME=/home/krishna/kite-algo/_local/autonomy/sdk-pilot.K6sEUU PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated ACCEPTANCE_ADMIN_DSN=postgresql://postgres:testonly@127.0.0.1:15433/postgres timeout 145 .venv/bin/python /home/krishna/kite-algo/_local/autonomy/sdk-pilot.K6sEUU/h1time.py
+PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated timeout --signal=INT 70 .venv/bin/python -B -m pytest -p no:cacheprovider -o faulthandler_timeout=30 _local/autonomy/sdk-monthly-probe/test_fill.py _local/autonomy/sdk-monthly-probe/test_monthly.py -q -s -x --tb=short
+```

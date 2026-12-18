@@ -17,8 +17,11 @@ import json
 import os
 import sys
 from dataclasses import dataclass, field
+from hashlib import sha256
+from math import isfinite
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
+from time import monotonic, sleep
 from typing import Any, Dict, Iterable, Mapping, Optional, Union
 
 __all__ = ["ChildContext", "build_context", "load_strategy_main", "run_child"]
@@ -151,9 +154,99 @@ class ChildContext:
         """Propose, then request execution of the resulting plan (governed)."""
         return self.run.submit_and_request_execution(payload, idempotency_key=idempotency_key)
 
+    def propose_and_execute_once(
+        self, target_kind: str, payload: Mapping[str, Any],
+    ) -> Dict[str, Any]:
+        """Use one proposal and execution request per hosted run or scheduled occurrence.
+
+        Retry with the same target. The platform still checks admission and
+        execution authority. Use cadence decisions for a bound market session.
+        """
+        binding = self.run.attribution()
+        strategy_id, account_id = binding.get("strategy_id"), binding.get("account_id")
+        config = self.run.config
+        if (
+            not binding.get("attributed") or binding.get("binding_source") != "hosted_job"
+            or not strategy_id or not account_id
+            or f"hosted:{strategy_id}" != self.template_id
+            or account_id != config.account_scope
+            or binding.get("execution_environment") != self.execution_mode
+            or self.run.run_id != self.run_id or not self.run.session_nonce
+        ):
+            raise ValueError("A claimed hosted run with matching strategy attribution is required")
+
+        hosted = config.runtime_state.get("hosted")
+        if not isinstance(hosted, Mapping):
+            raise ValueError("The hosted job identity is missing")
+        evaluation_kind = hosted.get("evaluation_kind")
+        evaluation_id = hosted.get("evaluation_id")
+        occurrence_key = hosted.get("occurrence_key")
+        if evaluation_kind == "session_occurrence":
+            raise ValueError("Use cadence decisions for a bound market session")
+        if evaluation_kind == "scheduled_occurrence":
+            if not occurrence_key or evaluation_id != f"sched:{occurrence_key}":
+                raise ValueError("The scheduled occurrence evaluation identity is incomplete")
+        elif (
+            evaluation_kind in (None, "run_now") and evaluation_id is None
+            and (occurrence_key is None or str(occurrence_key).startswith("manual:"))
+        ):
+            evaluation_kind = "run_now"
+            evaluation_id = f"run:{self.run_id}"
+        else:
+            raise ValueError("The hosted job evaluation identity is unsupported")
+
+        key = evaluation_id
+        if not 8 <= len(key) <= 160:
+            key = "hosted-once:" + sha256(evaluation_id.encode()).hexdigest()
+        return self.propose_and_execute(
+            {
+                "strategy_run_id": self.run_id,
+                "strategy_id": strategy_id,
+                "account_scope": account_id,
+                "evaluation_kind": evaluation_kind,
+                "evaluation_id": evaluation_id,
+                "target_kind": target_kind,
+                "payload": dict(payload),
+            },
+            idempotency_key=key,
+        )
+
+    def request_decision_execution(self, decision: Dict[str, Any]) -> Dict[str, Any]:
+        """Request the validated plan returned by a durable session decision."""
+        from .decisions import request_decision_execution
+
+        return request_decision_execution(self, decision)
+
     def execution_requests(self, *, limit: int = 50) -> Dict[str, Any]:
         """This run's execution requests, newest first."""
         return self.run.execution_requests(limit=limit)
+
+    def wait_for_execution(self, request_id: str, *, timeout: float = 90) -> Dict[str, Any]:
+        """Wait for a terminal request receipt and report progress while it is pending.
+
+        The receipt describes dispatch, including refusal or unresolved outcomes.
+        Check its outcome and the owned book for fill evidence. Waiting never
+        resubmits or cancels a request, including when the poll deadline expires.
+        Individual HTTP calls retain the client's transport timeout.
+        """
+        if not isfinite(timeout) or timeout <= 0:
+            raise ValueError("Execution wait timeout must be finite and positive")
+        deadline = monotonic() + timeout
+        status = "unread"
+        while monotonic() < deadline:
+            result = self.run.execution_request(request_id)
+            status = result.get("status")
+            if result.get("terminal") is True:
+                return result
+            if status not in ("awaiting_approval", "queued", "dispatching"):
+                raise RuntimeError(f"Unknown execution request status: {status!r}")
+            if monotonic() >= deadline:
+                break
+            progress = self.progress(result.get("next_action") or f"Execution request {request_id}: {status}")
+            if progress.get("recorded") is not True:
+                raise RuntimeError(f"Hosted progress was not recorded while waiting for {request_id}")
+            sleep(max(0, min(2, deadline - monotonic())))
+        raise TimeoutError(f"Execution request {request_id} is still {status} after {timeout:g}s")
 
     def quotes(self, instruments: Iterable[Union[str, int]], mode: str = "quote") -> Dict[str, Any]:
         """Live quotes for ``EXCHANGE:SYMBOL`` strings or instrument tokens."""
