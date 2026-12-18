@@ -1411,6 +1411,7 @@ def test_interval_downgrade_preserves_history_and_disables_schedule(interval_sch
 
 
 @pytest.mark.parametrize(("structure", "mark_move", "trigger", "exits"), [
+    ("bull_call_spread", 1, "premium_stop", {"premium_stop_pct": 20, "time_exit": None}),
     ("iron_condor", 1, "stop_loss", None),
     ("short_straddle", 9, "stop_loss", None),
     ("iron_condor", -1, "profit_target", None),
@@ -1543,12 +1544,17 @@ def test_ready_made_protection_closes_paper_shorts_first(
 
     monkeypatch.setattr("backend.api.routers.worker_shared._load_live_kite_for_account", no_broker)
     monkeypatch.setattr("backend.api.services.protection_runtime.publish_event", ignore_event)
-    runtime = WorkerProtectionRuntime(
-        repo=repo, pnl_loader=unexpected, exit_submitter=unexpected,
-        structure_exit_submitter=lambda worker, state: submit_worker_protection_structure_exit(request, worker, state),
-        option_run_store=option_runs, index_tick_loader=chain.get_tick, option_tick_loader=chain.get_tick,
-        index_token_resolver=spot_token, option_token_resolver=token_for_leg, now_fn=lambda: chain.now,
-    )
+    monkeypatch.setattr("backend.api.services.protection_runtime.alert_owner_nowait", lambda **_: None)
+
+    def runtime_for_book():
+        return WorkerProtectionRuntime(
+            repo=repo, pnl_loader=unexpected, exit_submitter=unexpected,
+            structure_exit_submitter=lambda worker, state: submit_worker_protection_structure_exit(request, worker, state),
+            option_run_store=option_runs, index_tick_loader=chain.get_tick, option_tick_loader=chain.get_tick,
+            index_token_resolver=spot_token, option_token_resolver=token_for_leg, now_fn=lambda: chain.now,
+        )
+
+    runtime = runtime_for_book()
 
     def exit_orders():
         return _rows(sf, """
@@ -1570,13 +1576,19 @@ def test_ready_made_protection_closes_paper_shorts_first(
     worker = run(repo.get_run(RUN_ID))
     protection = worker["runtime_state"]["backend_protection_state"]
     assert protection["triggered_rule"] == f"option:{trigger}"
-    assert protection["details"]["option_metrics"]["strategy_mtm"] == -40 * mark_move
+    expected_shorts = 1 if structure == "bull_call_spread" else 2
+    assert protection["details"]["option_metrics"]["strategy_mtm"] == -20 * expected_shorts * mark_move
     if structure == "short_straddle":
         assert len(protection["structure_exit"]["order_ids"]) == 2
     shorts = [leg["symbol"] for leg in preview["legs"] if leg["side"] == "SELL"]
     hedges = [leg["symbol"] for leg in preview["legs"] if leg["side"] == "BUY"]
+    assert len(shorts) == expected_shorts
     assert sorted(exit_orders()) == sorted((symbol, "buy", 20, "filled") for symbol in shorts)
 
+    if structure == "bull_call_spread":
+        # The strategy process is closed. Rebuild protection between the two stages.
+        assert len(hedges) == 1
+        runtime = runtime_for_book()
     for _ in range(4):
         chain.now += timedelta(seconds=3)
         assert run(runtime.evaluate_once())["errors"] == 0
