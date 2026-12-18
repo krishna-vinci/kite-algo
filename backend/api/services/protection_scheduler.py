@@ -42,8 +42,7 @@ class ProtectionScheduler:
         self._token_runs: dict[int, set[str]] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._refresh_tasks: set[asyncio.Task[None]] = set()
-        self._evaluating: set[str] = set()
-        self._dirty: set[str] = set()
+        self._next_pass: dict[str, float] = {}
         self._received_at: dict[str, float] = {}
         self._refresh_generation = 0
 
@@ -88,6 +87,8 @@ class ProtectionScheduler:
                     except (TypeError, ValueError):
                         continue
         self._token_runs = routed
+        now = self.clock()
+        self._next_pass = {key: at for key, at in self._next_pass.items() if at > now}
 
     def on_tick(self, token: int, tick: dict) -> None:
         """Schedule only runs that consume this tick."""
@@ -127,17 +128,19 @@ class ProtectionScheduler:
         )
         task = self._tasks.get(run)
         if task is not None and not task.done():
-            if run in self._evaluating:
-                self._dirty.add(run)
             return
-        self._tasks[run] = asyncio.create_task(self._run_after_debounce(run))
+        self._tasks[run] = asyncio.create_task(self._run_scheduled(run))
 
-    async def _run_after_debounce(self, key: str) -> None:
+    async def _run_scheduled(self, key: str) -> None:
         try:
-            await asyncio.sleep(self.debounce_ms / 1000.0)
-            while True:
-                received_at = self._received_at.pop(key, self.clock())
-                self._evaluating.add(key)
+            # Start immediately when idle. A tick during the pass restores
+            # _received_at and gets one trailing pass at a fixed deadline.
+            while key in self._received_at:
+                delay = self._next_pass.get(key, 0.0) - self.clock()
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                received_at = self._received_at.pop(key)
+                self._next_pass[key] = self.clock() + self.debounce_ms / 1000.0
                 try:
                     result = await self.runtime.evaluate_runs({key})
                 except Exception:  # noqa: BLE001 - event loops must survive evaluation
@@ -146,9 +149,7 @@ class ProtectionScheduler:
                         key,
                         exc_info=True,
                     )
-                    return
-                finally:
-                    self._evaluating.discard(key)
+                    continue
 
                 if int((result or {}).get("triggered") or 0) >= 1:
                     latency_ms = max(0.0, (self.clock() - received_at) * 1000.0)
@@ -158,12 +159,8 @@ class ProtectionScheduler:
                         latency_ms,
                         key,
                     )
-                if key not in self._dirty:
-                    return
-                self._dirty.discard(key)
-                # A tick received during evaluation gets exactly one immediate pass.
         finally:
-            self._dirty.discard(key)
+            self._received_at.pop(key, None)
             current = asyncio.current_task()
             if self._tasks.get(key) is current:
                 self._tasks.pop(key, None)

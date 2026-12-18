@@ -7,6 +7,7 @@ import json
 import re
 from contextlib import contextmanager, nullcontext
 from datetime import date, datetime
+from functools import lru_cache
 from typing import Any, Literal
 
 from fastapi import HTTPException
@@ -18,6 +19,10 @@ from backend.api.schemas.proposals import ProposalSubmitRequest
 _SCOPE = """owner_id=:owner_id AND strategy_id=:strategy_id AND account_id=:account_id
             AND execution_environment=:execution_environment"""
 _SCHEMA = 1
+
+# Reuse immutable statement templates on the per-tick path. Arguments,
+# sessions, authority and query results remain local to each transaction.
+_statement = lru_cache(maxsize=24)(text)
 
 
 class Checkpoint(BaseModel):
@@ -126,28 +131,35 @@ class SessionDecisions:
         # Serialize the setup even before its first decision. Re-read the attempt,
         # binding, credential and nonce under lock after the HTTP authorization.
         with self.factory() as db, db.begin():
-            bound = db.execute(text("""
-                SELECT j.identity_json, j.lease_until, r.worker_session_nonce, t.expires_at
-                FROM public.hosted_strategies h
-                JOIN public.strategy_jobs j ON j.strategy_id=h.id AND j.owner_id=h.owner_id
-                JOIN public.algo_worker_runs r ON r.strategy_run_id=j.run_id AND r.token_id=j.token_id
-                JOIN public.algo_worker_tokens t ON t.token_id=r.token_id
-                JOIN public.strategy_run_bindings b ON b.strategy_run_id=j.run_id
-                WHERE h.id=:strategy_id AND h.owner_id=:owner_id AND h.status='active'
-                  AND j.id=:job_id AND j.version_id=:version_id AND j.occurrence_key=:occurrence_key
-                  AND j.lease_epoch=:lease_epoch AND j.attempt=:attempt AND j.token_id=:token_id
-                  AND j.lease_owner=:lease_owner AND j.run_id=:run_id AND j.status IN ('starting','running') AND j.desired_state='started'
-                  AND j.account_scope=:account_id AND j.execution_mode=:execution_environment
-                  AND r.template_id=h.template_id AND r.status='open' AND r.account_scope=j.account_scope
-                  AND r.execution_mode=j.execution_mode AND t.status='active'
-                  AND jsonb_exists(t.allowed_actions, 'proposals:submit')
-                  AND b.strategy_id=h.id AND b.owner_id=h.owner_id AND b.account_id=j.account_scope
-                  AND b.execution_environment=j.execution_mode AND b.binding_source='hosted_job'
-                FOR NO KEY UPDATE OF h, j, r, t, b
+            bound = db.execute(_statement("""
+                WITH authority AS MATERIALIZED (
+                    SELECT j.identity_json, j.lease_until, r.worker_session_nonce, t.expires_at
+                    FROM public.hosted_strategies h
+                    JOIN public.strategy_jobs j ON j.strategy_id=h.id AND j.owner_id=h.owner_id
+                    JOIN public.algo_worker_runs r ON r.strategy_run_id=j.run_id AND r.token_id=j.token_id
+                    JOIN public.algo_worker_tokens t ON t.token_id=r.token_id
+                    JOIN public.strategy_run_bindings b ON b.strategy_run_id=j.run_id
+                    WHERE h.id=:strategy_id AND h.owner_id=:owner_id AND h.status='active'
+                      AND j.id=:job_id AND j.version_id=:version_id AND j.occurrence_key=:occurrence_key
+                      AND j.lease_epoch=:lease_epoch AND j.attempt=:attempt AND j.token_id=:token_id
+                      AND j.lease_owner=:lease_owner AND j.run_id=:run_id AND j.status IN ('starting','running') AND j.desired_state='started'
+                      AND j.account_scope=:account_id AND j.execution_mode=:execution_environment
+                      AND r.template_id=h.template_id AND r.status='open' AND r.account_scope=j.account_scope
+                      AND r.execution_mode=j.execution_mode AND t.status='active'
+                      AND jsonb_exists(t.allowed_actions, 'proposals:submit')
+                      AND b.strategy_id=h.id AND b.owner_id=h.owner_id AND b.account_id=j.account_scope
+                      AND b.execution_environment=j.execution_mode AND b.binding_source='hosted_job'
+                    FOR NO KEY UPDATE OF h, j, r, t, b
+                )
+                SELECT authority.*, clock_timestamp() AS locked_at FROM authority
             """), {**self.scope, "token_id": self.token_id, "lease_owner": self.job.lease_owner}).mappings().one_or_none()
-            now = db.scalar(text("SELECT clock_timestamp()"))
+            # Read the database clock after the row locks, including time
+            # spent waiting behind another decision or credential rotation.
+            if not bound:
+                _reject("DECISION_AUTHORITY_LOST")
+            now = bound.locked_at
             if (
-                not bound or not self.nonce or bound.worker_session_nonce != self.nonce
+                not self.nonce or bound.worker_session_nonce != self.nonce
                 or not bound.lease_until or bound.lease_until <= now
                 or (bound.expires_at and bound.expires_at <= now)
             ):
@@ -171,7 +183,7 @@ class SessionDecisions:
             yield db
 
     def _latest(self, db):
-        row = db.execute(text(f"""
+        row = db.execute(_statement(f"""
             SELECT * FROM public.hosted_session_decisions WHERE {_SCOPE}
             ORDER BY revision DESC LIMIT 1
         """), self.scope).mappings().first()
@@ -204,7 +216,7 @@ class SessionDecisions:
             row = self._latest(db)
             pending = row if row and row.status in ("claimed", "pending") else None
             if row and row.status == "claimed":
-                row = db.execute(text(f"""
+                row = db.execute(_statement(f"""
                     SELECT * FROM public.hosted_session_decisions WHERE {_SCOPE} AND revision=:prior
                 """), {**self.scope, "prior": row.revision - 1}).mappings().first()
             return {
@@ -225,7 +237,7 @@ class SessionDecisions:
             _reject("DECISION_REPLAY_INPUT")
         with self._locked() as db:
             args = {**self.scope, "trigger_key": body.trigger_key}
-            existing = db.execute(text(f"""
+            existing = db.execute(_statement(f"""
                 SELECT * FROM public.hosted_session_decisions WHERE {_SCOPE}
                   AND occurrence_key=:occurrence_key AND trigger_key=:trigger_key
             """), args).mappings().first()
@@ -241,7 +253,7 @@ class SessionDecisions:
             # same intended investment period. The setup lock also guards
             # this cross-occurrence lookup, even before the first commit.
             if re.fullmatch(r"(?:weekly:[0-9]{4}-W[0-9]{2}|monthly:[0-9]{4}-[0-9]{2})", body.trigger_key):
-                status = db.scalar(text(f"""
+                status = db.scalar(_statement(f"""
                     SELECT status FROM public.hosted_session_decisions WHERE {_SCOPE}
                       AND trigger_key=:trigger_key
                     ORDER BY (status IN ('noop','delivered')), revision DESC LIMIT 1
@@ -254,14 +266,14 @@ class SessionDecisions:
             if last and last.status in ("claimed", "pending"):
                 _reject("DECISION_BACKPRESSURE")
             same_session = last and last.occurrence_key == self.job.occurrence_key
-            if not same_session and db.scalar(text("""
+            if not same_session and db.scalar(_statement("""
                 SELECT 1 FROM public.strategy_plans WHERE strategy_id=:strategy_id
                   AND starts_with(evaluation_id, 'session:' || :occurrence_key || ':') LIMIT 1
             """), args):
                 _reject("SESSION_LEGACY_PROPOSAL_EXISTS")
             _check_cursor(last.watermark if same_session else {}, body.watermark)
             sequence = last.sequence + 1 if same_session else 0
-            return db.execute(text("""
+            return db.execute(_statement("""
                 INSERT INTO public.hosted_session_decisions (
                     owner_id, strategy_id, account_id, execution_environment, occurrence_key,
                     trigger_key, evaluation_id, job_id, run_id, version_id, lease_epoch, attempt,
@@ -280,7 +292,7 @@ class SessionDecisions:
             }).mappings().one()
 
     def _find(self, db, evaluation_id):
-        row = db.execute(text(f"""
+        row = db.execute(_statement(f"""
             SELECT * FROM public.hosted_session_decisions WHERE {_SCOPE} AND evaluation_id=:evaluation_id
         """), {**self.scope, "evaluation_id": evaluation_id}).mappings().first()
         self._verify_binding(row)
@@ -304,7 +316,7 @@ class SessionDecisions:
                 if row.decision_hash != digest:
                     _reject("DECISION_OUTPUT_CONFLICT")
                 return row
-            return db.execute(text("""
+            return db.execute(_statement("""
                 UPDATE public.hosted_session_decisions
                 SET next_state=CAST(:state AS jsonb), decision_hash=:digest, committed_at=clock_timestamp(),
                     proposal=CAST(:proposal AS jsonb), status=:status
@@ -339,7 +351,7 @@ class SessionDecisions:
             if row.status != "pending":
                 return row
             result = submit(self.proposal(row))
-            return db.execute(text("""
+            return db.execute(_statement("""
                 UPDATE public.hosted_session_decisions
                 SET status='delivered', delivered_at=clock_timestamp(), proposal_result=CAST(:result AS jsonb)
                 WHERE strategy_id=:strategy_id AND evaluation_id=:evaluation_id AND status='pending'

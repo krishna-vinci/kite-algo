@@ -8,7 +8,18 @@
 # The supervisor holds NO database credentials (note the absence of DB_* and of
 # env_file: .env) and reaches the control plane only through the
 # credential-authenticated lifecycle API on the service network.
+
+# Leave one child available to finite work. The default permits two sessions.
+# After a host capacity check, set HOSTED_SUPERVISOR_CONCURRENCY=21 for
+# 20 concurrent sessions plus one finite job. Apply this overlay to both services.
+x-hosted-capacity: &hosted-capacity
+  HOSTED_SESSION_CAPACITY: "1"
+  HOSTED_SUPERVISOR_CONCURRENCY: ${HOSTED_SUPERVISOR_CONCURRENCY:-3}
+
 services:
+  finance-app:
+    environment: *hosted-capacity
+
   worker-gateway:
     build:
       context: .
@@ -49,6 +60,7 @@ services:
     restart: unless-stopped
     # Only the supervisor credential and its own workspace are provided.
     environment:
+      <<: *hosted-capacity
       # The control plane mounts its routers under /api; without the suffix every
       # lifecycle call 404s (verified against an isolated deployment).
       HOSTED_SUPERVISOR_BASE_URL: http://finance-app:8777/api
@@ -59,8 +71,6 @@ services:
       # SDK appends /api/algo-workers itself.
       HOSTED_SUPERVISOR_CHILD_BASE_URL: ${HOSTED_SUPERVISOR_CHILD_BASE_URL:-}
       HOSTED_SUPERVISOR_WORKSPACE: /var/lib/kite-supervisor
-      # How many strategy children this runner supervises at once.
-      HOSTED_SUPERVISOR_CONCURRENCY: ${HOSTED_SUPERVISOR_CONCURRENCY:-3}
       HOSTED_SUPERVISOR_LEASE_SECONDS: ${HOSTED_SUPERVISOR_LEASE_SECONDS:-120}
       HOSTED_SUPERVISOR_HEARTBEAT_INTERVAL_S: ${HOSTED_SUPERVISOR_HEARTBEAT_INTERVAL_S:-30}
       HOSTED_SUPERVISOR_STARTUP_GRACE_S: ${HOSTED_SUPERVISOR_STARTUP_GRACE_S:-30}

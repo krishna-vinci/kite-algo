@@ -21,18 +21,21 @@ class _Runtime:
 
 
 class ProtectionSchedulerTests(unittest.IsolatedAsyncioTestCase):
-    async def test_ticks_inside_the_debounce_window_are_coalesced(self):
+    async def test_leading_tick_is_immediate_then_burst_gets_one_trailing_pass(self):
         runtime = _Runtime()
         scheduler = ProtectionScheduler(runtime, debounce_ms=100)
         scheduler.refresh_tokens()
 
         scheduler.on_tick(1, {})
-        await asyncio.sleep(0.02)
+        await asyncio.sleep(0)
+        self.assertEqual(runtime.calls, [{"run-a"}])
         scheduler.on_tick(1, {})
+        await asyncio.sleep(0)
+        self.assertEqual(runtime.calls, [{"run-a"}])
         scheduler.on_tick(1, {})
         await scheduler.drain()
 
-        self.assertEqual(runtime.calls, [{"run-a"}])
+        self.assertEqual(runtime.calls, [{"run-a"}, {"run-a"}])
 
     async def test_a_tick_targets_only_mapped_runs_and_ignores_unknown_tokens(self):
         runtime = _Runtime()

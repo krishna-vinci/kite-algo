@@ -12,6 +12,14 @@ import supervisor_entrypoint as entrypoint
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def test_supervisor_and_api_share_capacity_and_reserve_one_finite_slot():
+    services = yaml.safe_load((ROOT / "compose.supervisor.yml").read_text())["services"]
+    for name in ("finance-app", "strategy-runner"):
+        env = services[name]["environment"]
+        assert env["HOSTED_SESSION_CAPACITY"] == "1"
+        assert env["HOSTED_SUPERVISOR_CONCURRENCY"] == "${HOSTED_SUPERVISOR_CONCURRENCY:-3}"
+
+
 def test_isolated_runner_and_worker_only_socket_share_no_credentials():
     services = yaml.safe_load((ROOT / "compose.supervisor.yml").read_text())["services"]
     gateway = services["worker-gateway"]

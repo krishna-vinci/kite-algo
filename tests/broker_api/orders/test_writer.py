@@ -391,6 +391,49 @@ async def test_slow_preflights_leave_the_fourth_slot_for_stoploss_and_cancel():
 
 
 @pytest.mark.asyncio
+async def test_reduction_with_preflight_can_send_while_normal_preflights_stall():
+    db, clock = Database(), Clock()
+    writer = make_writer(db, clock)
+    normal_release = asyncio.Event()
+    normal_started = 0
+    sends = []
+
+    async def slow_normal_check():
+        nonlocal normal_started
+        normal_started += 1
+        await normal_release.wait()
+
+    async def check_exit():
+        return None
+
+    tasks = []
+    try:
+        await until(writer.owns_writer_lock)
+        tasks = [asyncio.create_task(writer.execute(
+            "entry", str(i), lambda i=i: sends.append(i), before_send=slow_normal_check,
+        )) for i in range(3)]
+        await until(lambda: normal_started >= 2)
+        # Let the dispatcher attempt the third normal preflight before the
+        # protected exit queues. None of the normal checks can finish yet.
+        await asyncio.sleep(0.02)
+        start = clock()
+        await asyncio.wait_for(writer.execute(
+            "exit", "protected", lambda: sends.append("exit"),
+            priority="reduction", before_send=check_exit,
+        ), timeout=0.5)
+        assert sends == ["exit"] and normal_started == 2
+        assert clock() - start < 1
+        normal_release.set()
+        await asyncio.gather(*tasks)
+        assert sorted(sends[1:]) == [0, 1, 2]
+        assert len(db.reservations) == 4
+    finally:
+        normal_release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await writer.stop()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("rate, preflight_count", [(9, 1), (1, 2)])
 async def test_ready_preflight_waits_for_pacing_and_refreshes_once(rate, preflight_count):
     db, clock = Database(), Clock()

@@ -260,7 +260,7 @@ class SupervisorConfig:
             credential=credential,
             workspace_root=env.get("HOSTED_SUPERVISOR_WORKSPACE", "supervisor-workspace"),
             lease_owner=env.get("HOSTED_SUPERVISOR_LEASE_OWNER") or f"{socket.gethostname()}:{os.getpid()}",
-            concurrency=int(_f("HOSTED_SUPERVISOR_CONCURRENCY", 3)),
+            concurrency=int(env.get("HOSTED_SUPERVISOR_CONCURRENCY") or 3),
             lease_seconds=_f("HOSTED_SUPERVISOR_LEASE_SECONDS", 120.0),
             heartbeat_interval_s=_f("HOSTED_SUPERVISOR_HEARTBEAT_INTERVAL_S", 30.0),
             startup_grace_s=_f("HOSTED_SUPERVISOR_STARTUP_GRACE_S", 30.0),

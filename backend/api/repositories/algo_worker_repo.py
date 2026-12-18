@@ -802,6 +802,15 @@ class SqlAlchemyAlgoWorkerRepository:
                 JOIN public.strategy_idea_launches l ON l.job_id = p.job_id AND l.setup_id = b.strategy_id
                 WHERE b.phase = 'entry' AND b.option_run_id = ANY(:runs)
             """), {"runs": [row["option_run_id"] for row in rows]}).scalars()) if rows else set()
+            # A tick can wake every protected structure. Fetch their current
+            # run states together, including closed workers with active owners.
+            owner_ids = {str(row["owner_run_id"]) for row in rows if row.get("owner_run_id")}
+            workers = {
+                str(worker.strategy_run_id): self._run_view(worker)
+                for worker in db.execute(text("""
+                    SELECT * FROM public.algo_worker_runs WHERE strategy_run_id = ANY(:ids)
+                """), {"ids": list(owner_ids)})
+            } if owner_ids else {}
         views: List[Dict[str, Any]] = []
         for row in rows:
             owner_run_id = str(row.get("owner_run_id") or "")
@@ -809,7 +818,7 @@ class SqlAlchemyAlgoWorkerRepository:
                 # ``ck_opo_owner_present`` makes this unreachable for an active
                 # row: a row that disagrees with it is not attributable.
                 continue
-            run = self._get_run_sync(owner_run_id)
+            run = workers.get(owner_run_id)
             if run is None:
                 continue
             view = dict(run)

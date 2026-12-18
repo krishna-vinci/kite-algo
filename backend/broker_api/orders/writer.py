@@ -33,6 +33,8 @@ _MINUTE_LIMIT: dict[WritePriority, int] = {"reduction": 200, "normal": 180}
 _DAY_LIMIT: dict[WritePriority, int] = {"reduction": 3000, "normal": 2900}
 _MAX_IN_FLIGHT = 4
 _MAX_NORMAL_IN_FLIGHT = 3
+_MAX_PREFLIGHTS = _MAX_IN_FLIGHT - 1
+_MAX_NORMAL_PREFLIGHTS = _MAX_PREFLIGHTS - 1
 IDEMPOTENCY_MARGIN_SECONDS = 1
 _HEALTH_SECONDS = 10
 _DB_TIMEOUT = 3
@@ -369,12 +371,17 @@ class KiteWriter:
                 continue
 
             normal_in_flight = sum(request.priority == "normal" for request in self._in_flight.values())
-            preflights = sum(request.before_send is not None for request in self._in_flight.values())
+            preflights = [request for request in self._in_flight.values()
+                          if request.before_send is not None and not request.started]
+            normal_preflights = sum(request.priority == "normal" for request in preflights)
             request = next(
                 (item for priority in ("reduction", "normal")
                  if priority == "reduction" or normal_in_flight < _MAX_NORMAL_IN_FLIGHT
                  for item in self._queues[priority]
-                 if item.before_send is None or preflights < _MAX_IN_FLIGHT - 1),
+                 if item.before_send is None or (
+                     len(preflights) < _MAX_PREFLIGHTS
+                     and (priority == "reduction" or normal_preflights < _MAX_NORMAL_PREFLIGHTS)
+                 )),
                 None,
             )
             if request is None:
@@ -518,6 +525,10 @@ class KiteWriter:
                     raise KiteWriteNotSent("KITE_WRITE_QUEUE_TIMEOUT")
                 return _REQUEUE
             request.started = True
+        if request.before_send is not None:
+            # The thread remains in flight while its broker call runs, but
+            # the next queued request can now use the freed preflight slot.
+            loop.call_soon_threadsafe(self._wake.set)
         return request.func()
 
 

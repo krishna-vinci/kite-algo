@@ -1091,26 +1091,37 @@ def test_cleanup_retry_budget_survives_restart_without_new_authority(tmp_path):
     assert all((r["lease_owner"], r["attempt"], r["lease_epoch"]) == ("previous", 2, 4) for r in fences)
 
 
-def test_queue_reserves_one_finite_child_when_sessions_are_first(tmp_path, monkeypatch):
+def test_supervisor_rejects_fractional_session_capacity_like_api():
+    with pytest.raises(ValueError):
+        SupervisorConfig.from_env({
+            "HOSTED_SUPERVISOR_BASE_URL": "http://finance-app:8777/api",
+            "HOSTED_SUPERVISOR_CREDENTIAL": "fixture",
+            "HOSTED_SESSION_CAPACITY": "1",
+            "HOSTED_SUPERVISOR_CONCURRENCY": "3.5",
+        })
+
+
+@pytest.mark.parametrize("concurrency", [2, 3, 21])
+def test_queue_reserves_one_finite_child_when_sessions_are_first(tmp_path, monkeypatch, concurrency):
     api = FakeApi()
-    api.jobs = [{**_queued(job), "session_job": True} for job in ("first", "second")] + [_queued("finite")]
-    supervisor = HostedSupervisor(_config(tmp_path, concurrency=2, session_capacity=True), api=api)
+    api.jobs = [{**_queued(str(i)), "session_job": True} for i in range(concurrency)] + [_queued("finite")]
+    supervisor = HostedSupervisor(_config(tmp_path, concurrency=concurrency, session_capacity=True), api=api)
     finite_ran = threading.Event()
     first_done = threading.Event()
 
     def supervise(entry):
         job = entry["job_id"]
-        if job == "first":
+        if job == "finite":
+            finite_ran.set()
+        elif job != str(concurrency - 1):
             assert finite_ran.wait(timeout=2)
             first_done.set()
-        elif job == "finite":
-            finite_ran.set()
         else:
             assert first_done.is_set()
         return {"job_id": job}
 
     monkeypatch.setattr(supervisor, "_supervise_safe", supervise)
-    assert supervisor.run_once()["count"] == 3
+    assert supervisor.run_once()["count"] == concurrency + 1
     api.jobs = api.jobs[:2]
     assert supervisor.run_once(max_children=1)["status"] == "session_capacity_reached"
     supervisor.config.session_capacity = False

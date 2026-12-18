@@ -225,6 +225,45 @@ class WorkerProtectionRuntimeTests(unittest.IsolatedAsyncioTestCase):
             pnl_loader.await_args.args[0]["strategy_run_id"], "run-1"
         )
 
+    async def test_tick_fanout_shares_discovery_but_dirty_run_does_not_wait_for_sibling(self):
+        from backend.api.services.protection_scheduler import ProtectionScheduler
+
+        repo = _Repo()
+        repo.runs = [{"strategy_run_id": str(i)} for i in range(20)]
+        runtime = WorkerProtectionRuntime(repo=repo, pnl_loader=AsyncMock(), exit_submitter=AsyncMock())
+        runtime.pending_runs = AsyncMock(wraps=runtime.pending_runs)
+        runtime.run_tokens = lambda: {str(i): {1} for i in range(20)}
+        slow = asyncio.Event()
+        release = asyncio.Event()
+        repeated = asyncio.Event()
+        seen = []
+
+        async def evaluate(run):
+            key = run["strategy_run_id"]
+            seen.append(key)
+            if key == "0":
+                slow.set()
+                await release.wait()
+            elif key == "1" and seen.count(key) == 2:
+                repeated.set()
+            return False
+
+        runtime._evaluate_run = evaluate
+        scheduler = ProtectionScheduler(runtime, debounce_ms=0)
+        scheduler.refresh_tokens()
+        scheduler.on_tick(1, {})
+        try:
+            await asyncio.wait_for(slow.wait(), 1)
+            self.assertEqual(runtime.pending_runs.await_count, 1)
+            scheduler.schedule("1")
+            scheduler.schedule("1")
+            await asyncio.wait_for(repeated.wait(), 1)
+            self.assertEqual(runtime.pending_runs.await_count, 2)
+        finally:
+            release.set()
+            await scheduler.drain()
+        self.assertCountEqual(seen, [str(i) for i in range(20)] + ["1"])
+
     async def test_the_same_run_is_never_evaluated_concurrently(self):
         repo = _Repo()
         started = asyncio.Event()
@@ -310,6 +349,51 @@ class WorkerProtectionRuntimeTests(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(len(unresolved), 1)
         self.assertTrue(unresolved[0].kwargs["key"].startswith("protection:"))
+
+    async def test_stalled_timeline_publish_never_holds_claimed_exit(self):
+        repo = _Repo()
+        publishing = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def persist(run_id, state, *, timeline_events, **expected):
+            saved = await repo.update_run_backend_protection_state(run_id, state, **expected)
+            return {"run": saved, "timeline_events": [
+                {**row, "strategy_run_id": run_id} for row in timeline_events
+            ]}
+
+        async def stalled(*_args):
+            publishing.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        repo.update_run_backend_protection_state_with_events = persist
+        runtime = WorkerProtectionRuntime(
+            repo=repo,
+            pnl_loader=AsyncMock(return_value={"legs": [{
+                "symbol": "NSE:INFY", "product": "CNC", "side": "BUY",
+                "quantity": 1, "net_quantity": 1, "average_price": 100, "last_price": 94,
+            }]}),
+            exit_submitter=AsyncMock(return_value={"status": "closed"}),
+            now_fn=lambda: datetime(2026, 4, 25, 12, 1, tzinfo=timezone.utc),
+        )
+        with patch("backend.api.services.protection_runtime.alert_owner_nowait"), patch(
+            "backend.api.services.protection_runtime.publish_event", side_effect=stalled,
+        ) as publish:
+            result = await asyncio.wait_for(runtime.evaluate_once(), 1)
+            await asyncio.wait_for(publishing.wait(), 1)
+            self.assertFalse(cancelled.is_set())
+            self.assertEqual(result["triggered"], 1)
+            runtime.exit_submitter.assert_awaited_once()
+            self.assertTrue(repo.saved[0][1]["backend_protection_state"]["exit_claim_id"])
+            self.assertTrue(repo.saved[-1][1]["backend_protection_state"]["exit_submitted"])
+            runtime._queue_timeline_rows([{"strategy_run_id": "run-1"}] * 500)
+            self.assertEqual(len(runtime._timeline_rows), 128)
+            await asyncio.wait_for(runtime._timeline_task, 1)
+            publish.assert_awaited_once()
+            self.assertTrue(cancelled.is_set())
+            self.assertFalse(runtime._timeline_rows)
 
     async def test_trigger_alerts_owner_after_claim_persist(self):
         repo = _Repo()

@@ -8,6 +8,7 @@ import asyncio
 import logging
 import os
 import uuid
+from collections import deque
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Dict, Iterable, Mapping, Optional
 
@@ -143,6 +144,9 @@ class WorkerProtectionRuntime:
         #: simply never derived, never a guess.
         self.option_greeks_loader = option_greeks_loader
         self._locks: Dict[str, asyncio.Lock] = {}
+        self._scheduled_discovery: asyncio.Task | None = None
+        self._timeline_rows: deque[Dict[str, Any]] = deque(maxlen=128)
+        self._timeline_task: asyncio.Task | None = None
         self._semaphore = asyncio.Semaphore(
             max(1, int(os.getenv("PROTECTION_MAX_CONCURRENCY", "8")))
         )
@@ -215,15 +219,24 @@ class WorkerProtectionRuntime:
             lock = self._locks[key] = asyncio.Lock()
         return lock
 
+    async def _discover_scheduled(self) -> list[Dict[str, Any]]:
+        # Share only across keys queued before discovery starts. Later ticks
+        # (including dirty passes) must read fresh owner and protection state.
+        self._scheduled_discovery = None
+        return await self.pending_runs()
+
     async def evaluate_runs(
         self, keys: Optional[Iterable[str]] = None
     ) -> Dict[str, int]:
         requested = None if keys is None else {str(key) for key in keys}
-        pending = [
-            run
-            for run in await self.pending_runs()
-            if requested is None or run_key(run) in requested
-        ]
+        if requested is None:
+            pending = await self.pending_runs()  # watchdog always discovers independently
+        else:
+            if self._scheduled_discovery is None:
+                self._scheduled_discovery = asyncio.create_task(self._discover_scheduled())
+            # Cancellation of one scheduled run must not cancel its siblings.
+            runs = await asyncio.shield(self._scheduled_discovery)
+            pending = [run for run in runs if run_key(run) in requested]
 
         async def evaluate(run: Dict[str, Any]) -> tuple[bool, bool]:
             key = run_key(run)
@@ -357,7 +370,7 @@ class WorkerProtectionRuntime:
         # stays claimed and the next pass continues the SAME staged exit.
         return "claimed"
 
-    def _mirror_protection_owner_action(
+    async def _mirror_protection_owner_action(
         self,
         owner: Optional[Dict[str, Any]],
         action_state: str,
@@ -376,7 +389,10 @@ class WorkerProtectionRuntime:
         if owner is None:
             return
         try:
-            self._protection_owner_store().record_action(
+            # Preserve claim-before-send ordering without blocking unrelated
+            # runs on this synchronous database transaction.
+            await asyncio.to_thread(
+                self._protection_owner_store().record_action,
                 str(owner.get("option_run_id") or ""),
                 str(action_state),
                 None if stage_digest is None else str(stage_digest),
@@ -414,7 +430,7 @@ class WorkerProtectionRuntime:
                     expected_exit_claim_id=state.get("exit_claim_id") or "",
                 )
                 if persisted is not None:
-                    await self._publish_timeline_rows(
+                    self._queue_timeline_rows(
                         persisted.get("timeline_events") or []
                     )
                 return False
@@ -562,7 +578,7 @@ class WorkerProtectionRuntime:
                 ),
                 tags=["warning"],
             )
-            await self._publish_timeline_rows(claimed_result.get("timeline_events") or [])
+            self._queue_timeline_rows(claimed_result.get("timeline_events") or [])
 
             if structure is not None:
                 # Structure-aware: the exit is derived SERVER-SIDE from the
@@ -573,11 +589,11 @@ class WorkerProtectionRuntime:
                 # The CLAIM is mirrored before the stage: the owner row is where
                 # the action state lives, so a gate that reads it while the stage
                 # is in flight must already see the claim, not "none".
-                self._mirror_protection_owner_action(owner, "claimed")
+                await self._mirror_protection_owner_action(owner, "claimed")
                 structure_exit = await self._submit_structure_exit(
                     run, claimed_state, structure, claim_id=claim_id
                 )
-                self._mirror_protection_owner_action(
+                await self._mirror_protection_owner_action(
                     owner,
                     self._owner_action_state(structure_exit),
                     stage_digest=(structure_exit or {}).get("stage_digest"),
@@ -612,7 +628,7 @@ class WorkerProtectionRuntime:
                         run, runtime_state, claimed_state, structure_state
                     )
                 if persisted_structure is not None:
-                    await self._publish_timeline_rows(
+                    self._queue_timeline_rows(
                         persisted_structure.get("timeline_events") or []
                     )
                 return bool(structure_exit.get("submitted"))
@@ -647,7 +663,7 @@ class WorkerProtectionRuntime:
                         ),
                         tags=["rotating_light"],
                     )
-                    await self._publish_timeline_rows(persisted_unknown.get("timeline_events") or [])
+                    self._queue_timeline_rows(persisted_unknown.get("timeline_events") or [])
                 return False
             if self._is_deferred_exit_result(exit_result):
                 deferred_state = {
@@ -676,7 +692,7 @@ class WorkerProtectionRuntime:
                         ),
                         tags=["rotating_light"],
                     )
-                    await self._publish_timeline_rows(persisted_deferred.get("timeline_events") or [])
+                    self._queue_timeline_rows(persisted_deferred.get("timeline_events") or [])
                 return False
             next_state = {
                 **claimed_state,
@@ -694,7 +710,7 @@ class WorkerProtectionRuntime:
             if persisted_terminal is None:
                 persisted_terminal = await self._persist_state(run, runtime_state, claimed_state, next_state)
             if persisted_terminal is not None:
-                await self._publish_timeline_rows(persisted_terminal.get("timeline_events") or [])
+                self._queue_timeline_rows(persisted_terminal.get("timeline_events") or [])
             return True
         persisted_non_trigger = await self._persist_state(
             run,
@@ -706,7 +722,7 @@ class WorkerProtectionRuntime:
             expected_exit_claim_id=state.get("exit_claim_id") or "",
         )
         if persisted_non_trigger is not None:
-            await self._publish_timeline_rows(persisted_non_trigger.get("timeline_events") or [])
+            self._queue_timeline_rows(persisted_non_trigger.get("timeline_events") or [])
         return did_trigger
 
     async def _evaluate_interval_mis(self, run, runtime_state):
@@ -747,7 +763,7 @@ class WorkerProtectionRuntime:
             )
             if persisted is None:
                 return False
-            await self._publish_timeline_rows(persisted.get("timeline_events") or [])
+            self._queue_timeline_rows(persisted.get("timeline_events") or [])
             state = claimed
             alert_owner_nowait(
                 key=f"protection-trigger:{run_key(run)}:{state.get('generation')}",
@@ -767,7 +783,7 @@ class WorkerProtectionRuntime:
         )
         self._last_evaluated_states.pop(run_key(run), None)
         if closed is not None:
-            await self._publish_timeline_rows(closed.get("timeline_events") or [])
+            self._queue_timeline_rows(closed.get("timeline_events") or [])
         return closed is not None
 
     async def _reconcile_unresolved_exit(
@@ -1019,13 +1035,13 @@ class WorkerProtectionRuntime:
         )
         if claimed_result is None:
             return False
-        await self._publish_timeline_rows(claimed_result.get("timeline_events") or [])
+        self._queue_timeline_rows(claimed_result.get("timeline_events") or [])
 
-        self._mirror_protection_owner_action(owner, "claimed")
+        await self._mirror_protection_owner_action(owner, "claimed")
         structure_exit = await self._submit_structure_exit(
             run, claimed_state, structure, claim_id=claim_id
         )
-        self._mirror_protection_owner_action(
+        await self._mirror_protection_owner_action(
             owner,
             self._owner_action_state(structure_exit),
             stage_digest=(structure_exit or {}).get("stage_digest"),
@@ -1056,7 +1072,7 @@ class WorkerProtectionRuntime:
                 run, runtime_state, claimed_state, structure_state
             )
         if persisted_structure is not None:
-            await self._publish_timeline_rows(
+            self._queue_timeline_rows(
                 persisted_structure.get("timeline_events") or []
             )
         return bool(structure_exit.get("submitted"))
@@ -1385,14 +1401,14 @@ class WorkerProtectionRuntime:
         """Continue the next stage under the existing durable exit claim."""
 
         claim_id = str(state.get("exit_claim_id") or "")
-        self._mirror_protection_owner_action(owner, "claimed")
+        await self._mirror_protection_owner_action(owner, "claimed")
         structure_exit = await self._submit_structure_exit(
             run,
             state,
             structure,
             claim_id=claim_id,
         )
-        self._mirror_protection_owner_action(
+        await self._mirror_protection_owner_action(
             owner,
             self._owner_action_state(structure_exit),
             stage_digest=(structure_exit or {}).get("stage_digest"),
@@ -1423,7 +1439,7 @@ class WorkerProtectionRuntime:
         )
         if persisted is None:
             return False
-        await self._publish_timeline_rows(persisted.get("timeline_events") or [])
+        self._queue_timeline_rows(persisted.get("timeline_events") or [])
         return bool(structure_exit.get("submitted"))
 
     @staticmethod
@@ -1534,7 +1550,7 @@ class WorkerProtectionRuntime:
                 expected_exit_claim_id=previous.get("exit_claim_id") or "",
             )
             if persisted is not None:
-                await self._publish_timeline_rows(persisted.get("timeline_events") or [])
+                self._queue_timeline_rows(persisted.get("timeline_events") or [])
         except Exception:
             return
 
@@ -1610,12 +1626,27 @@ class WorkerProtectionRuntime:
             )
         return events
 
-    async def _publish_timeline_rows(self, rows: list[Dict[str, Any]]) -> None:
-        for row in list(rows or []):
-            strategy_run_id = str(row.get("strategy_run_id") or "").strip()
-            if not strategy_run_id:
-                continue
-            await publish_event(f"worker.execution.events:{strategy_run_id}", dict(row))
+    def _queue_timeline_rows(self, rows: list[Dict[str, Any]]) -> None:
+        # The repository already committed these events with the state change.
+        # Only the optional Redis notifications may be dropped under pressure.
+        if not rows:
+            return
+        self._timeline_rows.extend(rows)
+        if self._timeline_task is None or self._timeline_task.done():
+            self._timeline_task = asyncio.create_task(self._publish_timeline_rows())
+
+    async def _publish_timeline_rows(self) -> None:
+        while self._timeline_rows:
+            row = self._timeline_rows.popleft()
+            try:
+                strategy_run_id = str(row.get("strategy_run_id") or "").strip()
+                if strategy_run_id:
+                    async with asyncio.timeout(0.25):
+                        await publish_event(f"worker.execution.events:{strategy_run_id}", dict(row))
+            except Exception:
+                # Do not replay an outage's worth of stale UI hints.
+                self._timeline_rows.clear()
+                logging.warning("Protection timeline notification failed", exc_info=True)
 
     @staticmethod
     def _structure_identity(config: Any) -> Optional[Dict[str, Any]]:
