@@ -147,9 +147,12 @@ class WorkerProtectionRuntime:
         self._scheduled_discovery: asyncio.Task | None = None
         self._timeline_rows: deque[Dict[str, Any]] = deque(maxlen=128)
         self._timeline_task: asyncio.Task | None = None
-        self._semaphore = asyncio.Semaphore(
-            max(1, int(os.getenv("PROTECTION_MAX_CONCURRENCY", "8")))
-        )
+        concurrency = max(1, int(os.getenv("PROTECTION_MAX_CONCURRENCY", "8")))
+        self._semaphore = asyncio.BoundedSemaphore(concurrency)
+        self._evaluating: set[str] = set()
+        # The writer prepares at most three requests at once. Don't hold
+        # evaluation slots while those requests wait for a paced broker send.
+        self._structure_submissions = asyncio.Semaphore(min(3, concurrency))
         self._last_evaluated_states: Dict[str, Dict[str, Any]] = {}
         self.last_evaluation_outcome: Dict[str, bool] = {}
         self._last_persist: Dict[str, tuple[datetime, tuple[Any, ...]]] = {}
@@ -219,6 +222,13 @@ class WorkerProtectionRuntime:
             lock = self._locks[key] = asyncio.Lock()
         return lock
 
+    def _finish_evaluation(self, key: str) -> None:
+        # Only the holder of the per-run lock can own this slot. A staged
+        # submission releases it early but retains that lock through persistence.
+        if key in self._evaluating:
+            self._evaluating.remove(key)
+            self._semaphore.release()
+
     async def _discover_scheduled(self) -> list[Dict[str, Any]]:
         # Share only across keys queued before discovery starts. Later ticks
         # (including dirty passes) must read fresh owner and protection state.
@@ -241,15 +251,18 @@ class WorkerProtectionRuntime:
         async def evaluate(run: Dict[str, Any]) -> tuple[bool, bool]:
             key = run_key(run)
             async with self._lock_for(key):
-                async with self._semaphore:
-                    try:
-                        did_trigger = await self._evaluate_run(dict(run))
-                        self.last_evaluation_outcome[key] = bool(did_trigger)
-                        return bool(did_trigger), False
-                    except Exception as exc:
-                        self.last_evaluation_outcome[key] = False
-                        await self._persist_run_error(run, exc)
-                        return False, True
+                await self._semaphore.acquire()
+                self._evaluating.add(key)
+                try:
+                    did_trigger = await self._evaluate_run(dict(run))
+                    self.last_evaluation_outcome[key] = bool(did_trigger)
+                    return bool(did_trigger), False
+                except Exception as exc:
+                    self.last_evaluation_outcome[key] = False
+                    await self._persist_run_error(run, exc)
+                    return False, True
+                finally:
+                    self._finish_evaluation(key)
 
         outcomes = await asyncio.gather(*(evaluate(run) for run in pending))
         return {
@@ -1689,7 +1702,13 @@ class WorkerProtectionRuntime:
         """
         if self.structure_exit_submitter is not None:
             try:
-                return await self.structure_exit_submitter(run, state)
+                if str(run.get("execution_mode") or "").lower() == "paper":
+                    # Paper never enters the broker writer. Keep its original
+                    # evaluation bound without taking a live submission slot.
+                    return await self.structure_exit_submitter(run, state)
+                self._finish_evaluation(run_key(run))
+                async with self._structure_submissions:
+                    return await self.structure_exit_submitter(run, state)
             except Exception as exc:  # noqa: BLE001 - a failed stage is evidence
                 return {
                     "submitted": False,
@@ -2017,8 +2036,8 @@ async def submit_worker_protection_structure_exit(
         alert_owner_nowait(
             key=f"option-protection:broker-cap:{option_run_id}",
             title="Option protection sized to Kite positions",
-            message=(f"Run {option_run_id}. Kite already closed part of this structure. "
-                     "The app will close only what is left."),
+            message=(f"Run {option_run_id}. Kite inventory differs from the run ledger. "
+                     "Only verified reductions can proceed. Check positions, orders and fills."),
         )
 
     async def place_orders(

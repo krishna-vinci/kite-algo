@@ -182,9 +182,16 @@ class SessionDecisions:
                 _reject("DECISION_SESSION_REQUIRED")
             yield db
 
-    def _latest(self, db):
+    def _latest(self, db, *, checkpoint=False):
+        # The next trigger only needs the cursor and state. Do not decode
+        # the previous market snapshot, proposal and receipt on every tick.
+        fields = ("*" if checkpoint else """
+            schema_version, version_id, owner_id, strategy_id, account_id, execution_environment,
+            job_id, run_id, occurrence_key, lease_epoch, attempt, status, sequence, revision,
+            watermark, next_state
+        """)
         row = db.execute(_statement(f"""
-            SELECT * FROM public.hosted_session_decisions WHERE {_SCOPE}
+            SELECT {fields} FROM public.hosted_session_decisions WHERE {_SCOPE}
             ORDER BY revision DESC LIMIT 1
         """), self.scope).mappings().first()
         if row and (row.schema_version != _SCHEMA or row.version_id != self.job.version_id):
@@ -198,10 +205,11 @@ class SessionDecisions:
         return row
 
     def _completed_predecessor(self, db, row):
+        if row.attempt + 1 != self.job.attempt or row.lease_epoch + 1 != self.job.lease_epoch:
+            return False
         from backend.strategies.session_restart import predecessor
 
         return (row.status in ("noop", "delivered") and row.schema_version == _SCHEMA
-                and row.attempt + 1 == self.job.attempt and row.lease_epoch + 1 == self.job.lease_epoch
                 and all(row[k] == v for k, v in self.scope.items() if k not in ("attempt", "lease_epoch"))
                 and predecessor(db, self.job))
 
@@ -213,7 +221,7 @@ class SessionDecisions:
 
     def checkpoint(self):
         with self._locked() as db:
-            row = self._latest(db)
+            row = self._latest(db, checkpoint=True)
             pending = row if row and row.status in ("claimed", "pending") else None
             if row and row.status == "claimed":
                 row = db.execute(_statement(f"""
@@ -304,6 +312,24 @@ class SessionDecisions:
         encoded = _json(proposal, 262144) if proposal else None
         digest = hashlib.sha256(_json(body.model_dump(), 393216).encode()).hexdigest()
         with self._locked() as db:
+            # No proposal can be emitted by this transition. Compare the
+            # entire binding in the write, avoiding a second snapshot read.
+            # Replays and mismatches still take the diagnostic path below.
+            if proposal is None and body.lease_epoch == self.scope["lease_epoch"]:
+                saved = db.execute(_statement(f"""
+                    UPDATE public.hosted_session_decisions
+                    SET next_state=CAST(:state AS jsonb), decision_hash=:digest,
+                        committed_at=clock_timestamp(), status='noop'
+                    WHERE {_SCOPE} AND evaluation_id=:evaluation_id AND status='claimed'
+                      AND job_id=:job_id AND run_id=:run_id AND version_id=:version_id
+                      AND occurrence_key=:occurrence_key AND lease_epoch=:lease_epoch AND attempt=:attempt
+                      AND schema_version=:schema AND trigger_key=:trigger_key AND revision=:revision
+                    RETURNING *
+                """), {**self.scope, "evaluation_id": body.evaluation_id, "trigger_key": body.trigger_key,
+                       "schema": _SCHEMA, "revision": body.revision, "state": state, "digest": digest}
+                ).mappings().one_or_none()
+                if saved is not None:
+                    return saved
             row = self._find(db, body.evaluation_id)
             if (row.trigger_key, row.lease_epoch, row.revision) != (body.trigger_key, body.lease_epoch, body.revision):
                 _reject("DECISION_REVISION_MISMATCH")

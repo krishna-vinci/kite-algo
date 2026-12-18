@@ -151,9 +151,13 @@ async def test_session_race_fences_crashes_and_replays_one_frozen_plan(worker, m
         assert (await post("begin", second, 409))["detail"]["rejection_reason"] == "DECISION_BACKPRESSURE"
         await post("begin", dict(first, snapshot={"price": 100}), 409)
         await post("commit", dict(commit(claims[0]), lease_epoch=2), 409)
+        await post("commit", dict(commit(claims[0]), trigger_key="other"), 409)
+        await post("commit", dict(commit(claims[0]), revision=1), 409)
         await post("commit", dict(commit(claims[0]), next_state={"too_big": "a" * 65536}), 409)
         noop = await post("commit", commit(claims[0]))
         assert noop["status"] == "noop" and noop["revision"] == 1
+        assert await post("commit", commit(claims[0])) == noop
+        await post("commit", dict(commit(claims[0]), next_state={"count": 2}), 409)
         assert await post("begin", first) == noop
         assert (await client.post(f"{ROOT}/proposals", json=dict(
             SCOPE, strategy_id="setup", account_scope="kite:paper", evaluation_id=noop["evaluation_id"],

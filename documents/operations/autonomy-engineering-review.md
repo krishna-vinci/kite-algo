@@ -744,3 +744,69 @@ Commands and results overlap across runs.
 - `cd frontend-next && npx --no-install vitest run features/strategies/hooks/use-strategies-v2.test.tsx` — 2 passed
 - `cd frontend-next && npx --no-install eslint features/strategies/components/exit-now-dialog.tsx features/strategies/components/hosted-authorization-panel.test.tsx features/strategies/components/hosted-authorization-panel.tsx features/strategies/components/hosted-options-panel.test.tsx features/strategies/components/hosted-options-panel.tsx features/strategies/components/hosted-setup-guide.tsx features/strategies/components/hosted-strategy-detail-page.test.tsx features/strategies/components/hosted-strategy-detail-page.tsx features/strategies/components/manual-intervention-panel.test.tsx features/strategies/components/manual-intervention-panel.tsx features/strategies/components/strategy-detail-header.tsx features/strategies/hooks/keys.ts features/strategies/hooks/use-hosted-strategies-queries.ts features/strategies/hooks/use-strategies-v2.ts features/strategies/lib/modes.test.ts features/strategies/lib/modes.ts lib/hosted-strategies/api.ts lib/hosted-strategies/types.ts features/strategies/hooks/use-strategies-v2.test.tsx` — no errors, two existing unused-variable warnings for jobs and reset
 - `cd frontend-next && npx --no-install tsc --noEmit --incremental false` — TS2322 on the nullable book label, passed after normalizing null to undefined
+
+### Stage 6a · Latency
+
+**Release check still failed.** The mixed 60-second gate committed 1,505 of 1,505 decisions with no gaps and zero missed 10 ms deadlines. Tick-to-commit p95/p99 measured 60.902/69.947 ms. Protection p99 rose from 0.393 to 1.068 ms against the 0.4323 ms limit. Wake-up p99 rose from 0.191 to 0.955 ms. Evaluation p99 was 0.211/0.222 ms. These are separate percentiles. The timer includes wake-up delay and is measured on a thread in the same process as the ledger load. It does not measure broker turnaround.
+
+**Changes.** `backend/api/services/protection_runtime.py` gives back the evaluation slot before a claimed live option exit waits for a paced send. It retains the per-run lock through persistence, limits concurrent structure submissions to three or the lower configured limit, and keeps paper off the live queue. It reports discrepancies without assuming missing inventory was closed. `tests/sdk/test_worker_protection_runtime.py` checks lock retention and live versus paper submission capacity. `backend/strategies/session_decisions.py` projects the cursor and state on normal reads, imports retry resolution only for a potentially matching predecessor and combines no-op binding validation with the write. `tests/integration/test_session_decisions_postgres.py` challenges wrong trigger, revision, duplicate receipt and changed output.
+
+**Actual protection path.** The scheduler, PostgreSQL claim, writer preflight and fake venue saw exactly one claim and handoff per synthetic spread. At 20 simultaneous breaches the earlier Stage 4 p99 of 1,953.473 ms to claim and 2,863.181 ms to handoff measured 387.838 and 2,738.176 ms in the final run. An initial development run measured 449.739 and 2,803.472 ms. The writer spaces sends at most nine per second. Nineteen intervals alone require at least 2.11 seconds. Do not raise that rate or infer fill times from this diagnostic.
+
+| Three simultaneous breaches | Samples | Claim p99 ms | Simulated handoff p99 ms |
+| --- | ---: | ---: | ---: |
+| Initial final run | 12 | 104.659 | 660.968 |
+| Expanded run with more seeded positions | 36 | 83.712 | 630.492 |
+| Matched previous runtime A | 12 | 79.710 | 439.606 |
+| Matched current runtime B | 12 | 69.039 | 461.141 |
+| Matched current runtime B | 12 | 67.079 | 431.558 |
+| Matched previous runtime A | 12 | 64.016 | 435.515 |
+
+Only the runtime module was swapped in the matched comparison. Each test used fresh scratch storage. At these sample counts the reported p99 is the maximum. No reliable speedup at width three is established. Keep capacity and the gate unchanged. Full-session and recorded peak replay remain open.
+
+Test commands and results overlap. All PostgreSQL runs used only disposable databases on port 15433.
+
+- `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated timeout 120 .venv/bin/python -m pytest tests/api/test_protection_scheduler.py tests/sdk/test_worker_protection_runtime.py tests/options/test_backup_stop.py -q --disable-warnings --tb=short` — 71 passed initially
+- `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated timeout 120 .venv/bin/python -m pytest tests/api/test_protection_scheduler.py tests/sdk/test_worker_protection_runtime.py tests/options/test_backup_stop.py tests/strategies/test_live_limit_orders.py tests/strategies/test_hosted_harness_assertions.py -q --disable-warnings --tb=short` — 170 passed, 11 subtests passed after the paper submit and quote guard changes
+- `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated RECONCILIATION_PG_ADMIN=postgresql://postgres:testonly@127.0.0.1:15433/postgres SESSION_DECISION_PG_TEST=1 HOSTED_FOUNDATION_PG_URL=postgresql://postgres:testonly@127.0.0.1:15433/postgres timeout 260 .venv/bin/python -m pytest tests/integration/test_session_decisions_postgres.py tests/integration/test_session_decision_recovery_postgres.py tests/integration/test_session_decision_rollback_postgres.py -q --tb=short --disable-warnings > /tmp/kite-h1-test_session_decision_rollback_postgres-py.log 2>&1; result=$?; tail -18 /tmp/kite-h1-test_session_decision_rollback_postgres-py.log; exit $result` — 7 passed, repeated after extending receipt tests
+**One 155-callback profiling run passed. The two threads issued 1,105 SQL executions and 310 commits before the ledger change.**
+
+```sh
+PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated SETUP_LOAD_PG_TEST=1 SETUP_LOAD_SECONDS=6 timeout 180 .venv/bin/python -c 'import pytest,sys,cProfile,pstats
+from tests.integration import test_setup_load_postgres as load
+orig=load._dispatch
+from threading import local
+holder=local()
+profiles=[]
+def wrapped(*args):
+    if not hasattr(holder,"p"):
+        holder.p=cProfile.Profile()
+        profiles.append(holder.p)
+    return holder.p.runcall(orig,*args)
+load._dispatch=wrapped
+r=pytest.main(sys.argv[1:])
+if profiles:
+    pstats.Stats(*profiles).strip_dirs().sort_stats("cumtime").print_stats(40)
+sys.exit(r)' tests/integration/test_setup_load_postgres.py -q -s --disable-warnings --tb=short 2>&1 | tail -49; exit ${pipestatus[1]}
+```
+
+- `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated SETUP_LOAD_PG_TEST=1 SETUP_LOAD_SECONDS=24 SETUP_LOAD_REQUIRE_BUDGET=1 timeout 180 .venv/bin/python -c 'import sys, pytest; sys.setswitchinterval(0.0001); sys.exit(pytest.main(sys.argv[1:]))' tests/integration/test_setup_load_postgres.py -q -s --disable-warnings --tb=short 2>&1 | tail -12; exit ${pipestatus[1]}` — Diagnostic failed at 0.812 ms protection p99 versus 0.397 ms baseline. No thread switch setting was shipped.
+- `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated SETUP_LOAD_PG_TEST=1 SETUP_LOAD_SECONDS=24 SETUP_LOAD_REQUIRE_BUDGET=1 timeout 180 .venv/bin/python -m pytest tests/integration/test_setup_load_postgres.py -q -s --disable-warnings --tb=short 2>&1 | tail -12; exit ${pipestatus[1]}` — Failed under concurrent database tests. All 605 committed, 1.171 ms versus 0.686 ms baseline.
+- `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated SETUP_LOAD_PG_TEST=1 SETUP_LOAD_SECONDS=60 SETUP_LOAD_REQUIRE_BUDGET=1 timeout 180 .venv/bin/python -m pytest tests/integration/test_setup_load_postgres.py -q -s --disable-warnings --tb=short 2>&1 | tee /tmp/kite-h1-load60.log | tail -12; exit ${pipestatus[1]}` — Failed relative timer budget on the quiet run
+- `HOSTED_SUPERVISOR_CONCURRENCY=20 PROTECTION_LATENCY_ROUNDS=1 PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated RECONCILIATION_PG_ADMIN=postgresql://postgres:testonly@127.0.0.1:15433/postgres timeout 150 .venv/bin/python -m pytest tests/integration/test_protection_latency_postgres.py -q -s --tb=short --disable-warnings 2>&1 | tail -14; exit ${pipestatus[1]}` — One initial burst test passed
+- `for width in 3 20; do if [ "$width" = 3 ]; then rounds=4; else rounds=1; fi; HOSTED_SUPERVISOR_CONCURRENCY=$width PROTECTION_LATENCY_ROUNDS=$rounds PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated RECONCILIATION_PG_ADMIN=postgresql://postgres:testonly@127.0.0.1:15433/postgres timeout --signal=INT 150 .venv/bin/python -m pytest tests/integration/test_protection_latency_postgres.py -q -s --tb=short --disable-warnings 2>&1 | grep -E 'PROTECTION_LATENCY|failed|passed|^E ' |tail -10; result=${pipestatus[1]}; if [ $result -ne 0 ]; then exit $result; fi; done` — Both widths passed
+- `HOSTED_SUPERVISOR_CONCURRENCY=3 PROTECTION_LATENCY_ROUNDS=12 PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated RECONCILIATION_PG_ADMIN=postgresql://postgres:testonly@127.0.0.1:15433/postgres timeout 150 .venv/bin/python -m pytest tests/integration/test_protection_latency_postgres.py -q -s --tb=short --disable-warnings 2>&1 | tail -14; exit ${pipestatus[1]}` — One expanded test passed
+**Four matched tests passed**
+
+```sh
+PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated RECONCILIATION_PG_ADMIN=postgresql://postgres:testonly@127.0.0.1:15433/postgres HOSTED_SUPERVISOR_CONCURRENCY=3 PROTECTION_LATENCY_ROUNDS=4 timeout --signal=INT 180 .venv/bin/python -c 'from tempfile import TemporaryDirectory
+from pathlib import Path
+from subprocess import check_output, run
+import sys
+with TemporaryDirectory(prefix="kite-h1-ab-") as folder:
+    Path(folder,"protection_runtime.py").write_bytes(check_output(["git","show","fef856a:backend/api/services/protection_runtime.py"]))
+    for mode in ("previous","current","current","previous"):
+        before = "import backend.api.services as p; p.__path__.insert(0,"+repr(folder)+"); " if mode=="previous" else ""
+        print("COMPARE",mode, flush=True)
+        run([sys.executable, "-c", before+"import pytest,sys;sys.exit(pytest.main(sys.argv[1:]))", "tests/integration/test_protection_latency_postgres.py","-q","-s","--disable-warnings","--tb=short"],check=True)' 2>&1 | grep -E 'COMPARE|PROTECTION_LATENCY|passed|^E |FAILED'; exit ${pipestatus[1]}
+```

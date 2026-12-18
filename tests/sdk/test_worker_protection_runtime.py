@@ -290,6 +290,69 @@ class WorkerProtectionRuntimeTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(first, second)
         self.assertEqual(pnl_loader.await_count, 2)
 
+    async def test_blocked_staged_submit_frees_evaluation_slot_but_keeps_run_lock(self):
+        repo = _StructureRepo(structure=dict(_OWNED_STRUCTURE))
+        repo.runs[0].update(execution_mode="live", account_scope="kite:fixture")
+        second = copy.deepcopy(repo.runs[0])
+        second["strategy_run_id"] = "run-2"
+        repo.runs.append(second)
+        sending, release, sibling = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def submit(run, state):
+            sending.set()
+            await release.wait()
+            return {"submitted": True, "complete": True}
+
+        async def load(run):
+            if run["strategy_run_id"] == "run-2":
+                sibling.set()
+                return {"legs": []}
+            return {"legs": [{"symbol": "NSE:INFY", "product": "CNC", "side": "BUY",
+                              "quantity": 1, "net_quantity": 1, "average_price": 100, "last_price": 94}]}
+
+        with patch.dict("os.environ", PROTECTION_MAX_CONCURRENCY="1"):
+            runtime = WorkerProtectionRuntime(
+                repo=repo, pnl_loader=load, exit_submitter=AsyncMock(), structure_exit_submitter=submit,
+                now_fn=lambda: datetime(2026, 4, 25, 12, 1, tzinfo=timezone.utc), squareoff_schedule={},
+            )
+        first = asyncio.create_task(runtime.evaluate_runs({"run-1"}))
+        try:
+            await asyncio.wait_for(sending.wait(), 1)
+            await asyncio.wait_for(runtime.evaluate_runs({"run-2"}), 1)
+            self.assertTrue(sibling.is_set())
+            self.assertTrue(runtime._lock_for("run-1").locked())
+        finally:
+            release.set()
+            result = await first
+        self.assertEqual(result["triggered"], 1)
+        self.assertFalse(runtime._lock_for("run-1").locked())
+
+    async def test_paper_exits_do_not_queue_a_live_submission(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def submit(run, state):
+            if run["execution_mode"] == "paper":
+                entered.set()
+                await release.wait()
+            return {"submitted": True}
+
+        with patch.dict("os.environ", PROTECTION_MAX_CONCURRENCY="1"):
+            runtime = WorkerProtectionRuntime(
+                repo=_Repo(), pnl_loader=AsyncMock(), exit_submitter=AsyncMock(), structure_exit_submitter=submit,
+            )
+        paper = asyncio.create_task(runtime._submit_structure_exit(
+            {"execution_mode": "paper"}, {}, {}, claim_id="practice",
+        ))
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            live = await asyncio.wait_for(runtime._submit_structure_exit(
+                {"execution_mode": "live"}, {}, {}, claim_id="live",
+            ), 1)
+            self.assertTrue(live["submitted"])
+        finally:
+            release.set()
+            await paper
+
     async def test_evaluate_once_runs_runs_concurrently(self):
         repo = _Repo()
         run_b = copy.deepcopy(repo.runs[0])
