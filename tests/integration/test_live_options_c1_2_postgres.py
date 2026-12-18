@@ -626,16 +626,6 @@ async def test_delayed_approval_uses_fresh_current_chain_price_safety(
     app, _executor = _build_app(pg["factory"], _Broker(), clock)
     client = await _operator_client(app)
     try:
-        from backend.api.routers import strategies as strategies_module
-
-        def _fresh_margin(_scope, _plan):
-            return {
-                "usable": 5_000_000.0,
-                "required_margin_inr": 1_000_000.0,
-                "as_of": clock().isoformat(),
-            }
-
-        monkeypatch.setattr(strategies_module, "_live_margin_evidence", _fresh_margin)
         attempt = await _prepare_live_attempt(
             client,
             account_scope=live_env["account_scope"],
@@ -656,6 +646,8 @@ async def test_delayed_approval_uses_fresh_current_chain_price_safety(
         plan = proposed.json()["plan"]
         assert plan is not None, proposed.text
 
+        # The route's margin fixture uses the admission wall clock. The live
+        # executor reads its own margin and option chain on this simulated clock.
         clock.now += timedelta(minutes=10)
         app.state.options_session_manager = _DelayedOptionsManager(
             clock, prices=prices, age_seconds=age_seconds

@@ -942,3 +942,11 @@ harness.WORKSPACE = base / "workspace"
 harness.EVIDENCE_DIR = base / "evidence"
 raise SystemExit(harness.main(["--only","options_restart_hold_close,options_autonomous_restart_hold_close,recovery","--timeout","180"]))' > /tmp/kite-h1-final-owner.log 2>&1; result=$?; tail -9 /tmp/kite-h1-final-owner.log; exit $result
 ```
+
+### Stage 6d · Delayed approvals
+
+**The three delayed-approval failures are resolved.** In `tests/integration/test_live_options_c1_2_postgres.py`, the route’s margin sample now comes from the existing wall-clock fixture. The live executor’s simulated clock still advances ten minutes, and the three checks still require acceptance, price drift refusal and stale chain refusal respectively. No production margin or price check changed.
+
+Test commands and results overlap. All PostgreSQL runs used only disposable databases on port 15433.
+
+- `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated RECONCILIATION_PG_ADMIN=postgresql://postgres:testonly@127.0.0.1:15433/postgres timeout --signal=INT 240 .venv/bin/python -m pytest tests/integration/test_live_options_c1_2_postgres.py -k test_delayed_approval_uses_fresh_current_chain_price_safety -q --tb=short --disable-warnings --show-capture=no` — 3 passed, 29 deselected on the disposable server. The initial sandbox attempt could not connect to loopback.
