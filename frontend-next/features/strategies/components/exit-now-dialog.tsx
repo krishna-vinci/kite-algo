@@ -36,17 +36,24 @@ export function optionExitReady(assessment: OptionExitAssessment | undefined) {
     assessment.state === "residual" && assessment.close_plan.length > 0 && !assessment.action_id;
 }
 
+/** `book` is shown in the title only; the row's own name and target are never altered. */
 export function ExitNowDialog({
   row,
+  book,
   onOpenChange,
-}: Readonly<{ row: StrategyRowV2 | null; onOpenChange: (open: boolean) => void }>) {
-  return row ? <ExitConfirmation key={row.strategy_id} row={row} onOpenChange={onOpenChange} /> : null;
+}: Readonly<{ row: StrategyRowV2 | null; book?: string; onOpenChange: (open: boolean) => void }>) {
+  return row ? <ExitConfirmation row={row} book={book} onOpenChange={onOpenChange} /> : null;
 }
 
 function ExitConfirmation({
   row,
+  book,
   onOpenChange,
-}: Readonly<{ row: StrategyRowV2; onOpenChange: (open: boolean) => void }>) {
+}: Readonly<{ row: StrategyRowV2; book?: string; onOpenChange: (open: boolean) => void }>) {
+  // What was on screen when the confirmation opened. A later row never retargets it.
+  const [opened] = useState(row);
+  const moved = row.strategy_id !== opened.strategy_id || row.mode !== opened.mode ||
+    (row.option_run_id ?? null) !== (opened.option_run_id ?? null);
   const exit = useExitNow();
   const cancel = useRef<HTMLButtonElement>(null);
   const submitting = useRef(false);
@@ -58,7 +65,7 @@ function ExitConfirmation({
   );
   const view = assessment.data;
   const tracking = option && (submitted || row.state === "exiting" || Boolean(view?.action_id) || view?.stage === "done");
-  const ready = !option || (optionExitReady(view) && !assessment.isError);
+  const ready = !moved && (!option || (optionExitReady(view) && !assessment.isError));
   const orders = exitOrders(row.holdings);
   const hasShorts = orders.some((order) => order.action === "Buy back");
 
@@ -67,7 +74,7 @@ function ExitConfirmation({
     submitting.current = true;
     setError(null);
     try {
-      const result = await exit.mutateAsync({ row, digest: view?.evidence_digest });
+      const result = await exit.mutateAsync({ row: opened, digest: view?.evidence_digest });
       if (option) {
         if ("action_id" in result && result.action_id) setSubmitted(true);
         if (result.status === "blocked") {
@@ -100,7 +107,7 @@ function ExitConfirmation({
       >
         <DialogHeader>
           <DialogTitle className="leading-snug break-words">
-            {tracking ? `Exit progress for ${row.name}` : `Exit ${row.name} now?`}
+            {tracking ? `Exit progress for ${row.name}` : `Exit ${row.name}`}{book ? ` (${book})` : ""}{tracking ? "" : " now?"}
           </DialogTitle>
           <DialogDescription>
             {option && hasShorts
@@ -137,6 +144,9 @@ function ExitConfirmation({
           <p className="text-sm">
             Current P&amp;L <Pnl value={row.pnl.total} className="font-semibold" /> before charges.
           </p>
+        ) : null}
+        {moved ? (
+          <p role="alert" className="text-sm text-loss">This strategy changed while the confirmation was open. Close it and try again.</p>
         ) : null}
         {option && !row.option_run_id ? <p role="alert" className="text-sm text-loss">No option run is linked.</p> : null}
         {assessment.isError ? (

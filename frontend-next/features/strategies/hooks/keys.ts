@@ -27,17 +27,24 @@ export const hostedKeys = {
     ["hosted", "positions", strategyId, environment] as const,
   calendar: (exchange: string, segment: string) =>
     ["hosted", "calendar", exchange, segment] as const,
-  optionRuns: (strategyId: string) => ["hosted", "option-runs", strategyId] as const,
-  optionRun: (strategyId: string, optionRunId: string) =>
-    ["hosted", "option-run", strategyId, optionRunId] as const,
+  // The environment is part of the key: a live and a paper book are never one cache entry. Omitting it
+  // (invalidation) matches every environment by prefix.
+  optionRuns: (strategyId: string, environment?: string) =>
+    (environment ? ["hosted", "option-runs", strategyId, environment] : ["hosted", "option-runs", strategyId]) as readonly string[],
+  optionRun: (strategyId: string, optionRunId: string, environment?: string) =>
+    (environment
+      ? ["hosted", "option-run", strategyId, optionRunId, environment]
+      : ["hosted", "option-run", strategyId, optionRunId]) as readonly string[],
   manualIntervention: (strategyId: string, optionRunId: string) =>
     ["hosted", "manual-intervention", strategyId, optionRunId] as const,
   optionRunRepair: (strategyId: string, optionRunId: string) =>
     ["hosted", "option-run-repair", strategyId, optionRunId] as const,
-  pendingWork: (strategyId: string) => ["hosted", "pending-work", strategyId] as const,
+  pendingWork: (strategyId: string, environment?: string) =>
+    (environment ? ["hosted", "pending-work", strategyId, environment] : ["hosted", "pending-work", strategyId]) as readonly string[],
   deadSubmission: (strategyId: string, planId: string, stepNo: number) =>
     ["hosted", "dead-submission", strategyId, planId, stepNo] as const,
   optionExit: (strategyId: string, optionRunId: string) =>
     ["hosted", "option-exit", strategyId, optionRunId] as const,
-  flatten: (strategyId: string) => ["hosted", "flatten", strategyId] as const,
+  flatten: (strategyId: string, environment?: string) =>
+    (environment ? ["hosted", "flatten", strategyId, environment] : ["hosted", "flatten", strategyId]) as readonly string[],
 };

@@ -80,6 +80,8 @@ const POOL_FIELDS = [
   ["cash_buffer_inr", "Cash buffer (₹)"],
 ] as const;
 const EMPTY_POOL = { trading_budget_inr: "", investing_reserve_inr: "", cash_buffer_inr: "" };
+// The account split reuses the pool amounts and validation; only the first label differs.
+const ACCOUNT_FIELDS = [["trading_budget_inr", "Account trading budget (₹)"], POOL_FIELDS[1], POOL_FIELDS[2]] as const;
 
 function poolAmounts(draft: typeof EMPTY_POOL): SharedOptionsFunding | null {
   const values = POOL_FIELDS.map(([key]) => {
@@ -115,8 +117,12 @@ function limitsList(snapshot: PolicySnapshot | null | undefined): { label: strin
 function GrantFacts({ grant }: Readonly<{ grant: ExecutionGrant }>) {
   const limits = limitsList(grant.policy_snapshot);
   const shared = grant.policy_snapshot?.shared_options_funding;
+  const account = grant.policy_snapshot?.account_funding;
   if (shared) {
     limits.push(...POOL_FIELDS.map(([key, label]) => ({ label: label.replace(/ \(₹\)$/, ""), value: rupees(shared[key]) })));
+  }
+  if (account) {
+    limits.push(...ACCOUNT_FIELDS.map(([key, label]) => ({ label: label.replace(/ \(₹\)$/, ""), value: rupees(account[key]) })));
   }
   return (
     <>
@@ -133,6 +139,11 @@ function GrantFacts({ grant }: Readonly<{ grant: ExecutionGrant }>) {
         {formatTimestamp(grant.issued_at)}
         {grant.expires_at ? `, until ${formatTimestamp(grant.expires_at)}` : ", until you stop it"}.
       </p>
+      {account ? (
+        <p className="text-sm text-muted-foreground" data-testid="grant-account-split">
+          Its account funding split is pinned to this permission. Allowing it again without the split removes it.
+        </p>
+      ) : null}
       {grant.policy_snapshot?.setup_loss_stop ? (
         <p className="text-sm text-muted-foreground">Setup loss stop enabled for reconciled intraday share positions.</p>
       ) : null}
@@ -173,6 +184,10 @@ export function HostedAuthorizationPanel({
   const [setupStopOverride, setSetupStopOverride] = useState<{ key: string; enabled: boolean } | null>(null);
   const [reviewedClear, setReviewedClear] = useState<string | null>(null);
   const [clearingLimits, setClearingLimits] = useState(false);
+  // `null` values is an explicit "no split"; no override follows the pinned split of the active permission.
+  const [accountOverride, setAccountOverride] = useState<{ key: string; values: typeof EMPTY_POOL | null } | null>(null);
+  const [droppedSplitAck, setDroppedSplitAck] = useState<string | null>(null);
+  const [reviewedDaily, setReviewedDaily] = useState<string | null>(null);
 
   const versionId = versionOverride ?? newestVersion?.version_id ?? "";
   const environment = environmentOverride ?? strategy.default_execution_mode;
@@ -194,10 +209,30 @@ export function HostedAuthorizationPanel({
   const limitsEntered = Boolean(entered.allocation_inr);
   const poolKey = JSON.stringify([strategyId, selectedVersion?.version_id, environment, strategy.default_account_scope]);
   const currentPool = poolDraft?.key === poolKey ? poolDraft.values : null;
+  // An active permission's pinned split carries into a renewal on the same environment; dropping it is a visible choice.
+  const pinnedAccount = grant?.policy_snapshot?.account_funding ?? null;
+  const pinnedAccountDraft = pinnedAccount && grant?.execution_environment === environment ? {
+    trading_budget_inr: String(pinnedAccount.trading_budget_inr),
+    investing_reserve_inr: String(pinnedAccount.investing_reserve_inr),
+    cash_buffer_inr: String(pinnedAccount.cash_buffer_inr),
+  } : null;
+  const accountSplit = currentPool ? null : accountOverride?.key === poolKey ? accountOverride.values : pinnedAccountDraft;
+  const accountFunding = accountSplit ? poolAmounts(accountSplit) : null;
+  const dropsPinnedSplit = Boolean(pinnedAccount) && accountSplit === null;
+  const dropKey = JSON.stringify([poolKey, grant?.grant_id]);
+  const dropBlocked = dropsPinnedSplit && droppedSplitAck !== dropKey;
+  const splitBlocked = accountSplit !== null && accountFunding === null;
   const savedLimits = policyQuery.data;
   const sharedVersion = mode === AUTONOMOUS && hasTradeCapability && Boolean(selectedVersion &&
     status?.shared_options_version_ids?.includes(selectedVersion.version_id));
   const hasSavedLimits = savedLimits?.allocation_inr != null || savedLimits?.daily_loss_budget_inr != null;
+  // A new bounded code-options permission cannot carry a daily loss limit; it has to be cleared first.
+  const optionsBounded = hasTradeCapability && Boolean(selectedVersion &&
+    status?.shared_options_version_ids?.includes(selectedVersion.version_id)) &&
+    selectedVersion?.risk_policy?.naked_permitted !== true;
+  const savedDailySet = savedLimits?.daily_loss_budget_inr != null;
+  const dailyBlocked = !currentPool && optionsBounded && (entered.daily_loss_budget_inr !== undefined || savedDailySet);
+  const dailyKey = JSON.stringify([poolKey, savedLimitsKey(savedLimits)]);
   const canShareFunds = sharedVersion && policyQuery.isSuccess && !hasSavedLimits &&
     (savedLimits === null || savedLimits?.has_legacy_gross_limit === false);
   const canClearLimits = sharedVersion && policyQuery.isSuccess && hasSavedLimits && !activeSharedGrant &&
@@ -223,7 +258,7 @@ export function HostedAuthorizationPanel({
       }).join(", ") || "no money set yet";
   const summary = `You allow ${versionLabel} of ${strategy.name} to trade by itself on ${environmentLabel(
     environment,
-  )}, within: ${limitText}${setupStop ? ", with a setup loss stop" : ""}${expiresAt ? `, until ${expiresAt}` : ", until you stop it"}.`;
+  )}, within: ${limitText}${accountFunding ? `, with an account funding split (trading budget ${rupees(accountFunding.trading_budget_inr)}, investing reserve ${rupees(accountFunding.investing_reserve_inr)}, cash buffer ${rupees(accountFunding.cash_buffer_inr)})` : ""}${setupStop ? ", with a setup loss stop" : ""}${expiresAt ? `, until ${expiresAt}` : ", until you stop it"}.`;
 
   async function changeMode(next: string) {
     try {
@@ -260,6 +295,18 @@ export function HostedAuthorizationPanel({
       toast.error("Set the money for this strategy first.");
       return;
     }
+    if (splitBlocked) {
+      toast.error("Confirm all account funding amounts, or remove the split.");
+      return;
+    }
+    if (dropBlocked) {
+      toast.error("Confirm that its current account funding split is removed, or keep it.");
+      return;
+    }
+    if (dailyBlocked) {
+      toast.error("Clear the daily loss limit first. A bounded options permission does not use one.");
+      return;
+    }
     try {
       if (mode !== AUTONOMOUS) {
         await setMode.mutateAsync({ mode: AUTONOMOUS, reason: "needed to allow it" });
@@ -271,6 +318,7 @@ export function HostedAuthorizationPanel({
         execution_environment: environment,
         expires_at: expiresAt ? new Date(expiresAt).toISOString() : null,
         ...(currentPool && sharedFunding ? { shared_options_funding: sharedFunding } : {}),
+        ...(accountFunding ? { account_funding: accountFunding } : {}),
         ...(setupStop ? { setup_loss_stop: true } : {}),
       });
       toast.success(
@@ -280,9 +328,23 @@ export function HostedAuthorizationPanel({
       );
       setChanging(false);
       setPoolDraft(null);
+      setAccountOverride(null);
       setSetupStopOverride(null);
     } catch (error) {
       toast.error(hostedErrorMessage(error));
+    }
+  }
+
+  async function clearSavedDailyLimit() {
+    if (reviewedDaily !== dailyKey || !savedDailySet) return;
+    try {
+      await savePolicy.mutateAsync({ daily_loss_budget_inr: null });
+      setLimitsDraft({ ...limits, daily_loss_budget_inr: "" });
+      toast.success("Daily loss limit cleared. Allow it again to use the new setting.");
+    } catch (error) {
+      toast.error(hostedErrorMessage(error));
+    } finally {
+      setReviewedDaily(null);
     }
   }
 
@@ -528,9 +590,12 @@ export function HostedAuthorizationPanel({
           ) : null}
           {canShareFunds || currentPool ? (
             <label className="flex items-center gap-2">
-              <input type="checkbox" checked={currentPool !== null} disabled={issueGrant.isPending}
+              <input type="checkbox" checked={currentPool !== null} disabled={issueGrant.isPending || accountSplit !== null}
                 onChange={(event) => {
-                  if (event.target.checked) setSetupStopOverride(null);
+                  if (event.target.checked) {
+                    setSetupStopOverride(null);
+                    setAccountOverride({ key: poolKey, values: null });
+                  }
                   setPoolDraft(event.target.checked ? { key: poolKey, values: EMPTY_POOL } : null);
                 }} />
               Use shared options funds
@@ -550,6 +615,61 @@ export function HostedAuthorizationPanel({
               </p>
             </fieldset>
           ) : <LimitsFields limits={limits} onChange={setLimitsDraft} idPrefix="auth-limit" />}
+          {dailyBlocked ? (
+            <div className="grid justify-items-start gap-2" data-testid="daily-limit-blocked">
+              <p className="text-sm text-muted-foreground">
+                A bounded options permission does not use a daily loss limit; its own option loss limits still apply.
+                Clear the daily loss limit to continue.
+              </p>
+              {savedDailySet ? (
+                reviewedDaily === dailyKey ? (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm">This changes the saved limits and invalidates any permission based on them.</span>
+                    <Button variant="destructive" size="sm" disabled={savePolicy.isPending} onClick={clearSavedDailyLimit}>
+                      Confirm clear daily loss limit
+                    </Button>
+                    <Button variant="ghost" size="sm" onClick={() => setReviewedDaily(null)}>Cancel</Button>
+                  </div>
+                ) : (
+                  <Button variant="outline" size="sm" onClick={() => setReviewedDaily(dailyKey)}>
+                    Clear saved daily loss limit
+                  </Button>
+                )
+              ) : null}
+            </div>
+          ) : null}
+          {!currentPool && hasTradeCapability ? (
+            <div className="grid gap-2">
+              <label className="flex items-center gap-2">
+                <input type="checkbox" checked={accountSplit !== null} disabled={issueGrant.isPending}
+                  onChange={(event) => setAccountOverride({
+                    key: poolKey, values: event.target.checked ? (pinnedAccountDraft ?? EMPTY_POOL) : null,
+                  })} />
+                Add an account funding split
+              </label>
+              {accountSplit ? (
+                <fieldset disabled={issueGrant.isPending} className="grid gap-4 md:grid-cols-3">
+                  {ACCOUNT_FIELDS.map(([key, label]) => (
+                    <div key={key} className="grid gap-1.5">
+                      <Label htmlFor={`account-${key}`}>{label}</Label>
+                      <Input id={`account-${key}`} inputMode="decimal" value={accountSplit[key]}
+                        onChange={(event) => setAccountOverride({ key: poolKey, values: { ...accountSplit, [key]: event.target.value } })} />
+                    </div>
+                  ))}
+                  <p className="text-sm text-muted-foreground md:col-span-3">
+                    Used together with the money above. Every strategy using an account split on this account must have the same amounts.
+                  </p>
+                </fieldset>
+              ) : null}
+              {dropsPinnedSplit && pinnedAccount ? (
+                <label className="flex items-center gap-2 text-sm" data-testid="drop-account-split">
+                  <input type="checkbox" checked={droppedSplitAck === dropKey}
+                    onChange={(event) => setDroppedSplitAck(event.target.checked ? dropKey : null)} />
+                  Remove its current account funding split ({rupees(pinnedAccount.trading_budget_inr)} trading budget)
+                </label>
+              ) : null}
+            </div>
+          ) : null}
           {!currentPool && (canChooseSetupStop || setupStop) ? (
             <div className="grid gap-1">
               <label className="flex items-center gap-2">
@@ -572,7 +692,8 @@ export function HostedAuthorizationPanel({
               onClick={authorize}
               className={environment === "live" ? "bg-live text-primary-foreground hover:bg-live/90" : undefined}
               disabled={issueGrant.isPending || savePolicy.isPending || setMode.isPending || confirmingClear || clearingLimits ||
-                (currentPool !== null && (!canShareFunds || sharedFunding === null)) || (setupStop && !setupStopReady)}
+                (currentPool !== null && (!canShareFunds || sharedFunding === null)) || (setupStop && !setupStopReady) ||
+                splitBlocked || dropBlocked || dailyBlocked}
             >
               {issueGrant.isPending || savePolicy.isPending || setMode.isPending ? (
                 <Loader2Icon className="size-4 animate-spin" aria-hidden />

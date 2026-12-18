@@ -140,7 +140,7 @@ function renderPanel() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={client}>
-      <HostedOptionsPanel strategyId="s-1" />
+      <HostedOptionsPanel strategyId="s-1" environment="paper" />
     </QueryClientProvider>,
   );
 }
@@ -302,8 +302,8 @@ describe("hosted options panel: controls", () => {
     return render(
       <QueryClientProvider client={client}>
         <>
-          <CancelPendingWorkControl strategyId="s-1" />
-          <FlattenControl strategyId="s-1" strategyName={strategyName} />
+          <CancelPendingWorkControl strategyId="s-1" environment="paper" />
+          <FlattenControl strategyId="s-1" strategyName={strategyName} environment="paper" />
         </>
       </QueryClientProvider>,
     );
@@ -368,7 +368,7 @@ describe("hosted options panel: controls", () => {
       expect(cancelPendingWork).toHaveBeenCalledWith("s-1", {
         evidence_digest: "pending-digest-1",
         reason: "owner_cancel",
-      }),
+      }, "paper"),
     );
   });
 
@@ -567,8 +567,8 @@ describe("hosted options panel: flatten (B2.6b S3)", () => {
     return render(
       <QueryClientProvider client={client}>
         <>
-          <CancelPendingWorkControl strategyId="s-1" />
-          <FlattenControl strategyId="s-1" strategyName="Test Strategy" />
+          <CancelPendingWorkControl strategyId="s-1" environment="paper" />
+          <FlattenControl strategyId="s-1" strategyName="Test Strategy" environment="paper" />
         </>
       </QueryClientProvider>,
     );
@@ -597,7 +597,57 @@ describe("hosted options panel: flatten (B2.6b S3)", () => {
     await user.click(screen.getByTestId("flatten-confirm"));
 
     await waitFor(() =>
-      expect(submitFlatten).toHaveBeenCalledWith("s-1", { reason: "owner_flatten", stop_evaluator: true }),
+      expect(submitFlatten).toHaveBeenCalledWith("s-1", { reason: "owner_flatten", stop_evaluator: true }, "paper"),
+    );
+    expect(fetchFlattenStatus).toHaveBeenCalledWith("s-1", "paper");
+    expect(screen.getByText(/Practice only/)).toBeInTheDocument();
+    expect(screen.queryByText(/sends real orders/)).not.toBeInTheDocument();
+  });
+
+  it("reads and sells from the live book with a real-money warning, and a book change cannot retarget a typed confirmation", async () => {
+    vi.mocked(fetchFlattenStatus).mockResolvedValue(null);
+    vi.mocked(submitFlatten).mockResolvedValue({ status: "accepted", action_id: "flat-live", items: [] });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const view = (environment: "live" | "paper") => (
+      <QueryClientProvider client={client}>
+        <FlattenControl strategyId="s-1" strategyName="Test Strategy" environment={environment} />
+      </QueryClientProvider>
+    );
+    const { rerender } = render(view("live"));
+    const user = userEvent.setup();
+
+    await user.click(screen.getByTestId("option-control-flatten"));
+    expect(await screen.findByText(/sends real orders to Kite/)).toBeInTheDocument();
+    await waitFor(() => expect(fetchFlattenStatus).toHaveBeenCalledWith("s-1", "live"));
+    await user.type(await screen.findByTestId("flatten-confirm-name-input"), "Test Strategy");
+    expect(screen.getByTestId("flatten-confirm")).toBeEnabled();
+
+    // The book changes under the open dialog: it closes and the typed name is gone.
+    rerender(view("paper"));
+    expect(screen.queryByTestId("flatten-confirm")).not.toBeInTheDocument();
+    expect(submitFlatten).not.toHaveBeenCalled();
+    await user.click(screen.getByTestId("option-control-flatten"));
+    expect(await screen.findByTestId("flatten-confirm-name-input")).toHaveValue("");
+    expect(screen.getByTestId("flatten-confirm")).toBeDisabled();
+    expect(fetchFlattenStatus).toHaveBeenCalledWith("s-1", "paper");
+    expect(screen.queryByText(/sends real orders/)).not.toBeInTheDocument();
+  });
+
+  it("posts the sell to the live book it was opened for", async () => {
+    vi.mocked(fetchFlattenStatus).mockResolvedValue(null);
+    vi.mocked(submitFlatten).mockResolvedValue({ status: "accepted", action_id: "flat-live", items: [] });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <FlattenControl strategyId="s-1" strategyName="Test Strategy" environment="live" />
+      </QueryClientProvider>,
+    );
+    const user = userEvent.setup();
+    await user.click(screen.getByTestId("option-control-flatten"));
+    await user.type(await screen.findByTestId("flatten-confirm-name-input"), "Test Strategy");
+    await user.click(screen.getByTestId("flatten-confirm"));
+    await waitFor(() =>
+      expect(submitFlatten).toHaveBeenCalledWith("s-1", { reason: "owner_flatten", stop_evaluator: true }, "live"),
     );
   });
 
@@ -789,5 +839,62 @@ describe("hosted options panel: protection owner", () => {
     expect(await screen.findByTestId(`protection-owner-none-${run.option_run_id}`)).toHaveTextContent(
       /nothing is protecting this run/i,
     );
+  });
+});
+
+describe("hosted options panel: book scope", () => {
+  function view(environment: "live" | "paper") {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    return (
+      <QueryClientProvider client={client}>
+        <HostedOptionsPanel strategyId="s-1" environment={environment} />
+        <CancelPendingWorkControl strategyId="s-1" environment={environment} />
+      </QueryClientProvider>
+    );
+  }
+
+  it("reads the list, a run's detail and the cancel preview from the same labelled book", async () => {
+    const run = optionRun({ repairable: false });
+    vi.mocked(fetchOptionRuns).mockResolvedValue({
+      strategy_id: "s-1", coverage: "known", coverage_reason: "", runs: [run],
+    } satisfies OptionRunList);
+    vi.mocked(fetchOptionRun).mockResolvedValue(optionRunDetail(run));
+    vi.mocked(fetchPendingWork).mockResolvedValue({ coverage: "known", evidence_digest: "d", items: [] });
+    render(view("live"));
+    const user = userEvent.setup();
+
+    expect(await screen.findByTestId("option-runs-scope")).toHaveTextContent("real-money");
+    expect(fetchOptionRuns).toHaveBeenCalledWith("s-1", "live");
+    await user.click(await screen.findByRole("button", { name: /details/i }));
+    await waitFor(() => expect(fetchOptionRun).toHaveBeenCalledWith("s-1", "opt_run_1", undefined, "live"));
+    await user.click(screen.getByTestId("option-control-cancel-pending"));
+    await waitFor(() => expect(fetchPendingWork).toHaveBeenCalledWith("s-1", "live"));
+  });
+
+  it("keeps a paper list out of the live cache and drops open details when the book changes", async () => {
+    const live = optionRun({ option_run_id: "live_run", repairable: false });
+    const paper = optionRun({ option_run_id: "paper_run", repairable: false });
+    vi.mocked(fetchOptionRuns).mockImplementation(async (_id, environment) => ({
+      strategy_id: "s-1", coverage: "known", coverage_reason: "",
+      runs: [environment === "live" ? live : paper],
+    }) satisfies OptionRunList);
+    vi.mocked(fetchOptionRun).mockResolvedValue(optionRunDetail(live));
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const panel = (environment: "live" | "paper") => (
+      <QueryClientProvider client={client}>
+        <HostedOptionsPanel strategyId="s-1" environment={environment} />
+      </QueryClientProvider>
+    );
+    const { rerender } = render(panel("live"));
+    const user = userEvent.setup();
+    expect(await screen.findByText("live_run")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /details/i }));
+    expect(await screen.findByText("What happened")).toBeInTheDocument();
+
+    rerender(panel("paper"));
+    expect(await screen.findByText("paper_run")).toBeInTheDocument();
+    expect(screen.queryByText("live_run")).not.toBeInTheDocument();
+    expect(screen.queryByText("What happened")).not.toBeInTheDocument();
+    expect(fetchOptionRuns).toHaveBeenCalledWith("s-1", "paper");
   });
 });

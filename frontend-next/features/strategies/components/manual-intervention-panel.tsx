@@ -67,8 +67,9 @@ function eligibleActions(data: ManualInterventionView, canArm: boolean, now: num
   if (!incident.incident_id) return [];
   const hasEvidence = !incident.needs_action && Array.isArray(legs) && legs.length > 0;
   if (incident.state === "flat" && hasEvidence && legs.every((leg) => leg.remaining === 0)) return ["resolve"];
-  if (incident.state === "waiting" && data.armed === true && deadlineOf(incident) > now) {
-    return hasEvidence ? ["exit_now", "takeover"] : ["takeover"];
+  if (incident.state === "waiting" && deadlineOf(incident) > now) {
+    // Takeover only stops the timed exit, so it stays available once disarmed; Exit now still needs the armed state.
+    return hasEvidence && data.armed === true ? ["exit_now", "takeover"] : ["takeover"];
   }
   return [];
 }
@@ -203,8 +204,10 @@ function InterventionView({
 }
 
 export function ManualInterventionPanel({
-  strategyId, optionRunId, run, deepLink = false,
-}: Readonly<{ strategyId: string; optionRunId: string; run?: OptionRun; deepLink?: boolean }>) {
+  strategyId, optionRunId, run, deepLink = false, environment,
+}: Readonly<{ strategyId: string; optionRunId: string; run?: OptionRun; deepLink?: boolean;
+  /** The book the listed run was read from. A deep-linked run is scoped by its id alone. */
+  environment?: string }>) {
   const client = useQueryClient();
   const key = hostedKeys.manualIntervention(strategyId, optionRunId);
   const query = useQuery({
@@ -229,7 +232,7 @@ export function ManualInterventionPanel({
         throw new Error("The intervention changed. Review the current status before responding.");
       }
       if (action.action === "arm") {
-        const latestRun = await fetchOptionRun(strategyId, optionRunId, "no-store");
+        const latestRun = await fetchOptionRun(strategyId, optionRunId, "no-store", environment);
         const latestArm = armActionOf(latestRun.run);
         if (latestRun.run?.option_run_id !== optionRunId || latestArm?.expected_generation !== action.expected_generation ||
             latestArm.expected_structure_digest !== action.expected_structure_digest) {

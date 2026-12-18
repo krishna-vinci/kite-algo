@@ -190,6 +190,58 @@ export function blockingJob(jobs: readonly HostedJobSummary[]): HostedJobSummary
   );
 }
 
+export type HostedScope = typeof LIVE_MODE | typeof PAPER_MODE;
+
+/** The book a mode reads and writes. Test-only and unknown modes have no book of their own: never live. */
+export function hostedScopeOf(mode: string | null | undefined): HostedScope | null {
+  const key = String(mode ?? "").trim();
+  return key === LIVE_MODE ? LIVE_MODE : key === PAPER_MODE ? PAPER_MODE : null;
+}
+
+export type HostedTargets = {
+  /** Real orders are, or may be, in play. Never inferred from the default mode alone. */
+  realOrders: boolean;
+  /** The book shown first: the first of the run going now, the schedule, the default that says anything. Never live on a test-only or unknown mode. */
+  primary: HostedScope;
+  /** Every book this strategy can act in, primary first. More than one means the views must be labelled and selectable. */
+  scopes: HostedScope[];
+  /** The environment the journal views open on (the primary book). */
+  journal: HostedScope;
+  /** More than one book is possible, so a single list would hide the other. */
+  mixed: boolean;
+};
+
+/**
+ * Where this strategy can send orders: the run going now, its schedule and its default. The first of those that
+ * says anything decides the book shown first. If that is a test-only or unknown mode the first book is practice,
+ * never a live default further down; a confirmed live book stays a selectable, labelled choice. A schedule that
+ * could not be read warns about possible real orders but adds no book to choose.
+ */
+export function hostedTargets({ defaultMode, schedule, scheduleUnknown, jobs }: {
+  defaultMode: string;
+  schedule: { execution_mode?: string | null } | null | undefined;
+  scheduleUnknown: boolean;
+  jobs: readonly HostedJobSummary[] | undefined;
+}): HostedTargets {
+  const active = (jobs ?? []).filter((job) =>
+    MOVING_JOB_STATUSES.has(String(job.status)) || blockingJob([job])).map((job) => job.execution_mode);
+  const chain = [...active, schedule?.execution_mode, defaultMode];
+  const decider = chain.find((mode) => String(mode ?? "").trim() !== "");
+  const primary = hostedScopeOf(decider) ?? PAPER_MODE;
+  const scopes = new Set<HostedScope>([primary]);
+  for (const mode of chain) {
+    const scope = hostedScopeOf(mode);
+    if (scope) scopes.add(scope);
+  }
+  return {
+    realOrders: scopes.has(LIVE_MODE) || scheduleUnknown,
+    primary,
+    scopes: [...scopes],
+    journal: primary,
+    mixed: scopes.size > 1,
+  };
+}
+
 export function unsupportedModeReason(mode: string): string {
   if (String(mode) === LIVE_MODE) {
     return "Real-money trading is switched off, so this strategy cannot run now. Its history and schedule are kept. Practice strategies still run.";

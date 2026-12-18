@@ -61,7 +61,7 @@ export type HostedVersion = {
   source_sha256: string;
   parameters_schema: Record<string, unknown>;
   capabilities_snapshot: Record<string, unknown>;
-  risk_policy?: { allowed_structure_families?: string[] } | null;
+  risk_policy?: { allowed_structure_families?: string[]; naked_permitted?: boolean } | null;
   created_by: string;
   created_at: string | null;
 };
@@ -336,6 +336,8 @@ export type PolicySnapshot = {
   admission: AdmissionEvidence | null;
   protection: ProtectionPolicy;
   shared_options_funding?: SharedOptionsFunding & { account_id: string; execution_environment: string };
+  /** An individually funded grant's opt-in split of the account. Never together with `shared_options_funding`. */
+  account_funding?: SharedOptionsFunding & { account_id: string; execution_environment: string };
   setup_loss_stop?: { policy_version: 1; exit_product: "MIS" };
 };
 

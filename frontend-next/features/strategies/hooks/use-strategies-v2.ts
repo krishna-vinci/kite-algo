@@ -3,6 +3,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { hostedKeys } from "@/features/strategies/hooks/keys";
+import { hostedScopeOf } from "@/features/strategies/lib/modes";
 import {
   approveExecutionRequest,
   rejectExecutionRequest,
@@ -107,7 +108,10 @@ export function useExitNow() {
           reason: "owner_exit",
         });
       }
-      return submitFlatten(row.strategy_id, { reason: "owner_flatten", stop_evaluator: true });
+      // The row's own book. A test-only or unknown mode has none: fail closed, send nothing.
+      const book = hostedScopeOf(row.mode);
+      if (!book) throw new Error("This strategy has no practice or real-money book to close.");
+      return submitFlatten(row.strategy_id, { reason: "owner_flatten", stop_evaluator: true }, book);
     },
     onSettled: refresh,
   });

@@ -93,6 +93,13 @@ it("offers takeover during a broker evidence outage with an active deadline", as
   }));
 });
 
+it("keeps takeover but not Exit now while waiting once the run is no longer armed", async () => {
+  vi.mocked(fetchManualIntervention).mockResolvedValue({ ...view(), armed: false });
+  renderPanel();
+  expect(await screen.findByRole("button", { name: "I'll handle it in Kite" })).toBeEnabled();
+  expect(screen.queryByRole("button", { name: "Exit now" })).not.toBeInTheDocument();
+});
+
 it("uses the server clock for takeover even when the browser is fifteen minutes ahead", async () => {
   const waiting = view();
   waiting.observed_at = new Date().toISOString();

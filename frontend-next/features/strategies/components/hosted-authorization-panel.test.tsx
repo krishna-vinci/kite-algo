@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { HostedAuthorizationPanel } from "./hosted-authorization-panel";
 import type {
   AuthorizationStatus,
+  ExecutionGrant,
   HostedStrategy,
   HostedVersion,
   PolicySnapshot,
@@ -76,6 +77,21 @@ const VERSIONS: HostedVersion[] = [
     created_at: null,
   },
 ];
+
+// A version that can place trades and is a bounded code-options version.
+const TRADING_VERSION: HostedVersion = { ...VERSIONS[0], capabilities_snapshot: { capabilities: { trade: true } },
+  risk_policy: { allowed_structure_families: ["vertical_spread"] } };
+
+function grantFixture(): ExecutionGrant {
+  return {
+    grant_id: "g-1", owner_id: "app:admin", strategy_id: "s-1", canonical_strategy_id: "s-1", version_id: "v-1",
+    version_number: 1, source_sha256: "a".repeat(64), account_id: "kite:paper", execution_environment: "paper",
+    policy_hash: "b".repeat(64), policy_snapshot: POLICY, issued_by: "app:admin", issued_at: "2026-09-23T04:00:00+00:00",
+    expires_at: null, status: "active", revoked_by: null, revoked_at: null, revocation_reason: null, superseded_by: null,
+    superseded_at: null, supersession_reason: null, request_key: "internal-key", content_sha256: "d".repeat(64),
+    created_at: null, idempotent: false,
+  };
+}
 
 function status(overrides: Partial<AuthorizationStatus> = {}): AuthorizationStatus {
   return {
@@ -320,6 +336,105 @@ describe("hosted authorization panel", () => {
         }),
       ),
     );
+  });
+
+  it("offers an account funding split only as an explicit opt-in that needs the individual money and excludes shared funds", async () => {
+    vi.mocked(fetchAuthorization).mockResolvedValue(status({ authorization_mode: "autonomous", shared_options_version_ids: ["v-1"] }));
+    renderPanel([TRADING_VERSION]);
+    const user = userEvent.setup();
+    const split = await screen.findByRole("checkbox", { name: "Add an account funding split" });
+    expect(split).not.toBeChecked();
+    expect(screen.queryByLabelText("Account trading budget (₹)")).not.toBeInTheDocument();
+
+    await user.click(split);
+    expect(screen.getByRole("checkbox", { name: "Use shared options funds" })).toBeDisabled();
+    // No amount is assumed and the individual money is still required.
+    expect(screen.getByLabelText("Account trading budget (₹)")).toHaveValue("");
+    expect(screen.getByRole("button", { name: /^allow$/i })).toBeDisabled();
+    await user.type(screen.getByLabelText(/money for this strategy/i), "1000");
+    expect(screen.getByRole("button", { name: /^allow$/i })).toBeDisabled();
+    await user.type(screen.getByLabelText("Account trading budget (₹)"), "5000");
+    await user.type(screen.getByLabelText("Investing reserve (₹)"), "1000");
+    await user.type(screen.getByLabelText("Cash buffer (₹)"), "0");
+    await user.click(screen.getByRole("button", { name: /^allow$/i }));
+    await waitFor(() => expect(issueExecutionGrant).toHaveBeenCalledWith("s-1", expect.objectContaining({
+      account_funding: { policy_version: 1, trading_budget_inr: 5000, investing_reserve_inr: 1000, cash_buffer_inr: 0 },
+    })));
+    expect(vi.mocked(issueExecutionGrant).mock.calls[0][1]).not.toHaveProperty("shared_options_funding");
+    expect(saveAdmissionPolicy).toHaveBeenCalledWith("s-1", { allocation_inr: 1000 });
+  });
+
+  it("sends no split unless it was chosen", async () => {
+    vi.mocked(fetchAuthorization).mockResolvedValue(status({ authorization_mode: "autonomous", shared_options_version_ids: ["v-1"] }));
+    renderPanel([TRADING_VERSION]);
+    const user = userEvent.setup();
+    await user.type(await screen.findByLabelText(/money for this strategy/i), "1000");
+    await user.click(screen.getByRole("button", { name: /^allow$/i }));
+    await waitFor(() => expect(issueExecutionGrant).toHaveBeenCalled());
+    expect(vi.mocked(issueExecutionGrant).mock.calls[0][1]).not.toHaveProperty("account_funding");
+  });
+
+  it("shows a pinned split, carries it into a renewal, and needs a visible choice to drop it", async () => {
+    const pinned = { policy_version: 1 as const, account_id: "kite:paper", execution_environment: "paper",
+      trading_budget_inr: 5000, investing_reserve_inr: 1000, cash_buffer_inr: 0 };
+    vi.mocked(fetchAdmissionPolicy).mockResolvedValue({ strategy_id: "s-1", account_id: "kite:paper", allocation_inr: 1000,
+      daily_loss_budget_inr: null, has_legacy_gross_limit: false, updated_by: "app:admin" });
+    vi.mocked(fetchAuthorization).mockResolvedValue(status({
+      authorization_mode: "autonomous", policy_concrete: true, grant_usable: true,
+      active_grant: { ...grantFixture(),
+        policy_snapshot: { admission: { ...POLICY.admission!, allocation_inr: 1000 }, protection: POLICY.protection, account_funding: pinned } },
+    }));
+    renderPanel([TRADING_VERSION]);
+    const user = userEvent.setup();
+    expect(await screen.findByTestId("grant-account-split")).toHaveTextContent(/pinned/i);
+    expect(screen.getByText("Account trading budget")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /change money/i }));
+
+    // The split is prefilled, so renewing keeps it.
+    expect(await screen.findByLabelText("Account trading budget (₹)")).toHaveValue("5000");
+    await user.click(screen.getByRole("button", { name: /^allow$/i }));
+    await waitFor(() => expect(issueExecutionGrant).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(issueExecutionGrant).mock.calls[0][1]).toEqual(expect.objectContaining({
+      account_funding: { policy_version: 1, trading_budget_inr: 5000, investing_reserve_inr: 1000, cash_buffer_inr: 0 },
+    }));
+
+    // Turning it off is not silent: Allow waits for an explicit confirmation.
+    await user.click(await screen.findByRole("button", { name: /change money/i }));
+    await user.click(await screen.findByRole("checkbox", { name: "Add an account funding split" }));
+    expect(screen.getByRole("button", { name: /^allow$/i })).toBeDisabled();
+    await user.click(screen.getByRole("checkbox", { name: /Remove its current account funding split/ }));
+    await user.click(screen.getByRole("button", { name: /^allow$/i }));
+    await waitFor(() => expect(issueExecutionGrant).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(issueExecutionGrant).mock.calls[1][1]).not.toHaveProperty("account_funding");
+  });
+
+  it("makes a new bounded options permission clear the daily loss limit first, but not a naked-permitted one", async () => {
+    vi.mocked(fetchAuthorization).mockResolvedValue(status({ authorization_mode: "autonomous", shared_options_version_ids: ["v-1"] }));
+    const saved = { strategy_id: "s-1", account_id: "kite:paper", allocation_inr: 1000, daily_loss_budget_inr: 50,
+      has_legacy_gross_limit: false, updated_by: "app:admin" };
+    vi.mocked(fetchAdmissionPolicy).mockResolvedValue(saved);
+    vi.mocked(saveAdmissionPolicy).mockImplementationOnce(async () => {
+      const cleared = { ...saved, daily_loss_budget_inr: null };
+      vi.mocked(fetchAdmissionPolicy).mockResolvedValue(cleared);
+      return cleared;
+    });
+    const first = renderPanel([TRADING_VERSION]);
+    const user = userEvent.setup();
+    expect(await screen.findByTestId("daily-limit-blocked")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^allow$/i })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "Clear saved daily loss limit" }));
+    expect(saveAdmissionPolicy).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Confirm clear daily loss limit" }));
+    await waitFor(() => expect(saveAdmissionPolicy).toHaveBeenCalledExactlyOnceWith("s-1", { daily_loss_budget_inr: null }));
+    await waitFor(() => expect(screen.queryByTestId("daily-limit-blocked")).not.toBeInTheDocument());
+    expect(screen.getByRole("button", { name: /^allow$/i })).toBeEnabled();
+    expect(issueExecutionGrant).not.toHaveBeenCalled();
+    first.unmount();
+
+    vi.mocked(fetchAdmissionPolicy).mockResolvedValue(saved);
+    renderPanel([{ ...TRADING_VERSION, risk_policy: { allowed_structure_families: ["vertical_spread"], naked_permitted: true } }]);
+    expect(await screen.findByRole("button", { name: /^allow$/i })).toBeEnabled();
+    expect(screen.queryByTestId("daily-limit-blocked")).not.toBeInTheDocument();
   });
 
   it("shows an active grant with what it is bound to and revokes on confirmation", async () => {

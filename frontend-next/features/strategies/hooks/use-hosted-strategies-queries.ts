@@ -387,18 +387,18 @@ export function useSetHostedScheduleEnabled(strategyId: string) {
 // B2.6a: owner-facing option-run operations
 // ---------------------------------------------------------------------------
 
-export function useOptionRuns(strategyId: string | null) {
+export function useOptionRuns(strategyId: string | null, environment?: string) {
   return useQuery({
-    queryKey: hostedKeys.optionRuns(strategyId ?? ""),
-    queryFn: () => fetchOptionRuns(strategyId as string),
+    queryKey: hostedKeys.optionRuns(strategyId ?? "", environment),
+    queryFn: () => fetchOptionRuns(strategyId as string, environment),
     enabled: Boolean(strategyId),
   });
 }
 
-export function useOptionRun(strategyId: string | null, optionRunId: string | null) {
+export function useOptionRun(strategyId: string | null, optionRunId: string | null, environment?: string) {
   return useQuery({
-    queryKey: hostedKeys.optionRun(strategyId ?? "", optionRunId ?? ""),
-    queryFn: () => fetchOptionRun(strategyId as string, optionRunId as string),
+    queryKey: hostedKeys.optionRun(strategyId ?? "", optionRunId ?? "", environment),
+    queryFn: () => fetchOptionRun(strategyId as string, optionRunId as string, undefined, environment),
     enabled: Boolean(strategyId && optionRunId),
   });
 }
@@ -432,19 +432,19 @@ export function useSubmitOptionRunRepair(strategyId: string, optionRunId: string
  * The cancel-pending preview. `enabled` lets the caller defer the GET until
  * the confirmation dialog actually opens, rather than loading it eagerly.
  */
-export function usePendingWork(strategyId: string | null, enabled = true) {
+export function usePendingWork(strategyId: string | null, enabled = true, environment?: string) {
   return useQuery({
-    queryKey: hostedKeys.pendingWork(strategyId ?? ""),
-    queryFn: () => fetchPendingWork(strategyId as string),
+    queryKey: hostedKeys.pendingWork(strategyId ?? "", environment),
+    queryFn: () => fetchPendingWork(strategyId as string, environment),
     enabled: Boolean(strategyId) && enabled,
   });
 }
 
-export function useCancelPendingWork(strategyId: string) {
+export function useCancelPendingWork(strategyId: string, environment?: string) {
   const client = useQueryClient();
   return useMutation({
     mutationFn: (payload: Parameters<typeof cancelPendingWork>[1]) =>
-      cancelPendingWork(strategyId, payload),
+      cancelPendingWork(strategyId, payload, environment),
     onSuccess: () => {
       void client.invalidateQueries({ queryKey: hostedKeys.pendingWork(strategyId) });
       void client.invalidateQueries({ queryKey: hostedKeys.optionRuns(strategyId) });
@@ -523,10 +523,10 @@ export function useSubmitOptionExit(strategyId: string, optionRunId: string) {
  * is still moving (`in_progress`/`accepted`) and stops once it settles
  * (`complete`/`blocked`), per design §3.
  */
-export function useFlattenStatus(strategyId: string | null, enabled = true) {
+export function useFlattenStatus(strategyId: string | null, enabled = true, environment?: string) {
   return useQuery({
-    queryKey: hostedKeys.flatten(strategyId ?? ""),
-    queryFn: () => fetchFlattenStatus(strategyId as string),
+    queryKey: hostedKeys.flatten(strategyId ?? "", environment),
+    queryFn: () => fetchFlattenStatus(strategyId as string, environment),
     enabled: Boolean(strategyId) && enabled,
     refetchInterval: (query) => {
       const status = query.state.data?.status;
@@ -535,10 +535,10 @@ export function useFlattenStatus(strategyId: string | null, enabled = true) {
   });
 }
 
-export function useSubmitFlatten(strategyId: string) {
+export function useSubmitFlatten(strategyId: string, environment?: string) {
   const client = useQueryClient();
   return useMutation({
-    mutationFn: (payload: Parameters<typeof submitFlatten>[1]) => submitFlatten(strategyId, payload),
+    mutationFn: (payload: Parameters<typeof submitFlatten>[1]) => submitFlatten(strategyId, payload, environment),
     onSuccess: () => {
       void client.invalidateQueries({ queryKey: hostedKeys.flatten(strategyId) });
       void client.invalidateQueries({ queryKey: hostedKeys.optionRuns(strategyId) });

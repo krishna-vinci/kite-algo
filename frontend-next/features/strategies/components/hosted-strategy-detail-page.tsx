@@ -47,6 +47,7 @@ import {
   useCreateHostedVersion,
   useHostedJobs,
   useHostedOptions,
+  useHostedSchedule,
   useHostedStrategy,
   useHostedVersions,
   useOptionRuns,
@@ -56,7 +57,7 @@ import {
 import { useStrategiesV2 } from "@/features/strategies/hooks/use-strategies-v2";
 import { useStrategyTimeline } from "@/features/strategies/hooks/use-strategy-timeline";
 import { hostedErrorMessage, jobStatusLabel, jobStatusTone } from "@/features/strategies/lib/format";
-import { LIVE_MODE } from "@/features/strategies/lib/modes";
+import { executionModeLabel, hostedScopeOf, hostedTargets, LIVE_MODE, type HostedScope } from "@/features/strategies/lib/modes";
 import { ACTIVE_RUN, strategyStatus } from "@/features/strategies/lib/overview";
 import { dayAndTime, sentenceCase } from "@/lib/format";
 import type { HostedJobSummary, HostedStrategy, HostedVersion } from "@/lib/hosted-strategies/types";
@@ -226,7 +227,7 @@ function StopRun({ strategyId, job }: Readonly<{ strategyId: string; job: Hosted
   async function stop() {
     try {
       await mutation.mutateAsync({ attempt: job.attempt });
-      toast.success("Stop requested. What it holds stays as it is.");
+      toast.success("Stop requested for the strategy's worker. Positions and orders stay as they are.");
       setOpen(false);
     } catch (error) {
       toast.error(hostedErrorMessage(error));
@@ -242,8 +243,9 @@ function StopRun({ strategyId, job }: Readonly<{ strategyId: string; job: Hosted
           <DialogHeader>
             <DialogTitle>Stop this run?</DialogTitle>
             <DialogDescription>
-              The strategy stops deciding. It does not cancel orders already at Kite and does not sell what it
-              holds. Its schedule stays on.
+              This stops only the strategy&apos;s worker, so it stops deciding. It does not close positions and does
+              not cancel orders already at Kite. Its schedule stays on. To close positions, use Exit now or Sell
+              everything it holds.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -289,7 +291,19 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
   const versionsQuery = useHostedVersions(strategyId);
   const jobsQuery = useHostedJobs(strategyId);
   const optionsQuery = useHostedOptions();
-  const optionRuns = useOptionRuns(strategyId);
+  const scheduleQuery = useHostedSchedule(strategyId);
+  const [picked, setPicked] = useState<HostedScope | null>(null);
+  const strategy = strategyQuery.data;
+  const jobs = jobsQuery.data?.jobs ?? [];
+  const targets = hostedTargets({
+    defaultMode: strategy?.default_execution_mode ?? "",
+    schedule: scheduleQuery.data,
+    scheduleUnknown: scheduleQuery.isError,
+    jobs,
+  });
+  // One book at a time: the one chosen below when it is still possible, else the run going now, the schedule, the default.
+  const scope: HostedScope = picked && targets.scopes.includes(picked) ? picked : targets.primary;
+  const optionRuns = useOptionRuns(strategy ? strategyId : null, scope);
   const overview = useStrategiesOverview();
   const v2 = useStrategiesV2();
   const timeline = useStrategyTimeline(strategyId);
@@ -298,13 +312,21 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
   const setups = useSetupIndex();
   const setup = setups.index.get(strategyId) ?? null;
 
-  const strategy = strategyQuery.data;
   const versions = versionsQuery.data?.versions ?? [];
-  const jobs = jobsQuery.data?.jobs ?? [];
   const row = overview.data?.strategies.find((item) => item.strategy_id === strategyId);
   const live = v2.data?.strategies.find((item) => item.strategy_id === strategyId);
   const status = row ? strategyStatus(row, now) : null;
   const activeJob = jobs.find((job) => ACTIVE_RUN.has(job.status));
+  // The positions, figures and Exit now come from the strategy's own row, whatever book is picked below.
+  const rowMode = live?.mode ?? row?.mode;
+  const rowElsewhere = Boolean(rowMode) && hostedScopeOf(rowMode) !== scope;
+  const rowBook = rowMode ? executionModeLabel(rowMode) : null;
+  const overviewNote = rowElsewhere ? (
+    <p role="status" className="text-sm text-muted-foreground" data-testid="overview-book-note">
+      These positions and figures are for <span className="font-medium">{rowBook}</span>, not the{" "}
+      {executionModeLabel(scope)} book chosen for the history below.
+    </p>
+  ) : null;
 
   if (strategyQuery.isLoading) {
     return (
@@ -324,7 +346,6 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
     );
   }
 
-  const isLive = strategy.default_execution_mode === LIVE_MODE;
   const usesOptions =
     (optionRuns.data?.runs.length ?? 0) > 0 ||
     optionRuns.data?.coverage === "unknown" ||
@@ -337,7 +358,7 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
   );
 
   const history = (
-    <RunHistory strategyId={strategyId} environment={strategy.default_execution_mode === LIVE_MODE ? "live" : "paper"} />
+    <RunHistory strategyId={strategyId} environment={scope} />
   );
   const tabs: UrlTab[] = [
     {
@@ -346,11 +367,13 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
       content:
         live && live.type === "options_trade" && live.holdings.length > 0 ? (
           <div className="flex flex-col gap-6">
+            {overviewNote}
             <OptionsOverview row={live} onEdit={() => setEditing(true)} />
             {history}
           </div>
         ) : row ? (
           <div className="flex flex-col gap-8">
+            {overviewNote}
             <StrategyOverviewTab strategy={row} />
             <Section title="Latest" action={<Link href="?tab=activity" replace scroll={false} className="text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline">All events</Link>}>
               <TimelineFeed events={timeline.events} loading={timeline.isLoading} error={timeline.isError} onRetry={timeline.refetch} limit={3} />
@@ -371,12 +394,12 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
       value: "setup",
       label: "Setup",
       content: <HostedSetupGuide strategy={strategy} versions={versions} jobs={jobs}
-        optionRuns={setupOptionRuns} />,
+        optionRuns={setupOptionRuns} optionRunsScope={scope} history={history} />,
     },
     {
       value: "performance",
       label: "Performance",
-      content: <PerformancePanel strategyId={strategyId} mode={strategy.default_execution_mode} />,
+      content: <PerformancePanel key={scope} strategyId={strategyId} mode={scope} />,
     },
     {
       value: "activity",
@@ -405,7 +428,7 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
               <RunsList strategyId={strategyId} jobs={jobs} />
             )}
           </Section>
-          <Section title="Trades it asked for" action={<CancelPendingWorkControl strategyId={strategyId} />}>
+          <Section title="Trades it asked for" action={<CancelPendingWorkControl strategyId={strategyId} environment={scope} />}>
             <HostedExecutionRequestsPanel strategyId={strategyId} />
           </Section>
         </div>
@@ -432,13 +455,13 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
         <div className="flex flex-col gap-8">
           <Section title="Close everything it holds" note="step by step, with progress">
             <div className="flex flex-wrap items-center gap-3">
-              <FlattenControl strategyId={strategyId} strategyName={strategy.name} live={isLive} />
+              <FlattenControl strategyId={strategyId} strategyName={strategy.name} environment={scope} />
               <OnOff strategy={strategy} />
             </div>
           </Section>
           {usesOptions ? (
             <Section title="Options positions">
-              <HostedOptionsPanel strategyId={strategyId} live={isLive} interventionRunId={interventionRunId} />
+              <HostedOptionsPanel strategyId={strategyId} environment={scope} interventionRunId={interventionRunId} />
             </Section>
           ) : null}
           {versionsQuery.isLoading ? (
@@ -456,7 +479,7 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
       <StrategyDetailHeader
         name={strategy.name}
         description={strategy.description}
-        mode={strategy.default_execution_mode}
+        mode={rowMode ?? strategy.default_execution_mode}
         row={live}
         loading={v2.isLoading}
         failed={!live && !v2.isLoading}
@@ -464,15 +487,23 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
         onExit={() => setExiting(true)}
         onEdit={() => setEditing(true)}
         runControl={runControl}
+        stopControl={activeJob ? <StopRun strategyId={strategyId} job={activeJob} /> : null}
         setup={setup}
         fallbackActions={
           <>
             {runControl}
             <OnOff strategy={strategy} />
-            <FlattenControl strategyId={strategyId} strategyName={strategy.name} live={isLive} />
+            <FlattenControl strategyId={strategyId} strategyName={strategy.name} environment={scope} />
           </>
         }
       />
+      {rowElsewhere ? (
+        <p role="status" className="text-sm" data-testid="row-book-note">
+          The figures above and <span className="font-medium">Exit now</span> are for the{" "}
+          <span className="font-medium">{rowBook}</span> book. The book chosen below, {executionModeLabel(scope)}, only sets
+          the option list, history, performance and Flatten.
+        </p>
+      ) : null}
       {status && (!live || status.kind === "attention" || status.kind === "waiting") ? (
         <p className="flex flex-wrap items-center gap-x-3 gap-y-1">
           <StatusLabel kind={status.kind} label={status.label} />
@@ -484,11 +515,41 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
           ) : null}
         </p>
       ) : null}
+      {targets.mixed || targets.realOrders ? (
+        <div role="alert" className="flex flex-wrap items-center gap-x-3 gap-y-2 text-sm" data-testid="scope-banner">
+          <p>
+            {targets.realOrders ? <span className="font-medium text-live">Real orders may be sent.</span> : null}
+            {targets.mixed ? (
+              <>
+                {" "}Option list, history, performance and Flatten show <span className="font-medium">{executionModeLabel(scope)}</span>
+                {scope === targets.primary ? ", what it is doing now" : ""}. It can also act in{" "}
+                {targets.scopes.filter((item) => item !== scope).map(executionModeLabel).join(" and ")}. The two are never mixed.
+              </>
+            ) : null}
+            {scheduleQuery.isError ? " Its schedule could not be read." : ""}
+          </p>
+          {targets.mixed ? (
+            <span className="flex items-center gap-1" role="group" aria-label="Book for the option list, history, performance and Flatten">
+              <span className="text-muted-foreground">Book:</span>
+              {targets.scopes.map((item) => (
+                <Button key={item} size="sm" variant={item === scope ? "default" : "outline"}
+                  aria-pressed={item === scope} onClick={() => setPicked(item)}>
+                  {executionModeLabel(item)}
+                </Button>
+              ))}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
       {interventionRunId ? (
         <ManualInterventionPanel key={interventionRunId} strategyId={strategyId} optionRunId={interventionRunId} deepLink />
       ) : null}
       <UrlTabs tabs={tabs} label="Strategy" />
-      <ExitNowDialog row={exiting ? (live ?? null) : null} onOpenChange={(open) => !open && setExiting(false)} />
+      <ExitNowDialog
+        row={exiting && live ? live : null}
+        book={rowElsewhere ? (rowBook ?? undefined) : undefined}
+        onOpenChange={(open) => !open && setExiting(false)}
+      />
       <EditExitsSheet row={editing ? (live ?? null) : null} onOpenChange={(open) => !open && setEditing(false)} />
     </div>
   );

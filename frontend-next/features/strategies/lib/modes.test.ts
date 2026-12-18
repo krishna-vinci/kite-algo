@@ -6,6 +6,7 @@ import {
   anyJobStillMoving,
   blockingJob,
   executionModeLabel,
+  hostedTargets,
   isModeSupported,
   liveLaneSummary,
   liveModeSupported,
@@ -191,5 +192,39 @@ describe("hosted execution-mode helpers", () => {
       expect(anyJobStillMoving([job({ status })])).toBe(false);
     }
     expect(anyJobStillMoving([job({ status: "stopped" }), job({ status: "running" })])).toBe(true);
+  });
+});
+
+describe("hostedTargets", () => {
+  const base = { defaultMode: "paper", schedule: null, scheduleUnknown: false, jobs: [] as HostedJobSummary[] };
+
+  it("prefers the run going now, then the schedule, then the default", () => {
+    expect(hostedTargets({ ...base, schedule: { execution_mode: "live" } }).primary).toBe("live");
+    expect(hostedTargets({ ...base, defaultMode: "live", schedule: { execution_mode: "paper" } }).primary).toBe("paper");
+    const running = hostedTargets({ ...base, defaultMode: "live", jobs: [job({ status: "running", execution_mode: "paper" })] });
+    expect(running.primary).toBe("paper");
+    expect(running.scopes).toEqual(["paper", "live"]);
+    expect(running.mixed).toBe(true);
+    // A finished run does not decide the book.
+    expect(hostedTargets({ ...base, jobs: [job({ status: "stopped", execution_mode: "live" })] }).primary).toBe("paper");
+  });
+
+  it("never reads a test-only or unknown mode as live, and flags an unreadable schedule", () => {
+    const none = hostedTargets({ ...base, defaultMode: "dry_run" });
+    expect(none).toMatchObject({ primary: "paper", scopes: ["paper"], realOrders: false, mixed: false });
+    expect(hostedTargets({ ...base, defaultMode: "" }).primary).toBe("paper");
+    const unknown = hostedTargets({ ...base, scheduleUnknown: true });
+    // The warning stays, but no live book is invented to choose.
+    expect(unknown).toMatchObject({ primary: "paper", scopes: ["paper"], realOrders: true, mixed: false });
+  });
+
+  it("does not fall through a test-only or unknown run or schedule to a live default", () => {
+    const dry = hostedTargets({ ...base, defaultMode: "live", schedule: { execution_mode: "dry_run" } });
+    expect(dry).toMatchObject({ primary: "paper", scopes: ["paper", "live"], realOrders: true });
+    const odd = hostedTargets({ ...base, defaultMode: "live", jobs: [job({ status: "running", execution_mode: "mystery" })] });
+    expect(odd.primary).toBe("paper");
+    expect(odd.scopes).toEqual(["paper", "live"]);
+    // A confirmed live run still leads.
+    expect(hostedTargets({ ...base, schedule: { execution_mode: "dry_run" }, jobs: [job({ status: "running", execution_mode: "live" })] }).primary).toBe("live");
   });
 });

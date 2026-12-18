@@ -34,6 +34,7 @@ export function StrategyDetailHeader({
   onExit,
   onEdit,
   runControl,
+  stopControl,
   fallbackActions,
   setup,
 }: Readonly<{
@@ -50,6 +51,8 @@ export function StrategyDetailHeader({
   onEdit: () => void;
   /** Run now, or Stop this run while one is going. Code strategies only. */
   runControl: ReactNode;
+  /** Stop for a run still going on a non-code strategy (an options trade with nothing held yet). */
+  stopControl?: ReactNode;
   fallbackActions: ReactNode;
 }>) {
   const pause = usePauseResume();
@@ -182,7 +185,7 @@ export function StrategyDetailHeader({
               </Link>
             </Button>
           ) : null}
-          {row.type === "code" ? runControl : null}
+          {row.type === "code" ? runControl : stopControl}
           <Button
             variant="outline"
             aria-disabled={row.tab !== "archived" && !actions.archive.enabled ? true : undefined}

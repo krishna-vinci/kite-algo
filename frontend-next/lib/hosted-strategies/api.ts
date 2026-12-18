@@ -67,6 +67,11 @@ import type {
 
 const BASE = "/api/strategies";
 
+/** `?environment=` for the routes that take an explicit book; empty keeps the server's own default. */
+function scoped(environment?: string): string {
+  return environment ? `?${new URLSearchParams({ environment }).toString()}` : "";
+}
+
 export async function fetchHostedOptions(): Promise<HostedStrategyOptions> {
   return apiFetch<HostedStrategyOptions>(`${BASE}/options`);
 }
@@ -226,7 +231,7 @@ export async function fetchExecutionGrants(strategyId: string): Promise<Executio
 export async function issueExecutionGrant(
   strategyId: string,
   payload: { idempotency_key: string; version_id: string; execution_environment: string; expires_at?: string | null;
-    shared_options_funding?: SharedOptionsFunding; setup_loss_stop?: boolean },
+    shared_options_funding?: SharedOptionsFunding; account_funding?: SharedOptionsFunding; setup_loss_stop?: boolean },
 ): Promise<ExecutionGrant> {
   return apiFetch<ExecutionGrant>(
     `${BASE}/${encodeURIComponent(strategyId)}/authorization/grants`,
@@ -387,17 +392,19 @@ export async function fetchHostedPositions(
 // B2.6a: owner-facing option-run operations
 // ---------------------------------------------------------------------------
 
-export async function fetchOptionRuns(strategyId: string): Promise<OptionRunList> {
-  return apiFetch<OptionRunList>(`${BASE}/${encodeURIComponent(strategyId)}/option-runs`);
+/** `environment` names the scope explicitly, so an unrecognised default mode is never read as live by the server. */
+export async function fetchOptionRuns(strategyId: string, environment?: string): Promise<OptionRunList> {
+  return apiFetch<OptionRunList>(`${BASE}/${encodeURIComponent(strategyId)}/option-runs${scoped(environment)}`);
 }
 
 export async function fetchOptionRun(
   strategyId: string,
   optionRunId: string,
   cache?: RequestCache,
+  environment?: string,
 ): Promise<OptionRunDetail> {
   return apiFetch<OptionRunDetail>(
-    `${BASE}/${encodeURIComponent(strategyId)}/option-runs/${encodeURIComponent(optionRunId)}`,
+    `${BASE}/${encodeURIComponent(strategyId)}/option-runs/${encodeURIComponent(optionRunId)}${scoped(environment)}`,
     cache ? { cache } : undefined,
   );
 }
@@ -455,9 +462,9 @@ export async function submitOptionRunRepair(
  * `evidence_digest` the POST must carry. Never rendered as final until the
  * POST response is read.
  */
-export async function fetchPendingWork(strategyId: string): Promise<PendingWorkPreview> {
+export async function fetchPendingWork(strategyId: string, environment?: string): Promise<PendingWorkPreview> {
   return apiFetch<PendingWorkPreview>(
-    `${BASE}/${encodeURIComponent(strategyId)}/owner-actions/pending-work`,
+    `${BASE}/${encodeURIComponent(strategyId)}/owner-actions/pending-work${scoped(environment)}`,
   );
 }
 
@@ -470,9 +477,10 @@ export async function fetchPendingWork(strategyId: string): Promise<PendingWorkP
 export async function cancelPendingWork(
   strategyId: string,
   payload: CancelPendingPayload,
+  environment?: string,
 ): Promise<OwnerActionResult> {
   return apiFetch<OwnerActionResult>(
-    `${BASE}/${encodeURIComponent(strategyId)}/owner-actions/cancel-pending`,
+    `${BASE}/${encodeURIComponent(strategyId)}/owner-actions/cancel-pending${scoped(environment)}`,
     { method: "POST", json: payload },
   );
 }
@@ -555,10 +563,10 @@ export async function submitOptionExit(
  * `FLATTEN_OPERATION_NONE`), read the same way `fetchAdmissionPolicy`/
  * `fetchHostedSchedule` treat "no record yet".
  */
-export async function fetchFlattenStatus(strategyId: string): Promise<FlattenOperationResult | null> {
+export async function fetchFlattenStatus(strategyId: string, environment?: string): Promise<FlattenOperationResult | null> {
   try {
     return await apiFetch<FlattenOperationResult>(
-      `${BASE}/${encodeURIComponent(strategyId)}/owner-actions/flatten`,
+      `${BASE}/${encodeURIComponent(strategyId)}/owner-actions/flatten${scoped(environment)}`,
     );
   } catch (error) {
     if (error instanceof ApiClientError && error.status === 404) return null;
@@ -577,9 +585,10 @@ export async function fetchFlattenStatus(strategyId: string): Promise<FlattenOpe
 export async function submitFlatten(
   strategyId: string,
   payload: FlattenActionPayload,
+  environment?: string,
 ): Promise<FlattenOperationResult> {
   return apiFetch<FlattenOperationResult>(
-    `${BASE}/${encodeURIComponent(strategyId)}/owner-actions/flatten`,
+    `${BASE}/${encodeURIComponent(strategyId)}/owner-actions/flatten${scoped(environment)}`,
     { method: "POST", json: payload },
   );
 }

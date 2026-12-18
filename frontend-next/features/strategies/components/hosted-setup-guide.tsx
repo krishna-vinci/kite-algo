@@ -7,6 +7,7 @@ import { useSyncExternalStore, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { OptionBackupStatus } from "@/features/strategies/components/option-backup-status";
 import { RunNow } from "@/features/strategies/components/run-now-dialog";
+import { useOptionExits } from "@/features/strategies/hooks/use-strategies-v2";
 import { useAuthorization, useHostedJob, useHostedSchedule, type useOptionRuns } from "@/features/strategies/hooks/use-hosted-strategies-queries";
 import { jobStatusLabel, scheduleCadenceLabel } from "@/features/strategies/lib/format";
 import { environmentLabel, executionModeLabel } from "@/features/strategies/lib/modes";
@@ -38,10 +39,14 @@ function Step({ title, action, children }: Readonly<{ title: string; action?: Re
   );
 }
 
-export function HostedSetupGuide({ strategy, versions, jobs, optionRuns }: Readonly<{
+export function HostedSetupGuide({ strategy, versions, jobs, optionRuns, optionRunsScope, history }: Readonly<{
   strategy: HostedStrategy;
   versions: HostedVersion[];
   jobs: HostedJobSummary[];
+  /** The book `optionRuns` was read for. Omitted: the strategy default. */
+  optionRunsScope?: string;
+  /** The existing run history, shown when the page has one for this setup. */
+  history?: ReactNode;
   optionRuns?: Pick<ReturnType<typeof useOptionRuns>, "data" | "dataUpdatedAt" | "isError" | "isPaused" | "isPending" | "isFetching" | "refetch">;
 }>) {
   const id = strategy.strategy_id;
@@ -75,7 +80,13 @@ export function HostedSetupGuide({ strategy, versions, jobs, optionRuns }: Reado
   const configuredTrigger = schedule?.params_snapshot.trigger;
   const trigger = configuredTrigger && typeof configuredTrigger === "object" && "kind" in configuredTrigger &&
     typeof configuredTrigger.kind === "string" ? plainWord(configuredTrigger.kind) : null;
-  const scheduled = Boolean(schedule?.enabled && !schedule.manually_paused && strategy.status === "active");
+  const switchedOff = strategy.status !== "active" || schedule?.enabled === false;
+  const paused = !switchedOff && schedule?.manually_paused === true;
+  const scheduled = Boolean(schedule?.enabled && !paused && !switchedOff);
+  const scheduleState = switchedOff ? "Switched off" : paused ? "Paused" : "On";
+  const live = environment === "live";
+  const exitRun = optionRuns?.data?.runs.find((run) => run.status !== "exited" && run.status !== "settled");
+  const exits = useOptionExits(id, exitRun?.option_run_id ?? null, { poll: false });
   const practiceMatches = version && practiceQuery.data?.version_id === version.version_id;
   const backupAge = optionRuns?.dataUpdatedAt ? Math.max(0, (now.getTime() - optionRuns.dataUpdatedAt) / 1000) : null;
   const backupPaused = !online || optionRuns?.isPaused;
@@ -123,7 +134,10 @@ export function HostedSetupGuide({ strategy, versions, jobs, optionRuns }: Reado
         }>
           {scheduleQuery.isError ? <p>Schedule evidence is unavailable.</p> : scheduleQuery.isPending ? <p>Reading the schedule…</p>
             : schedule ? <>
-              <p>{scheduleCadenceLabel(schedule)} · {environmentLabel(schedule.execution_mode)} · {scheduled ? "On" : "Paused"}</p>
+              <p>{scheduleCadenceLabel(schedule)} · {environmentLabel(schedule.execution_mode)} · {scheduleState}</p>
+              {switchedOff ? <p>Switched off: it will not start until you switch it on.</p>
+                : paused ? <p>Paused: it resumes when you resume the schedule.</p> : null}
+              <p>{live ? "Each run can send real orders to Kite." : "Runs here send no real orders."}</p>
               <p>{schedule.next_occurrence_at && scheduled ? `Next scheduled run ${dayAndTime(schedule.next_occurrence_at, now)}.`
                 : "No upcoming run shown."}</p>
               {schedule.schedule_kind === "market_session" ?
@@ -135,7 +149,8 @@ export function HostedSetupGuide({ strategy, versions, jobs, optionRuns }: Reado
         ) : undefined}>
           {practice ? <p>Latest practice run · {jobStatusLabel(practice.status)}. {practiceMatches
             ? "This run uses the reviewed version." : "Check the recorded version before comparing results."}</p>
-            : <p>No paper run is recorded for this setup.</p>}
+            : <p>{live ? "No practice run is recorded. Real-money runs are in Run history below."
+              : "No paper run is recorded for this setup."}</p>}
           {strategy.default_execution_mode === "paper" && strategy.default_job_kind === "finite" ? (
             <RunNow strategy={strategy} versions={versions} jobs={jobs} paperPractice />
           ) : strategy.default_execution_mode === "paper" ?
@@ -153,6 +168,15 @@ export function HostedSetupGuide({ strategy, versions, jobs, optionRuns }: Reado
                   ? ` until ${dayAndTime(grant.expires_at, now)}` : ""}.
               </p> : <p>Review the allocation, exits and grant for the scheduled version before enabling autonomous trading.</p>}
         </Step>
+        {exitRun ? (
+          <Step title="Approved exit rules">
+            {exits.isError ? <p>Exit rules could not be read.</p> : exits.isPending ? <p>Reading exit rules…</p>
+              : exits.data.rules.length === 0 ? <p>No exit rules are set on the open options run.</p>
+                : <ul className="list-disc pl-4">{exits.data.rules.map((rule) =>
+                  <li key={rule.rule}>{rule.label}{rule.level !== null ? ` · ${rule.level}` : ""}</li>)}</ul>}
+          </Step>
+        ) : null}
+        {history ? <Step title="Runs and history">{history}</Step> : null}
         {optionRuns ? (
           <Step title="Backup protection" action={<>
             <Button variant="outline" size="sm" disabled={backupPaused || optionRuns.isFetching}
@@ -161,7 +185,7 @@ export function HostedSetupGuide({ strategy, versions, jobs, optionRuns }: Reado
               <Button variant="outline" size="sm" asChild><Link href="?tab=advanced">Review option positions</Link></Button>
             ) : null}
           </>}>
-            <p>Default mode · {executionModeLabel(strategy.default_execution_mode)}{backupAge !== null ? ` · Inventory read ${age(backupAge)} ago` : ""}</p>
+            <p>{optionRunsScope ? "Showing" : "Default mode"} · {executionModeLabel(optionRunsScope ?? strategy.default_execution_mode)}{backupAge !== null ? ` · Inventory read ${age(backupAge)} ago` : ""}</p>
             {backupPaused ? <p>Coverage refresh paused. Reconnect to check current coverage.</p>
               : optionRuns.isPending ? <p>Reading backup inventory…</p>
               : optionRuns.isError ? <p>Backup inventory could not be fully checked.</p>

@@ -58,6 +58,11 @@ vi.mock("@/lib/hosted-strategies/api", () => ({
   fetchPendingWork: vi.fn(),
 }));
 
+vi.mock("@/lib/owner/strategies-v2", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/owner/strategies-v2")>()),
+  fetchStrategiesOverviewV2: vi.fn().mockRejectedValue(new Error("overview unavailable")),
+}));
+
 vi.mock("@/lib/owner/api", () => ({
   fetchPortfolio: vi.fn().mockRejectedValue(new Error("not needed")),
   fetchStrategiesOverview: vi.fn().mockResolvedValue({ strategies: [], recent_runs: [] }),
@@ -76,9 +81,11 @@ import {
   fetchHostedVersions,
   fetchManualIntervention,
   fetchOptionRuns,
+  fetchFlattenStatus,
   respondToManualIntervention,
   runHostedStrategy,
 } from "@/lib/hosted-strategies/api";
+import { fetchStrategiesOverviewV2 } from "@/lib/owner/strategies-v2";
 import { toast } from "sonner";
 
 function renderPage(
@@ -323,7 +330,7 @@ describe("HostedStrategyDetailPage run-now gating", () => {
   it("labels scoped inventory and withholds the empty result while stale or offline", async () => {
     prime({});
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const key = hostedKeys.optionRuns("s-1");
+    const key = hostedKeys.optionRuns("s-1", "paper");
     const oldInventory = { strategy_id: "s-1", coverage: "complete", coverage_reason: "", runs: [{
       option_run_id: "closed-run", status: "exited", structure_generation: 1, structure_digest: "",
       underlying: "NIFTY", expiry: "2026-12-24", product: "NRML", protective_exit_unresolved: false,
@@ -337,7 +344,7 @@ describe("HostedStrategyDetailPage run-now gating", () => {
     searchMock.value = "tab=setup";
     try {
       renderPage(<HostedStrategyDetailPage strategyId="s-1" />, client);
-      expect(await screen.findByText(/Default mode · Practice · Inventory read 2 min ago/)).toBeInTheDocument();
+      expect(await screen.findByText(/Showing · Practice · Inventory read 2 min ago/)).toBeInTheDocument();
       expect(screen.getByText(/Backup inventory is out of date/)).toBeInTheDocument();
       expect(screen.queryByText(empty)).not.toBeInTheDocument();
 
@@ -369,6 +376,163 @@ describe("HostedStrategyDetailPage run-now gating", () => {
       ),
     );
     expect(screen.getByRole("button", { name: /run now/i })).toBeDisabled();
+  });
+});
+
+describe("HostedStrategyDetailPage real-order targets and Setup", () => {
+  const schedule = (partial: Partial<HostedSchedule>) => ({
+    version_id: "v-1", params_snapshot: {}, schedule_kind: "interval", execution_mode: "paper", enabled: true,
+    manually_paused: false, timezone: "Asia/Kolkata", next_occurrence_at: null, ...partial,
+  }) as unknown as HostedSchedule;
+
+  beforeEach(() => {
+    vi.mocked(fetchHostedStrategy).mockReset();
+    vi.mocked(fetchHostedSchedule).mockReset();
+    vi.mocked(fetchOptionRuns).mockClear();
+  });
+
+  it("warns about real orders when a practice default has a live schedule, and reads the live book first", async () => {
+    prime({});
+    vi.mocked(fetchHostedSchedule).mockResolvedValue(schedule({ execution_mode: "live" }));
+    renderPage();
+    expect(await screen.findByText("Real orders may be sent.")).toBeInTheDocument();
+    await waitFor(() => expect(fetchOptionRuns).toHaveBeenCalledWith("s-1", "live"));
+    expect(fetchOptionRuns).not.toHaveBeenCalledWith("s-1", "paper");
+    expect(screen.getByTestId("scope-banner")).toHaveTextContent(/Option list, history, performance and Flatten show Real money, what it is doing now\./);
+
+    // The practice book stays one labelled click away, and is read on its own.
+    await userEvent.setup().click(screen.getByRole("button", { name: "Practice" }));
+    await waitFor(() => expect(fetchOptionRuns).toHaveBeenCalledWith("s-1", "paper"));
+    expect(screen.getByTestId("scope-banner")).toHaveTextContent(/show Practice\./);
+  });
+
+  it("follows the run going now over a live default, and never reads a test-only default as live", async () => {
+    prime({ strategy: { default_execution_mode: "live", default_account_scope: "kite:live" },
+      options: { execution_modes: ["paper", "live"] }, jobs: [job({ execution_mode: "paper" })] });
+    vi.mocked(fetchHostedSchedule).mockResolvedValue(null);
+    const first = renderPage();
+    await waitFor(() => expect(fetchOptionRuns).toHaveBeenCalledWith("s-1", "paper"));
+    expect(screen.getByTestId("scope-banner")).toHaveTextContent(/It can also act in Real money/);
+    await userEvent.setup().click(screen.getByRole("button", { name: "Real money" }));
+    await waitFor(() => expect(fetchOptionRuns).toHaveBeenCalledWith("s-1", "live"));
+    first.unmount();
+
+    vi.mocked(fetchOptionRuns).mockClear();
+    prime({ strategy: { default_execution_mode: "dry_run" } });
+    renderPage();
+    await waitFor(() => expect(fetchOptionRuns).toHaveBeenCalledWith("s-1", "paper"));
+    expect(fetchOptionRuns).not.toHaveBeenCalledWith("s-1", "live");
+  });
+
+  it("sells from the book on screen, with the real-money warning only for the live book", async () => {
+    prime({ jobs: [job({ execution_mode: "live" })] });
+    vi.mocked(fetchHostedSchedule).mockResolvedValue(null);
+    vi.mocked(fetchFlattenStatus).mockClear();
+    searchMock.value = "tab=advanced";
+    try {
+      renderPage();
+      const user = userEvent.setup();
+      await user.click((await screen.findAllByTestId("option-control-flatten"))[0]);
+      expect(await screen.findByText(/sends real orders to Kite/)).toBeInTheDocument();
+      await waitFor(() => expect(fetchFlattenStatus).toHaveBeenCalledWith("s-1", "live"));
+    } finally {
+      searchMock.value = "";
+    }
+  });
+
+  it("scopes the option list to the live book while an intervention run keeps its own id", async () => {
+    prime({});
+    vi.mocked(fetchHostedSchedule).mockResolvedValue(schedule({ execution_mode: "live" }));
+    vi.mocked(fetchManualIntervention).mockResolvedValue({ enabled: false } as never);
+    searchMock.value = "intervention=option-9";
+    try {
+      renderPage();
+      await waitFor(() => expect(fetchManualIntervention).toHaveBeenCalledWith("s-1", "option-9", expect.any(AbortSignal)));
+      await waitFor(() => expect(fetchOptionRuns).toHaveBeenCalledWith("s-1", "live"));
+    } finally {
+      searchMock.value = "";
+    }
+  });
+
+  it("keeps Stop available for an options trade that holds nothing yet", async () => {
+    prime({ jobs: [job({ status: "running" })] });
+    vi.mocked(fetchHostedSchedule).mockResolvedValue(null);
+    vi.mocked(fetchStrategiesOverviewV2).mockResolvedValue({ strategies: [{
+      strategy_id: "s-1", name: "NIFTY trend", type: "options_trade", template_key: null, mode: "paper", tab: "active",
+      state: "running", state_text: "", needs_action: null, holds_text: "", holdings: [],
+      pnl: { today: null, total: null, realized: null, unrealized: null, as_of: null }, nearest_exit: null,
+      next_run_text: null, outcome_text: null, last_event_text: null, raw_error: null, pending_approval: null,
+      schedule_enabled: true, archived_at: null, option_run_id: null, has_active_job: true,
+    }] });
+    try {
+      renderPage();
+      expect(await screen.findByRole("button", { name: /stop this run/i })).toBeEnabled();
+      expect(screen.queryByRole("button", { name: /exit now/i })).not.toBeInTheDocument();
+    } finally {
+      vi.mocked(fetchStrategiesOverviewV2).mockRejectedValue(new Error("overview unavailable"));
+    }
+  });
+
+  it("labels the figures and Exit now with their own book, never the one picked for the lists", async () => {
+    prime({});
+    vi.mocked(fetchHostedSchedule).mockResolvedValue(schedule({ execution_mode: "live" }));
+    vi.mocked(fetchStrategiesOverviewV2).mockResolvedValue({ strategies: [{
+      strategy_id: "s-1", name: "NIFTY trend", type: "options_trade", template_key: null, mode: "paper", tab: "active",
+      state: "holding", state_text: "", needs_action: null, holds_text: "1 NIFTY", holdings: [{
+        symbol: "NIFTY", exchange: "NFO", product: "NRML", quantity: 1, average_price: 1, live_price: 1, pnl: 0, run_id: "r-1",
+      }],
+      pnl: { today: null, total: null, realized: null, unrealized: null, as_of: null }, nearest_exit: null,
+      next_run_text: null, outcome_text: null, last_event_text: null, raw_error: null, pending_approval: null,
+      schedule_enabled: true, archived_at: null, option_run_id: null, has_active_job: false,
+    }] });
+    try {
+      renderPage();
+      // The lists follow the live schedule; the row and its Exit now are Practice, and the page says so.
+      expect(await screen.findByTestId("row-book-note")).toHaveTextContent(
+        /Exit now are for the Practice book.*Real money, only sets the option list, history, performance and Flatten/,
+      );
+      await waitFor(() => expect(fetchOptionRuns).toHaveBeenCalledWith("s-1", "live"));
+      expect(screen.getByTestId("overview-book-note")).toHaveTextContent(/for Practice, not the Real money book/);
+      expect(screen.getByRole("button", { name: "Exit now" })).toBeEnabled();
+      // Confirmation names the actual book and sends nothing by itself.
+      await userEvent.setup().click(screen.getByRole("button", { name: "Exit now" }));
+      expect(await screen.findByText(/Exit NIFTY trend \(Practice\) now\?/)).toBeInTheDocument();
+    } finally {
+      vi.mocked(fetchStrategiesOverviewV2).mockRejectedValue(new Error("overview unavailable"));
+    }
+  });
+
+  it("treats an unreadable schedule as possibly live, and a practice setup with a practice schedule as not", async () => {
+    prime({});
+    vi.mocked(fetchHostedSchedule).mockRejectedValue(new Error("schedule unavailable"));
+    const first = renderPage();
+    expect(await screen.findByText("Real orders may be sent.")).toBeInTheDocument();
+    // The warning does not invent a live book to pick.
+    expect(screen.queryByRole("button", { name: "Real money" })).not.toBeInTheDocument();
+    first.unmount();
+
+    vi.mocked(fetchHostedSchedule).mockResolvedValue(schedule({}));
+    renderPage();
+    await screen.findByRole("button", { name: /run now/i });
+    expect(screen.queryByText("Real orders may be sent.")).not.toBeInTheDocument();
+  });
+
+  it("tells a switched-off setup from a paused one, and says live runs can send real orders", async () => {
+    prime({ strategy: { status: "disabled", default_execution_mode: "live", default_account_scope: "kite:live" } });
+    vi.mocked(fetchHostedSchedule).mockResolvedValue(schedule({ execution_mode: "live", manually_paused: true }));
+    searchMock.value = "tab=setup";
+    try {
+      const first = renderPage();
+      expect(await screen.findByText(/Switched off: it will not start/)).toBeInTheDocument();
+      expect(screen.getByText("Each run can send real orders to Kite.")).toBeInTheDocument();
+      first.unmount();
+
+      vi.mocked(fetchHostedStrategy).mockResolvedValue(strategy({ status: "active" }));
+      renderPage();
+      expect(await screen.findByText(/Paused: it resumes/)).toBeInTheDocument();
+    } finally {
+      searchMock.value = "";
+    }
   });
 });
 

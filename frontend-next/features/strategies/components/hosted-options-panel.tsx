@@ -75,6 +75,7 @@ import {
   optionRunStatusTone,
 } from "@/features/strategies/lib/format";
 import { refusalCode, withRefusalCopy } from "@/features/strategies/lib/request-text";
+import { LIVE_MODE, type HostedScope } from "@/features/strategies/lib/modes";
 import { plainWord } from "@/lib/format";
 import type {
   DeadSubmissionDisposition,
@@ -187,8 +188,9 @@ function OptionLegsTable({ legs }: Readonly<{ legs: OptionRunLeg[] }>) {
 function OptionRunDetailSection({
   strategyId,
   optionRunId,
-}: Readonly<{ strategyId: string; optionRunId: string }>) {
-  const detailQuery = useOptionRun(strategyId, optionRunId);
+  environment,
+}: Readonly<{ strategyId: string; optionRunId: string; environment: HostedScope }>) {
+  const detailQuery = useOptionRun(strategyId, optionRunId, environment);
 
   if (detailQuery.isLoading) {
     return <Skeleton className="h-24 w-full rounded-md" />;
@@ -816,7 +818,8 @@ function OptionRunCard({
   strategyId,
   run,
   showIntervention,
-}: Readonly<{ strategyId: string; run: OptionRun; showIntervention: boolean }>) {
+  environment,
+}: Readonly<{ strategyId: string; run: OptionRun; showIntervention: boolean; environment: HostedScope }>) {
   const [open, setOpen] = useState(false);
 
   return (
@@ -873,9 +876,10 @@ function OptionRunCard({
         <OptionLegsTable legs={run.legs} />
         {open ? (
           <div id={`option-run-detail-${run.option_run_id}`} className="flex flex-col gap-4 border-t pt-4">
-            <OptionRunDetailSection strategyId={strategyId} optionRunId={run.option_run_id} />
+            <OptionRunDetailSection strategyId={strategyId} optionRunId={run.option_run_id} environment={environment} />
             {showIntervention ? (
-              <ManualInterventionPanel strategyId={strategyId} optionRunId={run.option_run_id} run={run} />
+              <ManualInterventionPanel strategyId={strategyId} optionRunId={run.option_run_id} run={run}
+                environment={environment} />
             ) : null}
             <OptionRunExitPanel strategyId={strategyId} optionRunId={run.option_run_id} />
             {run.repairable ? (
@@ -984,10 +988,15 @@ function PendingWorkPreviewTable({ items }: Readonly<{ items: PendingWorkItem[] 
   );
 }
 
-export function CancelPendingWorkControl({ strategyId }: Readonly<{ strategyId: string }>) {
+export function CancelPendingWorkControl({ environment, ...rest }: Readonly<{ strategyId: string; environment: HostedScope }>) {
+  // A new book is a new control: the open dialog, its preview and any error never carry over.
+  return <CancelPendingWorkDialog key={environment} environment={environment} {...rest} />;
+}
+
+function CancelPendingWorkDialog({ strategyId, environment }: Readonly<{ strategyId: string; environment: HostedScope }>) {
   const [open, setOpen] = useState(false);
-  const previewQuery = usePendingWork(strategyId, open);
-  const mutation = useCancelPendingWork(strategyId);
+  const previewQuery = usePendingWork(strategyId, open, environment);
+  const mutation = useCancelPendingWork(strategyId, environment);
   const [actionError, setActionError] = useState<string | null>(null);
   const [promptRefresh, setPromptRefresh] = useState(false);
 
@@ -1036,7 +1045,7 @@ export function CancelPendingWorkControl({ strategyId }: Readonly<{ strategyId: 
           <DialogHeader>
             <DialogTitle>Cancel waiting orders</DialogTitle>
             <DialogDescription>
-              Cancels only the buy orders this strategy has waiting. Protective orders and orders that close a position are never cancelled here.
+              Cancels only the buy orders this strategy has waiting in its {environment === LIVE_MODE ? "real-money" : "practice"} book. Protective orders and orders that close a position are never cancelled here.
             </DialogDescription>
           </DialogHeader>
           {previewQuery.isLoading ? (
@@ -1242,11 +1251,22 @@ function FlattenDoneConditionsList({
  * needs the owner to type the strategy's own name; resuming an already
  * confirmed, blocked operation does not re-prompt for it.
  */
-export function FlattenControl({
+export function FlattenControl({ environment, ...rest }: Readonly<{
+  strategyId: string;
+  strategyName: string;
+  /** The exact book this sells from. It is sent with both the status read and the sell. */
+  environment: HostedScope;
+}>) {
+  // A new book is a new control: a typed name, a progress list or an open dialog never retargets.
+  return <FlattenDialog key={environment} environment={environment} {...rest} />;
+}
+
+function FlattenDialog({
   strategyId,
   strategyName,
-  live = false,
-}: Readonly<{ strategyId: string; strategyName: string; live?: boolean }>) {
+  environment,
+}: Readonly<{ strategyId: string; strategyName: string; environment: HostedScope }>) {
+  const live = environment === LIVE_MODE;
   const [open, setOpen] = useState(false);
   const [confirmText, setConfirmText] = useState("");
   const [actionError, setActionError] = useState<string | null>(null);
@@ -1254,8 +1274,8 @@ export function FlattenControl({
   const [protectiveStages, setProtectiveStages] = useState<unknown[]>([]);
   const [result, setResult] = useState<FlattenOperationResult | null>(null);
 
-  const statusQuery = useFlattenStatus(strategyId, open);
-  const mutation = useSubmitFlatten(strategyId);
+  const statusQuery = useFlattenStatus(strategyId, open, environment);
+  const mutation = useSubmitFlatten(strategyId, environment);
 
   useEffect(() => {
     if (statusQuery.data) setResult(statusQuery.data);
@@ -1320,8 +1340,10 @@ export function FlattenControl({
             <DialogTitle>Sell everything this strategy holds?</DialogTitle>
             <DialogDescription>
               {live ? (
-                <span className="font-medium text-live">This sends real orders to Kite. </span>
-              ) : null}
+                <span className="font-medium text-live">This sends real orders to Kite from your real-money account. </span>
+              ) : (
+                <span className="font-medium">Practice only: this changes the practice book and sends no real orders. </span>
+              )}
               It sells or buys back only what this strategy holds. Your own shares and your other
               strategies are not touched.
             </DialogDescription>
@@ -1461,17 +1483,23 @@ export function FlattenControl({
 // Top-level panel
 // ---------------------------------------------------------------------------
 
-export function HostedOptionsPanel({ strategyId, live = false, interventionRunId }: Readonly<{
+export function HostedOptionsPanel({ strategyId, environment, interventionRunId }: Readonly<{
   strategyId: string;
-  live?: boolean;
+  /** The book these positions, details and actions are read for. Real orders only in the live book. */
+  environment: HostedScope;
+  /** A run the page already shows its own intervention panel for. */
   interventionRunId?: string;
 }>) {
-  const runsQuery = useOptionRuns(strategyId);
+  const live = environment === LIVE_MODE;
+  const runsQuery = useOptionRuns(strategyId, environment);
   const runs = runsQuery.data?.runs ?? [];
   const coverage = runsQuery.data?.coverage;
 
   return (
-    <div className="flex flex-col gap-6">
+    <div className="flex flex-col gap-6" key={environment}>
+      <p className="text-xs text-muted-foreground" data-testid="option-runs-scope">
+        Showing <span className={live ? "font-medium text-live" : "font-medium"}>{live ? "real-money" : "practice"}</span> positions.
+      </p>
       {runsQuery.isLoading ? (
         <Skeleton className="h-24 w-full rounded-md" />
       ) : runsQuery.isError ? (
@@ -1490,7 +1518,7 @@ export function HostedOptionsPanel({ strategyId, live = false, interventionRunId
           {runs.length > 0 ? (
             <div className="flex flex-col gap-4">
               {runs.map((run) => (
-                <OptionRunCard key={run.option_run_id} strategyId={strategyId} run={run}
+                <OptionRunCard key={run.option_run_id} strategyId={strategyId} run={run} environment={environment}
                   showIntervention={live && run.option_run_id !== interventionRunId} />
               ))}
             </div>
