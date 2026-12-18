@@ -1,28 +1,29 @@
 """Thin Python SDK for external Kite Algo strategy workers.
 
-Only the HTTP client stack imports eagerly.  Everything that needs optional
-numerical dependencies (``pandas``/``numpy``/``numba`` via ``indicators`` and
-``marketdata``) resolves lazily through module ``__getattr__``, so embedding
-processes such as the MCP adapter stay light until they actually touch the
-heavy surfaces.
+The HTTP clients and the optional numerical stack resolve lazily through
+module ``__getattr__``.
 """
 
 from importlib import import_module
 from importlib.metadata import PackageNotFoundError, version as _package_version
 from pathlib import Path
 import re
+from typing import TYPE_CHECKING
 
-from .async_client import AsyncKiteAlgoWorkerClient
-from .client import AlgoWorkerConfig, KiteAlgoWorkerClient, KiteAlgoWorkerError
 from .exceptions import (
     AuthError,
     BrokerValidationError,
     CalendarRangeUncoveredError,
+    KiteAlgoWorkerError,
     PermissionDeniedError,
     StreamDisconnectedError,
     UnsupportedSchemaVersionError,
     WorkerDataUnavailableError,
 )
+
+if TYPE_CHECKING:
+    from .async_client import AsyncKiteAlgoWorkerClient
+    from .client import AlgoWorkerConfig, KiteAlgoWorkerClient
 
 _LAZY_EXPORTS: dict[str, str] = {}
 
@@ -32,6 +33,8 @@ def _lazy(module: str, *names: str) -> None:
         _LAZY_EXPORTS[name] = module
 
 
+_lazy("async_client", "AsyncKiteAlgoWorkerClient")
+_lazy("client", "AlgoWorkerConfig", "KiteAlgoWorkerClient")
 _lazy("fundamentals", "FundamentalFeatureRow", "FundamentalFeatures", "FundamentalsEnvelope", "FundamentalsStatus", "FundamentalsStatements", "FundamentalsSymbolStatus", "FundamentalsSyncRun")
 _lazy("helpers", "amo_limit_order", "amo_market_order", "ensure_run", "live_equity_market_order", "preview_then_place_order", "wait_for_fresh_candle", "wait_for_history", "wait_for_quotes", "wait_for_terminal_order_state", "warmup_history")
 _lazy("investment", "WorkerAccountPortfolioSnapshot", "WorkerCalendarSession", "WorkerIndexConstituentStatus", "WorkerIndexConstituentsSnapshot", "WorkerIndexMember", "WorkerMarketCalendarSnapshot", "WorkerMarketCalendarStatus", "WorkerPortfolioHolding", "WorkerPortfolioPosition", "WorkerSourceEnvelope")

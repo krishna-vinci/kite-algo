@@ -8,7 +8,7 @@ def _submit(ctx, target_kind, payload):
     return ctx.propose_and_execute(
         {"evaluation_id": evaluation_id, "evaluation_kind": occurrence.get("evaluation_kind", "run_now"),
          "strategy_id": identity["strategy_id"], "strategy_run_id": ctx.run_id,
-         "account_scope": identity["account_scope"], "target_kind": target_kind, "payload": payload},
+         "account_scope": identity["account_id"], "target_kind": target_kind, "payload": payload},
         idempotency_key=evaluation_id,
     )
 
@@ -23,7 +23,8 @@ def _quote(ctx, coordinate):
 
 
 def _log(ctx, note):
-    ctx.log_decision(note=note, evaluation_id=ctx.occurrence["evaluation_id"])
+    ctx.log_decision(decision_type="note", action="skip", summary=note,
+                     metadata={"evaluation_id": ctx.occurrence["evaluation_id"]})
 
 
 def _single(ctx, quote, quantity):

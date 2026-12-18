@@ -1,7 +1,9 @@
 import pytest
 
 from examples.hosted_platform.autonomy.demo import RECIPES, SOURCE, at, fixture
-from kite_algo_worker.practice import CoverageError, Recorder, read_recording, run_practice, run_replay
+from kite_algo_worker.managed_run import ManagedRun
+from kite_algo_worker.practice import CoverageError, Recorder, _Simulation, read_recording, run_practice, run_replay
+from kite_algo_worker.run_config import RunConfig
 
 
 @pytest.mark.parametrize("recipe", RECIPES)
@@ -34,6 +36,29 @@ def test_recipe_replays_identical_source_decisions_and_fills(recipe, tmp_path):
         assert first["fee"] == "0.020802"
         assert first["slippage"] == "1.010400"
         assert practice["journal"][1]["event"] == "strategy_reloaded"
+
+
+def test_recipe_uses_hosted_binding_and_decision_log_fields(monkeypatch):
+    run = ManagedRun(
+        client=None,
+        config=RunConfig(template_id="demo", account_scope="offline:practice"),
+        run={"strategy_run_id": "offline-practice", "strategy_attribution": {
+            "strategy_id": "offline-practice", "account_id": "offline:practice",
+        }},
+    )
+    monkeypatch.setattr(_Simulation, "attribution", lambda self: run.attribution())
+    header, frames = fixture("opening_range")
+
+    report = run_practice(SOURCE, header, frames)
+
+    assert report["coverage"] == "complete"
+    entry = next(row for row in report["evaluations"] if row["evaluation_id"] == "entry")
+    assert entry["proposal"]["account_scope"] == "offline:practice"
+    pending = next(row for row in report["evaluations"] if row["evaluation_id"] == "pending")
+    assert pending["notes"] == [{
+        "decision_type": "note", "action": "skip", "summary": "still waiting for the owned request to settle",
+        "metadata": {"evaluation_id": "pending"},
+    }]
 
 
 def test_recording_overflow_and_checksum_mismatch_are_fail_closed(tmp_path):

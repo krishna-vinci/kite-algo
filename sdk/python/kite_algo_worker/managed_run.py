@@ -175,6 +175,8 @@ class ManagedRun:
         )
 
     def log_decision_event(self, **payload: Any) -> JsonDict:
+        if self.session_nonce is not None:
+            payload.setdefault("session_nonce", self.session_nonce)
         return self.client.log_decision_event(self.run_id, **payload)
 
     def list_timeline(self, **params: Any) -> JsonDict:
@@ -257,13 +259,24 @@ class ManagedRun:
 
         Both identities stay durable and separate - the proposal is still one
         evaluation's envelope and the request is still its own idempotent row.
+        A retry must return a frozen plan for the same kind of target.
         """
         submitted = self.submit_proposal(payload)
+        if submitted.get("status") == "refused":
+            refusal = submitted.get("refusal") or {
+                "rejection_reason": "PROPOSAL_REFUSED",
+                "message": "The platform refused the proposal without returning a reason.",
+            }
+            return {"refusal": refusal, "execution_request": None}
         plan = dict(submitted.get("plan") or {})
         plan_id = str(plan.get("plan_id") or "")
         if not plan_id:
-            if submitted.get("status") == "refused":
-                return {"refusal": submitted.get("refusal"), "execution_request": None}
             raise ValueError("the proposal produced no frozen plan to request")
+        target_kind = str(payload.get("target_kind") or "").strip()
+        plan_kind = str(plan.get("plan_kind") or "").strip()
+        if target_kind and plan_kind and target_kind != plan_kind:
+            raise ValueError(f"the frozen plan kind {plan_kind!r} does not match the proposed target {target_kind!r}")
+        if submitted.get("idempotent") is True and not (target_kind and plan_kind):
+            raise ValueError("the target and frozen plan kinds are required to verify a proposal retry")
         request = self.request_execution(plan_id, idempotency_key=idempotency_key)
         return {"proposal": submitted, "execution_request": request}

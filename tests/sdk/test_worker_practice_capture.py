@@ -11,6 +11,19 @@ from kite_algo_worker.practice import CoverageError, _proposal_digest, read_reco
 from kite_algo_worker.practice_capture import TAPE_NAME, run_recorded_practice
 
 
+def test_paper_capture_reports_received_noops_without_private_state(capsys):
+    from examples.hosted_platform.autonomy import paper_session_capture
+
+    receipts = [{"status": "skipped"}] + [{"status": "noop"}] * 1000
+    ctx = SimpleNamespace(
+        execution_mode="paper",
+        params={"exchange": "NSE", "symbol": "NSE:NIFTY 50"},
+        cadence=lambda trigger: SimpleNamespace(stream=lambda callback, mode: iter(receipts)),
+    )
+    paper_session_capture.main(ctx)
+    assert capsys.readouterr().out == "Observed ticks: 1000\n"
+
+
 SOURCE = '''
 def main(ctx):
     assert ctx.owned_work()["coverage"] == "known"

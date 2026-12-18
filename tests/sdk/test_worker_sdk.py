@@ -1416,6 +1416,24 @@ def test_sdk_log_decision_event_posts_normalized_payload(captured_requests):
     }
 
 
+@pytest.mark.parametrize("nonce", ["nonce-1", None])
+def test_managed_run_log_decision_event_uses_bound_session(captured_requests, nonce):
+    run = ManagedRun(
+        client=client(),
+        config=RunConfig(template_id="demo", account_scope="kite:paper-a"),
+        run={"strategy_run_id": "run-1"},
+        session_nonce=nonce,
+    )
+    decision = {"decision_type": "note", "action": "skip", "summary": "No signal"}
+
+    run.log_decision_event(**decision)
+
+    request = captured_requests[0]
+    assert request["url"].endswith("/worker/runs/run-1/decision-events")
+    assert request["kwargs"]["json"] == decision
+    assert (request["kwargs"].get("headers") or {}).get("X-Worker-Session-Nonce") == nonce
+
+
 def test_sdk_timeline_helpers_use_expected_routes(captured_requests):
     client().list_timeline("run-1", after_cursor=10, event_kind="decision")
     client().stream_timeline("run-1", after_cursor=11)

@@ -541,6 +541,7 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 
 ### 4.5 SDK available to strategy code (`sdk/python/kite_algo_worker`)
 
+- **Imports and logs.** The package root defers client imports until they are requested. Hosted startup still loads the sync transport when attaching to a run. `ManagedRun.log_decision_event` forwards the attached session nonce. Pass `decision_type`, `action` and `summary` to `ctx.log_decision`. Strategy attribution returns `account_id` (`__init__.py`, `managed_run.py`, `examples/hosted_platform/autonomy/recipes.py`).
 - **Entry point.** `main(ctx)` receives a `ChildContext` with params, client, run, scratch, `execution_mode`,
   `progress`, `request_execution` and `owned_work` (`hosted.py:36-58,134-144`).
 - **Data** (`market:read`/`market:stream`, from the `data` capability):
@@ -554,7 +555,9 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   delta and spread resolvers, `get_pcr`, `get_max_pain` and `ensure_session` (`options/client.py:31-172`).
 - **Trading** (from the `trade` capability): `submit_proposal`, `request_execution`, `execution_requests`,
   `owned_work` and `submit_and_request_execution` (`managed_run.py:197-262`). A proposal refusal returns its
-  reason with `execution_request: None`. Transport errors still raise. Funds and positions reads come with it.
+  reason with `execution_request: None`, using a generic refusal when a retry lacks detail. The combined
+  method checks the frozen plan kind against the target kind and requires both on idempotent retries.
+  Transport errors still raise. Funds and positions reads come with it.
   - **Raw orders and option mutations are refused** for hosted children (`HOSTED_RAW_MUTATION_FORBIDDEN`,
     `backend/api/services/hosted_attempt.py:356-385`).
 - **Notify:** `ctx.run.notify(...)` (`managed_run.py:89-112`).

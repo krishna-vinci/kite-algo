@@ -13,6 +13,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 from tests.support.test_support import install_dependency_stubs
 
 install_dependency_stubs(stub_kite_orders=False)
@@ -203,3 +205,64 @@ def test_managed_run_returns_a_proposal_refusal_without_requesting_execution():
         "refusal": refusal, "execution_request": None,
     }
     assert len(transport.calls) == 1
+
+
+def _proposal_run(response):
+    from kite_algo_worker.managed_run import ManagedRun
+    from kite_algo_worker.run_config import RunConfig
+
+    transport = SyncTransport(Response(response))
+    client = KiteAlgoWorkerClient(_config())
+    client.session = transport
+    return ManagedRun(
+        client=client,
+        config=RunConfig(template_id="hosted:stg-A", account_scope="kite:paper"),
+        run={"strategy_run_id": PAYLOAD["strategy_run_id"]},
+        session_nonce="wsn_hosted_2",
+    ), transport
+
+
+def test_managed_run_reports_a_repeat_refusal_when_server_omits_the_reason():
+    run, transport = _proposal_run({**REFUSED, "idempotent": True})
+    result = run.submit_and_request_execution(PAYLOAD, idempotency_key="evaluation-1")
+    assert result["refusal"]["rejection_reason"] == "PROPOSAL_REFUSED"
+    assert result["execution_request"] is None
+    assert len(transport.calls) == 1
+
+
+@pytest.mark.parametrize(("returned_kind", "message"), [
+    ("option_structure", "does not match the proposed target"),
+    (None, "required to verify a proposal retry"),
+])
+def test_managed_run_does_not_request_a_replayed_plan_with_unverified_kind(returned_kind, message):
+    run, transport = _proposal_run({
+        **VALIDATED, "idempotent": True, "plan": {**VALIDATED["plan"], "plan_kind": returned_kind},
+    })
+    with pytest.raises(ValueError, match=message):
+        run.submit_and_request_execution(PAYLOAD, idempotency_key="evaluation-1")
+    assert len(transport.calls) == 1
+
+
+@pytest.mark.parametrize(("kind", "idempotent"), [
+    ("single_instrument", True),
+    ("intent_bundle", True),
+    ("target_weights", True),
+    ("target_futures", True),
+    ("option_structure", True),
+    (None, False),
+])
+def test_managed_run_requests_matching_plans_and_supports_older_first_responses(kind, idempotent):
+    plan = {**VALIDATED["plan"]}
+    payload = {**PAYLOAD}
+    if kind is None:
+        plan.pop("plan_kind")
+    else:
+        plan["plan_kind"] = kind
+        payload["target_kind"] = kind
+    run, transport = _proposal_run({**VALIDATED, "plan": plan, "idempotent": idempotent})
+    run.submit_and_request_execution(payload, idempotency_key="evaluation-1")
+    assert len(transport.calls) == 2
+    method, url, kwargs = transport.calls[1]
+    assert method == "POST"
+    assert url.endswith("/worker/executions")
+    assert kwargs["json"]["plan_id"] == "plan-1"

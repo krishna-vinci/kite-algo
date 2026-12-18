@@ -1190,3 +1190,27 @@ PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postg
 | Loaded evaluator | 0.078 / 0.155 / 0.193 / 9.134 | 0.072 / 0.143 / 0.183 / 0.930 |
 
 Raw metrics SHA-256 digests are `7d92c70fded56838e5f2f3890c9eb52c41cedad00be8c6010099448762e3eab9` (soak) and `779d10ec31c792ad36bbb5091e330afbf8ae13031287791ff71093f85613fd51` (peak). Both runs retain the original release thresholds. No release sign-off.
+
+## Stage 6k · SDK imports and request checks
+
+The Python 3.14 cold import probe used seven new processes per case on the same host. Median elapsed time and peak RSS fell from 260.2 ms / 35,004 KiB to 40.8 ms / 17,636 KiB for the package and from 247.7 ms / 35,516 KiB to 50.0 ms / 20,084 KiB for the hosted module. Constructing a sync client including import went from 239.5 ms / 35,176 KiB to 223.8 ms / 32,468 KiB. This measures local startup. It excludes attach, networking and trading latency.
+
+- `sdk/python/kite_algo_worker/__init__.py` defers the HTTP clients using the existing lazy exports.
+- `sdk/python/kite_algo_worker/managed_run.py` forwards the nonce on logging, reports reasonless refusals and checks a proposal against its frozen plan before requesting execution. Old first responses without a kind remain supported.
+- `examples/hosted_platform/autonomy/recipes.py` uses the actual account and decision-log fields.
+- `examples/hosted_platform/autonomy/paper_session_capture.py` counts observed no-op receipts in this process. The durable state stays in the ledger.
+- `tests/sdk/test_lazy_package.py` checks delayed imports and public client identities.
+- `tests/sdk/test_worker_practice.py` exercises the hosted attribution shape.
+- `tests/sdk/test_worker_practice_capture.py` covers the 1,000-observation log with no state on receipts.
+- `tests/sdk/test_worker_sdk.py` checks attached and unattached decision logs.
+- `tests/sdk/test_worker_sdk_proposals.py` covers mismatched or unverifiable retries, normal targets and repeat refusal.
+- `tests/sdk/test_worker_sdk_transport_parity.py` checks sync and async log transport.
+- `documents/kite-algo-platform-reference.md` §4.5, the master plan §5.7 and this record track behavior and verification.
+
+Independent review reproduced an existing limitation in `backend/strategies/proposals.py::_resolve_existing`. Reusing one evaluation ID with identical payload and a different target kind can return the old plan. The combined SDK method now refuses to request that plan. Raw clients must keep the same target for retries. No backend digest, approval or execution rules changed.
+
+```sh
+PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest tests/sdk/ -q --tb=short --disable-warnings -rs
+```
+
+424 passed, one optional missing-dependency case skipped because the dependencies were installed. This included the initial 6l changes in the worktree. The updated authoring checks follow below.

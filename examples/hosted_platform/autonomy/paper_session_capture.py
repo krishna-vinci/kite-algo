@@ -21,10 +21,10 @@ def main(ctx):
     cadence = ctx.cadence(Trigger(
         1, "received_tick", ctx.params["exchange"], instruments=(ctx.params["symbol"],),
     ))
+    observed = 0
     for result in cadence.stream(observe, mode="full"):
         if result["status"] == "noop":
-            # Print a bounded summary independent of the underlying run identity.
-            state = result.get("next_state") or {}
-            count = state.get("ticks", 0)
-            if count and count % 1000 == 0:
-                print("Observed ticks:", count)
+            # Receipts carry no strategy state. Count this process's observations.
+            observed += 1
+            if observed % 1000 == 0:
+                print("Observed ticks:", observed, flush=True)
