@@ -10,18 +10,15 @@ from sqlalchemy import select, text, update
 
 from backend.execution.reduction.models import ReductionAuthority, ReductionTarget
 from backend.platform.owner_alerts import alert_owner, alert_owner_nowait
-from .attribution_models import StrategyRunBinding
-from .models import HostedExecutionGrant, SetupLossBreach, StrategyJob
-from .setup_loss import KEY, _authority, _risk_day, observe, read_book
+from .models import HostedExecutionGrant, SetupLossBreach
+from .setup_loss import KEY, _monitor_grants, _risk_day, _stop_threshold, observe, read_book
 
 logger = logging.getLogger(__name__)
 
 
 def _scopes(factory):
     with factory() as db:
-        grants = db.scalars(select(HostedExecutionGrant).where(
-            HostedExecutionGrant.execution_environment == "live", HostedExecutionGrant.status == "active",
-        ))
+        grants = db.scalars(_monitor_grants())
         scopes = {(g.account_id, g.strategy_id) for g in grants if KEY in g.policy_snapshot}
         scopes.update(db.execute(select(SetupLossBreach.account_id, SetupLossBreach.strategy_id).where(
             SetupLossBreach.resolved_at.is_(None),
@@ -63,42 +60,33 @@ def _targets(factory, account, strategy, stop, now):
         ))
         if not breach:
             raise ValueError("Unknown stop")
-        _, quantities = read_book(db, factory, account, strategy, now)
+        _, quantities, (origin, runs) = read_book(db, factory, account, strategy, now, with_origin=True)
         mis = {token: qty for (token, product), qty in quantities.items() if product == "MIS"}
         if not mis:
             return []
         if day != breach.risk_day:
             raise ValueError("Earlier unresolved stop requires review")
         grant = db.get(HostedExecutionGrant, breach.grant_id)
-        _authority(db, factory, grant, now)
-        run = db.scalar(select(StrategyJob.run_id).join(
-            StrategyRunBinding, StrategyRunBinding.strategy_run_id == StrategyJob.run_id
-        ).where(
-            StrategyJob.owner_id == grant.owner_id, StrategyJob.strategy_id == strategy,
-            StrategyJob.execution_mode == "live", StrategyJob.account_scope == account,
-            StrategyJob.version_id == grant.version_id, StrategyJob.handoff_at >= grant.issued_at,
-            StrategyRunBinding.owner_id == grant.owner_id, StrategyRunBinding.account_id == account,
-            StrategyRunBinding.strategy_id == strategy, StrategyRunBinding.execution_environment == "live",
-        ).order_by(StrategyJob.handoff_at.desc(), StrategyJob.id.desc()).limit(1))
-        if not run:
-            raise ValueError("No verified grant run")
+        if (origin != breach.grant_id or stop.grant_id != origin
+                or float(_stop_threshold(db, grant, account, strategy)) != breach.threshold_inr):
+            raise ValueError("Stop and inventory grant disagree")
         rows = db.execute(text("""
             SELECT p.*, i.instrument_type FROM public.strategy_position_projection p
             LEFT JOIN public.instrument_catalog_records i ON CAST(i.instrument_id AS text) = p.identity_key
             WHERE p.strategy_id=:strategy AND p.account_id=:account
               AND p.execution_environment='live' AND p.net_quantity <> 0
         """), {"strategy": strategy, "account": account}).mappings().all()
-        return _verified_targets(account, strategy, run, rows, mis)
+        return _verified_targets(account, strategy, runs, rows, mis)
 
 
-def _verified_targets(account, strategy, run, rows, mis):
+def _verified_targets(account, strategy, runs, rows, mis):
     if (any(r["instrument_type"] not in ("EQ", "FUT") for r in rows)
             or {r["instrument_token"]: r["net_quantity"] for r in rows if r["product"] == "MIS"} != mis
             or (len(rows) > 1 and any(r["instrument_type"] == "FUT" for r in rows))):
         raise ValueError("Unknown or hedged book")
     return [
         ReductionTarget(account, r["exchange"], r["tradingsymbol"], r["instrument_token"],
-                        "MIS", None, strategy, run, "BUY" if r["net_quantity"] < 0 else "SELL")
+                        "MIS", None, strategy, runs[r["instrument_token"]], "BUY" if r["net_quantity"] < 0 else "SELL")
         for r in rows if r["product"] == "MIS"
     ]
 

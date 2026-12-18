@@ -11,6 +11,7 @@ from .financing import PENDING_COMMITMENT_STATUSES
 from .models import HostedExecutionGrant, HostedExecutionRequest, StrategyJob
 
 KEY = "shared_options_funding"
+ACCOUNT_KEY = "account_funding"
 
 
 def normalize_policy(values, account_id, environment):
@@ -28,7 +29,7 @@ def normalize_policy(values, account_id, environment):
     }
 
 
-def shared_grants(db, account_id, environment):
+def funding_grants(db, account_id, environment):
     """Only persisted active grants establish an account pool."""
     grant = HostedExecutionGrant
     if db.get_bind().dialect.name == "sqlite" and not inspect(db.connection()).has_table(grant.__tablename__):
@@ -36,7 +37,18 @@ def shared_grants(db, account_id, environment):
     rows = db.execute(select(grant).where(
         grant.account_id == account_id, grant.execution_environment == environment, grant.status == "active",
     )).scalars()
-    return {row.strategy_id: row for row in rows if KEY in (row.policy_snapshot or {})}
+    return {row.strategy_id: row for row in rows if KEY in (row.policy_snapshot or {})
+            or ACCOUNT_KEY in (row.policy_snapshot or {})}
+
+
+def shared_grants(db, account_id, environment):
+    return {sid: grant for sid, grant in funding_grants(db, account_id, environment).items()
+            if KEY in grant.policy_snapshot}
+
+
+def funding_policies(db, account_id, environment):
+    return {sid: grant.policy_snapshot.get(KEY) or grant.policy_snapshot[ACCOUNT_KEY]
+            for sid, grant in funding_grants(db, account_id, environment).items()}
 
 
 def paper_cash(db, account_id):
@@ -49,21 +61,23 @@ def paper_cash(db, account_id):
 
 
 def cash_buffer(db, account_id, environment):
-    grants = shared_grants(db, account_id, environment)
-    return max((g.policy_snapshot[KEY]["cash_buffer_inr"] for g in grants.values()), default=0.0)
+    policies = funding_policies(db, account_id, environment)
+    return max((p["cash_buffer_inr"] for p in policies.values()), default=0.0)
 
 
 def grant_matches_plan(db, grant, plan, now):
     expiry = grant.expires_at
     if expiry is not None and (expiry if expiry.tzinfo else expiry.replace(tzinfo=timezone.utc)) <= now:
         return False
-    if (plan.get("resolved_plan") or {}).get("target_kind") != "option_structure":
+    shared = KEY in grant.policy_snapshot
+    if shared and (plan.get("resolved_plan") or {}).get("target_kind") != "option_structure":
         return False
     # Require the persisted job pin even when another version has the same policy.
     return db.execute(select(StrategyPlan.plan_id).join(
         StrategyJob, StrategyJob.id == StrategyPlan.job_id,
     ).where(
-        StrategyPlan.plan_id == plan["plan_id"], StrategyPlan.plan_kind == "option_structure",
+        StrategyPlan.plan_id == plan["plan_id"],
+        StrategyPlan.plan_kind == "option_structure" if shared else True,
         StrategyPlan.strategy_id == grant.strategy_id, StrategyPlan.account_id == grant.account_id,
         StrategyJob.version_id == grant.version_id, StrategyJob.strategy_id == grant.strategy_id,
         StrategyJob.account_scope == grant.account_id, StrategyJob.execution_mode == grant.execution_environment,
@@ -75,7 +89,8 @@ def investing(resolved):
     return bool(legs) and all(leg.get("product") == "CNC" for leg in legs)
 
 
-def headroom(db, policy, *, usable, required, is_investing=False, exclude_plan_id=None):
+def headroom(db, policy, *, usable, required, is_investing=False, exclude_plan_id=None,
+             enforce_trading_budget=True):
     """Charge a pending request once against each applicable limit.
 
     Broker live balance already reflects fills. Keep consumed trading holds
@@ -97,7 +112,7 @@ def headroom(db, policy, *, usable, required, is_investing=False, exclude_plan_i
     open_setups = set(db.execute(select(pos.strategy_id).where(
         pos.account_id == account, pos.execution_environment == env,
         pos.net_quantity != 0, pos.product != "CNC",
-    )).scalars())
+    )).scalars()) if enforce_trading_budget and not is_investing else set()
     backed = set()
     committed = pending = investing_pending = 0.0
     own_hold = None
@@ -124,6 +139,10 @@ def headroom(db, policy, *, usable, required, is_investing=False, exclude_plan_i
         cash = usable - policy["cash_buffer_inr"] - pending
         if is_investing:
             available = cash - investing_pending
+        elif not enforce_trading_budget:
+            # Legacy allocations do not opt into a peer's category cap. They
+            # must still leave the investing reserve and pending orders funded.
+            available = cash - max(investing_pending, policy["investing_reserve_inr"])
         elif not (open_setups - backed):
             available = min(
                 policy["trading_budget_inr"] - committed,

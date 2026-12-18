@@ -606,6 +606,32 @@ def test_shared_options_requires_explicit_code_grant_and_preserves_individual_li
         issue(pool)
 
 
+def test_account_funding_binds_the_split_but_preserves_the_allocated_grant(world):
+    from backend.strategies.shared_options import funding_policies, shared_grants
+
+    repo, strategy, version, _, service = world
+    service.set_mode(OWNER, strategy.id, "autonomous", actor=OWNER)
+    split = dict(policy_version=1, trading_budget_inr=50000, investing_reserve_inr=20000, cash_buffer_inr=500)
+    args = dict(actor=OWNER, idempotency_key="individual-split", version_id=version.id,
+                execution_environment="paper", now=NOW, account_funding=split)
+    with pytest.raises(AuthorizationPolicyIncomplete):
+        service.issue_grant(OWNER, strategy.id, **args)
+    _record_policy(repo.session_factory, strategy.id, allocation=12000)
+    with pytest.raises(AuthorizationInputError):
+        service.issue_grant(OWNER, strategy.id, **args, shared_options_funding=split)
+    grant = service.issue_grant(OWNER, strategy.id, **args)
+    snapshot = grant["grant"]["policy_snapshot"]
+    assert snapshot["admission"]["allocation_inr"] == 12000
+    assert snapshot["account_funding"] == dict(split, account_id=ACCOUNT, execution_environment="paper")
+    assert _evaluate(world, service, grant)["authorized"]
+    with repo.session_factory() as db:
+        assert not shared_grants(db, ACCOUNT, "paper")
+        assert not funding_policies(db, ACCOUNT, "live")
+        assert funding_policies(db, ACCOUNT, "paper") == {strategy.id: snapshot["account_funding"]}
+    _record_policy(repo.session_factory, strategy.id, allocation=15000)
+    assert not _evaluate(world, service, grant)["authorized"]
+
+
 def test_clearing_individual_limits_cannot_reactivate_a_shared_grant(world):
     repo, strategy, _, _, service = world
     service.set_mode(OWNER, strategy.id, "autonomous", actor=OWNER)
@@ -650,3 +676,80 @@ def test_setup_loss_stop_requires_explicit_grant_and_pinned_threshold(world, mon
         service.issue_grant(OWNER, strategy.id, **params)
     legacy = service.issue_grant(OWNER, strategy.id, **{**params, "idempotency_key": "replacement-stop"})["grant"]
     assert "setup_loss_stop" not in legacy["policy_snapshot"]
+
+
+def test_restart_uses_matching_grant_and_policy_across_environments(world, monkeypatch):
+    from types import SimpleNamespace
+
+    from backend.strategies.models import HostedStrategy
+    from backend.strategies.session_restart import authorized
+
+    repo, strategy, version, _, service = world
+    _record_policy(repo.session_factory, strategy.id, daily_loss_budget_inr=3000)
+    service.set_mode(OWNER, strategy.id, "autonomous", actor=OWNER)
+    monkeypatch.setenv("HOSTED_LIVE_ENABLED", "true")
+    monkeypatch.setenv("HOSTED_PAPER_SESSION_RESTART", "1")
+    monkeypatch.setenv("HOSTED_LIVE_SESSION_RESTART", "1")
+    for offset, mode in enumerate(("paper", "live")):
+        grant = service.issue_grant(
+            OWNER, strategy.id, actor=OWNER, version_id=version.id,
+            execution_environment=mode, idempotency_key=f"restart-{mode}",
+            now=NOW + timedelta(minutes=offset),
+        )["grant"]
+    monkeypatch.setenv("HOSTED_LIVE_SESSION_RESTART_STRATEGIES", grant["canonical_strategy_id"])
+    job = SimpleNamespace(
+        strategy_id=grant["canonical_strategy_id"], version_id=version.id, owner_id=OWNER,
+        account_scope=ACCOUNT, created_at=(NOW + timedelta(minutes=2)).replace(tzinfo=None),
+        execution_mode="paper",
+    )
+    with repo.session_factory() as db:
+        hosted = db.get(HostedStrategy, strategy.id)
+        rows = {row.execution_environment: row for row in db.scalars(select(HostedExecutionGrant))}
+        assert rows["paper"].status == "superseded" and not authorized(repo, db, hosted, job)
+        # Model a historical database with one active row per environment.
+        paper = rows["paper"]
+        paper.status = "active"
+        paper.superseded_by = paper.superseded_at = paper.supersession_reason = None
+        db.flush()
+        assert authorized(repo, db, hosted, job)
+        job.execution_mode = "live"
+        assert authorized(repo, db, hosted, job)
+        live = rows["live"]
+        live.policy_snapshot = {**live.policy_snapshot, "setup_loss_stop": {"policy_version": 1, "exit_product": "MIS"}}
+        live.policy_hash = service.policy_hash_for(live.policy_snapshot)
+        db.flush()
+        assert not authorized(repo, db, hosted, job)
+        job.execution_mode = "paper"
+        assert authorized(repo, db, hosted, job)
+
+
+@pytest.mark.parametrize("budget", [0, 3000])
+def test_new_bounded_code_grant_requires_explicit_daily_limit_clear(world, monkeypatch, budget):
+    repo, strategy, _, _, service = world
+    service.set_mode(OWNER, strategy.id, "autonomous", actor=OWNER)
+    version = repo.create_version(
+        strategy_id=strategy.id, source="print('spread')", source_sha256="d" * 64,
+        parameters_schema={}, capabilities_snapshot={}, created_by=OWNER,
+        risk_policy={"allowed_structure_families": ["vertical_spread"], "max_loss_inr": 10000},
+    )
+    _record_policy(repo.session_factory, strategy.id, daily_loss_budget_inr=budget)
+
+    def issue(key):
+        return service.issue_grant(
+            OWNER, strategy.id, actor=OWNER, idempotency_key=key, version_id=version.id,
+            execution_environment="paper", now=NOW,
+        )
+
+    # Reproduce a pre-migration grant with an owner's original ceiling.
+    with monkeypatch.context() as patch:
+        patch.setattr(service, "_shared_options_versions", lambda *args: [])
+        original = issue("legacy-bounded")
+    assert issue("legacy-bounded")["idempotent"]
+    with pytest.raises(AuthorizationPolicyIncomplete) as error:
+        issue("fresh-bounded")
+    assert "explicitly clear" in error.value.detail["message"]
+    assert service.get_grant(original["grant"]["grant_id"])["status"] == "active"
+    assert service.policy_basis(OWNER, strategy.id)["policy_snapshot"]["admission"]["daily_loss_budget_inr"] == budget
+    _record_policy(repo.session_factory, strategy.id, daily_loss_budget_inr=None, updated_fields={"daily_loss_budget_inr"})
+    fresh = issue("fresh-bounded")
+    assert fresh["grant"]["policy_snapshot"]["admission"]["daily_loss_budget_inr"] is None

@@ -2887,9 +2887,13 @@ class PaperPlanExecutor:
             if close_old:
                 # The approved closing side names an order, never a new short.
                 approved = int(leg.get("signed_quantity") or 0)
-                if current and current != -approved:
+                if current and (current * approved >= 0 or abs(current) > abs(approved)):
                     raise ExecutionRefusal("ROLL_CLOSE_POSITION_CHANGED", {
                         "approved_position": -approved, "attributed_position": current,
+                    })
+                if current % lot:
+                    raise ExecutionRefusal("ROLL_CLOSE_REMAINDER_NOT_WHOLE_LOT", {
+                        "attributed_position": current, "lot_size": lot,
                     })
                 target = leg["signed_quantity"] = 0
                 delta = -current
@@ -3139,6 +3143,12 @@ class PaperPlanExecutor:
                             ),
                         },
                     )
+                if ((plan.get("resolved_plan") or {}).get("roll") or {}).get("role") == "close_old":
+                    current = self._current_book_quantity(plan, leg, binding)
+                    if current != leg["_current_quantity"]:
+                        raise ExecutionRefusal("ROLL_CLOSE_POSITION_CHANGED", {
+                            "approved_position": leg["_current_quantity"], "attributed_position": current,
+                        })
                 self._write_event(
                     session,
                     plan_id=plan_id,

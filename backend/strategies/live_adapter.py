@@ -484,6 +484,7 @@ class LiveSubmissionStore:
         state: str,
         broker_order_ids: Sequence[str] = (),
         detail: Optional[Mapping[str, Any]] = None,
+        delta_snapshot: Optional[Mapping[str, Any]] = None,
         merge_detail: bool = True,
         consumer_token: Optional[str] = None,
         awaiting_reply: bool = False,
@@ -524,6 +525,10 @@ class LiveSubmissionStore:
             "broker_order_ids": json.dumps(list(broker_order_ids)),
             "detail": json.dumps(dict(detail or {})),
         }
+        delta_set = ""
+        if delta_snapshot is not None:
+            delta_set = f"delta_snapshot = {json_cast.format('delta_snapshot')},"
+            params["delta_snapshot"] = json.dumps(dict(delta_snapshot))
         if consumer_token is not None:
             # The lease must still be VALID, not merely named: a slow owner whose
             # lease expired (and whose step another consumer has taken over) must
@@ -541,6 +546,7 @@ class LiveSubmissionStore:
                     SET state = :state,
                         broker_order_ids = {orders_expr},
                         detail = {detail_expr},
+                        {delta_set}
                         updated_at = {now_expr}
                     WHERE plan_id = :plan_id AND step_no = :step_no
                       AND state NOT IN ('filled', 'rejected', 'no_op')
@@ -2253,7 +2259,7 @@ class LivePlanAdapter:
             if portfolio_send_fenced(db, str(plan["plan_id"])):
                 raise OrderNotSent(409, "SUBMISSION_FENCED")
 
-    async def _send_preflight(self, kite, plan, leg, spec, quantity, side, quote, execution_order):
+    async def _send_preflight(self, kite, plan, leg, spec, quantity, side, quote, execution_order, *, roll_close_order=None):
         from .market_session import is_gated_exchange
 
         exchange = leg["broker_exchange"] or leg["exchange"]
@@ -2278,6 +2284,8 @@ class LivePlanAdapter:
                 raise
             except Exception as exc:
                 raise OrderNotSent(409, "Option basket ownership could not be verified") from exc
+        if spec.increases_exposure and spec.product != "CNC":
+            await asyncio.to_thread(self._check_trading_funding, kite, plan, spec)
         if spec.product == "CNC" and side == "BUY" and spec.increases_exposure:
             self._check_quote_at_handoff(plan, leg, quote)
             try:
@@ -2298,6 +2306,9 @@ class LivePlanAdapter:
 
         if not spec.increases_exposure:
             await asyncio.to_thread(self._check_reduction_size, plan, leg, spec.target_quantity, quantity, side)
+            if roll_close_order is not None:
+                await self._check_roll_close_at_handoff(kite, plan, roll_close_order, quantity if side == "SELL" else -quantity)
+                return
             option = spec.detail.get("option") or {}
             if spec.product != "CNC":
                 token = option.get("broker_token")
@@ -2307,6 +2318,92 @@ class LivePlanAdapter:
             if spec.lane == "option_structure":
                 coordinate = (exchange, leg.get("broker_symbol") or leg["tradingsymbol"], spec.product)
                 await asyncio.to_thread(self._check_option_exit_ownership, plan, coordinate, option.get("option_run_id"))
+
+    def _check_trading_funding(self, kite, plan, spec):
+        import math
+        from .plan_pipeline import _live_balance
+        from .shared_options import ACCOUNT_KEY, KEY, funding_grants, grant_matches_plan, headroom
+
+        unavailable = "ACCOUNT_FUNDING_UNVERIFIED"
+
+        def current_policy(db):
+            self.ledger._lock_account(db, account)
+            grants = funding_grants(db, account, "live")
+            reservation = self._check_reservation(plan, db=db)
+            margin = reservation["margin_evidence"]
+            pinned_key = next((key for key in (KEY, ACCOUNT_KEY) if key in margin), None)
+            if not grants and pinned_key is None:
+                return None
+            if reservation["account_id"] != account or reservation["strategy_id"] != strategy:
+                raise OrderNotSent(409, unavailable)
+            policies = [g.policy_snapshot.get(KEY) or g.policy_snapshot[ACCOUNT_KEY] for g in grants.values()]
+            if not policies or any(policy != policies[0] for policy in policies):
+                raise OrderNotSent(409, unavailable)
+            policy = policies[0]
+            grant = grants.get(strategy)
+            if grant or pinned_key:
+                holder = db.get(HostedExecutionRequest, reservation["reservation_id"])
+                if (not grant or not pinned_key or not holder
+                        or pinned_key not in grant.policy_snapshot
+                        or holder.grant_id != grant.grant_id or holder.policy_hash != grant.policy_hash
+                        or holder.version_id != grant.version_id
+                        or not grant_matches_plan(db, grant, plan, self._clock())
+                        or any(margin[pinned_key].get(key) != value for key, value in policy.items())):
+                    raise OrderNotSent(409, unavailable)
+
+            # The peak covers the entire option basket. Once a prior risk leg
+            # was accepted, its own debit can already be in the broker balance.
+            # Preserve the held peak and the existing gated release checks.
+            if spec.lane == "option_structure" and db.scalar(text("""
+                SELECT 1 FROM public.order_request_steps
+                WHERE plan_id=:plan AND step_no<>:step AND account_id=:account
+                  AND execution_environment='live' AND state IN ('pending', 'partial', 'filled')
+                  AND delta_snapshot ->> 'increases_exposure' = 'true'
+                  AND jsonb_array_length(broker_order_ids) > 0 LIMIT 1
+            """), {"plan": plan_id, "step": spec.step_no, "account": account}):
+                return None
+            as_of = _as_datetime(margin.get("as_of"))
+            required = float(reservation["reserved_notional_inr"])
+            quoted = float(margin["required_margin_inr"])
+            if (not as_of or margin.get("account_scope") != account or not math.isfinite(required)
+                    or not math.isfinite(quoted) or not 0 <= quoted <= required or required <= 0
+                    or not 0 <= (self._clock() - as_of).total_seconds() <= margin_max_age_seconds()):
+                raise OrderNotSent(409, unavailable)
+            return policy, required, grant is not None
+
+        try:
+            account, strategy, plan_id = (str(plan[key]) for key in ("account_id", "strategy_id", "plan_id"))
+            with self.session_factory() as db, db.begin():
+                initial = current_policy(db)
+                if initial is None:
+                    return
+                policy, required, enforce_trading_budget = initial
+                commitments = headroom(
+                    db, policy, usable=None, required=required, exclude_plan_id=plan_id,
+                    enforce_trading_budget=enforce_trading_budget,
+                )
+            cash = _live_balance((kite.margins() or {}).get("equity"))
+            if cash is None:
+                raise OrderNotSent(409, unavailable)
+            with self.session_factory() as db, db.begin():
+                checked = current_policy(db)
+                if checked != initial:
+                    raise OrderNotSent(409, unavailable)
+                policy, required, enforce_trading_budget = checked
+                funding = headroom(
+                    db, policy, usable=cash, required=required, exclude_plan_id=plan_id,
+                    enforce_trading_budget=enforce_trading_budget,
+                )
+                if any(funding[key] != commitments[key] for key in (
+                    "committed_inr", "pending_inr", "investing_pending_inr",
+                )):
+                    raise OrderNotSent(409, unavailable)
+                if funding["available_inr"] is None or required > funding["available_inr"]:
+                    raise OrderNotSent(409, "ACCOUNT_FUNDING_EXCEEDED")
+        except OrderNotSent:
+            raise
+        except Exception as exc:
+            raise OrderNotSent(409, unavailable) from exc
 
     def _check_option_exit_ownership(self, plan, coordinate, run_id):
         from backend.options.protection.shared_exit import overlapping_contracts
@@ -2435,6 +2532,82 @@ class LivePlanAdapter:
             action = "sell" if side == "SELL" else "buy"
             raise OrderNotSent(409, f"The strategy no longer owns enough units for this {action}")
 
+    def _verify_roll_position(self, plan, leg, expected, positions):
+        """The exact futures coordinate must belong to this setup alone."""
+        key = (
+            leg.get("broker_exchange") or leg["exchange"],
+            leg.get("broker_symbol") or leg["tradingsymbol"],
+            leg["product"],
+        )
+        token, instrument_id = int(leg["broker_token"]), str(leg["instrument_id"])
+        row = positions.get(key)
+        if token <= 0 or (not row and expected) or (row and (row.instrument_token != token or row.quantity != expected)):
+            raise OrderNotSent(409, "ROLL_BROKER_POSITION_CHANGED")
+        with self.session_factory() as db:
+            rows = db.execute(text("""
+                SELECT strategy_id, canonical_instrument_id, instrument_token, net_quantity, unresolved_reason
+                FROM public.strategy_position_projection
+                WHERE account_id=:account AND execution_environment='live'
+                  AND exchange=:exchange AND tradingsymbol=:symbol AND product=:product AND net_quantity<>0
+            """), dict(account=plan["account_id"], exchange=key[0], symbol=key[1], product=key[2])).mappings()
+            owned = 0
+            for row in rows:
+                if (row["strategy_id"] != plan["strategy_id"] or row["unresolved_reason"]
+                        or row["canonical_instrument_id"] != instrument_id or row["instrument_token"] != token):
+                    raise OrderNotSent(409, "ROLL_POSITION_OWNERSHIP_UNVERIFIED")
+                owned += row["net_quantity"]
+            if owned != expected:
+                raise OrderNotSent(409, "ROLL_POSITION_OWNERSHIP_UNVERIFIED")
+        return key
+
+    async def _check_roll_close_at_handoff(self, kite, plan, order, expected):
+        from backend.broker_api.orders.exit_preflight import check_exit_at_handoff
+        from backend.broker_api.orders.models import PlaceOrderRequest
+
+        try:
+            async with asyncio.timeout(3):
+                leg, = self._legs(plan)
+                positions, _ = await check_exit_at_handoff(
+                    self.session_factory, kite, plan["account_id"], PlaceOrderRequest.model_validate(order),
+                    instrument_token=int(leg["broker_token"]),
+                )
+                await asyncio.to_thread(self._verify_roll_position, plan, leg, expected, positions)
+        except OrderNotSent:
+            raise
+        except Exception as exc:
+            raise OrderNotSent(409, "ROLL_POSITION_EVIDENCE_UNAVAILABLE") from exc
+
+    async def _check_roll_open_at_handoff(self, kite, plan, spec, quantity, side):
+        from backend.broker_api.orders import admission
+        from backend.execution.reduction.positions import read_positions
+
+        def verify_peers(positions, orders):
+            self._check_roll_peer_book(plan)
+            for peer in plan["resolved_plan"]["old_legs"]:
+                key = self._verify_roll_position(plan, peer, int(peer["signed_quantity"]), positions)
+                if any((row.get("exchange"), row.get("tradingsymbol"), row.get("product")) == key
+                       and row.get("status") not in admission.TERMINAL_ORDER_STATUSES for row in orders):
+                    raise OrderNotSent(409, "ROLL_PEER_ORDER_WORKING")
+                with self.session_factory() as db:
+                    if admission.open_claims(db, account_id=plan["account_id"], exchange=key[0],
+                                             tradingsymbol=key[1], product=key[2]):
+                        raise OrderNotSent(409, "ROLL_PEER_ORDER_WORKING")
+
+        try:
+            async with asyncio.timeout(3):
+                orders = await asyncio.to_thread(kite.orders)
+                if not isinstance(orders, list) or any(not isinstance(row, dict) for row in orders):
+                    raise OrderNotSent(409, "ROLL_POSITION_EVIDENCE_UNAVAILABLE")
+                positions = await read_positions(kite)
+                await asyncio.to_thread(verify_peers, positions, orders)
+                leg, = self._legs(plan)
+                expected = int(spec.target_quantity) - (quantity if side == "BUY" else -quantity)
+                await asyncio.to_thread(self._verify_roll_position, plan, leg, expected, positions)
+        except OrderNotSent:
+            raise
+        except Exception as exc:
+            raise OrderNotSent(409, "ROLL_POSITION_EVIDENCE_UNAVAILABLE") from exc
+
     async def _check_cnc_sell(self, kite, plan, leg, exchange, quantity):
         from .delivery import require_sale
 
@@ -2539,6 +2712,8 @@ class LivePlanAdapter:
         delta.setdefault("lot_size", int(spec.lot_size))
         quantity = abs(int(spec.quantity))
         side = str(spec.side)
+        roll_role = ((plan.get("resolved_plan") or {}).get("roll") or {}).get("role")
+        roll_close = spec.release_rule == RULE_ROLL_CLOSE_RELEASED
         immediate_mis = spec.lane == LANE_MIS and spec.release_rule == RULE_IMMEDIATE
         option = (spec.detail or {}).get("option") or {}
         option_entry = bool(spec.increases_exposure and option.get("phase") == "entry")
@@ -2569,7 +2744,7 @@ class LivePlanAdapter:
                     },
                 )
                 return dict(stored or {})
-        elif str(getattr(spec, "release_rule", "")) == RULE_ROLL_CLOSE_RELEASED:
+        elif roll_close:
             # The roll's old-contract close is an ABSOLUTE FLAT for this
             # strategy's OWN attributed book. Sizing it from the frozen leg's
             # signed quantity would double it for a long-old roll, and sizing it
@@ -2590,6 +2765,22 @@ class LivePlanAdapter:
                     },
                 )
                 return dict(stored or {})
+            if quantity != abs(int(spec.quantity)):
+                # Ingestion settles this broker order against the actual send
+                # quantity. The parent's original step and the audit proof
+                # still carry the full approved limit.
+                delta.update(
+                    current=release_evidence["attributed_quantity"],
+                    delta=quantity if side == "BUY" else -quantity, side=side, quantity=quantity,
+                    notional_inr=float(spec.notional_inr) * quantity / abs(int(spec.quantity)),
+                    increases_exposure=False,
+                )
+                stored = self.submissions.record_outcome(
+                    plan_id=plan_id, step_no=step_no, state="releasing", delta_snapshot=delta,
+                    detail=release_evidence, awaiting_reply=True,
+                )
+                if stored.get("state") != "releasing" or stored.get("broker_order_ids"):
+                    return dict(stored or {})
 
         if self.intent_handler is None:
             raise LiveRefusal(
@@ -2653,6 +2844,12 @@ class LivePlanAdapter:
                 },
             },
         }
+        if roll_close:
+            from backend.broker_api.orders.live_order_intents import make_client_order_ref
+
+            payload["order"]["attribution"]["client_order_ref"] = make_client_order_ref(
+                str(binding["strategy_run_id"])
+            )
         intent = OrderIntent(intent_type="place_order", payload=payload, dedupe_key=step_ref)
         if execution_order is not None:
             # PRE-SEND evidence: the frozen reference, the observed quote, the
@@ -2696,7 +2893,12 @@ class LivePlanAdapter:
                     raise OrderNotSent(409, PROTECTION_EXIT)
 
         async def before_send(kite):
-            await self._send_preflight(kite, plan, leg, spec, quantity, side, quote, execution_order)
+            await self._send_preflight(
+                kite, plan, leg, spec, quantity, side, quote, execution_order,
+                **({"roll_close_order": payload["order"]} if roll_close else {}),
+            )
+            if roll_role == "open_new":
+                await self._check_roll_open_at_handoff(kite, plan, spec, quantity, side)
 
         try:
             if spec.lane == "option_structure" and not option_entry and option.get("option_run_id"):
@@ -2708,9 +2910,7 @@ class LivePlanAdapter:
             result = await self.intent_handler.handle(intent, context={
                 "plan_id": plan_id, "increases_exposure": bool(spec.increases_exposure), "on_claim": on_claim,
                 **({"send_guard": send_guard} if send_guard is not None else {}),
-                **({"before_send": before_send} if (
-                    spec.product == "CNC" or spec.lane == "option_structure" or not spec.increases_exposure
-                ) else {}),
+                "before_send": before_send,
                 **({"recovery_key": recovery_key} if recovery_key else {}),
             })
         except Exception as exc:  # noqa: BLE001 - transport uncertainty is not a retry
@@ -3883,14 +4083,17 @@ class LivePlanAdapter:
         roll_detail = dict((getattr(spec, "detail", {}) or {}).get("roll") or {})
         frozen = (plan.get("resolved_plan") or {}).get("legs") or []
         signed = int(frozen[0].get("signed_quantity") or 0) if len(frozen) == 1 else 0
-        if current and (current != -signed or int(spec.quantity) != abs(current)
+        if current and (current * signed >= 0 or abs(current) > min(abs(signed), int(spec.quantity))
                         or spec.side != ("SELL" if current > 0 else "BUY")):
             raise LiveRefusal("ROLL_CLOSE_POSITION_CHANGED", {
                 "plan_id": plan_id, "approved_position": -signed, "attributed_position": current,
             })
-        if current == 0:
-            signed = 0
-        quantity = abs(signed)
+        lot = int(frozen[0].get("lot_size") or 0) if len(frozen) == 1 else 0
+        if current and (lot <= 0 or current % lot):
+            raise LiveRefusal("ROLL_CLOSE_REMAINDER_NOT_WHOLE_LOT", {
+                "plan_id": plan_id, "attributed_position": current, "lot_size": lot,
+            })
+        quantity = abs(current)
         side = "BUY" if signed > 0 else "SELL"
         detail = {
             **dict(evidence or {}),
@@ -3900,6 +4103,7 @@ class LivePlanAdapter:
                 None if roll_detail.get("roll_id") is None else str(roll_detail.get("roll_id"))
             ),
             "frozen_quantity": abs(int(getattr(spec, "quantity", 0) or 0)),
+            "approved_position": -signed,
             "attributed_quantity": int(current),
             "released_quantity": int(quantity),
             "release_rule": str(getattr(spec, "release_rule", "")),

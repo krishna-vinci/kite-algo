@@ -2120,6 +2120,31 @@ class StrategyRiskPolicyTests(AdmissionTestCase):
         self.assertEqual(evaluate(self.plan(), 100000).refusal_reason, "SHARED_OPTIONS_POLICY_MISMATCH")
         self._refused(plan, "ADMISSION_POLICY_MISSING")  # a paper grant grants no live access
 
+    def test_allocated_grant_cannot_spend_the_investing_reserve(self):
+        from backend.strategies.execution_authorization import ExecutionAuthorizationService
+
+        self.policy(allocation_inr=1000000.0)
+        self.declare_risk_policy({"allowed_structure_families": ["vertical_spread"]})
+        plan = self._option_plan(self._vertical())
+        authorization = ExecutionAuthorizationService(self.factory)
+        authorization.set_mode("app:o", "stg-A", "autonomous", actor="app:o")
+        authorization.issue_grant(
+            "app:o", "stg-A", actor="app:o", idempotency_key="allocated-budget", version_id="ver-stg-A",
+            execution_environment="paper", now=NOW, account_funding={
+                "policy_version": 1, "trading_budget_inr": 90000,
+                "investing_reserve_inr": 20000, "cash_buffer_inr": 5000,
+            },
+        )
+        def evaluate(cash):
+            return self.service.evaluate(plan, now=NOW, execution_environment="paper",
+                                         paper_funds={"available_funds": cash})
+
+        accepted = evaluate(100000)
+        self.assertTrue(accepted.admitted, accepted.detail)
+        self.assertEqual(accepted.detail["account_funding"]["available_inr"], 75000)
+        self.assertNotIn("shared_options_funding", accepted.detail)
+        self.assertEqual(evaluate(25000).refusal_reason, "ACCOUNT_BUDGET_EXCEEDED")
+
     def test_option_basket_margin_is_reserved_even_without_a_strategy_margin_limit(self):
         self.policy(allocation_inr=1000000.0)
         self.declare_risk_policy({"allowed_structure_families": ["vertical_spread"]})

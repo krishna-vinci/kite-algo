@@ -1137,14 +1137,21 @@ class AdmissionService:
                 session, account_id=account_id, strategy_id=strategy_id,
                 execution_environment=environment, exclude_plan_id=exclude_plan_id,
             )
-        from .shared_options import KEY, grant_matches_plan, headroom, shared_grants
+        from .shared_options import ACCOUNT_KEY, KEY, funding_grants, grant_matches_plan, headroom, investing
 
         policy = self.policy_for(strategy_id)
         shared = None
+        allocated_pool = None
         if increasing:
             with (nullcontext(db) if db is not None else self.session_factory()) as session:
-                grant = shared_grants(session, account_id, environment).get(strategy_id)
-                if grant is not None:
+                grant = funding_grants(session, account_id, environment).get(strategy_id)
+                if grant is not None and ACCOUNT_KEY in grant.policy_snapshot:
+                    allocation = (grant.policy_snapshot.get("admission") or {}).get("allocation_inr")
+                    if (not grant_matches_plan(session, grant, plan, moment) or allocation is None
+                            or (policy or {}).get("allocation_inr") != allocation):
+                        return AdmissionVerdict(False, "ACCOUNT_FUNDING_POLICY_MISMATCH", {"strategy_id": strategy_id})
+                    allocated_pool = grant.policy_snapshot[ACCOUNT_KEY]
+                elif grant is not None:
                     if (not grant_matches_plan(session, grant, plan, moment)
                             or (policy or {}).get("allocation_inr") is not None
                             or (policy or {}).get("daily_loss_budget_inr") is not None):
@@ -1597,6 +1604,24 @@ class AdmissionService:
                     return AdmissionVerdict(
                         False, "MARGIN_UNAVAILABLE", {**detail, "required_inr": requirement}
                     )
+
+        if allocated_pool is not None:
+            # An individually allocated grant may also pin a category limit.
+            # The reservation transaction repeats this check under the account lock.
+            with (nullcontext(db) if db is not None else self.session_factory()) as session:
+                usable = _finite_evidence(detail.get("account_available_inr"))
+                if not is_live and usable is None:
+                    from .shared_options import paper_cash
+
+                    usable = paper_cash(session, account_id)
+                    detail["account_available_inr"] = usable
+                funding = headroom(session, allocated_pool, usable=usable, required=requirement,
+                                   is_investing=investing(resolved_plan), exclude_plan_id=exclude_plan_id)
+            detail[ACCOUNT_KEY] = funding
+            if funding["available_inr"] is None or not math.isfinite(requirement):
+                return AdmissionVerdict(False, "ACCOUNT_FUNDS_UNAVAILABLE", detail)
+            if requirement > funding["available_inr"]:
+                return AdmissionVerdict(False, "ACCOUNT_BUDGET_EXCEEDED", detail)
 
         if shared is not None:
             with (nullcontext(db) if db is not None else self.session_factory()) as session:

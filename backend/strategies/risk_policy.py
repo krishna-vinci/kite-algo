@@ -256,7 +256,7 @@ def platform_risk_ceiling(environ: Optional[Mapping[str, str]] = None) -> Dict[s
 
 
 def operator_risk_policy(policy: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
-    """Apply the daily loss budget to the worst-case loss of an option structure."""
+    """Preserve legacy option ceilings. New bounded code grants require a cleared daily budget."""
     budget = (policy or {}).get("daily_loss_budget_inr")
     return {} if budget is None else {"max_loss_inr": float(budget)}
 

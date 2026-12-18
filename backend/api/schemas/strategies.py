@@ -721,6 +721,7 @@ class ExecutionGrantRequest(BaseModel):
     version_id: str = Field(min_length=1, max_length=128)
     execution_environment: Literal["paper", "dry_run", "live"]
     shared_options_funding: Optional[SharedOptionsFundingRequest] = None
+    account_funding: Optional[SharedOptionsFundingRequest] = None
     setup_loss_stop: bool = Field(default=False, strict=True)
     expires_at: Optional[datetime] = None
 

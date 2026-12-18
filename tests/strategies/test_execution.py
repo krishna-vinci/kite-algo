@@ -4743,6 +4743,33 @@ class ExecutorRollSeamTests(ExecutorTestCase, unittest.IsolatedAsyncioTestCase):
                 LivePlanAdapter._check_reduction_size(adapter, plan, self._futures_leg_name(), 0, 75, "SELL")
             self.assertEqual(refused.exception.detail, "ROLL_CLOSE_POSITION_CHANGED")
 
+    async def test_released_roll_closes_only_a_whole_lot_paper_remainder(self):
+        from backend.strategies.execution import ExecutionRefusal
+
+        self.seed_strategy()
+        machine, roll_id = self._open_roll()
+        self._drive_to_releasing(machine, roll_id)
+        self._futures_plan("plan-close", roll_id=roll_id, role="close_old",
+                           leg={**self._futures_leg_name(), "lots": 2, "signed_quantity": -150}, run_id="run-close")
+        self.seed_book(token=601, product="NRML", qty=50, instrument_id="fut-old", symbol="NIFTY26SEPFUT")
+        executor = self.build_executor(paper_service=self.build_paper_service(starting_balance="1000000"))
+
+        plan = _plan_view_for(self.factory, "plan-close")
+        with self.assertRaises(ExecutionRefusal) as refuse:
+            executor._plan_steps(plan, {})
+        self.assertEqual(refuse.exception.reason_code, "ROLL_CLOSE_REMAINDER_NOT_WHOLE_LOT")
+        with self.factory.begin() as session:
+            session.execute(text("""
+                UPDATE strategy_position_projection SET net_quantity=75 WHERE instrument_token=601
+            """))
+
+        result = await executor.execute(plan, actor=OWNER)
+
+        self.assertEqual(result["status"], "filled")
+        order, = executor._paper_service.repository.orders.values()
+        self.assertEqual(order.transaction_type, "sell")
+        self.assertEqual(order.quantity, 75)
+
     async def test_a_close_that_moves_the_old_contract_the_wrong_way_is_refused(self):
         """A released close that BUYS the old leg is not a close of a long roll."""
         from backend.strategies.execution import ExecutionRefusal

@@ -1007,8 +1007,7 @@ class StaleFinishTests(_PgTestCase):
 
 
 class SetupDayStopTests(_PgTestCase):
-    def test_setup_stop_uses_attributed_mixed_book_and_one_order_cost(self):
-        from backend.strategies.setup_loss import read_book
+    def _mixed_book(self):
 
         sf = self.make_db()
         seed_strategy(sf)
@@ -1061,6 +1060,80 @@ class SetupDayStopTests(_PgTestCase):
             FROM public.account_positions a CROSS JOIN LATERAL (SELECT gen_random_uuid() AS id) i
             WHERE a.account_id = :account AND a.instrument_token IN (1, 2)
         """, moment)
+        return sf
+
+    def test_stop_keeps_only_original_mis_reductions_after_authority_changes(self):
+        for replace in (True, False):
+            with self.subTest(replace=replace):
+                self._verify_stop(replace)
+
+    def _verify_stop(self, replace):
+        import asyncio
+        from datetime import time
+        from unittest.mock import AsyncMock, patch
+        from backend.strategies.setup_loss import admission_check, observe
+        from backend.strategies.setup_loss_monitor import _scopes, _targets, reconcile_stop
+
+        sf = self._mixed_book()
+        seed_job(sf, run_id="setup-run")
+        _exec(sf, """
+            INSERT INTO instrument_catalog_generations (id,status,published_at) VALUES (gen_random_uuid(),'published',now());
+            INSERT INTO instrument_catalog_records (instrument_id,identity_key,public_key,exchange,tradingsymbol,instrument_type)
+            SELECT canonical_instrument_id, identity_key, tradingsymbol, exchange, tradingsymbol, 'EQ'
+            FROM strategy_position_projection;
+            UPDATE strategy_admission_policies SET daily_loss_budget_inr=500;
+            INSERT INTO account_ingest_state(account_id,last_complete_ingest_at) VALUES (:account,:at)
+        """, {"account": ACCOUNT, "at": NOW})
+        auth = ExecutionAuthorizationService(sf)
+        auth.set_mode(OWNER, STRATEGY_ID, "autonomous", actor=OWNER)
+        with patch.dict(os.environ, HOSTED_LIVE_ENABLED="true"), patch(
+            "backend.strategies.market_session.verified_session_window", return_value=(time(9), time(17))
+        ):
+            grant = auth.issue_grant(
+                OWNER, STRATEGY_ID, actor=OWNER, idempotency_key="original-loss-policy",
+                version_id=f"ver-{STRATEGY_ID}", execution_environment="live", setup_loss_stop=True,
+                now=NOW - timedelta(minutes=1), expires_at=NOW + timedelta(seconds=1),
+            )["grant"]
+            _, plan = seed_request(sf, grant=grant, run_id="setup-run", status="executed", environment="live")
+            _exec(sf, """UPDATE live_order_intents SET attribution_json=jsonb_build_object('plan_id', CAST(:plan AS text))
+                         WHERE broker_order_id='intraday-entry'""", {"plan": plan})
+            expired = NOW + timedelta(seconds=2)
+            self.assertIn((ACCOUNT, STRATEGY_ID), _scopes(sf))
+            _exec(sf, "UPDATE strategy_admission_policies SET daily_loss_budget_inr=5000")
+            if replace:
+                auth.issue_grant(
+                    OWNER, STRATEGY_ID, actor=OWNER, idempotency_key="replacement-loss-policy",
+                    version_id=f"ver-{STRATEGY_ID}", execution_environment="live", now=expired,
+                )
+            self.assertIn((ACCOUNT, STRATEGY_ID), _scopes(sf))
+            _exec(sf, "UPDATE account_positions SET last_price=90 WHERE instrument_token=1")
+            self.assertEqual(admission_check(sf, ACCOUNT, STRATEGY_ID, expired).refusal,
+                             "SETUP_DAILY_LOSS_UNAVAILABLE")
+            _exec(sf, "UPDATE account_positions SET last_price=70 WHERE instrument_token=1")
+            stop = observe(sf, ACCOUNT, STRATEGY_ID, expired)
+            self.assertEqual(stop.grant_id, grant["grant_id"])
+            self.assertEqual(_scalar(sf, "SELECT threshold_inr FROM setup_loss_breaches"), 500)
+            auth.revoke_grant(OWNER, STRATEGY_ID, actor=OWNER, now=expired)
+            executor = AsyncMock()
+            self.assertFalse(asyncio.run(reconcile_stop(sf, executor, ACCOUNT, STRATEGY_ID, stop, lambda: expired)))
+            executor.reduce.assert_not_awaited()
+            _exec(sf, """
+                INSERT INTO order_state_projection (account_id,order_id,latest_status,latest_event_timestamp,terminal)
+                SELECT account_id, broker_order_id, 'COMPLETE', :at, true FROM worker_live_execution_links
+            """, {"at": NOW})
+            self.assertFalse(asyncio.run(reconcile_stop(sf, executor, ACCOUNT, STRATEGY_ID, stop, lambda: expired)))
+            executor.reduce.assert_awaited_once()
+            target, authority = executor.reduce.await_args.args
+            self.assertEqual(authority.operation_id, stop.operation)
+            self.assertEqual((target.run_id, target.close_side, target.product), ("setup-run", "SELL", "MIS"))
+            _exec(sf, "UPDATE live_order_intents SET attribution_json='{}'::jsonb")
+            with self.assertRaisesRegex(ValueError, "MIS grant ownership"):
+                _targets(sf, ACCOUNT, STRATEGY_ID, stop, expired)
+
+    def test_setup_stop_uses_attributed_mixed_book_and_one_order_cost(self):
+        from backend.strategies.setup_loss import read_book
+
+        sf = self._mixed_book()
         with sf() as db:
             self.assertEqual(read_book(db, sf, ACCOUNT, STRATEGY_ID, NOW), (-525, {(1, "MIS"): 10, (2, "CNC"): 10}))
             db.execute(text("UPDATE public.account_positions SET last_price=NULL WHERE instrument_token=1"))

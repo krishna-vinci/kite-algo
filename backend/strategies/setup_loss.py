@@ -9,13 +9,13 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, DecimalException
 
-from sqlalchemy import select, text
+from sqlalchemy import exists, or_, select, text
 
 from .attribution import SqlAttributionStore
 from .attribution_models import AccountIngestState, StrategyPositionProjection, StrategyReconciliationState
 from .daily_loss import IST, POSITIONS_FRESHNESS, session_date
 from .execution_authorization import ExecutionAuthorizationService, setup_loss_stop_supported
-from .models import HostedExecutionGrant, HostedStrategy, HostedStrategyVersion, SetupLossBreach
+from .models import HostedExecutionGrant, HostedExecutionRequest, HostedStrategy, HostedStrategyVersion, SetupLossBreach
 
 logger = logging.getLogger(__name__)
 KEY = "setup_loss_stop"
@@ -113,14 +113,87 @@ def net_day_pnl(fills, *, now, positions, adjustments=()):
     return cash, {key: qty for key, qty in net.items() if qty}
 
 
+def _monitor_grants():
+    # Discovery only. Bind inventory to actual executed plans before acting.
+    return select(HostedExecutionGrant).where(
+        HostedExecutionGrant.execution_environment == "live",
+        or_(HostedExecutionGrant.status == "active", exists().where(
+            HostedExecutionRequest.grant_id == HostedExecutionGrant.grant_id,
+            HostedExecutionRequest.execution_environment == "live",
+            HostedExecutionRequest.status == "executed",
+            StrategyPositionProjection.strategy_id == HostedExecutionRequest.strategy_id,
+            StrategyPositionProjection.account_id == HostedExecutionRequest.account_id,
+            StrategyPositionProjection.execution_environment == "live",
+            StrategyPositionProjection.net_quantity != 0, StrategyPositionProjection.product == "MIS",
+        )),
+    )
+
+
+def _stop_threshold(db, grant, account, strategy_id):
+    """Immutable exit consent only. Never use this to authorize an increase."""
+    strategy = db.get(HostedStrategy, strategy_id)
+    version = db.get(HostedStrategyVersion, grant.version_id)
+    snapshot = grant.policy_snapshot
+    if (grant.execution_environment != "live" or grant.account_id != account
+            or grant.strategy_id != strategy_id or grant.canonical_strategy_id != strategy_id
+            or strategy.owner_id != grant.owner_id or version.strategy_id != strategy.id
+            or version.source_sha256 != grant.source_sha256 or version.version != grant.version_number
+            or snapshot.get(KEY) != {"policy_version": 1, "exit_product": "MIS"}
+            or "shared_options_funding" in snapshot or snapshot["admission"]["account_id"] != account
+            or ExecutionAuthorizationService.policy_hash_for(snapshot) != grant.policy_hash):
+        raise ValueError("Setup stop grant binding changed")
+    return _amount(snapshot["admission"]["daily_loss_budget_inr"])
+
+
+def _origin(db, account, strategy, now, fills, quantities):
+    """Bind open MIS increases to executed plans. A reduction adds no authority."""
+    mis = {token: qty for (token, product), qty in quantities.items() if product == "MIS"}
+    if not mis:
+        return None, {}
+    net, entries, stamps = defaultdict(int), defaultdict(list), {}
+    for row in sorted((f for f in fills if f["product"] == "MIS" and f["instrument_token"] in mis
+                       and session_date(f["at"]) == session_date(now)), key=lambda f: f["at"]):
+        token = row["instrument_token"]
+        delta = _fill_quantity(row, now)
+        if stamps.get(token) == (row["at"], "BUY" if row["side"] == "SELL" else "SELL"):
+            raise ValueError("Ambiguous MIS fill order")
+        stamps[token] = (row["at"], row["side"])
+        if net[token] * (net[token] + delta) <= 0:
+            entries[token].clear()
+        net[token] += delta
+        if net[token] * delta > 0:
+            entries[token].append((str((row["plan"] or {}).get("plan_id") or ""), row["worker_run"]))
+    if any(net[token] != qty for token, qty in mis.items()):
+        raise ValueError("MIS opening quantity unverified")
+    origins = {(plan, run) for rows in entries.values() for plan, run in rows}
+    requests = db.execute(text("""
+        SELECT x.plan_id::text AS plan_id, x.strategy_run_id, x.grant_id
+        FROM public.hosted_execution_requests x
+        JOIN public.strategy_plans p ON p.plan_id=x.plan_id AND p.plan_hash=x.plan_hash
+          AND p.strategy_id=x.strategy_id AND p.account_id=x.account_id AND p.strategy_run_id=x.strategy_run_id
+        JOIN public.hosted_execution_grants g ON g.grant_id=x.grant_id
+          AND g.owner_id=x.owner_id AND g.account_id=x.account_id AND g.strategy_id=x.strategy_id
+          AND g.version_id=x.version_id AND g.source_sha256=x.source_sha256 AND g.policy_hash=x.policy_hash
+          AND x.decision_at >= g.issued_at AND x.decision_at < least(g.expires_at, g.revoked_at, g.superseded_at, 'infinity')
+        JOIN public.strategy_run_bindings b ON b.strategy_run_id=x.strategy_run_id
+          AND b.owner_id=x.owner_id AND b.account_id=x.account_id AND b.strategy_id=x.strategy_id
+          AND b.execution_environment='live'
+        WHERE x.account_id=:account AND x.strategy_id=:strategy AND x.execution_environment='live'
+          AND x.status='executed' AND x.authorization_mode='autonomous' AND x.decision_kind='automatic'
+          AND x.plan_id=ANY(CAST(:plans AS uuid[]))
+    """), dict(account=account, strategy=strategy, plans=[p for p, _ in origins if p])).all()
+    if (len(requests) != len(origins)
+            or {(r.plan_id, r.strategy_run_id) for r in requests} != origins
+            or len({r.grant_id for r in requests}) != 1):
+        raise ValueError("MIS grant ownership unverified")
+    return requests[0].grant_id, {token: entries[token][-1][1] for token in mis}
+
+
 def _authority(db, factory, grant, now):
     auth = ExecutionAuthorizationService(factory)
     strategy = db.get(HostedStrategy, grant.strategy_id)
     version = db.get(HostedStrategyVersion, grant.version_id)
-    if (strategy.owner_id != grant.owner_id or version.strategy_id != strategy.id
-            or grant.policy_snapshot.get(KEY) != {"policy_version": 1, "exit_product": "MIS"}
-            or "shared_options_funding" in grant.policy_snapshot):
-        raise ValueError("Setup stop grant binding changed")
+    threshold = _stop_threshold(db, grant, grant.account_id, grant.strategy_id)
     current = auth.policy_snapshot(db, strategy)
     result = auth.evaluate(
         strategy_id=strategy.id, mode=strategy.authorization_mode, account_id=grant.account_id,
@@ -129,7 +202,7 @@ def _authority(db, factory, grant, now):
     )
     if not result["authorized"] or current["admission"]["account_id"] != grant.account_id:
         raise ValueError("Setup stop authority unavailable")
-    return _amount(current["admission"]["daily_loss_budget_inr"])
+    return threshold
 
 
 def _risk_day(db, account, now):
@@ -168,7 +241,7 @@ def _position(row, reconciliation, now):
     return result
 
 
-def read_book(db, factory, account, strategy, now, *, ticks=None):
+def read_book(db, factory, account, strategy, now, *, ticks=None, with_origin=False):
     from backend.journaling.repositories.strategy_trades import load_strategy_evidence
     from .corporate_actions import open_case
 
@@ -221,6 +294,8 @@ def read_book(db, factory, account, strategy, now, *, ticks=None):
             or len(rows) != len(quantities)
             or {(r.instrument_token, r.product): r.net_quantity for r in rows} != quantities):
         raise ValueError("Setup inventory and fills disagree")
+    if with_origin:
+        return net, quantities, _origin(db, account, strategy, now, fills, quantities)
     return net, quantities
 
 
@@ -245,7 +320,7 @@ def _latched(row):
                      bool(row.notified_at), bool(row.resolved_at))
 
 
-def observe(factory, account, strategy, now, *, ticks=None):
+def observe(factory, account, strategy, now, *, ticks=None, admission=False):
     """Used both before an increase and on independent monitor observations."""
     with factory() as db:
         previous = _breach(db, account, strategy)
@@ -253,18 +328,32 @@ def observe(factory, account, strategy, now, *, ticks=None):
             if previous.risk_day >= session_date(now) or not previous.resolved_at:
                 return _latched(previous)
             _risk_day(db, account, now)
-        grant = db.execute(select(HostedExecutionGrant).where(
+        grants = {g.grant_id: g for g in db.scalars(_monitor_grants().where(
             HostedExecutionGrant.account_id == account, HostedExecutionGrant.strategy_id == strategy,
-            HostedExecutionGrant.execution_environment == "live", HostedExecutionGrant.status == "active",
-        )).scalar_one_or_none()
-        if grant is None or KEY not in grant.policy_snapshot:
+        )) if KEY in g.policy_snapshot}
+        if not grants:
             return StopCheck()
         if not setup_loss_stop_supported():
             raise ValueError("Setup protection monitor is disabled")
-        threshold = _authority(db, factory, grant, now)
         day = _risk_day(db, account, now)
-        net, _ = read_book(db, factory, account, strategy, now, ticks=ticks)
+        net, _, (origin, _) = read_book(db, factory, account, strategy, now, ticks=ticks, with_origin=True)
+        if origin:
+            grant = grants.get(origin)
+            if not grant:
+                if any(g.status == "active" for g in grants.values()):
+                    raise ValueError("Active stop does not own open MIS inventory")
+                return StopCheck()
+            threshold = _stop_threshold(db, grant, account, strategy)
+        else:
+            grant = next((g for g in grants.values() if g.status == "active"), None)
+            if not grant:
+                return StopCheck()
+            threshold = _authority(db, factory, grant, now)
         if net > -threshold:
+            if origin and admission:
+                # A retired grant can reduce its own inventory only. Never let
+                # its stop replace the current admission policy for an increase.
+                _authority(db, factory, grant, now)
             return StopCheck(True)
         # A decision refused by the caller can roll its transaction back.
         # Commit the latch separately so a rebound cannot erase the breach.
@@ -281,7 +370,7 @@ def observe(factory, account, strategy, now, *, ticks=None):
 
 def admission_check(factory, account, strategy, now):
     try:
-        return observe(factory, account, strategy, now)
+        return observe(factory, account, strategy, now, admission=True)
     except Exception as exc:
         logger.warning("Setup loss evidence unavailable (%s)", type(exc).__name__)
         return StopCheck(True, "SETUP_DAILY_LOSS_UNAVAILABLE")

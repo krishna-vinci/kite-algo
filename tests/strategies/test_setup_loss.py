@@ -85,10 +85,10 @@ async def test_timer_routes_only_verified_setup_short_to_governed_reducer(monkey
     row = dict(instrument_type="EQ", exchange="NSE", tradingsymbol="TEST", instrument_token=1,
                product="MIS", net_quantity=-10)
     book = [row, {**row, "product": "CNC", "net_quantity": 20}]
-    targets = monitor._verified_targets("A", "S", "run", book, {1: -10})
+    targets = monitor._verified_targets("A", "S", {1: "run"}, book, {1: -10})
     assert len(targets) == 1 and targets[0].close_side == "BUY" and targets[0].product == "MIS"
     with pytest.raises(ValueError):
-        monitor._verified_targets("A", "S", "run", [*book, {**row, "instrument_type": "PE"}], {1: -10})
+        monitor._verified_targets("A", "S", {1: "run"}, [*book, {**row, "instrument_type": "PE"}], {1: -10})
     executor = SimpleNamespace(reduce=AsyncMock())
     monkeypatch.setattr(monitor, "_scopes", lambda _: {("A", "S")})
     monkeypatch.setattr(monitor, "_in_session", lambda _: True)

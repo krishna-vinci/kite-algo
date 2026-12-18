@@ -120,6 +120,7 @@ class _FakeSubmissions:
         state,
         broker_order_ids=(),
         detail=None,
+        delta_snapshot=None,
         merge_detail=True,
         consumer_token=None,
         awaiting_reply=False,
@@ -148,6 +149,8 @@ class _FakeSubmissions:
                 return {}
         if broker_order_ids:
             row["broker_order_ids"] = [str(value) for value in broker_order_ids]
+        if delta_snapshot is not None:
+            row["delta_snapshot"] = dict(delta_snapshot)
         merged = dict(row.get("detail") or {}) if merge_detail else {}
         merged.update(dict(detail or {}))
         row["detail"] = merged
@@ -702,6 +705,7 @@ def test_option_increase_rechecks_incident_at_writer(hedged_entry, monkeypatch, 
     broker = Broker()
     adapter = _adapter(broker=broker)
     adapter.session_factory = nullcontext
+    adapter._check_trading_funding = Mock()
     adapter.barrier = Mock()
     adapter.admission = SimpleNamespace(market_session_state=lambda *_: {"open": True})
     parent, short, _ = hedged_entry
@@ -719,6 +723,74 @@ def test_option_increase_rechecks_incident_at_writer(hedged_entry, monkeypatch, 
         assert not broker.intents
     else:
         assert result["state"] == "pending" and len(broker.intents_of("place_order")) == 1
+
+
+@pytest.mark.parametrize("case,cash,error", [
+    ("existing", 1500, None),
+    ("funded", 1500, None),
+    ("cash_changed", 1499, "ACCOUNT_FUNDING_EXCEEDED"),
+    ("revoked", 1500, "ACCOUNT_FUNDING_UNVERIFIED"),
+])
+def test_trading_increase_rechecks_reserved_funding_at_writer(monkeypatch, case, cash, error):
+    from contextlib import nullcontext
+    from backend.strategies import shared_options
+
+    account, strategy = "kite:A", "stg-A"
+    plan = {"plan_id": "plan-1", "account_id": account, "strategy_id": strategy, "plan_kind": "target_futures"}
+    policy = shared_options.normalize_policy({
+        "policy_version": 1, "trading_budget_inr": 2000, "investing_reserve_inr": 300, "cash_buffer_inr": 200,
+    }, account, "live")
+    margin = {"as_of": NOW.isoformat(), "account_scope": account, "required_margin_inr": 1000}
+    if case != "existing":
+        margin["account_funding"] = policy
+    holder = SimpleNamespace(
+        canonical_strategy_id=strategy, plan_id=plan["plan_id"], hold_status="active", hold_notional_inr=1000,
+        grant_id="grant", policy_hash="policy", version_id="version",
+    )
+    grant = SimpleNamespace(
+        policy_snapshot={"account_funding": policy}, grant_id=holder.grant_id,
+        policy_hash=holder.policy_hash, version_id=holder.version_id,
+    )
+    monkeypatch.setattr(shared_options, "funding_grants", Mock(
+        return_value={strategy: grant} if case in {"funded", "cash_changed"} else {},
+    ))
+    monkeypatch.setattr(shared_options, "grant_matches_plan", Mock(return_value=True))
+
+    class Broker(_FakeBroker):
+        async def handle(self, intent, *, context=None):
+            await context["before_send"](kite)
+            return await super().handle(intent, context=context)
+
+    kite = SimpleNamespace(margins=Mock(return_value={"equity": {"available": {"live_balance": cash}}}))
+    broker = Broker()
+    adapter = _adapter(broker=broker)
+    db = Mock(get=Mock(return_value=holder), begin=nullcontext)
+    db.execute.side_effect = [
+        Mock(all=Mock(return_value=[(holder, {"legs": [{"product": "NRML"}]}, None, None)])),
+        Mock(scalars=Mock(return_value=[])),
+    ] * 2
+    adapter.session_factory = lambda: nullcontext(db)
+    adapter.ledger = Mock()
+    adapter.admission = SimpleNamespace(market_session_state=lambda *_: {"open": True})
+    adapter._check_reservation = Mock(return_value={
+        "account_id": account, "strategy_id": strategy, "reservation_id": "hold",
+        "reserved_notional_inr": holder.hold_notional_inr, "margin_evidence": margin,
+    })
+    adapter.barrier = Mock()
+    spec = replace(
+        _spec(lane="target_futures", release_rule=RULE_IMMEDIATE, depends_on=()),
+        product="NRML", exchange="NFO", broker_exchange="NFO",
+    )
+    outcome = asyncio.run(adapter.dispatch_step(
+        plan, spec, binding={}, account_id=account, strategy_id=strategy, quote=_quote(),
+    ))
+    assert kite.margins.call_count == int(case in {"funded", "cash_changed"})
+    if error:
+        assert outcome["state"] == "rejected"
+        assert outcome["detail"]["not_sent"] and outcome["detail"]["message"] == error
+        assert not broker.intents
+    else:
+        assert outcome["state"] == "pending" and len(broker.intents) == 1
 
 
 @pytest.mark.parametrize("net,ownership,reason", [
@@ -775,6 +847,119 @@ def test_live_option_reduction_checks_kite_before_placing(monkeypatch, net, owne
         assert outcome["detail"]["not_sent"] is True
         assert outcome["detail"]["message"] == reason
         assert broker.intents == []
+
+
+@pytest.mark.parametrize(("broker_net", "owner", "working", "reason"), [
+    (75, "stg-A", False, None),
+    (150, "stg-A", False, "ROLL_BROKER_POSITION_CHANGED"),
+    (75, "stg-B", False, "ROLL_POSITION_OWNERSHIP_UNVERIFIED"),
+    (75, "stg-A", True, "BROKER_ORDER_WORKING"),
+])
+def test_live_roll_remainder_freezes_the_sent_size_and_rechecks_ownership(monkeypatch, broker_net, owner, working, reason):
+    from contextlib import nullcontext
+    from backend.broker_api.orders import admission
+    from backend.strategies.live_sequence import RULE_ROLL_CLOSE_RELEASED
+
+    leg = {"instrument_id": "old", "tradingsymbol": "OLDFUT", "exchange": "NFO",
+           "broker_token": 42, "product": "NRML", "signed_quantity": -150, "reference_price": 100, "lot_size": 75}
+    plan = {"plan_id": "plan-1", "plan_kind": "target_futures", "strategy_id": "stg-A", "account_id": "kite:A",
+            "resolved_plan": {"legs": [leg], "roll": {"role": "close_old"}}}
+    coordinate = {"exchange": "NFO", "tradingsymbol": "OLDFUT", "product": "NRML"}
+    kite = SimpleNamespace(
+        positions=lambda: {"net": [{**coordinate, "quantity": broker_net, "instrument_token": 42,
+                                    "day_buy_quantity": 150, "day_sell_quantity": 75}]},
+        orders=lambda: [{**coordinate, "status": "OPEN"}] if working else [],
+    )
+    pending = []
+    monkeypatch.setattr(admission, "open_claims", lambda *_args, **_kwargs: pending)
+
+    class Boundary(_FakeBroker):
+        async def handle(self, intent, *, context=None):
+            order = intent.payload["order"]
+            attempted.append(submissions.rows[("plan-1", 1)]["delta_snapshot"]["quantity"])
+            pending[:] = [{"state": "pending", "side": order["transaction_type"], "broker_order_id": None,
+                           "filled_quantity": 0, "client_order_ref": order["attribution"]["client_order_ref"]}]
+            await context["before_send"](kite)
+            return await super().handle(intent, context=context)
+
+    attempted = []
+    submissions = _FakeSubmissions()
+    adapter = _adapter(broker=Boundary(), submissions=submissions)
+    adapter.position_reader = lambda **_: 75
+    db = Mock()
+    db.execute.return_value.mappings.return_value = [{
+        "strategy_id": owner, "canonical_instrument_id": "old", "instrument_token": 42,
+        "net_quantity": 75, "unresolved_reason": None,
+    }]
+    adapter.session_factory = lambda: nullcontext(db)
+    adapter.admission = SimpleNamespace(market_session_state=lambda *_args: {"open": True})
+    adapter.barrier = SimpleNamespace(record_work_event_once=Mock())
+    spec = replace(
+        _spec(step_no=1, lane="futures_roll", release_rule=RULE_ROLL_CLOSE_RELEASED, depends_on=()),
+        broker_exchange="NFO", broker_symbol="OLDFUT", product="NRML", side="SELL",
+        instrument_id="old", current_quantity=150, target_quantity=0, quantity=150, delta=-150, increases_exposure=False,
+        lot_size=75,
+    )
+    adapter.position_reader = lambda **_: 50
+    with pytest.raises(LiveRefusal) as refuse:
+        adapter._roll_close_size(plan, spec, authority=None, binding={}, evidence={})
+    assert refuse.value.reason_code == "ROLL_CLOSE_REMAINDER_NOT_WHOLE_LOT"
+    adapter.position_reader = lambda **_: 75
+
+    outcome = asyncio.run(adapter.dispatch_step(
+        plan, spec, binding={"strategy_run_id": "run-1"}, account_id="kite:A", strategy_id="stg-A",
+        quote=_quote(instrument_id="old"),
+        execution_order={"order_type": "LIMIT", "price": 100},
+    ))
+
+    assert attempted == [75]
+    assert outcome["delta_snapshot"]["quantity"] == 75
+    assert outcome["detail"]["frozen_quantity"] == 150
+    if reason:
+        assert outcome["state"] == "rejected" and outcome["detail"]["message"] == reason
+        assert not adapter.intent_handler.intents
+    else:
+        assert outcome["state"] == "pending"
+        assert [intent.payload["order"]["quantity"] for intent, _ in adapter.intent_handler.intents] == [75]
+
+
+@pytest.mark.parametrize(("old_net", "new_net"), [(150, 0), (75, 0), (150, 75)])
+def test_new_roll_contract_needs_unchanged_old_inventory_and_acquisition_size(monkeypatch, old_net, new_net):
+    from contextlib import nullcontext
+    from backend.broker_api.orders import admission
+    from backend.broker_api.orders.writer import OrderNotSent
+
+    old = {"instrument_id": "old", "exchange": "NFO", "tradingsymbol": "OLDFUT", "product": "NRML",
+           "broker_token": 42, "signed_quantity": 150}
+    new = {**old, "instrument_id": "new", "tradingsymbol": "NEWFUT", "broker_token": 43}
+    plan = {"plan_id": "plan-1", "strategy_id": "stg-A", "account_id": "kite:A",
+            "resolved_plan": {"target_kind": "target_futures", "roll": {"role": "open_new"},
+                              "legs": [new], "old_legs": [old]}}
+    positions = [{
+        "exchange": leg["exchange"], "tradingsymbol": leg["tradingsymbol"], "product": leg["product"],
+        "instrument_token": leg["broker_token"], "quantity": net, "day_buy_quantity": net, "day_sell_quantity": 0,
+    } for leg, net in [(old, old_net), (new, new_net)] if net]
+    kite = SimpleNamespace(positions=lambda: {"net": positions}, orders=lambda: [])
+    monkeypatch.setattr(admission, "open_claims", lambda *_args, **_kwargs: [])
+    adapter = _adapter()
+    adapter.position_reader = lambda **_: 150
+
+    def read(_query, params):
+        rows = [] if params["symbol"] == "NEWFUT" else [{
+            "strategy_id": "stg-A", "canonical_instrument_id": "old", "instrument_token": 42,
+            "net_quantity": 150, "unresolved_reason": None,
+        }]
+        return SimpleNamespace(mappings=lambda: rows)
+
+    adapter.session_factory = lambda: nullcontext(SimpleNamespace(execute=read))
+    spec = _spec(quantity=150)
+    check = adapter._check_roll_open_at_handoff(kite, plan, spec, 150, "BUY")
+    if old_net == 150 and new_net == 0:
+        asyncio.run(check)
+    else:
+        with pytest.raises(OrderNotSent) as exc:
+            asyncio.run(check)
+        assert exc.value.detail == "ROLL_BROKER_POSITION_CHANGED"
 
 
 class LimitTimeoutTests(unittest.TestCase):

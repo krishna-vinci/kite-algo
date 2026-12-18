@@ -1861,6 +1861,7 @@ async def create_execution_grant(
             version_id=payload.version_id,
             execution_environment=payload.execution_environment,
             setup_loss_stop=payload.setup_loss_stop,
+            account_funding=payload.account_funding.model_dump() if payload.account_funding else None,
             shared_options_funding=(
                 payload.shared_options_funding.model_dump() if payload.shared_options_funding else None
             ),

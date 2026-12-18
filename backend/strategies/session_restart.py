@@ -76,18 +76,23 @@ def authorized(repo, db, strategy, job):
     if strategy.authorization_mode == "approval_based":
         return job.execution_mode == "paper" and auth._latest_grant(db, strategy.id, None) is None
     version = db.get(HostedStrategyVersion, job.version_id)
-    snapshot = auth.policy_snapshot(db, strategy)
+    active = auth._active_grant_view(
+        db, strategy.id, account_id=job.account_scope, environment=job.execution_mode,
+    )
+    if active is None or version is None:
+        return False
+    snapshot = auth.policy_snapshot(db, strategy, grant_id=active["grant_id"])
     check = auth.evaluate(
         strategy_id=strategy.id, mode=strategy.authorization_mode, account_id=job.account_scope,
         environment=job.execution_mode, version_id=job.version_id, source_sha256=version.source_sha256,
-        policy_hash=auth.policy_hash_for(snapshot), session=db,
+        policy_hash=auth.policy_hash_for(snapshot), grant_id=active["grant_id"], session=db,
     )
     grant = check["grant"]
     return (
         check["authorized"] and grant["owner_id"] == job.owner_id
         and grant["canonical_strategy_id"] == job.strategy_id
         and grant["issued_at"] <= job.created_at and grant["created_at"] <= job.created_at
-        and snapshot["admission"]["account_id"] == job.account_scope
+        and (snapshot["admission"] or {}).get("account_id") == job.account_scope
         and not ({"shared_options_funding", "setup_loss_stop", "uncovered_option_scope"} & snapshot.keys())
     )
 

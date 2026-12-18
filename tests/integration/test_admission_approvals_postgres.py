@@ -203,7 +203,7 @@ def seed_world(sf, *, allocation=10000.0):
     )
 
 
-def seed_plan(sf, plan_id, *, plan_hash="h" * 64, strategy_id="stg-A"):
+def seed_plan(sf, plan_id, *, plan_hash="h" * 64, strategy_id="stg-A", product="CNC"):
     _exec(
         sf,
         "INSERT INTO public.strategy_plans "
@@ -219,7 +219,7 @@ def seed_plan(sf, plan_id, *, plan_hash="h" * 64, strategy_id="stg-A"):
             "sid": strategy_id,
             "hash": plan_hash,
             "resolved": '{"legs": [{"instrument_id": "a0000000-0000-0000-0000-000000000001", '
-                        '"product": "CNC", "tradingsymbol": "RELIANCE", "broker_exchange": "NSE", '
+                        f'"product": "{product}", "tradingsymbol": "RELIANCE", "broker_exchange": "NSE", '
                         '"broker_symbol": "RELIANCE", "signed_quantity": 10, '
                         '"reference_price": 100.0}]}',
             "gen": G1,
@@ -757,7 +757,14 @@ class TestCapacityRace(_PgTestCase):
         assert _scalar(sf, "SELECT COUNT(*) FROM public.order_request_steps") == 0
 
     def test_two_code_grants_compete_for_one_trading_budget(self):
+        self._assert_trading_budget_race(allocated=False)
+
+    def test_individual_grants_opt_into_one_trading_budget_without_losing_allocations(self):
+        self._assert_trading_budget_race(allocated=True)
+
+    def _assert_trading_budget_race(self, *, allocated):
         from concurrent.futures import ThreadPoolExecutor
+        from dataclasses import replace
         from backend.strategies.execution_authorization import ExecutionAuthorizationService
         from backend.strategies.models import HostedExecutionRequest, StrategyJob
         from backend.strategies.repository import SqlAlchemyStrategyRepository
@@ -781,10 +788,15 @@ class TestCapacityRace(_PgTestCase):
                 parameters_schema={"type": "object"}, capabilities_snapshot={"schema_version": 1},
                 created_by="app:owner", risk_policy={"allowed_structure_families": ["vertical_spread"]},
             )
+            if allocated:
+                _exec(sf, "INSERT INTO public.strategy_admission_policies "
+                      "(strategy_id, account_id, allocation_inr, updated_by) "
+                      "VALUES (:sid, 'kite:A', 7000, 'app:owner')", {"sid": sid})
             auth.set_mode("app:owner", sid, "autonomous", actor="app:owner")
             grant = auth.issue_grant(
                 "app:owner", sid, actor="app:owner", idempotency_key=f"key-{pid}", version_id=version.id,
-                execution_environment="paper", shared_options_funding=pool, now=NOW,
+                execution_environment="paper", shared_options_funding=None if allocated else pool,
+                account_funding=pool if allocated else None, now=NOW,
             )["grant"]
             with sf.begin() as session:
                 session.add(StrategyJob(
@@ -807,11 +819,17 @@ class TestCapacityRace(_PgTestCase):
             claims.append(ClaimRequest(
                 plan_id=pid, strategy_id=sid, account_id="kite:A", evaluation_id=f"eval-{pid}",
                 execution_environment="paper", requirement_inr=6000, valid_until=NOW + timedelta(hours=1),
-                account_capacity_inr=50000, margin_evidence=grant["policy_snapshot"],
+                account_capacity_inr=50000, margin_evidence=None if allocated else grant["policy_snapshot"],
+                allocation_inr=7000 if allocated else None,
             ))
 
         barrier = threading.Barrier(2)
         ledger = ReservationLedger(session_factory=sf)
+
+        if allocated:
+            with pytest.raises(CapacityExceeded) as refused:
+                ledger.claim(replace(claims[0], allocation_inr=None), now=NOW)
+            assert refused.value.detail["reason"] == "allocation_changed"
 
         def race(request):
             barrier.wait(timeout=30)
@@ -823,11 +841,34 @@ class TestCapacityRace(_PgTestCase):
         with ThreadPoolExecutor(max_workers=2) as workers:
             result = dict(workers.map(race, claims))
         assert set(result) == {"ok", "refused"}, result
-        assert result["refused"]["scope"] == "shared_trading_budget"
-        assert result["refused"]["shared_options_funding"]["available_inr"] == 4000
+        assert result["refused"]["scope"] == ("account_funds" if allocated else "shared_trading_budget")
+        key = "account_funding" if allocated else "shared_options_funding"
+        assert result["refused"][key]["available_inr"] == 4000
         winner = next(c for c in claims if c.plan_id == result["ok"]["plan_id"])
         assert ledger.claim(winner, now=NOW)["reservation_id"] == result["ok"]["reservation_id"]
         assert _scalar(sf, "SELECT COUNT(*) FROM public.hosted_execution_requests WHERE hold_status='active'") == 1
+
+        return sf, ledger
+
+    def test_legacy_allocations_keep_cash_buffer_and_investing_reserve_outside_shared_cap(self):
+        sf, ledger = self._assert_trading_budget_race(allocated=False)
+        for pid, product in [(PLAN_A, "MIS"), (PLAN_B, "CNC")]:
+            seed_plan(sf, pid, product=product)
+            seed_hold_holder(sf, plan_id=pid, strategy_id="stg-A", account_id="kite:A", execution_environment="paper")
+
+        def reserve(pid, amount, usable):
+            return ledger.claim(ClaimRequest(
+                plan_id=pid, strategy_id="stg-A", account_id="kite:A", evaluation_id=f"eval-{pid}",
+                execution_environment="paper", requirement_inr=amount, valid_until=NOW + timedelta(hours=1),
+                account_capacity_inr=usable, allocation_inr=10000,
+            ), now=NOW)
+
+        # 6000 already pending, 500 buffered, 2000 reserved for delivery.
+        with pytest.raises(CapacityExceeded) as refused:
+            reserve(PLAN_A, 6000, 14499)
+        assert refused.value.detail["account_funding"]["available_inr"] == 5999
+        assert reserve(PLAN_A, 6000, 14500)["reserved_notional_inr"] == 6000
+        assert reserve(PLAN_B, 1000, 14500)["reserved_notional_inr"] == 1000
 
     def test_two_plans_one_capacity_yields_exactly_one_reservation(self):
         sf = self.make_db()
