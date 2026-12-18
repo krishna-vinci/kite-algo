@@ -1,0 +1,64 @@
+"""Offline checks of the runner deployment contract. No engine or worker launch."""
+
+from pathlib import Path
+import subprocess
+
+import pytest
+import yaml
+
+import supervisor_entrypoint as entrypoint
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_isolated_runner_and_worker_only_socket_share_no_credentials():
+    services = yaml.safe_load((ROOT / "compose.supervisor.yml").read_text())["services"]
+    gateway = services["worker-gateway"]
+    runner = services["strategy-runner"]
+    image = (ROOT / "Dockerfile.supervisor").read_text()
+    for service in (runner, gateway):
+        assert f" AS {service['build']['target']}\n" in image
+        assert not service.get("privileged") and not service.get("cap_add")
+        assert "docker.sock" not in str(service["volumes"])
+    assert "bubblewrap socat" in image
+    assert 'ENTRYPOINT ["python", "/app/supervisor_entrypoint.py"]' in image
+    assert "USER 10003:${CHILD_GID}" in image
+    assert not {"ports", "environment", "env_file", "secrets"} & gateway.keys()
+    assert gateway["network_mode"] == "service:finance-app"
+    assert gateway["read_only"] and gateway["cap_drop"] == ["ALL"]
+    assert "./documents/operations/worker-gateway.nginx.conf:/etc/nginx/worker.conf:ro" in gateway["volumes"]
+    assert "worker_gateway:/run/kite-worker" in gateway["volumes"]
+    assert runner["depends_on"]["worker-gateway"]["condition"] == "service_healthy"
+    mount = next(v for v in runner["volumes"] if isinstance(v, dict) and v["source"] == "worker_gateway")
+    assert mount["read_only"] and mount["volume"]["nocopy"]
+    socket = runner["environment"]["HOSTED_SUPERVISOR_WORKER_SOCKET"]
+    assert socket == mount["target"] + "/api.sock"
+    assert f"listen unix:{socket};" in (ROOT / "documents/operations/worker-gateway.nginx.conf").read_text()
+
+
+def test_live_runner_refuses_unisolated_launch(monkeypatch):
+    monkeypatch.setenv("HOSTED_LIVE_SESSION_RESTART", "1")
+    monkeypatch.setenv("HOSTED_SUPERVISOR_CHILD_ISOLATION", "off")
+    with pytest.raises(SystemExit, match="requires bwrap"):
+        entrypoint.check_isolation()
+
+
+def test_live_runner_probes_as_child_and_fails_closed_on_namespace_denial(monkeypatch):
+    monkeypatch.setenv("HOSTED_LIVE_SESSION_RESTART", "1")
+    monkeypatch.setenv("HOSTED_SUPERVISOR_CHILD_ISOLATION", "")
+    monkeypatch.setenv("HOSTED_SUPERVISOR_CHILD_UID", "10002")
+    monkeypatch.setenv("HOSTED_SUPERVISOR_CHILD_GID", "10002")
+    monkeypatch.setattr(entrypoint.os, "chown", lambda *args: None)
+    monkeypatch.setattr(entrypoint, "isolate", lambda *args: (["bwrap", "python", "-I", "/bootstrap.py"], {}))
+
+    def denied(command, **options):
+        assert command[:4] == ["bwrap", "python", "-I", "-c"]
+        assert options["user"] == options["group"] == 10002
+        assert options["extra_groups"] == [] and options["env"] == {}
+        assert options["check"] and options["timeout"] == 10
+        raise subprocess.CalledProcessError(1, command)
+
+    monkeypatch.setattr(entrypoint.subprocess, "run", denied)
+    with pytest.raises(subprocess.CalledProcessError):
+        entrypoint.check_isolation()

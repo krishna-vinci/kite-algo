@@ -49,6 +49,7 @@ func (defaultTickerFactory) New(apiKey, accessToken string) tickerClient {
 type feedPartition struct {
 	epoch     string
 	sequence  atomic.Uint64
+	retired   atomic.Bool
 	published atomic.Pointer[time.Time]
 }
 
@@ -194,18 +195,6 @@ func (s *KiteShard) startLocked(accessToken string) {
 	ticker.OnNoReconnect(func(attempt int) {
 		s.handleNoReconnect(ctx, attempt)
 	})
-	ticker.OnTick(func(tick kitemodels.Tick) {
-		s.receiveTick(ctx, tick)
-	})
-	ticker.OnOrderUpdate(func(order kiteconnect.Order) {
-		if ctx.Err() != nil {
-			return
-		}
-		log.Printf("shard=%d order update received order_id=%s status=%s", s.id, order.OrderID, order.Status)
-		if s.onOrderUpdate != nil {
-			s.onOrderUpdate(order, s.id)
-		}
-	})
 	s.ctx = ctx
 	s.cancel = cancel
 	s.ticker = ticker
@@ -285,9 +274,8 @@ func (s *KiteShard) syncLocked(previous OwnerSubscriptions) error {
 
 // The Kite SDK delivers ticks serially per connection. Allocate the ID before
 // enrichment or Redis I/O, so even a failed publication leaves a visible gap.
-func (s *KiteShard) receiveTick(ctx context.Context, tick kitemodels.Tick) {
-	feed := s.feed.Load()
-	if ctx.Err() != nil || feed == nil || s.onTick == nil {
+func (s *KiteShard) receiveTick(ctx context.Context, feed *feedPartition, tick kitemodels.Tick) {
+	if ctx.Err() != nil || feed != s.feed.Load() || feed.retired.Load() || s.onTick == nil {
 		return
 	}
 	sequence := feed.sequence.Add(1)
@@ -312,7 +300,22 @@ func (s *KiteShard) handleConnect(ctx context.Context) {
 		return
 	}
 	now := time.Now().UTC()
-	s.feed.Store(&feedPartition{epoch: strconv.FormatInt(now.UnixNano(), 10)})
+	feed := &feedPartition{epoch: strconv.FormatInt(now.UnixNano(), 10)}
+	s.feed.Store(feed)
+	// The SDK joins its previous reader before OnConnect and starts the new
+	// reader afterwards. Bind callbacks here so a delayed call keeps its epoch.
+	s.ticker.OnTick(func(tick kitemodels.Tick) {
+		s.receiveTick(ctx, feed, tick)
+	})
+	s.ticker.OnOrderUpdate(func(order kiteconnect.Order) {
+		if ctx.Err() != nil || feed != s.feed.Load() || feed.retired.Load() {
+			return
+		}
+		log.Printf("shard=%d order update received order_id=%s status=%s", s.id, order.OrderID, order.Status)
+		if s.onOrderUpdate != nil {
+			s.onOrderUpdate(order, s.id)
+		}
+	})
 	s.lastConnectAt = &now
 	s.connected = true
 	s.status = "connected"
@@ -342,6 +345,13 @@ func (s *KiteShard) handleError(ctx context.Context, err error) {
 	s.signalStateChange()
 }
 
+// Keep the last cursor visible in disconnected snapshots.
+func (s *KiteShard) retireFeedLocked() {
+	if feed := s.feed.Load(); feed != nil {
+		feed.retired.Store(true)
+	}
+}
+
 func (s *KiteShard) handleClose(ctx context.Context, code int, reason string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -350,6 +360,7 @@ func (s *KiteShard) handleClose(ctx context.Context, code int, reason string) {
 	}
 	now := time.Now().UTC()
 	s.lastDisconnectAt = &now
+	s.retireFeedLocked()
 	s.connected = false
 	s.status = fmt.Sprintf("closed:%d", code)
 	if reason != "" {
@@ -364,6 +375,7 @@ func (s *KiteShard) handleReconnect(ctx context.Context, attempt int, _ time.Dur
 	if ctx != s.ctx || (ctx != nil && ctx.Err() != nil) {
 		return
 	}
+	s.retireFeedLocked()
 	s.connected = false
 	s.status = fmt.Sprintf("reconnecting:%d", attempt)
 	s.signalStateChange()
@@ -375,6 +387,7 @@ func (s *KiteShard) handleNoReconnect(ctx context.Context, attempt int) {
 	if ctx != s.ctx || (ctx != nil && ctx.Err() != nil) {
 		return
 	}
+	s.retireFeedLocked()
 	s.connected = false
 	s.status = fmt.Sprintf("no_reconnect:%d", attempt)
 	s.signalStateChange()

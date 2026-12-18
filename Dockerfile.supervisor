@@ -1,3 +1,14 @@
+# Worker-only Unix gateway. The named volume inherits the private directory
+# owner on first mount. Only the runner's child group needs to traverse it.
+FROM nginx:stable-alpine AS worker-gateway
+ARG CHILD_GID=10002
+RUN apk add --no-cache curl \
+    && mkdir -p /run/kite-worker \
+    && chown 10003:"$CHILD_GID" /run/kite-worker \
+    && chmod 0750 /run/kite-worker
+USER 10003:${CHILD_GID}
+ENTRYPOINT ["/bin/sh", "-ec", "umask 007; exec nginx -p /run/kite-worker/ -c /etc/nginx/worker.conf -e stderr"]
+
 # Supervisor image for the hosted-strategy runner.
 #
 # The supervisor process runs as root inside the container only so it can install
@@ -5,10 +16,14 @@
 # The *child* runs as an unprivileged, distinct OS identity (uid/gid 10002) and
 # is the boundary that matters. This is a trusted single-operator setup — it is
 # NOT a claim of complete security isolation.
-FROM python:3.14-slim
+FROM python:3.14-slim AS supervisor
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends bubblewrap socat tzdata \
+    && rm -rf /var/lib/apt/lists/*
 
 # Dependencies are the hosted child's SDK runtime, installed at BUILD time.
 # The supervisor itself is standard-library only (urllib/subprocess), and it
@@ -46,6 +61,8 @@ COPY sdk/python/kite_algo_worker/ /tmp/sdk/kite_algo_worker/
 RUN pip install --no-cache-dir "/tmp/sdk[indicators]" && rm -rf /tmp/sdk
 
 COPY backend/ /app/backend/
+COPY supervisor_entrypoint.py /app/
 
 # No database credentials are provided to this image's default command.
+ENTRYPOINT ["python", "/app/supervisor_entrypoint.py"]
 CMD ["python", "-m", "backend.strategies.supervisor"]

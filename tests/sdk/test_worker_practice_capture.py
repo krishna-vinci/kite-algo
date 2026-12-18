@@ -265,21 +265,26 @@ def test_supervisor_refused_tape_can_run_without_capture(setup, monkeypatch, cap
     assert "host recording quota" in caplog.text
 
 
-def test_session_clock_replays_all_committed_slots_without_waiting(setup, monkeypatch):
+@pytest.mark.parametrize("catch_up", [False, True])
+def test_session_clock_replays_all_committed_slots_without_waiting(setup, monkeypatch, catch_up):
     source, ctx, _ = setup
-    source.write_text('''
+    trigger = 'Trigger(1, "weekly", "NSE", catch_up_seconds=30)' if catch_up else 'Trigger(1, "session", "NSE", every=1)'
+    expected = [(0, True)] if catch_up else [(0, False), (1, False), (2, False)]
+    source.write_text(f'''
 from kite_algo_worker.cadence import Trigger
 
 def main(ctx):
-    cadence = ctx.cadence(Trigger(1, "session", "NSE", every=1))
+    cadence = ctx.cadence({trigger})
     def decide(inputs):
-        return {"proposal": None, "next_state": {"last_slot": inputs["watermark"]["slot"]}}
-    slots = [result["next_state"]["last_slot"] for result in cadence.run_clock(decide)]
-    assert slots == [0, 1, 2]
+        return {{"proposal": None, "next_state": {{"last_slot": inputs["watermark"]["slot"],
+                                                     "caught_up": inputs["watermark"].get("catch_up", False)}}}}
+    slots = [(result["next_state"]["last_slot"], result.get("catch_up", False))
+             for result in cadence.run_clock(decide, intended_day="2026-12-17" if {catch_up!r} else None)]
+    assert slots == {expected!r}
 ''')
     start = datetime(2026, 12, 17, 4, tzinfo=timezone.utc)
-    close = start + timedelta(seconds=3)
-    now = start
+    close = start + timedelta(seconds=45 if catch_up else 3)
+    now = start + timedelta(seconds=15 if catch_up else 0)
     ctx.run.config.hosted_occurrence = {
         "evaluation_kind": "session_occurrence", "schedule_id": "fixture-clock", "session_date": "2026-12-17",
         "opens_at": start.isoformat(), "closes_at": close.isoformat(),
@@ -289,6 +294,8 @@ def main(ctx):
     ctx.run.progress = lambda _: {"recorded": True}
     ctx.client.preview_cadence = lambda *_: {
         "status": "ready", "first_at": start.isoformat(), "cutoff": close.isoformat(), "session_date": "2026-12-17",
+        **({"intended_date": "2026-12-17", "period_key": "weekly:2026-W51",
+            "catch_up_until": (start + timedelta(seconds=30)).isoformat()} if catch_up else {}),
     }
     ctx.client.decision_checkpoint = lambda *_, **__: {}
     revision, state = 0, {}
@@ -310,12 +317,19 @@ def main(ctx):
     ctx.client.begin_decision = begin
     ctx.client.commit_decision = commit
     drive = cadence_module.Cadence.run_clock
-    monkeypatch.setattr(cadence_module.Cadence, "run_clock", lambda self, callback:
-                        drive(self, callback, clock=lambda: now, sleep=advance))
+    monkeypatch.setattr(cadence_module.Cadence, "run_clock", lambda self, callback, **kwargs:
+                        drive(self, callback, clock=lambda: now, sleep=advance, **kwargs))
     run_recorded_practice(hosted.load_strategy_main(str(source)), ctx, source, clock=lambda: now)
-    report = run_replay(source, ctx.scratch / TAPE_NAME)
+    tape = ctx.scratch / TAPE_NAME
+    report = run_replay(source, tape)
     assert report["coverage"] == "complete"
-    assert len(report["evaluations"]) == 3
+    assert len(report["evaluations"]) == len(expected)
+    header, frames = read_recording(tape)
+    if catch_up:
+        assert frames[1]["watermark"]["catch_up"] is True
+    else:
+        frames[0]["trigger"].pop("catch_up_seconds")
+        assert run_practice(source, header, frames)["coverage"] == "complete"
 
 
 @pytest.mark.parametrize("terms", [

@@ -905,11 +905,18 @@ async def restore_sessions(strategy_repo, *, ingest_wakeup=None):
             continue
         if reason == session_restart.LIVE_QUEUED:
             queued += 1
-        elif reason == session_restart.WAITING:
+        elif reason in (session_restart.WAITING, session_restart.OUTAGE_DELAYED):
             # A first refresh may have happened during the outage. Wake the
             # existing account loop when the dependency comes back.
             if prepared.get(job.account_scope) and ingest_wakeup is not None:
                 ingest_wakeup.set()
+            if reason == session_restart.OUTAGE_DELAYED:
+                alert_owner_nowait(
+                    key=f"hosted-session-restart-wait:{job.id}:{job.attempt}",
+                    title="Hosted session waiting for restoration",
+                    message=f"Strategy {job.strategy_id} remains stopped while broker or feed access is unavailable.",
+                    tags=["warning"],
+                )
         elif reason != "session_restart_attempt_changed":
             _alert_restart_blocked(job, reason)
     return {"examined": len(jobs), "queued": queued}

@@ -281,21 +281,21 @@ def test_stale_session_input_never_commits_proposal_or_callback_state(ctx, monke
     assert callback.call_count == int(delay == "callback")
 
 
-def clock_context(ctx, *, seconds=12, slot=-1):
+def clock_context(ctx, *, seconds=12, slot=-1, day=DAY, opened=OPEN):
     ctx.session = SimpleNamespace(
-        date=DAY.isoformat(), opens_at=OPEN.isoformat(), closes_at=(OPEN + timedelta(hours=6)).isoformat(),
+        date=day.isoformat(), opens_at=opened.isoformat(), closes_at=(opened + timedelta(hours=6)).isoformat(),
         market_open=lambda **kwargs: True,
     )
-    ctx.occurrence = {"due_at": OPEN.isoformat(), "stop_at": (OPEN + timedelta(seconds=seconds)).isoformat()}
+    ctx.occurrence = {"due_at": opened.isoformat(), "stop_at": (opened + timedelta(seconds=seconds)).isoformat()}
     ctx.run_id, ctx.run = "run-test", SimpleNamespace(session_nonce="synthetic")
     ctx.progress = Mock(return_value={"recorded": True})
     ctx.client.decision_checkpoint = Mock(return_value={"watermark": {"slot": slot}})
     ctx.client.begin_decision = Mock(side_effect=lambda body, **kw: {
         **body, "status": "claimed", "state": {"nested": [1]}, "revision": 0, "lease_epoch": 1,
-        "decision_time": OPEN.isoformat(), "evaluation_id": "session:s:2026-12-17:0",
+        "decision_time": opened.isoformat(), "evaluation_id": f"session:s:{day.isoformat()}:0",
     })
     ctx.client.commit_decision = Mock(return_value={"status": "noop"})
-    stamps = [OPEN]
+    stamps = [opened]
 
     def sleep(duration):
         stamps[0] += timedelta(seconds=duration)
@@ -304,6 +304,49 @@ def clock_context(ctx, *, seconds=12, slot=-1):
         "instrument_token": tokens[0], "last_price": 100, "received_at": stamps[0].isoformat(),
     }]}
     return dict(clock=lambda: stamps[0], sleep=sleep)
+
+
+@pytest.mark.parametrize("scenario", ["no_reducer", "expired", "restored"])
+def test_stream_rebuild_is_state_only_and_only_live_tick_reaches_decision(ctx, scenario):
+    now = datetime.now(timezone.utc)
+    clock_context(ctx, opened=now)
+    cadence = bind(ctx, "received_tick", instruments=[9])
+    cadence.preview.update(first_at=(now - timedelta(minutes=1)).isoformat(),
+                           cutoff=(now + timedelta(minutes=1)).isoformat())
+    ctx.client.decision_checkpoint.return_value = {"watermark": {"cursors": {"1": ["123", 4]}}}
+
+    def ticks(*args, **kwargs):
+        assert kwargs["cursors"] == {"1": ["123", 4]}
+        tick = dict(instrument_token=9, shard_id=1, feed_epoch="123")
+        yield {"reconstruction": dict(tick, sequence=5, cursors={"1": ["123", 5]}, replayed=True,
+                                      received_at=(now - timedelta(seconds=20)).isoformat())}
+        live_at = now - timedelta(seconds=10) if scenario == "expired" else now
+        yield {"ticks": [dict(tick, sequence=6, cursors={"1": ["123", 6]}, received_at=live_at.isoformat())]}
+
+    ctx.client.stream_ticks = ticks
+    decision = Mock(return_value={"next_state": {"seen": 6}, "proposal": None})
+    rebuild = Mock(side_effect=lambda state, tick: {"seen": tick["sequence"]})
+    stream = cadence.stream(decision, rebuild=None if scenario == "no_reducer" else rebuild)
+    if scenario == "no_reducer":
+        with pytest.raises(RuntimeError, match="state rebuild callback"):
+            next(stream)
+        decision.assert_not_called()
+        ctx.client.begin_decision.assert_not_called()
+        return
+    assert next(stream)["status"] == "noop"
+    decision.assert_not_called()
+    payload = ctx.client.commit_decision.call_args.args[0]
+    assert payload["trigger_key"] == "rebuild:123:1:5:9"
+    assert payload["proposal"] is None and payload["next_state"] == {"seen": 5}
+    if scenario == "expired":
+        with pytest.raises(RuntimeError, match="expired during reconstruction"):
+            next(stream)
+        decision.assert_not_called()
+        return
+    assert next(stream)["status"] == "noop"
+    assert decision.call_args.args[0]["snapshot"]["input"]["sequence"] == 6
+    assert decision.call_count == rebuild.call_count == 1
+    stream.close()
 
 
 def test_clock_resumes_without_replaying_slots_and_reports_liveness(ctx):
@@ -359,6 +402,85 @@ def test_calendar_clock_evaluates_only_intended_session_and_fails_closed(ctx):
     ctx.progress.return_value = {"recorded": False}
     with pytest.raises(RuntimeError, match="progress"):
         list(bind(ctx, "session").run_clock(None, **controls))
+
+
+@pytest.mark.parametrize(("catch_up_seconds", "delay", "expected"), [
+    (0, 15, {"status": "skipped", "missed_slots": 1}),
+    (30, 15, {"status": "noop", "catch_up": True, "missed_slots": 0}),
+    (30, 30, {"status": "skipped", "reason": "catch_up_window_expired", "missed_slots": 1}),
+])
+def test_investment_catch_up_requires_opt_in_and_expires(ctx, catch_up_seconds, delay, expected):
+    controls = clock_context(ctx, seconds=90)
+    cadence = bind(ctx, "weekly", catch_up_seconds=catch_up_seconds,
+                   source="latest_quote", instruments=[9])
+    controls["sleep"](delay)
+    callback = Mock(return_value={"proposal": None, "next_state": {}})
+    assert list(cadence.run_clock(callback, intended_day=DAY.isoformat(), **controls)) == [expected]
+    if expected.get("catch_up"):
+        callback.assert_called_once()
+        assert callback.call_args.args[0]["trigger_key"] == "weekly:2026-W51"
+        quote = callback.call_args.args[0]["snapshot"]["input"]
+        assert quote["received_at"] == controls["clock"]().isoformat()
+    else:
+        callback.assert_not_called()
+        ctx.client.begin_decision.assert_not_called()
+
+
+def test_investment_catch_up_does_not_read_stale_quotes(ctx):
+    controls = clock_context(ctx, seconds=90)
+    cadence = bind(ctx, "monthly", catch_up_seconds=30, missed="latest",
+                   source="latest_quote", instruments=[9])
+    controls["sleep"](15)
+    callback = Mock()
+    reader = lambda boundary: {"instrument_token": 9, "received_at": boundary.isoformat(), "last_price": 100}
+    assert list(cadence.run_clock(callback, data_reader=reader, intended_day=DAY.isoformat(), **controls)) == [
+        {"status": "skipped", "missed_slots": 1},
+    ]
+    callback.assert_not_called()
+    ctx.client.begin_decision.assert_not_called()
+    with pytest.raises(ValueError, match="investment catch-up"):
+        bind(ctx, "daily", catch_up_seconds=30)
+    with pytest.raises(ValueError, match="investment catch-up"):
+        bind(ctx, "weekly", catch_up_seconds=30, source="closed_bar", instruments=[9])
+
+
+@pytest.mark.parametrize("product", ["MIS", "CNC"])
+def test_catch_up_only_submits_investment_proposals(ctx, product):
+    controls = clock_context(ctx, seconds=90)
+    cadence = bind(ctx, "monthly", catch_up_seconds=30)
+    controls["sleep"](15)
+    proposal = {"target_kind": "single_instrument", "payload": {"product": product}}
+    callback = Mock(return_value={"proposal": proposal, "next_state": {"new": 1}})
+    outcome, = cadence.run_clock(callback, intended_day=DAY.isoformat(), **controls)
+    assert outcome["catch_up"] is True
+    committed = ctx.client.commit_decision.call_args.args[0]
+    if product == "MIS":
+        assert outcome["reason"] == "catch_up_requires_investment"
+        assert committed["proposal"] is None and committed["next_state"] == {"nested": [1]}
+    else:
+        assert committed["proposal"] == proposal and committed["next_state"] == {"new": 1}
+
+
+@pytest.mark.parametrize(("holiday", "intended", "actual", "explicit", "key"), [
+    ("previous", date(2027, 1, 1), date(2026, 12, 31), None, "monthly:2027-01"),
+    ("next", date(2026, 12, 31), date(2027, 1, 1), "2026-12-31", "monthly:2026-12"),
+])
+def test_monthly_clock_keeps_intended_period_across_month_boundary(ctx, monkeypatch, holiday, intended, actual, explicit, key):
+    monkeypatch.setattr(preview.market_session, "verified_session_window",
+                        lambda _, day: None if day == intended else (time(9, 15), time(15, 30)))
+    opened = datetime.combine(actual, OPEN.time(), timezone.utc)
+    controls = clock_context(ctx, seconds=90, day=actual, opened=opened)
+    cadence = Cadence(ctx, Trigger(1, "monthly", "NSE", holiday=holiday, catch_up_seconds=30), day=actual.isoformat())
+    controls["sleep"](15)
+    callback = Mock(return_value={"proposal": None, "next_state": {}})
+    assert list(cadence.run_clock(callback, intended_day=explicit, **controls)) == [
+        {"status": "noop", "catch_up": True, "missed_slots": 0},
+    ]
+    callback.assert_called_once()
+    inputs = callback.call_args.args[0]
+    assert inputs["trigger_key"] == key
+    assert inputs["snapshot"]["session"]["intended_date"] == intended.isoformat()
+    assert inputs["snapshot"]["session"]["session_date"] == actual.isoformat()
 
 
 @pytest.mark.parametrize(("code", "safe"), [

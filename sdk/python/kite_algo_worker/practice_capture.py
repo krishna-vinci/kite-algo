@@ -250,6 +250,8 @@ class _Capture:
             watermark["cursors"] = _public_cursors(inputs["watermark"]["cursors"])
         if "slot" in inputs["watermark"]:
             watermark["slot"] = _integer(inputs["watermark"]["slot"])
+        if inputs["watermark"].get("catch_up") is True:
+            watermark["catch_up"] = True
         key = inputs["trigger_key"]
         if not isinstance(key, str) or not re.fullmatch(r"(?:tick|sampled|seconds|minutes|session|daily|weekly|monthly):[0-9W:-]{1,90}", key):
             raise CoverageError("unsupported_trigger_identity")
@@ -264,7 +266,8 @@ class _Capture:
         self.session_requested = False
         public_clock = _snapshot_fields(clock, ("schema_version", "kind", "exchange", "timezone", "intended_date",
                                                 "status", "session_date", "period_key", "first_at", "cutoff",
-                                                "step_seconds", "slot_count"))
+                                                "step_seconds", "slot_count", "catch_up_until",
+                                                "holiday_shift_limit_days"))
         self.record({"type": "session_decision", "available_at": now.isoformat(), "decision_time": decision_at.isoformat(),
                      "revision": revision, "trigger_key": key,
                      "snapshot": {"input": tick, "series": _public_series(snapshot["series"], decision_at),

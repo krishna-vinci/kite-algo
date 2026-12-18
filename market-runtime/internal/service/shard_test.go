@@ -12,21 +12,23 @@ import (
 )
 
 type fakeTicker struct {
+	tick         func(kitemodels.Tick)
+	order        func(kiteconnect.Order)
 	subscribeErr error
 	subscribed   [][]uint32
 	modes        [][]uint32
 }
 
-func (f *fakeTicker) OnConnect(func())                      {}
-func (f *fakeTicker) OnError(func(error))                   {}
-func (f *fakeTicker) OnClose(func(int, string))             {}
-func (f *fakeTicker) OnReconnect(func(int, time.Duration))  {}
-func (f *fakeTicker) OnNoReconnect(func(int))               {}
-func (f *fakeTicker) OnTick(func(kitemodels.Tick))          {}
-func (f *fakeTicker) OnOrderUpdate(func(kiteconnect.Order)) {}
-func (f *fakeTicker) SetReconnectMaxRetries(int)            {}
-func (f *fakeTicker) ServeWithContext(context.Context)      {}
-func (f *fakeTicker) Stop()                                 {}
+func (f *fakeTicker) OnConnect(func())                               {}
+func (f *fakeTicker) OnError(func(error))                            {}
+func (f *fakeTicker) OnClose(func(int, string))                      {}
+func (f *fakeTicker) OnReconnect(func(int, time.Duration))           {}
+func (f *fakeTicker) OnNoReconnect(func(int))                        {}
+func (f *fakeTicker) OnTick(callback func(kitemodels.Tick))          { f.tick = callback }
+func (f *fakeTicker) OnOrderUpdate(callback func(kiteconnect.Order)) { f.order = callback }
+func (f *fakeTicker) SetReconnectMaxRetries(int)                     {}
+func (f *fakeTicker) ServeWithContext(context.Context)               {}
+func (f *fakeTicker) Stop()                                          {}
 func (f *fakeTicker) Subscribe(tokens []uint32) error {
 	f.subscribed = append(f.subscribed, append([]uint32(nil), tokens...))
 	return f.subscribeErr
@@ -99,8 +101,8 @@ func TestIngressSequenceSpansInstrumentsAndRestartsOnReconnect(t *testing.T) {
 	}, nil, nil)
 	shard.ticker = &fakeTicker{}
 	shard.handleConnect(shard.ctx)
-	shard.receiveTick(context.Background(), kitemodels.Tick{InstrumentToken: 101})
-	shard.receiveTick(context.Background(), kitemodels.Tick{InstrumentToken: 202})
+	shard.receiveTick(context.Background(), shard.feed.Load(), kitemodels.Tick{InstrumentToken: 101})
+	shard.receiveTick(context.Background(), shard.feed.Load(), kitemodels.Tick{InstrumentToken: 202})
 	before := shard.Snapshot()
 	shard.handleClose(shard.ctx, 1006, "")
 	if closed := shard.Snapshot(); closed.Connected || closed.LastDisconnectAt == nil {
@@ -109,8 +111,8 @@ func TestIngressSequenceSpansInstrumentsAndRestartsOnReconnect(t *testing.T) {
 	shard.handleConnect(shard.ctx)
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
-	shard.receiveTick(cancelled, kitemodels.Tick{InstrumentToken: 101})
-	shard.receiveTick(context.Background(), kitemodels.Tick{InstrumentToken: 303})
+	shard.receiveTick(cancelled, shard.feed.Load(), kitemodels.Tick{InstrumentToken: 101})
+	shard.receiveTick(context.Background(), shard.feed.Load(), kitemodels.Tick{InstrumentToken: 303})
 	after := shard.Snapshot()
 	if len(ticks) != 3 || ticks[0].Sequence != 1 || ticks[1].Sequence != 2 || ticks[2].Sequence != 1 ||
 		ticks[0].FeedEpoch == "" || ticks[0].FeedEpoch != ticks[1].FeedEpoch || ticks[0].ShardID != 2 ||
@@ -153,5 +155,34 @@ func TestPublishFromPriorEpochCannotProveReconnect(t *testing.T) {
 	s.published(current)
 	if got := s.Snapshot().LastPublishedTickAt; got == nil || !got.Equal(current.ReceivedAt) {
 		t.Fatal("expected current receipt time")
+	}
+}
+
+func TestRetiredConnectionCallbacksCannotPublishInReplacementEpoch(t *testing.T) {
+	var ticks []NormalizedTick
+	var orders []string
+	s := NewKiteShard(1, "", 1, nil, func(tick NormalizedTick) {
+		ticks = append(ticks, tick)
+	}, func(order kiteconnect.Order, _ int) {
+		orders = append(orders, order.OrderID)
+	}, nil)
+	ticker := &fakeTicker{}
+	s.ctx, s.ticker = context.Background(), ticker
+	s.handleConnect(s.ctx)
+	oldTick, oldOrder := ticker.tick, ticker.order
+	s.handleClose(s.ctx, 1006, "")
+	oldTick(kitemodels.Tick{InstrumentToken: 1})
+	oldOrder(kiteconnect.Order{OrderID: "closed"})
+	s.handleConnect(s.ctx)
+	// Rotation can also happen without a separate close callback.
+	oldTick, oldOrder = ticker.tick, ticker.order
+	s.handleConnect(s.ctx)
+	oldTick(kitemodels.Tick{InstrumentToken: 2})
+	oldOrder(kiteconnect.Order{OrderID: "retired"})
+	ticker.tick(kitemodels.Tick{InstrumentToken: 3})
+	ticker.order(kiteconnect.Order{OrderID: "current"})
+	if len(ticks) != 1 || ticks[0].Sequence != 1 || ticks[0].FeedEpoch != s.Snapshot().FeedEpoch ||
+		len(orders) != 1 || orders[0] != "current" {
+		t.Fatalf("retired callback crossed reconnect: ticks=%+v orders=%v", ticks, orders)
 	}
 }

@@ -947,6 +947,40 @@ class AlgoWorkerApiTests(unittest.IsolatedAsyncioTestCase):
         await stream.aclose()
         runtime.delete_owner.assert_awaited_once()
 
+    async def test_ordered_recovery_separates_history_and_filters_before_resuming(self):
+        from backend.broker_api.orders.market_runtime_client import MarketDataRuntime
+
+        with patch("backend.broker_api.orders.market_runtime_client.get_redis", return_value=AsyncMock()):
+            runtime = MarketDataRuntime()
+        runtime.runtime_status = {"replay_enabled": True}
+        runtime.set_owner_subscriptions = AsyncMock()
+        runtime.delete_owner = AsyncMock()
+        service = WorkerMarketDataService(instruments_repository=SimpleNamespace(), market_data_runtime=runtime)
+        service.resolve_many = AsyncMock(return_value={
+            "instruments": [{"instrument_token": 9, "symbol": "NSE:TEST"}], "missing": [],
+        })
+        stream = service.stream_ticks(
+            SimpleNamespace(is_disconnected=AsyncMock(return_value=False)), None,
+            symbols=["NSE:TEST"], instrument_tokens=[], mode="quote",
+            ordered={"max_age_seconds": 5, "maxsize": 5, "cursors": {1: ("123", 2)}},
+        )
+        pending = asyncio.create_task(stream.__anext__())
+        await asyncio.sleep(0)
+        tick = dict(shard_id=1, feed_epoch="123", received_at=datetime.now(timezone.utc).isoformat())
+        runtime.redis.xrange.return_value = [
+            (f"123-{seq}", {"tick": json.dumps(dict(tick, sequence=seq, instrument_token=token))})
+            for seq, token in ((3, 888), (4, 9))
+        ]
+        await runtime._handle_tick_message(dict(tick, sequence=5, instrument_token=9))
+        historical = json.loads((await pending).split("data: ")[1])
+        self.assertNotIn("ticks", historical)
+        self.assertTrue(historical["reconstruction"]["replayed"])
+        self.assertEqual(historical["reconstruction"]["cursors"], {"1": ["123", 4]})
+        live, = json.loads((await stream.__anext__()).split("data: ")[1])["ticks"]
+        self.assertEqual(live["cursors"], {"1": ["123", 5]})
+        self.assertNotIn("replayed", live)
+        await stream.aclose()
+
     async def test_cadence_preview_and_ordered_stream_validate_worker_inputs(self):
         request = self._request(_FakeWorkerRepository())
         with patch("backend.strategies.market_session.verified_session_window", return_value=None):

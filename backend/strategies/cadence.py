@@ -14,6 +14,8 @@ def preview_cadence(trigger: dict, day: date) -> dict:
     actual = day
     result = {"schema_version": 1, "kind": spec.kind, "exchange": spec.exchange,
               "timezone": spec.timezone, "intended_date": day.isoformat()}
+    if spec.kind in {"weekly", "monthly"} and spec.holiday != "skip":
+        result["holiday_shift_limit_days"] = market_session.NEXT_OPEN_LOOKAHEAD_DAYS
     for _ in range(market_session.NEXT_OPEN_LOOKAHEAD_DAYS + 1):
         try:
             window = market_session.verified_session_window(spec.exchange, actual)
@@ -37,6 +39,9 @@ def preview_cadence(trigger: dict, day: date) -> dict:
                   "monthly": f"monthly:{day:%Y-%m}"}.get(spec.kind)
     step = spec.step_seconds
     slots = (int((cutoff - first).total_seconds()) + step - 1) // step if step else (1 if period_key else None)
+    if spec.catch_up_seconds:
+        catch_up_until = min(cutoff, first + timedelta(seconds=spec.catch_up_seconds))
+        result["catch_up_until"] = catch_up_until.astimezone(timezone.utc).isoformat()
     return {
         **result, "status": "ready", "session_date": actual.isoformat(), "period_key": period_key,
         "first_at": first.astimezone(timezone.utc).isoformat(), "cutoff": cutoff.astimezone(timezone.utc).isoformat(),

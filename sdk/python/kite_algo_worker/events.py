@@ -3,7 +3,7 @@
 import hashlib
 import json
 import math
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from .cadence import _plain, _readonly, instant
 from .decisions import checkpoint
@@ -92,6 +92,9 @@ class EventSource:
                 raise RuntimeError("event state advanced concurrently")
             next_cursor = dict(producer=producer, revision=revision, stamp=stamp, digest=digest)
             if kind == "fill":
+                # A crash between two rows must resume from the last consumed
+                # execution, even if the page was observed several minutes later.
+                next_cursor["filled_at"] = values["filled_at"]
                 next_cursor["seen"] = (cursor.get("seen", []) + [event_id])[-128:]
             else:
                 next_cursor["values"] = values
@@ -130,7 +133,20 @@ class EventSource:
         """Poll one bounded feedback page. Never infer flatness from unknown coverage."""
         if self.kind not in {"position", "fill"}:
             raise ValueError("owned feedback cadence required")
-        book = self.ctx.client.get_owned_work(self.ctx.run_id, include_recent_fills=self.kind == "fill")
+        saved = checkpoint(self.ctx)
+        if saved.get("pending_trigger"):
+            raise RuntimeError("resolve the pending event before continuing")
+        options = {}
+        if self.kind == "fill":
+            # Overlap the previous observation to catch late publication. The
+            # ledger and the saved event IDs deduplicate the repeated page.
+            since = instant(self.cadence.preview["first_at"])
+            cursor = saved["state"].get("_event_source") if saved["watermark"] else None
+            if cursor:
+                consumed = instant(cursor.get("filled_at", cursor["stamp"]))
+                since = max(since, consumed - timedelta(minutes=1))
+            options["fills_since"] = since.isoformat()
+        book = self.ctx.client.get_owned_work(self.ctx.run_id, include_recent_fills=self.kind == "fill", **options)
         projection = book["projection"]
         if (book["strategy_run_id"] != self.ctx.run_id or book["account_id"] != self.ctx.run.config.account_scope
                 or f"hosted:{book['strategy_id']}" != self.ctx.template_id
@@ -139,27 +155,29 @@ class EventSource:
         if book["coverage"] != "known" or not projection["published"] or not projection["fresh"]:
             raise ValueError("owned coverage unavailable")
         source = [book["strategy_id"], book["account_id"], book["execution_environment"]]
+        observed = instant(book["observed_at"])
         if self.kind == "fill":
             page = book["recent_fills"]
+            if not page.get("since") or instant(page["since"]) > since:
+                raise ValueError("incomplete fill recovery window")
             if page["truncated"] or len(page["events"]) > min(128, self.cadence.trigger.backlog):
                 raise ValueError("fill backlog exceeded")
             results = []
-            saved = checkpoint(self.ctx)
-            if saved.get("pending_trigger"):
-                raise RuntimeError("resolve the pending event before continuing")
             for row in page["events"]:
                 stamp = instant(row["occurred_at"])
-                if not self.cadence._fresh(stamp, instant(now or datetime.now(timezone.utc))):
-                    results.append({"status": "skipped"})
-                    continue
+                if not since <= stamp <= observed:
+                    raise ValueError("fill outside requested window")
+                # The verified book is the fresh observation. Carry the original
+                # execution time as data, and keep the feedback-only proposal guard.
                 values = dict(event_id=row["event_id"], instrument_token=_token(row["instrument_token"]),
-                              product=row["product"], signed_quantity=row["signed_quantity"])
-                result = self._dispatch("fill", callback, source, int(stamp.timestamp() * 1_000_000),
-                                        stamp, values, now, saved=saved)
+                              product=row["product"], signed_quantity=row["signed_quantity"],
+                              filled_at=stamp.isoformat())
+                result = self._dispatch("fill", callback, source, int(observed.timestamp() * 1_000_000),
+                                        observed, values, now, saved=saved)
                 if result["status"] == "noop":
                     saved = None
                 results.append(result)
-                if result["status"] == "warming":
+                if result["status"] not in {"noop", "duplicate"}:
                     break
             return results
 
@@ -172,7 +190,5 @@ class EventSource:
                                   quantity=row["net_quantity"])
         # An unchanged paper book retains its original publication timestamp.
         # A freshly verified opening balance is a baseline, never a new fill.
-        saved = checkpoint(self.ctx)
-        stamp = projection["last_rebuild_at"] if saved["watermark"] else book["observed_at"]
         return [self._dispatch("position", callback, source, projection["projection_version"],
-                               stamp, positions, now, saved=saved)]
+                               observed, positions, now, saved=saved)]

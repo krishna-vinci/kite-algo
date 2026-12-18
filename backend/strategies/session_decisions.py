@@ -219,7 +219,9 @@ class SessionDecisions:
     def begin(self, body: Begin):
         snapshot, watermark = _json(body.snapshot, 262144), _json(body.watermark, 8192)
         data = body.snapshot.get("input", body.snapshot)
-        if isinstance(data, dict) and data.get("replayed"):
+        reconstruct = body.trigger_key.startswith("rebuild:")
+        replayed = data.get("replayed", False) if isinstance(data, dict) else False
+        if replayed is not reconstruct:
             _reject("DECISION_REPLAY_INPUT")
         with self._locked() as db:
             args = {**self.scope, "trigger_key": body.trigger_key}
@@ -293,6 +295,11 @@ class SessionDecisions:
             row = self._find(db, body.evaluation_id)
             if (row.trigger_key, row.lease_epoch, row.revision) != (body.trigger_key, body.lease_epoch, body.revision):
                 _reject("DECISION_REVISION_MISMATCH")
+            data = row.snapshot.get("input", row.snapshot)
+            if proposal and (row.trigger_key.startswith("rebuild:") or (
+                isinstance(data, dict) and (data.get("replayed") or data.get("kind") in ("fill", "position"))
+            )):
+                _reject("DECISION_STATE_ONLY")
             if row.status != "claimed":
                 if row.decision_hash != digest:
                     _reject("DECISION_OUTPUT_CONFLICT")
@@ -341,3 +348,79 @@ class SessionDecisions:
                 "strategy_id": row.strategy_id, "evaluation_id": row.evaluation_id,
                 "result": result.model_dump_json(),
             }).mappings().one()
+
+
+def resolve_retired_delivery(db, job):
+    """Consume a dead attempt's committed outbox without issuing an execution request.
+
+    Only called under the restart transaction's setup/job locks, after confirmed
+    death, revocation and settlement checks. A successor may restore the state
+    but cannot request this attempt's plan (ExecutionRequestService fences it).
+    """
+    from sqlalchemy.orm import sessionmaker
+    from backend.strategies.compiler import ValidationRefusal
+    from backend.strategies.proposals import ProposalStore, ProposalSubmission, payload_sha256
+
+    # ProposalStore owns its transaction. Join by savepoint so a rollback of
+    # the recovery transaction also rolls back a newly journalled refusal.
+    factory = sessionmaker(bind=db.connection(), join_transaction_mode="create_savepoint")
+    ledger = SessionDecisions(factory, job, job.token_id, None)
+    row = db.execute(text(f"""
+        SELECT * FROM public.hosted_session_decisions WHERE {_SCOPE}
+        ORDER BY revision DESC LIMIT 1 FOR UPDATE
+    """), ledger.scope).mappings().first()
+    if not row or row.status not in ("pending", "delivered"):
+        return
+    if (row.status == "delivered" and (
+        row.attempt != job.attempt or row.job_id != job.id or row.proposal_result.get("status") != "validated"
+        or row.proposal_result.get("retired_without_execution")
+    )):
+        return
+    frozen = ledger.proposal(row)  # Exact binding and original decision hash.
+    if row.evaluation_id != f"session:{row.occurrence_key}:{row.sequence}":
+        _reject("DECISION_BINDING_MISMATCH")
+    store = ProposalStore(session_factory=factory)
+    digest = payload_sha256(frozen.payload)
+    prior = store.find_by_evaluation(strategy_id=row.strategy_id, evaluation_id=row.evaluation_id)
+    if prior is None:
+        if row.status != "pending":
+            return  # An acknowledged proposal missing from storage is unresolved.
+        result = store._write(
+            ProposalSubmission(
+                strategy_id=row.strategy_id, account_id=row.account_id, evaluation_id=row.evaluation_id,
+                evaluation_kind="session_occurrence", strategy_run_id=row.run_id, job_id=row.job_id,
+                target_kind=frozen.target_kind, payload=frozen.payload,
+            ),
+            digest=digest, compiled=None, refusal=ValidationRefusal("SESSION_ATTEMPT_RETIRED"),
+        )
+    else:
+        if (prior["status"] not in ("validated", "refused") or prior["payload_sha256"] != digest
+                or any(prior[k] != v for k, v in {
+                    "account_id": row.account_id, "strategy_run_id": row.run_id, "job_id": row.job_id,
+                    "evaluation_kind": "session_occurrence", "target_kind": frozen.target_kind,
+                    "payload": frozen.payload,
+                }.items())):
+            _reject("DECISION_PROPOSAL_CONFLICT")
+        if row.status == "pending":
+            result = store._resolve_existing(prior, digest)
+        else:
+            result = dict(row.proposal_result)
+            plan = store.plan_for_proposal(prior["proposal_id"])
+            if (not plan or any(result.get(k) != prior[k] for k in ("proposal_id", "status"))
+                    or any((result.get("plan") or {}).get(k) != plan[k] for k in ("plan_id", "plan_hash"))):
+                _reject("DECISION_PROPOSAL_CONFLICT")
+        if result["status"] == "validated":
+            plan_id = result["plan"]["plan_id"]
+            if db.scalar(text("SELECT 1 FROM public.hosted_execution_requests WHERE plan_id=:plan LIMIT 1"),
+                         {"plan": plan_id}):
+                if row.status == "delivered":
+                    return
+            else:
+                result["retired_without_execution"] = True
+    db.execute(text("""
+        UPDATE public.hosted_session_decisions
+        SET status='delivered', delivered_at=coalesce(delivered_at, clock_timestamp()),
+            proposal_result=CAST(:result AS jsonb)
+        WHERE strategy_id=:strategy AND evaluation_id=:evaluation AND status=:status
+    """), dict(strategy=row.strategy_id, evaluation=row.evaluation_id, status=row.status,
+               result=json.dumps(result)))

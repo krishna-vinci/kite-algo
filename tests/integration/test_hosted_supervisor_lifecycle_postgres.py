@@ -1004,7 +1004,8 @@ def test_session_restart(env, monkeypatch, case, expected):
 
 @pytest.mark.parametrize("case", [
     "resume", "paused", "stale", "missing_grant", "unlisted", "inflight", "handoff_changed", "lost_receipt",
-    "unisolated", "unsafe_launch", "late_fill", "backup_pending", "backup_at_handoff",
+    "pending_delivery",
+    "unisolated", "unsafe_launch", "late_fill", "backup_pending", "backup_at_handoff", "long_outage", "late_handoff",
 ])
 def test_live_session_restart_only_after_verified_restoration(env, monkeypatch, case):
     from datetime import time
@@ -1012,7 +1013,7 @@ def test_live_session_restart_only_after_verified_restoration(env, monkeypatch, 
     from backend.api.repositories.algo_worker_repo import SqlAlchemyAlgoWorkerRepository
     from backend.broker_api.session import token_recovery
     from backend.strategies import market_session, session_restart
-    from backend.strategies.models import HostedStrategySchedule, StrategyJob
+    from backend.strategies.models import HostedStrategySchedule, StrategyJob, StrategyJobReconciliation
     from backend.strategies.session_decisions import Begin, Commit, SessionDecisions
 
     factory, _ = env
@@ -1087,7 +1088,7 @@ def test_live_session_restart_only_after_verified_restoration(env, monkeypatch, 
         ledger.commit(Commit(
             strategy_run_id=first.run_id, evaluation_id=claim["evaluation_id"], revision=0, lease_epoch=1,
             trigger_key=trigger.trigger_key, next_state={"count": 1},
-            proposal=Proposal(target_kind="single_instrument", payload={}) if delivered else None,
+            proposal=Proposal(target_kind="single_instrument", payload={}) if delivered or case == "pending_delivery" else None,
         ))
         if delivered:
             def refuse(frozen):
@@ -1122,6 +1123,23 @@ def test_live_session_restart_only_after_verified_restoration(env, monkeypatch, 
         return
     assert result["reason"] == session_restart.WAITING
     assert asyncio.run(hosted_lifecycle.restore_sessions(repo)) == {"examined": 1, "queued": 0}
+    if case == "long_outage":
+        # Simulate elapsed time without making the PostgreSQL clock or test sleep.
+        with factory.begin() as db:
+            job = db.get(StrategyJob, seed.id)
+            job.recovery_required_at -= timedelta(seconds=75)
+            audit = db.query(StrategyJobReconciliation).filter_by(
+                job_id=seed.id, reason_code=session_restart.WAITING,
+            ).one()
+            audit.evidence_json = {
+                **audit.evidence_json, "recovery_required_at": job.recovery_required_at.isoformat(),
+            }
+        for _ in range(2):
+            assert asyncio.run(hosted_lifecycle.restore_sessions(repo)) == {"examined": 1, "queued": 0}
+            assert repo.get_job_by_id(seed.id).last_error == session_restart.WAITING
+        assert len(alerts) == 1
+        assert "while broker or feed access is unavailable" in alerts[0]
+        alerts.clear()
     ready = True
     # A cycle begun before the fence is insufficient even when it completed after.
     with factory.begin() as db:
@@ -1175,7 +1193,8 @@ def test_live_session_restart_only_after_verified_restoration(env, monkeypatch, 
         with factory.begin() as db:
             db.execute(text("UPDATE kite_write_claims SET state='not_sent' WHERE claim_id=:id"), {"id": first.id})
     result = asyncio.run(hosted_lifecycle.restore_sessions(repo))
-    if case not in ("resume", "handoff_changed", "unsafe_launch", "backup_at_handoff"):
+    if case not in ("resume", "handoff_changed", "unsafe_launch", "backup_at_handoff", "long_outage", "late_handoff",
+                    "pending_delivery"):
         assert not result["queued"]
         assert repo.get_job_by_id(seed.id).last_error == {
             "late_fill": "session_restart_unsettled_fill",
@@ -1186,6 +1205,14 @@ def test_live_session_restart_only_after_verified_restoration(env, monkeypatch, 
         assert len(alerts) == 1
         return
     assert result["queued"] == 1, repo.get_job_by_id(seed.id).last_error
+    if case == "pending_delivery":
+        with factory() as db:
+            assert db.scalar(text("""
+                SELECT proposal_result#>>'{refusal,rejection_reason}' FROM hosted_session_decisions
+                WHERE job_id=:job AND status='delivered'
+            """), {"job": seed.id}) == "SESSION_ATTEMPT_RETIRED"
+            assert db.scalar(text("SELECT count(*) FROM hosted_execution_requests WHERE job_id=:job"),
+                             {"job": seed.id}) == 0
     assert not alerts and not asyncio.run(hosted_lifecycle.restore_sessions(repo))["examined"]
     assert repo.claim_job(seed.id, lease_owner="sup-B", expected_attempt=2, expected_lease_epoch=1,
                           lease_until=now + timedelta(minutes=10))
@@ -1196,6 +1223,14 @@ def test_live_session_restart_only_after_verified_restoration(env, monkeypatch, 
         assert not repo.get_job_by_id(seed.id).handoff_at
         return
     retry_auth["child_isolation"] = "bwrap"
+    if case == "late_handoff":
+        monkeypatch.setattr(session_restart, "_RESTORE_LIMIT", timedelta(0))
+        with pytest.raises(hosted_lifecycle.HostedLifecycleError):
+            asyncio.run(hosted_lifecycle.prepare_launch(request, **retry_auth))
+        denied = repo.get_job_by_id(seed.id)
+        assert denied.status == "recovery_required" and not denied.handoff_at
+        assert asyncio.run(worker.get_token_status(denied.token_id)) == "revoked"
+        return
     if case in ("handoff_changed", "backup_at_handoff"):
         original = worker.claim_run_session
 

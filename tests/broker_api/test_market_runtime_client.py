@@ -363,6 +363,44 @@ class OrderedFeedTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sub.gap, "sequence_gap")
         self.assertFalse(self.runtime.latest_ticks[9].get("replayed"))
 
+    async def test_recovery_is_bounded_and_polling_does_not_cancel_redis(self):
+        import json
+
+        self.runtime.runtime_status = {"replay_enabled": True}
+
+        def resume():
+            return self.runtime.subscribe_ordered_ticks(
+                max_age_seconds=5, cursors={1: ("123", 4)}, maxsize=2, reconstruct=True,
+            )
+
+        rows = [(f"123-{i}", {"tick": json.dumps(self.tick(i))}) for i in (5, 6)]
+        seen = []
+        self.runtime.add_tick_listener(lambda _, tick: seen.append(tick["sequence"]))
+
+        async def history(*args, **kwargs):
+            await asyncio.sleep(0.02)
+            return rows
+
+        self.runtime.redis.xrange.side_effect = history
+        resumed = resume()
+        await self.runtime._handle_tick_message(self.tick(7))
+        batch = await resumed.get(poll_seconds=0.005)
+        self.assertEqual([(item["sequence"], bool(item.get("replayed"))) for item in batch],
+                         [(5, True), (6, True), (7, False)])
+        self.assertEqual(seen, [7])
+        resumed.close()
+        rows.pop()
+        incomplete = resume()
+        await self.runtime._handle_tick_message(self.tick(7))
+        with self.assertRaisesRegex(self.gap, "replay_incomplete"):
+            await incomplete.get()
+        for item, reason in [(self.tick(8), "sequence_gap"), (self.tick(7, feed_epoch="124"), "epoch_changed")]:
+            blocked = resume()
+            await self.runtime._handle_tick_message(item)
+            with self.assertRaisesRegex(self.gap, reason):
+                await blocked.get()
+        self.assertEqual(self.runtime.redis.xrange.await_count, 2)
+
     async def test_overflow_disconnect_and_stale_input_do_not_starve_protection(self):
         seen = []
         self.runtime.add_tick_listener(lambda token, tick: seen.append(tick["sequence"]))

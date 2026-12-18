@@ -11,10 +11,14 @@ from backend.strategies.service import new_reconciliation_id
 QUEUED = "paper_session_restart_queued"
 LIVE_QUEUED = "live_session_restart_queued"
 WAITING = "session_restart_awaiting_restoration"
+OUTAGE_DELAYED = "session_restart_restoration_delayed"
+_DEPENDENCIES_RESTORED = "session_restart_dependencies_restored"
 _ACTOR = "host:paper_session_restart"
 _LIVE_ACTOR = "host:live_session_restart"
 _BACKOFF = (1, 3, 7)
-_RESTORE_LIMIT = timedelta(seconds=45)
+_OUTAGE_ALERT_AFTER = timedelta(seconds=60)
+# Leave ten seconds of the 60-second target for detecting restoration.
+_RESTORE_LIMIT = timedelta(seconds=50)
 
 
 def _enabled(job):
@@ -174,14 +178,22 @@ def _eligible(repo, db, strategy, job, old_token, *, proof=None, handoff=False):
         (not live and interval_paper_work_pending(db, **coords))
         or collector.option_run_work(session=db, **scope)["state"] != "none"
         or db.scalar(text("""
-            SELECT EXISTS (SELECT FROM public.hosted_session_decisions
-                           WHERE strategy_id=:strategy AND execution_environment=:mode
-                             AND status IN ('claimed','pending'))
-                OR EXISTS (SELECT FROM public.algo_worker_intents WHERE strategy_run_id=:run)
+            SELECT EXISTS (SELECT FROM public.algo_worker_intents WHERE strategy_run_id=:run)
                 OR EXISTS (SELECT FROM public.hosted_execution_requests WHERE strategy_id=:strategy
                            AND execution_environment=:mode AND (status NOT IN ('executed','refused','rejected')
                            OR hold_status IN ('active','renewed','action_required')
                            OR (live_state IS NOT NULL AND live_state <> 'settled')))
+        """), params)
+    ):
+        return "session_restart_work_pending"
+    if proof is None:
+        from backend.strategies.session_decisions import resolve_retired_delivery
+
+        resolve_retired_delivery(db, job)
+    if db.scalar(text("""
+            SELECT EXISTS (SELECT FROM public.hosted_session_decisions
+                           WHERE strategy_id=:strategy AND execution_environment=:mode
+                             AND status IN ('claimed','pending'))
                 OR EXISTS (
                     SELECT FROM public.hosted_session_decisions d
                     WHERE d.run_id=:run AND d.status='delivered' AND NOT EXISTS (
@@ -200,12 +212,14 @@ def _eligible(repo, db, strategy, job, old_token, *, proof=None, handoff=False):
                       AND d.status='delivered'
                     WHERE p.strategy_run_id=:run AND (
                       d.evaluation_id IS NULL OR p.proposal_status='received'
-                      OR (p.proposal_status='validated' AND NOT EXISTS (
+                      OR (p.proposal_status='validated' AND NOT (
+                        coalesce(d.proposal_result->>'retired_without_execution','')='true'
+                        AND NOT EXISTS (SELECT FROM public.hosted_execution_requests WHERE plan_id=p.plan_id)
+                      ) AND NOT EXISTS (
                         SELECT FROM public.hosted_execution_requests x WHERE x.plan_id=p.plan_id
                           AND x.strategy_run_id=:run AND x.job_id=:job AND x.execution_environment=:mode
                           AND x.status IN ('executed','refused','rejected')))))
-        """), params)
-    ):
+        """), params):
         return "session_restart_work_pending"
     # The replacement can restore the last committed state, never an old
     # decision or a legacy process-local evaluation counter.
@@ -259,8 +273,13 @@ def _eligible(repo, db, strategy, job, old_token, *, proof=None, handoff=False):
 
 
 def probe_allowed(job):
-    return (_enabled(job) and job.desired_state == "started" and not job.stop_requested_at
-            and job.recovery_required_at and datetime.now(timezone.utc) - job.recovery_required_at < _RESTORE_LIMIT)
+    if not (_enabled(job) and job.desired_state == "started"
+            and not job.stop_requested_at and job.recovery_required_at):
+        return False
+    try:
+        return datetime.now(timezone.utc) < datetime.fromisoformat(job.identity_json["stop_at"])
+    except (KeyError, TypeError, ValueError):
+        return False
 
 
 def waiting_jobs(repo):
@@ -288,6 +307,32 @@ def consider_restart(repo, released, *, sweep=False, restored=False, child_isola
         return _record_restart(repo, released, sweep=sweep, unavailable=True)
 
 
+def _restore_progress(db, job, now, evidence, restored):
+    """Record the first verified broker and feed restoration for this attempt."""
+    from backend.broker_api.session.token_recovery import session_restart_ready
+
+    history = db.query(StrategyJobReconciliation).filter_by(
+        job_id=job.id, attempt=job.attempt, actor_id=_LIVE_ACTOR,
+    )
+    observed = history.filter_by(reason_code=_DEPENDENCIES_RESTORED).one_or_none()
+    if observed:
+        return observed.created_at, WAITING
+
+    if restored and session_restart_ready(job.account_scope, db=db):
+        reason = _DEPENDENCIES_RESTORED
+    elif (now - job.recovery_required_at >= _OUTAGE_ALERT_AFTER
+          and not history.filter_by(reason_code=OUTAGE_DELAYED).first()):
+        reason = OUTAGE_DELAYED
+    else:
+        return None, WAITING
+    db.add(StrategyJobReconciliation(
+        id=new_reconciliation_id(), job_id=job.id, strategy_id=job.strategy_id, owner_id=job.owner_id,
+        attempt=job.attempt, run_id=job.run_id, outcome="blocked",
+        reason_code=reason, actor_id=_LIVE_ACTOR, evidence_json=evidence, created_at=now,
+    ))
+    return (now, WAITING) if reason == _DEPENDENCIES_RESTORED else (None, OUTAGE_DELAYED)
+
+
 def _record_restart(repo, released, *, sweep, restored=False, unavailable=False, child_isolation=None):
     with repo.session_factory() as db, db.begin():
         db.execute(text("SET LOCAL lock_timeout = '750ms'"))
@@ -299,6 +344,7 @@ def _record_restart(repo, released, *, sweep, restored=False, unavailable=False,
                     "attempt", "run_id", "token_id", "lease_epoch", "lease_owner"))):
             return "session_restart_attempt_changed"
         live = job.execution_mode == "live"
+        restored_at = None
         actor = _LIVE_ACTOR if live else _ACTOR
         queued = LIVE_QUEUED if live else QUEUED
         now = db.scalar(text("SELECT clock_timestamp()"))
@@ -342,20 +388,28 @@ def _record_restart(repo, released, *, sweep, restored=False, unavailable=False,
                 ).one_or_none()
                 if not proof or proof.evidence_json != evidence:
                     reason = "session_restart_retirement_unverified"
-                elif now - job.recovery_required_at >= _RESTORE_LIMIT:
-                    reason = "session_restart_restoration_timeout"
-                elif not restored or now - job.recovery_required_at < timedelta(seconds=_BACKOFF[recent]):
-                    return WAITING
                 else:
-                    reason = _eligible(repo, db, strategy, job, job.token_id)
-                    if reason == WAITING:
+                    restored_at, waiting_reason = _restore_progress(db, job, now, evidence, restored)
+                    if restored_at is None:
+                        return waiting_reason
+                    if now - restored_at >= _RESTORE_LIMIT:
+                        reason = "session_restart_restoration_timeout"
+                    elif not restored or now - job.recovery_required_at < timedelta(seconds=_BACKOFF[recent]):
                         return WAITING
+                    else:
+                        reason = _eligible(repo, db, strategy, job, job.token_id)
+                        if db.scalar(text("SELECT clock_timestamp()")) - restored_at >= _RESTORE_LIMIT:
+                            reason = "session_restart_restoration_timeout"
+                        if reason == WAITING:
+                            return WAITING
         else:
             reason = _eligible(repo, db, strategy, job, job.token_id)
         db.add(StrategyJobReconciliation(
             id=new_reconciliation_id(), job_id=job.id, strategy_id=job.strategy_id, owner_id=job.owner_id,
             attempt=job.attempt, run_id=job.run_id, outcome="blocked" if reason else "continuation",
-            reason_code=reason or queued, actor_id=actor, evidence_json=evidence,
+            reason_code=reason or queued, actor_id=actor,
+            evidence_json=({**evidence, "dependency_restored_at": restored_at.isoformat()}
+                           if restored_at else evidence),
         ))
         job.last_error = reason
         job.updated_at = now
@@ -383,6 +437,13 @@ def predecessor(db, job):
     return None
 
 
+def _before_restore_deadline(job, proof, now):
+    if job.execution_mode != "live":
+        return True
+    restored_at = proof.get("dependency_restored_at")
+    return restored_at is not None and timedelta(0) <= now - datetime.fromisoformat(restored_at) < _RESTORE_LIMIT
+
+
 def handoff_allowed(repo, db, strategy, job):
     db.execute(text("SET LOCAL lock_timeout = '750ms'"))
     proof = predecessor(db, job)
@@ -391,7 +452,8 @@ def handoff_allowed(repo, db, strategy, job):
     if _eligible(repo, db, strategy, job, proof["token_id"], proof=proof, handoff=True):
         return False
     # Folding a long book can cross a lease deadline or token rotation.
-    return (job.lease_until > db.scalar(text("SELECT clock_timestamp()"))
+    now = db.scalar(text("SELECT clock_timestamp()"))
+    return (job.lease_until > now and _before_restore_deadline(job, proof, now)
             and not _eligibility_block(repo, db, strategy, job)
             and (job.execution_mode != "live" or _live_ready(
                 db, job, datetime.fromisoformat(proof["recovery_required_at"]),
@@ -411,6 +473,7 @@ def rebind(repo, claimed, token_id):
             or job.lease_owner != claimed.lease_owner or job.lease_epoch != claimed.lease_epoch
             or job.run_id != claimed.run_id or job.lease_until <= datetime.now(timezone.utc)
             or _eligible(repo, db, strategy, job, old, proof=proof)
+            or not _before_restore_deadline(job, proof, db.scalar(text("SELECT clock_timestamp()")))
         ):
             raise ValueError("session_restart_recheck_failed")
         changed = db.execute(text("""

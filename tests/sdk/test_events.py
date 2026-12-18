@@ -83,7 +83,7 @@ def book(session):
     result = dict(strategy_run_id="job", strategy_id="setup", account_id="paper", execution_environment="paper",
         coverage="known", observed_at=OPEN, projection=dict(published=True, fresh=True, projection_version=1, last_rebuild_at=OPEN),
         positions=[dict(instrument_token=7, product="CNC", net_quantity=4, identity_kind="canonical", identity_key="stock")],
-        recent_fills=dict(truncated=False, events=[dict(event_id="a"*64, instrument_token=7, product="CNC",
+        recent_fills=dict(since=OPEN, truncated=False, events=[dict(event_id="a"*64, instrument_token=7, product="CNC",
                           signed_quantity=4, occurred_at=OPEN)]))
     session.client.get_owned_work.return_value = result
     return result
@@ -112,7 +112,7 @@ def test_fill_feedback_is_scoped_bounded_and_nonrecursive(session, book):
         source(session, "fill").poll_owned(callback, now=OPEN)
     callback.assert_called_once()
     assert callback.call_args.args[0]["event"]["signed_quantity"] == 4
-    session.client.get_owned_work.assert_called_with("job", include_recent_fills=True)
+    session.client.get_owned_work.assert_called_with("job", include_recent_fills=True, fills_since=OPEN.isoformat())
     book["recent_fills"]["truncated"] = True
     with pytest.raises(ValueError, match="backlog"):
         source(session, "fill").poll_owned(callback, now=OPEN)
@@ -126,3 +126,51 @@ def test_fill_feedback_is_scoped_bounded_and_nonrecursive(session, book):
     with pytest.raises(ValueError, match="recursively"):
         source(session, "fill").poll_owned(callback, now=OPEN)
     session.client.commit_decision.assert_called_once()
+
+
+def test_fills_after_downtime_rebuild_state_once_without_replaying_trades(session, book):
+    callback = Mock(return_value={"proposal": None, "next_state": {"units": 4}})
+    later = OPEN + timedelta(minutes=8)
+    book["observed_at"] = later
+    page = book["recent_fills"]
+    page["since"] = later - timedelta(minutes=1)
+    with pytest.raises(ValueError, match="incomplete"):
+        source(session, "fill").poll_owned(callback, now=later)
+    page["since"] = OPEN
+    source(session, "fill").poll_owned(callback, now=later)
+    assert callback.call_args.args[0]["event"]["filled_at"] == OPEN.isoformat()
+    assert session.client.decision_checkpoint()["state"]["units"] == 4
+    page.update(since=OPEN, events=[])
+    source(session, "fill").poll_owned(callback, now=later)
+    session.client.get_owned_work.assert_called_with(
+        "job", include_recent_fills=True, fills_since=page["since"].isoformat(),
+    )
+    callback.assert_called_once()
+    assert session.client.commit_decision.call_args.args[0]["proposal"] is None
+
+
+def test_crash_midway_through_old_fill_page_resumes_from_consumed_fill(session, book):
+    later = OPEN + timedelta(minutes=10)
+    book["observed_at"] = later
+    events = book["recent_fills"]["events"]
+    events[0]["occurred_at"] = OPEN + timedelta(minutes=2)
+    events.append(dict(events[0], event_id="b"*64, occurred_at=OPEN + timedelta(minutes=3)))
+    result = dict(proposal=None, next_state={})
+    callback = Mock(side_effect=[result, RuntimeError("worker died"), result])
+    with pytest.raises(RuntimeError, match="worker died"):
+        source(session, "fill").poll_owned(callback, now=later)
+    since = OPEN + timedelta(minutes=1)
+    book["recent_fills"]["since"] = since
+    results = source(session, "fill").poll_owned(callback, now=later)
+    session.client.get_owned_work.assert_called_with("job", include_recent_fills=True, fills_since=since.isoformat())
+    assert [r["status"] for r in results] == ["duplicate", "noop"]
+    assert session.client.commit_decision.call_count == 2
+
+def test_warming_does_not_advance_fill_cursor(session, book):
+    feedback = source(session, "fill")
+    feedback.cadence.readiness = Mock(side_effect=[False, True])
+    callback = Mock(return_value=dict(proposal=None, next_state={}))
+    assert feedback.poll_owned(callback, now=OPEN)[0]["status"] == "warming"
+    session.client.begin_decision.assert_not_called()
+    assert feedback.poll_owned(callback, now=OPEN)[0]["status"] == "noop"
+    callback.assert_called_once()

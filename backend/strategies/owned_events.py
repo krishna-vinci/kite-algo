@@ -9,11 +9,14 @@ from sqlalchemy import select
 from .attribution_models import StrategyRunBinding
 
 
-def recent_fills(store, run_id, binding, observed_at, *, limit=128):
+def recent_fills(store, run_id, binding, observed_at, *, limit=128, since=None):
     """Fail closed on ambiguous ownership. Never expose broker or trade IDs."""
     account = binding["account_id"]
     mode = binding["execution_environment"]
-    since = observed_at - timedelta(minutes=1)
+    if since is None:
+        since = observed_at - timedelta(minutes=1)
+    if since.tzinfo is None or not observed_at - timedelta(days=1) <= since <= observed_at:
+        raise ValueError("Invalid owned fill window")
     window = (since, observed_at)
     with store.session_factory() as db:
         ids = set(db.execute(select(StrategyRunBinding.strategy_run_id).filter_by(**binding)).scalars())

@@ -47,6 +47,7 @@ class Trigger:
     backlog: int = 1024
     missed: str = "skip"
     holiday: str = "skip"
+    catch_up_seconds: int = 0
 
     def __post_init__(self):
         if not _bounded(self.schema_version, 1, 1) or self.kind not in KINDS:
@@ -61,10 +62,16 @@ class Trigger:
             raise ValueError("invalid missed-slot or holiday policy")
         if self.kind not in PERIODIC and self.holiday != "skip":
             raise ValueError("only a calendar trigger can shift holidays")
+        if not _bounded(self.catch_up_seconds, 0, 86399) or (
+            self.catch_up_seconds and self.kind not in {"weekly", "monthly"}
+        ):
+            raise ValueError("an investment catch-up window requires a weekly or monthly trigger")
         if (self.kind == "event" and self.event_kind not in EVENTS) or (self.kind != "event" and self.event_kind):
             raise ValueError("one event kind required for event triggers only")
         if self.source not in {"clock", "latest_quote", "closed_bar"}:
             raise ValueError("invalid data source")
+        if self.catch_up_seconds and self.source == "closed_bar":
+            raise ValueError("investment catch-up requires a clock or a fresh quote")
         if self.kind in {"seconds", "minutes"} and self.source == "clock":
             raise ValueError("choose closed_bar or latest_quote for intervals")
         if not isinstance(self.instruments, (list, tuple)) or len(self.instruments) > 500:
@@ -305,13 +312,22 @@ def _plain(data):
     return data
 
 
+def _investment_proposal(proposal):
+    if proposal is None:
+        return True
+    return (isinstance(proposal, dict) and proposal.get("target_kind") in ("single_instrument", "target_weights")
+            and isinstance(proposal.get("payload"), dict) and proposal["payload"].get("product") == "CNC")
+
+
 class Cadence:
     """One primary trigger for a hosted occurrence. Inputs are never order authority."""
 
     def __init__(self, ctx, trigger, *, day, lookbacks=()):
         self.ctx = ctx
         self.trigger = trigger if isinstance(trigger, Trigger) else Trigger(**trigger)
-        self.preview = ctx.client.preview_cadence(asdict(self.trigger), day)
+        if self.trigger.catch_up_seconds and not ctx.session:
+            raise ValueError("investment catch-up requires a bound market session")
+        self.preview = self._preview(day)
         self.lookbacks = tuple(item if isinstance(item, Lookback) else Lookback(**item) for item in lookbacks)
         self.progress = []
         self._warm_cache = {}
@@ -319,6 +335,13 @@ class Cadence:
         self._seen = {}
         self._blocked = False
         self._event_times = {}
+
+    def _preview(self, day):
+        trigger = asdict(self.trigger)
+        if not self.trigger.catch_up_seconds:
+            # Older servers can still preview ordinary version-one triggers.
+            trigger.pop("catch_up_seconds")
+        return self.ctx.client.preview_cadence(trigger, day)
 
     def readiness(self, *, now=None):
         now = instant(now or datetime.now(timezone.utc))
@@ -334,6 +357,11 @@ class Cadence:
 
     def _fresh(self, stamp, now):
         return 0 <= (now - instant(stamp)).total_seconds() * 1000 <= self.trigger.freshness_ms
+
+    def _slot_fresh(self, boundary, now):
+        if self.trigger.catch_up_seconds:
+            return now < instant(self.preview["catch_up_until"])
+        return self.trigger.missed == "latest" or self._fresh(boundary, now)
 
     def _occurrence(self, data, now):
         spec, window = self.trigger, self.preview
@@ -400,13 +428,15 @@ class Cadence:
                     or not self._fresh(boundary, now)
                     or data.get("symbol") not in spec.instruments and data.get("instrument_token") not in spec.instruments):
                 return None
-        if spec.missed == "skip" and not self._fresh(boundary, now):
+        if not self._slot_fresh(boundary, now):
             return None
         watermark["slot"] = slot
+        if spec.catch_up_seconds and not self._fresh(boundary, now):
+            watermark["catch_up"] = True
         key = window["period_key"] if spec.kind in PERIODIC else f"{spec.kind}:{day}:{slot}"
         return key, data, watermark
 
-    def _decision_fresh(self, payload, watermark, now):
+    def _decision_fresh(self, payload, watermark, now, *, claimed_feedback=False):
         """Recheck the selected observation without advancing a sampled stream."""
         spec, window = self.trigger, self.preview
         first, cutoff = instant(window["first_at"]), instant(window["cutoff"])
@@ -420,7 +450,9 @@ class Cadence:
                     or (binding.get("stop_at") and now >= instant(binding["stop_at"]))):
                 return False
         if spec.kind == "event":
-            return self._fresh(payload["occurred_at"], now)
+            # A claimed state-only fill or position cannot create an order.
+            # Preserve its cursor even if processing took longer than freshness.
+            return claimed_feedback or self._fresh(payload["occurred_at"], now)
         if spec.kind.endswith("_tick") or spec.source == "latest_quote":
             if not self._fresh(payload["received_at"], now) or (
                 payload.get("exchange_timestamp") and not self._fresh(payload["exchange_timestamp"], now)
@@ -433,7 +465,7 @@ class Cadence:
         boundary = first + timedelta(seconds=watermark["slot"] * (spec.step_seconds or 0))
         if spec.step_seconds and now >= boundary + timedelta(seconds=spec.step_seconds):
             return False
-        return spec.missed == "latest" or self._fresh(boundary, now)
+        return self._slot_fresh(boundary, now)
 
     def dispatch(self, callback, *, data=None, now=None):
         """Evaluate one input. Return a ledger outcome or a skipped/warming reason."""
@@ -443,11 +475,13 @@ class Cadence:
         if candidate is None:
             return {"status": "skipped"}
         key, payload, watermark = candidate
+        feedback = self.trigger.event_kind in {"fill", "position"}
         if key in self._seen:
             return {"status": "duplicate", "trigger_key": key}
         if not self.readiness(now=now):
             # History becoming ready later cannot resurrect a missed crossover.
-            self._remember(key, watermark)
+            if not feedback:
+                self._remember(key, watermark)
             return {"status": "warming", "series": self.progress}
         capture = getattr(self.ctx, "_practice_capture", None)
 
@@ -457,24 +491,29 @@ class Cadence:
             if claim is not None:
                 claimed_at, received_at = claim
                 checked_at = max(checked_at, claimed_at + timedelta(seconds=current - received_at))
-            return self._decision_fresh(payload, watermark, checked_at)
+            return self._decision_fresh(payload, watermark, checked_at,
+                                        claimed_feedback=feedback and claim is not None)
 
         if not fresh():
-            self._remember(key, watermark)
+            if not feedback:
+                self._remember(key, watermark)
             if capture is not None:
                 capture.block("stale_decision_input")
             return {"status": "skipped", "reason": "stale_input"}
         snapshot = {"input": payload, "series": self.progress, "session": self.preview}
         observed = None
+        catch_up_refused = False
 
         def compute(inputs):
-            nonlocal observed
+            nonlocal observed, catch_up_refused
             claim = instant(inputs["decision_time"]), time.monotonic()
             expired = not fresh(claim)
             if not expired:
                 result = callback(_readonly(inputs))
                 expired = not fresh(claim)
             if expired:
+                if feedback:
+                    raise RuntimeError("session closed during owned feedback")
                 if capture is not None:
                     capture.block("stale_decision_input")
                 if self.ctx.session:
@@ -485,6 +524,10 @@ class Cadence:
                 return {"status": "skipped", "reason": "stale_input"}
             if self.trigger.event_kind in {"fill", "position"} and result.get("proposal") is not None:
                 raise ValueError("execution feedback cannot propose recursively")
+            if watermark.get("catch_up") and isinstance(result, dict) and "proposal" in result:
+                catch_up_refused = not _investment_proposal(result["proposal"])
+                if catch_up_refused:
+                    result = {"proposal": None, "next_state": _plain(inputs["state"])}
             if capture is not None:
                 observed = (inputs, result)
             return result
@@ -512,6 +555,10 @@ class Cadence:
             result = compute({"snapshot": snapshot, "watermark": watermark, "trigger_key": key,
                               "evaluation_id": occurrence["evaluation_id"], "decision_time": now.isoformat()})
         self._remember(key, watermark)
+        if watermark.get("catch_up") and isinstance(result, dict):
+            return {**result, "catch_up": True, **(
+                {"reason": "catch_up_requires_investment"} if catch_up_refused else {}
+            )}
         return result
 
     def _remember(self, key, watermark):
@@ -521,12 +568,43 @@ class Cadence:
         if "producer" in watermark:
             self._event_times[watermark["producer"]] = instant(watermark["observed_at"])
 
+    def _period_preview(self, session_day, intended_day):
+        spec = self.trigger
+        if intended_day is not None:
+            return self._preview(date.fromisoformat(intended_day).isoformat())
+        day = session_day
+        if spec.kind == "weekly":
+            day -= timedelta(days=day.weekday())
+        elif spec.kind == "monthly":
+            day = day.replace(day=1)
+        window = self._preview(day.isoformat())
+        if (spec.kind == "daily" or spec.holiday == "skip"
+                or window.get("session_date") == session_day.isoformat()
+                or window.get("status") not in {"ready", "no_session_in_window"}):
+            return window
+
+        # A shifted opening can land on the other side of a week or month.
+        # The preview for the original anchor supplies the durable period key.
+        direction = -1 if spec.holiday == "next" else 1
+        if spec.kind == "weekly":
+            adjacent = day + timedelta(weeks=direction)
+        else:
+            adjacent = (day + timedelta(days=32 if direction > 0 else -1)).replace(day=1)
+        if abs((session_day - adjacent).days) > window.get("holiday_shift_limit_days", 0):
+            return window
+        shifted = self._preview(adjacent.isoformat())
+        if (shifted.get("session_date") == session_day.isoformat()
+                or shifted.get("status") == "calendar_unavailable"):
+            return shifted
+        return window
+
     def run_clock(self, callback, *, data_reader=None, stop=None, clock=None, sleep=time.sleep, intended_day=None):
         """Yield decisions at absolute boundaries of a verified hosted session.
 
         A custom reader receives the intended UTC boundary. Weekly and monthly
         clocks default to Monday and day one respectively. Pass intended_day
-        for a specific ISO date, including a holiday moved by the preview.
+        for a specific ISO date before a holiday shift. An opted-in investment
+        catch-up evaluates current inputs within the shifted session.
         """
         from .decisions import checkpoint
 
@@ -537,14 +615,7 @@ class Cadence:
         if not session or spec.kind not in PERIODIC | {"seconds", "minutes", "session"}:
             raise ValueError("a bound session and a clock trigger are required")
         if spec.kind in PERIODIC:
-            day = date.fromisoformat(session.date)
-            if intended_day:
-                day = date.fromisoformat(intended_day)
-            elif spec.kind == "weekly":
-                day -= timedelta(days=day.weekday())
-            elif spec.kind == "monthly":
-                day = day.replace(day=1)
-            self.preview = self.ctx.client.preview_cadence(asdict(spec), day.isoformat())
+            self.preview = self._period_preview(date.fromisoformat(session.date), intended_day)
         window = self.preview
         if window.get("status") == "holiday":
             return
@@ -588,10 +659,11 @@ class Cadence:
             missed = slot - previous - 1
             previous = slot
             boundary = first + timedelta(seconds=slot * step)
-            if spec.missed == "skip" and not self._fresh(boundary, now):
+            if not self._slot_fresh(boundary, now):
                 if capture is not None:
                     capture.block("clock_coverage_gap")
-                yield {"status": "skipped", "missed_slots": missed + 1}
+                reason = {"reason": "catch_up_window_expired"} if spec.catch_up_seconds else {}
+                yield {"status": "skipped", "missed_slots": missed + 1, **reason}
                 continue
             if data_reader:
                 data = data_reader(boundary)
@@ -642,8 +714,43 @@ class Cadence:
                 capture.block("clock_coverage_gap")
             yield {**outcome, "missed_slots": missed + int(expired or outcome["status"] == "skipped" and not completed)}
 
-    def stream(self, callback, *, mode="quote"):
-        """Resume an ordered session from committed cursors. Any stream loss requires rebuilding."""
+    def _reconstruct(self, tick, rebuild, now):
+        from .decisions import decide
+
+        if not callable(rebuild):
+            raise RuntimeError("ordered feed gap requires a state rebuild callback")
+        token = tick["instrument_token"]
+        shard, epoch, seq = tick["shard_id"], tick["feed_epoch"], tick["sequence"]
+        received = instant(tick["received_at"])
+        if (tick.get("replayed") is not True or not _bounded(token, 1, 4294967295)
+                or (token not in self.trigger.instruments and tick.get("symbol") not in self.trigger.instruments)
+                or list(tick["cursors"][str(shard)]) != [epoch, seq]
+                or not instant(self.preview["first_at"]) <= received <= now):
+            raise RuntimeError("invalid reconstruction input")
+        self._sample.clear()
+        self._warm_cache.clear()
+        self.progress = []
+
+        def compute(inputs):
+            state = rebuild(_readonly(inputs["state"]), _readonly(inputs["snapshot"]["input"]))
+            if not isinstance(state, Mapping):
+                raise ValueError("rebuild must return the next state")
+            return {"proposal": None, "next_state": _plain(state)}
+
+        result = decide(
+            self.ctx, trigger_key=f"rebuild:{epoch}:{shard}:{seq}:{token}", snapshot={"input": tick},
+            watermark={"cursors": tick["cursors"], "observed_at": received.isoformat()}, callback=compute,
+        )
+        if result.get("status") != "noop":
+            raise RuntimeError("state reconstruction was not confirmed")
+        return result
+
+    def stream(self, callback, *, mode="quote", rebuild=None):
+        """Resume a tick session. Optional pure rebuild(state, tick) returns state only.
+
+        A verified gap is replayed separately from the live callback. A missing
+        reducer or incomplete history stops the stream before any new decision.
+        """
         from .decisions import checkpoint
         capture = getattr(self.ctx, "_practice_capture", None)
         if capture is not None:
@@ -662,13 +769,28 @@ class Cadence:
             self.trigger.instruments, ordered=True, freshness_ms=self.trigger.freshness_ms,
             backlog=self.trigger.backlog, cursors=cursors, **({"mode": mode} if mode != "quote" else {}),
         )
+        rebuilding = 0
         try:
             for event in stream:
-                if instant(datetime.now(timezone.utc)) >= instant(self.preview["cutoff"]):
+                now = instant(datetime.now(timezone.utc))
+                if now >= instant(self.preview["cutoff"]):
                     return
+                if "reconstruction" in event:
+                    rebuilding += 1
+                    if rebuilding > self.trigger.backlog:
+                        raise RuntimeError("ordered feed reconstruction exceeded backlog")
+                    if capture is not None:
+                        capture.block("ordered_feed_reconstruction")
+                    yield self._reconstruct(event["reconstruction"], rebuild, now)
+                    continue
                 if not event.get("ticks"):
                     raise RuntimeError("ordered feed stopped")
                 for tick in event["ticks"]:
+                    if rebuilding:
+                        if (tick.get("replayed") or tick.get("is_stale") or not self._fresh(tick["received_at"], now)
+                                or tick.get("exchange_timestamp") and not self._fresh(tick["exchange_timestamp"], now)):
+                            raise RuntimeError("ordered feed expired during reconstruction")
+                        rebuilding = 0
                     if capture is not None:
                         capture.safely(capture.quotes, {"quotes": [tick]})
                     result = self.dispatch(callback, data=tick)

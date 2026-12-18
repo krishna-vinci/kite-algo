@@ -1126,7 +1126,9 @@ class WorkerMarketDataService:
                     yield self._sse_event("error", {"detail": "Ordered feed unavailable"})
                     return
                 positions = dict(ordered["cursors"])
-                subscription = subscribe(name="worker_ordered", **ordered)
+                # Per-shard history cannot prove the merged order of several
+                # instruments after a disconnect. Keep those streams strict.
+                subscription = subscribe(name="worker_ordered", reconstruct=len(token_map) == 1, **ordered)
                 last_input = time.monotonic()
             try:
                 await runtime.set_owner_subscriptions(owner_id, {instrument_token: mode for instrument_token in token_map})
@@ -1172,7 +1174,10 @@ class WorkerMarketDataService:
                     return
                 if subscription is not None:
                     try:
-                        payload = await asyncio.wait_for(subscription.get(), timeout=1.0)
+                        if ordered is not None:
+                            payload = await subscription.get(poll_seconds=1.0)
+                        else:
+                            payload = await asyncio.wait_for(subscription.get(), timeout=1.0)
                     except FeedGap as exc:
                         yield self._sse_event("error", {"detail": "FEED_GAP", "reason": str(exc)})
                         return
@@ -1219,6 +1224,12 @@ class WorkerMarketDataService:
                     if ordered is not None:
                         quote.update({key: item[key] for key in ("shard_id", "feed_epoch", "sequence")})
                         quote["cursors"] = dict(positions)
+                        if item.get("replayed"):
+                            # Old clients expect "ticks" for live decisions.
+                            # A separate frame cannot be mistaken for one.
+                            quote.update(replayed=True, is_stale=True)
+                            yield self._sse_event("reconstruction", {"reconstruction": quote})
+                            continue
                         last_input = time.monotonic()
                     ticks.append(quote)
 

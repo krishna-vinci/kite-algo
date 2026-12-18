@@ -18,6 +18,7 @@ approves at dispatch time.
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 from typing import Any, Dict
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -258,7 +259,7 @@ async def get_execution_request(
 
 
 async def get_owned_work(
-    request: Request, strategy_run_id: str, include_recent_fills: bool = False
+    request: Request, strategy_run_id: str, include_recent_fills: bool = False, fills_since: datetime | None = None
 ) -> OwnedPositionsResponse:
     """The run's canonical strategy book plus its pending execution work.
 
@@ -303,6 +304,7 @@ async def get_owned_work(
         try:
             page = await asyncio.to_thread(
                 recent_fills, _attribution_store(request), strategy_run_id, binding, snapshot["observed_at"],
+                since=fills_since,
             )
         except ValueError as exc:
             raise HTTPException(status_code=409, detail="Owned fill coverage unavailable") from exc

@@ -725,11 +725,16 @@ class AsyncKiteAlgoWorkerClient:
             params={"strategy_run_id": str(strategy_run_id)},
         )
 
-    async def get_owned_work(self, strategy_run_id: str, *, include_recent_fills: bool = False) -> JsonDict:
+    async def get_owned_work(
+        self, strategy_run_id: str, *, include_recent_fills: bool = False, fills_since: str | None = None,
+    ) -> JsonDict:
         """The run's canonical-strategy book plus its pending execution work."""
+        params = {"include_recent_fills": "true"} if include_recent_fills else {}
+        if include_recent_fills and fills_since:
+            params["fills_since"] = fills_since
         return await self._request(
             "GET", f"/worker/runs/{strategy_run_id}/positions",
-            **({"params": {"include_recent_fills": "true"}} if include_recent_fills else {}),
+            **({"params": params} if params else {}),
         )
 
     async def list_orders(self, strategy_run_id: str) -> JsonDict:

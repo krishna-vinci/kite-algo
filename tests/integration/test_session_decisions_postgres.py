@@ -271,6 +271,18 @@ async def test_session_race_fences_crashes_and_replays_one_frozen_plan(worker, m
             assert retry["idempotent"] and retry["status"] == "awaiting_approval"
         with factory.begin() as db:
             assert db.scalar(text("SELECT count(*) FROM public.hosted_execution_requests")) == 1
+        # Even a modified SDK cannot attach an order proposal to a historical
+        # reconstruction or to feedback from an execution.
+        for seq, (key, data) in enumerate((
+            ("rebuild:123:1:13:100", {"replayed": True}),
+            ("event:fill", {"kind": "fill"}),
+            ("event:position", {"kind": "position"}),
+        ), start=13):
+            state_only = await post("begin", dict(begin(key, seq), snapshot={"input": data}))
+            refused = await post("commit", commit(state_only, PROPOSAL), 409)
+            assert refused["detail"]["rejection_reason"] == "DECISION_STATE_ONLY"
+            assert (await post("commit", commit(state_only)))["status"] == "noop"
+            assert (await post("checkpoint", SCOPE))["watermark"]["cursors"]["1"] == ["123", seq]
         missing_header = await client.post(f"{base}/begin", json=second, headers={"X-Worker-Session-Nonce": ""})
         assert missing_header.status_code == 409
         with factory.begin() as db:
@@ -285,4 +297,5 @@ async def test_session_race_fences_crashes_and_replays_one_frozen_plan(worker, m
         assert blocked["detail"]["rejection_reason"] == "DECISION_STATE_MIGRATION_REQUIRED"
         with factory.begin() as db:
             assert db.scalar(text("SELECT count(*) FROM public.strategy_plans")) == 1
-            assert db.scalar(text("SELECT count(*) FROM public.hosted_session_decisions")) == 2
+            assert db.scalar(text("SELECT count(*) FROM public.hosted_session_decisions")) == 5
+            assert db.scalar(text("SELECT count(*) FROM public.hosted_session_decisions WHERE status='noop'")) == 4

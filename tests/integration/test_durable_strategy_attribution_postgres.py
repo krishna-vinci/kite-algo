@@ -1068,6 +1068,10 @@ class TestFoldsAndBooks:
         assert "T-1" not in str(page)
         assert recent_fills(*args, limit=0)["truncated"]
         assert not recent_fills(store, "run-1", binding, now + timedelta(minutes=1))["events"]
+        restored = now + timedelta(minutes=8)
+        assert recent_fills(store, "run-1", binding, restored, since=page["since"]) == page
+        with pytest.raises(ValueError, match="window"):
+            recent_fills(store, "run-1", binding, restored, since=now - timedelta(days=2))
         with pytest.raises(ValueError, match="binding"):
             recent_fills(store, "run-1", dict(binding, owner_id="another-owner"), now)
 

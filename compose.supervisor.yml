@@ -1,7 +1,6 @@
 # Hosted-strategy process supervisor.
 #
-# Deliberately a separate file: compose.yml / compose.dev.yml have in-flight
-# changes; this adds one service without touching them. Run with:
+# The overlay includes the worker gateway for isolated launches. Run with:
 #
 #   HOSTED_SUPERVISOR_CREDENTIAL=... \
 #   docker compose -f compose.yml -f compose.supervisor.yml up -d strategy-runner
@@ -10,10 +9,42 @@
 # env_file: .env) and reaches the control plane only through the
 # credential-authenticated lifecycle API on the service network.
 services:
+  worker-gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile.supervisor
+      target: worker-gateway
+      args:
+        CHILD_GID: ${HOSTED_SUPERVISOR_CHILD_GID:-10002}
+    # The checked-in allowlist uses loopback for both HTTP and WebSockets.
+    network_mode: service:finance-app
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - ./documents/operations/worker-gateway.nginx.conf:/etc/nginx/worker.conf:ro
+      - worker_gateway:/run/kite-worker
+    depends_on:
+      finance-app:
+        condition: service_healthy
+        restart: true
+    healthcheck:
+      # Prove the socket is serving the deny-by-default route without credentials.
+      test:
+        - CMD-SHELL
+        - >-
+          test "$$(curl -sS --max-time 2 --unix-socket /run/kite-worker/api.sock
+          -o /dev/null -w '%{http_code}' http://localhost/)" = 403
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
   strategy-runner:
     build:
       context: .
       dockerfile: Dockerfile.supervisor
+      target: supervisor
     container_name: kite-strategy-runner
     restart: unless-stopped
     # Only the supervisor credential and its own workspace are provided.
@@ -42,6 +73,9 @@ services:
       HOSTED_SUPERVISOR_CHILD_UID: ${HOSTED_SUPERVISOR_CHILD_UID:-10002}
       HOSTED_SUPERVISOR_CHILD_GID: ${HOSTED_SUPERVISOR_CHILD_GID:-10002}
       HOSTED_SUPERVISOR_REQUIRE_IDENTITY_SEPARATION: "true"
+      HOSTED_SUPERVISOR_WORKER_SOCKET: /run/kite-worker/api.sock
+      HOSTED_SUPERVISOR_CHILD_ISOLATION: ${HOSTED_SUPERVISOR_CHILD_ISOLATION:-}
+      HOSTED_LIVE_SESSION_RESTART: ${HOSTED_LIVE_SESSION_RESTART:-0}
       # Read-only health: the loop publishes a nonsecret snapshot next to its
       # attempts (root-only), and the healthcheck only reads that file. The
       # windows below are the verdict bounds; the container `start_period` gives
@@ -53,6 +87,12 @@ services:
       PYTHONUNBUFFERED: "1"
     volumes:
       - strategy_runner_state:/var/lib/kite-supervisor
+      - type: volume
+        source: worker_gateway
+        target: /run/kite-worker
+        read_only: true
+        volume:
+          nocopy: true
     command:
       - python
       - -m
@@ -68,6 +108,9 @@ services:
     depends_on:
       finance-app:
         condition: service_healthy
+      worker-gateway:
+        condition: service_healthy
 
 volumes:
   strategy_runner_state:
+  worker_gateway:

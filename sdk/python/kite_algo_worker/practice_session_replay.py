@@ -4,7 +4,7 @@ from copy import deepcopy
 from dataclasses import asdict
 from types import SimpleNamespace
 
-from .cadence import Lookback, Trigger, _readonly
+from .cadence import Lookback, Trigger, _investment_proposal, _readonly
 from .hosted import ChildContext
 from .practice import CoverageError, _digest, _integer, _json, _proposal_digest, _time
 
@@ -43,7 +43,8 @@ class _Session:
         if self.bound or (day is not None and day != self.start["session_date"]):
             raise CoverageError("unrecorded session cadence binding")
         spec = trigger if isinstance(trigger, Trigger) else Trigger(**trigger)
-        if _json(asdict(spec)) != _json(self.start["trigger"]):
+        recorded = {"catch_up_seconds": 0, **self.start["trigger"]}
+        if _json(asdict(spec)) != _json(recorded):
             raise CoverageError("strategy cadence differs from the recorded trigger")
         series = [item if isinstance(item, Lookback) else Lookback(**item) for item in lookbacks]
         if _digest(_json([asdict(item) for item in series])) != self.start["lookbacks_sha256"]:
@@ -81,6 +82,8 @@ class _Session:
             outcome = self._evaluate(row, callback)
             if driver == "clock":
                 outcome["missed_slots"] = 0
+                if row["watermark"].get("catch_up") is True:
+                    outcome["catch_up"] = True
             yield outcome
 
     def _evaluate(self, row, callback):
@@ -93,6 +96,10 @@ class _Session:
                 <= when < min(_time(preview["cutoff"]), _time(window["closes_at"]), _time(window["stop_at"]))
                 and when <= sim.now):
             raise CoverageError("decision falls outside the recorded session")
+        if self.start["trigger"].get("catch_up_seconds") and not (
+            preview.get("catch_up_until") and when < _time(preview["catch_up_until"])
+        ):
+            raise CoverageError("decision falls outside the investment catch-up window")
         if self.revision is not None and revision != self.revision + 1:
             raise CoverageError("recorded session revisions are discontinuous")
         self.revision = revision
@@ -109,6 +116,9 @@ class _Session:
         result = callback(_readonly(inputs))
         if not isinstance(result, dict) or set(result) != {"next_state", "proposal"}:
             raise CoverageError("invalid replay session decision")
+        refused = row["watermark"].get("catch_up") is True and not _investment_proposal(result["proposal"])
+        if refused:
+            result = {"proposal": None, "next_state": self.state}
         proposal = result["proposal"]
         expected = None if proposal is None else _proposal_digest(proposal, full=True)
         if expected != row["proposal_sha256"] or _digest(_json(result["next_state"])) != row["state_after_sha256"]:
@@ -118,6 +128,8 @@ class _Session:
         self.proposal = None
         outcome = {"status": row["status"], "evaluation_id": evaluation_id,
                    "strategy_run_id": sim.run_id, "execution_environment": "paper", "next_state": self.state}
+        if refused:
+            outcome["reason"] = "catch_up_requires_investment"
         if proposal is not None:
             proposal = {**proposal, "evaluation_id": evaluation_id, "evaluation_kind": "session_occurrence"}
             sim.current["proposal"] = proposal
