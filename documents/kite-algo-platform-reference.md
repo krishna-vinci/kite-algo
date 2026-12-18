@@ -1585,3 +1585,7 @@ In `examples/hosted_platform/run_phase5_acceptance.py`, select `--only options_a
 ### Market arrival capture · 18 December 2026
 
 `scripts/ops/capture_peak_offsets.py` consumes the ordered tick stream through the SDK for a preselected 20-minute window. Its only API request uses `market:stream` (`backend/api/routers/worker_market.py`, `stream_worker_market_ticks`). A trusted operator must supply a market-only credential. It emits relative arrival times for the offline load harness. See [usage, coverage and review requirements](operations/autonomy-qualification.md#capture-a-peak). A valid file alone cannot establish a real or representative peak.
+
+### Protection load diagnostic · 18 December 2026
+
+`tests/integration/test_protection_latency_postgres.py` can add concurrent decision load with `PROTECTION_LATENCY_WITH_DECISIONS=1`. The test counts overlap with claims and simulated sends and checks the corresponding durable decision count. The [measurements and limits](operations/autonomy-engineering-review.md#stage-6g--timing-under-load) leave capacity unqualified. This switch affects only the test.

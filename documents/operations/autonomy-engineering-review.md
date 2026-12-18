@@ -977,3 +977,110 @@ Test commands and results overlap. All PostgreSQL runs used only disposable data
 
 - `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated .venv/bin/python -m pytest tests/ops/test_capture_peak_offsets.py -q -x --tb=short` — 17 passed initially and 18 passed after adding the internal gap check
 - `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated KITE_TEST_NTFY_LOOPBACK=1 .venv/bin/python -m pytest tests/ops/test_capture_peak_offsets.py tests/ops/test_autonomy_qualification.py tests/ops/test_watchdog.py tests/platform/test_owner_alerts.py -q --tb=short` — 64 passed initially and 65 passed on the final combined run
+
+### Stage 6g · Timing under load
+
+**The protection timer remains outside the release budget.** The deployed image recipe uses Python 3.14. A temporary CPython 3.14.0 environment ran the unchanged load harness with the relevant pinned dependencies. The local system lacked PostgreSQL headers, so this used `psycopg2-binary==2.9.13` in place of the source build. This was a local interpreter comparison. It does not reproduce the deployment image. The free-threaded environment could not resolve a compatible pinned driver wheel.
+
+| Local diagnostic | Seconds | Durable decisions / offered | Baseline p99 ms | Loaded p99 ms | Allowed ms | Tick commit p99 ms | Result |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Unmodified backend, Python 3.14 | 60 | 1,505 / 1,505 | 0.461 | 1.046 | 0.5071 | 71.278 | Fail |
+| 1 µs interpreter switch interval | 30 | 755 / 755 | 0.369 | 0.728 | 0.4059 | 72.300 | Fail |
+| Direct database driver prototype | 30 | 755 / 755 | 0.366 | 0.844 | 0.4026 | 87.459 | Fail |
+| Two isolated ledger processes | 36 | 905 / 905 | 0.575 | 0.623 | 0.6325 | 186.124 | Short diagnostic passed |
+| Same process pool, longer repeat | 60 | 1,505 / 1,505 | 0.378 | 0.516 | 0.4158 | 111.054 | Fail |
+| Dedicated worker pipes | 60 | 1,071 / 1,505 | 0.376 | 0.498 | 0.4136 | 262.011 | Fail, five setups blocked |
+
+No run missed the 10 ms timer deadline. The unmodified run spent 0.941 ms p99 waking the thread. A shorter switch interval raised loaded evaluator p99 to 0.409 ms. Moving ledger work across processes reduced interference but did not reliably pass, and the last experiment blocked 434 inputs. All prototypes were local diagnostics on synthetic data using the same ledger SQL. No runtime switch, direct driver adapter, process pool or capacity change was adopted. The process experiments report only the parent’s CPU and memory and cannot serve as deployment measurements. Experimental wrappers remained in the temporary workspace and are not required to run the committed checks.
+
+**Protection under concurrent decisions.** `tests/integration/test_protection_latency_postgres.py` now supports `PROTECTION_LATENCY_WITH_DECISIONS=1`. The scheduler, claim transaction, writer and preflight run with a simulated venue while two threads drive the real SDK and durable ledger across 20 mixed setups. The extra diagnostic fails on missed decision inputs, missing durable commits or no overlap with a claim. The 4 Hz stream, interval and event triggers and one-off scheduled work use the same process. This excludes HTTP, separate hosted children, market transport and venue fills.
+
+| Simultaneous exits | Decision load | Samples | Claim p99 ms | Simulated send p99 ms | Claim / send samples overlapping decisions |
+| --- | --- | ---: | ---: | ---: | --- |
+| 3 | Off | 12 | 83.622 | 441.406 | — |
+| 3 | On | 12 | 66.086 | 471.673 | 6 / 12 |
+| 20 | Off | 20 | 478.402 | 3,004.597 | — |
+| 20 | On | 20 | 532.306 | 3,030.521 | 15 / 20 |
+
+Width three committed all 155 decisions. Width twenty committed all 235. Every synthetic breach produced one durable claim and one simulated handoff. At these sample sizes p99 is the maximum, so these comparisons do not establish a stable percentage change. They cannot replace the mixed-load gate or prove an acceptable fill time.
+
+Test commands and results overlap. All PostgreSQL runs used only disposable databases on port 15433.
+
+- `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated .venv/bin/python -m pytest tests/integration/test_protection_latency_postgres.py --collect-only -q` — 1 collected
+**2 passed at width three, unloaded then loaded**
+
+```sh
+PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated RECONCILIATION_PG_ADMIN=postgresql://postgres:testonly@127.0.0.1:15433/postgres PROTECTION_LATENCY_WITH_DECISIONS=0 HOSTED_SUPERVISOR_CONCURRENCY=3 PROTECTION_LATENCY_ROUNDS=4 timeout 240 .venv/bin/python -m pytest tests/integration/test_protection_latency_postgres.py -q -s --tb=short > /tmp/kite-h1-runtime.RrPeJt/duo3-0.log 2>&1; result=$?; grep -E 'PROTECTION_LATENCY|PROTECTION_DECISION_LOAD|passed,|^E |FAILED' /tmp/kite-h1-runtime.RrPeJt/duo3-0.log | tail -12; if [ $result -ne 0 ]; then exit $result; fi
+PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated RECONCILIATION_PG_ADMIN=postgresql://postgres:testonly@127.0.0.1:15433/postgres PROTECTION_LATENCY_WITH_DECISIONS=1 HOSTED_SUPERVISOR_CONCURRENCY=3 PROTECTION_LATENCY_ROUNDS=4 timeout 240 .venv/bin/python -m pytest tests/integration/test_protection_latency_postgres.py -q -s --tb=short > /tmp/kite-h1-runtime.RrPeJt/duo3-1.log 2>&1; result=$?; grep -E 'PROTECTION_LATENCY|PROTECTION_DECISION_LOAD|passed,|^E |FAILED' /tmp/kite-h1-runtime.RrPeJt/duo3-1.log | tail -12; if [ $result -ne 0 ]; then exit $result; fi
+```
+
+**2 passed at width twenty, loaded then unloaded**
+
+```sh
+PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated RECONCILIATION_PG_ADMIN=postgresql://postgres:testonly@127.0.0.1:15433/postgres PROTECTION_LATENCY_WITH_DECISIONS=1 HOSTED_SUPERVISOR_CONCURRENCY=20 PROTECTION_LATENCY_ROUNDS=1 timeout 240 .venv/bin/python -m pytest tests/integration/test_protection_latency_postgres.py -q -s --tb=short > /tmp/kite-h1-runtime.RrPeJt/duo20-0.log 2>&1; result=$?; grep -E 'PROTECTION_LATENCY|PROTECTION_DECISION_LOAD|passed,|^E |FAILED' /tmp/kite-h1-runtime.RrPeJt/duo20-0.log | tail -12; if [ $result -ne 0 ]; then exit $result; fi
+PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated RECONCILIATION_PG_ADMIN=postgresql://postgres:testonly@127.0.0.1:15433/postgres PROTECTION_LATENCY_WITH_DECISIONS=0 HOSTED_SUPERVISOR_CONCURRENCY=20 PROTECTION_LATENCY_ROUNDS=1 timeout 240 .venv/bin/python -m pytest tests/integration/test_protection_latency_postgres.py -q -s --tb=short > /tmp/kite-h1-runtime.RrPeJt/duo20-1.log 2>&1; result=$?; grep -E 'PROTECTION_LATENCY|PROTECTION_DECISION_LOAD|passed,|^E |FAILED' /tmp/kite-h1-runtime.RrPeJt/duo20-1.log | tail -12; if [ $result -ne 0 ]; then exit $result; fi
+```
+
+- `UV_PYTHON_INSTALL_DIR=/tmp/kite-h1-runtime.RrPeJt/interpreters uv --no-config venv --python 3.14 /tmp/kite-h1-runtime.RrPeJt/venv && uv --no-config pip install --python /tmp/kite-h1-runtime.RrPeJt/venv/bin/python -c backend/constraints.txt fastapi psycopg2 alembic pytest python-dotenv pyyaml httpx redis asyncpg requests pyjwt databases jsonschema pytz orjson` — Temporary interpreter created, driver build blocked by missing pg_config
+- `uv --no-config pip install --python /tmp/kite-h1-runtime.RrPeJt/venv/bin/python -c backend/constraints.txt fastapi psycopg2-binary==2.9.13 alembic pytest python-dotenv pyyaml httpx redis asyncpg requests pyjwt databases jsonschema pytz orjson` — Pinned benchmark dependencies with binary driver installed in the temporary environment
+- `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated SETUP_LOAD_PG_TEST=1 SETUP_LOAD_SECONDS=60 SETUP_LOAD_REQUIRE_BUDGET=1 timeout 170 /tmp/kite-h1-runtime.RrPeJt/venv/bin/python -m pytest tests/integration/test_setup_load_postgres.py -q -s --disable-warnings --tb=short > /tmp/kite-h1-runtime.RrPeJt/stock314.log 2>&1; result=$?; tail -14 /tmp/kite-h1-runtime.RrPeJt/stock314.log; exit $result` — 1 failed on protection p99
+- `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated SETUP_LOAD_PG_TEST=1 SETUP_LOAD_SECONDS=30 SETUP_LOAD_REQUIRE_BUDGET=1 timeout 140 /tmp/kite-h1-runtime.RrPeJt/venv/bin/python -c 'import sys,pytest; sys.setswitchinterval(0.000001); sys.exit(pytest.main(sys.argv[1:]))' tests/integration/test_setup_load_postgres.py -q -s --disable-warnings --tb=short > /tmp/kite-h1-runtime.RrPeJt/gil314.log 2>&1; result=$?; tail -14 /tmp/kite-h1-runtime.RrPeJt/gil314.log; exit $result` — 1 failed on protection p99
+**Diagnostic only, 1 failed on protection p99**
+
+```sh
+PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated SETUP_LOAD_PG_TEST=1 SETUP_LOAD_SECONDS=30 SETUP_LOAD_REQUIRE_BUDGET=1 timeout 140 /tmp/kite-h1-runtime.RrPeJt/venv/bin/python -c 'import pytest,sys,contextlib,functools
+from backend.strategies.session_decisions import SessionDecisions
+import sqlalchemy as sa
+from sqlalchemy.dialects import postgresql
+dialect=postgresql.dialect()
+class Row(dict):
+    __getattr__=dict.__getitem__
+@functools.lru_cache(128)
+def sql(stmt):
+    return str(stmt.compile(dialect=dialect))
+class Direct:
+    def __init__(self,engine):
+        self.raw=engine.raw_connection()
+    def __enter__(self):
+        return self
+    def __exit__(self,*args):
+        self.raw.close()
+    @contextlib.contextmanager
+    def begin(self):
+        try:
+            with self.raw.cursor() as cur:
+                self.cur=cur
+                yield
+            self.raw.commit()
+        except BaseException:
+            self.raw.rollback()
+            raise
+    def execute(self,stmt,args):
+        self.cur.execute(sql(stmt),args)
+        return self
+    def scalar(self,stmt,args):
+        self.execute(stmt,args)
+        row=self.cur.fetchone()
+        return row[0] if row else None
+    def mappings(self):
+        return self
+    def first(self):
+        row=self.cur.fetchone()
+        return Row(zip([i[0] for i in self.cur.description],row)) if row else None
+    def one_or_none(self):
+        assert self.cur.rowcount<=1
+        return self.first()
+    def one(self):
+        assert self.cur.rowcount==1
+        return self.first()
+orig=SessionDecisions.__init__
+def init(self,factory,*args):
+    orig(self,lambda:Direct(factory.kw["bind"]),*args)
+SessionDecisions.__init__=init
+sys.exit(pytest.main(sys.argv[1:]))' tests/integration/test_setup_load_postgres.py -q -s --disable-warnings --tb=short > /tmp/kite-h1-runtime.RrPeJt/direct314.log 2>&1; result=$?; tail -14 /tmp/kite-h1-runtime.RrPeJt/direct314.log; exit $result
+```
+
+- `UV_PYTHON_INSTALL_DIR=/tmp/kite-h1-runtime.RrPeJt/interpreters uv --no-config venv --python 3.14t /tmp/kite-h1-runtime.RrPeJt/venv-t && uv --no-config pip install --python /tmp/kite-h1-runtime.RrPeJt/venv-t/bin/python --only-binary :all: --dry-run -c backend/constraints.txt fastapi psycopg2-binary==2.9.13 alembic pytest python-dotenv pyyaml httpx redis asyncpg requests pyjwt databases jsonschema pytz orjson` — Temporary Python 3.14t driver wheel compatibility check failed
+- `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated SETUP_LOAD_PG_TEST=1 SETUP_LOAD_SECONDS=36 SETUP_LOAD_REQUIRE_BUDGET=1 timeout 146 /tmp/kite-h1-runtime.RrPeJt/venv/bin/python /tmp/kite-h1-runtime.RrPeJt/load_ledger.py tests/integration/test_setup_load_postgres.py -q -s --disable-warnings --tb=short > /tmp/kite-h1-runtime.RrPeJt/proc314.log 2>&1; result=$?; tail -14 /tmp/kite-h1-runtime.RrPeJt/proc314.log; exit $result` — Temporary worker pool diagnostic, 1 passed
+- `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated SETUP_LOAD_PG_TEST=1 SETUP_LOAD_SECONDS=60 SETUP_LOAD_REQUIRE_BUDGET=1 timeout 170 /tmp/kite-h1-runtime.RrPeJt/venv/bin/python /tmp/kite-h1-runtime.RrPeJt/load_ledger.py tests/integration/test_setup_load_postgres.py -q -s --disable-warnings --tb=short > /tmp/kite-h1-runtime.RrPeJt/proc314b.log 2>&1; result=$?; tail -14 /tmp/kite-h1-runtime.RrPeJt/proc314b.log; exit $result` — Temporary worker pool repeat, 1 failed on protection p99
+- `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated SETUP_LOAD_PG_TEST=1 SETUP_LOAD_SECONDS=60 SETUP_LOAD_REQUIRE_BUDGET=1 timeout 170 /tmp/kite-h1-runtime.RrPeJt/venv/bin/python /tmp/kite-h1-runtime.RrPeJt/load_pipes.py tests/integration/test_setup_load_postgres.py -q -s --disable-warnings --tb=short > /tmp/kite-h1-runtime.RrPeJt/pipe314.log 2>&1; result=$?; tail -14 /tmp/kite-h1-runtime.RrPeJt/pipe314.log; exit $result` — Temporary worker pipes, 1 failed on incomplete decisions and also exceeded protection p99

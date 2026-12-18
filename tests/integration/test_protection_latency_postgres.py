@@ -2,13 +2,18 @@
 
 Run separately with pytest -s. These local percentiles exclude market transport,
 venue latency and fills. They are diagnostics, never an autonomy qualification.
+Set PROTECTION_LATENCY_WITH_DECISIONS=1 to add a same-process workload of
+SDK callbacks and durable decision commits. This bypasses HTTP and hosted
+child processes and does not replace the independent mixed-setup load gate.
 """
 import asyncio
 import json
 import math
 import os
-from datetime import datetime, timezone
-from time import perf_counter_ns
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from itertools import count
+from time import perf_counter, perf_counter_ns
 from unittest.mock import AsyncMock
 
 import pytest
@@ -47,6 +52,57 @@ def _percentiles(samples):
     return {f"p{p}": round(ordered[math.ceil(len(ordered) * p / 100) - 1] / 1e6, 3) for p in (50, 95, 99)}
 
 
+async def _run_decision_load(setups, ready, stop, periods):
+    from tests.integration.test_setup_load_postgres import _dispatch
+
+    loop = asyncio.get_running_loop()
+    first = datetime.now(timezone.utc)
+    began = perf_counter()
+    pending, blocked = {}, set()
+    offered = committed = 0
+    for setup in setups:
+        setup.preview["first_at"] = first.isoformat()
+
+    def dispatch(index, received, stamp, seq):
+        period = [perf_counter_ns(), None]
+        periods.append(period)
+        _dispatch(setups[index], received, stamp, seq)
+        period[1] = perf_counter_ns()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for slot in count():
+            offset = slot / 4
+            if stop.is_set():
+                break
+            try:
+                async with asyncio.timeout(max(0, began + offset - perf_counter())):
+                    await stop.wait()
+            except TimeoutError:
+                pass
+            if stop.is_set():
+                break
+            # Regular arrivals at 4 Hz, clock and event consumers at 1 Hz,
+            # and five daily consumers once. Give each setup an ordered stream.
+            end = 20 if slot == 0 else 15 if slot % 4 == 0 else 5
+            stamp = first + timedelta(seconds=offset)
+            for index in range(end):
+                offered += 1
+                if index in blocked or (index in pending and not pending[index].done()):
+                    blocked.add(index)
+                    continue
+                if index in pending:
+                    pending.pop(index).result()
+                    committed += 1
+                seq = slot + 1 if index < 5 else slot // 4 + 1
+                pending[index] = loop.run_in_executor(pool, dispatch, index, began + offset, stamp, seq)
+            ready.set()
+        if pending:
+            await asyncio.gather(*pending.values())
+            committed += len(pending)
+    return dict(offered=offered, committed=committed, blocked=offered - committed,
+                setups_with_gaps=len(blocked), decision_threads=2, stream_hz=4)
+
+
 @pytest.mark.asyncio
 async def test_tick_to_committed_claim_and_writer(pg, monkeypatch):
     from backend.api.routers import worker_shared
@@ -67,8 +123,19 @@ async def test_tick_to_committed_claim_and_writer(pg, monkeypatch):
     engine = create_engine(pg["dsn"], pool_size=5, max_overflow=5, pool_pre_ping=True)
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     writer = KiteWriter()
+    decision_task = None
+    decision_stop = asyncio.Event()
+    decision_periods = []
     try:
         runs = [_seed(factory, preview, i) for i in range(2 * width * rounds)]
+        decision_setups = []
+        if os.getenv("PROTECTION_LATENCY_WITH_DECISIONS") == "1":
+            from tests.integration.test_setup_load_postgres import _setup
+
+            first = datetime.now(timezone.utc)
+            decision_setups = [
+                _setup(factory, i, first, case_id=f"protection-load-{i}") for i in range(20)
+            ]
         venue = fixture._AcceptThenLoseResponseKite()
         venue.positions = lambda: fixture._fake_kite_positions(factory, ACCOUNT, seeded_positions=True)
         venue.orders = lambda: []
@@ -126,8 +193,16 @@ async def test_tick_to_committed_claim_and_writer(pg, monkeypatch):
                 await asyncio.sleep(0.01)
         for _, token, _ in runs:
             marks.update({token: 8, token + 1: 4})
+        if decision_setups:
+            ready = asyncio.Event()
+            decision_task = asyncio.create_task(
+                _run_decision_load(decision_setups, ready, decision_stop, decision_periods)
+            )
+            await asyncio.wait_for(ready.wait(), timeout=5)
+        overlaps = 0
         for batch in (1, width):
             claim_ns, handoff_ns = [], []
+            claim_overlaps = handoff_overlaps = 0
             for _ in range(rounds * width // batch):
                 wave = [runs.pop() for _ in range(batch)]
                 for run, token, _ in wave:
@@ -145,13 +220,42 @@ async def test_tick_to_committed_claim_and_writer(pg, monkeypatch):
                     assert starts[run] <= stamp <= sent
                     claim_ns.append(stamp - starts[run])
                     handoff_ns.append(sent - starts[run])
-            print("PROTECTION_LATENCY", json.dumps(dict(
+                    if decision_task is not None:
+                        concurrent = [
+                            begin for begin, end in decision_periods if end is None or end >= starts[run]
+                        ]
+                        claim_overlaps += any(begin <= stamp for begin in concurrent)
+                        handoff_overlaps += any(begin <= sent for begin in concurrent)
+            metrics = dict(
                 concurrent_breaches=batch, samples=len(claim_ns), debounce_ms=scheduler.debounce_ms,
                 tick_to_claim_ms=_percentiles(claim_ns), tick_to_fake_venue_ms=_percentiles(handoff_ns),
-            )), flush=True)
+            )
+            if decision_task is not None:
+                metrics["claim_samples_overlapping_decision"] = claim_overlaps
+                metrics["handoff_samples_overlapping_decision"] = handoff_overlaps
+                overlaps += claim_overlaps
+            print("PROTECTION_LATENCY", json.dumps(metrics), flush=True)
         assert len(sends) == len(claims) == len(starts) == 2 * rounds * width
         with factory() as db:
             assert db.scalar(text("SELECT count(*) FROM worker_live_execution_links")) == len(sends)
+        if decision_task is not None:
+            decision_stop.set()
+            load = await decision_task
+            with factory() as db:
+                durable_commits = db.scalar(text("""
+                    SELECT count(*) FROM hosted_session_decisions
+                    WHERE strategy_id LIKE 'protection-load-%' AND status='noop'
+                      AND next_state->>'n' = CAST(revision + 1 AS text)
+                """))
+            assert durable_commits == load["committed"] == len(decision_periods)
+            print("PROTECTION_DECISION_LOAD", json.dumps(load), flush=True)
+            assert overlaps > 0, "no option claim window overlapped a decision"
+            assert load["blocked"] == load["setups_with_gaps"] == 0, load
     finally:
-        await writer.stop()
-        engine.dispose()
+        try:
+            if decision_task is not None:
+                decision_stop.set()
+                await asyncio.gather(decision_task, return_exceptions=True)
+        finally:
+            await writer.stop()
+            engine.dispose()
