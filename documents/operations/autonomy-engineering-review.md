@@ -1,6 +1,6 @@
 # Autonomy engineering and independent review · 18 December 2026
 
-[The master plan](../plans/2026-12-17-autonomous-master-plan.md) owns the release decision. Baseline `feccdc4` on development. All tests here are isolated. Only the disposable PostgreSQL service at 127.0.0.1 port 15433 is allowed. No broker actions or deployment. Test selections overlap.
+[The master plan](../plans/2026-12-17-autonomous-master-plan.md) owns the release decision. Baseline `feccdc4` on development. Execution tests use isolated fixtures. Only the disposable PostgreSQL service at 127.0.0.1 port 15433 is allowed for tests. Stage 6i includes read-only health checks and a real phone test. Stage 6j includes a passive timing capture. No broker actions or deployment. Test selections overlap.
 
 Independent reviewers inspected the committed diff from `81c2928` to `feccdc4` in parallel with engineering. The union covers 203 unique paths, including 59 test files. The file list and findings are retained locally in the review reports. The checks below distinguish reproduced issues, preventive controls and operational evidence still needed.
 
@@ -1136,3 +1136,57 @@ exit $((first + second))
 - `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/home/krishna/kite-algo PYTHON_DOTENV_DISABLED=1 timeout 35 /usr/bin/python3 -u /tmp/kite-6i-gateway/kill_restart.py` — one forced restart passed.
 - `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated HOSTED_ISOLATION_TEST=1 HOSTED_WORKER_GATEWAY_NGINX=/tmp/kite-6i-gateway/nginx-root/usr/sbin/nginx .venv/bin/python -m pytest tests/strategies/ tests/ops/test_supervisor_packaging.py tests/ops/test_worker_gateway.py -q --tb=short --disable-warnings` — 1,362 passed, 1 skipped, 76 subtests passed before adding crash recovery.
 - `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated HOSTED_ISOLATION_TEST=1 HOSTED_WORKER_GATEWAY_NGINX=/tmp/kite-6i-gateway/nginx-root/usr/sbin/nginx .venv/bin/python -m pytest tests/strategies/ tests/ops/test_supervisor_packaging.py tests/ops/test_worker_gateway.py -q --tb=short --disable-warnings -rs` — 1,363 passed, 1 skipped, 76 subtests passed, two warnings. Only `test_child_identity_reads_source_writes_scratch_cannot_alter_source` required root to drop privileges.
+
+### Stage 6j · Full session and peak replay
+
+**Scope.** Candidate `de8f11283f405ada53281fa7b85b1da57e23e3f1` from a clean Git archive. The isolated harness uses 20 setups with two decision threads and two pooled database connections. Five consume a common sequence, five run each second, five receive events each second and five run once. Each callback increments state without sending a proposal. The timer separately measures an in-process five-position MIS protection evaluation including thread wake-up. CPU and RSS refer to the Python test process. This does not time the entire hosted stack, a broker fill or a real session of practice. Machine was a shared KVM x86_64 guest with 10 logical CPUs and 15,983,836 KiB of memory. CPython 3.14.0 and disposable PostgreSQL on port 15433. No deployment capacity change.
+
+**Window.** For non-expiring H1 index options the longest regular session used here runs from 09:15 to 15:45 IST, or 23,400 seconds. [NSE market timings](https://www.nseindia.com/market-data/market-timings) and [Zerodha's expiry exception](https://zerodha.com/z-connect/general/changes-to-closing-auction-session-cas) distinguish the earlier 15:30 close for expiring index contracts. The imported NSE cash calendar on 18 December and `backend/strategies/market_session.py` currently use 15:30 for the platform’s NFO window. The schedule can stop 15 minutes early for later expiries. Verify a contract-aware schedule before claiming full coverage. No trading hours were expanded here.
+
+**Attempts.** The original 22,500-second cash-window run was interrupted after the calendar check. The first 23,400-second attempt on e20eec3 reached 6,548 commits and then stopped advancing during another test suite. It was interrupted after 692 seconds and retained as a failed attempt. The fresh run started at 14:01:03 IST on de8f112 without another test suite. The harness blocks a setup for the rest of the run if its last callback is still outstanding at the next arrival. At about 14:17:19 IST, four stream consumers stopped advancing at 1,878 commits each. A read of the disposable ledger confirmed that one stream and ten periodic callbacks continued. This proves a missed processing window in this harness. Actual hosted streaming uses a separate backlog and freshness policy in `sdk/python/kite_algo_worker/cadence.py`. The blocked count cannot predict a number of missed live orders.
+
+**Peak input.** A passive subscriber recorded 24,353 NIFTY 50 index arrival times between 13:47 and 15:29 IST, retaining only relative integer milliseconds. It observed both boundaries, zero clock reversals, zero shard changes, zero intervals above five seconds, and a maximum publisher-to-reader age of 42 ms. The feed lacked epoch and sequence fields. It cannot prove exchange continuity, coverage of the option legs, or the busiest window of the entire day. Among 4,921 whole-second starts, rank by total count, then maximum one-second bucket, then earliest. The selected interval 14:18:58–14:38:58 IST contains 4,785 observations. First and last offsets were 173 and 1,199,924 ms, with intervals between 14 and 502 ms. No smoothing or padding. At 2× the mean is 7.975 arrivals per second and the shortest interval is 7 ms. SHA-256 of the complete relative trace is `47c3a2349328460badf82209e1f66487dcb4701136bf897f1378d99773c225a2`. The replay input digest is `3b442191acb5086a2db32118a5f11daf4e30d340a2dee8e3cd788ebbf69e77d9`.
+
+**Independent review.** A separate reviewer recomputed the full trace digest and selection. Eleven windows tied for count and maximum one-second bucket (five arrivals). The earliest produced the same JSON bytes. This verifies selection and integrity. Missing publisher sequence evidence still prevents a feed-completeness claim.
+
+**Where progress stopped.** At 15:36:34 IST the last stream had committed 11,386 decisions, five interval consumers had committed 5,694 each and five event consumers 5,693 each. The five one-offs completed once. The full-duration run then continued measuring timer probes and counting blocked inputs, with no further commits. This left roughly 4 hours 55 minutes without decision processing. The overall protection p99 of 0.396 ms versus 0.366 ms baseline is therefore unsuitable for a sustained-load claim. Nine probes exceeded the 10 ms deadline. These are software timer samples. The test never placed an order.
+
+In the separate replay all five stream consumers stopped at observation 234, about 29.34 seconds into the replay. The next observation followed 125.5 ms later. The first two consumers took approximately 135 ms between the decision and commit timestamps alone. This happened before the 10 ms and 7 ms pairs at 39 and 67 seconds. Reproduce the first 70 seconds with one real paper worker and compare backlog, database time and callback completion against this two-thread harness before changing runtime limits. The precise cause of the slowdown is unconfirmed.
+
+For scale, the 6g single-breach sample under decision load measured 48.359 ms to claim and 204.218 ms to simulated handoff (12 samples, p99 equals maximum). Twenty simultaneous exits measured 532.306 ms and 3,030.521 ms. The earlier 0.585 ms timer difference is small relative to those handoffs. The long pauses and missed processing windows warrant investigation even if only one spread is intended. No fill time or financial loss can be inferred here.
+
+**Reproduction.** Private local inputs, command wrappers and output are under `_local/autonomy/h1-e20eec3.bOOEXQ/de8f112/`, with the original capture one directory above. Use the archived source as the working directory. Each invocation has its own disposable database and the same 30-second timer baseline. No broker, container or real funds were used.
+
+```sh
+cd /home/krishna/kite-algo/_local/autonomy/h1-e20eec3.bOOEXQ/de8f112/source
+PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated SETUP_LOAD_SECONDS=23400 SETUP_LOAD_PG_TEST=1 SETUP_LOAD_REQUIRE_BUDGET=1 timeout --signal=INT --kill-after=90 23700 /tmp/kite-h1-runtime.RrPeJt/venv/bin/python -u -m pytest tests/integration/test_setup_load_postgres.py -q -s --disable-warnings --tb=short
+PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated SETUP_LOAD_PG_TEST=1 SETUP_LOAD_REQUIRE_BUDGET=1 SETUP_LOAD_PEAK_OFFSETS="/home/krishna/kite-algo/_local/autonomy/h1-e20eec3.bOOEXQ/de8f112/peak-offsets.json" timeout --signal=INT --kill-after=75 850 /tmp/kite-h1-runtime.RrPeJt/venv/bin/python -u -m pytest tests/integration/test_setup_load_postgres.py -q -s --disable-warnings --tb=short
+```
+
+**Both invocations failed** at `test_mixed_setup_load` on incomplete work. The table uses raw metrics. Each timing series is p50 / p95 / p99 / maximum in milliseconds. Commit percentiles describe only the completed inputs.
+
+| Measurement | Full session | Observed peak at 2× |
+| --- | ---: | ---: |
+| Offered | 585,005 | 29,930 |
+| Committed | 75,838 | 7,175 |
+| Blocked | 509,167 | 22,755 |
+| Setups stopped | 15 | 5 |
+| Ledger writes | 151,676 | 14,350 |
+| Baseline probes | 3,001 | 3,001 |
+| Loaded probes | 2,340,001 | 60,001 |
+| Missed 10 ms deadlines | 9 | 0 |
+| Wall seconds under test | 23,400.001 | 600 |
+| CPU seconds | 621.806 | 34.72 |
+| Peak RSS in KiB | 130,584 | 117,924 |
+| Drain in ms | 0.936 | 0.321 |
+| Queue | 35.840 / 100.046 / 167.845 / 1596.745 | 32.087 / 70.946 / 85.028 / 161.040 |
+| All commits | 53.015 / 120.472 / 212.777 / 2095.653 | 47.452 / 88.038 / 103.625 / 176.004 |
+| Tick to commit | 19.777 / 51.273 / 65.049 / 1676.549 | 34.586 / 58.564 / 69.641 / 176.004 |
+| Baseline timer | 0.202 / 0.299 / 0.366 / 4.455 | 0.156 / 0.266 / 0.323 / 2.710 |
+| Loaded timer | 0.175 / 0.300 / 0.396 / 19.551 | 0.168 / 0.310 / 0.626 / 6.643 |
+| Baseline wake delay | 0.107 / 0.148 / 0.167 / 4.247 | 0.094 / 0.138 / 0.161 / 2.495 |
+| Loaded wake delay | 0.098 / 0.144 / 0.212 / 19.335 | 0.096 / 0.156 / 0.522 / 6.512 |
+| Baseline evaluator | 0.095 / 0.158 / 0.195 / 0.343 | 0.062 / 0.128 / 0.168 / 0.304 |
+| Loaded evaluator | 0.078 / 0.155 / 0.193 / 9.134 | 0.072 / 0.143 / 0.183 / 0.930 |
+
+Raw metrics SHA-256 digests are `7d92c70fded56838e5f2f3890c9eb52c41cedad00be8c6010099448762e3eab9` (soak) and `779d10ec31c792ad36bbb5091e330afbf8ae13031287791ff71093f85613fd51` (peak). Both runs retain the original release thresholds. No release sign-off.
