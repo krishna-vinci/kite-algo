@@ -113,11 +113,11 @@ def test_nginx_worker_gateway_http_policy_and_websocket(upstream):
         sock = root / "api.sock"
         config = root / "gateway.conf"
         original = GATEWAY.read_text()
-        assert original.count("listen unix:/run/kite-worker/api.sock;") == 1
+        assert original.count("listen unix:/run/kite-worker/endpoint/api.sock;") == 1
         assert original.count("proxy_pass http://127.0.0.1:8777/") == 2
         # Keep the checked-in policy and replace only the two endpoint types
         # so neither listener nor upstream can reach a running app.
-        config.write_text(original.replace("listen unix:/run/kite-worker/api.sock;", f"listen unix:{sock};").replace(
+        config.write_text(original.replace("listen unix:/run/kite-worker/endpoint/api.sock;", f"listen unix:{sock};").replace(
             "proxy_pass http://127.0.0.1:8777/", f"proxy_pass http://127.0.0.1:{port}/"
         ))
         with (root / "nginx.stderr").open("wb") as errors:

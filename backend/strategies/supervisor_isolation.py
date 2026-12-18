@@ -11,6 +11,9 @@ import os
 from pathlib import Path
 
 
+PACKAGED_GATEWAY = Path("/run/kite-worker/endpoint/api.sock")
+
+
 def isolate(command, env, cwd):
     """Build an isolated launch. Never fall back to an ordinary child on error."""
     if len(command) != 4 or list(command[1:3]) != ["-m", "kite_algo_worker.hosted"]:
@@ -19,6 +22,18 @@ def isolate(command, env, cwd):
     gateway = Path(os.getenv("HOSTED_SUPERVISOR_WORKER_SOCKET", ""))
     if not gateway.is_absolute() or gateway.is_symlink() or not gateway.is_socket():
         raise ValueError("Isolated workers require a dedicated worker API socket")
+    # A file bind pins the old inode after a cold nginx restart. Only the
+    # packaged endpoint directory is reserved exclusively for this socket.
+    # Never expose the parent of an arbitrary operator-supplied socket.
+    gateway_args = ["--ro-bind", str(gateway), "/worker.sock"]
+    if gateway == PACKAGED_GATEWAY:
+        endpoint = gateway.parent
+        info = endpoint.stat()
+        if (endpoint.resolve() != endpoint or info.st_mode & 0o022
+                or info.st_uid != gateway.stat().st_uid or list(endpoint.iterdir()) != [gateway]):
+            raise ValueError("Worker gateway requires a private socket directory")
+        gateway_args = ["--ro-bind", str(endpoint), "/gateway",
+                        "--symlink", "/gateway/api.sock", "/worker.sock"]
     if python.parent not in (Path("/usr/bin"), Path("/usr/local/bin")) or not python.is_file():
         raise ValueError("Use a system Python from the dedicated runner image")
     if source.is_symlink() or not source.is_file() or scratch.is_symlink() or not scratch.is_dir():
@@ -32,7 +47,7 @@ def isolate(command, env, cwd):
         "--ro-bind", "/usr/share/zoneinfo", "/usr/share/zoneinfo",
         "--ro-bind", str(python), str(python), "--ro-bind", "/usr/bin/socat", "/usr/bin/socat",
         "--ro-bind", __file__, "/bootstrap.py", "--ro-bind", str(source), "/source.py",
-        "--ro-bind", str(gateway), "/worker.sock", "--bind", str(scratch), "/work",
+        *gateway_args, "--bind", str(scratch), "/work",
         "--chdir", "/work",
     ]
     if python.parent == Path("/usr/local/bin"):

@@ -1103,3 +1103,36 @@ PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postg
 second=$?
 exit $((first + second))
 ```
+
+### Stage 6i · Gateway recovery, rollback and phone delivery
+
+**What changed**
+
+- `backend/strategies/supervisor_isolation.py` mounts only the packaged socket's dedicated directory read-only. A replacement socket is visible to an existing isolated process. Operator-supplied paths keep file-only mounts.
+- `worker_gateway_entrypoint.py` locks that directory, checks its identity and mode, and removes a stale owned socket only after connection refusal and a matching inode check. A competing starter, listener or unexpected entry blocks startup.
+- `Dockerfile.supervisor` adds Python 3 for gateway startup under the gateway UID.
+- `compose.supervisor.yml` points both the health probe and runner at the same endpoint.
+- `documents/operations/worker-gateway.nginx.conf` separates the socket from nginx's PID and temp files.
+- `tests/strategies/test_supervisor_process.py` proves connection to a replacement server in the same sandbox and refusal of writable or contaminated directories.
+- `tests/ops/test_supervisor_packaging.py` checks the shared path, entrypoint, mutual exclusion, stale socket recovery and live socket and regular file preservation.
+- `tests/ops/test_worker_gateway.py` uses the updated listener in its HTTP and WebSocket drill.
+- `documents/kite-algo-platform-reference.md` describes the upgrade and retry boundary.
+- `documents/plans/2026-12-17-autonomous-master-plan.md` separates the five release steps and records remaining evidence.
+- `documents/operations/autonomy-engineering-review.md` records commands, results and limits.
+
+**Gateway.** The original e20eec3 drill retained connectivity after SIGHUP. An orderly shutdown and fresh nginx left the old sandbox disconnected because its file mount pinned the original socket. A new worker connected in 303 ms. Separately, killing a test nginx with SIGKILL left a stale socket. An unguarded restart exited 1 with EADDRINUSE. The corrected tests exercised real nginx 1.22.1, socat and bubblewrap against an ephemeral synthetic API. The only substitutions were fixture paths, child source, the test UID and upstream. All 11 upstream requests per corrected drill used worker prefixes. Headers, unauthenticated requests, forbidden routes and a WebSocket frame were checked. A fresh connection from the same child returned HTTP 200 after 53 ms on orderly restart and 103 ms on forced restart. A replacement child passed after 252 and 336 ms respectively. These are individual observations of retry connectivity. A lost request receives no automatic permission to resubmit. During the crash, startup stopped before strategy import.
+
+**Application switch.** Five native processes used e20eec3 and fef856a modules against disposable PostgreSQL. A quiesced writer kept its sole lock. The standby refused dispatch. The previous revision read the evidence and a trial write failed with SQLSTATE 25006. The candidate returned with the same pending decision, unknown reduction and unresolved protection owner. The worker token was still revoked, with DECISION_AUTHORITY_LOST and zero requests or plans. Disconnecting the writer blocked dispatch. Recovery reacquired one lock and retained the synthetic budget entry. The scratch database was removed by the harness. This proves preservation and refusal. Unknown work still requires reconciliation.
+
+**Phone.** At 13:51:14 IST on 18 December the isolated application sender delivered one labelled H1 test to the existing ntfy channel. Provider HTTP 200, message matched and Krishna confirmed receipt. No endpoint or credentials belong in evidence. The host timer was active and its last run successful. An authenticated read returned HTTP 200 for readiness but 404 for the new watchdog route. The deployed watchdog-to-phone path has yet to be demonstrated.
+
+**Deployment boundary.** No containers or production services were changed or restarted. Rebuild the gateway and runner together with the matching config after draining old workers. Preserve the new endpoint directory on restart and verify existing volume ownership, UID 10003 and the configured child GID. On an authorized test stack repeat with distinct users and the deployment security profile, confirm watchdog outage and recovery notifications, verify application and dependency restoration, and cross-check broker evidence and outstanding work before reopening. No practice or trading authorization follows.
+
+**Commands and results.** Local scratch scripts and logs are retained privately in `_local/autonomy/h1-e20eec3.bOOEXQ/drills/`. Run the original gateway drill against the original checkout only. The final suite includes the earlier test selection.
+
+- `timeout 90 .venv/bin/python -u /tmp/kite-6i-switch/run.py` — one application switch passed.
+- `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/home/krishna/kite-algo PYTHON_DOTENV_DISABLED=1 timeout 35 /usr/bin/python3 -u /tmp/kite-6i-gateway/drill.py` — original drill reproduced the disconnection.
+- `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/home/krishna/kite-algo PYTHON_DOTENV_DISABLED=1 timeout 35 /usr/bin/python3 -u /tmp/kite-6i-gateway/reconnect.py` — one clean restart passed.
+- `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/home/krishna/kite-algo PYTHON_DOTENV_DISABLED=1 timeout 35 /usr/bin/python3 -u /tmp/kite-6i-gateway/kill_restart.py` — one forced restart passed.
+- `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated HOSTED_ISOLATION_TEST=1 HOSTED_WORKER_GATEWAY_NGINX=/tmp/kite-6i-gateway/nginx-root/usr/sbin/nginx .venv/bin/python -m pytest tests/strategies/ tests/ops/test_supervisor_packaging.py tests/ops/test_worker_gateway.py -q --tb=short --disable-warnings` — 1,362 passed, 1 skipped, 76 subtests passed before adding crash recovery.
+- `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated HOSTED_ISOLATION_TEST=1 HOSTED_WORKER_GATEWAY_NGINX=/tmp/kite-6i-gateway/nginx-root/usr/sbin/nginx .venv/bin/python -m pytest tests/strategies/ tests/ops/test_supervisor_packaging.py tests/ops/test_worker_gateway.py -q --tb=short --disable-warnings -rs` — 1,363 passed, 1 skipped, 76 subtests passed, two warnings. Only `test_child_identity_reads_source_writes_scratch_cannot_alter_source` required root to drop privileges.

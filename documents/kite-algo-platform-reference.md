@@ -1498,6 +1498,8 @@ and `backend/api/services/protection_runtime.py`.
 
 - `HOSTED_SUPERVISOR_CHILD_ISOLATION=bwrap` uses `backend/strategies/supervisor_isolation.py` with a dedicated `HOSTED_SUPERVISOR_WORKER_SOCKET`. Missing prerequisites block launch. Requires a clean dedicated runtime, bwrap, socat and a [worker-only gateway](operations/worker-gateway.nginx.conf). The default deployment has none of these guarantees.
 
+- The supervisor overlay places its socket at `/run/kite-worker/endpoint/api.sock`. Only this packaged endpoint directory is mounted read-only in the sandbox. A retry can reach a replacement socket after nginx exits. Custom paths retain a single-file mount and need a fresh worker if the socket is replaced. `worker_gateway_entrypoint.py` guards startup with an exclusive directory lock and removes only an unchanged, gateway-owned socket refusing connections. An interrupted HTTP request or stream still needs the normal reconciliation or replay checks. Drain workers and upgrade the gateway, runner and nginx config together. Preserve the endpoint directory across restarts and verify the existing volume permits the gateway UID and child group to access it.
+
 - The restore probe requires a fresh successfully published receipt from each subscribed connection epoch. Old publications and another shard’s ticks cannot qualify a reconnect. The API also takes a shared lock on the current session row during the final database check.
 
 - `frontend-next/features/strategies/components/hosted-setup-guide.tsx` shows saved source checks and the scheduled occurrence. Its practice launch requires confirmation and is pinned to finite paper mode. Intervention timing uses the API observation instant plus monotonic browser time. The API still enforces the actual deadline.

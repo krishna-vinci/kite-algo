@@ -2,12 +2,13 @@
 # owner on first mount. Only the runner's child group needs to traverse it.
 FROM nginx:stable-alpine AS worker-gateway
 ARG CHILD_GID=10002
-RUN apk add --no-cache curl \
+RUN apk add --no-cache curl python3 \
     && mkdir -p /run/kite-worker \
     && chown 10003:"$CHILD_GID" /run/kite-worker \
     && chmod 0750 /run/kite-worker
+COPY worker_gateway_entrypoint.py /worker_gateway_entrypoint.py
 USER 10003:${CHILD_GID}
-ENTRYPOINT ["/bin/sh", "-ec", "umask 007; exec nginx -p /run/kite-worker/ -c /etc/nginx/worker.conf -e stderr"]
+ENTRYPOINT ["python3", "-I", "/worker_gateway_entrypoint.py"]
 
 # Supervisor image for the hosted-strategy runner.
 #

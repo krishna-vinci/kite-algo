@@ -226,6 +226,29 @@ def test_opt_in_isolation_never_falls_back_to_plain_child(tmp_path, monkeypatch)
         _spawn("raise AssertionError", tmp_path)
 
 
+def test_only_packaged_gateway_gets_a_private_directory_bind(tmp_path, monkeypatch):
+    import socket
+    from backend.strategies import supervisor_isolation as isolation
+
+    endpoint = tmp_path / "endpoint"
+    endpoint.mkdir(mode=0o750)
+    gateway = endpoint / "api.sock"
+    monkeypatch.setenv("HOSTED_SUPERVISOR_WORKER_SOCKET", str(gateway))
+    command = ["/usr/bin/python3", "-m", "kite_algo_worker.hosted", __file__]
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(gateway))
+        args, _ = isolation.isolate(command, {}, tmp_path)
+        assert str(gateway) in args and str(endpoint) not in args
+        monkeypatch.setattr(isolation, "PACKAGED_GATEWAY", gateway)
+        endpoint.chmod(0o770)
+        with pytest.raises(ValueError, match="private socket directory"):
+            isolation.isolate(command, {}, tmp_path)
+        endpoint.chmod(0o750)
+        (endpoint / "private").touch()
+        with pytest.raises(ValueError, match="private socket directory"):
+            isolation.isolate(command, {}, tmp_path)
+
+
 @pytest.mark.skipif(os.getenv("HOSTED_ISOLATION_TEST") != "1", reason="requires Linux user namespaces, bwrap and socat")
 def test_isolated_child_only_sees_own_files_and_worker_gateway(tmp_path, monkeypatch):
     import resource
@@ -233,6 +256,7 @@ def test_isolated_child_only_sees_own_files_and_worker_gateway(tmp_path, monkeyp
     import socketserver
     import threading
     from http.server import BaseHTTPRequestHandler
+    from backend.strategies import supervisor_isolation as isolation
 
     # Synthetic host resources and private loopback only.
     sibling = tmp_path / "sibling"
@@ -246,22 +270,36 @@ def test_isolated_child_only_sees_own_files_and_worker_gateway(tmp_path, monkeyp
     sdk.mkdir()
     (sdk / "hosted.py").write_text("import runpy, sys\nrunpy.run_path(sys.argv[1])\n")
     source = tmp_path / "job.py"
-    gateway = tmp_path / "worker.sock"
+    endpoint = tmp_path / "endpoint"
+    endpoint.mkdir(mode=0o750)
+    gateway = endpoint / "api.sock"
+    replacement = tmp_path / "replacement.sock"
+    monkeypatch.setattr(isolation, "PACKAGED_GATEWAY", gateway)
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             authorized = self.headers.get("Authorization") == "Bearer fixture"
-            self.send_response_only(200 if authorized and self.path == "/api/algo-workers/worker/health" else 403)
+            if authorized and self.path == "/api/algo-workers/worker/health":
+                if self.server.server_address == str(gateway):
+                    replacement.replace(gateway)
+                    self.send_response_only(200)
+                else:
+                    self.send_response_only(204)
+            else:
+                self.send_response_only(403)
             self.end_headers()
 
     monkeypatch.setenv("HOSTED_SUPERVISOR_CHILD_ISOLATION", "bwrap")
     monkeypatch.setenv("HOSTED_SUPERVISOR_WORKER_SOCKET", str(gateway))
     monkeypatch.setenv("SYNTHETIC_SUPERVISOR_VALUE", "private")
-    with socket.socket() as host, socketserver.UnixStreamServer(str(gateway), Handler) as server:
+    with (socket.socket() as host, socketserver.UnixStreamServer(str(gateway), Handler) as server,
+          socketserver.UnixStreamServer(str(replacement), Handler) as successor):
         host.bind(("127.0.0.1", 0))
         host.listen()
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
+        other = threading.Thread(target=successor.serve_forever, daemon=True)
+        other.start()
         source.write_text(f"""
 import os, socket, urllib.request, urllib.error
 from pathlib import Path
@@ -283,6 +321,14 @@ def request(path):
     req = urllib.request.Request(base + path, headers={{"Authorization": "Bearer fixture"}})
     return urllib.request.urlopen(req, timeout=2)
 assert request("/api/algo-workers/worker/health").status == 200
+assert request("/api/algo-workers/worker/health").status == 204
+assert list(Path("/gateway").iterdir()) == [Path("/gateway/api.sock")]
+try:
+    Path("/gateway/extra").touch()
+except OSError:
+    pass
+else:
+    raise AssertionError("writable gateway")
 try:
     request("/api/private")
 except urllib.error.HTTPError as exc:
@@ -308,3 +354,5 @@ Path("result").write_text("done")
         finally:
             server.shutdown()
             thread.join(timeout=2)
+            successor.shutdown()
+            other.join(timeout=2)

@@ -45,7 +45,7 @@ services:
       test:
         - CMD-SHELL
         - >-
-          test "$$(curl -sS --max-time 2 --unix-socket /run/kite-worker/api.sock
+          test "$$(curl -sS --max-time 2 --unix-socket /run/kite-worker/endpoint/api.sock
           -o /dev/null -w '%{http_code}' http://localhost/)" = 403
       interval: 10s
       timeout: 3s
@@ -83,7 +83,7 @@ services:
       HOSTED_SUPERVISOR_CHILD_UID: ${HOSTED_SUPERVISOR_CHILD_UID:-10002}
       HOSTED_SUPERVISOR_CHILD_GID: ${HOSTED_SUPERVISOR_CHILD_GID:-10002}
       HOSTED_SUPERVISOR_REQUIRE_IDENTITY_SEPARATION: "true"
-      HOSTED_SUPERVISOR_WORKER_SOCKET: /run/kite-worker/api.sock
+      HOSTED_SUPERVISOR_WORKER_SOCKET: /run/kite-worker/endpoint/api.sock
       HOSTED_SUPERVISOR_CHILD_ISOLATION: ${HOSTED_SUPERVISOR_CHILD_ISOLATION:-}
       HOSTED_LIVE_SESSION_RESTART: ${HOSTED_LIVE_SESSION_RESTART:-0}
       # Read-only health: the loop publishes a nonsecret snapshot next to its

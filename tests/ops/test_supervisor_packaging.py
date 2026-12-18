@@ -1,12 +1,16 @@
 """Offline checks of the runner deployment contract. No engine or worker launch."""
 
 from pathlib import Path
+import os
+import socket
 import subprocess
 
 import pytest
 import yaml
 
 import supervisor_entrypoint as entrypoint
+import worker_gateway_entrypoint as gateway_entrypoint
+from backend.strategies.supervisor_isolation import PACKAGED_GATEWAY
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -41,8 +45,33 @@ def test_isolated_runner_and_worker_only_socket_share_no_credentials():
     mount = next(v for v in runner["volumes"] if isinstance(v, dict) and v["source"] == "worker_gateway")
     assert mount["read_only"] and mount["volume"]["nocopy"]
     socket = runner["environment"]["HOSTED_SUPERVISOR_WORKER_SOCKET"]
-    assert socket == mount["target"] + "/api.sock"
+    assert socket == mount["target"] + "/endpoint/api.sock" == str(PACKAGED_GATEWAY)
+    assert 'ENTRYPOINT ["python3", "-I", "/worker_gateway_entrypoint.py"]' in image
+    assert socket in gateway["healthcheck"]["test"][1]
     assert f"listen unix:{socket};" in (ROOT / "documents/operations/worker-gateway.nginx.conf").read_text()
+
+
+def test_gateway_recovers_only_a_stale_socket(tmp_path):
+    endpoint = tmp_path / "endpoint"
+    path = endpoint / "api.sock"
+    lock = gateway_entrypoint.prepare(endpoint)
+    try:
+        with pytest.raises(BlockingIOError):
+            gateway_entrypoint.prepare(endpoint)
+    finally:
+        os.close(lock)
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(path))
+        listener.listen()
+        with pytest.raises(RuntimeError, match="already listening"):
+            gateway_entrypoint.prepare(endpoint)
+        assert path.is_socket()
+    os.close(gateway_entrypoint.prepare(endpoint))
+    assert not path.exists()
+    path.write_text("fixture")
+    with pytest.raises(RuntimeError, match="Invalid worker socket"):
+        gateway_entrypoint.prepare(endpoint)
+    assert path.read_text() == "fixture"
 
 
 def test_live_runner_refuses_unisolated_launch(monkeypatch):
