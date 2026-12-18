@@ -65,11 +65,11 @@ plans.
 | finance-app (FastAPI) | `compose.yml:88-142` | API plus **all** in-process background loops, including alerts by default | 18777:8777 |
 | frontend-next (Next.js) | `compose.yml:144-177` | UI; rewrites `/api/*` to the backend and `/ws/*` to market-runtime (`frontend-next/next.config.ts:13-26`) | 13000:3000 |
 | alerts-worker | `compose.worker.yml` profile `alerts-standalone` | optional isolated workflow, screener and universe evaluation, plus notification delivery | — |
-| strategy-runner | `compose.supervisor.yml:13-67`, `Dockerfile.supervisor` | hosted-strategy supervisor; has **no DB credentials** and talks only to the lifecycle API | — |
-| mcp-go | `compose.mcp-go.yml:8-34` (profile `mcp`) | Go MCP adapter, 73 tools | 18789:8788 |
+| strategy-runner and worker-gateway | `compose.supervisor.yml:13-126`, `Dockerfile.supervisor` | The supervisor uses the lifecycle API without DB credentials. The gateway exposes worker routes to isolated children over a private socket. | — |
+| mcp-go | `compose.mcp-go.yml:8-34` (profile `mcp`) | Go MCP adapter, 81 catalog entries before filtering | 18789:8788 |
 
-- **Migrations.** `alembic upgrade head` runs before uvicorn (`compose.yml:123`, `Dockerfile:42`). The repository head
-  is `20261216_merge_stratapi_journal`, which joins the strategy archive and journal v3 revisions.
+- **Migrations.** `alembic upgrade head` runs before uvicorn (`compose.yml:124-127`). The repository head
+  is `20261218_setup_loss` after `20261218_session_decisions` and `20261218_account_loss_modes` (`backend/alembic/versions/`).
   Reading an admission policy leaves the stored limits and grant records intact.
   - **PARTIAL:** lifespan startup also executes `backend/schema.sql` (`backend/app/bootstrap.py:48-61,296`,
     `backend/app/database.py:26-33`). There are two schema paths.
@@ -1027,8 +1027,8 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 - **Position Greeks: EXISTS.** The option-run route aggregates fresh per-contract Greeks with signed open quantities
   and reports an unavailable value when the run or a leg's market evidence is missing
   (`backend/api/routers/strategy_option_runs.py:731-787`).
-- **UI.** The options panel is part of the strategy detail page. `/options` has a chain viewer and a payoff chart; it
-  places no orders.
+- **UI.** The strategy detail page has a run panel. On `/options`, the chain and payoff builder can launch a one-off job or daily schedule through `POST /api/strategy-ideas/launch`. Live builder entries require approval.
+  See `frontend-next/features/options/components/{options-chain-page.tsx:178,builder-panel.tsx:206}`, `backend/api/routers/strategy_ideas.py:225-251` and `backend/api/services/strategy_idea_launch.py:171-216`.
 
 ## 7. Protection (risk exits)
 
@@ -1183,8 +1183,8 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   `backend/api/services/market_data.py`. Strategy evaluation runs through
   the hosted supervisor or the external worker. Both runtime status responses report `algo_runtime: null`
   and continue reporting paper-runtime availability (`backend/api/routers/auth.py`, `backend/app/bootstrap.py`).
-- **MCP: EXISTS.** A Go adapter with 73 tools. The read, paper and live profiles are enforced
-  (`mcp/go/internal/policy/policy.go:119-220`).
+- **External signals: EXISTS.** A producer credential can submit a typed value with expiry and optional idempotency through `POST /api/worker/signals/values`. Success confirms storage. It gives no order authority (`backend/api/routers/worker_signals.py:30,59-67,252-301`).
+- **MCP: EXISTS.** The Go adapter has 81 distinct tool names in `mcp/go/internal/catalog/catalog.json`. Profiles and backend capabilities filter visibility (`mcp/go/internal/policy/policy.go:110-220`).
   - HTTP startup requires a separate `KITE_MCP_HTTP_TOKEN` distinct from the worker token. Only the exact
     `/healthz` path is public. The guard rejects browser headers and compares bearer digests in constant time
     (`mcp/go/cmd/kite-algo-mcp/main.go`). The Compose overlay still defaults to the live profile and an empty
@@ -1211,7 +1211,7 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
 | `/strategies/approvals` | Trades waiting for a yes or no |
 | `/portfolio` | Holdings, positions and today's orders from Kite, with the strategy that owns each part |
 | `/alerts`, `/alerts/*` | Alerts, screeners, share lists, delivery and health |
-| `/options` | Option chain and payoff at expiry; places no orders |
+| `/options` | Chain, payoff, exits and governed setup launch from the builder (§6) |
 | `/journal/*` | Daily, week, month, trades, analytics |
 | `/safety` | Account close, kill switch, orders with an unknown result |
 | `/settings` | Real-money lanes and account loss limit, Kite login, options data, index lists, worker tokens, accounts |
