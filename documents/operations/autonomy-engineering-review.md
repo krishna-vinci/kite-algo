@@ -950,3 +950,16 @@ raise SystemExit(harness.main(["--only","options_restart_hold_close,options_auto
 Test commands and results overlap. All PostgreSQL runs used only disposable databases on port 15433.
 
 - `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated RECONCILIATION_PG_ADMIN=postgresql://postgres:testonly@127.0.0.1:15433/postgres timeout --signal=INT 240 .venv/bin/python -m pytest tests/integration/test_live_options_c1_2_postgres.py -k test_delayed_approval_uses_fresh_current_chain_price_safety -q --tb=short --disable-warnings --show-capture=no` — 3 passed, 29 deselected on the disposable server. The initial sandbox attempt could not connect to loopback.
+
+### Stage 6e · Rollback and alerts
+
+**Local rollback and notification evidence.** No live credentials, containers or remote services used.
+
+- `tests/integration/test_session_decision_rollback_postgres.py` runs the actual Alembic downgrade from head against both a committed no-op and an undelivered decision. Refusal rolls back the attempted schema changes. The decision hash, active unresolved protection owner, unknown reduction claim and current migration revision survive. The revoked child cannot create a new request. The empty-ledger downgrade still succeeds within a disposable transaction.
+- `tests/ops/test_watchdog.py` receives real HTTP posts on an ephemeral loopback port. The application alert arrives with its expected body and headers. HTTP 503 and missing configuration are reported. The watchdog retries a rejected notification and posts recovery. Synthetic watchdog samples replace host probes. The test does not prove a deployed host timer, remote provider, mobile phone receipt or on-host version switch.
+
+Test commands and results overlap. All PostgreSQL runs used only disposable databases on port 15433.
+
+- `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated SESSION_DECISION_PG_TEST=1 .venv/bin/python -m pytest tests/integration/test_session_decision_rollback_postgres.py -q --tb=short` — 2 passed. Initial pending-only check also passed.
+- `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated .venv/bin/python -m pytest tests/ops/test_watchdog.py tests/platform/test_owner_alerts.py -q --tb=short` — 13 passed, 2 loopback tests skipped
+- `PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated KITE_TEST_NTFY_LOOPBACK=1 .venv/bin/python -m pytest tests/ops/test_watchdog.py tests/platform/test_owner_alerts.py -q --tb=short` — 15 passed including both loopback tests

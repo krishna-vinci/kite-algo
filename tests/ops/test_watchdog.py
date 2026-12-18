@@ -1,10 +1,110 @@
+import asyncio
+import io
+import json
+import os
+from collections import deque
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
 from unittest.mock import Mock
 
+import pytest
+
+from backend.platform import owner_alerts
 from scripts.ops import watchdog
 
 
 NOW = datetime(2026, 12, 17, 15, tzinfo=timezone.utc)
+
+
+@pytest.fixture
+def ntfy_receiver(monkeypatch):
+    if os.getenv("KITE_TEST_NTFY_LOOPBACK") != "1":
+        pytest.skip("set KITE_TEST_NTFY_LOOPBACK=1 to exercise local HTTP delivery")
+
+    requests = []
+    statuses = deque()
+
+    class Receiver(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            requests.append((self.path, self.headers, body))
+            self.send_response(statuses.popleft() if statuses else 204)
+            self.end_headers()
+
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    with ThreadingHTTPServer(("127.0.0.1", 0), Receiver) as server:
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}/synthetic-topic", requests, statuses
+        finally:
+            server.shutdown()
+            thread.join(timeout=2)
+
+
+@pytest.mark.asyncio
+async def test_owner_alert_posts_to_loopback_receiver(ntfy_receiver, monkeypatch, caplog):
+    url, requests, statuses = ntfy_receiver
+    monkeypatch.setenv("SCHEDULER_NTFY_URL", url)
+    monkeypatch.setattr(owner_alerts, "_dedupe", {})
+    owner_alerts.alert_owner_nowait(
+        key="fixture-protection", title="Synthetic protection exit",
+        message="Check the simulated spread", tags=("warning", "shield"),
+    )
+    await asyncio.to_thread(owner_alerts.join_background_for_tests, timeout=3)
+    (path, headers, body), = requests
+    assert path == "/synthetic-topic"
+    assert headers["Title"] == "Synthetic protection exit"
+    assert headers["Tags"] == "warning,shield"
+    assert body == b"Check the simulated spread"
+
+    statuses.append(503)
+    assert not await owner_alerts.alert_owner(
+        key="fixture-unavailable", title="Synthetic unavailable", message="Check transport",
+    )
+    assert requests[-1][1]["Title"] == "Synthetic unavailable"
+    assert "Owner alert transport failed for title Synthetic unavailable" in caplog.text
+
+    monkeypatch.delenv("SCHEDULER_NTFY_URL")
+    assert not await owner_alerts.alert_owner(
+        key="fixture-unconfigured", title="Synthetic unconfigured", message="Check configuration",
+    )
+    assert len(requests) == 2
+    assert "SCHEDULER_NTFY_URL is unset" in caplog.text
+
+
+def test_watchdog_retries_failed_delivery_and_posts_recovery(ntfy_receiver, tmp_path, monkeypatch, capsys):
+    url, requests, statuses = ntfy_receiver
+    statuses.append(503)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    monkeypatch.setattr(watchdog, "boot_id", lambda: "fixture-boot")
+    alarm = "Simulated protection impaired"
+    monkeypatch.setattr(watchdog, "sample", lambda: ({"protection": alarm}, "outstanding"))
+    path = tmp_path / "kite-algo-watchdog" / "incidents.json"
+
+    def run():
+        monkeypatch.setattr(watchdog.sys, "stdin", io.StringIO(url))
+        watchdog.main()
+        return json.loads(path.read_text())["incidents"]
+
+    assert run()["protection"]["count"] == 1
+    assert requests == []
+    assert run()["protection"]["sent"] is False
+    assert "ntfy delivery failed for protection" in capsys.readouterr().err
+    assert run()["protection"]["sent"] is True
+    alarm = None
+    assert run() == {}
+    assert [(route, headers["Title"], headers["Priority"], headers["Tags"], body)
+            for route, headers, body in requests] == [
+        ("/synthetic-topic", "kite-algo: protection", "urgent", "kite-algo", b"Simulated protection impaired"),
+        ("/synthetic-topic", "kite-algo: protection", "urgent", "kite-algo", b"Simulated protection impaired"),
+        ("/synthetic-topic", "kite-algo: protection recovered", "default", "kite-algo", b"protection check passed."),
+    ]
 
 
 def test_verified_evening_session_and_exposure_after_close():
@@ -60,8 +160,6 @@ def test_incident_retries_delivery_escalates_once_and_resolves_once():
 
 
 def test_host_monitoring_gap_survives_notification_outage_and_restart(tmp_path, monkeypatch):
-    import io
-
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     monkeypatch.setattr(watchdog, "sample", lambda: ({}, "outstanding"))
     monkeypatch.setattr(watchdog, "boot_id", lambda: "test-host")
@@ -113,8 +211,6 @@ def test_nse_tick_failure_outside_session_does_not_imply_stale_mcx_or_cnc():
 
 
 def test_timer_reuses_cookie_and_refreshes_once_on_login_loss(monkeypatch):
-    import json
-
     calls = []
     stamp = datetime.now(timezone.utc).isoformat()
 
@@ -140,8 +236,6 @@ def test_timer_reuses_cookie_and_refreshes_once_on_login_loss(monkeypatch):
 
 
 def test_damaged_checkpoint_restarts_checks_and_retries_incident(tmp_path, monkeypatch):
-    import io
-    import json
     from unittest.mock import MagicMock
 
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
