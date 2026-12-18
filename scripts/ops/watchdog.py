@@ -22,12 +22,16 @@ def command(*args):
 
 
 def read_health(name):
-    raw = command("curl", "-fsS", "-m", "8", "-b", str(HOME / ".kite-paper.cookies"),
+    raw = command("curl", "-sS", "-m", "8", "-w", "\n%{http_code}", "-b", str(HOME / ".kite-paper.cookies"),
                   "http://127.0.0.1:13000/api/platform/" + name)
+    body, _, code = (raw or "").rpartition("\n")
+    status = int(code) if code.isascii() and len(code) == 3 and code.isdigit() else None
+    if status != 200:
+        return status, {}
     try:
-        return json.loads(raw) if raw else {}
+        return status, json.loads(body)
     except ValueError:
-        return {}
+        return status, {}
 
 
 def fresh(value, now, seconds):
@@ -105,14 +109,23 @@ def sample():
                         "{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}", name)
         ok = state and state.strip() in ("running healthy", "running none")
         results[name] = None if ok else f"Check {name} health and logs."
-    health = read_health("watchdog")
-    if not health:
-        # Reuse the timer's existing owner cookie before refreshing it.
+    status, health = read_health("watchdog")
+    if status == 401:
+        # Refresh the existing owner session only when the API rejected it.
         if command(sys.executable, str(HOME / ".kite-login.py")) is None:
             results["watchdog"] = "App login failed. Check owner session."
             return results, exposure
-        health = read_health("watchdog")
-    readiness = read_health("readiness")
+        status, health = read_health("watchdog")
+    if status == 404:
+        results["watchdog"] = "Watchdog route missing (HTTP 404). Check app and watchdog versions."
+        return results, exposure
+    if status in (401, 403):
+        results["watchdog"] = "Owner session rejected. Check app login."
+        return results, exposure
+    if status != 200 or not isinstance(health, dict) or not health:
+        results["watchdog"] = "Health unavailable or invalid. Check app and host."
+        return results, exposure
+    _, readiness = read_health("readiness")
     results.update(checks(health, readiness, datetime.now(timezone.utc)))
     if results["watchdog"] is None:
         exposure = health["exposure"]

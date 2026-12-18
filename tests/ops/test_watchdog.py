@@ -222,10 +222,10 @@ def test_timer_reuses_cookie_and_refreshes_once_on_login_loss(monkeypatch):
             assert "-b" in args and args[-1].startswith("http://127.0.0.1:13000/api/platform/")
             if args[-1].endswith("/watchdog"):
                 if len(calls) == len(watchdog.CONTAINERS) + 1:
-                    return None
+                    return '{"detail":"App authentication required"}\n401'
                 return json.dumps(dict(checked_at=stamp, exposure="none_recorded",
-                                       sessions=dict.fromkeys(watchdog.EXCHANGES, "closed")))
-            return json.dumps(dict(checked_at=stamp, entry_open=True))
+                                       sessions=dict.fromkeys(watchdog.EXCHANGES, "closed"))) + "\n200"
+            return json.dumps(dict(checked_at=stamp, entry_open=True)) + "\n200"
         assert args[1].endswith("/.kite-login.py")
         return ""
 
@@ -233,6 +233,33 @@ def test_timer_reuses_cookie_and_refreshes_once_on_login_loss(monkeypatch):
     for _ in range(2):
         assert watchdog.sample()[1] == "none_recorded"
     assert sum(args[0] == watchdog.sys.executable for args in calls) == 1
+
+
+@pytest.mark.parametrize(("response", "diagnostic"), [
+    ('{"detail":"Not Found"}\n404', "Check app and watchdog versions"),
+    ('{"detail":"Unavailable"}\n503', "Health unavailable"),
+    (None, "Health unavailable"),
+])
+def test_unavailable_watchdog_keeps_incidents_open_without_login(monkeypatch, response, diagnostic):
+    calls = []
+
+    def fake_command(*args):
+        if args[0] == "docker":
+            return "running healthy"
+        calls.append(args)
+        assert args[0] == "curl" and args[-1].endswith("/watchdog")
+        return response
+
+    monkeypatch.setattr(watchdog, "command", fake_command)
+    state = {"incidents": {"protection": {"count": 2, "since": 0, "sent": True}}}
+    send = Mock(return_value=True)
+    for now in (60, 120):
+        results, exposure = watchdog.sample()
+        assert exposure == "unknown" and diagnostic in results["watchdog"]
+        watchdog.advance(state, results, now, send)
+    assert len(calls) == 2
+    assert "protection" in state["incidents"]
+    send.assert_called_once_with("watchdog", results["watchdog"], "urgent")
 
 
 def test_damaged_checkpoint_restarts_checks_and_retries_incident(tmp_path, monkeypatch):

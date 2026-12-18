@@ -223,8 +223,15 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   - The existing timer retains its NSE checks by default. A timer environment setting of
     `KITE_AUTONOMY_WATCHDOG=1` selects `scripts/ops/watchdog.py` via `scripts/ops/watchdog.sh`.
     The opt-in path monitors open sessions and recorded or uncertain exposure after hours, retries failed
-    notifications and reports recovery. A changed boot ID or gap over 180 seconds can be detected only
+    notifications and reports recovery. For the watchdog route it refreshes login once on HTTP 401.
+    HTTP 404 reports an app/watchdog version mismatch. Missing evidence keeps prior incidents open
+    (`scripts/ops/watchdog.py:24-37,104-136`). A changed boot ID or gap over 180 seconds can be detected only
     when a subsequent check runs. No off-host monitoring is implied.
+- **NFO close limitation.** Scheduling and watchdog checks still use the shared NSE calendar window
+  (`backend/strategies/market_session.py:143-183`, `backend/platform/status.py:447-458`). They cannot
+  distinguish the 15:30 IST close for expiring index contracts from the 15:45 close for other index and
+  stock derivatives. See [Zerodha's December 7 change](https://zerodha.com/z-connect/general/changes-to-closing-auction-session-cas).
+  Keep the pilot inside the earlier window.
 - **Calendar: PARTIAL.** Covers NSE CM holidays only (`backend/broker_api/market/nse_calendar_source.py`,
   `exchange_calendar.py`). There are no imported MCX or CDS calendars; MCX is gated on its own clock instead (§5.3,
   `backend/strategies/market_session.py`), and its holidays stay unverified.
