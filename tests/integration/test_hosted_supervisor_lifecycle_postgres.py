@@ -16,6 +16,7 @@ no URL is configured.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import threading
 import uuid
@@ -1003,7 +1004,7 @@ def test_session_restart(env, monkeypatch, case, expected):
 
 @pytest.mark.parametrize("case", [
     "resume", "paused", "stale", "missing_grant", "unlisted", "inflight", "handoff_changed", "lost_receipt",
-    "unisolated", "unsafe_launch", "late_fill",
+    "unisolated", "unsafe_launch", "late_fill", "backup_pending", "backup_at_handoff",
 ])
 def test_live_session_restart_only_after_verified_restoration(env, monkeypatch, case):
     from datetime import time
@@ -1064,6 +1065,17 @@ def test_live_session_restart_only_after_verified_restoration(env, monkeypatch, 
                 lease_epoch=1, attempt=1)
     launch = asyncio.run(hosted_lifecycle.prepare_launch(request, **auth))
     first = repo.get_job_by_id(seed.id)
+
+    def seed_finished_backup(db, stop, *, strategy_id=first.strategy_id):
+        # Older finished runs can fall outside the bounded option run view.
+        db.execute(text("""
+            INSERT INTO public.option_run_states (strategy_run_id, strategy_name, product, status, metadata)
+            VALUES (:id, 'prior spread', 'NRML', 'exited', CAST(:metadata AS jsonb))
+        """), dict(id=f"opt_run_{uuid.uuid4().hex}", metadata=json.dumps(dict(
+            strategy_id=strategy_id, account_id=account, execution_environment="live",
+            backup_stops={"structure": stop},
+        ))))
+
     ledger = SessionDecisions(factory, first, first.token_id, launch["session_nonce"])
     trigger = Begin(strategy_run_id=first.run_id, trigger_key="tick:1", snapshot={}, watermark={"slot": 1})
     claim = ledger.begin(trigger)
@@ -1130,6 +1142,12 @@ def test_live_session_restart_only_after_verified_restoration(env, monkeypatch, 
         """), {"account": account})
         if case == "paused":
             db.get(HostedStrategySchedule, schedule_id).manual_paused_at = now
+        if case == "backup_pending":
+            seed_finished_backup(db, {"uuid": "pending"})
+        if case == "resume":
+            seed_finished_backup(db, {"uuid": "retired", "verified_retired_at": now.isoformat(),
+                                      "triggered_at": now.isoformat(), "triggered": False})
+            seed_finished_backup(db, {"uuid": "unrelated"}, strategy_id="another")
         if case == "late_fill":
             db.execute(text("""
                 INSERT INTO worker_live_execution_links (strategy_run_id, account_id, broker_order_id)
@@ -1157,12 +1175,13 @@ def test_live_session_restart_only_after_verified_restoration(env, monkeypatch, 
         with factory.begin() as db:
             db.execute(text("UPDATE kite_write_claims SET state='not_sent' WHERE claim_id=:id"), {"id": first.id})
     result = asyncio.run(hosted_lifecycle.restore_sessions(repo))
-    if case not in ("resume", "handoff_changed", "unsafe_launch"):
+    if case not in ("resume", "handoff_changed", "unsafe_launch", "backup_at_handoff"):
         assert not result["queued"]
         assert repo.get_job_by_id(seed.id).last_error == {
             "late_fill": "session_restart_unsettled_fill",
             "stale": "session_restart_restoration_timeout", "paused": "session_schedule_changed",
             "inflight": "session_restart_work_pending", "lost_receipt": "session_restart_work_pending",
+            "backup_pending": "session_restart_backup_unresolved",
         }[case]
         assert len(alerts) == 1
         return
@@ -1177,14 +1196,18 @@ def test_live_session_restart_only_after_verified_restoration(env, monkeypatch, 
         assert not repo.get_job_by_id(seed.id).handoff_at
         return
     retry_auth["child_isolation"] = "bwrap"
-    if case == "handoff_changed":
+    if case in ("handoff_changed", "backup_at_handoff"):
         original = worker.claim_run_session
 
         async def invalidate(*args, **kwargs):
             value = await original(*args, **kwargs)
             with factory.begin() as db:
-                db.execute(text("UPDATE account_ingest_state SET status='stale' WHERE account_id=:account"),
-                           {"account": account})
+                if case == "backup_at_handoff":
+                    seed_finished_backup(db, {"uuid": "triggered", "verified_retired_at": now.isoformat(),
+                                              "triggered": True})
+                else:
+                    db.execute(text("UPDATE account_ingest_state SET status='stale' WHERE account_id=:account"),
+                               {"account": account})
             return value
 
         monkeypatch.setattr(worker, "claim_run_session", invalidate)

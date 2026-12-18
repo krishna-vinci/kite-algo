@@ -110,6 +110,7 @@ def _eligibility_block(repo, db, strategy, job):
 
 def _eligible(repo, db, strategy, job, old_token, *, proof=None, handoff=False):
     from backend.broker_api.orders.admission import has_open_claims
+    from backend.options.protection.backup_stop import backup_increase_blocker
     from backend.strategies.attribution import SqlAttributionStore, StrategyAttributionService
     from backend.strategies.continuation import ContinuationCollector, interval_paper_work_pending
     from backend.strategies.interval_protection import has_exit
@@ -159,6 +160,10 @@ def _eligible(repo, db, strategy, job, old_token, *, proof=None, handoff=False):
     coords = dict(account_id=job.account_scope, strategy_id=job.strategy_id)
     book = dict(**coords, execution_environment=job.execution_mode)
     ExecutionBarrier(repo.session_factory).lock_book(db, **book)
+    # A finished run can still have broker-side liability and be absent
+    # from the bounded option-run view used below.
+    if live and backup_increase_blocker(db, **coords):
+        return "session_restart_backup_unresolved"
     scope = dict(**coords, environment=job.execution_mode)
     collector = ContinuationCollector(session_factory=repo.session_factory)
     # The ordinary ingestion/recovery workers may still be settling an

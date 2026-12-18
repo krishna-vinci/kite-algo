@@ -154,6 +154,30 @@ async def test_two_reductions_send_once_and_existing_exit_can_pass_working_claim
 
 
 @pytest.mark.asyncio
+async def test_basket_preflight_runs_after_each_claim_and_preserves_earlier_send(factory, started_kite_writer):
+    kite = Kite(factory)
+    seen = []
+
+    async def check(index, leg):
+        with factory() as db:
+            state = db.scalar(text("SELECT state FROM kite_write_claims WHERE client_order_ref=:tag"),
+                              {"tag": leg.tag})
+        seen.append((index, leg.tradingsymbol, state, len(kite.calls)))
+        if index == 1:
+            raise service.OrderNotSent(409, "position changed while queued")
+
+    basket = service.BasketOrderRequest(orders=[order(tag="FIRST"), order(tag="SECOND", tradingsymbol="INFY")])
+    reply = await service.OrdersService().place_basket(
+        kite, basket, "exit", priority="reduction", before_send=check,
+    )
+    assert seen == [(0, "ITC", "pending", 0), (1, "INFY", "pending", 1)]
+    assert len(kite.calls) == 1 and reply.results[0].order_id == "ORDER-1"
+    assert reply.results[1].not_sent and not reply.results[1].order_id
+    with factory() as db:
+        assert db.scalar(text("SELECT state FROM kite_write_claims WHERE client_order_ref='SECOND'")) == "not_sent"
+
+
+@pytest.mark.asyncio
 async def test_definite_refusal_frees_coordinate_and_acceptance_survives_update_error(
     factory, started_kite_writer, monkeypatch,
 ):
@@ -626,7 +650,7 @@ async def test_option_stage_retries_only_with_durable_proof(factory, proof, clai
         accepted = {**planned[0], "tradingsymbol": "ACCEPTED"}
         stage["legs"].insert(0, {**accepted, "client_order_ref": "ACCEPTED", "order_id": "FIRST"})
         planned.insert(0, accepted)
-    run = SimpleNamespace(strategy_run_id="option-run", orders=[stage])
+    run = SimpleNamespace(strategy_run_id="option-run", orders=[stage], status="entered", metadata={}, trades=[])
     store = SimpleNamespace(get_run=lambda _: run, claim_stage=lambda *args, **kwargs: (True, None))
     engine = StagedStructureExit(session_factory=factory, run_store=store, place_orders=placed)
     engine.resolve_run_for_worker_run = lambda **_: (run, {})
@@ -642,6 +666,27 @@ async def test_option_stage_retries_only_with_durable_proof(factory, proof, clai
         assert [leg["tradingsymbol"] for leg in sent] == ["ITC"]
         assert sent[0]["client_order_ref"] != tag
         assert run.orders[-1]["state"] == "submitted"
+
+
+@pytest.mark.asyncio
+async def test_stale_recovery_includes_claim_without_heartbeat_but_skips_protected_worker(factory):
+    # This production query uses PostgreSQL JSON booleans and interval arithmetic.
+    from backend.api.repositories.algo_worker_repo import SqlAlchemyAlgoWorkerRepository
+
+    claimed, protected = (f"run-{uuid4().hex}" for _ in range(2))
+    with factory.begin() as db:
+        db.execute(text("""
+            INSERT INTO algo_worker_runs
+                (strategy_run_id, token_id, template_id, account_scope, execution_mode, status,
+                 worker_session_nonce, worker_session_claimed_at, last_heartbeat_at, runtime_state_json)
+            VALUES (:claimed, 'worker', 'test', :account, 'paper', 'open', 'nonce-1',
+                    NOW() - INTERVAL '1 day', NULL, '{}'),
+                   (:protected, 'worker', 'test', :account, 'live', 'open', 'nonce-2',
+                    NOW() - INTERVAL '1 day', NOW() - INTERVAL '1 day',
+                    '{"backend_protection": {"enabled": true, "operations": {"exit_on_worker_stale": true}}}')
+        """), {"claimed": claimed, "protected": protected, "account": ACCOUNT})
+    rows = await SqlAlchemyAlgoWorkerRepository(factory).list_stale_recovery_runs()
+    assert {row["strategy_run_id"] for row in rows} & {claimed, protected} == {claimed}
 
 
 @pytest.mark.asyncio
@@ -680,7 +725,7 @@ async def test_exiting_worker_recovery_sends_only_refused_leg(factory, monkeypat
             "status": "success", "results": [{"index": 0, "order_id": "second", "status": "success"}],
         }),
     ])
-    app = SimpleNamespace(state=SimpleNamespace(algo_worker_repository=repo,
+    app = SimpleNamespace(state=SimpleNamespace(algo_worker_repository=repo, strategies_session_factory=factory,
                                                 algo_worker_orders_service=SimpleNamespace(place_basket=place)))
     request = SimpleNamespace(app=app, headers={})
     await worker_execution._exit_live_worker_run(request=request, token=token, run=await repo.get_run(run_id),
@@ -744,7 +789,7 @@ async def test_worker_exit_can_restart_only_from_finished_claims(factory, monkey
         ]})
 
     orders = AsyncMock(side_effect=place)
-    app = SimpleNamespace(state=SimpleNamespace(algo_worker_repository=repo,
+    app = SimpleNamespace(state=SimpleNamespace(algo_worker_repository=repo, strategies_session_factory=factory,
                                                 algo_worker_orders_service=SimpleNamespace(place_basket=orders)))
     request = SimpleNamespace(app=app, headers={})
 

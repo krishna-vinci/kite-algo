@@ -167,7 +167,7 @@ class _FakeBrokerBoundary:
 
     async def place_basket(
         self, kite, request, corr_id, *, session_id, idempotency_key, response=None,
-        purpose="other", priority="normal", claim_source="orders_service",
+        purpose="other", priority="normal", claim_source="orders_service", before_send=None,
     ):
         """The production basket boundary: pre-send records, then per-leg answers.
 
@@ -179,6 +179,8 @@ class _FakeBrokerBoundary:
         """
         _ = (kite, corr_id, response, session_id, claim_source)
         assert (purpose, priority) == ("other", "reduction")
+        if claim_source == "option_protection":
+            assert callable(before_send)  # The fake venue replaces the writer and its pending placement claim.
         from sqlalchemy import text
 
         if self.fail_before_intent is not None:
@@ -940,6 +942,24 @@ def _seed_one_off_receipt(factory, seeded, option_run):
     _claim_owner(factory, option_run, seeded["run_id"], {
         "structure_digest": "phase2b-structure-digest", "expiry_policy": "exit_before_cutoff", "expiry": "2026-12-17",
     })
+
+
+def test_legacy_option_binding_exempts_only_its_own_projection(pg):
+    from backend.options.protection.shared_exit import run_conflicts
+
+    factory = pg["factory"]
+    symbol = "NIFTY26OCT25000CE"
+    coordinates = {("NFO", symbol, "NRML")}
+    owner = _seed_live_run(factory, protection={}, legs=[
+        dict(symbol=symbol, token=900001, product="NRML", net_quantity=-75),
+    ])
+    details = dict(worker_run_id=owner["run_id"], strategy_id=owner["strategy_id"],
+                   short_symbol=symbol, hedge_symbol="NIFTY26OCT30000CE")
+    run = _seed_option_run(factory, **details)
+    assert not run_conflicts(factory, run, ACCOUNT, coordinates)
+    # An unpublished peer on the same setup still owns its own contracts.
+    _seed_option_run(factory, **details)
+    assert run_conflicts(factory, run, ACCOUNT, coordinates) == coordinates
 
 
 @pytest.mark.parametrize("one_off", [False, True], ids=["worker_stale", "builder_expiry"])

@@ -884,3 +884,7 @@ New work starts at `feccdc4`. [Verification and findings](../operations/autonomy
 4. Measure real tick to protection to durable exit claim and writer handoff under configured concurrency. Keep the failed capacity gate.
 5. Claude verifies displayed environment against the actual book, run and action target, then addresses the remaining UI findings.
 6. Deployment and five clean practice sessions per category remain pending. Each real-money proof still requires separate owner approval.
+
+### 5.5 Production readiness follow-up · 18 December 2026
+
+1. **Queued exits · local engineering complete.** Each protected or legacy worker basket leg now checks the original net against current inventory, the current claim, ownership and filled orders at writer preflight. Rejected preflights carry definite no-send evidence. Manual action can still race the last read. The restart gate checks unresolved backup liabilities even on finished runs. The original worker fixture issues were repaired and the PostgreSQL-specific assertions now run on disposable PostgreSQL. [Verification](../operations/autonomy-engineering-review.md#remediation-1--queued-exits). The real deployment and unattended operation remain on hold.

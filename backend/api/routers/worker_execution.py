@@ -548,6 +548,9 @@ async def _exit_live_worker_run(*, request: Request, token: WorkerToken, run: Di
     corr_id = request.headers.get("X-Correlation-ID") or request.headers.get("x-correlation-id") or f"algo-worker-live-exit-{uuid.uuid4()}"
     refresh_result = await _refresh_live_account_state(kite=kite, account_id=account_id, corr_id=corr_id)
     legs = await _live_run_legs(request, run)
+    # Retry sizing may cap a leg below its book quantity. Preserve the full
+    # book snapshot for comparison at the writer, before applying those caps.
+    planned_legs = [dict(leg) for leg in legs]
 
     if restart and automatic and legs:
         if not cancelled_remainders:
@@ -713,6 +716,44 @@ async def _exit_live_worker_run(*, request: Request, token: WorkerToken, run: Di
 
     orders_service = getattr(request.app.state, "algo_worker_orders_service", None) or OrdersService()
     worker_session_id = f"worker:{token.token_id}:{strategy_run_id}:exit"
+
+    async def before_send(index, order):
+        from backend.broker_api.orders.exit_preflight import check_exit_at_handoff
+        from backend.broker_api.orders.writer import OrderNotSent
+
+        key = order.exchange.value, order.tradingsymbol, order.product.value
+
+        def matching(rows):
+            matches = [leg for leg in rows if (leg["exchange"], leg["tradingsymbol"], leg["product"]) == key]
+            if len(matches) != 1:
+                raise OrderNotSent(409, "EXIT_BOOK_CHANGED")
+            return matches[0]
+
+        try:
+            current = await repo.get_run(strategy_run_id)
+            state = (current.get("runtime_state") or {}).get("live_exit") or {}
+            if (current.get("status") != "exiting" or current.get("account_scope") != account_id
+                    or (state.get("order_refs") or {}).get(str(selected_indexes[index]))
+                    != (order.attribution or {}).get("client_order_ref")):
+                raise OrderNotSent(409, "EXIT_ATTEMPT_CHANGED")
+            frozen = matching(planned_legs)
+            live = matching(await _live_run_legs(request, current))
+            if any(live[field] != frozen[field] for field in ("instrument_token", "net_quantity")):
+                raise OrderNotSent(409, "EXIT_BOOK_CHANGED")
+            if key in options:
+                await asyncio.to_thread(_check_worker_option_ownership, repo, strategy_run_id, account_id, {key})
+            positions, _ = await check_exit_at_handoff(
+                repo.session_factory, kite, account_id, order, instrument_token=frozen["instrument_token"],
+            )
+            if positions[key].quantity != frozen["broker_net_quantity"]:
+                raise OrderNotSent(409, "EXIT_POSITION_CHANGED")
+        except OrderNotSent:
+            raise
+        except HTTPException as exc:
+            raise OrderNotSent(409, exc.detail) from exc
+        except Exception as exc:
+            raise OrderNotSent(409, "EXIT_EVIDENCE_UNAVAILABLE") from exc
+
     result = await orders_service.place_basket(
         kite,
         req,
@@ -720,6 +761,7 @@ async def _exit_live_worker_run(*, request: Request, token: WorkerToken, run: Di
         session_id=worker_session_id,
         idempotency_key=exit_idempotency_key,
         response=Response(), purpose="other", priority="reduction", claim_source="worker_exit",
+        before_send=before_send,
     )
     result_payload = result.model_dump(mode="json")
     prior_results = previous_result.get("results", [])

@@ -1163,11 +1163,12 @@ class _ProtectionBasket:
 
     async def place_basket(
         self, kite, request, corr_id, *, session_id, idempotency_key, response=None,
-        purpose="entry", priority="normal", claim_source=None,
+        purpose="entry", priority="normal", claim_source=None, before_send=None,
     ):
         from sqlalchemy import text
 
         assert (purpose, priority, claim_source) == ("other", "reduction", "option_protection")
+        assert callable(before_send)  # Writer and its pending placement claim are simulated here.
         _ = (kite, corr_id, response, session_id)
         results = []
         for index, order in enumerate(request.orders):

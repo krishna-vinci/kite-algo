@@ -27,6 +27,21 @@ def make_writer(db, clock):
 
 
 @pytest.mark.asyncio
+async def test_basket_preflight_counts_time_spent_reading_exit_evidence(monkeypatch):
+    from backend.broker_api.orders import service
+
+    clock = Clock()
+    monkeypatch.setattr(service, "monotonic", clock)
+
+    async def slow_read(index, order):
+        await clock.sleep(3.1)
+
+    with pytest.raises(service.OrderNotSent) as refusal:
+        await service._basket_preflight(slow_read, 0, object())
+    assert refusal.value.detail == "EXIT_EVIDENCE_EXPIRED"
+
+
+@pytest.mark.asyncio
 async def test_reduction_gets_next_slot_without_exceeding_nine_per_second():
     db, clock = Database(), Clock()
     writer = make_writer(db, clock)

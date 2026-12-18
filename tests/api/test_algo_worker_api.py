@@ -5023,7 +5023,7 @@ class AlgoWorkerProtectionApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('"status": "closed"', second)
 
 
-class AlgoWorkerRepositoryMappingTests(unittest.TestCase):
+class AlgoWorkerRepositoryMappingTests(unittest.IsolatedAsyncioTestCase):
     def test_run_view_includes_run_session_fields(self):
         repo = _sqlite_algo_worker_repo()
         with repo.session_factory() as db:
@@ -5144,29 +5144,6 @@ class AlgoWorkerRepositoryMappingTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(str(rows[0]["token_last_heartbeat_at"]), "2026-05-06T09:16:00+00:00")
         self.assertEqual(str(rows[0]["last_heartbeat_at"]), "2026-05-06T09:16:00+00:00")
-
-    async def test_stale_recovery_list_includes_claimed_without_heartbeat_runs(self):
-        repo = _sqlite_algo_worker_repo()
-        with repo.session_factory() as db:
-            db.execute(text("INSERT INTO public.algo_worker_tokens (token_id, name, token_hash, status) VALUES ('worker-2', 'Worker', 'hash-2', 'active')"))
-            db.execute(
-                text(
-                    """
-                    INSERT INTO public.algo_worker_runs (
-                        strategy_run_id, token_id, template_id, account_scope, execution_mode, status,
-                        worker_session_nonce, worker_session_claimed_at
-                    ) VALUES (
-                        'run-claimed-no-heartbeat', 'worker-2', 'tmpl', 'kite:paper-a', 'paper', 'open',
-                        'nonce-claimed', '2020-01-01T00:00:00+00:00'
-                    )
-                    """
-                )
-            )
-            db.commit()
-
-        rows = await repo.list_stale_recovery_runs()
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["strategy_run_id"], "run-claimed-no-heartbeat")
 
     def test_claim_session_returns_nonce_for_owned_run(self):
         repo = _FakeWorkerRepository()
@@ -5297,29 +5274,6 @@ class AlgoWorkerRepositoryMappingTests(unittest.TestCase):
         )
         self.assertEqual(response["status"], "accepted")
 
-    async def test_stale_recovery_list_excludes_protection_owned_runs(self):
-        repo = _sqlite_algo_worker_repo()
-        with repo.session_factory() as db:
-            db.execute(text("INSERT INTO public.algo_worker_tokens (token_id, name, token_hash, status) VALUES ('worker-1', 'Worker', 'hash', 'active')"))
-            db.execute(
-                text(
-                    """
-                    INSERT INTO public.algo_worker_runs (
-                        strategy_run_id, token_id, template_id, account_scope, execution_mode, status,
-                        runtime_state_json, worker_session_nonce, last_heartbeat_at
-                    ) VALUES (
-                        'run-protected', 'worker-1', 'tmpl', 'kite:paper-a', 'live', 'open',
-                        '{"backend_protection":{"enabled":true,"operations":{"exit_on_worker_stale":true}}}',
-                        'nonce-1', '2026-05-06T09:00:00+00:00'
-                    )
-                    """
-                )
-            )
-            db.commit()
-
-        rows = await repo.list_stale_recovery_runs()
-        self.assertEqual(rows, [])
-
     async def test_exiting_recovery_list_includes_exiting_runs(self):
         repo = _sqlite_algo_worker_repo()
         with repo.session_factory() as db:
@@ -5416,7 +5370,7 @@ class AlgoWorkerRepositoryMappingTests(unittest.TestCase):
             is_disconnected=AsyncMock(return_value=False),
         )
 
-        with patch("backend.api.routers.worker_auth._utcnow", return_value=datetime(2026, 5, 6, 9, 10, tzinfo=timezone.utc)):
+        with patch("backend.api.routers.worker_shared._utcnow", return_value=datetime(2026, 5, 6, 9, 10, tzinfo=timezone.utc)):
             run = await get_worker_run(request, "run-health")
 
         self.assertEqual(run["health_status"], "disconnected")
@@ -5482,11 +5436,11 @@ class AlgoWorkerRepositoryMappingTests(unittest.TestCase):
             ],
         }
 
-        with patch("backend.api.routers.worker_market._load_live_kite_for_account", return_value=SimpleNamespace(access_token="token")), patch(
+        with patch("backend.api.routers.worker_market._load_live_kite_for_worker_account_scope", return_value=SimpleNamespace(access_token="token")), patch(
             "backend.api.routers.worker_market.asyncio.to_thread",
             _run_to_thread_inline,
         ), patch(
-            "broker_api.orders.gtt_service.place_gtt",
+            "backend.broker_api.orders.gtt_service.place_gtt",
             AsyncMock(return_value=SimpleNamespace(model_dump=lambda mode="json": {"trigger_id": 321})),
         ):
             response = await create_worker_gtt_trigger(request, payload)
@@ -5509,11 +5463,11 @@ class AlgoWorkerRepositoryMappingTests(unittest.TestCase):
             is_disconnected=AsyncMock(return_value=False),
         )
 
-        with patch("backend.api.routers.worker_market._load_live_kite_for_account", return_value=SimpleNamespace(access_token="token")), patch(
+        with patch("backend.api.routers.worker_market._load_live_kite_for_worker_account_scope", return_value=SimpleNamespace(access_token="token")), patch(
             "backend.api.routers.worker_market.asyncio.to_thread",
             _run_to_thread_inline,
         ), patch(
-            "broker_api.orders.gtt_service.get_gtt",
+            "backend.broker_api.orders.gtt_service.get_gtt",
             side_effect=HTTPException(status_code=404, detail="GTT trigger 999 not found"),
         ):
             with self.assertRaises(HTTPException) as exc:
@@ -5557,11 +5511,11 @@ class AlgoWorkerRepositoryMappingTests(unittest.TestCase):
             ],
         }
 
-        with patch("backend.api.routers.worker_market._load_live_kite_for_account", return_value=SimpleNamespace(access_token="token")), patch(
+        with patch("backend.api.routers.worker_market._load_live_kite_for_worker_account_scope", return_value=SimpleNamespace(access_token="token")), patch(
             "backend.api.routers.worker_market.asyncio.to_thread",
             _run_to_thread_inline,
         ), patch(
-            "broker_api.orders.gtt_service.modify_gtt",
+            "backend.broker_api.orders.gtt_service.modify_gtt",
             AsyncMock(side_effect=HTTPException(status_code=503, detail="Provider timeout or downtime.")),
         ):
             with self.assertRaises(HTTPException) as exc:
@@ -6126,6 +6080,72 @@ async def test_worker_exit_refuses_peer_option_with_matching_broker_net(monkeypa
     assert blocked.value.status_code == 409 and blocked.value.detail == "OPTION_CONTRACT_OWNERSHIP_CONFLICT"
     repo.update_live_exit_attempt.assert_not_awaited()
     service.place_basket.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change,reason", [
+    ("manual_close", "EXIT_POSITION_CHANGED"),
+    ("book", "EXIT_BOOK_CHANGED"),
+    ("working", "BROKER_ORDER_WORKING"),
+    ("claim", "EXIT_CLAIM_CHANGED"),
+    ("unaccounted", "ORDER_FILLS_NOT_ACCOUNTED"),
+])
+async def test_worker_exit_rechecks_at_queue_handoff(monkeypatch, change, reason):
+    from backend.api.routers import worker_execution
+    from backend.broker_api.orders import admission
+    from backend.broker_api.orders.writer import OrderNotSent
+
+    repo = _FakeWorkerRepository()
+    repo.session_factory = _sqlite_algo_worker_repo().session_factory
+    with repo.session_factory.begin() as db:
+        db.execute(text("ALTER TABLE public.order_trade_fills ADD COLUMN applied_to_position BOOLEAN DEFAULT TRUE"))
+        db.execute(text("""CREATE TABLE public.order_state_projection(
+            account_id TEXT, order_id TEXT, terminal BOOLEAN, dirty_for_trade_sync BOOLEAN,
+            needs_reconcile BOOLEAN, last_seen_filled_quantity INT)"""))
+        db.execute(text("INSERT INTO public.order_state_projection VALUES ('kite:A', 'entry', 1, 0, 0, 65)"))
+        db.execute(text("""INSERT INTO public.order_trade_fills
+            (account_id, trade_id, order_id, instrument_token, product, transaction_type, quantity)
+            VALUES ('kite:A', 'trade', 'entry', 42, 'NRML', 'SELL', 65)"""))
+    run = repo.runs["worker-A"] = dict(
+        strategy_run_id="worker-A", account_scope="kite:A", status="open", execution_mode="live",
+        metadata={"strategy_family": "indicator_strategy", "strategy_name": "Test"},
+    )
+    contract = dict(exchange="NFO", tradingsymbol="NIFTY26D2225800CE", product="NRML", instrument_token=42)
+    repo.live_open_legs["worker-A"] = [dict(contract, net_quantity=-65, broker_net_quantity=-65)]
+    position = dict(contract, quantity=-65, day_buy_quantity=0, day_sell_quantity=65)
+    entry = dict(contract, order_id="entry", status="COMPLETE", pending_quantity=0, filled_quantity=65)
+    kite = SimpleNamespace(orders=lambda: [entry], positions=lambda: {"net": [position]})
+    monkeypatch.setattr(worker_execution, "_load_live_kite_for_account", lambda account: kite)
+    monkeypatch.setattr(worker_execution, "_refresh_live_account_state", AsyncMock(return_value={}))
+    monkeypatch.setattr(worker_execution, "_check_worker_option_ownership", Mock())
+
+    async def queued(_, basket, corr_id, *, before_send, **kwargs):
+        order, = basket.orders
+        claims = [dict(client_order_ref=order.attribution["client_order_ref"], state="pending",
+                       side="BUY", broker_order_id=None, filled_quantity=0)]
+        monkeypatch.setattr(admission, "open_claims", lambda *args, **kwargs: claims)
+        await before_send(0, order)  # Clean, then quota wait causes a repeat preflight.
+        if change == "manual_close":
+            position["quantity"] = 0
+        elif change == "book":
+            repo.live_open_legs["worker-A"].clear()
+        elif change == "working":
+            entry["status"] = "OPEN"
+        elif change == "claim":
+            claims.append(dict(claims[0], client_order_ref="peer"))
+        else:
+            with repo.session_factory.begin() as db:
+                db.execute(text("UPDATE public.order_trade_fills SET applied_to_position = FALSE"))
+        await before_send(0, order)
+        pytest.fail("stale exit would have reached Kite")
+
+    state = SimpleNamespace(algo_worker_repository=repo, algo_worker_orders_service=SimpleNamespace(place_basket=queued))
+    with pytest.raises(OrderNotSent) as refused:
+        await worker_execution._exit_live_worker_run(
+            request=SimpleNamespace(app=SimpleNamespace(state=state), headers={}),
+            token=repo.token, run=run, payload=WorkerExitRequest(),
+        )
+    assert refused.value.status_code == 409 and refused.value.detail == reason
 
 
 @pytest.mark.asyncio

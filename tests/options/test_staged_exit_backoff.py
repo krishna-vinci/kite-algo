@@ -126,6 +126,93 @@ def live_exit():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("change,index,reason", [
+    ("unchanged", None, None),
+    ("manual", 0, "EXIT_POSITION_CHANGED"),
+    ("manual", 1, "EXIT_POSITION_CHANGED"),
+    ("net_shrank", 1, "EXIT_POSITION_CHANGED"),
+    ("peer", 1, "OPTION_EXIT_OWNERSHIP_UNVERIFIED"),
+    ("filled", 1, "OPTION_EXIT_QUANTITY_CHANGED"),
+    ("short", 1, "OPTION_EXIT_SHORT_NOT_CLOSED"),
+])
+async def test_queued_protection_rechecks_each_leg(live_exit, monkeypatch, change, index, reason):
+    from types import SimpleNamespace
+    from backend.api.routers import worker_shared
+    from backend.api.services import protection_runtime
+    from backend.broker_api.orders import admission
+    from backend.broker_api.orders.writer import OrderNotSent
+    from backend.options.protection import shared_exit
+
+    _, _, _, store, _, _ = live_exit
+    run = store.get_run.return_value
+    run.legs.append(dict(run.legs[0], leg_id="other", tradingsymbol="NIFTY26D2225900CE", instrument_token=1235))
+    run.trades.append(dict(run.trades[0], leg_id="other"))
+    net = [dict(exchange="NFO", product="NRML", tradingsymbol=item["tradingsymbol"],
+                instrument_token=item["instrument_token"], quantity=65, day_buy_quantity=65, day_sell_quantity=0)
+           for item in run.legs]
+    if change == "net_shrank":
+        for item in net:
+            item.update(quantity=130, day_buy_quantity=130)
+    if change == "short":
+        run.legs.append(dict(run.legs[0], leg_id="short", tradingsymbol="NIFTY26D2225700CE",
+                             instrument_token=1236, transaction_type="SELL"))
+    kite = Mock()
+    kite.positions.return_value = {"net": net}
+    kite.orders.return_value = []
+    monkeypatch.setattr(worker_shared, "_load_live_kite_for_account", lambda account: kite)
+    monkeypatch.setattr(protection_runtime, "cancel_backup_stops", lambda *args, **kwargs: True)
+    monkeypatch.setattr(protection_runtime, "autoslice_order", lambda *args: False)
+    monkeypatch.setattr(StagedStructureExit, "_runs", lambda self: store)
+    monkeypatch.setattr(StagedStructureExit, "resolve_run_for_worker_run", lambda self, **kw: (run, {}))
+    store.claim_stage.side_effect = lambda _, claim, **kw: (True, run.orders.append(claim))
+    peers = set()
+    monkeypatch.setattr(shared_exit, "run_conflicts", lambda *args: peers)
+    pending, sent, blocked = [], [], []
+    monkeypatch.setattr(admission, "open_claims", lambda *args, **kw: (
+        [] if kw["tradingsymbol"] == "NIFTY26D2225700CE" else pending
+    ))
+
+    async def basket(client, request, *args, before_send, **kwargs):
+        results = []
+        for i, order in enumerate(request.orders):
+            ref = order.attribution["client_order_ref"]
+            pending[:] = [dict(state="pending", side="SELL", client_order_ref=ref,
+                               broker_order_id=None, filled_quantity=0)]
+            if i == index:
+                if change in ("manual", "net_shrank"):
+                    position = next(item for item in net if item["tradingsymbol"] == order.tradingsymbol)
+                    position.update(quantity=0 if change == "manual" else 65, day_sell_quantity=65)
+                elif change == "peer":
+                    peers.add(("NFO", order.tradingsymbol, "NRML"))
+                elif change == "short":
+                    net.append(dict(net[0], tradingsymbol="NIFTY26D2225700CE", instrument_token=1236,
+                                    quantity=-5, day_buy_quantity=0, day_sell_quantity=5))
+                else:
+                    run.trades.append(dict(leg_id=run.orders[-1]["legs"][i]["leg_id"],
+                                           transaction_type="SELL", quantity=5))
+            try:
+                await before_send(i, order)
+            except OrderNotSent as exc:
+                blocked.append((i, exc.detail))
+                results.append(dict(index=i, not_sent=True))
+            else:
+                sent.append(i)
+                results.append(dict(index=i, order_id=f"close-{i}"))
+        return Mock(model_dump=Mock(return_value={"results": results}))
+
+    state = SimpleNamespace(algo_worker_repository=SimpleNamespace(session_factory=MagicMock()),
+                            algo_worker_orders_service=SimpleNamespace(place_basket=basket))
+    await protection_runtime.submit_worker_protection_structure_exit(
+        SimpleNamespace(app=SimpleNamespace(state=state)),
+        {"strategy_run_id": "worker-test", "account_scope": "kite:test", "execution_mode": "live"},
+        {"status": "triggered"},
+    )
+    assert blocked == ([] if index is None else [(index, reason)])
+    assert sent == ([0, 1] if index is None else [1 - index])
+    assert kite.positions.call_count == 3  # initial sizing plus one check for each queued leg
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["expired", "exception", "expired_after_commit"])
 async def test_shared_hedge_preclaim_refusal_is_run_scoped(live_exit, monkeypatch, failure):
     from backend.options.protection import shared_exit

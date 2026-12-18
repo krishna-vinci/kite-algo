@@ -5,8 +5,9 @@ import logging
 import os
 import uuid
 from datetime import datetime, timezone
+from functools import partial
 from time import monotonic
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 import requests
 from fastapi import HTTPException, Request, Response
@@ -114,6 +115,18 @@ async def run_kite_write_action(
 ) -> Any:
     options = {"before_send": before_send} if before_send is not None else {}
     return await kite_writer.execute(action_name, corr_id, func, meta=meta, priority=priority, deadline=deadline, **options)
+
+
+async def _basket_preflight(check, index, order):
+    # Leave the writer's two-second reservation window inside the five-second
+    # evidence budget. The callback only reads state, never sends the order.
+    start = monotonic()
+    try:
+        await asyncio.wait_for(check(index, order), timeout=3.0)
+    except TimeoutError as exc:
+        raise OrderNotSent(409, "EXIT_EVIDENCE_EXPIRED") from exc
+    if monotonic() - start > 3.0:
+        raise OrderNotSent(409, "EXIT_EVIDENCE_EXPIRED")
 
 
 class OrdersService:
@@ -847,9 +860,11 @@ class OrdersService:
         priority: WritePriority = "normal",
         claim_source: str = "orders_service",
         leg_purposes: list[str] | None = None,
+        before_send: Callable[[int, PlaceOrderRequest], Awaitable[None]] | None = None,
     ) -> BasketOrderResponse:
         """
         Place a basket of orders sequentially.
+        Bind each preflight to its leg. The writer can repeat it after a quota wait.
         - If dry_run is True, only returns margin preview.
         - If all_or_none is True, attempts best-effort rollback on first failure.
         Note: Market orders may execute immediately; cancellation isn't guaranteed.
@@ -930,6 +945,8 @@ class OrdersService:
                     basket_execution_id=basket_execution_id,
                     basket_leg_index=idx if basket_execution_id else None,
                     purpose=leg_purpose, priority=leg_priority, claim_source=claim_source,
+                    **({"before_send": partial(_basket_preflight, before_send, idx, order_req)}
+                       if before_send is not None else {}),
                 )
 
                 if basket_execution_id:

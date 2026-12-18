@@ -1266,8 +1266,10 @@ nothing else. Product rules are in `documents/PRODUCT.md`.
 
 **Option ownership · PARTIAL (18 Dec 2026).** Governed live increases now refuse shared
 contracts in either direction. Existing ambiguous ownership requires reconciliation. Protection
-and legacy worker baskets can still wait in the writer after sizing. A manual trade during that
-wait can invalidate the exit. Per-leg writer revalidation remains open. Unbound raw worker orders
+and legacy worker exit baskets bind a separate preflight to each leg in the writer. The check
+requires a current claim, accounted fills, matching broker quantity and current ownership
+(`backend/broker_api/orders/exit_preflight.py`, `backend/options/protection/staged_exit.py`).
+A manual trade can still race the last broker read. Unbound raw worker orders
 and trades outside the platform can lack a strategy book. Keep these separate from hosted option
 contracts. See `backend/options/protection/shared_exit.py`, `backend/api/routers/worker_execution.py`
 and `backend/api/services/protection_runtime.py`.
@@ -1464,7 +1466,7 @@ and `backend/api/services/protection_runtime.py`.
 - Hosted `ctx.cadence` supports [clock loops](../examples/hosted_platform/autonomy/session_clock.py), ordered streams and [internal events](../examples/hosted_platform/autonomy/events.md). Gaps stop ordered delivery. `MARKET_RUNTIME_ORDERED_FEED=1` adds bounded reconstruction data. Replay records cannot initiate decisions. `Lookback` verifies completed bar slots against imported hours and reads missing bars from existing history only. Forming daily and MCX daily series are unavailable.
 - `HOSTED_SESSION_CAPACITY=1` on the API and supervisor with matching explicit `HOSTED_SUPERVISOR_CONCURRENCY` reserves a slot for finite jobs. Activation can return a capacity conflict. These controls do not certify a deployment. See [latency measurements](operations/autonomy-development.md#capacity-and-protection).
 
-- `HOSTED_PAPER_SESSION_RESTART=1` permits one retry after a proven paper-session child failure with a clean book and a current session. The replacement inherits only a completed checkpoint. Unresolved decisions or work remain fenced. See the separate live restrictions below.
+- `HOSTED_PAPER_SESSION_RESTART=1` permits one retry after a proven paper-session child failure with a clean book and a current session. The replacement inherits only a completed checkpoint. Unresolved decisions or work remain fenced. Live restart checks outstanding backup alerts for that setup even on finished runs, before requeue and credential handoff (`backend/strategies/session_restart.py`). See the separate live restrictions below.
 
 - `tests/integration/test_autonomy_trigger_matrix_postgres.py` exercises the 13 trigger kinds against 12 injected failures and a clean control each. Its simulated service boundaries cannot qualify unattended execution. The [development log](operations/autonomy-development.md) separates these checks from the five-session requirement.
 

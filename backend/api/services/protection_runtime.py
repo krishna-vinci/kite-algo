@@ -1929,6 +1929,7 @@ async def submit_worker_protection_structure_exit(
     available after the child's credential is gone.
 
     Live stages cap the run's own close quantities against fresh Kite net positions.
+    The writer rechecks the claimed leg after waiting for its own rate slot.
     """
     import asyncio
     from uuid import uuid4
@@ -1999,6 +2000,9 @@ async def submit_worker_protection_structure_exit(
         idempotency_key: str,
     ) -> Dict[str, Any]:
         from backend.algo_runtime.execution_attribution import build_execution_attribution
+        from backend.broker_api.orders.exit_preflight import check_exit_at_handoff
+        from backend.broker_api.orders.writer import OrderNotSent
+        from time import monotonic
 
         stage = idempotency_key.rsplit(":", 1)[-1][:8].upper()
         payload_orders = []
@@ -2044,6 +2048,24 @@ async def submit_worker_protection_structure_exit(
             {"orders": payload_orders, "all_or_none": False, "dry_run": False}
         )
         service = getattr(request.app.state, "algo_worker_orders_service", None) or OrdersService()
+
+        async def before_send(index, order):
+            observed_at = monotonic()
+            try:
+                leg = legs[index]
+                positions, orders = await check_exit_at_handoff(
+                    session_factory, kite, account_id, order, instrument_token=leg["instrument_token"],
+                )
+                await asyncio.to_thread(
+                    staged.check_leg_at_handoff, account_id=account_id, worker_run_id=worker_run_id,
+                    option_run_id=option_run_id, idempotency_key=idempotency_key, leg=leg,
+                    order=order, positions=positions, orders=orders, observed_at=observed_at,
+                )
+            except OrderNotSent:
+                raise
+            except Exception as exc:
+                raise OrderNotSent(409, "OPTION_EXIT_EVIDENCE_UNAVAILABLE") from exc
+
         try:
             result = await service.place_basket(
                 kite,
@@ -2052,6 +2074,7 @@ async def submit_worker_protection_structure_exit(
                 session_id=f"backend:option-protection:{option_run_id}",
                 idempotency_key=idempotency_key,
                 response=Response(), purpose="other", priority="reduction", claim_source="option_protection",
+                before_send=before_send,
             )
         except Exception as exc:  # noqa: BLE001 - the stage stays unresolved, never re-sent
             return {
@@ -2083,7 +2106,7 @@ async def submit_worker_protection_structure_exit(
                     "error": (
                         None
                         if answers.get(index, {}).get("order_id")
-                        else "no order reference returned for this leg"
+                        else answers.get(index, {}).get("error") or "no order reference returned for this leg"
                     ),
                 }
                 for index in range(len(payload_orders))

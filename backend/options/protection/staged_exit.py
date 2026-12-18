@@ -1379,6 +1379,71 @@ class StagedStructureExit:
         flat = no_working_orders and (not any(broker_net.values()) or (self.run_is_flat(run) and no_broker_shorts))
         return sendable, detail, caps, flat, shared_inventory
 
+    def check_leg_at_handoff(self, *, account_id, worker_run_id, option_run_id, idempotency_key,
+                             leg, order, positions, orders, observed_at):
+        """Verify one queued leg against the current owner, durable claim and fresh venue evidence."""
+        from dataclasses import replace
+
+        from backend.broker_api.orders.admission import open_claims
+        from backend.broker_api.orders.writer import OrderNotSent
+        from backend.options.protection.backup_stop import backup_pending
+        from backend.options.protection.shared_exit import run_conflicts, verified_peer_inventory
+
+        run, _ = self.resolve_run_for_worker_run(worker_run_id=worker_run_id, account_id=account_id)
+        if (not run or run.strategy_run_id != option_run_id or run.status in ("exited", "settled")
+                or owner_exit_stage_refusal(run, None) or backup_pending(run)):
+            raise OrderNotSent(409, "OPTION_EXIT_OWNER_CHANGED")
+        claim = self.unresolved_stage(run) or {}
+        payload = order.model_dump(mode="json")
+        if (claim.get("state") != STAGE_SENDING or claim.get("owner") != self.owner
+                or claim.get("idempotency_key") != idempotency_key
+                or claim.get("account_id") != account_id or claim.get("worker_run_id") != worker_run_id
+                or claim["legs"][leg["index"]] != leg or claim.get("claim_digest") != _digest(claim["legs"])
+                or (payload.get("attribution") or {}).get("client_order_ref") != leg["client_order_ref"]
+                or any(payload[field] != leg[field] for field in (
+                    "exchange", "tradingsymbol", "product", "transaction_type", "quantity",
+                ))):
+            raise OrderNotSent(409, "OPTION_EXIT_STAGE_CHANGED")
+
+        key = self._coordinate(leg)
+        if key not in positions or positions[key].quantity != leg.get("broker_net_quantity"):
+            raise OrderNotSent(409, "EXIT_POSITION_CHANGED")
+        known = self.known_run_legs(run)
+        target = next((item for item in known if item["leg_id"] == leg["leg_id"]), None)
+        buy = leg["transaction_type"] == "BUY"
+        own = self.own_open_by_leg(run).get(leg["leg_id"], 0)
+        if (not target or self._coordinate(target, run.product) != key
+                or target.get("instrument_token") != leg["instrument_token"]
+                or (-own if buy else own) < leg["quantity"]):
+            raise OrderNotSent(409, "OPTION_EXIT_QUANTITY_CHANGED")
+
+        # Ignore only our still-sending attempt. Previous fills must have
+        # settled before the hedge can be released or a shared book reused.
+        previous = replace(run, orders=[row for row in run.orders if row != claim])
+        shared = claim.get("peer_inventory_verified")
+        if (shared or not buy) and self._terminal_pending(previous):
+            raise OrderNotSent(409, "OPTION_EXIT_FILLS_PENDING")
+        coordinates = {self._coordinate(item, run.product) for item in known}
+        if shared:
+            net = {k: positions[k].quantity if k in positions else 0 for k in coordinates}
+            with self.session_factory() as db:
+                if not verified_peer_inventory(
+                    self, db, run, account_id, net, orders, observed_at, sending_leg=leg,
+                ):
+                    raise OrderNotSent(409, "OPTION_EXIT_OWNERSHIP_UNVERIFIED")
+        elif run_conflicts(self.session_factory, run, account_id, {key}):
+            raise OrderNotSent(409, "OPTION_EXIT_OWNERSHIP_UNVERIFIED")
+        elif not buy:
+            shorts = {self._coordinate(item, run.product) for item in known if item["transaction_type"] == "SELL"}
+            if (any(k in positions and positions[k].quantity < 0 for k in coordinates)
+                    or any(self._coordinate(row) in shorts and row.get("status") not in TERMINAL_ORDER_STATUSES
+                           for row in orders)):
+                raise OrderNotSent(409, "OPTION_EXIT_SHORT_NOT_CLOSED")
+            with self.session_factory() as db:
+                if any(open_claims(db, account_id=account_id, exchange=ex, tradingsymbol=sym, product=product)
+                       for ex, sym, product in shorts):
+                    raise OrderNotSent(409, "OPTION_EXIT_SHORT_NOT_CLOSED")
+
     def _broker_and_ledger_flat(self, run, positions):
         legs = self.known_run_legs(run)
         if not legs or any(self.outstanding_by_symbol(run)):
@@ -1798,6 +1863,11 @@ class StagedStructureExit:
                 symbol: str(meta.get("leg_id") or "") for symbol, meta in run_legs.items()
             },
         )
+        if self._load_broker_positions is not None:
+            # An external fill can leave enough inventory for this leg while
+            # changing who owns it. Bind the original net into the claim digest.
+            for leg in legs:
+                leg["broker_net_quantity"] = positions[self._coordinate(leg)].quantity
         if previous is not None:
             previous_state = str(previous.get("state") or "")
             if previous_state == STAGE_UNKNOWN:

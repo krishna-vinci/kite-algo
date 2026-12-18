@@ -45,13 +45,18 @@ def active_contract_owners(db, *, account_id, coordinates, option_run_id=None):
           )
         """
     rows = db.execute(text(f"""
-        SELECT b.option_run_id, b.strategy_id, r.product, r.legs, r.metadata, r.trades
-        FROM public.strategy_plan_option_runs b
-        JOIN public.option_run_states r ON r.strategy_run_id = b.option_run_id
-        WHERE b.account_id = :account AND b.execution_environment = 'live'
-          AND b.phase = 'entry' AND r.status NOT IN ('exited', 'settled')
+        SELECT r.strategy_run_id AS option_run_id,
+               coalesce(b.strategy_id, r.metadata->>'strategy_id', 'unknown') AS strategy_id,
+               r.product, r.legs, r.metadata, r.trades
+        FROM public.option_run_states r
+        LEFT JOIN public.strategy_plan_option_runs b ON r.strategy_run_id = b.option_run_id AND b.phase = 'entry'
+        WHERE r.status NOT IN ('exited', 'settled') AND (
+            (b.account_id = :account AND b.execution_environment = 'live')
+            OR (b.option_run_id IS NULL AND r.metadata->>'account_id' = :account
+                AND r.metadata->>'execution_environment' = 'live')
+        )
           {scope}
-        ORDER BY b.option_run_id
+        ORDER BY r.strategy_run_id
     """), {"account": account_id, "symbols": [key[1] for key in coordinates]}).mappings()
 
     def decoded(value):
@@ -85,6 +90,19 @@ def overlapping_contracts(db, *, account_id, coordinates, strategy_id=None, opti
             WHERE account_id=:account AND execution_environment='live'
               AND phase='entry' AND option_run_id=:run
         """), {"account": account_id, "run": option_run_id}).scalar_one_or_none()
+        if not strategy_id:
+            # Legacy runs can predate plan edges. Metadata alone cannot
+            # exempt a projected book from the ownership check.
+            strategy_id = db.execute(text("""
+                SELECT w.strategy_id FROM public.option_run_states r
+                JOIN public.strategy_run_bindings w ON w.strategy_run_id = r.metadata->>'worker_run_id'
+                    AND w.strategy_id = r.metadata->>'strategy_id'
+                    AND w.account_id = r.metadata->>'account_id'
+                WHERE r.strategy_run_id = :run AND w.account_id = :account
+                  AND w.execution_environment = 'live' AND r.metadata->>'execution_environment' = 'live'
+                  AND NOT EXISTS (SELECT 1 FROM public.strategy_plan_option_runs
+                                  WHERE phase='entry' AND option_run_id=:run)
+            """), {"account": account_id, "run": option_run_id}).scalar_one_or_none()
     book = StrategyPositionProjection
     rows = db.execute(select(book.exchange, book.tradingsymbol, book.product).where(
         book.account_id == account_id, book.execution_environment == "live",
@@ -161,7 +179,7 @@ def _confirmed_orders(rows, contracts):
     return confirmed
 
 
-def verified_peer_inventory(exit_path, db, run, account, broker, rows, observed_at):
+def verified_peer_inventory(exit_path, db, run, account, broker, rows, observed_at, *, sending_leg=None):
     """For identical paired spreads only, reconcile both legs independently.
 
     Called again under the stage claim transaction. No broker I/O under row locks.
@@ -216,9 +234,14 @@ def verified_peer_inventory(exit_path, db, run, account, broker, rows, observed_
     factory = exit_path.session_factory
     manual = AccountTruthStore(factory).manual_residual_by_coordinate(account_id=account, db=db)
     for key, (token, *_) in contracts.items():
-        if not token or manual.get((token, *key)) or open_claims(
-            db, account_id=account, exchange=key[0], tradingsymbol=key[1], product=key[2],
-        ):
+        claims = open_claims(db, account_id=account, exchange=key[0], tradingsymbol=key[1], product=key[2])
+        if sending_leg and key == exit_path._coordinate(sending_leg):
+            if (len(claims) != 1 or claims[0]["state"] != "pending"
+                    or claims[0]["client_order_ref"] != sending_leg["client_order_ref"]):
+                return False
+        elif claims:
+            return False
+        if not token or manual.get((token, *key)):
             return False
 
     expected, total = {}, Counter()
@@ -249,7 +272,10 @@ def verified_peer_inventory(exit_path, db, run, account, broker, rows, observed_
             if net[short] < 0:
                 # Legacy first close. Prove the entire spread, before any stage,
                 # independently of whether the account net could cover this BUY.
-                if exit_path.stage_records(held) or sum(net.values()) != 0:
+                records = exit_path.stage_records(held)
+                if sending_leg:
+                    records = [record for record in records if record != exit_path.unresolved_stage(held)]
+                if records or sum(net.values()) != 0:
                     return False
             elif any(qty < 0 for qty in net.values()):
                 return False
