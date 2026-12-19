@@ -22,6 +22,8 @@ def test_release_orders_services_and_stops_on_failure(tmp_path, fault):
 echo "${0##*/} $*" >> "$HOME/commands"
 case "${0##*/} $*" in
   'git branch '*) echo development ;;
+  'git rev-parse HEAD') echo bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb ;;
+  'docker image inspect '*) echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ;;
   'date +%H%M') echo 1000 ;;
   'date +%u') echo 6 ;;
   *pg_restore*) [ "$FAULT" != dump ] ;;
@@ -67,4 +69,6 @@ esac
     assert calls.index("stop -t 35 strategy-runner") < ordered[0]
     assert calls.index("id-worker-gateway", ordered[2]) < ordered[3]
     assert "pg_restore -l" in calls and "platform/watchdog" in calls
+    assert "runner-compose.tar " + "a" * 40 + " -- compose.yml compose.worker.yml compose.supervisor.yml" in calls
+    assert "compose config" not in calls
     assert "git push" not in calls

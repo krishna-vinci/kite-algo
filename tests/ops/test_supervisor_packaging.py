@@ -48,6 +48,7 @@ def test_isolated_runner_and_worker_only_socket_share_no_credentials():
     services = yaml.safe_load((ROOT / "compose.supervisor.yml").read_text())["services"]
     gateway = services["worker-gateway"]
     runner = services["strategy-runner"]
+    assert runner["build"]["labels"]["org.opencontainers.image.revision"] == "${KITE_RUNNER_REVISION:-unknown}"
     image = (ROOT / "Dockerfile.supervisor").read_text()
     for service in (runner, gateway):
         assert f" AS {service['build']['target']}\n" in image

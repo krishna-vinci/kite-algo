@@ -100,6 +100,19 @@ for svc in "${SERVICES[@]}"; do
   image=$(docker inspect -f '{{.Image}}' "$id")
   docker tag "$image" "kite-algo-${svc}:rollback-$STAMP"
   echo "$svc $image" >> "$BACKUP/images.txt"
+  if [[ "$svc" == strategy-runner ]]; then
+    # HEAD can already be newer than the running image. Restore its own
+    # health command with the runner, without exporting interpolated secrets.
+    revision=$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")
+    if [[ "$revision" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$revision^{commit}"; then
+      git archive --format=tar -o "$BACKUP/runner-compose.tar" "$revision" -- \
+        compose.yml compose.worker.yml compose.supervisor.yml compose.backup.yml \
+        documents/operations/worker-gateway.nginx.conf
+      echo "$revision" > "$BACKUP/runner-revision.txt"
+    else
+      echo "Runner revision unavailable. Verify matching Compose files before rollback." >&2
+    fi
+  fi
 done
 ls -la "$BACKUP"
 
@@ -110,6 +123,10 @@ fi
 git log --oneline -1
 
 say "Build ${SERVICES[*]}"
+export KITE_RUNNER_REVISION=unknown
+if git diff --quiet HEAD -- backend/ sdk/python/ Dockerfile.supervisor supervisor_entrypoint.py compose*.yml; then
+  KITE_RUNNER_REVISION=$(git rev-parse HEAD)
+fi
 "${COMPOSE[@]}" build "${SERVICES[@]}"
 
 wait_healthy() {
@@ -165,5 +182,6 @@ say "Released $(git log --oneline -1)"
 cat <<EOF
 Rollback inventory: $BACKUP/images.txt (tag rollback-$STAMP)
 Rollback needs owner approval. Verify schema compatibility and open work first.
+Restore the runner with its matching Compose health check. Check runner-compose.tar when available.
 Keep one writer and protect open positions. Never overwrite newer trading records.
 EOF

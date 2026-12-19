@@ -56,6 +56,8 @@ services:
       context: .
       dockerfile: Dockerfile.supervisor
       target: supervisor
+      labels:
+        org.opencontainers.image.revision: ${KITE_RUNNER_REVISION:-unknown}
     container_name: kite-strategy-runner
     restart: unless-stopped
     # Only the supervisor credential and its own workspace are provided.
