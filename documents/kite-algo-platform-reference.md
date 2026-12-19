@@ -1364,6 +1364,33 @@ See the [checks and remaining limits](operations/2026-12-19-essentials-verificat
   attributed units and pending holds. The existing strategy page displays matching-book exposure and labels
   fresh margin at reservation time (`frontend-next/features/strategies/components/hosted-authorization-panel.tsx`).
 
+### Local follow-up · practice, investing and analytics
+
+See [verification and open gates](operations/2026-12-19-practice-investing-analytics.md)
+and the [Python walkthroughs](../sdk/python/README.md). These changes require rollout.
+
+- **Release checks.** `scripts/release_authority.sql` checks the writer lock and fingerprints grants
+  before and after handover. The supervisor's `--check-isolation` probe runs the gateway check as the
+  worker UID inside the sandbox. Namespace denial still blocks live restart.
+- **Queued reductions.** `backend/broker_api/orders/{admission,service,exit_preflight}.py` check
+  competing claims, the pending request and broker evidence. The reduction executor and staged option
+  exits also guard against changed turnover on the same contract. Published peer quantities reserve
+  inventory for other setups. Late external changes can still require reconciliation.
+- **Practice.** `kite_algo_worker.practice` verifies the recording against the original first.
+  `--compare` reuses the recorded observations. `--fault` can interrupt a worker or simulate a
+  network failure or rejection. Unsupported branches stop with incomplete coverage. Import trusted
+  strategy files only. The CLI does not sandbox user Python.
+- **Investing.** `fundamentals/ingestion.py` deduplicates metric keys. `FundamentalsLoader.for_scan`
+  in `backend/workflows/fundamentals_context.py` checks the latest fetch or confirmation within 48 hours
+  of the scan, including the source scope. This is current snapshot data. It cannot reconstruct history.
+  `examples/hosted_platform/autonomy/monthly_rotation.py` requires a pinned scan, complete pool,
+  two qualifiers, verified CNC inventory and quotes with receipt and exchange times within five seconds.
+  It uses the existing allocation in paper mode only.
+- **Journal.** `backend/journaling/strategy_analytics.py` reports net closed-trade P&L divided by
+  maximum drawdown in rupees. Zero drawdown leaves the ratio unavailable. The performance and comparison
+  views show excluded closures. `frontend-next/features/strategies/components/timeline-feed.tsx`
+  offers a warnings filter and starts on the full timeline.
+
 ## 14. Working conventions
 
 - Testing policy, PostgreSQL rules and never deleting evidence: see `AGENTS.md`. For the repo map and ownership

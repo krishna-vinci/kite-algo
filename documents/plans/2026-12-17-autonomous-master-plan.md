@@ -3,7 +3,7 @@
 Owner goal (17 Dec 2026): reach a fully autonomous algo trading AND investing standard: code strategies of every
 cadence (every tick/second to monthly), running 24/7 where markets are open, self-healing, safe, and easy to use.
 
-**Current working plan** · [Platform essentials, Groups 1–5](#platform-essentials) · [Latest engineering checkpoint](#essentials-verification). Sections 0 and 0b govern authority and risk. Section 4.9 governs qualification.
+**Current working plan** · [Platform essentials](#platform-essentials) · [Groups 6–8](#practice-investing-analytics) · [Latest engineering checkpoint](#expansion-verification). Sections 0 and 0b govern authority and risk. Section 4.9 governs qualification.
 
 Process (owner-defined):
 1. DeepSeek (small assistant, reads and summarises only): compare kite-algo with OpenAlgo, list where we lag. -> §2
@@ -793,7 +793,7 @@ For each checkbox, reproduce the problem or preserve the existing behavior with 
 - [x] **4.2 Greeks and volatility.** Use `backend/options/market/greeks.py` for proposed and owned quantities. The run API reports four Greeks. The protection metric set in `backend/options/protection/models.py` and `live_metrics.py` originally exposed net delta and vega. Add net theta and gamma consistently to snapshots, validation, evaluation and replay. Check signs, lot conversion once, ₹ per day for theta and ₹ per IV percentage point for vega. Mark missing, stale or mismatched leg data unavailable. Keep independent price and time guards running.
 - [x] **4.3 Neutral strategy decisions.** Compare eligible candidates using net theta, signed delta, gamma, vega, combined premium, liquidity and estimated loss under configurable spot and IV moves. Show theta as a theoretical rate. Keep thresholds optional and strategy-defined. Separate fixed-contract premium from a rolling ATM series. A strike change must never look like P&L on held legs. Add IV history comparisons only with adequate observations.
 - [x] **4.4 Partial exits.** Extend [scale-out](../../examples/hosted_platform/options_scale_out.py) into a three-lot paper run. Target two, then one, then zero. Confirm each leg before advancing. Show realized P&L, remaining P&L and costs separately. Define the basis of every percentage and breakeven rule. Persist the remaining stop, trailing best and completed stages across restarts. Test partial fills and simultaneous target and time exits.
-- [ ] **4.5 Adjustments and re-entry.** Start with proportional resize and whole-structure expiry roll using [the dynamic example](../../examples/hosted_platform/options_dynamic_straddle.py) and `backend/options/execution/plan_binding.py`. Preview resulting legs, incremental margin, credit or debit, costs, Greeks and exposure. Bind the action to the observed generation. A stale proposal cannot override an exit. Re-enter only on the strategy's next eligible signal after confirmed closure. Preserve optional cooldowns and counts across restart.
+- [x] **4.5 Adjustments and re-entry in paper.** [Scale-out](../../examples/hosted_platform/options_scale_out.py) demonstrates proportional resize and whole-structure expiry roll. Preview resulting legs, incremental margin, credit or debit, costs, Greeks and exposure. Bind the action to the observed generation. A stale proposal cannot override an exit. Re-enter only on a later worker's next eligible signal after confirmed closure. Preserve optional cooldowns and counts across restart.
 - [x] **4.6 Protection and failure handling.** Keep required exits in `backend/api/services/protection_runtime.py` and `backend/options/protection/staged_exit.py`. Identify conditions that require the Python worker. Prove server exits after worker death, buy back shorts before releasing hedges and reconcile unknown sends before any retry. Preserve the §0b manual-intervention window. Neutral and two-leg structures remain server-only. No backup selector.
 
 **Advanced scope, conditional.** Independent leg changes, tested-side rolls, recentering and conversion between structures need a separate decision on leg-level authority. Calendar and diagonal spreads need multi-expiry valuation and settlement evidence. Ratio structures, underlying hedges, covered calls and collars need their own exposure and ownership proofs. Keep these outside the first implementation. No implied approval for new risks.
@@ -808,7 +808,7 @@ For each checkbox, reproduce the problem or preserve the existing behavior with 
 
 - [x] **5.1 Measure before changing execution.** Extend `backend/api/services/execution_diagnostics.py` with available decision price, bid/ask, requested and filled size, per-leg slippage, elapsed time and actual or estimated charges. Mark unknown fills and missing timestamps explicitly. Avoid double counting spread cost inside slippage.
 - [x] **5.2 Improve entries only where justified.** Reuse `backend/strategies/live_limit_orders.py`, `live_sequence.py` and `backend/broker_api/orders/writer.py`. Exercise stale quotes, thin depth, partial fills, rejection and late fills during cancellation. Compare an optional bounded limit policy with the default in simulation. Add adaptive repricing or slicing only when measured benefit justifies the extra order states. Keep protective exits independent of entry filters.
-- [ ] **5.3 Protect ownership.** Recheck ownership, available quantity, open orders and pending claims at the writer before every queued reduction. Reproduce a manual close during the wait. Block conflicting increases and preserve existing exits. Keep CNC and MIS ownership separate. No blind retry or reversal.
+- [x] **5.3 Protect ownership.** Recheck ownership, available quantity, open orders and pending claims at the writer before every queued reduction. Reproduce a manual close during the wait. Block conflicting increases and preserve existing exits. Keep CNC and MIS ownership separate. No blind retry or reversal.
 - [x] **5.4 Make risk visible.** Show setup limits, reserved funds, available margin and concentration by underlying. Aggregate comparable exposures only, with units and coverage. Do not sum unrelated raw deltas. Preserve independent setup limits, the existing account policy and §0b treatment of defined-risk options. Keep shared options funding free of mandatory per-setup lot or rupee fields. Do not introduce automatic account-wide intervention.
 
 **First checks** · `tests/strategies/test_live_limit_orders.py`, `tests/strategies/test_setup_loss.py`, `tests/integration/test_live_limit_races_postgres.py`, `tests/integration/test_option_protection_ownership_postgres.py` and `tests/integration/test_execution_diagnostics_postgres.py`. A conflicting setup must neither consume another setup's position nor disable its protection.
@@ -825,14 +825,19 @@ Use the repository testing policy for every changed area, including the affected
 
 **Final usability check.** From an example, configure a monthly ETF and a protected spread, preview both, run in paper, interrupt one worker and inspect the outcome. The owner should be able to explain an idle setup, a pending request, a partial fill and the active exit without a database query. If the workflow needs a new selector or manual reconciliation in the ordinary case, simplify it before expanding scope.
 
-#### To be added later
+<a id="practice-investing-analytics"></a>
 
-| Group | Status |
-|---|---|
-| 6 · Practice, recording and replay expansion | To be added |
-| 7 · Autonomous investing expansion | To be added |
-| 8 · Analytics, frontend and developer experience | To be added |
-| AI and agentic capabilities | To be planned after the essentials |
+### 4.13 Practice, investing and analytics
+
+Krishna authorized these three groups after the remaining engineering work. Use the existing setup, worker SDK, recording format and journal. Keep AI and agentic features out of scope.
+
+| Group and owner | Deliverable | Acceptance |
+|---|---|---|
+| 6 · Codex, DeepSeek review | Compare two trusted strategy files against one bounded recording using virtual time. Simulate interrupted workers, unavailable execution responses, rejected requests and slippage. | Verify the original recording and source first. Show first divergence, filled and pending units. Stop where the recording no longer supports a decision. No broker access or qualification credit. |
+| 7 · Codex | Reuse the monthly ETF recipe for accumulation. Add a paper monthly CNC rebalance with a quality screen, weekly momentum ranking, two equal weights and explicit zero targets for departures. | Reject missing, stale, future or mismatched observations and changes to pool membership or the pinned workflow. Unknown ownership, partial coverage and fewer than two qualifiers mean hold. Require the existing allocation. |
+| 8 · Codex backend, Claude UI | Add a recovery factor and excluded-trade count to closed-trade performance and comparison. Make warnings easy to find in the timeline. Explain practice and troubleshooting in onboarding and SDK examples. | Preserve separate paper/live and date filters. Missing values stay unavailable. Show incomplete coverage and retain the complete timeline by default. |
+
+**Group 7 exclusions.** No new cash allocation feature, dividend reinvestment or portfolio drift monitoring. Existing funding safeguards and owner-defined investing limits stay in place. The example's selection rules are configurable in strategy source and carry no live authority.
 
 ## 5. Implementation progress
 | Date | Item | Status | Commit / evidence |
@@ -1091,3 +1096,24 @@ Feature work is frozen. The proposed pilot is one fresh, single-cycle, server-pr
 | 5 | `be98837` | Added per-leg diagnostics and setup exposure to existing views. Kept execution defaults. G5.3 tests prove selected queued reduction races. Full path coverage remains open. |
 
 **Next decision point.** Resolve the two historical option discrepancies with account evidence, prove recovery and rollback on an isolated deployment matching production, and rerun the capacity gate with timing traces. Keep live restart off, H1 server-only and its cutoff at 15:10 IST or earlier. The 20-setup run committed 905 of 905 decisions but failed the protection p99 budget. No threshold changes. Keep §4.9 practice and individually authorized monetary proofs separate. Groups 6–8 and AI remain deferred.
+
+### 5.11 Investing scope and fundamentals coverage · 19 December 2026
+
+- Krishna excluded the last two suggested Group 7 features in §4.12. Group 7 remains deferred.
+- Read-only fundamentals status and feature checks found stored rows for 47/50 Nifty 50 symbols and 474/501 symbols in the configured Nifty 500 list. Of those 474, 124 still had a failed latest refresh. The 151 failures included 145 duplicate-key batch update errors and six unresolved Screener.in pages. Investigate duplicates in `fundamentals/ingestion.py:118–162` and symbol mapping before relying on full-universe ranks. No refresh or data changes were performed.
+
+<a id="expansion-verification"></a>
+### 5.12 Practice, investing and analytics · 19 December 2026
+
+[Verification, file list, commands and exceptions](../operations/2026-12-19-practice-investing-analytics.md). This checkpoint supersedes the feature deferrals in §§5.10–5.11 only for the agreed non-AI scope in §4.13. Local development only. No production rollout, trading, new permissions or practice credit.
+
+| Group | Engineering result |
+|---|---|
+| 1 | `6ba6ab5` checks writer ownership, grant continuity and worker relay isolation. `564d370` measures decision queue, CPU and driver time. The 20-setup run committed 905/905, but protection p99 was 0.834 ms against a 0.355 ms baseline. Keep the 10% gate. |
+| 4.5 | `2d5f049` covers staged paper reductions, cooldown, re-entry and expiry roll with exit precedence. |
+| 5.3 | `d6a4b07`, `970ddf6` and `22811b2` check competing claims, broker evidence, peer inventory and changed turnover. A manual action after the final read still requires reconciliation. |
+| 6 | `22f212a` adds offline comparison and fault simulation on verified recordings. |
+| 7 | `8e47930` and `023021d` address duplicate keys, require fresh statement evidence and add monthly paper rotation with pinned pool and workflow evidence. No backfill or live refresh. |
+| 8 | `8f35f01` adds recovery factor, excluded closures, timeline warnings and setup guidance. |
+
+**Remaining gates.** The archived 16 December runs had balanced trades, active protection owners and no position projections for their bound setups. Similar rows belonged to other strategies. Reconcile both exceptions with broker evidence before a live pilot. Prove isolation and image rollback in a matching stack. Keep live restart off. Recheck fundamentals coverage after an authorized refresh, resolve the two existing test discrepancies and the combined-suite time-exit failure and qualify capacity before scaling. Preserve the H1 cutoff by 15:10 IST pending calendar verification. Keep §4.9 practice sessions and separately approved real-money proofs outstanding.

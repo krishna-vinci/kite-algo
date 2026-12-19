@@ -36,6 +36,53 @@ Local replay does not cover the options preview or the ETF's custom clock reader
 Raw order, bracket, GTT and exit calls on the client are restricted to external
 worker runs. The hosted API refuses them with `HOSTED_RAW_MUTATION_FORBIDDEN`.
 
+### Compare two versions offline
+
+From the checkout, use trusted strategy files only. Replay imports Python into
+your process. This example uses synthetic quotes and a temporary recording.
+It advances on recorded timestamps without waiting for the market clock.
+
+```sh
+export PYTHONPATH=sdk/python:.
+demo=$(mktemp -d)
+src=examples/hosted_platform/autonomy/recipes.py
+.venv/bin/python -m examples.hosted_platform.autonomy.demo opening_range --record "$demo/opening.ndjson"
+.venv/bin/python -m kite_algo_worker.practice "$src" "$demo/opening.ndjson" --compare "$src" --slippage-bps 5
+.venv/bin/python -m kite_algo_worker.practice "$src" "$demo/opening.ndjson" --fault worker --at 2
+```
+
+Replace the second `"$src"` with a new version to compare its decisions. Read
+`first_divergence`, `candidate.pending` and `candidate.blockers` first. The last
+command deliberately returns 1 because the worker stops at evaluation two.
+`network` and `reject` simulate an unavailable response and a refusal at the
+selected request. The original must pass integrity and coverage checks.
+Historical paper decisions bind their state and proposals. A changed version
+stops when the original observations can no longer support it. Simulated
+prices, costs and fills do not establish broker execution quality.
+
+### Rotate a small paper portfolio monthly
+
+1. Under the same owner, resolve a fixed NSE equity universe named `rotation-pool`.
+   Save [the scan](../../examples/hosted_platform/autonomy/monthly_rotation.scan.json)
+   as `quality-momentum`. Note its **workflow revision ID**.
+2. Create a screener universe named `rotation-ranked` with
+   `{"workflow":"quality-momentum"}` and no top-N cap. Enable the daily close
+   scan. Wait for a complete run and its resolved dependent universe.
+3. Use [the strategy](../../examples/hosted_platform/autonomy/monthly_rotation.py)
+   and [its parameter schema](../../examples/hosted_platform/autonomy/monthly_rotation.schema.json)
+   in a paper NSE market session with data and trading enabled and an existing
+   CNC allocation. Supply `workflow_revision_id`. Start at the open.
+
+On the first NSE session of the month the example targets 50% each in the
+two highest weekly returns among members with ROCE above 15%. The return
+uses the two preceding completed weeks. All other pool members get explicit
+zero targets, so inspect the proposed exits. Change the sample rules in code
+and the saved scan as needed and pin the new revision. A failed or unverified
+fundamentals check, changed pool, stale quote, missing exchange timestamp,
+unknown ownership or fewer than two qualifiers should leave the setup idle.
+Use a small pool with liquid stocks. The receipt shows request progress.
+Check actual fills in the run before assuming that the portfolio changed.
+
 ### Four hosted triggers
 
 Use a bound paper market session with data and trade capabilities. Pick one
