@@ -1,4 +1,9 @@
-"""Opt-in local D3 smoke load. No proposals, broker, networked market feed or hosted children."""
+"""Opt-in local D3 smoke load. No proposals, broker, market feed or hosted jobs.
+
+SETUP_LOAD_SDK_PROCESSES=1 diagnoses the SDK process boundary via local pipes.
+The ledger and protection probe still share the API process. This omits HTTP,
+gateway, token lookup and supervisor overhead and cannot qualify a deployment.
+"""
 
 import gc
 import hashlib
@@ -21,6 +26,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import text
 
+from tests.integration.setup_load_worker import SDKProcess, _dispatch
 from tests.integration.test_platform_telemetry_postgres import pg  # noqa: F401
 
 
@@ -141,18 +147,7 @@ def _probe():
     assert samples["protection"].count
 
 
-def _dispatch(cadence, received, stamp, seq):
-    started = time.perf_counter()
-    data = dict(instrument_token=100, received_at=stamp.isoformat(), last_price=100 + seq / 100,
-                shard_id=1, feed_epoch="fixture", sequence=seq, cursors={"1": ["fixture", seq]},
-                producer="local", event_id=str(seq), kind="price", occurred_at=stamp.isoformat())
-    result = cadence.dispatch(lambda x: {"proposal": None, "next_state": {"n": x["revision"] + 1}},
-                              data=data, now=datetime.now(timezone.utc))
-    assert result["status"] == "noop"
-    return started - received, time.perf_counter() - received
-
-
-def _trace_dispatch(engine, request, timings):
+def _trace_dispatch(engine, request, timings, dispatch):
     """Diagnostic run only. Measure caller CPU and driver time without recording SQL or inputs."""
     from sqlalchemy import event
 
@@ -174,7 +169,7 @@ def _trace_dispatch(engine, request, timings):
     def measured(*args):
         local.driver = 0.0
         start, cpu = time.perf_counter(), time.thread_time()
-        result = _dispatch(*args)
+        result = dispatch(*args)
         wall, used = time.perf_counter() - start, time.thread_time() - cpu
         with lock:
             timings["dispatch_wall"].add(wall)
@@ -222,9 +217,12 @@ def test_mixed_setup_load(pg, request):
     events, peak_digest = _schedule(seconds, peak)
     setups = [_setup(factory, i, start, window_s=seconds + 120) for i in range(20)]
     trace = {}
-    dispatch = _dispatch
+    separate = os.getenv("SETUP_LOAD_SDK_PROCESSES") == "1"
+    if separate:
+        setups = [SDKProcess(setup, request) for setup in setups]
+    dispatch = SDKProcess.dispatch if separate else _dispatch
     if os.getenv("SETUP_LOAD_TRACE") == "1":
-        dispatch = _trace_dispatch(factory.kw["bind"], request, trace)
+        dispatch = _trace_dispatch(factory.kw["bind"], request, trace, dispatch)
     # Match bootstrap._app_lifespan before BOTH measurements. Otherwise
     # cyclic collection also scans the entire test runner and migration graph.
     if not gc.get_freeze_count():
@@ -286,6 +284,9 @@ def test_mixed_setup_load(pg, request):
     metrics = {
         "platform": platform.machine(), "logical_cpus": os.cpu_count(), "setups": 20,
         "peak_offsets_sha256": peak_digest,
+        "sdk_processes": len(setups) if separate else 0,
+        "diagnostic": separate or bool(trace),
+        **({"sdk_cpu_seconds": round(sum(s.cpu for s in setups), 3)} if separate else {}),
         "baseline_probes": baseline["protection"].count, "loaded_probes": loaded["protection"].count,
         "stream_hz": "recorded_2x" if peak else [2, 4], "stream_samples": seq, "decision_threads": 2, "pooled": pooled,
         "seconds": round(drained - began, 3), "cpu_seconds": round(time.process_time() - cpu, 3),
