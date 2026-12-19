@@ -2654,26 +2654,12 @@ class LivePlanAdapter:
         return token
 
     async def _check_broker_reduction(self, kite, plan, leg, exchange, product, quantity, side):
-        from backend.execution.reduction.positions import PositionsUnavailable, read_positions
+        from backend.broker_api.orders.exit_preflight import check_available_exit
 
-        symbol = leg["broker_symbol"] or leg["tradingsymbol"]
-        try:
-            positions = await read_positions(kite)
-        except PositionsUnavailable as exc:
-            raise OrderNotSent(409, "Kite positions could not be verified") from exc
-        row = positions.get((exchange, symbol, product))
-        if row is not None:
-            expected_token = self._reduction_token(plan, leg, (exchange, symbol, product), leg.get("broker_token"))
-            try:
-                token = int(expected_token)
-            except (TypeError, ValueError, OverflowError) as exc:
-                raise OrderNotSent(409, "Kite positions could not be verified") from exc
-            if token <= 0 or token != row.instrument_token:
-                raise OrderNotSent(409, "Kite positions could not be verified")
-        net = row.quantity if row is not None else 0
-        available = net if side == "SELL" else -net
-        if available < quantity:
-            raise OrderNotSent(409, "Kite shows less of this position than the exit would close")
+        coordinate = exchange, leg["broker_symbol"] or leg["tradingsymbol"], product
+        token = self._reduction_token(plan, leg, coordinate, leg.get("broker_token"))
+        await check_available_exit(self.session_factory, kite, plan["account_id"], coordinate, side,
+                                   quantity, token, strategy_id=plan["strategy_id"])
 
     async def dispatch_step(
         self,

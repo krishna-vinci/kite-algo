@@ -59,7 +59,7 @@ def verify_account(db, account_id, attributed_account=None):
 
 def open_claims(db, *, account_id, exchange, tradingsymbol, product):
     return db.execute(text(f"""
-        SELECT claim_id, state, side, client_order_ref, broker_order_id, filled_quantity, fills_accounted_quantity, purpose
+        SELECT claim_id, state, side, quantity, source, product, client_order_ref, broker_order_id, filled_quantity, fills_accounted_quantity, purpose
         FROM public.kite_write_claims
         WHERE account_id = :account_id AND exchange = :exchange AND tradingsymbol = :tradingsymbol
           AND product = :product AND {OPEN_CLAIMS}
@@ -106,6 +106,32 @@ def lock_fill_evidence(db, account_id, *, shared=False):
     db.execute(text(f"SELECT {lock}(hashtextextended(:key, 0))"), {"key": f"fill-evidence:{account_id}"})
 
 
+def _blocks_write(db, row, *, account_id, purpose, priority, source, side, tag):
+    if purpose == "reduction" or row["state"] in ("pending", "unknown"):
+        return True
+    if purpose == "entry" and row["purpose"] != "entry":
+        return True
+    exit_order = purpose == "other" and priority == "reduction"
+    if row["fills_accounted_quantity"] < row["filled_quantity"]:
+        if not (exit_order and row["state"] == "terminal" and row["side"] != side):
+            return True
+    if not exit_order:
+        return False
+    if row["side"] != side:
+        return row["purpose"] != "entry" and is_strategy_mis_exit(row["product"], source)
+    # Broker REST can lag an accepted exit. Only an unfilled sibling of
+    # this same bracket may share the exit side with a working order.
+    if source == row["source"] == "bracket_exit" and row["broker_order_id"] and not row["filled_quantity"]:
+        return not db.scalar(text("""
+            SELECT 1 FROM public.live_order_intents i
+            JOIN public.bracket_intents b ON b.bracket_intent_id=i.bracket_intent_id
+              AND b.strategy_run_id=i.strategy_run_id AND b.account_id=i.account_id
+            WHERE i.account_id=:account AND i.client_order_ref=:tag
+              AND :oid IN (b.config_json #>> '{stoploss,broker_order_id}', b.config_json #>> '{target,broker_order_id}')
+        """), {"account": account_id, "tag": tag, "oid": row["broker_order_id"]})
+    return True
+
+
 def claim_write(db, *, account_id, exchange, tradingsymbol, product, side, quantity,
                 purpose, client_order_ref, source, autoslice=False, priority="normal"):
     coordinate = dict(account_id=account_id, exchange=exchange, tradingsymbol=tradingsymbol, product=product)
@@ -148,13 +174,9 @@ def claim_write(db, *, account_id, exchange, tradingsymbol, product, side, quant
             if strategy and strategy_cnc_order_open(db, coordinate, strategy, side):
                 raise OrderNotSent(409, "An earlier order for this share is still open")
         db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": lock_key})
-        existing_exit = purpose == "other" and priority == "reduction"
-        mis_exit = existing_exit and is_strategy_mis_exit(product, source)
-        blocking = [dict(row) for row in open_claims(db, **coordinate) if (
-            purpose == "reduction" or row["state"] in ("pending", "unknown")
-            or (mis_exit and (row["side"] == side or row["purpose"] != "entry"))
-            or (row["fills_accounted_quantity"] < row["filled_quantity"]
-                and not (existing_exit and row["state"] == "terminal" and row["side"] != side))
+        blocking = [dict(row) for row in open_claims(db, **coordinate) if _blocks_write(
+            db, row, account_id=account_id, purpose=purpose, priority=priority,
+            source=source, side=side, tag=client_order_ref,
         )]
         if blocking:
             raise CoordinateWorking(blocking)
@@ -174,6 +196,21 @@ def claim_write(db, *, account_id, exchange, tradingsymbol, product, side, quant
         if getattr(exc.orig, "pgcode", None) == "55P03":
             raise CoordinateWorking() from exc
         raise
+
+
+def require_pending_exit(db, *, account_id, claim_id, req, tag, purpose, source):
+    """At handoff the exact queued claim must still own this send."""
+    claims = open_claims(db, account_id=account_id, exchange=req.exchange.value,
+                         tradingsymbol=req.tradingsymbol.upper(), product=req.product.value)
+    own = next((row for row in claims if row["claim_id"] == claim_id), None)
+    if (not own or own["state"] != "pending" or own["client_order_ref"] != tag
+            or own["side"] != req.transaction_type.value or own["quantity"] != req.quantity
+            or own["purpose"] != purpose or own["broker_order_id"] or own["filled_quantity"]
+            or own["source"] != source or any(row["claim_id"] != claim_id and _blocks_write(
+                db, row, account_id=account_id, purpose=purpose, priority="reduction",
+                source=source, side=req.transaction_type.value, tag=tag,
+            ) for row in claims)):
+        raise OrderNotSent(409, "EXIT_CLAIM_CHANGED")
 
 
 def is_strategy_mis_exit(product, source):

@@ -146,6 +146,32 @@ class BracketRuntimeStore:
         if not _active_exit_placement(intent):
             raise OrderNotSent(409, "BRACKET_EXIT_CANCELLED")
 
+    async def check_exit_at_handoff(self, kite, req, *, strategy_run_id, account_id, bracket_intent_id, action_type):
+        from .exit_preflight import check_available_exit
+
+        def read_active():
+            with self.session_factory() as db:
+                intent = self.get_bracket_intent(db, strategy_run_id=strategy_run_id, bracket_intent_id=bracket_intent_id)
+                if not _active_exit_placement(intent) or intent["account_id"] != account_id:
+                    raise OrderNotSent(409, "BRACKET_EXIT_CANCELLED")
+                return intent["config"]
+
+        try:
+            cfg = await asyncio.to_thread(read_active)
+            leg, sibling = ("stoploss", "target") if action_type == "place_stoploss" else ("target", "stoploss")
+            entry = cfg["entry"]["broker_order_id"]
+            if not entry or cfg[leg].get("broker_order_id"):
+                raise OrderNotSent(409, "BRACKET_EXIT_CHANGED")
+            await check_available_exit(
+                self.session_factory, kite, account_id, (req.exchange.value, req.tradingsymbol, req.product.value),
+                req.transaction_type.value, req.quantity, None,
+                run_id=strategy_run_id, bracket_entry=entry, sibling_id=(cfg.get(sibling) or {}).get("broker_order_id"),
+            )
+        except OrderNotSent:
+            raise
+        except Exception as exc:
+            raise OrderNotSent(409, "EXIT_EVIDENCE_UNAVAILABLE") from exc
+
     def update_bracket_status(
         self,
         db: Session,

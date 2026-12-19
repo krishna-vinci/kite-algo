@@ -6194,9 +6194,20 @@ async def test_worker_exit_priority_uses_the_attributed_coordinate_and_available
         {**coordinate, "transaction_type": "SELL", "quantity": 5},
         {**coordinate, "transaction_type": "SELL", "quantity": 1},
     ]
-    assert await worker_execution._live_leg_purposes(None, {}, orders) == ["other", "entry", "entry"]
-    legs.side_effect = OSError("attributed positions unavailable")
+    with pytest.raises(HTTPException, match="EXIT_EXCEEDS_OWNED_QUANTITY"):
+        await worker_execution._live_leg_purposes(None, {}, orders)
+    orders[1]["quantity"] = 4
+    assert await worker_execution._live_leg_purposes(None, {}, orders[:2]) == ["other", "other"]
+    with pytest.raises(HTTPException, match="EXIT_EXCEEDS_OWNED_QUANTITY"):
+        await worker_execution._live_leg_purposes(None, {}, orders)
+    legs.return_value = []
     assert await worker_execution._live_leg_purposes(None, {}, orders) == ["entry"] * 3
+    legs.return_value = [{**coordinate, "instrument_token": 408065, "net_quantity": None}]
+    with pytest.raises(HTTPException, match="LIVE_POSITION_EVIDENCE_UNAVAILABLE"):
+        await worker_execution._live_leg_purposes(None, {}, orders)
+    legs.side_effect = OSError("attributed positions unavailable")
+    with pytest.raises(HTTPException, match="LIVE_POSITION_EVIDENCE_UNAVAILABLE"):
+        await worker_execution._live_leg_purposes(None, {}, orders)
 
 
 def test_session_first_evaluation_cannot_be_relabelled_as_a_scheduled_job():
@@ -6252,3 +6263,51 @@ async def test_proposal_db_keeps_capacity_until_disconnected_call_finishes(monke
         for release in done:
             release.set()
         await asyncio.gather(second, *((third,) if third else ()), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_worker_reduction_rechecks_own_book_and_broker_without_borrowing_cnc(monkeypatch):
+    from backend.api.routers import worker_execution
+    from backend.broker_api.orders.models import PlaceOrderRequest
+    from backend.broker_api.orders.writer import OrderNotSent
+
+    monkeypatch.setattr("backend.broker_api.orders.exit_preflight.peer_quantity", lambda *args, **kwargs: 0)
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
+        algo_worker_repository=SimpleNamespace(session_factory=Mock()),
+    )))
+    run = dict(strategy_run_id="worker", account_scope="kite:A")
+    key = dict(exchange="NSE", tradingsymbol="ITC", product="MIS")
+    req = PlaceOrderRequest(**key, transaction_type="SELL", quantity=4, variety="regular", order_type="MARKET")
+    owned = dict(**key, instrument_token=42, net_quantity=4)
+    monkeypatch.setattr(worker_execution, "_live_run_legs", AsyncMock(return_value=[owned]))
+    row = dict(**key, instrument_token=42, quantity=4, day_buy_quantity=4, day_sell_quantity=0)
+    kite = SimpleNamespace(orders=lambda: [], positions=lambda: {"net": [row, {**row, "product": "CNC", "quantity": 10}]})
+
+    await worker_execution._check_worker_reduction(request, run, kite, req)
+    owned["net_quantity"] = 3
+    with pytest.raises(OrderNotSent, match="EXIT_BOOK_CHANGED"):
+        await worker_execution._check_worker_reduction(request, run, kite, req)
+    owned["net_quantity"] = 4
+    row.update(quantity=0, day_sell_quantity=4)
+    with pytest.raises(OrderNotSent, match="Kite shows less"):
+        await worker_execution._check_worker_reduction(request, run, kite, req)
+
+    owned["product"] = "CNC"
+    kite.positions = lambda: {"net": [row]}
+    kite.holdings = lambda: [dict(exchange="NSE", tradingsymbol="ITC", instrument_token=42, quantity=4)]
+    delivery = PlaceOrderRequest(**{**req.model_dump(), "product": "CNC"})
+    await worker_execution._check_worker_reduction(request, run, kite, delivery)
+
+
+@pytest.mark.asyncio
+async def test_worker_missing_bound_position_list_cannot_be_read_as_new_entry():
+    from backend.api.routers import worker_execution
+
+    repo = SimpleNamespace(get_strategy_book_for_run=AsyncMock(return_value={"strategy_id": "setup"}))
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(algo_worker_repository=repo)))
+    orders = [dict(exchange="NSE", tradingsymbol="ITC", product="MIS", transaction_type="SELL", quantity=1)]
+    run = {"strategy_run_id": "worker"}
+    with pytest.raises(HTTPException, match="LIVE_POSITION_EVIDENCE_UNAVAILABLE"):
+        await worker_execution._live_leg_purposes(request, run, orders)
+    repo.get_strategy_book_for_run.return_value = {"strategy_id": "setup", "legs": []}
+    assert await worker_execution._live_leg_purposes(request, run, orders) == ["entry"]

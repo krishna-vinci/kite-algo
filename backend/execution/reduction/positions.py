@@ -125,6 +125,30 @@ async def read_holding(kite: Any, exchange: str, symbol: str, token: int) -> tup
         raise HoldingsUnavailable("broker holdings are unavailable or invalid") from exc
 
 
+def peer_quantity(factory, account, key, side, *, strategy_id=None, run_id=None):
+    """Protect other setups' same-direction units when the broker net has shrunk."""
+    from sqlalchemy import select
+    from backend.strategies.attribution_models import StrategyPositionProjection as Book, StrategyRunBinding
+
+    exchange, symbol, product = key
+    exchanges = ("NSE", "BSE") if product == "CNC" and exchange in {"NSE", "BSE"} else (exchange,)
+    try:
+        with factory() as db:
+            if not strategy_id and run_id:
+                strategy_id = db.scalar(select(StrategyRunBinding.strategy_id).where(
+                    StrategyRunBinding.strategy_run_id == run_id, StrategyRunBinding.account_id == account,
+                    StrategyRunBinding.execution_environment == "live",
+                ))
+            quantities = db.scalars(select(Book.net_quantity).where(
+                Book.account_id == account, Book.execution_environment == "live", Book.strategy_id != strategy_id,
+                Book.exchange.in_(exchanges), Book.tradingsymbol == symbol, Book.product == product,
+                Book.net_quantity > 0 if side == "SELL" else Book.net_quantity < 0,
+            ))
+            return sum(abs(quantity) for quantity in quantities)
+    except Exception as exc:
+        raise PositionsUnavailable("Peer inventory unavailable") from exc
+
+
 async def cnc_sellable(
     kite: Any, exchange: str, symbol: str, token: int,
     positions: Mapping[tuple[str, str, str], BrokerPosition],

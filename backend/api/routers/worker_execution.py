@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import uuid
+from functools import partial
 from typing import Any, Callable, Dict, List, Optional
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from sqlalchemy import text
@@ -28,29 +29,60 @@ router = APIRouter(prefix='/algo-workers', tags=['Algo Workers'])
 async def _live_leg_purposes(request, run, orders):
     """Use the run's attributed quantities, consuming exit capacity across basket legs."""
     def coordinate_of(order):
-        return tuple(str(order.get(key) or "").upper() for key in ("exchange", "tradingsymbol", "product"))
+        return tuple(str(order.get(key) or "").strip().upper() for key in ("exchange", "tradingsymbol", "product"))
 
     owned = {}
     try:
-        for leg in await _live_run_legs(request, run):
+        legs = await _live_run_legs(request, run)
+        if not isinstance(legs, list):
+            raise ValueError("Missing worker positions")
+        for leg in legs:
             coordinate = coordinate_of(leg)
             quantity = leg["net_quantity"]
-            if type(quantity) is not int:
-                continue
-            owned[coordinate] = owned.get(coordinate, 0) + quantity
-    except Exception:
-        return ["entry"] * len(orders)
+            if (not all(coordinate) or coordinate in owned or type(quantity) is not int
+                    or type(leg.get("instrument_token")) is not int or leg["instrument_token"] <= 0):
+                raise ValueError("Ambiguous worker position")
+            owned[coordinate] = quantity
+    except Exception as exc:
+        raise HTTPException(409, "LIVE_POSITION_EVIDENCE_UNAVAILABLE") from exc
+
+    # An empty book permits entries. Never credit unfilled entries as exit
+    # capacity, or classify a second sale beyond the original book as an entry.
+    remaining = dict(owned)
     purposes = []
     for order in orders:
         coordinate = coordinate_of(order)
-        position = owned.get(coordinate, 0)
         quantity = int(order["quantity"])
         delta = quantity if order["transaction_type"] == "BUY" else -quantity
-        is_exit = position * delta < 0 and abs(delta) <= abs(position)
-        if position * delta < 0:
-            owned[coordinate] = position + delta if is_exit else 0
+        is_exit = owned.get(coordinate, 0) * delta < 0
+        if is_exit:
+            if quantity > abs(remaining[coordinate]):
+                raise HTTPException(409, "EXIT_EXCEEDS_OWNED_QUANTITY")
+            remaining[coordinate] += delta
         purposes.append("other" if is_exit else "entry")
     return purposes
+
+
+async def _check_worker_reduction(request, run, kite, order):
+    from backend.broker_api.orders.exit_preflight import check_available_exit
+    from backend.broker_api.orders.writer import OrderNotSent
+
+    key = order.exchange.value, order.tradingsymbol, order.product.value
+    side = order.transaction_type.value
+    try:
+        matches = [leg for leg in await _live_run_legs(request, run)
+                   if (leg["exchange"], leg["tradingsymbol"], leg["product"]) == key]
+        if len(matches) != 1 or matches[0]["net_quantity"] * (1 if side == "SELL" else -1) < order.quantity:
+            raise OrderNotSent(409, "EXIT_BOOK_CHANGED")
+        if key[0] in {"NFO", "BFO"} and key[1].endswith(("CE", "PE")):
+            await asyncio.to_thread(_check_worker_option_ownership, _repo(request), run["strategy_run_id"],
+                                    run["account_scope"], {key})
+        await check_available_exit(_repo(request).session_factory, kite, run["account_scope"], key, side,
+                                   order.quantity, matches[0]["instrument_token"], run_id=run["strategy_run_id"])
+    except OrderNotSent:
+        raise
+    except Exception as exc:
+        raise OrderNotSent(409, "EXIT_EVIDENCE_UNAVAILABLE") from exc
 
 
 async def _submit_live_worker_intent(*, request: Request, token: WorkerToken, run: Dict[str, Any], payload: WorkerIntentRequest) -> Dict[str, Any]:
@@ -79,6 +111,7 @@ async def _submit_live_worker_intent(*, request: Request, token: WorkerToken, ru
             session_id=worker_session_id,
             response=Response(), purpose=purpose,
             priority="reduction" if purpose == "other" else "normal", claim_source="worker_intent",
+            **({"before_send": partial(_check_worker_reduction, request, run, kite, req)} if purpose == "other" else {}),
         )
         return {"mode": "live", "intent_type": payload.intent_type, "result": result.model_dump(mode="json")}
 
@@ -117,6 +150,7 @@ async def _submit_live_worker_intent(*, request: Request, token: WorkerToken, ru
                 db=db,
             )
             if bool(begun.get("claimed")):
+                purposes = await _live_leg_purposes(request, run, req.model_dump(mode="json")["orders"])
                 basket_snapshot = basket_execution_store.create_live_basket_execution(
                     db,
                     strategy_run_id=str(run["strategy_run_id"]),
@@ -131,6 +165,10 @@ async def _submit_live_worker_intent(*, request: Request, token: WorkerToken, ru
                 return dict(begun.get("result") or pending_result)
 
             try:
+                async def check_leg(index, order):
+                    if purposes[index] == "other":
+                        await _check_worker_reduction(request, run, kite, order)
+
                 result = await orders_service.place_basket(
                     kite,
                     req,
@@ -139,7 +177,8 @@ async def _submit_live_worker_intent(*, request: Request, token: WorkerToken, ru
                     idempotency_key=payload.idempotency_key,
                     response=Response(),
                     basket_execution_id=basket_execution_id,
-                    leg_purposes=await _live_leg_purposes(request, run, req.model_dump(mode="json")["orders"]),
+                    leg_purposes=purposes,
+                    **({"before_send": check_leg} if "other" in purposes else {}),
                     claim_source="worker_intent",
                 )
                 read_db = SessionLocal()
@@ -747,6 +786,13 @@ async def _exit_live_worker_run(*, request: Request, token: WorkerToken, run: Di
             )
             if positions[key].quantity != frozen["broker_net_quantity"]:
                 raise OrderNotSent(409, "EXIT_POSITION_CHANGED")
+            if key not in options:
+                from backend.execution.reduction.positions import peer_quantity
+
+                peers = await asyncio.to_thread(peer_quantity, repo.session_factory, account_id, key,
+                                                order.transaction_type.value, run_id=strategy_run_id)
+                if abs(positions[key].quantity) < order.quantity + peers:
+                    raise OrderNotSent(409, "PEER_INVENTORY_RESERVED")
         except OrderNotSent:
             raise
         except HTTPException as exc:
@@ -864,6 +910,7 @@ async def _place_bracket_entry(
         session_id=f"backend:bracket:{bracket_intent_id}",
         response=Response(), purpose=purpose,
         priority="reduction" if purpose == "other" else "normal", claim_source="worker_bracket_entry",
+        **({"before_send": partial(_check_worker_reduction, request, run, kite, req)} if purpose == "other" else {}),
     )
     return {
         "order_id": str(result.order_id),

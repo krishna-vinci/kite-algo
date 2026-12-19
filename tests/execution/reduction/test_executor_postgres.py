@@ -127,7 +127,7 @@ def context(factory, monkeypatch, started_kite_writer):
         for table in ("reduction_operation_orders", "reduction_operations", "kite_write_claim_orders",
                       "kite_write_claims", "live_order_intents", "canonical_order_events",
                       "order_trade_fills", "order_state_projection", "kite_sessions",
-                      "account_close_operations", "platform_live_settings"):
+                      "account_close_operations", "platform_live_settings", "strategy_position_projection"):
             db.execute(text(f"DELETE FROM {table}"))
         db.execute(text("INSERT INTO kite_sessions (session_id, access_token, broker_user_id) "
                         "VALUES ('system', 'executor-fake', 'EXECUTOR')"))
@@ -1904,7 +1904,7 @@ def owner_exit_catalog(factory):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", ["closed", "exhausted", "uncertain", "legacy", "invalid", "missing"])
+@pytest.mark.parametrize("scenario", ["closed", "exhausted", "uncertain", "legacy", "invalid", "missing", "reopened"])
 async def test_owner_option_executor_accounts_physical_children_before_any_hedge(context, monkeypatch, request, scenario):
     from backend.api.services.option_run_repair import live_owner_exit_reduction_boundary
     from backend.options.execution.models import OptionRunState
@@ -1920,6 +1920,18 @@ async def test_owner_option_executor_accounts_physical_children_before_any_hedge
         ("NFO", short, "NRML", -4, "PE", "NIFTY"),
         ("NFO", hedge, "NRML", 2, "PE", "NIFTY"),
     ], partial={short} if exhausted else ())
+    if scenario == "reopened":
+        original = context.kite.positions
+        reads = 0
+
+        def reopened():
+            nonlocal reads
+            reads += 1
+            if reads == 2:
+                net["NFO", short, "NRML"].update(day_buy_quantity=4, day_sell_quantity=8)
+            return original()
+
+        monkeypatch.setattr(context.kite, "positions", reopened)
     script = context.kite._post
     broker_book = context.kite.orders
     monkeypatch.setattr(context.kite, "orders", lambda: [] if hidden else broker_book())
@@ -1979,6 +1991,10 @@ async def test_owner_option_executor_accounts_physical_children_before_any_hedge
     monkeypatch.setattr(staged, "resolve_run_for_worker_run", lambda **_: (run, {}))
     worker = {"strategy_run_id": target.run_id, "account_scope": ACCOUNT}
     submitted = await staged.submit(worker_run=worker, trigger={"status": "triggered"})
+    if scenario == "reopened":
+        assert submitted["leg_outcomes"][0]["error"] == "OPTION_TURNOVER_CHANGED"
+        assert not context.kite.sent
+        return
     if scenario == "missing":
         assert submitted["submitted"] is False
         outcome = submitted["leg_outcomes"][0]
@@ -2870,3 +2886,32 @@ def test_position_conversion_migration_round_trip(factory, monkeypatch):
         command.upgrade(config, "20261209_000066")
     with factory() as db:
         assert db.scalar(text("SELECT to_regclass('public.strategy_position_conversions')")) == "strategy_position_conversions"
+
+
+@pytest.mark.asyncio
+async def test_queued_strategy_reduction_cannot_sell_a_peers_last_unit(context, monkeypatch):
+    target, book, _ = attributed_context(context, monkeypatch)
+    peer = bind_strategy(context)
+    with context.factory.begin() as db:
+        db.execute(text("""
+            INSERT INTO strategy_position_projection
+              (account_id, strategy_id, execution_environment, identity_kind, identity_key,
+               product, instrument_token, exchange, tradingsymbol, net_quantity, projection_version)
+            VALUES (:account, :strategy, 'live', 'raw', 'ITC', 'MIS', 408065, 'NSE', 'ITC', 1, 1)
+        """), {"account": ACCOUNT, "strategy": peer.strategy_id})
+
+    original = context.kite.positions
+    reads = 0
+
+    def positions():
+        nonlocal reads
+        reads += 1
+        context.kite.qty = 2 if reads == 1 else 1
+        return original()
+
+    monkeypatch.setattr(context.kite, "positions", positions)
+    authority = ReductionAuthority("owner_flatten", "flatten-peer", None, "owner", "Flatten strategy")
+    result = await make_executor(context, attribution_service=book).reduce(target, authority)
+    assert result.detail == "PEER_INVENTORY_RESERVED"
+    assert reads >= 2
+    assert not context.kite.sent

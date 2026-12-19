@@ -131,7 +131,7 @@ def test_unknown_and_unaccounted_claims_block(factory, purpose):
 
 
 @pytest.mark.asyncio
-async def test_two_reductions_send_once_and_existing_exit_can_pass_working_claim(factory, started_kite_writer):
+async def test_working_reduction_blocks_increase_and_duplicate_exit_but_not_another_product(factory, started_kite_writer):
     kite = Kite(factory)
     svc = service.OrdersService()
     runs = await asyncio.gather(
@@ -144,13 +144,18 @@ async def test_two_reductions_send_once_and_existing_exit_can_pass_working_claim
     claim_id = read_claim(factory)["claim_id"]
     with factory.begin() as db:
         admission.mark_claim(db, claim_id, state="working", broker_status="TRIGGER PENDING")
+        with pytest.raises(admission.CoordinateWorking):
+            admission.claim_write(
+                db, **COORD, side="SELL", quantity=1, purpose="entry",
+                client_order_ref="ENTRY", source="test",
+            )
         assert admission.claim_write(
-            db, **COORD, side="SELL", quantity=1, purpose="entry",
-            client_order_ref="ENTRY", source="test",
+            db, **{**COORD, "product": "CNC"}, side="BUY", quantity=1, purpose="entry",
+            client_order_ref="DELIVERY", source="test",
         )
-        db.execute(text("DELETE FROM kite_write_claims WHERE client_order_ref = 'ENTRY'"))
-    await svc.place_order(kite, order(tag="EXIT"), "exit", purpose="other", priority="reduction")
-    assert len(kite.calls) == 2
+    with pytest.raises(admission.CoordinateWorking):
+        await svc.place_order(kite, order(tag="EXIT"), "exit", purpose="other", priority="reduction")
+    assert len(kite.calls) == 1
 
 
 @pytest.mark.asyncio
@@ -855,3 +860,43 @@ def test_entry_lane_default_and_persisted_all_closed_only_gate_entries(factory, 
     finally:
         with factory.begin() as db:
             db.execute(text("DELETE FROM platform_live_settings"))
+
+
+@pytest.mark.asyncio
+async def test_reduction_rechecks_pending_quantity_after_queue_wait(factory, started_kite_writer):
+    kite = Kite(factory)
+
+    async def changed():
+        with factory.begin() as db:
+            db.execute(text("UPDATE kite_write_claims SET quantity=1 WHERE client_order_ref='WAIT'"))
+
+    with pytest.raises(service.OrderNotSent, match="EXIT_CLAIM_CHANGED"):
+        await service.OrdersService().place_order(
+            kite, order(tag="WAIT"), "wait", purpose="reduction", priority="reduction", before_send=changed,
+        )
+    assert not kite.calls
+    assert read_claim(factory)["state"] == "not_sent"
+
+
+def test_only_the_same_bracket_can_share_a_working_exit_claim(factory):
+    from backend.broker_api.orders.bracket_runtime import BracketRuntimeStore
+
+    store = BracketRuntimeStore(factory)
+    with factory.begin() as db:
+        bracket = store.create_bracket_intent(
+            db, strategy_run_id="RUN", account_id=ACCOUNT, config={"stoploss": {"broker_order_id": "STOP1"}},
+        )
+        db.execute(text("""
+            INSERT INTO live_order_intents (
+                intent_id, client_order_ref, account_id, strategy_run_id,
+                strategy_family, strategy_name, entry_surface, status, bracket_intent_id
+            ) VALUES ('queued-target', 'TARGET1', :account, 'RUN',
+                      'indicator_strategy', 'test', 'worker_bracket', 'pending', :bracket)
+        """), {"account": ACCOUNT, "bracket": bracket["bracket_intent_id"]})
+        terms = dict(**COORD, side="SELL", quantity=10, purpose="other", priority="reduction")
+        claim_id = admission.claim_write(db, **terms, source="bracket_exit", client_order_ref="SL1")
+        admission.record_accepted(db, claim_id, "STOP1")
+        for source in ("worker_intent", "bracket_exit"):
+            with pytest.raises(admission.CoordinateWorking):
+                admission.claim_write(db, **terms, source=source, client_order_ref="NOTSIBLING")
+        assert admission.claim_write(db, **terms, source="bracket_exit", client_order_ref="TARGET1")

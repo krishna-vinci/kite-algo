@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import replace
 from datetime import datetime, time, timedelta, timezone
 from functools import partial
 from uuid import uuid4
@@ -25,7 +26,7 @@ from backend.strategies.attribution import SqlAttributionStore
 from .metadata import InstrumentMetadataResolver, MetadataMissing, SUPPORTED_EXCHANGES
 from .models import ReductionResult, is_account_close
 from .ordering import phase_of
-from .positions import HoldingsUnavailable, PositionsUnavailable, cnc_sellable, read_positions
+from .positions import HoldingsUnavailable, PositionsUnavailable, cnc_sellable, peer_quantity, read_positions
 from .recovery import lock_operation
 from .sizing import size_reduction, unreserved_quantity
 from .store import ReductionStore
@@ -334,14 +335,26 @@ class ReductionExecutor:
             broker = row.quantity if row else 0
             if op["product"] == "CNC" and (own < 0 or (broker < 0 and not uses_holdings)):
                 raise ReductionBlocked("CNC_NEGATIVE_IS_HOLDING_SALE")
+            peers = 0
+            if own and not is_account_close(op["authority_kind"]) and instrument.instrument_type not in {"CE", "PE"}:
+                try:
+                    peers = await self._db(peer_quantity, self.store.session_factory, op["account_id"],
+                                           self._coordinate(op), "SELL" if own > 0 else "BUY",
+                                           strategy_id=op["strategy_id"])
+                except PositionsUnavailable as exc:
+                    raise ReductionBlocked("STRATEGY_BOOK_UNAVAILABLE") from exc
             if uses_holdings and own > 0:
                 try:
                     broker = await cnc_sellable(
                         kite, op["exchange"], op["tradingsymbol"], op["instrument_token"], positions,
-                        required_quantity=own if remaining is None else min(own, remaining),
+                        required_quantity=peers + (own if remaining is None else min(own, remaining)),
                     )
                 except HoldingsUnavailable as exc:
                     raise ReductionBlocked("HOLDINGS_UNAVAILABLE") from exc
+            if peers and own * broker > 0:
+                broker = unreserved_quantity(broker, peers)
+                if not broker:
+                    raise ReductionBlocked("PEER_INVENTORY_RESERVED")
             sizing = size_reduction(remaining_target=remaining, own=own, broker=broker,
                                     original_side=op["close_side"], lot_size=instrument.lot_size, attributed=bool(op["strategy_id"]))
             if sizing.outcome != "send":
@@ -349,6 +362,7 @@ class ReductionExecutor:
             if op["strategy_id"] and not is_account_close(op["authority_kind"]):
                 if instrument.instrument_type in {"CE", "PE"}:
                     await self._db(self._check_option_ownership, op)
+                    sizing = replace(sizing, option_turnover=(row.day_buy_quantity, row.day_sell_quantity))
                 if phase_of(row, instrument) > 1:
                     await self.per_strategy_hedge_block(op, kite, instrument, positions, placement_tag)
             midnight = datetime.combine(self.clock().astimezone(sessions.IST).date(), time.min, sessions.IST)
@@ -694,6 +708,9 @@ class ReductionExecutor:
                     await self._clear_working_orders(op, kite, cancel=False)
                     current_instrument = await self._instrument(op, kite)
                     current, _, _ = await self._sizing(op, kite, current_instrument, placement_tag=tag)
+                    # A close and reopen can replace the lot without changing its net.
+                    if sizing.option_turnover and current.option_turnover != sizing.option_turnover:
+                        raise ReductionBlocked("OPTION_TURNOVER_CHANGED")
                     if current != sizing:
                         raise ReductionBlocked("POSITIONS_CHANGED")
                     await self._assert_send_session(op, recovering)

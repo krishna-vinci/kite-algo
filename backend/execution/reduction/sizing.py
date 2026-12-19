@@ -10,6 +10,7 @@ class Sizing:
     quantity: int
     side: str | None
     reason: str
+    option_turnover: tuple[int, int] | None = None
 
 
 def unreserved_quantity(quantity: int, retained: int) -> int:

@@ -1450,6 +1450,7 @@ class _MisKite:
     def fill(self, order_id, quantity):
         order = self.placed[order_id]
         order["filled_quantity"] += quantity
+        order["pending_quantity"] = order["quantity"] - order["filled_quantity"]
         if order["filled_quantity"] == order["quantity"]:
             order["status"] = "COMPLETE"
         order["exchange_update_timestamp"] = datetime.now(timezone.utc)
@@ -1563,7 +1564,7 @@ def _mis_hours(monkeypatch, open_market_session):
     monkeypatch.setattr(market_session, "verified_session_window", hours)
 
 
-@pytest.mark.parametrize("exit_path", ["strategy", "partial_entry", "squareoff", "concurrent", "stale_book", "manual_buyback"])
+@pytest.mark.parametrize("exit_path", ["strategy", "partial_entry", "squareoff", "concurrent", "stale_book", "manual_buyback", "manual_working"])
 def test_mis_exit_through_worker_route_and_writer(pg, live_env, mis_kite, fake_kite_writer, monkeypatch, exit_path):
     from contextlib import aclosing
     from types import SimpleNamespace
@@ -1622,7 +1623,7 @@ def test_mis_exit_through_worker_route_and_writer(pg, live_env, mis_kite, fake_k
 
             if exit_path == "squareoff":
                 squared = await squareoff()
-                assert squared["result"]["status"] == "success", squared
+                assert squared["result"]["status"] == "success", squared["result"]
             else:
                 plan_id = await _mis_plan(client, env, attempt, 0)
                 request = await _request_mis_exit(client, attempt, plan_id)
@@ -1649,6 +1650,22 @@ def test_mis_exit_through_worker_route_and_writer(pg, live_env, mis_kite, fake_k
                     result = await dispatch()
                     assert checks == [(-2, 2)], result
                     assert result["status"] == "refused" and result["refusal_code"] == "LIVE_MIS_EXIT_SIZE_CHANGED", result
+                    assert list(mis_kite.placed) == ["MIS-1"]
+                    assert requests.claim_next() == []
+                    return
+                if exit_path == "manual_working":
+                    original_orders = mis_kite.orders
+
+                    def working_sell():
+                        return original_orders() + [{
+                            "order_id": "MANUAL", "exchange": "NSE", "tradingsymbol": INFY,
+                            "product": "MIS", "transaction_type": "SELL", "status": "OPEN",
+                            "instrument_token": INFY_TOKEN, "quantity": held, "filled_quantity": 0,
+                        }]
+
+                    monkeypatch.setattr(mis_kite, "orders", working_sell)
+                    result = await dispatch()
+                    assert result["status"] == "refused" and result["refusal_code"] == "BROKER_ORDER_WORKING", result
                     assert list(mis_kite.placed) == ["MIS-1"]
                     assert requests.claim_next() == []
                     return
@@ -1683,7 +1700,7 @@ def test_mis_exit_through_worker_route_and_writer(pg, live_env, mis_kite, fake_k
 
                     async def squareoff_before_claim(intent, *, context):
                         squared = await squareoff()
-                        assert squared["result"]["status"] == "success", squared
+                        assert squared["result"]["status"] == "success", squared["result"]
                         await _mis_fill(mis_kite, env, "MIS-2", held, publish=False)
                         assert _attributed(env.factory, strategy_id, env.account_scope) == held
                         return await original_handle(intent, context=context)

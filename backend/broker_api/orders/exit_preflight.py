@@ -4,7 +4,7 @@ import asyncio
 
 from sqlalchemy import bindparam, text
 
-from backend.execution.reduction.positions import read_positions
+from backend.execution.reduction.positions import cnc_sellable, peer_quantity, read_positions
 
 from . import admission
 from .writer import OrderNotSent
@@ -36,6 +36,59 @@ def _check_claim_and_fills(factory, account, key, ref, side, fills):
         """).bindparams(bindparam("ids", expanding=True)), {"account": account, "ids": list(fills)})
         if {oid: quantity for oid, quantity in rows} != fills:
             raise OrderNotSent(409, "ORDER_FILLS_NOT_ACCOUNTED")
+
+
+async def check_available_exit(factory, kite, account, key, side, quantity, token, *,
+                               run_id=None, strategy_id=None, bracket_entry=None, sibling_id=None):
+    """Allow outstanding entry units, but never race a second close."""
+    try:
+        orders = await asyncio.to_thread(kite.orders)
+        if not isinstance(orders, list):
+            raise ValueError("Missing orders")
+        opposite = "BUY" if side == "SELL" else "SELL"
+        siblings = []
+        for order in orders:
+            if not order.get("tradingsymbol"):
+                raise ValueError("Missing order symbol")
+            if order["tradingsymbol"] != key[1]:
+                continue
+            if not order.get("exchange") or not order.get("product"):
+                raise ValueError("Missing order coordinate")
+            if (order["exchange"], order["tradingsymbol"], order["product"]) != key:
+                continue
+            if bracket_entry and order.get("order_id") == bracket_entry:
+                if (token is not None or order.get("transaction_type") != opposite or order.get("status") != "COMPLETE"
+                        or order.get("filled_quantity", 0) < quantity):
+                    raise OrderNotSent(409, "BRACKET_EXIT_CHANGED")
+                token = order["instrument_token"]
+            if sibling_id and order.get("order_id") == sibling_id:
+                siblings.append(order)
+                continue
+            if (order.get("status") not in admission.TERMINAL_ORDER_STATUSES
+                    and order.get("transaction_type") != opposite):
+                raise OrderNotSent(409, "BROKER_ORDER_WORKING")
+        if bracket_entry and not token:
+            raise OrderNotSent(409, "BRACKET_EXIT_CHANGED")
+        if sibling_id and (len(siblings) != 1 or siblings[0].get("filled_quantity") != 0
+                           or siblings[0].get("transaction_type") != side or siblings[0].get("instrument_token") != token):
+            raise OrderNotSent(409, "BRACKET_EXIT_CHANGED")
+    except OrderNotSent:
+        raise
+    except Exception as exc:
+        raise OrderNotSent(409, "ORDER_BOOK_UNAVAILABLE") from exc
+    try:
+        peers = await asyncio.to_thread(peer_quantity, factory, account, key, side, run_id=run_id, strategy_id=strategy_id)
+        positions = await read_positions(kite)
+        row = positions.get(key)
+        if int(token) <= 0 or (row and int(token) != row.instrument_token):
+            raise ValueError("Wrong instrument")
+        available = (row.quantity if side == "SELL" else -row.quantity) if row else 0
+        if key[2] == "CNC" and key[0] in ("NSE", "BSE") and side == "SELL" and not bracket_entry:
+            available = await cnc_sellable(kite, key[0], key[1], int(token), positions, required_quantity=quantity + peers)
+    except Exception as exc:
+        raise OrderNotSent(409, "Kite positions could not be verified") from exc
+    if available < quantity + peers:
+        raise OrderNotSent(409, "Kite shows less of this position than the exit would close")
 
 
 async def check_exit_at_handoff(session_factory, kite, account_id, order, *, instrument_token):

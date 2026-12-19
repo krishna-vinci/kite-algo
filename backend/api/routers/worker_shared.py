@@ -631,7 +631,9 @@ async def _live_run_legs(request: Any, run: Dict[str, Any]) -> List[Dict[str, An
     if getter is not None:
         book = await getter(strategy_run_id=str(run.get("strategy_run_id") or ""))
         if book is not None:
-            return list(book.get("legs") or [])
+            if not isinstance(book.get("legs"), list):
+                raise HTTPException(409, "LIVE_POSITION_EVIDENCE_UNAVAILABLE")
+            return list(book["legs"])
     return await repo.list_live_strategy_open_legs(
         strategy_run_id=str(run["strategy_run_id"]),
         account_id=str(run.get("account_scope") or ""),

@@ -183,17 +183,19 @@ def check_live_exit_size(
     # A manual or broker fill after preflight can shrink the MIS book
     # without appearing in strategy attribution. Never borrow a CNC holding.
     if broker_positions is not None and allowed:
-        from backend.execution.reduction.positions import _parse_payload
+        from backend.execution.reduction.positions import _parse_payload, peer_quantity
 
         try:
-            row = _parse_payload(broker_positions()).get((exchange, symbol, "MIS"))
+            key = exchange, symbol, "MIS"
+            peers = peer_quantity(session_factory, account_id, key, "SELL" if allowed < 0 else "BUY",
+                                  strategy_id=binding["strategy_id"])
+            row = _parse_payload(broker_positions()).get(key)
         except Exception as exc:
             raise OrderNotSent(503, "LIVE_MIS_EXIT_BROKER_UNAVAILABLE") from exc
         if row and (row.instrument_token <= 0 or row.instrument_token != legs[0]["instrument_token"]):
             raise OrderNotSent(409, "LIVE_MIS_EXIT_SIZE_CHANGED")
-        allowed = attributed_exit_size(
-            attributed_quantity=row.quantity if row else 0, requested_quantity=allowed,
-        )
+        if not row or abs(row.quantity) < abs(allowed) + peers or row.quantity * allowed >= 0:
+            raise OrderNotSent(409, "LIVE_MIS_EXIT_SIZE_CHANGED")
     if allowed != signed_quantity:
         raise OrderNotSent(409, "LIVE_MIS_EXIT_SIZE_CHANGED")
 

@@ -538,6 +538,12 @@ async def _bracket_executor_loop(app: FastAPI):
                 db, strategy_run_id=strategy_run_id, bracket_intent_id=bracket_intent_id,
             )
 
+        async def before_send():
+            await bracket_runtime_store.check_exit_at_handoff(
+                kite, req, strategy_run_id=strategy_run_id, account_id=account_id,
+                bracket_intent_id=bracket_intent_id, action_type=action_type,
+            )
+
         result = await orders_service.place_order(
             kite,
             req,
@@ -545,6 +551,7 @@ async def _bracket_executor_loop(app: FastAPI):
             idempotency_key=idempotency_key,
             session_id=f"backend:bracket:{bracket_intent_id}",
             purpose="other", priority="reduction", claim_source="bracket_exit", on_claim=guard_exit,
+            before_send=before_send,
         )
         return {"order_id": str(result.order_id)}
 

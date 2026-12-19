@@ -443,7 +443,20 @@ class OrdersService:
                         await existing_preflight()
                     await asyncio.to_thread(self._check_cnc_action, account_id, kite, req, attribution.strategy_run_id)
 
+            reducing = priority == "reduction" or purpose == "reduction"
+
             def guarded_send():
+                if reducing:
+                    try:
+                        with SessionLocal() as db:
+                            admission.require_pending_exit(
+                                db, account_id=account_id, claim_id=claim_id, req=req, tag=params["tag"],
+                                purpose=purpose, source=claim_source,
+                            )
+                    except OrderNotSent:
+                        raise
+                    except Exception as exc:
+                        raise OrderNotSent(503, "KITE_WRITE_CLAIM_UNAVAILABLE") from exc
                 if send_guard is not None:
                     send_guard()
                 if strategy_mis_exit:
@@ -481,7 +494,7 @@ class OrdersService:
                 broker_reply = await run_kite_write_action(
                     "place_order",
                     corr_id,
-                    guarded_send if strategy_cnc or strategy_mis_exit or send_guard is not None else send_order,
+                    guarded_send if strategy_cnc or reducing or send_guard is not None else send_order,
                     meta=log_ctx,
                     priority=priority,
                     deadline=claim_deadline,
