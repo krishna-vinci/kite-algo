@@ -4,6 +4,10 @@ This guide explains the worker model behind Kite Algo: why it exists, how it wor
 
 For exact method signatures, request/response shapes, and reference examples, use [`../sdk/python/README.md`](../sdk/python/README.md).
 
+For hosted `main(ctx)` strategies, start with the [two paper examples](../sdk/python/README.md#hosted-strategies-start-here)
+and [tick, timed, calendar and event callbacks](../sdk/python/README.md#four-hosted-triggers).
+Hosted strategies submit governed proposals. The direct order calls below apply to external workers only.
+
 ## 1. Platform philosophy
 
 Kite Algo is a trading platform, not a thin broker wrapper.

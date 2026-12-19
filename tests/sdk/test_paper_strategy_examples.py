@@ -11,6 +11,7 @@ from backend.options.strategy.ready_made import ReadyMadeRequest, build_ready_ma
 from backend.strategies import cadence as calendar
 from backend.strategies.session_decisions import Begin, Commit
 from examples.hosted_platform.autonomy import h1_paper_spread, monthly_etf
+from kite_algo_worker import hosted as sdk
 from kite_algo_worker.cadence import IST, Cadence
 from kite_algo_worker.client import AlgoWorkerConfig, KiteAlgoWorkerClient
 from kite_algo_worker.hosted import ChildContext
@@ -53,10 +54,44 @@ def hosted(tmp_path, monkeypatch):
     return create
 
 
-@pytest.mark.parametrize(("enter_above", "prior_runs", "enters"), [
-    (99, [], True), (101, [], False), (99, [{"status": "exited"}], False),
+@pytest.fixture
+def receipt(monkeypatch):
+    """Owner approval followed by a receipt, or a pending request past the deadline."""
+    def simulate(status):
+        elapsed = 0
+
+        def advance(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        monkeypatch.setattr(sdk, "sleep", advance)
+        monkeypatch.setattr(sdk, "monotonic", lambda: elapsed)
+
+        def read():
+            pending = not elapsed or status == "timeout"
+            return {"request_id": "request-pilot", "terminal": not pending,
+                    "status": "awaiting_approval" if pending else status,
+                    "outcome_state": "submitted" if not pending and status == "executed" else None}
+
+        return read
+
+    return simulate
+
+
+def check_result(main, ctx, status):
+    if status == "timeout":
+        with pytest.raises(TimeoutError, match="request-pilot is still awaiting_approval"):
+            main(ctx)
+    else:
+        assert main(ctx) == {"executed": 0, "refused": 1}.get(status)
+
+
+@pytest.mark.parametrize(("enter_above", "prior_runs", "status"), [
+    (99, [], "executed"), (99, [], "refused"), (99, [], "timeout"),
+    (101, [], None), (99, [{"status": "exited"}], None),
 ])
-def test_spread_requests_one_frozen_protected_basket(hosted, monkeypatch, enter_above, prior_runs, enters):
+def test_spread_requests_one_frozen_protected_basket(hosted, monkeypatch, enter_above, prior_runs, status, receipt):
+    read = receipt(status)
     chain = ReadyMadeChain()
     moment = chain.now.astimezone(IST).replace(hour=10)
 
@@ -66,15 +101,20 @@ def test_spread_requests_one_frozen_protected_basket(hosted, monkeypatch, enter_
             return moment.astimezone(tz)
 
     monkeypatch.setattr(h1_paper_spread, "datetime", Clock)
+    monkeypatch.setattr(sdk, "datetime", Clock)
     requests = []
 
     def respond(method, path, data, headers):
         if (method, path) == ("GET", "/worker/runs/run-pilot/positions"):
             return {**PAPER_BOOK, "option_runs": prior_runs}
+        if path == "/worker/runs/run-pilot/progress":
+            return {"recorded": True}
         if (method, path) == ("POST", "/worker/options/strategies/preview"):
+            assert data["expiry"] == chain.expiry
             return build_ready_made(OptionsMarketService(chain), ReadyMadeRequest.model_validate(data), now=chain.now)
         if (method, path) == ("POST", "/worker/proposals"):
             assert data["strategy_id"] == "pilot" and data["account_scope"] == ACCOUNT
+            assert data["evaluation_id"] == "run:run-pilot"
             assert data["evaluation_kind"] == "run_now" and data["target_kind"] == "option_structure"
             payload = data["payload"]
             assert payload["structure_id"] == "bull_call_spread" and payload["structure_units"] == 2
@@ -89,20 +129,22 @@ def test_spread_requests_one_frozen_protected_basket(hosted, monkeypatch, enter_
             return {"status": "validated", "plan": {"plan_id": "frozen"}}
         if (method, path) == ("GET", "/worker/executions/request-pilot"):
             assert len(requests) == 1
-            return {"request_id": "request-pilot", "status": "executed", "terminal": True}
+            return read()
         assert (method, path) == ("POST", "/worker/executions")
         assert data["plan_id"] == "frozen" and data["strategy_run_id"] == "run-pilot"
         assert headers == {"X-Worker-Session-Nonce": "fixture-nonce"}
         requests.append(data)
-        return {"request_id": "request-pilot", "status": "queued"}
+        return {"request_id": "request-pilot", "status": "awaiting_approval"}
 
     ctx = hosted({"enter_above": enter_above, "lots": 2, "expiry": chain.expiry}, respond)
-    h1_paper_spread.main(ctx)
-    assert len(requests) == int(enters)
+    check_result(h1_paper_spread.main, ctx, status)
+    assert len(requests) == int(status is not None)
 
 
-@pytest.mark.parametrize("evidence", ["fresh", "stale", "already_completed", "not_due"])
-def test_etf_uses_fresh_owned_units_and_one_period_claim(hosted, monkeypatch, evidence):
+@pytest.mark.parametrize("evidence", ["executed", "refused", "timeout", "stale", "already_completed", "not_due"])
+def test_etf_uses_fresh_owned_units_and_one_period_claim(hosted, monkeypatch, evidence, receipt):
+    status = evidence if evidence in ("executed", "refused", "timeout") else None
+    read = receipt(status)
     opened = datetime(2026, 12, 2 if evidence == "not_due" else 1, 9, 15, tzinfo=IST)
     now = opened + timedelta(minutes=7)
     clock_driver = Cadence.run_clock
@@ -133,11 +175,11 @@ def test_etf_uses_fresh_owned_units_and_one_period_claim(hosted, monkeypatch, ev
             return {"missing": [], "quotes": [quote]}
         if (method, path) == ("GET", "/worker/executions/request-pilot"):
             assert len(executions) == 1
-            return {"request_id": "request-pilot", "status": "executed", "terminal": True}
+            return read()
         assert headers == {"X-Worker-Session-Nonce": "fixture-nonce"}
         if path == "/worker/decisions/checkpoint":
             return {"watermark": {"slot": 0} if evidence == "already_completed" else {}}
-        assert evidence == "fresh"
+        assert status
         if path == "/worker/decisions/begin":
             Begin.model_validate(data)
             assert data["trigger_key"] == "monthly:2026-12" and data["watermark"]["catch_up"]
@@ -159,13 +201,59 @@ def test_etf_uses_fresh_owned_units_and_one_period_claim(hosted, monkeypatch, ev
         assert (method, path) == ("POST", "/worker/executions")
         assert data["plan_id"] == "etf-plan" and data["idempotency_key"].startswith("session-decision:")
         executions.append(data)
-        return {"request_id": "request-pilot", "status": "queued"}
+        return {"request_id": "request-pilot", "status": "awaiting_approval"}
 
-    monthly_etf.main(hosted({"units_per_month": 2}, respond, binding=binding))
-    assert len(executions) == int(evidence == "fresh")
+    check_result(monthly_etf.main, hosted({"units_per_month": 2}, respond, binding=binding), status)
+    assert len(executions) == int(status is not None)
 
 
 @pytest.mark.parametrize("example", [h1_paper_spread, monthly_etf])
 def test_examples_refuse_live_before_requesting_data(example):
     with pytest.raises(ValueError, match="paper"):
         example.main(SimpleNamespace(execution_mode="live"))
+
+
+def test_verified_zero_units_differ_from_unknown_or_pending_work(hosted, capsys):
+    book = dict(PAPER_BOOK)
+    symbol = monthly_etf.SYMBOL
+
+    def respond(method, path, data, headers):
+        if path.endswith("/positions"):
+            return book
+        assert path == "/worker/market/quotes" and book == PAPER_BOOK
+        return {"missing": [], "quotes": [{"symbol": symbol, "instrument_type": "EQ",
+                "exchange": "NSE", "tradingsymbol": "NIFTYBEES", "instrument_token": 99}]}
+
+    ctx = hosted({}, respond)
+    assert ctx.owned_cnc_quote(symbol)["owned_units"] == 0
+    book["coverage"] = "unknown"
+    assert ctx.owned_cnc_quote(symbol) is None
+    assert "ownership unknown" in capsys.readouterr().out
+    book.update(coverage="known", pending=[{"status": "dispatching"}])
+    assert ctx.owned_cnc_quote(symbol) is None
+    assert "pending work" in capsys.readouterr().out
+
+
+def test_entry_deadline_respects_short_session_and_excludes_cutoff(hosted, monkeypatch):
+    moment = datetime(2026, 12, 1, 11, 54, tzinfo=IST)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return moment.astimezone(tz)
+
+    monkeypatch.setattr(sdk, "datetime", Clock)
+    monkeypatch.setattr(calendar.market_session, "verified_session_window", lambda *_: (time(9, 15), time(12)))
+    ctx = hosted({}, pytest.fail)
+    assert ctx.entry_deadline("NFO", exit_by="15:10", close_buffer_seconds=300) == moment.replace(minute=55)
+    moment += timedelta(minutes=1)
+    assert ctx.entry_deadline("NFO", exit_by="15:10", close_buffer_seconds=300) is None
+
+
+def test_report_shows_pending_then_submitted_without_claiming_fills(hosted, receipt, capsys):
+    read = receipt("executed")
+    ctx = hosted({}, lambda method, path, *_: {"recorded": True} if path.endswith("/progress") else read())
+    assert ctx.report_execution({"request_id": "request-pilot", "status": "awaiting_approval"}) == 0
+    output = capsys.readouterr().out
+    assert "request-pilot: awaiting_approval" in output
+    assert "executed (submitted)" in output and "Check the strategy book or option run for fills" in output

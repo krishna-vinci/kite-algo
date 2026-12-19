@@ -22,9 +22,9 @@ from math import isfinite
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from time import monotonic, sleep
-from typing import Any, Dict, Iterable, Mapping, Optional, Union
+from typing import Any, Dict, Iterable, Mapping, Optional, TypedDict, Union
 
-__all__ = ["ChildContext", "build_context", "load_strategy_main", "run_child"]
+__all__ = ["ChildContext", "cnc_target", "build_context", "load_strategy_main", "run_child"]
 
 _IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -61,6 +61,24 @@ ENV_ACCOUNT_SCOPE = "KITE_ALGO_ACCOUNT_SCOPE"
 ENV_MODE = "KITE_ALGO_MODE"
 ENV_PARAMS = "KITE_ALGO_PARAMS"
 ENV_SCRATCH = "KITE_ALGO_SCRATCH"
+
+
+class OwnedQuote(TypedDict):
+    exchange: str
+    tradingsymbol: str
+    instrument_token: int
+    last_price: float
+    received_at: str
+    owned_units: int
+
+
+def cnc_target(quote: Mapping[str, Any], quantity: int) -> Dict[str, Any]:
+    """Build an absolute delivery target from a frozen quote. Sends nothing."""
+    return {"target_kind": "single_instrument", "payload": {
+        "instrument_token": quote["instrument_token"], "exchange": quote["exchange"],
+        "tradingsymbol": quote["tradingsymbol"], "product": "CNC",
+        "target_quantity": quantity, "reference_price": quote["last_price"],
+    }}
 
 
 @dataclass
@@ -113,6 +131,36 @@ class ChildContext:
         )
         return self._session_cache
 
+    def positive_int(self, name: str, *, default: Optional[int] = None) -> int:
+        value = self.params[name] if default is None else self.params.get(name, default)
+        if type(value) is not int or value < 1:
+            raise ValueError(f"{name} must be a positive whole number")
+        return value
+
+    def positive_number(self, name: str) -> float:
+        value = self.params[name]
+        if type(value) not in (int, float) or not isfinite(value) or value <= 0:
+            raise ValueError(f"{name} must be a positive finite number")
+        return value
+
+    def entry_deadline(self, exchange: str, *, exit_by: str, close_buffer_seconds: int) -> Optional[datetime]:
+        """Return today's earlier verified cutoff or chosen IST exit, only during entry hours."""
+        from .cadence import Trigger, instant
+
+        now = datetime.now(_IST)
+        chosen = datetime.strptime(exit_by, "%H:%M").time()
+        trigger = Trigger(1, "daily", exchange, close_buffer_seconds=close_buffer_seconds)
+        window = self.cadence(trigger, day=now.date().isoformat()).preview
+        if window["status"] != "ready":
+            print("No entry: verified trading window unavailable.")
+            return None
+        cutoff = instant(window["cutoff"]).astimezone(_IST)
+        deadline = min(cutoff, datetime.combine(now.date(), chosen, _IST)).replace(second=0, microsecond=0)
+        if not instant(window["first_at"]) <= now < deadline:
+            print("No entry: outside the entry window.")
+            return None
+        return deadline
+
     def cadence(self, trigger=None, *, day: Optional[str] = None, lookbacks=()):
         """Bind a trigger from setup parameters or strategy code to a verified session."""
         from .cadence import Cadence
@@ -137,6 +185,48 @@ class ChildContext:
     def owned_work(self) -> Dict[str, Any]:
         """The strategy's own positions plus its pending execution work."""
         return self.run.owned_work()
+
+    def ready_book(self, *, require_fresh: bool = False) -> Optional[Dict[str, Any]]:
+        """Return known work with no pending requests. Fresh also excludes prior option runs."""
+        work = self.owned_work()
+        if work["coverage"] != "known":
+            print("No entry: strategy ownership unknown.")
+        elif work["pending"]:
+            print("No entry: strategy has pending work.")
+        elif require_fresh and (work["option_runs"] or any(
+            row["net_quantity"] or row.get("unresolved_reason") for row in work["positions"]
+        )):
+            print("No entry: use a fresh setup with a verified flat book.")
+        else:
+            return work
+        return None
+
+    def owned_cnc_quote(self, symbol: str) -> Optional[OwnedQuote]:
+        """Read a single EQ quote with verified owned units. Cadence checks freshness."""
+        work = self.ready_book()
+        if work is None:
+            return None
+        batch = self.quotes([symbol])
+        if batch["missing"] or len(batch["quotes"]) != 1:
+            print(f"No entry: quote unavailable for {symbol}.")
+            return None
+        quote, = batch["quotes"]
+        if (quote["symbol"] != symbol or quote["instrument_type"] != "EQ"
+                or f"{quote['exchange']}:{quote['tradingsymbol']}" != symbol):
+            print(f"No entry: quote did not resolve to {symbol}.")
+            return None
+        units = 0
+        for row in work["positions"]:
+            if (row["exchange"], row["tradingsymbol"], row["product"]) != (
+                quote["exchange"], quote["tradingsymbol"], "CNC"
+            ):
+                continue
+            if (row["instrument_token"] != quote["instrument_token"] or row.get("unresolved_reason")
+                    or type(row["net_quantity"]) is not int or row["net_quantity"] < 0):
+                print(f"No entry: unverified CNC quantity for {symbol}.")
+                return None
+            units += row["net_quantity"]
+        return {**quote, "owned_units": units}
 
     # -- the hosted surface ------------------------------------------------
     #
@@ -247,6 +337,22 @@ class ChildContext:
                 raise RuntimeError(f"Hosted progress was not recorded while waiting for {request_id}")
             sleep(max(0, min(2, deadline - monotonic())))
         raise TimeoutError(f"Execution request {request_id} is still {status} after {timeout:g}s")
+
+    def report_execution(self, request: Mapping[str, Any], *, exit_at: Optional[datetime] = None) -> int:
+        """Wait for dispatch and return a child exit code. A timeout still raises TimeoutError."""
+        request_id = request["request_id"]
+        timeout = 90
+        if exit_at is not None:
+            timeout = min(timeout, (exit_at - datetime.now(_IST)).total_seconds())
+            if timeout <= 0:
+                print(f"Time exit reached. Check request {request_id} and reject any late approval.")
+                return 1
+        print(f"Request {request_id}: {request.get('status', 'pending')}. Waiting up to {timeout:g}s.", flush=True)
+        receipt = self.wait_for_execution(request_id, timeout=timeout)
+        detail = receipt.get("refusal_code") or receipt.get("outcome_state")
+        print(f"Request {request_id}: {receipt['status']}" + (f" ({detail})" if detail else "")
+              + ". Check the strategy book or option run for fills.")
+        return 0 if receipt["status"] == "executed" else 1
 
     def quotes(self, instruments: Iterable[Union[str, int]], mode: str = "quote") -> Dict[str, Any]:
         """Live quotes for ``EXCHANGE:SYMBOL`` strings or instrument tokens."""

@@ -36,6 +36,89 @@ Local replay does not cover the options preview or the ETF's custom clock reader
 Raw order, bracket, GTT and exit calls on the client are restricted to external
 worker runs. The hosted API refuses them with `HOSTED_RAW_MUTATION_FORBIDDEN`.
 
+### Four hosted triggers
+
+Use a bound paper market session with data and trade capabilities. Pick one
+`main` below and include this shared callback and imports in the same file.
+The callback records a count in session state without proposing trades.
+
+```python
+from kite_algo_worker.cadence import Lookback, Trigger
+
+symbol = "NSE:NIFTYBEES"
+
+def observe(inputs):
+    count = inputs["state"].get("count", 0) + 1
+    return {"next_state": {"count": count}, "proposal": None}
+```
+
+**Tick.** Observe ordered live ticks until the session cutoff. A feed gap
+without a reconstruction callback stops this example.
+
+```python
+def main(ctx):
+    ticks = ctx.cadence(Trigger(1, "received_tick", "NSE", instruments=(symbol,)))
+    for decision in ticks.stream(observe):
+        print(decision["status"])
+```
+
+**Timed.** Check a fresh quote every five minutes. The lookback loads
+completed bars and waits for a ready 20-bar moving average. A signal can
+read the indicator from `inputs["snapshot"]["series"][0]["indicator"]`.
+
+```python
+def main(ctx):
+    average = Lookback(symbol, "5minute", 20, indicator={"name": "sma", "period": 20})
+    timer = Trigger(1, "minutes", "NSE", every=5, source="latest_quote", instruments=(symbol,))
+    for decision in ctx.cadence(timer, lookbacks=[average]).run_clock(observe):
+        print(decision["status"])
+```
+
+**Calendar.** Count the first eligible session of each month. See the
+monthly ETF above for a quote-based target and an explicit catch-up window.
+
+```python
+def main(ctx):
+    monthly = Trigger(1, "monthly", "NSE", holiday="next", open_offset_seconds=300)
+    for decision in ctx.cadence(monthly).run_clock(observe):
+        print(decision["status"])
+```
+
+**Event.** Dispatch one fresh price event supplied in `ctx.params["event"]`.
+The producer supplies `kind` (`price`), a stable `producer` and `event_id`,
+and a timezone-aware `occurred_at`. This example needs an existing event
+source. It does not subscribe to a feed.
+
+```python
+def main(ctx):
+    events = ctx.cadence(Trigger(1, "event", "NSE", event_kind="price"))
+    print(events.dispatch(observe, data=ctx.params["event"])["status"])
+```
+
+Cadence derives trigger keys and filters duplicates. Keep callbacks pure
+so a retry can use the frozen snapshot and state. See the recovery steps
+below for an interrupted decision.
+
+### Entry and request checks
+
+- `ctx.positive_int("lots", default=1)` and `ctx.positive_number("enter_above")`
+  validate setup values. Both reject booleans.
+- `ctx.entry_deadline("NFO", exit_by="15:10", close_buffer_seconds=300)`
+  returns the earlier verified cutoff or chosen IST time during the entry
+  window. Otherwise it prints the reason and returns `None`.
+- `ctx.ready_book()` returns the book only for known ownership without
+  pending work. Pass `require_fresh=True` to exclude positions with open
+  quantities, unresolved rows and any option run, including a prior exit.
+- `ctx.owned_cnc_quote(symbol)` returns an EQ quote with verified long
+  units, including zero on a known flat book. A failed check returns
+  `None`. Use a latest-quote cadence for freshness. `cnc_target(quote, quantity)`
+  builds an absolute proposal from the frozen input.
+- `ctx.report_execution(request, exit_at=deadline)` prints request status,
+  waits up to 90 seconds or the optional earlier deadline and returns a
+  child exit code. Zero means dispatched. Verify fills in the book.
+  A polling timeout raises `TimeoutError`. Inspect that same request with
+  `ctx.run.execution_request(request_id)` before considering another action.
+
 ### Durable session decisions
 
 For a hosted market session with the trade capability, choose one proposal
