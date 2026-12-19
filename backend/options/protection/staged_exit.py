@@ -67,6 +67,7 @@ from backend.execution.reduction.positions import PositionsUnavailable
 from backend.execution.reduction.sizing import size_reduction, unreserved_quantity
 from backend.options.execution.durable_store import OWNER_EXIT_ACTION, owner_exit_stage_refusal
 from backend.strategies.manual_intervention import closed_legs
+from backend.strategies.market_session import IST
 
 #: Stage states. ``sending`` is the durable pre-send claim; the others are the
 #: outcomes it resolves to. An unresolved ``sending`` stage NEVER re-sends.
@@ -1370,10 +1371,27 @@ class StagedStructureExit:
             detail["reason"] = "shared_hedge_review_required"
         sendable, caps = [], []
         remaining = dict(broker_net)
-        # A manual round trip can restore the original net while the new lot
-        # belongs to someone else. Fence just the affected coordinates.
+        # A manual close and reopen can replace the lot at any size.
+        # Fence just the affected coordinates.
         incident = (run.metadata.get("manual_intervention") or {}).get("incident") or {}
         reopened = {key for key in closed_legs(incident) if broker_net.get(key)}
+        # A proven no-send releases the attempt, not ownership of a possible
+        # replacement lot. Replanning must not adopt the changed counters.
+        today = self._clock().astimezone(IST).date().isoformat()
+        for stage in self.stage_records(run):
+            refused = {item.get("client_order_ref") for item in stage.get("leg_outcomes") or []
+                       if item.get("state") == "not_sent"}
+            for leg in stage.get("legs") or []:
+                if leg.get("client_order_ref") not in refused or leg.get("broker_day") != today:
+                    continue
+                key = self._coordinate(leg)
+                row = positions.get(key)
+                if (row and row.quantity
+                        and unclosed.get(leg["leg_id"]) == leg["own_net_quantity"]
+                        and (run.metadata.get("structure_generation") or 1) == leg["structure_generation"]
+                        and row.day_buy_quantity > leg["broker_day_buy_quantity"]
+                        and row.day_sell_quantity > leg["broker_day_sell_quantity"]):
+                    reopened.add(key)
         if reopened:
             detail["reason"] = "option_ownership_unverified"
             for key in reopened:
@@ -1453,7 +1471,10 @@ class StagedStructureExit:
         incident = (run.metadata.get("manual_intervention") or {}).get("incident") or {}
         if key in closed_legs(incident):
             raise OrderNotSent(409, "OPTION_EXIT_OWNERSHIP_UNVERIFIED")
-        if key not in positions or positions[key].quantity != leg.get("broker_net_quantity"):
+        position = positions.get(key)
+        if (not position or position.quantity != leg.get("broker_net_quantity")
+                or position.day_buy_quantity != leg.get("broker_day_buy_quantity")
+                or position.day_sell_quantity != leg.get("broker_day_sell_quantity")):
             raise OrderNotSent(409, "EXIT_POSITION_CHANGED")
         known = self.known_run_legs(run)
         target = next((item for item in known if item["leg_id"] == leg["leg_id"]), None)
@@ -1461,7 +1482,7 @@ class StagedStructureExit:
         own = self.own_open_by_leg(run).get(leg["leg_id"], 0)
         if (not target or self._coordinate(target, run.product) != key
                 or target.get("instrument_token") != leg["instrument_token"]
-                or (-own if buy else own) < leg["quantity"]):
+                or own != leg.get("own_net_quantity") or (-own if buy else own) < leg["quantity"]):
             raise OrderNotSent(409, "OPTION_EXIT_QUANTITY_CHANGED")
 
         # Ignore only our still-sending attempt. Previous fills must have
@@ -1491,6 +1512,9 @@ class StagedStructureExit:
                 if any(open_claims(db, account_id=account_id, exchange=ex, tradingsymbol=sym, product=product)
                        for ex, sym, product in shorts):
                     raise OrderNotSent(409, "OPTION_EXIT_SHORT_NOT_CLOSED")
+
+        if (run.metadata.get("structure_generation") or 1) != leg.get("structure_generation"):
+            raise OrderNotSent(409, "OPTION_EXIT_OWNER_CHANGED")
 
     def _broker_and_ledger_flat(self, run, positions):
         legs = self.known_run_legs(run)
@@ -1912,10 +1936,20 @@ class StagedStructureExit:
             },
         )
         if self._load_broker_positions is not None:
-            # An external fill can leave enough inventory for this leg while
-            # changing who owns it. Bind the original net into the claim digest.
+            # A manual close and reopen can restore the same net while the leg
+            # waits for a writer slot. Bind both turnover counters into the claim.
+            own = self.own_open_by_leg(run)
+            broker_day = self._clock().astimezone(IST).date().isoformat()
             for leg in legs:
-                leg["broker_net_quantity"] = positions[self._coordinate(leg)].quantity
+                position = positions[self._coordinate(leg)]
+                leg.update(
+                    broker_net_quantity=position.quantity,
+                    broker_day=broker_day,
+                    broker_day_buy_quantity=position.day_buy_quantity,
+                    broker_day_sell_quantity=position.day_sell_quantity,
+                    own_net_quantity=own.get(leg["leg_id"], 0),
+                    structure_generation=run.metadata.get("structure_generation") or 1,
+                )
         if previous is not None:
             previous_state = str(previous.get("state") or "")
             if previous_state == STAGE_UNKNOWN:

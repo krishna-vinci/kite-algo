@@ -87,7 +87,9 @@ def live_exit():
     staged.order_fills = Mock(return_value={})
     staged.order_terminal_status = Mock(return_value={})
 
-    async def submit(action_id=None, *, snapshot=None):
+    async def submit(action_id=None, *, snapshot=None, now=None):
+        if now is not None:
+            staged._clock = lambda: now
         if snapshot is not None:
             load_positions.return_value = snapshot
         return await staged.submit(
@@ -133,6 +135,13 @@ def live_exit():
     ("manual", 0, "EXIT_POSITION_CHANGED"),
     ("manual", 1, "EXIT_POSITION_CHANGED"),
     ("net_shrank", 1, "EXIT_POSITION_CHANGED"),
+    ("manual_partial", 1, "EXIT_POSITION_CHANGED"),
+    ("round_trip", 1, "EXIT_POSITION_CHANGED"),
+    ("generation", 1, "OPTION_EXIT_OWNER_CHANGED"),
+    ("entry_fill", 1, "OPTION_EXIT_QUANTITY_CHANGED"),
+    ("entry_working", 1, "BROKER_ORDER_WORKING"),
+    ("other_product", None, None),
+    ("extra_claim", 1, "EXIT_CLAIM_CHANGED"),
     ("peer", 1, "OPTION_EXIT_OWNERSHIP_UNVERIFIED"),
     ("filled", 1, "OPTION_EXIT_QUANTITY_CHANGED"),
     ("short", 1, "OPTION_EXIT_SHORT_NOT_CLOSED"),
@@ -175,7 +184,7 @@ async def test_queued_protection_rechecks_each_leg(live_exit, monkeypatch, chang
         )
     kite = Mock()
     kite.positions.return_value = {"net": net}
-    kite.orders.return_value = []
+    kite.orders.return_value = [dict(net[1], product="MIS", status="OPEN")] if change == "other_product" else []
     monkeypatch.setattr(worker_shared, "_load_live_kite_for_account", lambda account: kite)
     monkeypatch.setattr(protection_runtime, "cancel_backup_stops", lambda *args, **kwargs: True)
     monkeypatch.setattr(protection_runtime, "autoslice_order", lambda *args: False)
@@ -199,6 +208,18 @@ async def test_queued_protection_rechecks_each_leg(live_exit, monkeypatch, chang
                 if change in ("manual", "net_shrank"):
                     position = next(item for item in net if item["tradingsymbol"] == order.tradingsymbol)
                     position.update(quantity=0 if change == "manual" else 65, day_sell_quantity=65)
+                elif change == "manual_partial":
+                    net[i].update(quantity=60, day_sell_quantity=5)
+                elif change == "round_trip":
+                    net[i].update(day_buy_quantity=130, day_sell_quantity=65)
+                elif change == "generation":
+                    run.metadata["structure_generation"] = 2
+                elif change == "entry_fill":
+                    run.trades.append(dict(leg_id="other", transaction_type="BUY", quantity=5))
+                elif change == "entry_working":
+                    kite.orders.return_value = [dict(net[i], status="OPEN", transaction_type="BUY")]
+                elif change == "extra_claim":
+                    pending.append(dict(state="unknown", client_order_ref="other"))
                 elif change == "peer":
                     peers.add(("NFO", order.tradingsymbol, "NRML"))
                 elif change == "short":
@@ -235,7 +256,8 @@ async def test_queued_protection_rechecks_each_leg(live_exit, monkeypatch, chang
     )
     assert blocked == ([] if index is None else [(index, reason)])
     assert sent == ([0, 1] if index is None else [1 - index])
-    assert kite.positions.call_count == 3  # initial sizing plus one check for each queued leg
+    # Working orders and pending claims are checked before the fresh position read.
+    assert kite.positions.call_count == (2 if change in {"entry_working", "extra_claim"} else 3)
 
 
 @pytest.mark.asyncio
@@ -289,6 +311,51 @@ async def test_manual_close_never_retargets_replacement_hedge(live_exit, short_o
         assert (leg["leg_id"], leg["transaction_type"], leg["quantity"]) == ("short", "BUY", 65)
     else:
         place.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("case", "net", "buys", "sells"), [
+    ("replacement", 65, 130, 65),
+    ("replacement", 130, 195, 65),
+    ("replacement", 60, 125, 65),
+    ("next_day", 65, 130, 65),
+    ("partial", 60, 65, 5),
+])
+async def test_deferred_leg_rechecks_turnover_on_replan(live_exit, case, net, buys, sells):
+    from backend.strategies.market_session import IST
+
+    submit, _, place, store, _, claim_rows = live_exit
+    run = store.get_run.return_value
+    symbol = run.legs[0]["tradingsymbol"]
+    key = ("NFO", symbol, "NRML")
+    before = BrokerPosition("NFO", symbol, 1234, "NRML", 65, 65, 0)
+
+    async def refused(*, legs, **kwargs):
+        ref = legs[0]["client_order_ref"]
+        claim_rows.all.return_value = [dict(client_order_ref=ref, status="failed",
+                                             error_json={"not_sent": True}, claim_state="not_sent")]
+        return {"legs": [{"index": 0, "not_sent": True}]}
+
+    place.side_effect = refused
+    now = datetime(2026, 12, 17, 11, tzinfo=IST)
+    assert (await submit(snapshot={key: before}, now=now))["reason"] == "stage_not_sent"
+    original, = run.orders
+    original_leg, = original["legs"]
+    if case == "next_day":
+        now += timedelta(days=1)
+    place.reset_mock()
+    place.side_effect = None
+    after = BrokerPosition("NFO", symbol, 1234, "NRML", net, buys, sells)
+    result = await submit(snapshot={key: after}, now=now)
+    if case == "replacement":
+        assert not result["submitted"] and result["reason"] == "option_ownership_unverified"
+        place.assert_not_called()
+        assert run.orders[0] == original and run.orders[-1]["state"] == "observed"
+        store.claim_stage.assert_called_once()
+    else:
+        leg, = place.await_args.kwargs["legs"]
+        assert leg["quantity"] == after.quantity
+        assert leg["client_order_ref"] != original_leg["client_order_ref"]
 
 
 @pytest.mark.asyncio
