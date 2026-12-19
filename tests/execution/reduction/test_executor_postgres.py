@@ -2882,10 +2882,12 @@ def test_position_conversion_migration_round_trip(factory, monkeypatch):
     try:
         with factory() as db:
             assert db.scalar(text("SELECT to_regclass('public.strategy_position_conversions')")) is None
-    finally:
         command.upgrade(config, "20261209_000066")
-    with factory() as db:
-        assert db.scalar(text("SELECT to_regclass('public.strategy_position_conversions')")) == "strategy_position_conversions"
+        with factory() as db:
+            assert db.scalar(text("SELECT to_regclass('public.strategy_position_conversions')")) == "strategy_position_conversions"
+    finally:
+        # Later tests share this database and use the current strategy model.
+        command.upgrade(config, "head")
 
 
 @pytest.mark.asyncio
