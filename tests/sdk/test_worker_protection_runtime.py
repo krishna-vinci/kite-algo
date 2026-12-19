@@ -1267,6 +1267,40 @@ class WorkerProtectionRuntimeTests(unittest.IsolatedAsyncioTestCase):
         structure_exit.assert_awaited_once()
         generic_exit.assert_not_awaited()
 
+    async def test_closed_worker_owner_guards_survive_invalid_greeks(self):
+        clock = _Clock(datetime(2026, 4, 27, 9, 31, tzinfo=timezone.utc))
+        for packet, guard in [
+            ({"token": 999}, "index-stop"),
+            ({"gamma": "unreadable"}, "time_exit"),
+            ({"theta": float("nan")}, "time_exit"),
+        ]:
+            with self.subTest(packet=packet):
+                runtime, repo, store, stage, generic, _ = await self._evaluate_option_metrics(
+                    index_tick={"last_price": 21900.0, "received_at": clock.now.isoformat()}
+                    if guard == "index-stop" else None,
+                    clock=clock,
+                )
+                store.run.legs[0]["expiry_key"] = "2026-05-26"
+                repo.owner_policy["rules"][:0] = [
+                    {"key": "theta", "metric": "net_theta", "operator": "gte", "threshold": 100},
+                    {"key": "gamma", "metric": "net_gamma", "operator": "lte", "threshold": -0.05},
+                ]
+                repo.owner_policy["rules"].append(
+                    {"key": "time_exit", "metric": "nse_minutes", "operator": "gte", "threshold": 900}
+                )
+                runtime.option_greeks_loader = AsyncMock(return_value={"contracts": [{"ce": {
+                    "tsym": "NIFTY22500CE", "token": 101, "delta": 0.4, "gamma": 0.001,
+                    "theta": -2.0, "vega": 8.0, "updated_at": clock.now.isoformat(), **packet,
+                }}]})
+                with patch("backend.api.services.protection_runtime.verified_session_window", return_value=object()):
+                    await runtime.evaluate_once()
+
+                self.assertIn("net_gamma", store.run.metadata["protection_metric_errors"])
+                self.assertNotIn("net_theta", store.run.metadata["protection_metrics"])
+                self.assertEqual(repo.saved[-1][1]["backend_protection_state"]["triggered_rule"], f"option:{guard}")
+                stage.assert_awaited_once()
+                generic.assert_not_awaited()
+
     async def test_an_exit_in_progress_continues_after_the_metric_clears(self):
         clock = _Clock(datetime(2026, 4, 25, 12, 1, tzinfo=timezone.utc))
         index_tick = {

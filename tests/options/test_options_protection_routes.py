@@ -150,6 +150,27 @@ def test_state_and_replay_triggered_return_rule_and_exit_orders_with_run_product
     assert {order["product"] for order in events[1]["recommended_exit_orders"]} == {"NRML"}
 
 
+def test_greek_rules_use_default_precedence_and_only_replay_present_values():
+    client, _ = _client()
+    run_id = _create_run(client)
+    url = f"{OPTIONS}/runs/{run_id}/protection"
+    policy = {"rules": [
+        {"metric": "net_theta", "operator": "gte", "threshold": 45.0},
+        {"metric": "net_gamma", "operator": "lte", "threshold": -0.0075},
+    ]}
+    assert client.put(url, json=policy).status_code == 200
+    for override in ({}, {"protection": policy}):
+        response = client.post(f"{url}/replay", json={
+            **override,
+            "metric_snapshots": [{"net_theta": 45.0}, {}, {"net_gamma": -0.0075}],
+        })
+        assert response.status_code == 200
+        theta, missing, gamma = response.json()["events"]
+        assert theta["matched_rule"]["metric"] == "net_theta"
+        assert not missing["triggered"]
+        assert gamma["matched_rule"]["metric"] == "net_gamma"
+
+
 def test_protection_exit_recommendations_only_use_open_completed_legs():
     client, store = _client()
     strategy_run_id = _create_run(

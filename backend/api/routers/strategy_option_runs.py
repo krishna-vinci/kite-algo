@@ -823,6 +823,7 @@ def _greeks(
     row: Mapping[str, Any],
     legs: List[OptionRunLegResponse],
     request: Request,
+    run: Any,
 ) -> OptionRunGreeksResponse:
     """Run-level net delta/gamma/theta/vega, or the named reason they are not.
 
@@ -846,6 +847,15 @@ def _greeks(
     if not open_legs:
         return OptionRunGreeksResponse(available=False, reason=NO_OPEN_LEGS)
 
+    from backend.options.protection.live_metrics import open_option_positions
+
+    positions = open_option_positions(run, require_confirmed=True) if run else []
+    owned = {p["leg_id"]: (p["symbol"], -p["exposure_sign"] * p["quantity"]) for p in positions}
+    if not owned or owned != {
+        leg.leg_id: (leg.tradingsymbol, leg.own_open_quantity) for leg in legs if leg.state == LEG_OPEN
+    }:
+        return OptionRunGreeksResponse(available=False, reason=OPTION_RUN_UNREADABLE)
+
     underlying = str(row.get("underlying") or "")
     expiry = str(row.get("expiry") or "")
     if not underlying or not expiry:
@@ -868,6 +878,7 @@ def _greeks(
         chain_greeks.get("contracts") or [],
         now=datetime.now(timezone.utc),
         max_age_seconds=GREEKS_MAX_AGE_SECONDS,
+        expected_tokens={p["symbol"].upper(): p["instrument_token"] for p in positions},
     )
     if not result["available"]:
         reason = OPTION_GREEKS_STALE if result["reason"] == "stale" else OPTION_GREEKS_MISSING
@@ -1051,7 +1062,7 @@ async def get_option_run(
         ],
         frozen=_frozen(row, reads.plans(row)),
         refusals=_refusals(session_factory, strategy_id=str(strategy_id)),
-        greeks=_greeks(row, run_out.legs, request),
+        greeks=_greeks(row, run_out.legs, request, durable_run),
         pnl=_pnl(durable_run, session_factory),
         trailing=_trailing(durable_run, reads.owner_row(str(option_run_id))),
     )

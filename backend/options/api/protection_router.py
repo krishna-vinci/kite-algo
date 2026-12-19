@@ -70,7 +70,7 @@ async def update_option_run_protection(
     store: OptionRunStore,
 ):
     run = _get_run_or_404(store, strategy_run_id)
-    normalized = _normalize_or_422(payload.model_dump(mode="json"))
+    normalized = _normalize_or_422(payload.model_dump(mode="json", exclude_unset=True))
     run.protection = normalized
     store.save_run(run)
     return {
@@ -111,7 +111,10 @@ async def replay_option_run_protection(
             },
         )
 
-    protection = payload.protection.model_dump(mode="json") if payload.protection is not None else run.protection
+    protection = (
+        payload.protection.model_dump(mode="json", exclude_unset=True)
+        if payload.protection is not None else run.protection
+    )
     normalized = _normalize_or_422(protection if isinstance(protection, dict) else None)
 
     snapshots = [_snapshot_to_dict(snapshot) for snapshot in payload.metric_snapshots]

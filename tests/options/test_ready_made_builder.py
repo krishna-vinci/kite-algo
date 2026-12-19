@@ -418,3 +418,70 @@ def test_ready_made_worker_reenters_same_expiry_only_for_one_off(style, entries,
     assert len(calls) == entries
     if entries:
         assert calls[0]["strategy_id"] == "setup-A" and calls[0]["strategy_run_id"] == "second"
+
+
+def test_hedged_preview_uses_one_quote_for_depth_and_signed_stress(chain):
+    from kite_algo_worker.options.analysis import assess_preview
+
+    for row in chain.rows:
+        for kind in ("ce", "pe"):
+            leg = row[kind]
+            leg.update(
+                book={"bid": 1, "ask": 2, "bid_qty": 100, "ask_qty": 100},
+                theta=-leg["ltp"], gamma=leg["ltp"] / 100, vega=leg["ltp"],
+            )
+    chain.rows[1]["pe"]["book"]["ask_qty"] = 7  # put wing
+    preview = ready_made.build_ready_made(
+        ready_made.OptionsMarketService(chain),
+        ready_made.ReadyMadeRequest(structure="iron_condor", delta=.4, wing_width=1, lots=2),
+    )
+    result = assess_preview(preview, scenarios=[(5, 2)], require_depth=True)
+    assert result["min_depth_ratio"] == .35
+    assert result["reasons"] == ["insufficient displayed quantity"]
+    assert result["premium_inr"] == 80
+    assert result["theta_inr_per_day"] == 80
+    assert result["vega_inr_per_iv_point"] == -80
+    assert result["gamma"] == pytest.approx(-.8)
+    assert result["delta"] == pytest.approx(0)
+    assert result["worst_scenario_loss_inr"] == pytest.approx(170)
+
+
+def test_paper_comparison_selects_only_with_complete_depth(chain, capsys):
+    from types import SimpleNamespace
+    from examples.hosted_platform.options_compare import main
+
+    def preview_strategy(payload):
+        return ready_made.build_ready_made(
+            ready_made.OptionsMarketService(chain), ready_made.ReadyMadeRequest(**payload),
+        )
+
+    ctx = SimpleNamespace(
+        execution_mode="paper", params={"expiry": chain.expiry, "scenarios": [[1, 1], [-1, 1]]},
+        client=SimpleNamespace(options=SimpleNamespace(preview_strategy=preview_strategy)),
+    )
+    main(ctx)
+    report = capsys.readouterr().out
+    assert "No candidate qualified" in report and "book unavailable" in report
+    for row in chain.rows:
+        for kind in ("ce", "pe"):
+            row[kind]["book"] = {"bid": 1, "ask": 2, "bid_qty": 10, "ask_qty": 10}
+    main(ctx)
+    assert "Lowest estimated scenario loss" in capsys.readouterr().out
+    ctx.execution_mode = "live"
+    with pytest.raises(ValueError, match="paper"):
+        main(ctx)
+
+
+def test_assessment_prices_explicit_put_credit_and_long_straddle(chain):
+    from kite_algo_worker.options.analysis import assess_preview
+
+    market = ready_made.OptionsMarketService(chain)
+    legs = [{**leg, "expiry": chain.expiry, "option_type": "PE", "strike": 200 - leg["strike"]}
+            for leg in _legs()]
+    credit = ready_made.build_ready_made(market, ready_made.ReadyMadeRequest(structure="bear_put_spread", legs=legs))
+    assert credit["bias"] == "bullish" and not credit["risk_policy"]["naked_permitted"]
+    assert assess_preview(credit)["premium_inr"] == 40
+    debit = ready_made.build_ready_made(market, ready_made.ReadyMadeRequest(structure="long_straddle"))
+    row = assess_preview(debit)
+    assert row["premium_inr"] == -160 and row["theta_inr_per_day"] == -20
+    assert row["vega_inr_per_iv_point"] == 40

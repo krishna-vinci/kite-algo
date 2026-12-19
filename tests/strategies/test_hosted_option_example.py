@@ -1164,3 +1164,216 @@ def test_ready_made_still_refuses_other_modes():
     ctx = _live_ctx(script, _Run(statuses=[], owned_work=_flat_work([])))
     ctx.execution_mode = "dry_run"
     assert script.main(ctx) == 1
+
+
+@pytest.fixture
+def scale_session(monkeypatch):
+    """Use real spread previews, replaying the serialized checkpoint before every decision."""
+    import json
+    from types import SimpleNamespace
+
+    from backend.options.market.service import OptionsMarketService
+    from backend.options.protection.runtime import normalize_protection_config
+    from backend.options.strategy.ready_made import ReadyMadeRequest, build_ready_made
+    from examples.hosted_platform import options_scale_out as recipe
+    from kite_algo_worker.cadence import IST, _readonly
+    from kite_algo_worker.hosted import ChildContext
+    from tests.support.ready_made_chain import ReadyMadeChain
+
+    chain = ReadyMadeChain()
+    now = chain.now.astimezone(IST).replace(hour=10, minute=0)
+    book = dict(positions=[], option_runs=[], option_runs_coverage={"coverage": "known"})
+    totals = dict(realized_pnl=0, unrealized_pnl=0, charges=2)
+    pnl = dict(strategy_run_id="paper", execution_mode="paper", legs=[], is_stale=False, totals=totals)
+    saved = {"revision": 0, "state": {}}
+    monkeypatch.setattr(recipe, "checkpoint", lambda ctx: json.loads(json.dumps(saved)))
+
+    def preview(data):
+        return build_ready_made(OptionsMarketService(chain), ReadyMadeRequest.model_validate(data), now=chain.now)
+
+    ctx = SimpleNamespace(session=SimpleNamespace(date=now.date().isoformat()), run_id="paper",
+                          params=dict(enter_above=99, expiry=chain.expiry, max_entries=2, cooldown_seconds=120),
+                          ready_book=lambda: book, client=SimpleNamespace(
+                              options=SimpleNamespace(preview_strategy=preview), get_run_pnl=lambda _: pnl))
+    ctx.positive_number = ChildContext.positive_number.__get__(ctx)
+    ctx.positive_int = ChildContext.positive_int.__get__(ctx)
+
+    def decide(minutes=0):
+        clock = SimpleNamespace(now=lambda tz: (now + timedelta(minutes=minutes)).astimezone(tz))
+        monkeypatch.setattr(recipe, "datetime", clock)
+        observation = recipe._observe(ctx, step=10, exit_at=now + timedelta(hours=5))
+        if observation is None:
+            return None
+        inputs = _readonly({**saved, "snapshot": {"input": observation}})
+        result = recipe._decide(inputs)
+        assert recipe._decide(inputs) == result
+        saved.update(state=json.loads(json.dumps(result["next_state"])), revision=saved["revision"] + 1)
+        if result["proposal"]:
+            payload = result["proposal"]["payload"]
+            if "protection_policy" in payload:
+                normalize_protection_config(payload["protection_policy"])
+            return payload
+
+    def confirm(payload, units, generation):
+        legs = []
+        pnl["legs"] = []
+        for i, leg in enumerate(payload["legs"]):
+            packet = next(row["ce"] for row in chain.rows if row["strike"] == leg["selection"]["strike"])
+            fields = dict(instrument_token=packet["token"], tradingsymbol=packet["tsym"], exchange="NFO", product="NRML")
+            legs.append(dict(fields, leg_id=str(i), transaction_type=leg["side"], lot_size=10, quantity=units * 10,
+                             expiry_key=chain.expiry, metadata={"ratio": 1}, **leg["selection"]))
+            pnl["legs"].append(dict(fields, average_price=packet["ltp"], is_stale=False,
+                                    net_quantity=units * (10 if leg["side"] == "BUY" else -10)))
+        book["option_runs"] = [dict(coverage="known", protective_exit_unresolved=False, worker_run_id="paper",
+                                    option_run_id="owned", status="entered", underlying="NIFTY", product="NRML",
+                                    structure_id="bull_call_spread", expiry=chain.expiry, structure_generation=generation,
+                                    pending_legs=[], failed_legs=[], completed_legs=["0", "1"], legs=legs)]
+
+    return SimpleNamespace(decide=decide, confirm=confirm, ctx=ctx, book=book, pnl=pnl, totals=totals, saved=saved)
+
+
+def test_scale_out_waits_for_both_legs_at_every_stage_and_a_new_crossing(scale_session):
+    s = scale_session
+    proposal = s.decide()
+    assert proposal["structure_units"] == 3
+    for generation, units in enumerate((3, 2, 1), 1):
+        s.confirm(proposal, units, generation)
+        s.totals.update(realized_pnl=(generation - 1) * 10, unrealized_pnl=-100)
+        s.pnl["legs"][0]["average_price"] -= 1
+        short = s.pnl["legs"][1]
+        short["net_quantity"] += 5
+        assert s.decide() is None
+        short["net_quantity"] -= 5
+        proposal = s.decide()
+        assert s.saved["state"]["remaining"] == units and s.saved["state"]["completed"] == 3 - units
+        assert s.saved["state"]["best"] == 30
+        if units > 1:
+            assert (proposal["based_on_generation"], proposal["structure_units"]) == (generation, units - 1)
+            assert "remaining_at_entry" in {rule["key"] for rule in proposal["protection_policy"]["rules"]}
+            assert s.decide() is None  # same generation after dispatch
+    assert proposal["phase"] == "exit" and [leg["side"] for leg in proposal["legs"]] == ["SELL", "BUY"]
+    s.book["option_runs"][0]["status"] = "exited"
+    assert s.decide() is None  # paper quantities still open
+    s.pnl["legs"] = []
+    assert s.decide() is None
+    assert s.saved["state"]["completed"] == 3
+    s.ctx.run_id = s.pnl["strategy_run_id"] = "next-worker"
+    for minute, level in [(1, 101), (1, 99), (3, 99), (4, 101)]:
+        s.ctx.params["enter_above"] = level
+        assert s.decide(minute) is None
+    s.ctx.params["enter_above"] = 99
+    assert s.decide(5)["structure_units"] == 3
+    assert s.saved["state"]["count"] == 2
+
+
+def test_time_exit_wins_over_profit_or_roll_and_partial_exit_freezes_manager(scale_session):
+    s = scale_session
+    s.confirm(s.decide(), 3, 1)
+    s.pnl["legs"][0]["average_price"] -= 1
+    s.ctx.params["roll_to_expiry"] = "2099-01-01"
+    assert s.decide(300) is None
+    s.book["option_runs"][0]["status"] = "partial_exit"
+    assert s.decide() is None
+
+
+def test_paper_roll_estimate_matches_platform_fallback_cost_and_margin():
+    from decimal import Decimal
+
+    from backend.paper_runtime.charges import PaperChargesCalculator
+    from backend.paper_runtime.margin_engine import PaperMarginEngine
+    from examples.hosted_platform.options_scale_out import _estimate
+
+    legs = [dict(symbol="old", quantity=20, price=5, side="SELL"),
+            dict(symbol="next", quantity=20, price=6, side="SELL")]
+    estimate = _estimate(legs[:1], legs[1:])
+    margins = [PaperMarginEngine().required_margin(
+        side="SELL", product="NRML", quantity=20, reference_price=Decimal(row["price"]), instrument_type="CE"
+    ) for row in legs]
+    costs = [PaperChargesCalculator().estimate(price=Decimal(row["price"]), quantity=20, instrument_type="CE")
+             for row in legs]
+    assert estimate == dict(credit_inr=20, estimated_margin_change_inr=float(margins[1] - margins[0]),
+                            estimated_acquire_margin_inr=float(margins[1]), estimated_cost_inr=float(sum(costs)))
+
+
+def test_scale_out_roll_replaces_both_contracts_at_observed_generation(scale_session):
+    from backend.options.market.service import OptionsMarketService
+    from backend.options.strategy.ready_made import ReadyMadeRequest, build_ready_made
+    from tests.support.ready_made_chain import ReadyMadeChain
+
+    s = scale_session
+    entry = s.decide()
+    s.confirm(entry, 3, 1)
+    replacement = ReadyMadeChain()
+    replacement.expiry = (date.fromisoformat(entry["expiry"]) + timedelta(days=7)).isoformat()
+    for row in replacement.rows:
+        for kind in ("ce", "pe"):
+            packet = row[kind]
+            contract = replacement.symbols.pop(packet["tsym"])
+            packet["tsym"] += "NEXT"
+            packet["token"] += 100
+            replacement.symbols[packet["tsym"]] = (packet["token"], *contract[1:])
+    original = s.ctx.client.options.preview_strategy
+
+    def preview(data):
+        if data["expiry"] != replacement.expiry:
+            return original(data)
+        return build_ready_made(OptionsMarketService(replacement), ReadyMadeRequest.model_validate(data),
+                                now=replacement.now)
+
+    s.ctx.client.options.preview_strategy = preview
+    s.ctx.params["roll_to_expiry"] = replacement.expiry
+    roll = s.decide()
+    assert roll["phase"] == "adjust" and roll["based_on_generation"] == 1
+    assert roll["expiry"] == replacement.expiry and roll["structure_units"] == 3
+    assert [(leg["side"], leg["selection"]) for leg in roll["legs"]] == [
+        (leg["side"], leg["selection"]) for leg in entry["legs"]
+    ]
+    assert s.decide() is None  # the old expiry still holds
+
+
+def test_scale_out_uses_held_contract_marks_for_resize_and_roll(scale_session):
+    s = scale_session
+    s.confirm(s.decide(), 3, 1)
+    s.totals["unrealized_pnl"] = 100
+    assert s.decide() is None  # fresh marks are still at entry
+    assert s.saved["state"]["best"] == 0
+    s.ctx.params["roll_to_expiry"] = "2099-01-01"
+    s.pnl["legs"][1]["average_price"] -= 1  # short has lost INR 30
+    assert s.decide() is None
+    assert s.saved["state"]["generation"] == 1
+
+
+def test_scale_out_requires_priced_fills_and_finite_marks(scale_session):
+    s = scale_session
+    s.confirm(s.decide(), 3, 1)
+    s.totals["realized_pnl"] = 100
+    row = s.pnl["legs"][0]
+    price = row.pop("average_price")
+    assert s.decide() is None
+    row["average_price"] = price
+    preview = s.ctx.client.options.preview_strategy
+
+    def missing_price(request):
+        result = preview(request)
+        result["legs"][1]["price"] = float("nan")
+        return result
+
+    s.ctx.client.options.preview_strategy = missing_price
+    with pytest.raises(ValueError, match="fresh positive price"):
+        s.decide()
+    assert s.saved["state"]["generation"] == 1
+
+
+def test_scale_out_never_binds_a_second_structure_to_one_worker(scale_session):
+    s = scale_session
+    s.confirm(s.decide(), 3, 1)
+    # A server stop completes before Python ever observes the open structure.
+    s.book["option_runs"][0]["status"] = "exited"
+    s.pnl["legs"] = []
+    assert s.decide() is None
+    assert s.saved["state"]["completed"] == 3
+    s.ctx.params["enter_above"] = 101
+    assert s.decide(3) is None
+    s.ctx.params["enter_above"] = 99
+    assert s.decide(4) is None
+    assert s.saved["state"]["count"] == 1

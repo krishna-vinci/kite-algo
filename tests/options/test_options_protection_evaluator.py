@@ -1,5 +1,5 @@
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -169,7 +169,7 @@ def test_live_option_metrics_use_signed_premium_and_own_fill_mtm():
     assert errors == {}
 
 
-def test_live_option_metrics_derive_net_delta_and_vega_from_a_greeks_loader():
+def test_live_option_metrics_derive_all_greeks_from_signed_units():
     now = datetime(2026, 4, 25, 12, 0, tzinfo=timezone.utc)
 
     async def index_token(_underlying, _exchange):
@@ -183,6 +183,8 @@ def test_live_option_metrics_derive_net_delta_and_vega_from_a_greeks_loader():
         }
         return ticks.get(token)
 
+    received = now + timedelta(milliseconds=10)
+
     async def greeks_loader(underlying, expiry_key):
         assert underlying == "NIFTY"
         assert expiry_key == "2026-05-26"
@@ -191,23 +193,23 @@ def test_live_option_metrics_derive_net_delta_and_vega_from_a_greeks_loader():
                 {
                     "strike": 22500,
                     "ce": {
-                        "tsym": "NIFTY22500CE",
+                        "tsym": "NIFTY22500CE", "token": 101,
                         "delta": 0.4,
                         "gamma": 0.001,
                         "theta": -2.0,
                         "vega": 8.0,
-                        "updated_at": now.isoformat(),
+                        "updated_at": received.isoformat(),
                     },
                 },
                 {
                     "strike": 22300,
                     "pe": {
-                        "tsym": "NIFTY22300PE",
+                        "tsym": "NIFTY22300PE", "token": 102,
                         "delta": -0.3,
                         "gamma": 0.0009,
                         "theta": -1.4,
                         "vega": 6.5,
-                        "updated_at": now.isoformat(),
+                        "updated_at": received.isoformat(),
                     },
                 },
             ],
@@ -239,17 +241,19 @@ def test_live_option_metrics_derive_net_delta_and_vega_from_a_greeks_loader():
         index_tick_loader=read_tick,
         option_tick_loader=read_tick,
         option_greeks_loader=greeks_loader,
-        now=now,
+        now=now, clock=lambda: received,
     ))
 
     # Short 75 CE, long 75 PE.
     assert metrics["net_delta"] == -75.0 * 0.4 + 75.0 * -0.3
+    assert metrics["net_gamma"] == -75.0 * 0.001 + 75.0 * 0.0009
+    assert metrics["net_theta"] == 45.0
     assert metrics["net_vega"] == -75.0 * 8.0 + 75.0 * 6.5
     assert "net_delta" not in errors
     assert "net_vega" not in errors
 
 
-def test_live_option_metrics_omit_net_delta_when_a_leg_greek_is_stale():
+def test_live_option_metrics_omit_all_greeks_when_a_leg_is_stale():
     now = datetime(2026, 4, 25, 12, 0, tzinfo=timezone.utc)
 
     async def index_token(_underlying, _exchange):
@@ -264,7 +268,7 @@ def test_live_option_metrics_omit_net_delta_when_a_leg_greek_is_stale():
                 {
                     "strike": 22500,
                     "ce": {
-                        "tsym": "NIFTY22500CE",
+                        "tsym": "NIFTY22500CE", "token": 101,
                         "delta": 0.4,
                         "gamma": 0.001,
                         "theta": -2.0,
@@ -276,7 +280,7 @@ def test_live_option_metrics_omit_net_delta_when_a_leg_greek_is_stale():
                 {
                     "strike": 22300,
                     "pe": {
-                        "tsym": "NIFTY22300PE",
+                        "tsym": "NIFTY22300PE", "token": 102,
                         "delta": -0.3,
                         "gamma": 0.0009,
                         "theta": -1.4,
@@ -307,7 +311,34 @@ def test_live_option_metrics_omit_net_delta_when_a_leg_greek_is_stale():
     assert "net_delta" not in metrics
     assert "net_vega" not in metrics
     assert "older than 10 seconds" in errors["net_delta"]
-    assert errors["net_vega"] == errors["net_delta"]
+    for name in ("net_vega", "net_theta", "net_gamma"):
+        assert name not in metrics
+        assert errors[name] == errors["net_delta"]
+
+
+@pytest.mark.parametrize("short_fill", [None, {}, {"transaction_type": "BUY"}, {"quantity": 1.5},
+                                        {"instrument_token": 999}])
+def test_unconfirmed_legs_do_not_fabricate_greeks_or_block_the_index_guard(short_fill):
+    from unittest.mock import AsyncMock
+
+    now = datetime(2026, 4, 25, 12, 0, tzinfo=timezone.utc)
+    run = _option_run()
+    for leg in run.legs:
+        leg["expiry_key"] = "2026-05-26"
+    if short_fill is not None:
+        run.trades = [{"leg_id": "long_pe", "transaction_type": "BUY", "quantity": 75, "price": 60}]
+        if short_fill:
+            run.trades.append({"leg_id": "short_ce", "transaction_type": "SELL", "quantity": 75,
+                               "price": 100, **short_fill})
+    loader = AsyncMock()
+    tick = AsyncMock(return_value={"last_price": 21900.0, "received_at": now.isoformat()})
+    metrics, errors = asyncio.run(derive_live_option_protection_metrics(
+        run, index_token_resolver=AsyncMock(return_value=1), index_tick_loader=tick,
+        option_tick_loader=tick, option_greeks_loader=loader, now=now,
+    ))
+    loader.assert_not_awaited()
+    assert "net_theta" in errors and "net_delta" not in metrics
+    assert evaluate_option_protection_state(run=run, metric_snapshot=metrics)["triggered"]
 
 
 def test_live_option_metrics_omit_stale_market_inputs():

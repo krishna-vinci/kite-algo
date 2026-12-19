@@ -876,6 +876,7 @@ async def test_greeks_are_the_signed_sum_of_the_open_legs_contracts(
 ):
     snapshot = _FakeSnapshot([_run_row()], {"coverage": "known", "reason": ""})
     runs = {"opt_run_1": _durable_run()}
+    runs["opt_run_1"].legs[0]["instrument_token"] = 1
     from backend.options.market import service
 
     now = datetime(2026, 11, 20, 9, 0, tzinfo=timezone.utc)
@@ -928,7 +929,12 @@ async def test_greeks_are_the_signed_sum_of_the_open_legs_contracts(
     ) as client:
         strategy_id = await _create(client)
         _seed_edges(session_factory, strategy_id)
-        body = (await client.get(f"{BASE}/{strategy_id}/option-runs/opt_run_1")).json()
+        url = f"{BASE}/{strategy_id}/option-runs/opt_run_1"
+        body = (await client.get(url)).json()
+        packet = manager._snapshot["per_expiry"]["2026-11-26"]["rows"][0]["ce"]
+        for token in (999, None):
+            packet["token"] = token
+            assert (await client.get(url)).json()["greeks"]["reason"] == "option_greeks_missing"
 
     # SHORT is own_open -150 (sold), HEDGE is own_open +150 (bought).
     assert body["greeks"] == {

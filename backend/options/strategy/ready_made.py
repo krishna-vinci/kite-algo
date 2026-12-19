@@ -527,6 +527,7 @@ def build_ready_made(
         legs.append({
             "symbol": symbol, "exchange": exchange, "strike": strike, "option_type": kind,
             "side": side, "expiry": expiry, "quantity": quantity, "price": price, "greeks": greeks,
+            "book": packet.get("book"), "updated_at": tick_time.isoformat(),
             "signed_quantity": quantity if side == "BUY" else -quantity, "reference_price": price,
             "token": contract["instrument_token"], "lot_size": contract["lot_size"], "lots": leg_lots,
         })
@@ -552,7 +553,10 @@ def build_ready_made(
     net_greeks = aggregate_run_greeks(
         [(leg["symbol"], leg["signed_quantity"]) for leg in legs],
         build_greeks_view(rows), now=moment, max_age_seconds=OPTION_CHAIN_MAX_AGE_SECONDS,
+        expected_tokens={leg["symbol"].upper(): leg["token"] for leg in legs},
     )
+    if not net_greeks["available"]:
+        raise _refusal(OPTION_GREEKS_UNAVAILABLE, "Cannot verify Greeks for all selected contracts.")
     credit = -sum(leg["signed_quantity"] * leg["price"] for leg in legs)
     loss = worst_case_loss_inr(legs)
     profit = worst_case_loss_inr([{**leg, "signed_quantity": -leg["signed_quantity"]} for leg in legs])

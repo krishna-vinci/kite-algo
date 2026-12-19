@@ -21,6 +21,8 @@ class OptionProtectionRuleSpec:
     threshold: float
 
 
+NET_GREEK_KEYS = ("net_delta", "net_gamma", "net_theta", "net_vega")
+
 SUPPORTED_PROTECTION_METRIC_KEYS = {
     "index_ltp",
     "combined_premium",
@@ -31,8 +33,7 @@ SUPPORTED_PROTECTION_METRIC_KEYS = {
     "strategy_mtm",
     "residual_mtm",
     "open_quantity",
-    "net_delta",
-    "net_vega",
+    *NET_GREEK_KEYS,
 }
 
 
@@ -77,8 +78,10 @@ class OptionProtectionMetricSnapshotModel(BaseModel):
     strategy_mtm: float | None = None
     residual_mtm: float | None = None
     open_quantity: float | int | None = None
-    net_delta: float | None = None
-    net_vega: float | None = None
+    net_delta: float | None = Field(default=None, allow_inf_nan=False)
+    net_gamma: float | None = Field(default=None, allow_inf_nan=False)
+    net_theta: float | None = Field(default=None, allow_inf_nan=False)
+    net_vega: float | None = Field(default=None, allow_inf_nan=False)
 
 
 class OptionProtectionReplayRequest(BaseModel):

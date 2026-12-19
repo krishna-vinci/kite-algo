@@ -7,7 +7,7 @@ missing from the chain snapshot or its Greeks are stale.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from backend.options.market.greeks import aggregate_run_greeks
 
@@ -88,3 +88,9 @@ def test_aggregate_reports_no_open_legs_reason_for_an_empty_leg_set():
 
     assert result["available"] is False
     assert result["reason"] == "no_open_legs"
+
+
+def test_future_contract_is_unavailable_even_inside_the_age_limit():
+    packet = _packet("CALL", delta=0.5, gamma=0.001, theta=-2, vega=8, updated_at=NOW + timedelta(seconds=1))
+    result = aggregate_run_greeks([("CALL", 75)], [_contract(22500, ce=packet)], now=NOW)
+    assert not result["available"] and result["reason"] == "stale"

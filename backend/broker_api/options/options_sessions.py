@@ -16,6 +16,7 @@ from backend.broker_api.options.options_greeks import (
     implied_vol_from_price_black76,
 )
 from backend.broker_api.core.redis_events import get_redis
+from backend.market.sources.kite_source import parse_option_quote
 from backend.options.market.redis_cache import (
     OPTION_SNAPSHOT_TTL_SECONDS,
     option_snapshot_v1_key,
@@ -127,6 +128,19 @@ def _snapshot_market_digest(snapshot: Mapping[str, Any]) -> tuple:
             rows.append((row.get("strike"), *sides))
         expiries.append((expiry_key, expiry_data.get("forward"), tuple(rows)))
     return tuple(expiries)
+
+
+def _top_of_book(tick: Mapping[str, Any] | None) -> dict[str, float] | None:
+    if not tick or not tick.get("depth"):
+        return None
+    try:
+        quote = parse_option_quote({"depth": tick["depth"]})
+    except (AttributeError, IndexError, KeyError, TypeError, OverflowError):
+        return None
+    fields = ("bid", "ask", "bid_qty", "ask_qty")
+    if any(quote[key] is None or not math.isfinite(quote[key]) for key in fields):
+        return None
+    return {key: quote[key] for key in fields}
 
 
 class OptionsSession:
@@ -275,6 +289,7 @@ class OptionsSession:
                 "instrument_token": token,
                 "last_price": quote.get("last_price"),
                 "oi": quote.get("oi"),
+                "depth": quote.get("depth"),
                 "volume": quote.get("volume_traded", quote.get("volume")),
                 "exchange_timestamp": stamp if isinstance(stamp, datetime) else None,
                 "source": "rest",
@@ -717,6 +732,7 @@ class OptionsSession:
                             "iv": strike_sigma if strike_sigma is not None and not np.isnan(strike_sigma) else None,
                             "iv_source": iv_source,
                             "oi": tick.get("oi") if tick else None,
+                            "book": _top_of_book(tick),
                             "delta": greeks.get("delta"),
                             "gamma": greeks.get("gamma"),
                             "theta": greeks.get("theta"),
@@ -861,6 +877,7 @@ class OptionsSession:
                             "iv": iv,
                             "iv_source": "expiry_fallback",
                             "oi": tick.get("oi") if tick else None,
+                            "book": _top_of_book(tick),
                             "delta": greeks.get("delta"),
                             "gamma": greeks.get("gamma"),
                             "theta": greeks.get("theta"),

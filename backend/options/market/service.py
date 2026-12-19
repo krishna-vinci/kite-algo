@@ -416,6 +416,7 @@ class OptionsMarketService:
             "iv_source": payload.get("iv_source"),
             "stale_age_sec": payload.get("stale_age_sec"),
             "oi": payload.get("oi"),
+            "book": payload.get("book"),
             "delta": payload.get("delta"),
             "gamma": payload.get("gamma"),
             "theta": payload.get("theta"),

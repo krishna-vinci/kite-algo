@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable
 from backend.broker_api.instruments.instruments_repository import options_exchange_for_symbol
 
 from .metrics import option_pnl_metrics
+from .models import NET_GREEK_KEYS
 from .quote_fallback import QuoteReader, held_option_marks
 
 if TYPE_CHECKING:  # pragma: no cover - import avoids runtime options-model coupling
@@ -44,6 +45,7 @@ async def derive_live_option_protection_metrics(
     now: datetime,
     option_token_resolver: TokenResolver | None = None,
     option_greeks_loader: GreeksLoader | None = None,
+    clock: Callable[[], datetime] | None = None,
     max_age_seconds: float = 10.0,
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """Derive protection metrics from confirmed fills and a complete set of fresh marks."""
@@ -51,7 +53,7 @@ async def derive_live_option_protection_metrics(
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
     errors: dict[str, str] = {}
-    positions = _open_positions(run)
+    positions, confirmed = _position_evidence(run)
     if not positions:
         errors["open_positions"] = "run has no open option legs"
 
@@ -104,15 +106,15 @@ async def derive_live_option_protection_metrics(
     errors.update(pnl_errors)
 
     if option_greeks_loader is not None:
-        net_delta, net_vega, greeks_error = await _derive_net_greeks(
-            run, positions, option_greeks_loader, now, max_age_seconds
+        if not confirmed:
+            errors.update(dict.fromkeys(NET_GREEK_KEYS, "option fills are incomplete or contradict the run's legs"))
+            return metrics, errors
+        greeks, greeks_error = await _derive_net_greeks(
+            run, positions, option_greeks_loader, clock or (lambda: now), max_age_seconds
         )
+        metrics.update(greeks)
         if greeks_error is not None:
-            errors["net_delta"] = greeks_error
-            errors["net_vega"] = greeks_error
-        else:
-            metrics["net_delta"] = net_delta
-            metrics["net_vega"] = net_vega
+            errors.update(dict.fromkeys(NET_GREEK_KEYS, greeks_error))
 
     return metrics, errors
 
@@ -121,20 +123,14 @@ async def _derive_net_greeks(
     run: "OptionRunState",
     positions: list[dict[str, Any]],
     loader: GreeksLoader,
-    now: datetime,
+    clock: Callable[[], datetime],
     max_age_seconds: float,
-) -> tuple[float | None, float | None, str | None]:
-    """Run-level net delta/vega: signed open quantity times per-contract Greeks.
-
-    Fails the WHOLE pair (never one side) when the underlying/expiry is not
-    uniquely known, the loader reports no live session, or any open leg's
-    Greek is missing or older than ``max_age_seconds`` - a partial sum would be
-    a guess, not a value.
-    """
+) -> tuple[dict[str, float], str | None]:
+    """Open quantities already include lot size. Theta is INR/day, vega INR/IV point."""
     from backend.options.market.greeks import aggregate_run_greeks
 
     if not positions:
-        return None, None, "run has no open option legs"
+        return {}, "run has no open option legs"
 
     underlying = _underlying(run)
     expiry_keys = {
@@ -142,17 +138,22 @@ async def _derive_net_greeks(
         for leg in (run.legs or [])
         if isinstance(leg, dict)
     }
-    expiry_keys.discard("")
-    if not underlying or len(expiry_keys) != 1:
-        return None, None, "the run's underlying or expiry is not uniquely known"
+    if not underlying or "" in expiry_keys or len(expiry_keys) != 1:
+        return {}, "the run's underlying or expiry is not uniquely known"
     expiry_key = next(iter(expiry_keys))
 
     try:
         payload = await loader(underlying, expiry_key)
     except Exception:
-        return None, None, "option greeks session is unavailable"
+        return {}, "option greeks session is unavailable"
     if not isinstance(payload, dict):
-        return None, None, "option greeks session is unavailable"
+        return {}, "option greeks session is unavailable"
+
+    if (
+        str(payload.get("underlying", underlying)).upper() != underlying.upper()
+        or str(payload.get("expiry", expiry_key)) != expiry_key
+    ):
+        return {}, "option greeks session does not match the run"
 
     leg_pairs = [
         (
@@ -162,16 +163,17 @@ async def _derive_net_greeks(
         for position in positions
     ]
     result = aggregate_run_greeks(
-        leg_pairs, payload.get("contracts") or [], now=now, max_age_seconds=max_age_seconds
+        leg_pairs, payload.get("contracts") or [], now=clock(), max_age_seconds=max_age_seconds,
+        expected_tokens={str(p["symbol"]).upper(): p["instrument_token"] for p in positions},
     )
     if not result["available"]:
         reason = (
-            "one or more open legs' Greeks are older than 10 seconds"
+            f"one or more open legs' Greeks are future-dated or older than {max_age_seconds:g} seconds"
             if result["reason"] == "stale"
-            else "one or more open legs' Greeks are missing from the chain session"
+            else "one or more open legs' Greeks are missing or invalid in the chain session"
         )
-        return None, None, reason
-    return result["delta"], result["vega"], None
+        return {}, reason
+    return {key: result[key.removeprefix("net_")] for key in NET_GREEK_KEYS}, None
 
 
 async def _position_token(
@@ -275,19 +277,32 @@ def _tick_time(tick: dict[str, Any], *keys: str) -> datetime | None:
     return None
 
 
-def _open_positions(run: "OptionRunState") -> list[dict[str, Any]]:
+def _position_evidence(run: "OptionRunState") -> tuple[list[dict[str, Any]], bool]:
+    """Preserve legacy price marks, but require a complete signed ledger for Greeks."""
     leg_by_id = {str(leg.get("leg_id") or ""): leg for leg in run.legs if isinstance(leg, dict)}
+    confirmed = bool(run.trades) and len(leg_by_id) == len(run.legs) and "" not in leg_by_id
     net_by_leg: dict[str, int] = defaultdict(int)
     if run.trades:
         for trade in run.trades:
-            if not isinstance(trade, dict):
+            if not isinstance(trade, dict) or not trade.get("leg_id"):
+                confirmed = False
                 continue
-            leg_id = str(trade.get("leg_id") or "")
-            if not leg_id:
-                continue
+            leg_id = str(trade["leg_id"])
             quantity = int(trade.get("quantity") or 0)
             side = str(trade.get("transaction_type") or "").upper()
+            leg = leg_by_id.get(leg_id)
+            if quantity <= 0 or isinstance(trade["quantity"], bool) or side not in {"BUY", "SELL"}:
+                confirmed = False
+            if isinstance(trade.get("quantity"), float) and quantity != trade["quantity"]:
+                confirmed = False
+            if leg and any(
+                trade.get(key) is not None and leg.get(key) is not None and str(trade[key]) != str(leg[key])
+                for key in ("tradingsymbol", "instrument_token")
+            ):
+                confirmed = False
             net_by_leg[leg_id] += quantity if side == "BUY" else -quantity if side == "SELL" else 0
+        # Old generations may have zero balances. Each current leg needs fill evidence.
+        confirmed = confirmed and leg_by_id.keys() <= net_by_leg.keys()
     else:
         completed = {str(item) for item in (run.completed_legs or [])}
         for leg in run.legs:
@@ -303,10 +318,13 @@ def _open_positions(run: "OptionRunState") -> list[dict[str, Any]]:
             continue
         leg = leg_by_id.get(leg_id, {})
         entry_side = str(leg.get("transaction_type") or ("BUY" if raw_net > 0 else "SELL")).upper()
+        if not leg.get("tradingsymbol") or str(leg.get("transaction_type")).upper() not in {"BUY", "SELL"}:
+            confirmed = False
         entry_sign = 1 if entry_side == "BUY" else -1
         if raw_net * entry_sign < 0:
             # A leg cannot hold the opposite of its own declared side; treat an
             # inconsistent ledger as unreadable rather than inventing a position.
+            confirmed = False
             continue
         positions.append(
             {
@@ -319,7 +337,7 @@ def _open_positions(run: "OptionRunState") -> list[dict[str, Any]]:
                 "quantity": abs(raw_net),
             }
         )
-    return positions
+    return positions, confirmed
 
 
 def _underlying(run: "OptionRunState") -> str:
@@ -327,7 +345,8 @@ def _underlying(run: "OptionRunState") -> str:
     return str(protection.get("underlying") or run.metadata.get("underlying") or "")
 
 
-def open_option_positions(run: "OptionRunState") -> list[dict[str, Any]]:
+def open_option_positions(run: "OptionRunState", *, require_confirmed: bool = False) -> list[dict[str, Any]]:
     """Public view of the open-leg evidence used by live metric derivation."""
 
-    return _open_positions(run)
+    positions, confirmed = _position_evidence(run)
+    return positions if confirmed or not require_confirmed else []

@@ -139,9 +139,8 @@ class WorkerProtectionRuntime:
         self.index_token_resolver = index_token_resolver
         self.option_token_resolver = option_token_resolver
         #: ``(underlying, expiry_key) -> OptionsMarketService.get_greeks()``'s
-        #: payload, or ``None`` when no session covers it. ``None`` here (the
-        #: default) means the feature is off: ``net_delta``/``net_vega`` are
-        #: simply never derived, never a guess.
+        #: payload, or ``None`` when no session covers it. With no loader,
+        #: the snapshot omits all four net Greeks.
         self.option_greeks_loader = option_greeks_loader
         self._locks: Dict[str, asyncio.Lock] = {}
         self._scheduled_discovery: asyncio.Task | None = None
@@ -910,7 +909,7 @@ class WorkerProtectionRuntime:
             # ``None`` means Greeks are not part of this runtime's live snapshot;
             # do not manufacture an availability error for an unconfigured metric.
             option_greeks_loader=self.option_greeks_loader,
-            now=now,
+            now=now, clock=self.now_fn,
         )
         rule_metrics = {rule["metric"] for rule in protection["rules"]}
         if "residual_mtm" in rule_metrics and "residual_mtm" not in metrics:

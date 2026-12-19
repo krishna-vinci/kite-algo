@@ -256,7 +256,7 @@ async def _worker_protection_loop(app: FastAPI):
     cached_tick_loader = _protection_tick_loader(market_data_runtime)
 
     async def option_greeks_loader(underlying: str, expiry_key: str):
-        """``net_delta``/``net_vega`` evidence: this app's own live chain session."""
+        """Net Greeks evidence: this app's own live chain session."""
         from fastapi import HTTPException
 
         from backend.options.api.market_router import get_options_session_manager

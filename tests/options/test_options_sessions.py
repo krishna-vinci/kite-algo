@@ -886,3 +886,12 @@ def test_reaper_caches_nfo_trading_day_reads_per_ist_date(monkeypatch):
         asyncio.run(manager._reap_idle_sessions(now_monotonic=100.0))
 
     assert reads == [date(2026, 9, 29)]
+
+
+def test_option_book_reads_both_sides_or_reports_missing():
+    book = {"buy": [{"price": 4, "quantity": 8}], "sell": [{"price": 5, "quantity": 9}]}
+    assert sessions_module._top_of_book({"depth": book}) == {
+        "bid": 4, "bid_qty": 8, "ask": 5, "ask_qty": 9,
+    }
+    assert sessions_module._top_of_book({"depth": {"buy": book["buy"]}}) is None
+    assert sessions_module._top_of_book(None) is None
