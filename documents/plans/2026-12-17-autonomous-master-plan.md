@@ -3,6 +3,8 @@
 Owner goal (17 Dec 2026): reach a fully autonomous algo trading AND investing standard: code strategies of every
 cadence (every tick/second to monthly), running 24/7 where markets are open, self-healing, safe, and easy to use.
 
+**Current working plan** · [Platform essentials, Groups 1–5](#platform-essentials) · [Latest engineering checkpoint](#essentials-verification). Sections 0 and 0b govern authority and risk. Section 4.9 governs qualification.
+
 Process (owner-defined):
 1. DeepSeek (small assistant, reads and summarises only): compare kite-algo with OpenAlgo, list where we lag. -> §2
 2. Astra 6.3 medium: grill session on DeepSeek's insights: confirm, reject, improve for our needs. -> §3
@@ -701,6 +703,137 @@ Claude runs targeted Vitest and ESLint on changed pages plus TypeScript checks f
 
 **R1 · Full-host outage during open exposure — deferred.** If the only host loses power or connectivity, server-side exits may be unavailable until recovery. Neutral and two-leg option runs have no automatic ATO fallback under §0. Monitoring can detect an outage but cannot execute an exit. Record downtime, missed exit conditions and residual exposure during recovery drills. Revisit continuity options after measuring outage impact and recovery time. No second trading host, cloud split or infrastructure purchase is part of this phase. Single-host restart, reconciliation and duplicate prevention remain required.
 
+<a id="platform-essentials"></a>
+
+### 4.12 Platform essentials implementation plan · 19 December 2026
+
+**Goal.** Write a strategy, configure it once, run it in practice and understand what happened without inspecting logs. Keep one route from Strategy → Setup → Run for both simple and advanced strategies.
+
+**Scope.** Groups 1–5 have local changes. Checked items record the tested scope in §5.10. Open items include partial work. The earlier A–H phases describe the underlying engineering and qualification work. Reuse their evidence. This plan changes no live permissions, release holds, money limits or production settings. Krishna authorized local implementation separately. Release and broker actions require separate approval.
+
+| Group | First useful result | Ready when |
+|---|---|---|
+| [1 · Reliability](#essentials-1) | Recover an interrupted setup safely | The original decision, owned quantities and exits survive a restart |
+| [2 · Python SDK](#essentials-2) | Write an ETF purchase or protected spread in one short file | The new and existing examples agree on decisions and refusals |
+| [3 · Market data and screening](#essentials-3) | Read a ranked shortlist from a strategy | The user can tell no matches from incomplete data |
+| [4 · Trading and options](#essentials-4) | Manage a whole spread, straddle or strangle | One position remains understandable across partial fills, adjustments and restarts |
+| [5 · Execution and risk](#essentials-5) | Explain what filled, at what cost and what remains exposed | Every quantity is attributable or explicitly unresolved |
+
+#### Simplicity is an acceptance criterion
+
+- **One obvious path.** Keep the existing setup flow, Python entry point and paper/live controls. A basic strategy should require no new screen, service, deployment prerequisite or choice of execution engine. Keep advanced rules in code until a repeated user need justifies a control.
+- **One owner for each decision.** Strategy code chooses intent and thresholds. The SDK handles common checks and reports outcomes. The backend owns permission, compilation, reservations, orders, reconciliation and independent protection. Keep one source for every calculation used by more than one screen or helper.
+- **Explain the result.** Show what happened, why, what remains open and any action needed. Distinguish no signal, missing data, refusal, pending approval, partial fill and confirmed completion. A timeout leaves the original request identifiable.
+- **Prove a simplification.** Compare the same task before and after. Count required inputs, manual steps and repeated code. A new abstraction must remove demonstrated repetition or prevent a specific failure. A new option must have a real example that the simpler path cannot express. Preserve existing safety checks.
+- **Stop at the useful version.** Start with the example in each group. Expand only for a named strategy or a reproduced failure. No parallel SDK runtime, visual rule language, background service per strategy or broad refactor.
+
+#### Delivery and ownership
+
+1. **Start G1 and G2 together in isolation.** Reproduce the stale-book case and shorten the two existing paper examples. Keep the current SDK usable throughout.
+2. **Connect G3 and the read-only parts of G4 and G5.** Use the same market snapshots for strategy inputs, previews and cost estimates. Verify units and freshness before adding rules.
+3. **Deliver G4 and G5 together, one workflow at a time.** Start with a protected spread, then a hedged neutral structure. Each new action needs its ownership, partial-fill and restart checks in the same change. Keep existing working strategies available.
+4. **Rehearse the complete workflow.** Run the ETF and option setup together with simulated faults. Apply §§4.8–4.9 independently to each candidate. Passing one setup does not qualify another.
+
+Codex owns backend, SDK, integration and final review. DeepSeek Flash can map existing behavior, prepare fixtures and review examples. Claude owns changes to existing screens when needed. Krishna decides new risk authority and each bounded real-money proof. Follow §4.1 for evidence and release ownership.
+
+For each checkbox, reproduce the problem or preserve the existing behavior with a focused test, implement the smallest change, rerun the affected tests and check the user workflow. Record evidence and remaining limits in §5. Keep unrelated changes separate. If existing behavior passes, document and reuse it.
+
+<a id="essentials-1"></a>
+
+#### G1 · Core engineering and reliability
+
+**Start from** the [rollout evidence](../operations/2026-12-19-autonomy-rollout.md), particularly the two historical option runs and the failed namespace probe. Reproduce with fixtures. A balanced local ledger alone cannot prove broker flatness.
+
+- [ ] **1.1 Reconciliation.** Trace run trades, imported fills, the strategy position projection and protection ownership through `backend/strategies/reconciliation_service.py`, `reconciliation.py` and `backend/platform/status.py`. Reproduce balanced legs with stale projections, a late fill and an ambiguous shared contract. Identify the earliest divergence. Correct only the proven cause. Preserve ambiguous ownership for review and never infer a closing order from a stale row.
+- [ ] **1.2 Recovery.** Exercise `supervisor_entrypoint.py`, `compose.supervisor.yml` and `backend/strategies/session_restart.py` on an isolated single-host stack. Diagnose namespace denial without privileged containers or weakening isolation. Kill a paper worker before and after acceptance. Interrupt the network, rotate a simulated token and deliver a late reply. Resume only from proven state. Keep live restart off while isolation remains unproven.
+- [ ] **1.3 Deployment and monitoring.** Bring `scripts/release.sh` and `scripts/ops/watchdog.py` into agreement with the deployed services, including the gateway and market runtime. Rehearse upgrade, an unhealthy dependency and compatible rollback in isolation. Verify one active writer, unchanged grants, usable exits and a clear recovery notice.
+- [ ] **1.4 Sessions and load.** Check `backend/strategies/market_session.py` and watchdog coverage against verified exchange and contract calendars, including expiry, shortened sessions and missing MCX evidence. Keep the existing H1 cutoff until qualified. Reproduce the §5.7 capacity failure. Measure tick through exit claim under simultaneous exits. Change queries, indexes, polling or concurrency only when traces identify a bottleneck. Preserve §4.8 thresholds.
+
+**First checks** · `tests/strategies/test_reconciliation.py`, `tests/ops/test_supervisor_packaging.py`, `tests/ops/test_watchdog.py`, `tests/strategies/test_market_session.py` and `tests/api/test_protection_scheduler.py`. The same restart must never produce a second order or silently clear protection.
+
+<a id="essentials-2"></a>
+
+#### G2 · Lightweight Python SDK
+
+**Start from** [monthly ETF](../../examples/hosted_platform/autonomy/monthly_etf.py) and [H1 paper spread](../../examples/hosted_platform/autonomy/h1_paper_spread.py). Keep `main(ctx)`, the current client and existing strategies. “SDK v2” describes improvements to authoring. Users should not have to migrate.
+
+- [x] **2.1 Measure and simplify.** In `sdk/python/kite_algo_worker/hosted.py`, factor out repeated parameter, session-window, verified ownership and pending-work checks. Preserve the difference between a verified flat book and unknown ownership. Start with ordinary Python functions and typed results.
+- [x] **2.2 One lifecycle.** Reuse `cadence.py`, `decisions.py` and `managed_run.py` for trigger identity, state, progress and request lookup. Show one small example each for tick, timed, calendar and event strategies. Reuse the indicator and history readers. A repeated callback must recover the same decision. A request receipt must never imply a complete fill.
+- [x] **2.3 Prove compatibility.** Run old and shortened examples against the same fixtures. Compare instrument, quantity, expiry, exit rules, decision identity, approval, refusal and timeout outcomes. Aim for 10–20 meaningful lines of strategy logic in each basic example. Prefer readable code over hitting a line count. Update the SDK guide alongside the examples.
+
+**First checks** · `tests/sdk/test_hosted_bootstrap.py`, `tests/sdk/test_cadence.py`, `tests/sdk/test_session_decisions.py`. A new author should need only the example and its parameter descriptions, with no hand-built request IDs or polling loops.
+
+<a id="essentials-3"></a>
+
+#### G3 · Market data and screeners
+
+**First workflow.** Pick a saved universe, read a ranked shortlist on completed candles and use it in a paper strategy. No second screener configuration inside the strategy.
+
+- [x] **3.1 Reuse existing reads.** Connect `sdk/python/kite_algo_worker/client.py` universe and screener reads to the G2 interface. Carry the universe revision, evaluation time, coverage and missing-data reasons from `backend/screeners/runner.py`. Keep ties deterministic. An incomplete shortlist must never imply a sell instruction.
+- [x] **3.2 Prove one useful scan.** Combine relative strength and unusual volume with a higher-timeframe trend filter. Use `backend/screeners/candle_warming.py` and existing history. Test warm-up, late candles, holidays, changing members and duplicate events. Share subscriptions and calculations for identical requests. Keep forming bars explicit.
+- [x] **3.3 Extend with examples.** Reuse that snapshot for a sector ranking, a price breakout and an options shortlist filtered by spread and depth. Deliver an internal event once per logical occurrence. Missing volatility history means unavailable. Keep external webhook integrations deferred under §0b.
+
+**First checks** · `tests/screeners/test_runner.py`, `tests/screeners/test_candle_warming.py`, `tests/api/test_worker_screeners.py`. Two setups reading the same completed scan must agree on its data and retain independent decisions.
+
+<a id="essentials-4"></a>
+
+#### G4 · Trading and options
+
+**Default experience.** Choose the structure, underlying, expiry, size and desired exits. Preview resolved contracts, costs and exposure. Manage the whole position by default. The strategy can add conditions through Python. The platform must never quietly add a hedge, change an expiry or replace a refused structure.
+
+| Paper example | Strategy chooses | What the platform must prove |
+|---|---|---|
+| Directional spread | Signal, lots, target and time exit | Correct long and short contracts, hedge fill before short entry, complete exit |
+| Short ATM straddle with protective wings, or iron fly | Shared center strike, wing width and optional theta and gamma conditions | Include the cost and Greeks of both wings and both shorts |
+| Short OTM strangle with protective wings, or iron condor | Distinct short strikes by delta, premium or distance, plus wings | Quote both sides together and preserve cover through adjustments |
+| Long straddle or strangle | Entry debit, expected movement, holding time and exit | Show the cost of decay and how much of the debit remains exposed |
+| Explicit uncovered short structure | Intentional uncovered exposure in code only | Separate authority and risk evidence under §0. Never derive it from a failed hedge |
+
+- [x] **4.1 Structure and selection.** Reuse the ten presets in `backend/options/strategy/ready_made.py` and selectors in `backend/options/market/selection.py`. Start with ATM, strike offset and delta. Add premium range, minimum days to expiry and liquidity filters where an example needs them. Show selected legs and why no candidate qualified. Cover credit spreads next through the existing compiler where supported.
+- [x] **4.2 Greeks and volatility.** Use `backend/options/market/greeks.py` for proposed and owned quantities. The run API reports four Greeks. The protection metric set in `backend/options/protection/models.py` and `live_metrics.py` originally exposed net delta and vega. Add net theta and gamma consistently to snapshots, validation, evaluation and replay. Check signs, lot conversion once, ₹ per day for theta and ₹ per IV percentage point for vega. Mark missing, stale or mismatched leg data unavailable. Keep independent price and time guards running.
+- [x] **4.3 Neutral strategy decisions.** Compare eligible candidates using net theta, signed delta, gamma, vega, combined premium, liquidity and estimated loss under configurable spot and IV moves. Show theta as a theoretical rate. Keep thresholds optional and strategy-defined. Separate fixed-contract premium from a rolling ATM series. A strike change must never look like P&L on held legs. Add IV history comparisons only with adequate observations.
+- [x] **4.4 Partial exits.** Extend [scale-out](../../examples/hosted_platform/options_scale_out.py) into a three-lot paper run. Target two, then one, then zero. Confirm each leg before advancing. Show realized P&L, remaining P&L and costs separately. Define the basis of every percentage and breakeven rule. Persist the remaining stop, trailing best and completed stages across restarts. Test partial fills and simultaneous target and time exits.
+- [ ] **4.5 Adjustments and re-entry.** Start with proportional resize and whole-structure expiry roll using [the dynamic example](../../examples/hosted_platform/options_dynamic_straddle.py) and `backend/options/execution/plan_binding.py`. Preview resulting legs, incremental margin, credit or debit, costs, Greeks and exposure. Bind the action to the observed generation. A stale proposal cannot override an exit. Re-enter only on the strategy's next eligible signal after confirmed closure. Preserve optional cooldowns and counts across restart.
+- [x] **4.6 Protection and failure handling.** Keep required exits in `backend/api/services/protection_runtime.py` and `backend/options/protection/staged_exit.py`. Identify conditions that require the Python worker. Prove server exits after worker death, buy back shorts before releasing hedges and reconcile unknown sends before any retry. Preserve the §0b manual-intervention window. Neutral and two-leg structures remain server-only. No backup selector.
+
+**Advanced scope, conditional.** Independent leg changes, tested-side rolls, recentering and conversion between structures need a separate decision on leg-level authority. Calendar and diagonal spreads need multi-expiry valuation and settlement evidence. Ratio structures, underlying hedges, covered calls and collars need their own exposure and ownership proofs. Keep these outside the first implementation. No implied approval for new risks.
+
+**First checks** · `tests/options/test_ready_made_builder.py`, `test_options_market_selection.py`, `test_options_market_greeks.py`, `test_options_protection_evaluator.py`, `test_hedge_fill_gating.py` and `tests/strategies/test_hosted_option_example.py`. Save one readable paper recipe per proven workflow. Do not require users to select a management mode.
+
+<a id="essentials-5"></a>
+
+#### G5 · Execution quality and risk
+
+**First workflow.** Show the expected trade before entry, then show requested, confirmed and outstanding quantities for every leg. Keep existing execution defaults. Provide advanced instructions through code when needed.
+
+- [x] **5.1 Measure before changing execution.** Extend `backend/api/services/execution_diagnostics.py` with available decision price, bid/ask, requested and filled size, per-leg slippage, elapsed time and actual or estimated charges. Mark unknown fills and missing timestamps explicitly. Avoid double counting spread cost inside slippage.
+- [x] **5.2 Improve entries only where justified.** Reuse `backend/strategies/live_limit_orders.py`, `live_sequence.py` and `backend/broker_api/orders/writer.py`. Exercise stale quotes, thin depth, partial fills, rejection and late fills during cancellation. Compare an optional bounded limit policy with the default in simulation. Add adaptive repricing or slicing only when measured benefit justifies the extra order states. Keep protective exits independent of entry filters.
+- [ ] **5.3 Protect ownership.** Recheck ownership, available quantity, open orders and pending claims at the writer before every queued reduction. Reproduce a manual close during the wait. Block conflicting increases and preserve existing exits. Keep CNC and MIS ownership separate. No blind retry or reversal.
+- [x] **5.4 Make risk visible.** Show setup limits, reserved funds, available margin and concentration by underlying. Aggregate comparable exposures only, with units and coverage. Do not sum unrelated raw deltas. Preserve independent setup limits, the existing account policy and §0b treatment of defined-risk options. Keep shared options funding free of mandatory per-setup lot or rupee fields. Do not introduce automatic account-wide intervention.
+
+**First checks** · `tests/strategies/test_live_limit_orders.py`, `tests/strategies/test_setup_loss.py`, `tests/integration/test_live_limit_races_postgres.py`, `tests/integration/test_option_protection_ownership_postgres.py` and `tests/integration/test_execution_diagnostics_postgres.py`. A conflicting setup must neither consume another setup's position nor disable its protection.
+
+#### Verification and handoff
+
+Start with the relevant test above. For example, the first SDK comparison can begin with the existing helper tests.
+
+```sh
+.venv/bin/python -m pytest tests/sdk/test_hosted_bootstrap.py -q -x -k 'propose_and_execute_once or wait_for_execution'
+```
+
+Use the repository testing policy for every changed area, including the affected high-risk directory and disposable PostgreSQL on `127.0.0.1:15433` only. Run fault injection in isolation. Keep actual market practice, capacity measurements and separately authorized live proofs distinct in §5. Use existing practice tools now. No dependency on building Group 6 first.
+
+**Final usability check.** From an example, configure a monthly ETF and a protected spread, preview both, run in paper, interrupt one worker and inspect the outcome. The owner should be able to explain an idle setup, a pending request, a partial fill and the active exit without a database query. If the workflow needs a new selector or manual reconciliation in the ordinary case, simplify it before expanding scope.
+
+#### To be added later
+
+| Group | Status |
+|---|---|
+| 6 · Practice, recording and replay expansion | To be added |
+| 7 · Autonomous investing expansion | To be added |
+| 8 · Analytics, frontend and developer experience | To be added |
+| AI and agentic capabilities | To be planned after the essentials |
+
 ## 5. Implementation progress
 | Date | Item | Status | Commit / evidence |
 |---|---|---|---|
@@ -935,3 +1068,26 @@ Feature work is frozen. The proposed pilot is one fresh, single-cycle, server-pr
 - **Research completed before rollout.** [Nine opportunities and a pilot scorecard](../research/2026-12-19-openalgo-high-value-gaps.md) compare kite-algo at `08422bf` with pinned OpenAlgo server and Python sources. During practice, check whether the owner can explain a no-trade day, verify each leg and tell if the selected setup can run. Prefer a session summary and read-only setup checks if those questions remain difficult. Verify contract-specific closing times before relying on late trading. Keep optional development and optimization frozen.
 - **Deployment approved and completed.** [Release evidence and exact migration checks](../operations/2026-12-19-autonomy-rollout.md) supersede the §5.7 deployment hold only. API, worker gateway, runner with SDK, market runtime and frontend run `08422bf` with the three approved migrations through `20261218_setup_loss`. Permission and schedule snapshots matched. No new trading authority. Watchdog HTTP 200 restored. MCX calendar unverified. Reconcile stale option projections before any live pilot.
 - **Still open.** The child UID reached the gateway, but the isolated Bubblewrap probe could not create a namespace. Live automatic restart remains disabled. Deployed recovery, rollback, §4.9 protection and capacity, five consecutive clean practice sessions per category and separately approved real-money proofs remain outstanding. H1 stays server-only with a time exit by 15:10 IST or earlier.
+
+<a id="essentials-checkpoint"></a>
+
+### 5.9 Platform essentials planning · 19 December 2026
+
+- **Planned only.** [§4.12](#platform-essentials) defines Groups 1–5. Start with G1.1 and G2.1 in parallel when implementation begins. Compare the ordinary user workflow before and after each change. Keep Groups 6–8 and AI as placeholders.
+- **Scope still open.** Whole-position management is the proposed default. Independent leg changes remain undecided. No new execution authority, deployment, practice credit or change to §4.9.
+
+<a id="essentials-verification"></a>
+
+### 5.10 Platform essentials implementation · 19 December 2026
+
+**Local engineering only.** [Checks, timing results and remaining work](../operations/2026-12-19-essentials-verification.md). The deployment recorded in §5.8 remains unchanged. No practice days or real-money evidence added.
+
+| Group | Local commit | Outcome and boundary |
+|---|---|---|
+| 1 | `4c09cbe` | Settlement now detects inconsistent publications and active protection on a nominally flat book. Added gateway checks, ordered release and failure tests. Historical cause, distinct-user Compose isolation, real rollback and capacity remain open. |
+| 2 | `cdd8b1b` | Shared checks and receipt reporting removed 71 lines net across the two paper examples. The same entry point and existing fixture expectations remain. |
+| 3 | `9278689` | A saved ranked scan now carries the revision, coverage and closed candle dates. Incomplete evidence blocks membership events. Sector, breakout and liquidity examples reuse the result. |
+| 4 | `f6040b5` | Added net theta and gamma protection, stricter quote and fill checks, neutral comparisons and three-lot paper scale-out. G4.5 is partial. One structure per worker, later re-entry only after confirmed closure and a new signal. No new leg-level authority. |
+| 5 | `be98837` | Added per-leg diagnostics and setup exposure to existing views. Kept execution defaults. G5.3 tests prove selected queued reduction races. Full path coverage remains open. |
+
+**Next decision point.** Resolve the two historical option discrepancies with account evidence, prove recovery and rollback on an isolated deployment matching production, and rerun the capacity gate with timing traces. Keep live restart off, H1 server-only and its cutoff at 15:10 IST or earlier. The 20-setup run committed 905 of 905 decisions but failed the protection p99 budget. No threshold changes. Keep §4.9 practice and individually authorized monetary proofs separate. Groups 6–8 and AI remain deferred.

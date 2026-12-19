@@ -1026,7 +1026,7 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   escalates.
 - **Position Greeks: EXISTS.** The option-run route aggregates fresh per-contract Greeks with signed open quantities
   and reports an unavailable value when the run or a leg's market evidence is missing
-  (`backend/api/routers/strategy_option_runs.py:731-787`).
+  (`backend/api/routers/strategy_option_runs.py:822-893,1065`, `backend/options/market/greeks.py`).
 - **UI.** The strategy detail page has a run panel. On `/options`, the chain and payoff builder can launch a one-off job or daily schedule through `POST /api/strategy-ideas/launch`. Live builder entries require approval.
   See `frontend-next/features/options/components/{options-chain-page.tsx:178,builder-panel.tsx:206}`, `backend/api/routers/strategy_ideas.py:225-251` and `backend/api/services/strategy_idea_launch.py:171-216`.
 
@@ -1068,7 +1068,7 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     clock and price protection active.
 - **Option rule vocabulary: EXISTS for paper and live owner runs.**
   - Rules use `index_ltp`, signed `combined_premium` in points per entered basket unit, `strategy_mtm` in rupees,
-    `premium_change_pct`, `max_profit_captured_pct`, `open_quantity`, `net_delta`, and `net_vega`. The premium
+    `premium_change_pct`, `max_profit_captured_pct`, `open_quantity`, `net_delta`, `net_gamma`, `net_theta` and `net_vega`. The premium
     metric combines the priced closes already executed with the marks of the remaining legs. The same fills and
     marks drive whole-run MTM. Live staged fills carry their account-scoped execution prices. Hosted partial exits
     record confirmed quantities under the run lock, and a later complete price sample can value the unpriced
@@ -1077,6 +1077,10 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     fills to determine maximum profit. Frozen `combined_premium_change_pct` rules retain their loss-positive sign
     (`backend/options/protection/metrics.py:95`, `live_metrics.py`, `staged_exit.py`,
     `backend/strategies/live_ingestion.py:879`, `backend/options/execution/durable_store.py:721`).
+  - Net Greeks require confirmed signed fills for each current leg and fresh contract observations. A pinned
+    instrument token must match. Older legs without a token use symbol matching. Unavailable Greeks leave
+    independent price and time checks in place. Theta is theoretical ₹ per day and vega is ₹ per IV point
+    (`backend/options/protection/{models,live_metrics}.py`, `backend/api/services/protection_runtime.py`).
   - The option-run detail endpoint reports `pnl.premium`, `pnl.mtm`, and profit-positive
     `pnl.premium_change_pct`. A closed run returns realized P&L when its own priced fills prove the entire close.
     Missing fill quantities or prices return an unavailable result with a reason
@@ -1299,8 +1303,8 @@ and `backend/api/services/protection_runtime.py`.
    expiry, rollback drill). Stocks CNC/MIS and futures are still fake-broker only.
 2. **Freeze limits.** The catalog has no freeze quantities. Existing F&O exits and the reduction executor use
    Kite autoslice. The executor stops on a broker slice-count or size refusal.
-3. **Position Greeks remain unavailable.** There is no rupee rule in the generic runtime; option index, premium and
-   MTM rules now use fresh live snapshots.
+3. **Option-run Greeks require complete evidence.** The run API reports net delta, gamma, theta and vega
+   for owned open legs. Missing or stale leg data makes the aggregate unavailable (§6).
 4. **A plain stop leaves positions open.** Owner Flatten closes attributed live books. Account close and the kill
    switch operate on the current system account's supported NSE, BSE, NFO and BFO positions. Holdings, flat CNC
    sell orders and GTTs stay in Kite. Unsupported exchanges are reported. Ambiguous placements need durable
@@ -1339,6 +1343,26 @@ and `backend/api/services/protection_runtime.py`.
   The platform handles configured expiry exits. Strategies choose when to roll to another expiry.
 - **"Orders capped at 10."** The original reference described a per-second rate. The A1 writer enforces 9/s
   with shared rolling-minute and IST daily budgets (see §3).
+
+## Local essentials changes · 19 December 2026
+
+See the [checks and remaining limits](operations/2026-12-19-essentials-verification.md) before rollout.
+
+- **Settlement and release.** `backend/strategies/reconciliation_service.py` checks the attributed publication
+  against current fills and active protection before reporting settlement. `scripts/release.sh` checks for
+  outstanding work around the build and runner stop. `supervisor_entrypoint.py` and `compose.supervisor.yml`
+  include a gateway health probe. Live restart still needs an isolation proof in the target stack.
+- **Hosted Python.** `sdk/python/kite_algo_worker/hosted.py` shares parameter, book, session and request checks
+  across the ETF and spread examples. `screening.py` reads an owner-scoped published universe and verified NSE
+  sessions via `universes:read` and `market:read`. A verified empty result is distinct from unavailable evidence.
+  `backend/screeners/runner.py` and `backend/workflows/universes.py` provide rank and closed-candle evidence.
+- **Paper options.** `sdk/python/kite_algo_worker/options/analysis.py` evaluates preview liquidity and sampled
+  spot and IV moves. `examples/hosted_platform/options_scale_out.py` uses one structure per worker. Only the worker
+  initiates staged profit taking and rolls. Server loss, trailing and time rules remain independent.
+- **Execution and Money views.** `backend/api/services/execution_diagnostics.py` supplies available quote,
+  timing, per-leg quantity, slippage and charge evidence. `backend/platform/strategy_overview.py` supplies
+  attributed units and pending holds. The existing strategy page displays matching-book exposure and labels
+  fresh margin at reservation time (`frontend-next/features/strategies/components/hosted-authorization-panel.tsx`).
 
 ## 14. Working conventions
 
