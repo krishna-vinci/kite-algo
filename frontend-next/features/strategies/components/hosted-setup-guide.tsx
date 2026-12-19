@@ -157,6 +157,8 @@ export function HostedSetupGuide({ strategy, versions, jobs, optionRuns, optionR
             <p>Use a paper market-session schedule to exercise streaming triggers.</p>
             : <p>Use a paper setup with the same version of the source for practice.</p>}
           {practice ? <p>Open the run for logs, fills and execution diagnostics.</p> : null}
+          <p>Practice runs send no real orders. A replay re-runs the same code, so its results are not a promise of live fills.</p>
+          <p>If a run made no trades, open it and check in order: the logs for errors, whether the trigger fired, whether the market data arrived, and whether a limit or permission blocked an order.</p>
         </Step>
         <Step title="Money and permission" action={
           <Button variant="outline" size="sm" asChild><Link href="?tab=limits">Review permission</Link></Button>

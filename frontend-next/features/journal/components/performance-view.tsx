@@ -49,9 +49,11 @@ export function PerformanceMetricsView({ metrics, environment }: Readonly<{ metr
     return (
       <Surface>
         <div className="px-4 py-8 text-center">
-          <p className="font-medium">No closed trades yet</p>
+          <p className="font-medium">{metrics.excluded_trades ? "Waiting for final results" : "No closed trades yet"}</p>
           <p className="mx-auto mt-1 max-w-md text-muted-foreground">
-            Results appear here after this strategy closes a trade with {money}. Open trades are not counted.
+            {metrics.excluded_trades
+              ? `Closed trades awaiting confirmation in ${money} — ${metrics.excluded_trades}`
+              : `Results appear here after this strategy closes a trade with ${money}. Open trades are not counted.`}
           </p>
         </div>
       </Surface>
@@ -85,6 +87,9 @@ export function PerformanceMetricsView({ metrics, environment }: Readonly<{ metr
         <Stat label="Biggest fall" note="from a previous high">
           {moneyOrDash(metrics.max_drawdown)}
         </Stat>
+        <Stat label="Recovery factor" note={metrics.recovery_factor == null ? "needs a fall to compare against" : "net result divided by biggest fall"}>
+          {ratio(metrics.recovery_factor)}
+        </Stat>
         <Stat label="Average holding time">{duration(metrics.avg_holding_seconds)}</Stat>
         <Stat label="Slippage vs plan" note="negative means worse than planned">
           <Pnl value={metrics.slippage} />
@@ -96,6 +101,12 @@ export function PerformanceMetricsView({ metrics, environment }: Readonly<{ metr
           <Pnl value={metrics.worst_trade?.net} />
         </Stat>
       </StatGrid>
+
+      {metrics.excluded_trades ? (
+        <p role="note" className="-mt-3 text-[13px] text-muted-foreground">
+          {metrics.excluded_trades} closed {metrics.excluded_trades === 1 ? "trade awaits" : "trades await"} confirmation and {metrics.excluded_trades === 1 ? "is" : "are"} excluded from these results.
+        </p>
+      ) : null}
 
       <Section
         title="Equity curve"

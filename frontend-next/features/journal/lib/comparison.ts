@@ -12,6 +12,8 @@ export type SortKey =
   | "avg_loss"
   | "profit_factor"
   | "max_drawdown"
+  | "recovery_factor"
+  | "excluded_trades"
   | "avg_holding_seconds"
   | "slippage"
   | "charges";
@@ -28,6 +30,8 @@ export const COLUMNS: { key: SortKey; label: string; numeric: boolean }[] = [
   { key: "avg_loss", label: "Average loss", numeric: true },
   { key: "profit_factor", label: "Profit factor", numeric: true },
   { key: "max_drawdown", label: "Biggest fall", numeric: true },
+  { key: "recovery_factor", label: "Recovery", numeric: true },
+  { key: "excluded_trades", label: "Left out", numeric: true },
   { key: "avg_holding_seconds", label: "Holding time", numeric: true },
   { key: "slippage", label: "Slippage", numeric: true },
   { key: "charges", label: "Charges", numeric: true },

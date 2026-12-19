@@ -28,6 +28,10 @@ function cell(key: SortKey, metrics: PerformanceMetrics) {
       return ratio(metrics.profit_factor);
     case "max_drawdown":
       return moneyOrDash(metrics.max_drawdown);
+    case "recovery_factor":
+      return ratio(metrics.recovery_factor);
+    case "excluded_trades":
+      return metrics.excluded_trades == null ? "–" : metrics.excluded_trades;
     case "avg_holding_seconds":
       return duration(metrics.avg_holding_seconds);
     case "slippage":

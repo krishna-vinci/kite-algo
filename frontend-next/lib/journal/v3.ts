@@ -161,6 +161,10 @@ export type PerformanceMetrics = {
   avg_loss: number | null;
   profit_factor: number | null;
   max_drawdown: number | null;
+  /** Net result divided by the largest closed-trade fall. Null when nothing fell; absent from older servers. */
+  recovery_factor?: number | null;
+  /** Closed trades left out because their final net result or status was not usable. Absent from older servers. */
+  excluded_trades?: number | null;
   avg_holding_seconds: number | null;
   slippage: number | null;
   by_exit_reason: Record<string, GroupTotals>;

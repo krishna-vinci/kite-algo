@@ -1,5 +1,7 @@
 "use client";
 
+import { useState } from "react";
+
 import { LoadError, LoadingRows } from "@/components/shared/page";
 import { eventTimeLabel, type TimelineEvent, type TimelineTone } from "@/features/strategies/lib/timeline";
 import { useNow } from "@/lib/owner/queries";
@@ -29,11 +31,25 @@ export function TimelineFeed({
   emptyText?: string;
 }>) {
   const now = useNow();
+  const [warningsOnly, setWarningsOnly] = useState(false);
   if (loading) return <LoadingRows rows={3} />;
   if (error) return <LoadError what="the timeline" onRetry={onRetry} />;
   if (events.length === 0) return <p className="py-3 text-muted-foreground">{emptyText}</p>;
-  const shown = limit ? events.slice(0, limit) : events;
+  const warnings = events.filter((event) => event.tone === "warn");
+  const filtered = warningsOnly && warnings.length > 0 ? warnings : events;
+  const shown = limit ? filtered.slice(0, limit) : filtered;
   return (
+    <>
+    {warnings.length > 0 ? (
+      <button
+        type="button"
+        aria-pressed={warningsOnly}
+        onClick={() => setWarningsOnly((value) => !value)}
+        className="mb-1 rounded-md bg-secondary px-2.5 py-1 text-[13px] text-muted-foreground hover:text-foreground aria-pressed:font-medium aria-pressed:text-foreground max-sm:py-1.5"
+      >
+        {warningsOnly ? "Show all" : `Warnings only (${warnings.length})`}
+      </button>
+    ) : null}
     <ul>
       {shown.map((event) => (
         <li
@@ -56,5 +72,6 @@ export function TimelineFeed({
         </li>
       ))}
     </ul>
+    </>
   );
 }

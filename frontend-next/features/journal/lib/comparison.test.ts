@@ -23,6 +23,12 @@ describe("strategy comparison sorting", () => {
     expect(sortRows(rows, { key: "profit_factor", dir: "asc" }).map((r) => r.name)).toEqual(["c", "a", "b"]);
   });
 
+  it("sorts the new recovery and left-out columns, with an older server's missing values last", () => {
+    const mixed = [row("old", {}), row("x", { recovery_factor: 1.5, excluded_trades: 2 }), row("y", { recovery_factor: 3, excluded_trades: 0 })];
+    expect(sortRows(mixed, { key: "recovery_factor", dir: "desc" }).map((r) => r.name)).toEqual(["y", "x", "old"]);
+    expect(sortRows(mixed, { key: "excluded_trades", dir: "asc" }).map((r) => r.name)).toEqual(["y", "x", "old"]);
+  });
+
   it("sorts names A to Z first and flips the sorted column on a second click", () => {
     expect(nextSort({ key: "net", dir: "desc" }, "name")).toEqual({ key: "name", dir: "asc" });
     expect(nextSort({ key: "net", dir: "desc" }, "net")).toEqual({ key: "net", dir: "asc" });

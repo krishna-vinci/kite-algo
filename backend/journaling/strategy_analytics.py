@@ -37,6 +37,11 @@ def _trade_ref(trade):
 
 def performance_metrics(trades):
     closed = _eligible(trades)
+    excluded = sum(
+        trade.get("closed_at") is not None and trade["status"] != "open"
+        and (trade["status"] != "closed" or trade["pnl"]["net"] is None)
+        for trade in trades
+    )
     wins, losses = [], []
     by_day = defaultdict(lambda: ZERO)
     per_trade, per_day = [], []
@@ -67,6 +72,9 @@ def performance_metrics(trades):
         "avg_loss": sum(losses, ZERO) / len(losses) if losses else None,
         "profit_factor": sum(wins, ZERO) / abs(sum(losses, ZERO)) if losses else None,
         "max_drawdown": drawdown,
+        # Both terms use the same closed-trade INR curve, starting at zero.
+        "recovery_factor": equity / drawdown if drawdown else None,
+        "excluded_trades": excluded,
         "avg_holding_seconds": sum(trade["holding_seconds"] for trade in closed) / count if count else None,
         "slippage": sum(slippage, ZERO) if slippage else None,
         "by_exit_reason": _breakdown(closed, _exit_reason),

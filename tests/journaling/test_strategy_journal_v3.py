@@ -51,6 +51,8 @@ def test_performance_metrics_use_net_returns_and_fraction_win_rate():
     assert metrics["avg_loss"] == Decimal("-50")
     assert metrics["profit_factor"] == Decimal("6")
     assert metrics["max_drawdown"] == Decimal("50")
+    assert metrics["recovery_factor"] == Decimal("5")
+    assert metrics["excluded_trades"] == 0
     assert metrics["avg_holding_seconds"] == 600
     assert metrics["slippage"] == -30
     assert metrics["best_trade"] == {"trade_id": "trade-1", "net": Decimal("200")}
@@ -71,6 +73,18 @@ def test_performance_metrics_null_when_no_closed_trades():
     assert metrics["avg_win"] is None and metrics["avg_loss"] is None
     assert metrics["profit_factor"] is None and metrics["best_trade"] is None
     assert metrics["max_drawdown"] == 0 and metrics["net"] == 0
+    assert metrics["recovery_factor"] is None and metrics["excluded_trades"] == 0
+
+
+def test_comparison_discloses_unpriced_closes_and_does_not_invent_recovery():
+    missing = _trade(2, 100)
+    missing["pnl"]["net"] = None
+    report = strategy_comparison([_trade(1, 50), missing, _trade(3, -20, strategy_id="hs_b")], "strategy")
+    first, second = [row["metrics"] for row in report["rows"]]
+    assert first["excluded_trades"] == 1 and first["recovery_factor"] is None
+    assert second["excluded_trades"] == 0 and second["recovery_factor"] == -1
+    assert report["account_total"]["recovery_factor"] == Decimal("1.5")
+    assert report["account_total"]["excluded_trades"] == 1
 
 
 def test_day_summary_win_rate_is_a_fraction():
