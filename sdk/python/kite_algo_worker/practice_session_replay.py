@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 from .cadence import Lookback, Trigger, _investment_proposal, _readonly
 from .hosted import ChildContext
-from .practice import CoverageError, _digest, _integer, _json, _proposal_digest, _time
+from .practice import CoverageError, _ACCEPTED, _NO_EXECUTION, _digest, _integer, _json, _proposal_digest, _time
 
 
 class _Session:
@@ -113,6 +113,7 @@ class _Session:
                        "proposal": None, "notes": [], "outcome": "no_op"}
         sim.staged = None
         sim.evaluations.append(sim.current)
+        sim.interrupt("worker")
         result = callback(_readonly(inputs))
         if not isinstance(result, dict) or set(result) != {"next_state", "proposal"}:
             raise CoverageError("invalid replay session decision")
@@ -121,8 +122,12 @@ class _Session:
             result = {"proposal": None, "next_state": self.state}
         proposal = result["proposal"]
         expected = None if proposal is None else _proposal_digest(proposal, full=True)
-        if expected != row["proposal_sha256"] or _digest(_json(result["next_state"])) != row["state_after_sha256"]:
-            raise CoverageError("session replay decision differs from observed paper decision")
+        if expected != row["proposal_sha256"]:
+            sim.current.update(outcome="proposal_changed", proposal=proposal)
+            raise CoverageError("session replay proposal differs from observed paper decision")
+        if _digest(_json(result["next_state"])) != row["state_after_sha256"]:
+            sim.current.update(outcome="state_changed", proposal=proposal)
+            raise CoverageError("session replay state differs from observed paper decision")
         self.state = result["next_state"]
         self.plan = None
         self.proposal = None
@@ -155,19 +160,18 @@ class _Session:
             raise CoverageError("execution request has no matching paper observation")
         self._pop()
         self._time(row)
+        sim.interrupt("reject", "network")
         sim.paper_observations.append({"evaluation_id": sim.current["evaluation_id"],
                                       "available_at": row["available_at"], "state": row["status"],
                                       "proposal_sha256": _proposal_digest(self.proposal, full=True)})
-        if row["status"] in {"accepted", "approved", "queued", "dispatching", "executed", "no_op"}:
+        if row["status"] in _ACCEPTED:
             # The decision already owns its displayed proposal. The local
             # simulator consumes the same proposal once for its own fill model.
             sim.current["proposal"] = None
             sim.submit_and_request_execution(self.proposal, idempotency_key=idempotency_key)
-            if sim.staged:
-                sim.orders, structure = sim.staged
-                sim.request_id = sim.current["evaluation_id"]
-                if structure is not None:
-                    sim.structures[structure[0]] = structure[1]
+            sim._schedule()
+        elif row["status"] not in _NO_EXECUTION:
+            raise CoverageError("session execution acceptance unavailable")
         self.plan = None
         return {"status": row["status"]}
 
@@ -195,5 +199,3 @@ def replay_session(simulation, main, start, frames):
     playback._market()
     if not playback.driven or playback.next_frame is not None:
         raise CoverageError("strategy did not consume the recorded session")
-    for evaluation in simulation.evaluations:
-        evaluation["sha256"] = _digest(_json(evaluation))

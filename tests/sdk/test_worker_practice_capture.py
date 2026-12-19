@@ -7,7 +7,7 @@ import pytest
 
 from kite_algo_worker import hosted
 from kite_algo_worker import cadence as cadence_module
-from kite_algo_worker.practice import CoverageError, _proposal_digest, read_recording, run_practice, run_replay
+from kite_algo_worker.practice import CoverageError, _proposal_digest, compare_replay, read_recording, run_practice, run_replay
 from kite_algo_worker.practice_capture import TAPE_NAME, run_recorded_practice
 
 
@@ -123,6 +123,19 @@ def test_hosted_paper_observations_are_sanitized_and_replay_same_source(setup, m
     assert replay["evaluations"][0]["proposal"]["payload"] == ctx.run.proposals[0][0]["payload"]
     assert replay["paper_observations"][0]["state"] == "accepted"
     assert replay["journal"][0]["quantity"] == 2
+    candidate = source.with_name("changed.py")
+    candidate.write_text(SOURCE.replace('ctx.params["quantity"]', '3'))
+    trial = compare_replay(source, tape, candidate=candidate)["candidate"]
+    assert trial["coverage"] == "incomplete" and not trial["journal"]
+    assert "paper_observations" not in trial and not trial["pending"]
+    missing = run_practice(source, header, frames[:2] + frames[3:])
+    assert missing["coverage"] == "incomplete" and not missing["journal"]
+    assert missing["blockers"] == ["missing recorded paper response"]
+    for status in ("rejected", "dispatch_unresolved"):
+        frames[2]["state"] = status
+        result = run_practice(source, header, frames)
+        assert not result["journal"] and not result["positions"]
+        assert result["coverage"] == ("complete" if status == "rejected" else "incomplete")
 
 
 @pytest.mark.parametrize("reason", ["live", "mismatch", "overflow"])
@@ -233,6 +246,8 @@ def test_ordered_session_replays_real_cadence_callbacks_and_fingerprints(setup, 
         return result
 
     def request(plan_id, **_):
+        nonlocal current
+        current += timedelta(milliseconds=500)
         requests.append(plan_id)
         return {"status": "queued", "request_id": "private-request"}
 
@@ -267,6 +282,20 @@ def test_ordered_session_replays_real_cadence_callbacks_and_fingerprints(setup, 
     assert len(report["evaluations"]) == 3
     assert report["paper_observations"][0]["state"] == "queued"
     assert report["journal"][0]["quantity"] == 2
+    candidate = source.with_name("changed.py")
+    candidate.write_text(SESSION_SOURCE.replace("count + 1", "count + 2"))
+    trial = compare_replay(source, tape, candidate=candidate)["candidate"]
+    assert trial["coverage"] == "incomplete" and not trial["journal"]
+    assert trial["evaluations"][0]["outcome"] == "state_changed"
+    assert "paper_observations" not in trial
+    for fault in ("network", "reject"):
+        comparison = compare_replay(source, tape, fault=fault)
+        assert comparison["candidate"]["journal"] == []
+        assert comparison["first_divergence"]["at"] == (start + timedelta(milliseconds=500)).isoformat()
+        assert comparison["candidate"]["evaluations"][0]["at"] == start.isoformat()
+    interrupted = compare_replay(source, tape, fault="worker", at=2)
+    assert interrupted["first_divergence"]["evaluation_id"].endswith(":1")
+    assert len(interrupted["candidate"]["journal"]) == 1
     frames[2]["state_after_sha256"] = "0" * 64
     assert run_practice(source, header, frames)["coverage"] == "incomplete"
 
@@ -340,6 +369,9 @@ def main(ctx):
     report = run_replay(source, tape)
     assert report["coverage"] == "complete"
     assert len(report["evaluations"]) == len(expected)
+    candidate = source.with_name("same.py")
+    candidate.write_text(source.read_text() + "\n# equivalent strategy")
+    assert compare_replay(source, tape, candidate=candidate)["first_divergence"] is None
     header, frames = read_recording(tape)
     if catch_up:
         assert frames[1]["watermark"]["catch_up"] is True

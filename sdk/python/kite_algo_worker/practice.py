@@ -16,6 +16,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+from itertools import zip_longest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -24,10 +25,17 @@ from .hosted import ChildContext, load_strategy_main
 
 
 IST = timezone(timedelta(hours=5, minutes=30))
+_FAULTS = ("worker", "network", "reject")
+_ACCEPTED = {"accepted", "approved", "queued", "dispatching", "executed"}
+_NO_EXECUTION = {"rejected", "refused", "cancelled", "expired", "no_op"}
 
 
 class CoverageError(ValueError):
     """An observation or operation needed to simulate the strategy is unsupported."""
+
+
+class _Interrupted(BaseException):
+    """End the scenario even if the trusted strategy catches SDK exceptions."""
 
 
 def _json(value):
@@ -241,7 +249,7 @@ class _Order:
 
 
 class _Simulation:
-    def __init__(self, header, scratch):
+    def __init__(self, header, scratch, *, fault=None, at=1):
         self.header = header
         self.scratch = scratch
         self.contracts = {}
@@ -290,6 +298,19 @@ class _Simulation:
         self.current = None
         self.staged = None
         self.request_id = None
+        self.fault = fault
+        self.fault_at = at
+        self.interruption = None
+        self.awaiting_outcome = False
+
+    def interrupt(self, *faults):
+        if self.fault not in faults or self.fault_at != len(self.evaluations):
+            return
+        outcome = {"reject": "rejected", "worker": "worker_interrupted", "network": "acceptance_unknown"}[self.fault]
+        self.interruption = {"fault": self.fault, "evaluation_id": self.current["evaluation_id"],
+                             "at": self.now.isoformat(), "outcome": outcome}
+        self.current["outcome"] = outcome
+        raise _Interrupted(f"simulated {self.fault} fault: {outcome}")
 
     def _contract(self, identity, at=None):
         if type(identity) not in (str, int):
@@ -413,6 +434,8 @@ class _Simulation:
             raise CoverageError("execution idempotency key was already used by another evaluation")
         self.request_keys.add(idempotency_key)
         self.current["proposal"] = json.loads(_json(proposal))
+        if self.evaluation_ids:
+            self.interrupt("reject", "network")
         if self.header.get("signal_only") is True:
             self.current["outcome"] = "signal_only"
             return {"status": "signal_only"}
@@ -502,7 +525,7 @@ class _Simulation:
                                  "at": self.now.isoformat()})
             self.orders = []
             if any(self.positions.values()):
-                self.blockers.append("execution stopped with remaining simulated exposure")
+                raise CoverageError("execution stopped with remaining simulated exposure")
             return
         self.cash = cash
         self.positions[contract.contract_id] += order.direction * size
@@ -530,7 +553,7 @@ class _Simulation:
             self._evaluate(frame, main)
             return
         if kind == "paper_outcome":
-            if (self.header.get("environment") != "paper" or not self.current
+            if (not self.awaiting_outcome or not self.current
                     or frame.get("evaluation_id") != self.current["evaluation_id"]):
                 raise CoverageError("unbound paper outcome observation")
             proposal = self.current.get("proposal")
@@ -539,6 +562,13 @@ class _Simulation:
                 raise CoverageError("replay proposal differs from observed paper proposal")
             self.paper_observations.append({"evaluation_id": frame["evaluation_id"], "available_at": now.isoformat(),
                                             "state": frame["state"], "proposal_sha256": frame["proposal_sha256"]})
+            self.awaiting_outcome = False
+            if frame["state"] in _ACCEPTED:
+                self._schedule()
+            else:
+                self.current["outcome"] = frame["state"]
+                if frame["state"] not in _NO_EXECUTION:
+                    raise CoverageError("paper execution acceptance unavailable")
             return
         contract = self.contracts.get(frame["contract_id"])
         if (contract is None or not contract.available(now)
@@ -592,6 +622,13 @@ class _Simulation:
         if executable and now - observed <= self.max_age:
             self._fill(contract, row, observed)
 
+    def _schedule(self):
+        if self.staged:
+            self.orders, structure = self.staged
+            self.request_id = self.current["evaluation_id"]
+            if structure is not None:
+                self.structures[structure[0]] = structure[1]
+
     def _evaluate(self, frame, main):
         key = frame["evaluation_id"]
         if not isinstance(key, str) or not key.strip() or key in self.evaluation_ids:
@@ -599,25 +636,30 @@ class _Simulation:
         self.evaluation_ids.add(key)
         self.config.hosted_occurrence = {**frame, "at": self.now.isoformat()}
         self.current = {"evaluation_id": key, "at": self.now.isoformat(), "proposal": None, "notes": [], "outcome": "no_op"}
+        self.evaluations.append(self.current)
         self.staged = None
         ctx = ChildContext(params=json.loads(_json(self.header.get("params", {}))), client=self, run=self,
                            scratch=self.scratch, template_id="offline-practice", execution_mode="paper", run_id=self.run_id)
         try:
+            self.interrupt("worker")
             code = main(ctx)
             if code not in (None, 0):
                 raise CoverageError("strategy returned a failure status")
-            if self.staged:
-                self.orders, structure = self.staged
-                self.request_id = key
-                if structure is not None:
-                    self.structures[structure[0]] = structure[1]
+            self.awaiting_outcome = self.header.get("environment") == "paper" and self.current["proposal"] is not None
+            if not self.awaiting_outcome:
+                self._schedule()
         except CoverageError as exc:
             self.blockers.append(f"{key}: {exc}")
             self.current["outcome"] = "blocked"
-        self.current["sha256"] = _digest(_json(self.current))
-        self.evaluations.append(self.current)
 
     def report(self, source_sha256):
+        if self.awaiting_outcome:
+            self.current["outcome"] = "blocked"
+            if not self.blockers:
+                self.blockers.append("missing recorded paper response")
+        for evaluation in self.evaluations:
+            evaluation.pop("sha256", None)
+            evaluation["sha256"] = _digest(_json(evaluation))
         if not self.evaluations:
             self.blockers.append("recording contains no evaluated observations")
         if self.orders:
@@ -635,6 +677,8 @@ class _Simulation:
             report["cash"] = _money(self.cash)
         if self.paper_observations:
             report["paper_observations"] = self.paper_observations
+        if self.interruption:
+            report["interruption"] = self.interruption
         report["sha256"] = _digest(_json(report))
         return report
 
@@ -645,19 +689,25 @@ def run_practice(source, header, frames):
     source_sha256 = _digest(source_bytes)
     if not isinstance(header, dict) or source_sha256 != header.get("source_sha256"):
         raise CoverageError("strategy source does not match the recording")
+    return _play(source_bytes, header, frames)
+
+
+def _play(source_bytes, header, frames, *, fault=None, at=1):
     try:
         with TemporaryDirectory(prefix="kite-practice-") as directory:
             scratch = Path(directory) / "scratch"
             scratch.mkdir()
             snapshot = Path(directory) / "strategy.py"
             snapshot.write_bytes(source_bytes)
-            simulation = _Simulation(header, scratch)
+            simulation = _Simulation(header, scratch, fault=fault, at=at)
             main = load_strategy_main(str(snapshot))
             frames = iter(frames)
             for frame in frames:
                 try:
                     if not isinstance(frame, dict):
                         raise CoverageError("invalid practice frame")
+                    if simulation.awaiting_outcome and frame.get("type") != "paper_outcome":
+                        raise CoverageError("missing recorded paper response")
                     if frame.get("type") == "restart":
                         now = _time(frame["available_at"])
                         if simulation.now is not None and now < simulation.now:
@@ -672,10 +722,12 @@ def run_practice(source, header, frames):
                         replay_session(simulation, main, frame, frames)
                         break
                     simulation.apply(frame, main)
-                except CoverageError as exc:
+                    if simulation.blockers:
+                        break
+                except (CoverageError, _Interrupted) as exc:
                     simulation.blockers.append(str(exc))
                     break
-            return simulation.report(source_sha256)
+            return simulation.report(_digest(source_bytes))
     except (KeyError, TypeError) as exc:
         raise CoverageError(f"missing or invalid practice input: {exc}") from None
 
@@ -683,6 +735,10 @@ def run_practice(source, header, frames):
 def run_replay(source, recording, *, max_bytes=16 * 1024 * 1024):
     """Validate an on-disk recording and replay it with the same local adapter."""
     header, frames = read_recording(recording, max_bytes=max_bytes)
+    return _verified_replay(source, header, frames)
+
+
+def _verified_replay(source, header, frames):
     report = run_practice(source, header, frames)
     expected = header.get("expected_report_sha256")
     if expected is not None and report["sha256"] != expected:
@@ -690,13 +746,92 @@ def run_replay(source, recording, *, max_bytes=16 * 1024 * 1024):
     return report
 
 
+def _first_divergence(baseline, trial):
+    def timestamp(row):
+        return row.get("available_at") or row["at"]
+
+    changes = []
+    interruption = trial.get("interruption", {})
+    for section in ("evaluations", "journal", "paper_observations"):
+        for old, new in zip_longest(baseline.get(section, []), trial.get(section, [])):
+            if old == new:
+                continue
+            first = min((row for row in (old, new) if row), key=lambda row: _time(timestamp(row)))
+            at = timestamp(first)
+            # A session request may arrive after the original decision and intervening fills.
+            if (section == "evaluations" and old and new and interruption.get("fault") in {"network", "reject"}
+                    and old["evaluation_id"] == new["evaluation_id"] == interruption["evaluation_id"]
+                    and old["proposal"] == new["proposal"] and old["notes"] == new["notes"]):
+                at = interruption["at"]
+            changes.append({"section": section, "at": at, "evaluation_id": first.get("evaluation_id"),
+                            "baseline": old, "candidate": new})
+            break
+    if changes:
+        # A quote can fill an earlier order at the same timestamp as the
+        # next evaluation. Break ties by the order of their decisions.
+        order = {row["evaluation_id"]: i for i, row in enumerate(baseline["evaluations"])}
+        return min(changes, key=lambda row: (_time(row["at"]), order.get(row["evaluation_id"], len(order))))
+    if trial["blockers"]:
+        return {"section": "coverage", "reason": trial["blockers"][0]}
+    return None
+
+
+def compare_replay(source, recording, *, candidate=None, fault=None, at=1, slippage_bps=None,
+                   max_bytes=16 * 1024 * 1024):
+    """Check the original first, then run a trusted variant against the same virtual clock.
+
+    A worker interruption precedes evaluation N (one-based). A network loss
+    or rejection stops at its request. No acceptance, recovery or later fills
+    are inferred. Synthetic tapes can price changed targets from recorded depth.
+    Bound paper replies and state fingerprints cannot transfer to changed decisions.
+    """
+    if fault is not None and fault not in _FAULTS:
+        raise CoverageError("unknown replay fault")
+    _integer(at, minimum=1)
+    if not fault and at != 1:
+        raise CoverageError("an evaluation number requires a fault")
+    header, frames = read_recording(recording, max_bytes=max_bytes)
+    if header.get("full_proposal_fingerprint") is not True and any(
+            isinstance(f, dict) and f.get("type") == "paper_outcome" for f in frames):
+        raise CoverageError("paper comparison requires full proposal fingerprints")
+    if slippage_bps is not None:
+        if header.get("signal_only") or _number(slippage_bps) >= 10000:
+            raise CoverageError("slippage requires execution replay and less than 10000 bps")
+    baseline = _verified_replay(source, deepcopy(header), deepcopy(frames))
+    if baseline["coverage"] != "complete":
+        raise CoverageError("incomplete baseline: " + baseline["blockers"][0])
+    source_bytes = Path(source if candidate is None else candidate).read_bytes()
+    if candidate is None and _digest(source_bytes) != header["source_sha256"]:
+        raise CoverageError("strategy source changed during comparison")
+    settings = dict(header)
+    if slippage_bps is not None:
+        settings["slippage_bps"] = str(slippage_bps)
+    observations_sha256 = _digest(_json([header, frames]))
+    trial = _play(source_bytes, settings, frames, fault=fault, at=at)
+    if fault and not trial.get("interruption") and not trial["blockers"]:
+        raise CoverageError("fault target was not reached")
+    result = {"coverage": trial["coverage"], "observations_sha256": observations_sha256,
+              "baseline": baseline, "candidate": trial, "first_divergence": _first_divergence(baseline, trial),
+              "scenario": {"slippage_bps": settings["slippage_bps"], "fault": fault, "at": at if fault else None}}
+    result["sha256"] = _digest(_json(result))
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("recording", type=Path)
+    parser.add_argument("--compare", type=Path, metavar="CANDIDATE", help="compare trusted source on the same tape")
+    parser.add_argument("--fault", choices=_FAULTS, help="interrupt a comparison at the selected evaluation")
+    parser.add_argument("--at", type=int, default=1, help="one-based fault evaluation (default 1)")
+    parser.add_argument("--slippage-bps", help="override simulated slippage in the comparison only")
     args = parser.parse_args()
     try:
-        report = run_replay(args.source, args.recording)
+        if args.compare or args.fault or args.slippage_bps is not None or args.at != 1:
+            report = compare_replay(args.source, args.recording, candidate=args.compare, fault=args.fault,
+                                    at=args.at, slippage_bps=args.slippage_bps)
+        else:
+            report = run_replay(args.source, args.recording)
     except (CoverageError, OSError) as exc:
         parser.exit(1, f"replay blocked: {exc}\n")
     print(json.dumps(report, indent=2))
@@ -704,4 +839,6 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # Session replay imports CoverageError from the package module.
+    from .practice import main as cli
+    raise SystemExit(cli())
