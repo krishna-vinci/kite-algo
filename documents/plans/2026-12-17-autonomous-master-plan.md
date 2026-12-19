@@ -3,7 +3,7 @@
 Owner goal (17 Dec 2026): reach a fully autonomous algo trading AND investing standard: code strategies of every
 cadence (every tick/second to monthly), running 24/7 where markets are open, self-healing, safe, and easy to use.
 
-**Current working plan** · [Platform essentials](#platform-essentials) · [Groups 6–8](#practice-investing-analytics) · [Latest engineering checkpoint](#expansion-verification). Sections 0 and 0b govern authority and risk. Section 4.9 governs qualification.
+**Current working plan** · [Platform essentials](#platform-essentials) · [Groups 6–8](#practice-investing-analytics) · [Latest engineering checkpoint](#reliability-checkpoint). Sections 0 and 0b govern authority and risk. Section 4.9 governs qualification.
 
 Process (owner-defined):
 1. DeepSeek (small assistant, reads and summarises only): compare kite-algo with OpenAlgo, list where we lag. -> §2
@@ -1117,3 +1117,17 @@ Feature work is frozen. The proposed pilot is one fresh, single-cycle, server-pr
 | 8 | `8f35f01` adds recovery factor, excluded closures, timeline warnings and setup guidance. |
 
 **Remaining gates.** The archived 16 December runs had balanced trades, active protection owners and no position projections for their bound setups. Similar rows belonged to other strategies. Reconcile both exceptions with broker evidence before a live pilot. Prove isolation and image rollback in a matching stack. Keep live restart off. Recheck fundamentals coverage after an authorized refresh, resolve the two existing test discrepancies and the combined-suite time-exit failure and qualify capacity before scaling. Preserve the H1 cutoff by 15:10 IST pending calendar verification. Keep §4.9 practice sessions and separately approved real-money proofs outstanding.
+
+<a id="reliability-checkpoint"></a>
+### 5.13 Reliability checkpoint · 19 December 2026
+
+[Changes, tests, measurements and remaining limits](../operations/2026-12-19-reliability-followup.md). Local commits only. The disposable Compose project was authorized separately. No production or broker activity.
+
+| Item | Verified locally | Remaining |
+|---|---|---|
+| 1.1 · `bb31db5` | Two 16 December runs had balanced archived fills across six legs but active owners. Corrected the misleading protection status. The report includes run status and owner action. | Broker reconciliation and authorized disposition of both historical owners. No automatic cleanup. |
+| 1.2 · `8285213` | Cross-UID checks, paper restart, session access, loopback alerting and gateway interruption/recovery exercised. The three §5.12 test discrepancies are fixed. | The default container denied the namespace probe. Keep live restart off until the real sandbox and restart drill pass. |
+| 1.3 · `2c0d4f5` | Isolated image upgrade and rollback with synthetic HTTP, separate grant and writer handoff through schema rollback. Release archives the runner revision's compatible configuration. | Full-stack exit continuity during rollback still needs evidence. |
+| 1.4 · `98ce49b` | All 905 decisions committed in each run. With 20 SDK processes, protection p99 rose from 0.354 to 0.584 ms. Original mode rose from 0.356 to 0.820 ms. | Both exceeded the 10% gate. Keep capacity and calendar restrictions. |
+
+The packaged Python SDK replay ran as the child user. The previous and candidate packages both report version 0.14.0. Check the runner revision and installed features. No package publication, live approval or practice credit. Fundamentals refresh and §4.9 proofs remain separate.

@@ -12,6 +12,13 @@ and tracks fills and protection. Enable the version's data and trade
 capabilities for the two paper examples below.
 The convenience methods below require an SDK from this checkout and a hosted
 runner built with it.
+Both the earlier and updated local builds report version 0.14.0. To check
+for the new helpers in the installed package, run this in the same Python
+environment as the worker.
+
+```sh
+python -c 'from kite_algo_worker.hosted import ChildContext; from kite_algo_worker.practice import compare_replay; print(ChildContext.ready_book, compare_replay)'
+```
 
 | Need | Call |
 | --- | --- |
@@ -162,7 +169,8 @@ below for an interrupted decision.
   builds an absolute proposal from the frozen input.
 - `ctx.report_execution(request, exit_at=deadline)` prints request status,
   waits up to 90 seconds or the optional earlier deadline and returns a
-  child exit code. Zero means dispatched. Verify fills in the book.
+  child exit code. Zero means the request reached `executed`. Verify actual
+  fills separately in the strategy book or option run.
   A polling timeout raises `TimeoutError`. Inspect that same request with
   `ctx.run.execution_request(request_id)` before considering another action.
 

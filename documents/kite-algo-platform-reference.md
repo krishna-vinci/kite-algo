@@ -1391,6 +1391,15 @@ and the [Python walkthroughs](../sdk/python/README.md). These changes require ro
   views show excluded closures. `frontend-next/features/strategies/components/timeline-feed.tsx`
   offers a warnings filter and starts on the full timeline.
 
+### Reliability checks · 19 December 2026
+
+- `backend/strategies/reconciliation_service.py` checks live protection owners for the bound setup.
+  The operator can see option run status, action and publication evidence when a worker says settled
+  but the setup still has protection. This check never releases ownership.
+- `scripts/release.sh` reads the runner image's revision label and saves the matching Compose inputs
+  in `runner-compose.tar` if available. Check for an older health command when rolling back the runner.
+  See [the isolated rehearsal and limits](operations/2026-12-19-reliability-followup.md).
+
 ## 14. Working conventions
 
 - Testing policy, PostgreSQL rules and never deleting evidence: see `AGENTS.md`. For the repo map and ownership
