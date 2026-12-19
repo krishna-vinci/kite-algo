@@ -260,3 +260,28 @@ def test_bucket_gate_never_active_returns_none():
         86400, "session_close", now, session_gate=lambda at: (False, "x")
     )
     assert bucket is None
+
+
+def test_saved_strength_scan_uses_completed_weeks_and_volume():
+    from sdk.python.examples.ranked_scan import strength_scan
+
+    class History:
+        def recent_bars(self, key, timeframe, limit):
+            bars = [_Bar(T0 - timedelta(days=i), 100 - i, 100) for i in range(30, 0, -1)]
+            bars += [_Bar(T0, 120, 500 if key != "quiet" else 100)]
+            forming = _Bar(T0 + timedelta(hours=1), 1, 1)
+            forming.final = False
+            return bars[-2:] if key == "cold" else bars + [forming]
+
+    scan = strength_scan("my-list")
+    daily = _evaluate(_screener_doc(), History(), ["strong"], as_of=T0)
+    assert "weekly_close_dates" not in daily["data_freshness"]
+    assert "weekly_change_pct" not in daily["members"][0].values
+    outcome = _evaluate(scan, History(), ["strong", "quiet", "cold"], as_of=T0 + timedelta(hours=1))
+    strong, quiet, cold = outcome["members"]
+    assert strong.passed and strong.rank == 1
+    assert strong.values["weekly_change_pct"] == pytest.approx(100 * (97 / 90 - 1))
+    assert strong.values["close"] == 120
+    assert not quiet.passed and quiet.exclusion_reason == "condition_filter"
+    assert cold.matched is None
+    assert outcome["status"] == "partial"

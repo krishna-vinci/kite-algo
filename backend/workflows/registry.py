@@ -47,6 +47,7 @@ FIELDS: Mapping[str, dict] = {
     # pipeline from the latest completed daily candles — % change vs the
     # previous close and traded turnover (close x volume). Rejected for
     # regular alert documents, which have no stored-scan data path.
+    "weekly_change_pct": {"unit": "percent", "warmup_bars": 10, "screener_only": True},
     "change_pct": {"unit": "percent", "warmup_bars": 2, "screener_only": True},
     "turnover": {"unit": "currency_volume", "warmup_bars": 1, "screener_only": True},
 }

@@ -243,7 +243,7 @@ class ScreenerCandleWarmer:
             ts = getattr(bar, "ts", None)
             if ts is None:
                 continue
-            if _as_utc(ts) > _as_utc(as_of):
+            if getattr(bar, "final", True) is False or _as_utc(ts) > _as_utc(as_of):
                 continue
             if applies_daily_finality(session) and not daily_session_is_final(
                 session, bar_session_date(ts), self._clock()

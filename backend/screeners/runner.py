@@ -186,6 +186,14 @@ class ScreenerPipeline:
 
         results: List[MemberResult] = []
         candle_max_ts: Optional[datetime] = None
+        candle_dates = set()
+        rank = document.screener.rank if document.screener else None
+        uses_weekly = bool(rank and rank.by.name == "weekly_change_pct") or any(
+            operand and operand.name == "weekly_change_pct"
+            for stage in document.stages
+            for condition in (*stage.conditions, *stage.any_conditions, *stage.not_conditions)
+            for operand in (condition.left, condition.right)
+        )
         forming_excluded = 0
 
         for key in universe_members:
@@ -193,6 +201,7 @@ class ScreenerPipeline:
             forming_excluded += dropped_forming
             if bars:
                 latest_ts = bars[-1].ts
+                candle_dates.add(bar_session_date(latest_ts).isoformat())
                 if candle_max_ts is None or latest_ts > candle_max_ts:
                     candle_max_ts = latest_ts
             if not bars:
@@ -206,7 +215,7 @@ class ScreenerPipeline:
                 )
                 continue
             context = dict(context_loader(key) or {}) if context_loader is not None else {}
-            result = self._evaluate_member(document, terminal, key, bars, context, as_of)
+            result = self._evaluate_member(document, terminal, key, bars, context, as_of, uses_weekly)
             results.append(result)
 
         if terminal is not None and document.screener is not None and document.screener.rank is not None:
@@ -233,7 +242,12 @@ class ScreenerPipeline:
             "candle_max_ts": candle_max_ts.isoformat() if candle_max_ts else None,
             "as_of": as_of.isoformat(),
         }
-        if applies_daily_finality(session):
+        # A maximum alone can conceal a late member behind another symbol.
+        freshness["candle_dates"] = sorted(candle_dates)
+        weekly = {tuple(r.values["weekly_close_dates"]) for r in results if "weekly_close_dates" in r.values}
+        if weekly:
+            freshness["weekly_close_dates"] = list(next(iter(weekly))) if len(weekly) == 1 else []
+        if applies_daily_finality(session) or forming_excluded:
             freshness["candle_finality_session"] = session
             freshness["forming_candles_excluded"] = forming_excluded
         return {
@@ -266,7 +280,9 @@ class ScreenerPipeline:
             ts = self._ts(bar)
             if ts is None or ts > as_of:
                 continue
-            if cutoff and not daily_session_is_final(session, bar_session_date(ts), now):
+            if getattr(bar, "final", True) is False or (
+                cutoff and not daily_session_is_final(session, bar_session_date(ts), now)
+            ):
                 forming += 1
                 continue
             consumed.append(bar)
@@ -292,6 +308,7 @@ class ScreenerPipeline:
         bars: Sequence[Observation],
         context: dict,
         as_of: datetime,
+        uses_weekly: bool,
     ) -> MemberResult:
         latest = bars[-1]
         engine = FeatureEngine()
@@ -333,6 +350,26 @@ class ScreenerPipeline:
             features.setdefault("field:change_pct", change_pct)
         if turnover is not None:
             features.setdefault("field:turnover", turnover)
+        if uses_weekly:
+            # Latest stored closes in the two prior ISO weeks, excluding the
+            # evaluation week even on Friday. Never bridge an absent week.
+            day = bar_session_date(as_of)
+            monday = day - timedelta(days=day.weekday())
+            closes = {}
+            for bar in reversed(bars):
+                date = bar_session_date(bar.ts)
+                days_back = (monday - date).days
+                if days_back > 14:
+                    break
+                if days_back > 0:
+                    week = 1 if days_back <= 7 else 2
+                    closes.setdefault(week, (date, _finite(bar.close)))
+            if len(closes) == 2:
+                (start, first), (end, last) = closes[2], closes[1]
+                if first and first > 0 and last is not None:
+                    values["weekly_close_dates"] = [start.isoformat(), end.isoformat()]
+                    values["weekly_change_pct"] = 100 * (last / first - 1)
+                    features["field:weekly_change_pct"] = values["weekly_change_pct"]
         values["change_pct"] = change_pct
         values["turnover"] = turnover
         for meta_key in ("fundamentals.acquired_at", "fundamentals.as_of_date"):

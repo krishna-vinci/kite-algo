@@ -174,3 +174,18 @@ def test_warming_does_not_advance_fill_cursor(session, book):
     session.client.begin_decision.assert_not_called()
     assert feedback.poll_owned(callback, now=OPEN)[0]["status"] == "noop"
     callback.assert_called_once()
+
+
+def test_published_scan_membership_duplicate_after_restart(session):
+    from kite_algo_worker.screening import RankedScan
+
+    callback = Mock(return_value={"proposal": None, "next_state": {}})
+    tokens = {"A": 1, "B": 2}
+    for i, keys in enumerate([("A",), ("B",)]):
+        stamp = (OPEN + timedelta(seconds=i)).isoformat()
+        scan = RankedScan("workflow", str(i), 3, stamp, stamp, {}, {}, {}, keys)
+        scan.notify(source(session, "screener"), callback, tokens, now=stamp)
+        repeated = scan.notify(source(session, "screener"), callback, tokens, now=stamp)
+        assert repeated["status"] == "duplicate"
+    callback.assert_called_once()
+    assert callback.call_args.args[0]["event"] == {"entered": (2,), "left": (1,)}
