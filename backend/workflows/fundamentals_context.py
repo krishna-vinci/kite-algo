@@ -21,7 +21,7 @@ import math
 import threading
 import time
 from collections import OrderedDict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from sqlalchemy import text
@@ -146,12 +146,45 @@ class FundamentalsLoader:
                 self._cache.pop(symbol, None)
 
     # ------------------------------------------------------------------
-    def _fetch(self, symbol: str) -> Optional[dict]:
+    def for_scan(self, document, as_of: datetime):
+        """Bind a fresh lookup to one scan. Never use the tick cache for a rebalance."""
+        from backend.workflows.registry import operand_uses_fundamentals, stage_uses_fundamentals
+
+        rank = document.screener.rank if document.screener else None
+        if not (rank and operand_uses_fundamentals(rank.by)) and not any(
+            stage_uses_fundamentals(stage) for stage in document.stages
+        ):
+            return None
+        if as_of.tzinfo is None:
+            return None
+        cutoff = min(as_of.astimezone(timezone.utc), datetime.now(timezone.utc))
+
+        def lookup(key):
+            symbol = bare_symbol(key)
+            return self._fetch(symbol, cutoff=cutoff) if symbol else None
+
+        return lookup
+
+    def _fetch(self, symbol: str, *, cutoff: Optional[datetime] = None) -> Optional[dict]:
         query = (
             "SELECT " + ", ".join(_SELECT_COLUMNS) +
-            " FROM public.fundamentals_features "
+            " FROM public.fundamentals_features f "
             "WHERE symbol = :symbol AND statement_scope = :scope"
         )
+        params = {"symbol": symbol, "scope": self._statement_scope}
+        if cutoff is not None:
+            # A 304 confirms the old page without changing its acquisition time.
+            # Allow two nightly cycles, but never take data acquired after the scan.
+            params.update(cutoff=cutoff, since=cutoff - timedelta(days=2))
+            query += """
+                AND EXISTS (
+                    SELECT 1 FROM public.fundamentals_symbol_state s
+                    WHERE s.symbol=f.symbol AND s.statement_scope=f.statement_scope
+                      AND s.status IN ('success','unchanged')
+                      AND (s.statement_scope <> 'consolidated' OR s.source_url LIKE '%/consolidated/')
+                      AND s.last_success_at BETWEEN :since AND :cutoff
+                      AND f.scraped_at <= s.last_success_at
+                )"""
         try:
             session = self._session_factory()
         except Exception:
@@ -159,7 +192,7 @@ class FundamentalsLoader:
             return None
         try:
             row = session.execute(
-                text(query), {"symbol": symbol, "scope": self._statement_scope}
+                text(query), params
             ).mappings().first()
         except Exception:
             logger.warning(

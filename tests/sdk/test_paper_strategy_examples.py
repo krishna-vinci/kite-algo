@@ -10,7 +10,7 @@ from backend.options.market.service import OptionsMarketService
 from backend.options.strategy.ready_made import ReadyMadeRequest, build_ready_made
 from backend.strategies import cadence as calendar
 from backend.strategies.session_decisions import Begin, Commit
-from examples.hosted_platform.autonomy import h1_paper_spread, monthly_etf
+from examples.hosted_platform.autonomy import h1_paper_spread, monthly_etf, monthly_rotation
 from kite_algo_worker import hosted as sdk
 from kite_algo_worker.cadence import IST, Cadence
 from kite_algo_worker.client import AlgoWorkerConfig, KiteAlgoWorkerClient
@@ -207,7 +207,7 @@ def test_etf_uses_fresh_owned_units_and_one_period_claim(hosted, monkeypatch, ev
     assert len(executions) == int(status is not None)
 
 
-@pytest.mark.parametrize("example", [h1_paper_spread, monthly_etf])
+@pytest.mark.parametrize("example", [h1_paper_spread, monthly_etf, monthly_rotation])
 def test_examples_refuse_live_before_requesting_data(example):
     with pytest.raises(ValueError, match="paper"):
         example.main(SimpleNamespace(execution_mode="live"))
@@ -257,3 +257,94 @@ def test_report_shows_pending_then_submitted_without_claiming_fills(hosted, rece
     output = capsys.readouterr().out
     assert "request-pilot: awaiting_approval" in output
     assert "executed (submitted)" in output and "Check the strategy book or option run for fills" in output
+
+
+@pytest.mark.parametrize("issue", [None, "changed_pool", "changed_workflow", "old_quote", "unowned", "pending",
+                                   "missing_exchange_time", "stale_exchange_time"])
+def test_monthly_rotation_uses_only_verified_full_pool(hosted, receipt, monkeypatch, issue):
+    from backend.strategies.compiler.target_weights import _screen_snapshot
+    from kite_algo_worker.screening import read_scan
+
+    opened = datetime(2026, 12, 1, 9, 15, tzinfo=IST)
+    now = opened + timedelta(minutes=6)
+    day = opened.date().isoformat()
+    close = opened.replace(hour=15, minute=30).isoformat()
+    binding = dict(evaluation_kind="session_occurrence", occurrence_key=f"rotation:{day}",
+                   schedule_id="rotation", session_date=day, opens_at=opened.isoformat(),
+                   due_at=opened.isoformat(), closes_at=close, stop_at=close)
+    driver = Cadence.run_clock
+    monkeypatch.setattr(Cadence, "run_clock", lambda self, callback, **kw:
+                        driver(self, callback, clock=lambda: now, **kw))
+    monkeypatch.setattr(monthly_rotation, "read_scan", lambda ctx, name: read_scan(ctx, name, now=now))
+    members = ["NSE:A", "NSE:B", "NSE:C", "NSE:D"]
+    source = dict(source_workflow_id="w", workflow_revision_id="other" if issue == "changed_workflow" else "v",
+                  source_run_id="r", source_run_universe_revision=7,
+                  input_members_sha256=monthly_rotation._digest(members if issue != "changed_pool" else members[:3] + ["NSE:E"]),
+                  coverage=dict(expected=4, evaluated=4, qualifying=3, complete=True),
+                  as_of="2026-11-30T15:30:00+05:30", completed_at="2026-11-30T15:31:00+05:30",
+                  candle_dates=["2026-11-30"], weekly_close_dates=["2026-11-20", "2026-11-27"],
+                  ranked=["NSE:B", "NSE:A", "NSE:C"])
+    position = dict(exchange="NSE", tradingsymbol="D", product="CNC", net_quantity=4,
+                    instrument_token=99 if issue == "unowned" else 4)
+    calls = []
+    read = receipt("executed")
+
+    def respond(method, path, data, headers):
+        if path.endswith("/progress"):
+            return {"recorded": True}
+        if path.endswith("/positions"):
+            return {**PAPER_BOOK, "positions": [position], "pending": [{}] if issue == "pending" else []}
+        if path == "/api/worker/universes/rotation-ranked":
+            return dict(kind="screener", enabled=True, latest_members=members[:3],
+                        latest_coverage=dict(rejected=0, source_freshness=source))
+        if path == "/api/worker/universes/rotation-pool":
+            return dict(enabled=True, universe_id="p", latest_members=members)
+        if path == "/api/worker/universes/rotation-pool/revisions":
+            return dict(universe_id="p", revisions=[dict(revision_id="uuid", revision=7,
+                        members=members, member_count=4, coverage={"rejected": 0})])
+        if path == "/worker/market/calendar":
+            days = [now.date() - timedelta(days=i) for i in reversed(range(21))]
+            return dict(schema_version=1, source="fixture", retrieved_at=now.isoformat(), exchange="NSE",
+                        segment="CM", sessions=[dict(session_date=d.isoformat(), verified=True,
+                        session_type="HOLIDAY" if d.weekday() >= 5 else "REGULAR", closes_at="15:30") for d in days])
+        if path == "/worker/market/quotes":
+            return dict(missing=[], quotes=[dict(symbol=k, instrument_token=i, exchange="NSE", tradingsymbol=k[4:],
+                        instrument_type="EQ", last_price=100, is_stale=False,
+                        exchange_timestamp=None if issue == "missing_exchange_time" else (
+                            now - timedelta(days=1 if issue == "stale_exchange_time" else 0)).isoformat(),
+                        received_at=(now - timedelta(seconds=6 if issue == "old_quote" and i == 4 else 0)).isoformat())
+                        for i, k in enumerate(members, 1)])
+        if path == "/worker/decisions/checkpoint":
+            return {"watermark": {}}
+        if path == "/worker/decisions/begin":
+            Begin.model_validate(data)
+            assert data["trigger_key"] == "monthly:2026-12"
+            return {**data, "status": "claimed", "evaluation_id": f"session:rotation:{day}:0", "lease_epoch": 1,
+                    "revision": 0, "state": {}, "decision_time": now.isoformat()}
+        if path == "/worker/decisions/commit":
+            proposal = Commit.model_validate(data).proposal
+            if issue in {"old_quote", "stale_exchange_time"}:
+                assert proposal is None
+                return {"status": "noop"}
+            assert not issue and proposal.target_kind == "target_weights"
+            payload = proposal.payload
+            assert payload["universe_revision_id"] == "uuid" and payload["product"] == "CNC"
+            assert payload["target_weights"] == dict(zip(members, [0.5, 0.5, 0, 0]))
+            assert payload["reference_prices"] == dict.fromkeys(members, 100)
+            screen = _screen_snapshot(payload["screen_snapshot"], members, dict(zip(members, members)),
+                                      payload["target_weights"])
+            assert screen["ranked"] == ["NSE:B", "NSE:A"]
+            assert "ROCE" in screen["exclusions"]["NSE:D"] and "weekly" in screen["exclusions"]["NSE:C"]
+            return {"status": "delivered", "evaluation_id": f"session:rotation:{day}:0",
+                    "strategy_run_id": "run-pilot", "execution_environment": "paper",
+                    "proposal_result": {"status": "validated", "proposal_id": "p", "plan": {
+                        "proposal_id": "p", "plan_id": "plan", "strategy_id": "pilot", "account_id": ACCOUNT}}}
+        if path == "/worker/executions/request-pilot":
+            return read()
+        assert path == "/worker/executions"
+        calls.append(data["plan_id"])
+        return {"request_id": "request-pilot", "status": "awaiting_approval"}
+
+    check_result(monthly_rotation.main, hosted({"workflow_revision_id": "v"}, respond, binding=binding),
+                 None if issue else "executed")
+    assert calls == ([] if issue else ["plan"])

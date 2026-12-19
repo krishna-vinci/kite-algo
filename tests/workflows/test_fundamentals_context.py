@@ -431,3 +431,31 @@ def test_loader_reads_through_a_real_sqlalchemy_session(session_factory):
     context = FundamentalsLoader(session_factory).context_for("NSE:INFY")
 
     assert context is not None
+
+    # A successful 304 keeps the original scrape timestamp. A failed refresh
+    # must not reuse the cached values from an earlier screen.
+    cutoff = datetime(2026, 10, 8, 10, tzinfo=timezone.utc)
+    loader = FundamentalsLoader(session_factory)
+    scan = loader.for_scan(parse_workflow_dict(_fundamentals_doc()), cutoff)
+    with session_factory.begin() as session:
+        session.execute(text("""
+            CREATE TABLE public.fundamentals_symbol_state
+            (symbol TEXT, statement_scope TEXT, status TEXT, last_success_at TEXT, source_url TEXT)
+        """))
+        session.execute(text("""
+            INSERT INTO public.fundamentals_symbol_state VALUES
+            ('INFY','consolidated','unchanged',:checked,'https://example.test/company/INFY/consolidated/')
+        """), {"checked": cutoff - timedelta(hours=1)})
+    assert scan("NSE:INFY") is not None
+    for status, hours in [("failed", 1), ("success", 49), ("success", -1)]:
+        with session_factory.begin() as session:
+            session.execute(text("""
+                UPDATE public.fundamentals_symbol_state SET status=:status, last_success_at=:checked
+            """), {"status": status, "checked": cutoff - timedelta(hours=hours)})
+        assert scan("NSE:INFY") is None
+    with session_factory.begin() as session:
+        session.execute(text("""
+            UPDATE public.fundamentals_symbol_state SET status='success', last_success_at=:checked,
+                   source_url='https://example.test/company/INFY/'
+        """), {"checked": cutoff - timedelta(hours=1)})
+    assert scan("NSE:INFY") is None

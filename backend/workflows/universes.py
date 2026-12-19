@@ -728,6 +728,8 @@ class UniverseService:
             "source": "screener",
             "source_workflow_id": str(workflow.id),
             "source_run_id": str(run.id),
+            "workflow_revision_id": str(run.workflow_revision_id),
+            "input_members_sha256": (run.data_freshness or {}).get("input_members_sha256"),
             "source_run_scheduled_for": _iso(scheduled),
             "source_run_universe_revision": run.universe_revision,
             "as_of": _iso(run.as_of),

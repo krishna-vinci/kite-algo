@@ -30,6 +30,8 @@ Run status is precise (E-18):
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -242,6 +244,11 @@ class ScreenerPipeline:
             "candle_max_ts": candle_max_ts.isoformat() if candle_max_ts else None,
             "as_of": as_of.isoformat(),
         }
+        if complete and member_limit is None:
+            # A revision number alone is local to a universe. Bind the entire
+            # input set, including members filtered out before ranking.
+            encoded = json.dumps(sorted(universe_members), separators=(",", ":"))
+            freshness["input_members_sha256"] = hashlib.sha256(encoded.encode()).hexdigest()
         # A maximum alone can conceal a late member behind another symbol.
         freshness["candle_dates"] = sorted(candle_dates)
         weekly = {tuple(r.values["weekly_close_dates"]) for r in results if "weekly_close_dates" in r.values}

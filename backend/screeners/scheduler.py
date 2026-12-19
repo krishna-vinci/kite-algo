@@ -298,10 +298,11 @@ class ScreenerScheduler:
             if published:
                 self.health["runs_executed"] += 1
             return
-        context_loader = (
-            self.fundamentals_loader.context_for if self.fundamentals_loader else None
-        )
         try:
+            context_loader = (
+                self.fundamentals_loader.for_scan(document, run.scheduled_for)
+                if self.fundamentals_loader else None
+            )
             outcome = self.pipeline.evaluate(
                 document,
                 member_keys,

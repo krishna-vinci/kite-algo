@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "name": "quality-momentum",
+  "session": "nse_equity",
+  "universe": {"union": [{"universe": "rotation-pool"}]},
+  "stages": [{
+    "id": "quality", "type": "filter", "clock": "candle_close", "timeframe": "1d",
+    "conditions": {"all": [{"field": "fundamentals.latest_roce_pct", "op": "gt", "value": 15}]}
+  }],
+  "alerts": [],
+  "screener": {
+    "schedule": {"every": "1d", "at": "session_close"},
+    "rank": {"by": {"field": "weekly_change_pct"}, "direction": "desc"},
+    "attachments": []
+  }
+}

@@ -108,7 +108,7 @@ def _seed_run(session_factory, workflow, *, status="complete", scheduled_for=T0,
             status=status,
             as_of=scheduled_for,
             coverage={"expected": len(members), "complete": status == "complete"},
-            data_freshness={},
+            data_freshness={"input_members_sha256": "a" * 64},
             members=[
                 {
                     "instrument_key": key,
@@ -180,6 +180,8 @@ def test_screener_universe_resolves_latest_complete_run_with_top_n(session_facto
     assert detail["members"] == ["NSE:A", "NSE:B"]
     freshness = detail["coverage"]["source_freshness"]
     assert freshness["source_run_id"] == "run-1"
+    assert freshness["workflow_revision_id"]
+    assert freshness["input_members_sha256"] == "a" * 64
     assert freshness["source_run_universe_revision"] == 7
     assert freshness["ranked"] == ["NSE:B", "NSE:A"]
     assert "NSE:C" not in str(freshness) and "score" not in str(freshness)

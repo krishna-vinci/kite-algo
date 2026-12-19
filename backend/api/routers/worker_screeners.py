@@ -346,7 +346,7 @@ def preview_screener_for(request: Request, owner_id: str, payload: ScreenerPrevi
     context_loader = None
     loader = _fundamentals_loader(request)
     if loader is not None:
-        context_loader = loader.context_for
+        context_loader = loader.for_scan(compiled.document, as_of)
     universe_service = _universe_service(request)
     members: List[str] = [str(inst.key()) for inst in compiled.document.instruments]
     universe_revision = None
