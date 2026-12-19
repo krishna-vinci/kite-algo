@@ -7,6 +7,7 @@ import json
 import os
 import platform
 import resource
+import threading
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -151,6 +152,39 @@ def _dispatch(cadence, received, stamp, seq):
     return started - received, time.perf_counter() - received
 
 
+def _trace_dispatch(engine, request, timings):
+    """Diagnostic run only. Measure caller CPU and driver time without recording SQL or inputs."""
+    from sqlalchemy import event
+
+    local = threading.local()
+    lock = threading.Lock()
+    timings.update({key: _Timing() for key in ("dispatch_cpu", "dispatch_wall", "driver_wall")})
+
+    def before(*_):
+        local.started = time.perf_counter()
+
+    def after(*_):
+        if hasattr(local, "driver"):
+            local.driver += time.perf_counter() - local.started
+
+    for name, hook in (("before_cursor_execute", before), ("after_cursor_execute", after)):
+        event.listen(engine, name, hook)
+        request.addfinalizer(lambda name=name, hook=hook: event.remove(engine, name, hook))
+
+    def measured(*args):
+        local.driver = 0.0
+        start, cpu = time.perf_counter(), time.thread_time()
+        result = _dispatch(*args)
+        wall, used = time.perf_counter() - start, time.thread_time() - cpu
+        with lock:
+            timings["dispatch_wall"].add(wall)
+            timings["dispatch_cpu"].add(used)
+            timings["driver_wall"].add(local.driver)
+        return result
+
+    return measured
+
+
 def _schedule(seconds, peak):
     digest = None
     if peak:
@@ -187,6 +221,10 @@ def test_mixed_setup_load(pg, request):
     assert 6 <= seconds <= 82800
     events, peak_digest = _schedule(seconds, peak)
     setups = [_setup(factory, i, start, window_s=seconds + 120) for i in range(20)]
+    trace = {}
+    dispatch = _dispatch
+    if os.getenv("SETUP_LOAD_TRACE") == "1":
+        dispatch = _trace_dispatch(factory.kw["bind"], request, trace)
     # Match bootstrap._app_lifespan before BOTH measurements. Otherwise
     # cyclic collection also scans the entire test runner and migration graph.
     if not gc.get_freeze_count():
@@ -230,7 +268,7 @@ def test_mixed_setup_load(pg, request):
                         record(i, pending.pop(i))
                     # Internal events remain distinct during a quiet stream.
                     sequence = seq if first_setup == 0 else int(offset) + 1
-                    pending[i] = pool.submit(_dispatch, setups[i], received, stamp, sequence)
+                    pending[i] = pool.submit(dispatch, setups[i], received, stamp, sequence)
             time.sleep(max(0, began + seconds - time.perf_counter()))
             drain = time.perf_counter()
         drained = time.perf_counter()
@@ -253,6 +291,7 @@ def test_mixed_setup_load(pg, request):
         "seconds": round(drained - began, 3), "cpu_seconds": round(time.process_time() - cpu, 3),
         "peak_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
         "scheduled_seconds": seconds, "gaps": len(blocked), "offered": offered, "blocked": offered - count, "commits": count, "ledger_row_writes": count * 2,
+        **{f"{key}_ms": samples.report() for key, samples in trace.items()},
         "drain_ms": round(1000 * (drained - drain), 3), "queue_ms": queue.report(),
         "commit_ms": commit.report(), "tick_commit_ms": tick.report(),
         **{f"{part}_{kind}_ms": sample[part].report()
