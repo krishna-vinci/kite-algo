@@ -202,7 +202,7 @@ describe("analytics pages", () => {
   it("comparison: one row per strategy plus the account total, from the v3 endpoint", async () => {
     window.history.pushState({}, "", "/journal/analytics?mode=paper&period=month");
     fetchStrategiesAnalyticsMock.mockResolvedValue({
-      environment: "paper", from: "2026-12-01", to: "2026-12-16", as_of: "2026-12-16T10:00:00Z", group: "template",
+      environment: "paper", from: "2026-12-01", to: "2026-12-16", as_of: "2026-12-16T10:00:00Z", group: "idea",
       rows: [{ key: "NIFTY:iron_condor", name: "NIFTY iron condor", strategy_type: "options", strategy_ids: ["hs_1"], metrics: METRICS_V3 }],
       account_total: METRICS_V3,
     });
@@ -211,7 +211,7 @@ describe("analytics pages", () => {
     const link = await screen.findByRole("link", { name: /NIFTY iron condor/i });
     expect(link).toHaveAttribute("href", expect.stringContaining("/strategies/hs_1"));
     expect(fetchStrategiesAnalyticsMock).toHaveBeenCalledWith(
-      expect.objectContaining({ environment: "paper", group: "template" }), expect.anything(),
+      expect.objectContaining({ environment: "paper", group: "idea" }), expect.anything(),
     );
     expect(screen.getByText("All strategies together")).toBeInTheDocument();
     expect(screen.getAllByText("75.0%").length).toBeGreaterThanOrEqual(1);

@@ -146,8 +146,16 @@ def test_group_finalize_without_session_is_unresolved_and_signals_nothing(tmp_pa
 
 
 @pytest.mark.skipif(os.getuid() != 0, reason="requires root to drop to a different uid/gid")
-def test_child_identity_reads_source_writes_scratch_cannot_alter_source(tmp_path):
+def test_child_identity_reads_source_writes_scratch_cannot_alter_source():
     """Real cross-UID check (root only): source read-only, state inaccessible."""
+    # Pytest's private parents block traversal by a second UID. Give just
+    # this disposable workspace the same traversal permissions as the runner.
+    with tempfile.TemporaryDirectory(dir="/tmp") as root:
+        os.chmod(root, 0o711)
+        _check_child_identity(Path(root))
+
+
+def _check_child_identity(tmp_path):
     supervisor_dir = tmp_path / "ws"
     source_dir = supervisor_dir / "source" / "j"
     attempts_dir = supervisor_dir / "attempts"
@@ -171,7 +179,7 @@ def test_child_identity_reads_source_writes_scratch_cannot_alter_source(tmp_path
         f"src = {str(source_file)!r}\n"
         f"scratch = {str(scratch)!r}\n"
         f"attempt = {str(attempts_dir / 'j.json')!r}\n"
-        "read_ok = open(src).read().strip() == 'hi'\n"
+        "read_ok = open(src).read().strip() == \"print('hi')\"\n"
         "write_ok = True\n"
         "try:\n"
         "    open(src, 'a').write('x')\n"

@@ -196,7 +196,11 @@ def test_account_close_schema_unique_open_parent_and_schema_parity(scratch, migr
     command.downgrade(migration_config, prior)
     with scratch.begin() as conn:
         assert conn.execute(text("SELECT to_regclass('account_close_operations')")).scalar_one() is None
-        ddl = Path("backend/schema.sql").read_text().split("-- Durable owner-confirmed account close.", 1)[1]
+        # Exercise only the account-close DDL against its predecessor schema.
+        schema = Path("backend/schema.sql").read_text()
+        start = schema.index("-- Durable owner-confirmed account close.")
+        end = schema.index("CREATE TABLE IF NOT EXISTS public.strategy_position_conversions", start)
+        ddl = schema[start:end]
         conn.exec_driver_sql(ddl)
         conn.exec_driver_sql(ddl)
         assert names(conn) == migrated

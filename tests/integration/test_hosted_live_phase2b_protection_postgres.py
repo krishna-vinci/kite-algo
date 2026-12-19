@@ -2647,10 +2647,10 @@ def test_exitsv2_frozen_preview_triggers_live_staged_exit(
     if case == "time":
         from backend.app import database
         from backend.broker_api.market.exchange_calendar import CSV_SCHEMA_VERSION, import_calendar_csv
-        from backend.strategies.market_session import _CALENDAR_DAYS
+        from backend.strategies import market_session
 
         monkeypatch.setattr(database, "get_db_connection", pg["engine"].raw_connection)
-        _CALENDAR_DAYS.clear()
+        monkeypatch.setattr(market_session, "_CALENDAR_DAYS", {})
         conn = pg["engine"].raw_connection()
         try:
             import_calendar_csv(
@@ -2675,7 +2675,6 @@ def test_exitsv2_frozen_preview_triggers_live_staged_exit(
         option_run.status = "entered"
         store.save_run(option_run)
         result = evaluate()
-        _CALENDAR_DAYS.clear()
     else:
         for index, (mark, spot) in enumerate(zip(leg_marks, spots, strict=True)):
             prices = (mark, *entry[1:])

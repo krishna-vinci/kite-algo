@@ -1554,14 +1554,16 @@ def _mis_hours(monkeypatch, open_market_session):
     from backend.strategies import market_session
     from tests.support.market_session_stub import open_session_provider
 
-    verified = market_session.verified_session_window
+    # Callers import verified_session_window by value. Patch its day lookup
+    # so a first import during this fixture cannot retain the fake hours.
+    verified = market_session.verified_session_day
 
     def hours(exchange, day):
         if market_session.session_state is open_session_provider:
-            return market_session.session_window(exchange, day)
+            return market_session.session_window(exchange, day), None
         return verified(exchange, day)
 
-    monkeypatch.setattr(market_session, "verified_session_window", hours)
+    monkeypatch.setattr(market_session, "verified_session_day", hours)
 
 
 @pytest.mark.parametrize("exit_path", ["strategy", "partial_entry", "squareoff", "concurrent", "stale_book", "manual_buyback", "manual_working"])
