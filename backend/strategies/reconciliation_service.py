@@ -202,6 +202,8 @@ class ReconciliationEvidenceCollector:
         strategy_id = str(job.strategy_id or "")
         run_id = str(job.run_id or "")
         unavailable: List[str] = []
+        owners = None
+        notes = []
         session = self._live_session()
         try:
             binding = session.execute(
@@ -236,7 +238,7 @@ class ReconciliationEvidenceCollector:
             publication = session.execute(
                 text(
                     """
-                    SELECT projection_version FROM public.strategy_projection_state
+                    SELECT projection_version, last_rebuild_at FROM public.strategy_projection_state
                     WHERE account_id = :account_id AND strategy_id = :strategy_id
                       AND execution_environment = 'live'
                     """
@@ -279,6 +281,25 @@ class ReconciliationEvidenceCollector:
                 {"account_id": account_id},
             ).mappings().first()
 
+            # Worker runtime flags do not own option protection. A previous
+            # run can still hold it even when this setup has no projected rows.
+            owners = session.execute(text("""
+                SELECT o.option_run_id, r.status, o.action_state
+                FROM public.option_protection_owners o
+                LEFT JOIN public.option_run_states r ON r.strategy_run_id = o.option_run_id
+                WHERE o.account_id = :account_id AND o.strategy_id = :strategy_id
+                  AND o.execution_environment = 'live' AND o.state = 'active'
+                ORDER BY o.option_run_id
+            """), {"account_id": account_id, "strategy_id": strategy_id}).all()
+            notes = [
+                f"Active option protection for {run} (run status {status or 'unknown'}, action {action or 'unknown'})"
+                for run, status, action in owners
+            ]
+            if owners:
+                rebuilt = publication[1] if publication is not None else None
+                notes.append(f"The strategy book has {len(positions)} published positions. Last rebuild at {rebuilt or 'unknown'}.")
+                notes.append("Verify broker positions and orders before resolving protection.")
+
             if publication is not None and ingest and ingest["status"] == INGEST_IDLE and ingest["last_complete_ingest_at"]:
                 # A late import can change either a flat or an open publication.
                 # Compare against the publisher's fold without rewriting evidence.
@@ -297,18 +318,17 @@ class ReconciliationEvidenceCollector:
                     for row in current
                 ):
                     unavailable.append("live_attribution_stale")
-                if not current and session.execute(text("""
-                    SELECT 1 FROM public.option_protection_owners
-                    WHERE account_id = :account_id AND strategy_id = :strategy_id
-                      AND execution_environment = 'live' AND state = 'active'
-                    LIMIT 1
-                """), {"account_id": account_id, "strategy_id": strategy_id}).first():
-                    unavailable.append("live_option_protection_active")
+                if owners:
+                    notes.append(f"Current attribution has {len(current)} open positions from {evidence['folded_facts']} records.")
+                    if not current:
+                        unavailable.append("live_option_protection_active")
         except Exception:
             return {
                 "work_state": "unknown",
                 "exposure_state": "unknown",
                 "unavailable": ["live_settlement"],
+                "option_protection_active": bool(owners) if owners is not None else None,
+                "notes": notes,
                 "watermark": None,
             }
         finally:
@@ -393,6 +413,8 @@ class ReconciliationEvidenceCollector:
             "work_state": work_state,
             "exposure_state": exposure_state,
             "unavailable": sorted(set(unavailable)),
+            "option_protection_active": bool(owners),
+            "notes": notes,
             "watermark": watermark,
         }
 
@@ -463,6 +485,7 @@ class ReconciliationEvidenceCollector:
 
         settlement = await self._settlement(job, trade_capable)
         unavailable.extend(settlement["unavailable"])
+        notes.extend(settlement.get("notes", []))
         work_state = settlement["work_state"]
         exposure_state = settlement["exposure_state"]
         watermark = settlement["watermark"]
@@ -481,6 +504,11 @@ class ReconciliationEvidenceCollector:
                 recovery_action_required = False
         elif not launched:
             protection_state = "settled"
+        if settlement.get("option_protection_active"):
+            protection_state = "active"
+        elif (trade_capable and job.execution_mode == "live" and protection_state == "settled"
+              and settlement.get("option_protection_active") is None):
+            protection_state = "unknown"
 
         replacement_blocked = job_status in {"queued", "starting", "running"} or (
             job_status == "recovery_required" and job.reconciled_at is None

@@ -476,7 +476,8 @@ def live_book(monkeypatch):
             account_id, order_id, trade_id, instrument_token, exchange, tradingsymbol,
             product, transaction_type, quantity, fill_timestamp, payload_json)"""))
         conn.execute(text("""CREATE TABLE public.option_protection_owners (
-            account_id, strategy_id, execution_environment, state)"""))
+            account_id, strategy_id, execution_environment, state, option_run_id, action_state)"""))
+        conn.execute(text("CREATE TABLE public.option_run_states (strategy_run_id, status)"))
         conn.execute(
             text(
                 """
@@ -497,7 +498,7 @@ def live_book(monkeypatch):
                     account_id TEXT NOT NULL,
                     strategy_id TEXT NOT NULL,
                     execution_environment TEXT NOT NULL,
-                    projection_version INTEGER NOT NULL
+                    projection_version INTEGER NOT NULL, last_rebuild_at TEXT
                 )
                 """
             )
@@ -634,7 +635,7 @@ def test_late_option_fills_invalidate_flat_and_open_publications(live_book):
     with engine.begin() as conn:
         fill(conn, "exit", "SELL")
         conn.exec_driver_sql("""INSERT INTO public.option_protection_owners VALUES
-            ('kite:live', 'hs_live', 'live', 'active')""")
+            ('kite:live', 'hs_live', 'live', 'active', 'option-1', 'none')""")
     assert StagedStructureExit.own_open_by_leg(run) == {"call": 0}
     result = collect()
     assert result["exposure_state"] == "unknown"
@@ -656,3 +657,49 @@ def test_shared_option_order_conflict_cannot_leave_a_flat_book(live_book):
             'kite:live', 'exit', 'trade', 123, 'NFO', 'INDEXCE', 'NRML', 'SELL', 75,
             '2026-12-07T04:25:00+00:00', '{}')""")
     assert collect()["unavailable"] == ["live_attribution_ambiguous"]
+
+
+@pytest.mark.asyncio
+async def test_balanced_live_book_reports_active_option_owner_despite_settled_worker(live_book):
+    from sqlalchemy.orm import sessionmaker
+
+    engine, _ = live_book
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE public.account_ingest_state SET last_complete_ingest_at='2026-12-16T06:40:00+00:00'")
+        conn.exec_driver_sql("UPDATE public.strategy_projection_state SET last_rebuild_at='2026-12-16T06:13:24+00:00'")
+        conn.exec_driver_sql("""INSERT INTO public.option_protection_owners VALUES
+            ('kite:live', 'hs_live', 'live', 'active', 'option-1', 'staging'),
+            ('kite:live', 'peer', 'live', 'active', 'other-option', 'none')""")
+        conn.exec_driver_sql("INSERT INTO public.option_run_states VALUES ('option-1', 'exiting')")
+        conn.exec_driver_sql("""INSERT INTO public.strategy_position_projection VALUES
+            ('kite:live', 'peer', 'live', 75, 'canonical', 'INDEXCE', 'NRML')""")
+        for side, at in (("SELL", "06:13:28"), ("BUY", "06:38:17")):
+            conn.exec_driver_sql("INSERT INTO public.worker_live_execution_links VALUES ('kite:live', ?, 'run_live')", (side,))
+            conn.exec_driver_sql("""INSERT INTO public.order_trade_fills VALUES
+                ('kite:live', ?, ?, 123, 'NFO', 'INDEXCE', 'NRML', ?, 75, ?, '{}')""",
+                (side, side, side, f"2026-12-16T{at}+00:00"))
+    collector = ReconciliationEvidenceCollector(
+        worker_repo=FakeWorker(run={"status": "closed"}, token_status="revoked"),
+        session_factory=sessionmaker(bind=engine), settlement_barrier=SimpleNamespace(state=lambda **kw: {"proof_valid": True}),
+    )
+    job = _job(strategy_id="hs_live", account_scope="kite:live", run_id="run_live", execution_mode="live")
+    evidence = await collector.collect(job)
+    assert evidence.protection_state == "active"
+    assert evidence.unavailable == ["live_option_protection_active"]
+    verdict = assess(evidence)
+    assert not verdict.allowed
+    notes = " ".join(verdict.notes)
+    assert "option-1" in notes and "exiting" in notes and "other-option" not in notes
+    assert "action staging" in notes
+    assert "06:13:24" in notes and "0 published positions" in notes and "0 open positions from 2 records" in notes
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE public.account_ingest_state SET status='stale'")
+    stale = await collector.collect(job)
+    assert stale.protection_state == "active"
+    assert "live_account_ingest_stale" in stale.unavailable
+
+    with engine.begin() as conn:
+        conn.exec_driver_sql("ALTER TABLE public.option_protection_owners RENAME TO missing_owners")
+    missing = await collector.collect(job)
+    assert missing.protection_state == "unknown"
+    assert not assess(missing).allowed
