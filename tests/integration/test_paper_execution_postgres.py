@@ -1410,6 +1410,29 @@ def test_interval_downgrade_preserves_history_and_disables_schedule(interval_sch
     assert _scalar(disposable_db, "SELECT COUNT(*) FROM strategy_schedule_occurrences") == 1
 
 
+def _seed_paper_chain(sf, chain):
+    generation = str(uuid.uuid4())
+    _exec(sf, "INSERT INTO public.instrument_catalog_generations (id, status, published_at) "
+              "VALUES (:gen, 'published', NOW())", {"gen": generation})
+    for symbol, (token, strike, kind) in chain.symbols.items():
+        params = {
+            "iid": str(uuid.uuid4()), "symbol": symbol, "key": f"NFO:{symbol}",
+            "gen": generation, "kind": kind, "strike": strike, "token": token,
+            "expiry": chain.expiry_by_symbol[symbol],
+        }
+        _exec(sf, """
+            INSERT INTO public.instrument_catalog_records
+                (instrument_id, identity_key, public_key, exchange, tradingsymbol, instrument_type,
+                 underlying, option_type, strike, expiry, lot_size, lifecycle_status, current_generation_id)
+            VALUES (:iid, :key, :key, 'NFO', :symbol, :kind, 'NIFTY', :kind, :strike, :expiry, 10, 'active', :gen)
+        """, params)
+        _exec(sf, """
+            INSERT INTO public.instrument_broker_mappings
+                (instrument_id, broker, broker_exchange, broker_symbol, broker_token, valid_from_generation, is_current)
+            VALUES (:iid, 'kite', 'NFO', :symbol, :token, :gen, true)
+        """, params)
+
+
 @pytest.mark.parametrize(("structure", "mark_move", "trigger", "exits"), [
     ("bull_call_spread", 1, "premium_stop", {"premium_stop_pct": 20, "time_exit": None}),
     ("iron_condor", 1, "stop_loss", None),
@@ -1435,26 +1458,7 @@ def test_ready_made_protection_closes_paper_shorts_first(
     market = OptionsMarketService(chain)
     seed_strategy(sf)
     seed_run_binding(sf)
-    generation = str(uuid.uuid4())
-    _exec(sf, "INSERT INTO public.instrument_catalog_generations (id, status, published_at) "
-              "VALUES (:gen, 'published', NOW())", {"gen": generation})
-    for symbol, (token, strike, kind) in chain.symbols.items():
-        params = {
-            "iid": str(uuid.uuid4()), "symbol": symbol, "key": f"NFO:{symbol}",
-            "gen": generation, "kind": kind, "strike": strike, "token": token,
-            "expiry": chain.expiry,
-        }
-        _exec(sf, """
-            INSERT INTO public.instrument_catalog_records
-                (instrument_id, identity_key, public_key, exchange, tradingsymbol, instrument_type,
-                 underlying, strike, expiry, lot_size, lifecycle_status, current_generation_id)
-            VALUES (:iid, :key, :key, 'NFO', :symbol, :kind, 'NIFTY', :strike, :expiry, 10, 'active', :gen)
-        """, params)
-        _exec(sf, """
-            INSERT INTO public.instrument_broker_mappings
-                (instrument_id, broker, broker_exchange, broker_symbol, broker_token, valid_from_generation, is_current)
-            VALUES (:iid, 'kite', 'NFO', :symbol, :token, :gen, true)
-        """, params)
+    _seed_paper_chain(sf, chain)
 
     preview = build_ready_made(market, ReadyMadeRequest(
         structure=structure, wing_width=1, lots=2, target_inr=35 if trigger == "profit_target" else None, exits=exits,
@@ -1808,3 +1812,196 @@ def test_interval_mis_standing_protection(interval_schedule, disposable_db, pape
     trades = _rows(sf, "SELECT transaction_type, quantity FROM paper_trades")
     assert sum(qty if side == "buy" else -qty for side, qty in trades) == 0
     assert len(trades) == (3 if scenario in ("partial-sell", "add-and-replace") else 2)
+
+
+@pytest.mark.parametrize("exit_race", [False, True], ids=["reentry-roll", "exit-before-dispatch"])
+def test_scale_out_reentry_uses_filled_paper_book_and_persisted_session(disposable_db, paper_env, monkeypatch, exit_race):
+    """Distinct paper workers, one strategy checkpoint and a real attributed book."""
+    from types import SimpleNamespace
+
+    from backend.api.routers.worker_proposals import _decision_result, _submit_envelope
+    from backend.api.routers.worker_protection import _paper_worker_run_pnl_snapshot
+    from backend.options.market.service import OptionsMarketService
+    from backend.options.strategy.ready_made import ReadyMadeRequest, build_ready_made
+    from backend.strategies.execution_requests import ExecutionRequestService
+    from backend.strategies.plan_pipeline import PlanExecutionPipeline
+    from backend.strategies.execution_snapshot import OwnedWorkSnapshotService
+    from backend.strategies.models import HostedStrategy, HostedStrategyVersion, StrategyJob
+    from backend.strategies.session_decisions import Begin, Commit, SessionDecisions
+    from examples.hosted_platform import options_scale_out as recipe
+    from kite_algo_worker.hosted import ChildContext
+    from tests.support.ready_made_chain import ReadyMadeChain
+
+    sf = disposable_db
+    chain = ReadyMadeChain()
+    next_expiry = chain.add_next_expiry()
+    seed_strategy(sf)
+    _seed_paper_chain(sf, chain)
+    market = OptionsMarketService(chain)
+    store = ProposalStore(session_factory=sf, option_market_reader=lambda: market)
+    paper = _paper_service(sf, catalog=chain, starting_balance="1000000")
+    paper.market_data_runtime = chain
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(paper_runtime_service=paper)))
+    book = OwnedWorkSnapshotService(sf)
+    admission = AdmissionService(sf, market_session_provider=lambda *_: {"open": True})
+    admission.upsert_policy(strategy_id=STRATEGY, account_id=ACCOUNT, allocation_inr=1_000_000, updated_by=OWNER)
+    requests = ExecutionRequestService(sf, pipeline=PlanExecutionPipeline(
+        sf, admission_service=admission, paper_executor_factory=lambda: build_executor(sf, paper),
+    ))
+    scope = dict(strategy_id=STRATEGY, account_id=ACCOUNT, execution_environment="paper")
+    clock = [chain.now.astimezone(recipe.IST).replace(hour=10, minute=0, second=0)]
+    monkeypatch.setattr(recipe, "datetime", SimpleNamespace(now=lambda tz: clock[0].astimezone(tz)))
+
+    def preview(data):
+        return build_ready_made(market, ReadyMadeRequest.model_validate(data), now=chain.now)
+
+    with sf.begin() as session:
+        session.add(HostedStrategy(
+            id=STRATEGY, owner_id=OWNER, name="Scale out", template_id=f"hosted:{STRATEGY}",
+            default_account_scope=ACCOUNT, max_duration_s=3600, progress_deadline_s=60, stale_exit_policy="none",
+        ))
+        session.flush()
+        session.add(HostedStrategyVersion(
+            id="version", strategy_id=STRATEGY, version=1, source="def main(ctx): pass",
+            source_sha256="scale-out", risk_policy=preview({"structure": "bull_call_spread"})["risk_policy"],
+            created_by=OWNER,
+        ))
+
+    def worker(run_id):
+        seed_run_binding(sf, run_id=run_id)
+        day = clock[0].date().isoformat()
+        occurrence = f"schedule:{day}"
+        identity = dict(schedule_id="schedule", session_date=day, occurrence_key=occurrence,
+                        evaluation_kind="session_occurrence", evaluation_id=f"session:{occurrence}:0",
+                        due_at=(chain.now - timedelta(minutes=10)).isoformat(),
+                        stop_at=(chain.now + timedelta(hours=1)).isoformat())
+        identity.update(opens_at=identity["due_at"], closes_at=identity["stop_at"])
+        job = StrategyJob(id=f"job-{run_id}", strategy_id=STRATEGY, version_id="version", owner_id=OWNER,
+                          account_scope=ACCOUNT, job_kind="continuous", execution_mode="paper", status="running",
+                          occurrence_key=occurrence, identity_json=identity, token_id="tok-1", lease_owner="test",
+                          lease_epoch=1, attempt=1, lease_until=chain.now + timedelta(hours=1),
+                          run_id=run_id, max_duration_s=3600, progress_deadline_s=60)
+        with sf.begin() as db:
+            db.execute(text("""UPDATE algo_worker_tokens SET allowed_actions='["proposals:submit"]'
+                               WHERE token_id='tok-1'"""))
+            db.execute(text("""UPDATE algo_worker_runs SET worker_session_nonce='test', template_id=:template
+                               WHERE strategy_run_id=:run_id"""), dict(template=f"hosted:{STRATEGY}", run_id=run_id))
+            db.add(job)
+            db.flush()
+            db.expunge(job)
+
+        def pnl(key):
+            return run(_paper_worker_run_pnl_snapshot(request, dict(strategy_run_id=key, account_scope=ACCOUNT,
+                                                                    execution_mode="paper")))
+
+        ledger = SessionDecisions(sf, job, "tok-1", "test")
+        client = SimpleNamespace(options=SimpleNamespace(preview_strategy=preview), get_run_pnl=pnl,
+                                 decision_checkpoint=lambda *_args, **kw: ledger.checkpoint())
+        def request_execution(plan_id, *, idempotency_key):
+            return requests.create_for_job(job=job, plan_id=plan_id, idempotency_key=idempotency_key)["request"]
+
+        managed = SimpleNamespace(session_nonce="test", request_execution=request_execution,
+                                  config=SimpleNamespace(account_scope=ACCOUNT, hosted_occurrence=identity),
+                                  owned_work=lambda: book.snapshot(**scope, strategy_run_id=run_id, refresh_book=True))
+        ctx = ChildContext(dict(enter_above=99, step_inr=10, max_entries=2, cooldown_seconds=86400 + 120,
+                                expiry=chain.expiry), client, managed, None, f"hosted:{STRATEGY}", "paper", run_id)
+        return ctx, ledger
+
+    def evaluate(*, race=False):
+        obs = recipe._observe(ctx, step=10, exit_at=clock[0].replace(hour=15, minute=10))
+        assert obs is not None, (ctx.owned_work(), ledger.checkpoint())
+        slot = obs["revision"]
+        key = f"session:{ctx.session.date}:{slot}"
+        claim = ledger.begin(Begin(strategy_run_id=ctx.run_id, trigger_key=key,
+                                   snapshot={"input": obs}, watermark={"slot": slot}))
+        result = recipe._decide(claim)
+        row = ledger.commit(Commit(strategy_run_id=ctx.run_id, trigger_key=key, evaluation_id=claim.evaluation_id,
+                                   revision=claim.revision, lease_epoch=claim.lease_epoch, **result))
+        if row.status == "noop":
+            return None
+        delivered = ledger.deliver(row.evaluation_id, lambda body: _submit_envelope(store, body, scope, row.job_id))
+        plan = delivered.proposal_result["plan"]
+        assert plan, delivered.proposal_result
+        decision = run(_decision_result(request, ledger, ctx.run, delivered))
+        requested = ctx.request_decision_execution(decision)
+        assert ctx.request_decision_execution(decision)["request_id"] == requested["request_id"]
+        assert ctx.ready_book() is None
+        approved = requests.approve(requested["request_id"], owner_id=OWNER, strategy_id=STRATEGY, actor=OWNER)
+        assert approved["approved"], approved
+        (claimed,) = requests.claim_next(paper_only=True)
+        if race:
+            from backend.options.execution.durable_store import DurableOptionRunStore
+            from backend.options.execution.lifecycle import mark_exit_previewed, mark_exiting
+
+            runs = DurableOptionRunStore(session_factory=sf)
+            held = runs.get_run(row.proposal["payload"]["option_run_id"])
+            assert runs.save_run_if_status(mark_exiting(mark_exit_previewed(held)), allowed_from=("entered",))
+        receipt = run(requests.dispatch(claimed["request_id"], claim_id=claimed["dispatch_claim_id"]))
+        if race:
+            assert receipt["status"] == "refused" and receipt["refusal_code"] == "OPTION_RUN_STATE_CHANGED", receipt
+            return None
+        assert receipt["status"] == "executed", (receipt["refusal_code"], receipt["refusal_detail"])
+        return row.proposal["payload"]
+
+    ctx, ledger = worker(RUN_ID)
+    entry = evaluate()
+    assert entry["structure_units"] == 3
+    if exit_race:
+        ctx.params["roll_to_expiry"] = next_expiry
+        assert evaluate(race=True) is None
+        assert _scalar(sf, "SELECT count(*) FROM paper_orders") == 2
+        assert ctx.owned_work()["option_runs"][0]["status"] == "exiting"
+        return
+    hedge = next(row["ce"] for row in chain.rows if row["strike"] == entry["legs"][0]["selection"]["strike"])
+    hedge["ltp"] += 1
+    chain.prices[hedge["token"]] = hedge["ltp"]
+    for remaining in (2, 1):
+        reduced = evaluate()
+        assert reduced["structure_units"] == remaining and reduced["based_on_generation"] == 3 - remaining
+    assert evaluate()["phase"] == "exit"
+    assert evaluate() is None
+    assert ledger.checkpoint()["state"]["completed"] == 3
+    assert ctx.client.get_run_pnl(ctx.run_id)["totals"]["realized_pnl"] == 30
+
+    def next_session(run_id):
+        _exec(sf, "UPDATE strategy_jobs SET status='stopped' WHERE run_id=:run", {"run": ctx.run_id})
+        _exec(sf, "UPDATE algo_worker_runs SET status='closed' WHERE strategy_run_id=:run", {"run": ctx.run_id})
+        clock[0] += timedelta(days=1)
+        return worker(run_id)
+
+    ctx, ledger = next_session("second")
+    assert ledger.checkpoint()["state"]["count"] == 1
+    assert evaluate() is None
+    chain.prices[1] = 98
+    assert evaluate() is None
+    chain.prices[1] = 100
+    assert evaluate() is None  # a crossing during cooldown is consumed
+    clock[0] += timedelta(minutes=2)
+    assert evaluate() is None
+    chain.prices[1] = 98
+    assert evaluate() is None
+    chain.prices[1] = 100
+    assert evaluate()["structure_units"] == 3
+    assert ledger.checkpoint()["state"]["count"] == 2
+    assert sorted(row["status"] for row in ctx.owned_work()["option_runs"]) == ["entered", "exited"]
+    ctx.params["roll_to_expiry"] = next_expiry
+    roll = evaluate()
+    assert roll["based_on_generation"] == 1 and roll["expiry"] == next_expiry
+    held, = (r for r in ctx.owned_work()["option_runs"] if r["status"] == "entered")
+    assert held["structure_generation"] == 2 and held["expiry"] == next_expiry
+    assert {leg["expiry_key"] for leg in held["legs"]} == {next_expiry}
+    assert evaluate() is None
+
+    new_hedge = next(row["ce"] for row in chain.per_expiry[next_expiry]["rows"]
+                     if row["strike"] == roll["legs"][0]["selection"]["strike"])
+    new_hedge["ltp"] += 2
+    chain.prices[new_hedge["token"]] = new_hedge["ltp"]
+    assert evaluate()["phase"] == "exit"
+    assert evaluate() is None
+    assert not ctx.owned_work()["positions"]
+    ctx, ledger = next_session("third")
+    chain.prices[1] = 98
+    assert evaluate() is None
+    chain.prices[1] = 100
+    assert evaluate() is None
+    assert ledger.checkpoint()["state"]["count"] == 2

@@ -1,18 +1,30 @@
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 
 class ReadyMadeChain:
     def __init__(self):
         self.expiry = (datetime.now(timezone.utc).date() + timedelta(days=20)).isoformat()
         self.now = datetime.now(timezone.utc)
-        self.rows = []
         self.symbols = {}
         self.prices = {1: 100}
+        self.expiry_by_symbol = {}
+        self.per_expiry = {}
+        self.rows = self._add_expiry(self.expiry)
+
+    def add_next_expiry(self):
+        expiry = (date.fromisoformat(self.expiry) + timedelta(days=7)).isoformat()
+        self._add_expiry(expiry, offset=100)
+        return expiry
+
+    def _add_expiry(self, expiry, offset=0):
+        rows = []
         for index, strike in enumerate(range(85, 120, 5)):
             row = {"strike": strike}
             for kind_index, kind in enumerate(("CE", "PE")):
-                token = 100 + index * 2 + kind_index
-                symbol = f"NIFTY{self.expiry[2:7].replace('-', '')}{strike}{kind}"
+                token = 100 + offset + index * 2 + kind_index
+                symbol = f"NIFTY{expiry[2:7].replace('-', '')}{strike}{kind}"
+                if offset:
+                    symbol += "NEXT"
                 price = {0: 8, 5: 4, 10: 2, 15: 1}[abs(strike - 100)]
                 packet = {
                     "token": token, "tsym": symbol, "lot_size": 10, "ltp": price,
@@ -21,17 +33,20 @@ class ReadyMadeChain:
                     "updated_at": self.now.isoformat(),
                 }
                 self.prices[token] = price
+                self.expiry_by_symbol[symbol] = expiry
                 self.symbols[symbol] = (token, strike, kind)
                 row[kind.lower()] = packet
-            self.rows.append(row)
+            rows.append(row)
+        self.per_expiry[expiry] = {"atm_strike": 100, "rows": rows}
+        return rows
 
     def get_snapshot(self, underlying):
         if underlying != "NIFTY":
             return None
         return {
-            "expiries": [self.expiry], "spot_ltp": 100, "updated_at": self.now.isoformat(),
+            "expiries": list(self.per_expiry), "spot_ltp": self.prices[1], "updated_at": self.now.isoformat(),
             "health": {"spot_live": True, "spot_age_sec": 0},
-            "per_expiry": {self.expiry: {"atm_strike": 100, "rows": self.rows}},
+            "per_expiry": self.per_expiry,
         }
 
     def get_instrument_by_exchange_symbol(self, exchange, symbol):

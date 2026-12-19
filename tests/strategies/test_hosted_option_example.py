@@ -1229,7 +1229,8 @@ def scale_session(monkeypatch):
                                     structure_id="bull_call_spread", expiry=chain.expiry, structure_generation=generation,
                                     pending_legs=[], failed_legs=[], completed_legs=["0", "1"], legs=legs)]
 
-    return SimpleNamespace(decide=decide, confirm=confirm, ctx=ctx, book=book, pnl=pnl, totals=totals, saved=saved)
+    return SimpleNamespace(decide=decide, confirm=confirm, ctx=ctx, book=book, pnl=pnl, totals=totals, saved=saved,
+                           chain=chain)
 
 
 def test_scale_out_waits_for_both_legs_at_every_stage_and_a_new_crossing(scale_session):
@@ -1296,35 +1297,13 @@ def test_paper_roll_estimate_matches_platform_fallback_cost_and_margin():
 
 
 def test_scale_out_roll_replaces_both_contracts_at_observed_generation(scale_session):
-    from backend.options.market.service import OptionsMarketService
-    from backend.options.strategy.ready_made import ReadyMadeRequest, build_ready_made
-    from tests.support.ready_made_chain import ReadyMadeChain
-
     s = scale_session
     entry = s.decide()
     s.confirm(entry, 3, 1)
-    replacement = ReadyMadeChain()
-    replacement.expiry = (date.fromisoformat(entry["expiry"]) + timedelta(days=7)).isoformat()
-    for row in replacement.rows:
-        for kind in ("ce", "pe"):
-            packet = row[kind]
-            contract = replacement.symbols.pop(packet["tsym"])
-            packet["tsym"] += "NEXT"
-            packet["token"] += 100
-            replacement.symbols[packet["tsym"]] = (packet["token"], *contract[1:])
-    original = s.ctx.client.options.preview_strategy
-
-    def preview(data):
-        if data["expiry"] != replacement.expiry:
-            return original(data)
-        return build_ready_made(OptionsMarketService(replacement), ReadyMadeRequest.model_validate(data),
-                                now=replacement.now)
-
-    s.ctx.client.options.preview_strategy = preview
-    s.ctx.params["roll_to_expiry"] = replacement.expiry
+    s.ctx.params["roll_to_expiry"] = s.chain.add_next_expiry()
     roll = s.decide()
     assert roll["phase"] == "adjust" and roll["based_on_generation"] == 1
-    assert roll["expiry"] == replacement.expiry and roll["structure_units"] == 3
+    assert roll["expiry"] == s.ctx.params["roll_to_expiry"] and roll["structure_units"] == 3
     assert [(leg["side"], leg["selection"]) for leg in roll["legs"]] == [
         (leg["side"], leg["selection"]) for leg in entry["legs"]
     ]

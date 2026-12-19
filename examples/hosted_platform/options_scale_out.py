@@ -70,10 +70,12 @@ def _policy(units, step, cutoff):
 def _confirmed_units(run, pnl):
     """Check the same two signed quantities against the paper fill projection."""
     legs = run["legs"]
+    # A roll records completion of the old releases as well as the new entries.
+    current_ids = {leg["leg_id"] for leg in legs}
     if (run["status"] != "entered" or run["pending_legs"] or run["failed_legs"]
             or run["structure_id"] != "bull_call_spread" or run["underlying"] != "NIFTY"
             or run["product"] != "NRML" or len(legs) != 2
-            or {leg["leg_id"] for leg in legs} != set(run["completed_legs"])
+            or len(current_ids) != 2 or not current_ids.issubset(run["completed_legs"])
             or {leg["transaction_type"] for leg in legs} != {"BUY", "SELL"}
             or len(pnl["legs"]) != 2 or pnl["is_stale"]):
         return None
