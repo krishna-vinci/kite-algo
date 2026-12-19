@@ -171,6 +171,7 @@ def _install_engine_fakes(
     not_modified_symbols=(),
     unchanged_by_fingerprint=(),
     failing_symbols=(),
+    standalone_symbols=(),
     empty_parsed_symbols=(),
 ):
     """Wire run_fundamentals_sync to in-memory fakes; returns captured calls."""
@@ -191,7 +192,10 @@ def _install_engine_fakes(
         async def fetch_company_page(self, symbol, *, statement_scope="consolidated", if_none_match=None, if_modified_since=None):
             if symbol in failing_symbols:
                 raise RuntimeError(f"boom for {symbol}")
-            return _FakeFetchResult(symbol, not_modified=symbol in not_modified_symbols)
+            result = _FakeFetchResult(symbol, not_modified=symbol in not_modified_symbols)
+            if symbol in standalone_symbols:
+                result.statement_scope = "standalone"
+            return result
 
     def fake_parse(result):
         if result.requested_symbol in empty_parsed_symbols:
@@ -247,6 +251,15 @@ def _config_for(symbols, *, on_demand=True, mode="incremental", delay=DEFAULT_MI
     )
 
 
+def test_consolidated_sync_never_accepts_standalone_pages_or_validators(monkeypatch):
+    _, writes, upserts, _, _ = _install_engine_fakes(
+        monkeypatch, states={}, standalone_symbols={"A", "B"}, not_modified_symbols={"B"},
+    )
+    result = asyncio.run(run_fundamentals_sync(_config_for(["A", "B"])))
+    assert result["symbols_failed"] == 2
+    assert not upserts and writes == [("A", "failed"), ("B", "failed")]
+
+
 def test_run_sync_counts_changed_unchanged_skipped_and_failed(monkeypatch):
     states = {
         "FRESH": {"status": "success", "last_checked_at": pd.Timestamp.now(tz="UTC").to_pydatetime()},
@@ -286,7 +299,8 @@ def test_run_sync_counts_changed_unchanged_skipped_and_failed(monkeypatch):
 
 
 def test_run_sync_full_mode_refetches_everything_and_skips_nothing(monkeypatch):
-    states = {"A": {"status": "success", "last_checked_at": pd.Timestamp.now(tz="UTC").to_pydatetime()}}
+    states = {"A": {"status": "success", "content_fingerprint": "2.0",
+                    "last_checked_at": pd.Timestamp.now(tz="UTC").to_pydatetime()}}
     sleeps, state_writes, upserts, started, finished = _install_engine_fakes(monkeypatch, states=states)
     result = asyncio.run(run_fundamentals_sync(_config_for(["A", "B"], mode="full", delay=0)))
 
@@ -358,3 +372,21 @@ def test_run_sync_rejects_page_without_recognized_datasets(monkeypatch):
     assert upserts == []
     assert state_writes == [("BLOCKED", "failed")]
     assert "no recognized fundamentals datasets" in result["failed_symbols"][0]["error"]
+
+
+def test_metric_rows_are_unique_before_batching_and_conflicting_values_stay_unknown():
+    parsed = {"quarterly": pd.DataFrame([
+        {"metric_name": "Sales", "metric_key": "sales", "period_end": "2026-03-01", "numeric_value": 100},
+        {"metric_name": "Sales", "metric_key": "sales", "period_end": "2026-03-01", "numeric_value": 101},
+        {"metric_name": "Sales", "metric_key": "sales", "period_end": "2026-03-01", "numeric_value": 100},
+        {"metric_name": "Sales", "metric_key": "sales", "period_label": "TTM", "numeric_value": 400},
+        {"metric_name": "Sales", "metric_key": "sales", "period_label": "Forecast", "numeric_value": 500},
+    ]), "summary_metrics": pd.DataFrame([
+        {"metric_name": "ROE", "metric_key": "roe", "numeric_value": 12},
+        {"metric_name": "ROE", "metric_key": "roe", "numeric_value": 12},
+    ])}
+    rows = ingestion._metric_rows("TEST", "consolidated", parsed, "now")
+    assert len(rows) == len({row[:5] for row in rows}) == 4
+    assert {row[4]: row[7] for row in rows} == {
+        "sales": None, "sales [TTM]": 400, "sales [Forecast]": 500, "roe": 12,
+    }

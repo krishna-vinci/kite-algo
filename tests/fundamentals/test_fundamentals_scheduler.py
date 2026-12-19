@@ -149,3 +149,18 @@ def test_scheduler_cancellation_stops_cleanly():
 
     asyncio.run(main())
     assert get_components()["fundamentals_scheduler"]["status"] == "stopped"
+
+
+def test_partial_symbol_failure_degrades_window_and_preserves_counts(monkeypatch):
+    from backend.app.monitor import get_meta
+
+    statuses = []
+    monkeypatch.setattr(schedulers, "set_component_status",
+                        lambda component, status, **kwargs: statuses.append(status))
+    _, calls = _run_scheduler(
+        now_sequence=[datetime(2026, 9, 5, 2, 0, tzinfo=IST)],
+        sync_results={"Nifty50": {"symbols_requested": 50, "symbols_failed": 2}},
+    )
+    assert calls == ["Nifty50", "Nifty500"]
+    assert statuses[-2:] == ["degraded", "stopped"]
+    assert get_meta()["fundamentals_scheduler"]["symbols_failed"] == {"Nifty50": 2}

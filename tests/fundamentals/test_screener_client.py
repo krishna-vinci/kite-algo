@@ -128,3 +128,30 @@ def test_extract_page_identity():
     assert _extract_page_identity("https://www.screener.in/company/RELIANCE/consolidated/", "RELIANCE") == ("RELIANCE", "consolidated")
     assert _extract_page_identity("https://www.screener.in/company/RELIANCE/", "RELIANCE") == ("RELIANCE", "standalone")
     assert _extract_page_identity("https://www.screener.in/company/INFY-BE/", "INFY") == ("INFY-BE", "standalone")
+
+
+def test_known_series_fallback_verifies_nse_and_preserves_requested_symbol(monkeypatch):
+    import pytest
+
+    seen = []
+    def handler(url, headers):
+        seen.append(url)
+        request = _HTTPX.Request("GET", url)
+        if "-BE/" in url or "-RR/" in url:
+            return _HTTPX.Response(404, request=request)
+        assert not headers
+        code = url.split("/company/")[1].split("/")[0]
+        if code == "HEGRAPHITE":
+            code = "OTHER"
+        return _HTTPX.Response(200, text=f"<a>NSE: {code}</a>", request=request)
+
+    monkeypatch.setattr(_HTTPX, "AsyncClient", lambda **kwargs: FakeAsyncClient(handler, **kwargs))
+    for symbol in ("HFCL-BE", "STLTECH-BE", "BAGMANE-RR", "BIRET-RR", "EMBASSY-RR"):
+        result = asyncio.run(ScreenerClient().fetch_company_page(symbol, if_none_match='"old"'))
+        assert result.requested_symbol == symbol
+        assert result.company_slug == symbol.rsplit("-", 1)[0]
+    with pytest.raises(RuntimeError):
+        asyncio.run(ScreenerClient().fetch_company_page("HEGRAPHITE-BE"))
+    with pytest.raises(RuntimeError):
+        asyncio.run(ScreenerClient().fetch_company_page("UNLISTED-BE"))
+    assert not any("/UNLISTED/" in url for url in seen)

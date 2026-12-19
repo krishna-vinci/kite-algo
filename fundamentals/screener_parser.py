@@ -231,14 +231,13 @@ def _extract_company_name(html: str) -> str | None:
 
 
 def _extract_code(html: str, prefix: str) -> str | None:
-    match = re.search(fr">\s*{prefix}:\s*([^<]+)<", html, re.IGNORECASE)
-    if not match:
-        return None
-    return _clean_text(match.group(1))
+    matches = re.findall(fr">\s*{prefix}:\s*([^<]+)<", html, re.IGNORECASE)
+    codes = {_clean_text(value) for value in matches}
+    return next(iter(codes)) if len(codes) == 1 else None
 
 
 def _normalize_metric_name(value: Any) -> str:
-    normalized = _clean_text(value).lower().replace("+", "")
+    normalized = _clean_text(value).lower().removesuffix("+")
     return re.sub(r"\s+", " ", normalized).strip()
 
 

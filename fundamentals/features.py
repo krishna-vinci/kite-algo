@@ -45,7 +45,7 @@ def compute_features_from_rows(rows: pd.DataFrame, *, scraped_at: str, company_n
 
     def dataset(name: str) -> pd.DataFrame:
         subset = rows.loc[rows["dataset"] == name]
-        return subset
+        return subset if name == "summary_metrics" else subset.dropna(subset=["period_end"])
 
     def latest(ds: pd.DataFrame, prefixes: Iterable[str]) -> float | None:
         row = _latest_metric_row(ds, prefixes)
@@ -106,7 +106,11 @@ def compute_features_from_rows(rows: pd.DataFrame, *, scraped_at: str, company_n
 
     def _prefix_filter(ds: pd.DataFrame, prefixes: Iterable[str]) -> pd.DataFrame:
         prefixes = tuple(prefixes)
-        return ds.loc[ds["metric_key"].apply(lambda key: any(key.startswith(prefix) for prefix in prefixes))].copy()
+        subset = ds.loc[ds["metric_key"].isin(prefixes)].copy()
+        # Multiple aliases for one quarter cannot count as separate quarters.
+        duplicates = subset["period_end"].duplicated(keep=False)
+        subset.loc[duplicates, "numeric_value"] = None
+        return subset.drop_duplicates("period_end")
 
     def _latest_metric_row(ds: pd.DataFrame, prefixes: Iterable[str]) -> pd.Series | None:
         if ds.empty:
@@ -120,7 +124,7 @@ def compute_features_from_rows(rows: pd.DataFrame, *, scraped_at: str, company_n
         summary = dataset("summary_metrics")
         if summary.empty:
             return None
-        subset = summary.loc[summary["metric_key"].str.startswith(prefix)]
+        subset = summary.loc[summary["metric_key"] == prefix]
         if subset.empty:
             return None
         value = subset.iloc[-1]["numeric_value"]

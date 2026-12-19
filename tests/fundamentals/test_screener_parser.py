@@ -143,3 +143,12 @@ def test_parse_numeric_value_rules():
     assert _parse_numeric_value("22/25") is None  # ratios like 22/25 are not numbers
     assert _parse_numeric_value("") is None
     assert _parse_numeric_value("N/A") is None
+
+
+def test_distinct_metric_names_and_conflicting_exchange_codes():
+    html = FULL_PAGE_HTML.replace("</body>", "<a>NSE: OTHER</a></body>").replace(
+        "<tr><td>Sales +</td>", "<tr><td>Sales + Tax</td>"
+    )
+    parsed = parse_screener_company_page(_fake_result(html))
+    assert parsed["company_pages"].iloc[0]["nse_symbol"] is None
+    assert "sales + tax" in set(parsed["quarterly"]["metric_key"])

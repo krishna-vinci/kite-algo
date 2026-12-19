@@ -93,3 +93,17 @@ def test_empty_rows_yield_all_none_features():
     assert features["market_cap_cr"] is None
     assert features["as_of_date"] is None
     assert features["promoter_holding_pct"] is None
+
+
+def test_undated_and_similarly_named_metrics_cannot_replace_quarterly_sales():
+    rows = pd.concat([_rows(), pd.DataFrame([
+        {"dataset": "quarterly", "period_end": None, "metric_key": "sales", "numeric_value": 420},
+        {"dataset": "quarterly", "period_end": "2025-06-30", "metric_key": "sales growth", "numeric_value": 10},
+    ])])
+    features = compute_features_from_rows(rows, scraped_at="2026-09-05T00:00:00+00:00")
+    assert features["latest_quarter_revenue"] == 120
+    assert features["ttm_revenue"] == 420
+    alias = rows.iloc[[-1]].assign(metric_key="revenue")
+    features = compute_features_from_rows(pd.concat([rows, alias]), scraped_at="2026-09-05T00:00:00+00:00")
+    assert features["latest_quarter_revenue"] is None
+    assert features["ttm_revenue"] is None

@@ -258,6 +258,7 @@ async def _schedule_fundamentals_nightly_refresh(
                 SyncConfig(scope=SyncScope(scope_type="index", scope_value=index_key), mode="incremental")
             )
 
+    window_meta = {}
     set_component_status("fundamentals_scheduler", "healthy", detail="Nightly fundamentals scheduler started")
     while True:
         try:
@@ -272,18 +273,27 @@ async def _schedule_fundamentals_nightly_refresh(
                     "next_run": next_run.isoformat(),
                     "sleep_seconds": sleep_sec,
                     "index_scopes": supported_index_scopes(),
+                    **window_meta,
                 },
             )
             if heartbeat_enabled:
-                heartbeat("fundamentals_scheduler", detail="Sleeping until next fundamentals sync window", meta={"next_run": next_run.isoformat()})
+                heartbeat("fundamentals_scheduler", detail="Sleeping until next fundamentals sync window",
+                          meta={"next_run": next_run.isoformat(), **window_meta})
             await sleep_fn(sleep_sec)
 
             scopes = supported_index_scopes()
             failed_scopes = []
+            failed_counts = {}
             set_component_status("fundamentals_scheduler", "running", detail=f"Nightly fundamentals sync for {scopes}")
             for index_key in scopes:
                 try:
                     result = await sync_fn(index_key)
+                    if result.get("symbols_failed", 0) > 0:
+                        failed_scopes.append(index_key)
+                        failed_counts[index_key] = result["symbols_failed"]
+                        logging.warning("[SCHED] Fundamentals sync for %s failed for %s symbols",
+                                        index_key, result["symbols_failed"])
+                        continue
                     set_meta("fundamentals_scheduler", {
                         "last_index": index_key,
                         "last_result": result,
@@ -296,15 +306,18 @@ async def _schedule_fundamentals_nightly_refresh(
                     failed_scopes.append(index_key)
                     logging.error("[SCHED] Fundamentals nightly sync failed for %s: %s", index_key, e, exc_info=True)
                     set_component_status("fundamentals_scheduler", "degraded", detail=f"{index_key}: {e}")
+            window_meta = {"failed_scopes": failed_scopes}
+            if failed_counts:
+                window_meta["symbols_failed"] = failed_counts
             if failed_scopes:
                 set_component_status(
                     "fundamentals_scheduler",
                     "degraded",
                     detail=f"Nightly fundamentals sync window completed with failures for {failed_scopes}",
-                    meta={"failed_scopes": failed_scopes},
+                    meta=window_meta,
                 )
             else:
-                set_component_status("fundamentals_scheduler", "healthy", detail=f"Nightly fundamentals sync window completed for {scopes}")
+                set_component_status("fundamentals_scheduler", "healthy", detail=f"Nightly fundamentals sync window completed for {scopes}", meta=window_meta)
         except asyncio.CancelledError:
             set_component_status("fundamentals_scheduler", "stopped", detail="Nightly fundamentals scheduler cancelled")
             break
