@@ -5,8 +5,9 @@
 #
 # Steps: market clock and live-order checks, rollback copy (git HEAD, database dump, image tags),
 # fast-forward merge, build, ordered start with health waits, Kite login, smoke checks, optional push.
-# --force skips the market-hours and open-order checks (owner-approved emergencies only).
+# --force skips the market-hours and unsettled-work checks (owner-approved emergencies only).
 set -euo pipefail
+umask 077
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -28,35 +29,60 @@ done
 
 say() { printf '\n== %s\n' "$*"; }
 psql_ro() {
-  docker exec -e PGOPTIONS='-c default_transaction_read_only=on' kite-postgres \
-    psql -U postgres -d postgres -Atc "$1"
+  docker exec -e PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=10000' kite-postgres \
+    psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres -Atc "$1"
 }
 
 say "Checks"
 [[ "$(git branch --show-current)" == development ]] || { echo "not on development" >&2; exit 1; }
 hhmm=$(TZ=Asia/Kolkata date +%H%M); dow=$(TZ=Asia/Kolkata date +%u)
-if (( FORCE == 0 && dow <= 5 && 10#$hhmm >= 915 && 10#$hhmm <= 1530 )); then
+if (( FORCE == 0 && dow <= 5 && 10#$hhmm >= 915 && 10#$hhmm <= 1545 )); then
   echo "market hours (IST $hhmm): refusing; use --force only with the owner's OK" >&2; exit 1
 fi
-open_claims=$(psql_ro "select count(*) from kite_write_claims where state not in ('terminal','rejected')")
-echo "open Kite write claims: $open_claims"
-if (( FORCE == 0 && open_claims > 0 )); then echo "orders in flight: refusing" >&2; exit 1; fi
+check_idle() {
+  local active
+  active=$(psql_ro "select
+    (select count(*) from kite_write_claims where state not in ('terminal','rejected')
+       or (state='terminal' and fills_accounted_quantity < filled_quantity))
+    + (select count(*) from strategy_jobs where lease_until>clock_timestamp()
+       or status not in ('stopped','recovery_required'))
+    + (select count(*) from hosted_execution_requests where status not in ('refused','executed'))
+    + (select count(*) from reduction_operations where accounting_complete is not true or state in ('open','working','partial'))
+    + (select count(*) from account_close_operations where state <> 'complete')
+    + (select count(*) from strategy_flatten_operations where execution_environment='live' and status='in_progress')
+    + (select count(*) from option_protection_owners where execution_environment='live' and state='active')")
+  if [[ "$active" != 0 && "$FORCE" != 1 ]]; then
+    echo "Unsettled work or active workers. Release refused." >&2
+    exit 1
+  fi
+}
+check_idle
 
 if [[ -n "$BRANCH" ]]; then
   git merge-base --is-ancestor HEAD "$BRANCH" || { echo "$BRANCH is not a fast-forward of development" >&2; exit 1; }
-  if git diff --name-only HEAD "$BRANCH" | grep -q '^frontend-next/'; then FRONTEND=1; fi
+  if ! git diff --quiet HEAD "$BRANCH" -- frontend-next/; then FRONTEND=1; fi
 fi
 
-STAMP=$(date +%Y%m%d-%H%M%S)
+STAMP=$(date +%Y%m%d-%H%M%S)-$$
 BACKUP="$HOME/.local/state/codex-orchestrate/kite-algo/rollback-$STAMP"
 say "Rollback copy in $BACKUP"
 mkdir -p "$BACKUP"
 git rev-parse HEAD > "$BACKUP/development-head.txt"
+trap 'echo "Release interrupted. Verify services and open work before resuming. Inventory: $BACKUP" >&2' ERR
 docker exec kite-postgres pg_dump -U postgres -d postgres -Fc > "$BACKUP/prod.dump"
-SERVICES=(finance-app strategy-runner)
+docker exec -i kite-postgres pg_restore -l < "$BACKUP/prod.dump" > "$BACKUP/restore_index"
+SERVICES=(market-runtime finance-app worker-gateway strategy-runner)
 (( FRONTEND )) && SERVICES+=(frontend-next)
 for svc in "${SERVICES[@]}"; do
-  docker tag "kite-algo-${svc}:latest" "kite-algo-${svc}:rollback-$STAMP" 2>/dev/null || true
+  id=$("${COMPOSE[@]}" ps -q "$svc")
+  if [[ -z "$id" ]]; then
+    [[ "$svc" == worker-gateway ]] && continue
+    echo "Cannot capture running image for $svc" >&2
+    exit 1
+  fi
+  image=$(docker inspect -f '{{.Image}}' "$id")
+  docker tag "$image" "kite-algo-${svc}:rollback-$STAMP"
+  echo "$svc $image" >> "$BACKUP/images.txt"
 done
 ls -la "$BACKUP"
 
@@ -79,15 +105,21 @@ wait_healthy() {
   echo "$name not healthy ($state)" >&2; return 1
 }
 
-say "Start finance-app (runs migrations)"
-"${COMPOSE[@]}" up -d --no-deps finance-app
-sleep 10
-wait_healthy kite-app
-others=("${SERVICES[@]:1}")
-say "Start ${others[*]}"
-"${COMPOSE[@]}" up -d --no-deps "${others[@]}"
-wait_healthy kite-strategy-runner
-(( FRONTEND )) && wait_healthy kite-frontend-next
+# Recheck after the build. Keep the runner stopped until the API migrations
+# and its gateway (which shares the API network namespace) are healthy.
+check_idle
+"${COMPOSE[@]}" stop -t 35 strategy-runner
+check_idle
+for svc in "${SERVICES[@]}"; do
+  say "Start $svc"
+  recreate=()
+  # A surviving gateway may still be attached to the previous API namespace.
+  [[ "$svc" == worker-gateway ]] && recreate+=(--force-recreate)
+  "${COMPOSE[@]}" up -d --no-deps --no-build "${recreate[@]}" "$svc"
+  id=$("${COMPOSE[@]}" ps -q "$svc")
+  [[ -n "$id" ]]
+  wait_healthy "$id"
+done
 
 say "Kite login"
 python3 "$HOME/.kite-login.py"
@@ -95,7 +127,7 @@ python3 "$HOME/.kite-login.py"
 say "Smoke checks"
 curl -s -b "$COOKIES" -c "$COOKIES" -H "$ORIGIN" -X POST -o /dev/null "$API/auth/refresh"
 failed=0
-for path in platform/status strategies platform/live-settings strategies/approvals/pending; do
+for path in platform/status platform/readiness platform/watchdog platform/telemetry strategies platform/live-settings strategies/approvals/pending; do
   code=$(curl -s -b "$COOKIES" -H "$ORIGIN" -o /dev/null -w '%{http_code}' "$API/$path")
   echo "$path $code"
   [[ "$code" == 200 ]] || failed=1
@@ -108,9 +140,7 @@ if (( PUSH )); then say "Push"; git push origin development; fi
 
 say "Released $(git log --oneline -1)"
 cat <<EOF
-Rollback:
-  git reset --hard \$(cat $BACKUP/development-head.txt)   # only with the owner's OK
-  for s in ${SERVICES[*]}; do docker tag kite-algo-\$s:rollback-$STAMP kite-algo-\$s:latest; done
-  ${COMPOSE[*]} up -d --no-deps ${SERVICES[*]} && python3 ~/.kite-login.py
-  Database: pg_restore from $BACKUP/prod.dump (owner decides)
+Rollback inventory: $BACKUP/images.txt (tag rollback-$STAMP)
+Rollback needs owner approval. Verify schema compatibility and open work first.
+Keep one writer and protect open positions. Never overwrite newer trading records.
 EOF

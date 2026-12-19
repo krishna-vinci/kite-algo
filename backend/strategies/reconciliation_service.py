@@ -178,7 +178,7 @@ class ReconciliationEvidenceCollector:
             self._session_factory = SessionLocal
         return self._session_factory()
 
-    def _live_settlement(self, job) -> Dict[str, Any]:
+    def _live_settlement(self, job, *, publish_missing: bool = True) -> Dict[str, Any]:
         """LIVE settlement evidence: the attributed strategy book + account truth.
 
         Deliberately NOT the paper collector and NOT an account-net-flat check:
@@ -246,7 +246,7 @@ class ReconciliationEvidenceCollector:
             positions = session.execute(
                 text(
                     """
-                    SELECT net_quantity FROM public.strategy_position_projection
+                    SELECT net_quantity, identity_kind, identity_key, product FROM public.strategy_position_projection
                     WHERE account_id = :account_id AND strategy_id = :strategy_id
                       AND execution_environment = 'live'
                     """
@@ -278,6 +278,32 @@ class ReconciliationEvidenceCollector:
                 ),
                 {"account_id": account_id},
             ).mappings().first()
+
+            if publication is not None and ingest and ingest["status"] == INGEST_IDLE and ingest["last_complete_ingest_at"]:
+                # A late import can change either a flat or an open publication.
+                # Compare against the publisher's fold without rewriting evidence.
+                from backend.strategies.attribution import SqlAttributionStore, StrategyAttributionService
+
+                store = SqlAttributionStore(self._session_factory)
+                bound = store.bound_run_ids(
+                    account_id=account_id, strategy_id=strategy_id, execution_environment="live", db=session,
+                )
+                fold, evidence = StrategyAttributionService(store)._snapshot_pipeline(account_id, strategy_id, "live")
+                current, _ = fold(session, bound)
+                if any(bound.intersection(conflict["runs"]) for conflict in evidence["anomalies"]):
+                    unavailable.append("live_attribution_ambiguous")
+                if sorted(tuple(row) for row in positions) != sorted(
+                    (row["net_quantity"], row["identity_kind"], row["identity_key"], row["product"])
+                    for row in current
+                ):
+                    unavailable.append("live_attribution_stale")
+                if not current and session.execute(text("""
+                    SELECT 1 FROM public.option_protection_owners
+                    WHERE account_id = :account_id AND strategy_id = :strategy_id
+                      AND execution_environment = 'live' AND state = 'active'
+                    LIMIT 1
+                """), {"account_id": account_id, "strategy_id": strategy_id}).first():
+                    unavailable.append("live_option_protection_active")
         except Exception:
             return {
                 "work_state": "unknown",
@@ -288,7 +314,7 @@ class ReconciliationEvidenceCollector:
         finally:
             session.close()
 
-        if publication is None:
+        if publication is None and publish_missing:
             # Never published is UNKNOWN, not flat. Publish the book once through
             # the SAME attribution service the owner rebuild route uses and
             # re-read, so a job refused before any broker call still reconciles
@@ -306,27 +332,7 @@ class ReconciliationEvidenceCollector:
             except Exception:  # noqa: BLE001 - an unpublishable book stays unknown
                 pass
             else:
-                with self._session_factory() as session:
-                    publication = session.execute(
-                        text(
-                            """
-                            SELECT projection_version FROM public.strategy_projection_state
-                            WHERE account_id = :account_id AND strategy_id = :strategy_id
-                              AND execution_environment = 'live'
-                            """
-                        ),
-                        {"account_id": account_id, "strategy_id": strategy_id},
-                    ).first()
-                    positions = session.execute(
-                        text(
-                            """
-                            SELECT net_quantity FROM public.strategy_position_projection
-                            WHERE account_id = :account_id AND strategy_id = :strategy_id
-                              AND execution_environment = 'live'
-                            """
-                        ),
-                        {"account_id": account_id, "strategy_id": strategy_id},
-                    ).fetchall()
+                return self._live_settlement(job, publish_missing=False)
 
         # Complete CURRENT account truth is required: a live book cannot be read
         # as flat (or as settled) unless the account's own ingest cycle finished
@@ -347,9 +353,7 @@ class ReconciliationEvidenceCollector:
             # Never published is UNKNOWN, not flat: there is no attributed book
             # to be flat ON.
             unavailable.append("live_attribution_unpublished")
-        truth_complete = not any(
-            reason.startswith("live_account_ingest") for reason in unavailable
-        )
+        truth_complete = not unavailable
         exposure_state = "unknown"
         if publication is not None and truth_complete:
             exposure_state = "flat"

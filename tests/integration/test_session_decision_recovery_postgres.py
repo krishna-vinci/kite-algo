@@ -126,6 +126,12 @@ def test_restart_resolves_only_the_retired_attempts_exact_envelope(env, monkeypa
     retry = asyncio.run(hosted_lifecycle.prepare_launch(request, **dict(auth, attempt=2, lease_epoch=2, lease_owner="sup-B")))
     second = repo.get_job_by_id(seed.id)
     resumed = SessionDecisions(factory, second, second.token_id, retry["session_nonce"])
+    assert second.token_id != first.token_id and retry["session_nonce"] != launch["session_nonce"]
+    # A delayed delivery from the dead worker cannot acknowledge, submit or
+    # re-open a decision after credential rotation, even with the exact ID.
+    with pytest.raises(HTTPException) as stale:
+        ledger.deliver(claim.evaluation_id, lambda _: pytest.fail("retired attempt submitted again"))
+    assert stale.value.detail["rejection_reason"] == "DECISION_AUTHORITY_LOST"
     with pytest.raises(HTTPException):
         ledger.checkpoint()
     checkpoint = resumed.checkpoint()

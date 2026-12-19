@@ -16,6 +16,26 @@ from backend.strategies.supervisor_isolation import PACKAGED_GATEWAY
 ROOT = Path(__file__).resolve().parents[2]
 
 
+@pytest.mark.parametrize("response,expected", [(b"HTTP/1.1 403 Forbidden", 0), (b"HTTP/1.1 200 OK", 1), (b"", 1)])
+def test_runner_health_requires_a_reachable_deny_by_default_gateway(monkeypatch, response, expected):
+    services = yaml.safe_load((ROOT / "compose.supervisor.yml").read_text())["services"]
+    command = services["strategy-runner"]["healthcheck"]["test"]
+    assert "supervisor_health" in command[1] and "--check-gateway" in command[1]
+    monkeypatch.setenv("HOSTED_SUPERVISOR_CHILD_UID", "10002")
+    monkeypatch.setenv("HOSTED_SUPERVISOR_CHILD_GID", "10002")
+    monkeypatch.setenv("HOSTED_SUPERVISOR_WORKER_SOCKET", str(PACKAGED_GATEWAY))
+
+    def probe(args, **options):
+        assert args[-1] == f"UNIX-CONNECT:{PACKAGED_GATEWAY}"
+        assert options["user"] == options["group"] == 10002
+        assert options["env"] == {} and options["extra_groups"] == []
+        assert options["input"].startswith(b"GET / HTTP/1.0")
+        return subprocess.CompletedProcess(args, 0, stdout=response)
+
+    monkeypatch.setattr(entrypoint.subprocess, "run", probe)
+    assert entrypoint.check_gateway() == expected
+
+
 def test_supervisor_and_api_share_capacity_and_reserve_one_finite_slot():
     services = yaml.safe_load((ROOT / "compose.supervisor.yml").read_text())["services"]
     for name in ("finance-app", "strategy-runner"):

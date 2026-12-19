@@ -21,6 +21,26 @@ if reply.split()[1] != b"403":
 """
 
 
+def check_gateway():
+    """Probe the mounted socket as a child, without inheriting supervisor secrets."""
+    try:
+        reply = subprocess.run(
+            ["/usr/bin/socat", "-", "UNIX-CONNECT:" + os.environ["HOSTED_SUPERVISOR_WORKER_SOCKET"]],
+            user=int(os.environ["HOSTED_SUPERVISOR_CHILD_UID"]),
+            group=int(os.environ["HOSTED_SUPERVISOR_CHILD_GID"]), extra_groups=[], env={},
+            input=b"GET / HTTP/1.0\r\nHost: localhost\r\n\r\n",
+            capture_output=True, timeout=2,
+        )
+        if reply.returncode == 0 and reply.stdout.split()[:2] in (
+            [b"HTTP/1.1", b"403"], [b"HTTP/1.0", b"403"],
+        ):
+            return 0
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError):
+        pass
+    print("unhealthy: worker_gateway", file=sys.stderr)
+    return 1
+
+
 def check_isolation():
     live = os.getenv("HOSTED_LIVE_SESSION_RESTART") == "1"
     mode = os.getenv("HOSTED_SUPERVISOR_CHILD_ISOLATION") or ("bwrap" if live else "off")
@@ -47,5 +67,7 @@ def check_isolation():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--check-gateway"]:
+        raise SystemExit(check_gateway())
     check_isolation()
     os.execvp(sys.argv[1], sys.argv[1:])

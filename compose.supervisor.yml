@@ -87,7 +87,7 @@ services:
       HOSTED_SUPERVISOR_CHILD_ISOLATION: ${HOSTED_SUPERVISOR_CHILD_ISOLATION:-}
       HOSTED_LIVE_SESSION_RESTART: ${HOSTED_LIVE_SESSION_RESTART:-0}
       # Read-only health: the loop publishes a nonsecret snapshot next to its
-      # attempts (root-only), and the healthcheck only reads that file. The
+      # attempts (root-only). Also check the child route to the gateway. The
       # windows below are the verdict bounds; the container `start_period` gives
       # a fresh container time to reach the control plane before it counts.
       HOSTED_SUPERVISOR_HEALTH_FILE: /var/lib/kite-supervisor/state/health.json
@@ -108,9 +108,11 @@ services:
       - -m
       - backend.strategies.supervisor
     healthcheck:
-      # Read-only: reads the published snapshot, makes no API call, claims no
-      # job, renews no lease, and prints only a reason code.
-      test: ["CMD", "python", "-m", "backend.strategies.supervisor_health"]
+      # The host watchdog observes runner health. The gateway denies GET /
+      # locally, without calling an API or requiring a credential.
+      test:
+        - CMD-SHELL
+        - python -m backend.strategies.supervisor_health && python /app/supervisor_entrypoint.py --check-gateway
       interval: 30s
       timeout: 5s
       retries: 3

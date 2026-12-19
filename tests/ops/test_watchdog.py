@@ -121,6 +121,38 @@ def test_verified_evening_session_and_exposure_after_close():
     assert result["protection"] and result["readiness"] and "feed-MCX" not in result
 
 
+def test_shortened_expiry_session_and_missing_mcx_evidence(monkeypatch):
+    from types import SimpleNamespace
+
+    from backend.options.protection.expiry_policy import one_off_expiry_due
+    from backend.platform import status
+    from backend.strategies import market_session
+    from backend.strategies.scheduling import SessionCalendarUnavailable, _session_occurrence
+
+    # Synthetic session, independent of the machine's imported calendar.
+    expiry = NOW.date()
+    row = dict(verified=True, session_type="SPECIAL", opens_at="10:00", closes_at="11:30", calendar_version=7)
+
+    def sessions(source, day):
+        return [row] if source == market_session.CALENDAR_SOURCE and day == expiry else []
+
+    monkeypatch.setattr(market_session, "_calendar_days", sessions)
+    monkeypatch.setattr(status, "platform_account_scope", lambda _: None)
+    run = SimpleNamespace(product="NRML", protection={"expiry_policy": "exit_before_cutoff"},
+                          legs=[{"exchange": "NFO", "expiry_key": expiry.isoformat()}])
+    occ = _session_occurrence({"id": "fixture", "exchange": "NSE"}, expiry)
+    assert occ.calendar_version == 7 and occ.closes_at == NOW.replace(hour=6)
+    with pytest.raises(SessionCalendarUnavailable, match="calendar_unavailable:MCX"):
+        _session_occurrence({"id": "fixture", "exchange": "MCX"}, expiry)
+    for now, opened in [(occ.closes_at - timedelta(seconds=1), True), (occ.closes_at, False)]:
+        windows, exposure, _, _ = status._watch_scope(None, now)
+        assert windows["NFO"] == ("open" if opened else "closed")
+        assert one_off_expiry_due(run, {}, now=now) is opened
+        assert windows["MCX"] == "unverified"
+        checks = watchdog.checks(dict(checked_at=now.isoformat(), sessions=windows, exposure=exposure), {}, now)
+        assert "MCX" in checks["calendar"] and checks["protection"]
+
+
 def test_stale_green_cannot_clear_incidents():
     health = dict(checked_at=NOW.isoformat(), exposure="outstanding",
                   sessions=dict.fromkeys(watchdog.EXCHANGES, "closed"))

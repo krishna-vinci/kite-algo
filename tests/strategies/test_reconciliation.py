@@ -445,7 +445,13 @@ def test_attributed_order_query_filters_by_strategy_and_flags_truncation():
     assert len(orders) == 1 and complete is False
 
 
-def test_live_collector_counts_residual_abandoned_as_resolved():
+@pytest.fixture
+def live_book(monkeypatch):
+    from backend.strategies.attribution import PositionKey, SqlAttributionStore
+
+    monkeypatch.setattr(SqlAttributionStore, "iter_adjustment_facts", lambda self, **kw: [])
+    monkeypatch.setattr(SqlAttributionStore, "resolve_fact_identity", lambda self, fact, **kw:
+                        PositionKey("live", "canonical", fact.tradingsymbol, fact.product))
     from sqlalchemy import create_engine, event, text
     from sqlalchemy.orm import sessionmaker
     from sqlalchemy.pool import StaticPool
@@ -464,6 +470,13 @@ def test_live_collector_counts_residual_abandoned_as_resolved():
         cursor.close()
 
     with engine.begin() as conn:
+        for table in ("worker_live_execution_links", "live_order_intents"):
+            conn.execute(text(f"CREATE TABLE public.{table} (account_id, broker_order_id, strategy_run_id)"))
+        conn.execute(text("""CREATE TABLE public.order_trade_fills (
+            account_id, order_id, trade_id, instrument_token, exchange, tradingsymbol,
+            product, transaction_type, quantity, fill_timestamp, payload_json)"""))
+        conn.execute(text("""CREATE TABLE public.option_protection_owners (
+            account_id, strategy_id, execution_environment, state)"""))
         conn.execute(
             text(
                 """
@@ -496,7 +509,7 @@ def test_live_collector_counts_residual_abandoned_as_resolved():
                     account_id TEXT NOT NULL,
                     strategy_id TEXT NOT NULL,
                     execution_environment TEXT NOT NULL,
-                    net_quantity INTEGER NOT NULL
+                    net_quantity INTEGER NOT NULL, identity_kind, identity_key, product
                 )
                 """
             )
@@ -574,15 +587,13 @@ def test_live_collector_counts_residual_abandoned_as_resolved():
         worker_repo=None,
         session_factory=sessionmaker(bind=engine),
     )
-    settlement = collector._live_settlement(
-        _job(
-            strategy_id="hs_live",
-            account_scope="kite:live",
-            run_id="run_live",
-            execution_mode="live",
-        )
-    )
+    job = _job(strategy_id="hs_live", account_scope="kite:live", run_id="run_live", execution_mode="live")
+    return engine, lambda: collector._live_settlement(job)
 
+
+def test_live_collector_counts_residual_abandoned_as_resolved(live_book):
+    _, collect = live_book
+    settlement = collect()
     assert settlement["work_state"] == "settled"
     assert settlement["exposure_state"] == "flat"
     assert settlement["unavailable"] == []
@@ -598,3 +609,50 @@ async def test_missing_protection_flag_is_moot_only_for_a_flat_book(reason, quan
     }})
     paper = FakePaper(_settlement(run_state=_run_state([{"net_quantity": quantity}]), order_count=2))
     assert (await _collector(worker, paper).collect(_job())).recovery_action_required is required
+
+
+def test_late_option_fills_invalidate_flat_and_open_publications(live_book):
+    from backend.options.protection.staged_exit import StagedStructureExit
+
+    engine, collect = live_book
+    run = SimpleNamespace(status="exiting", trades=[])
+
+    def fill(conn, order, side):
+        run.trades.append({"leg_id": "call", "transaction_type": side, "quantity": 75})
+        conn.exec_driver_sql("INSERT INTO public.worker_live_execution_links VALUES ('kite:live', ?, 'run_live')", (order,))
+        conn.exec_driver_sql("""INSERT INTO public.order_trade_fills VALUES (
+            'kite:live', ?, ?, 123, 'NFO', 'INDEXCE', 'NRML', ?, 75, '2026-12-07T04:25:00+00:00', '{}')""",
+            (order, order, side))
+
+    with engine.begin() as conn:
+        fill(conn, "entry", "BUY")
+    assert collect()["unavailable"] == ["live_attribution_stale"]
+    with engine.begin() as conn:
+        conn.exec_driver_sql("""INSERT INTO public.strategy_position_projection VALUES
+            ('kite:live', 'hs_live', 'live', 75, 'canonical', 'INDEXCE', 'NRML')""")
+    assert collect()["exposure_state"] == "open"
+    with engine.begin() as conn:
+        fill(conn, "exit", "SELL")
+        conn.exec_driver_sql("""INSERT INTO public.option_protection_owners VALUES
+            ('kite:live', 'hs_live', 'live', 'active')""")
+    assert StagedStructureExit.own_open_by_leg(run) == {"call": 0}
+    result = collect()
+    assert result["exposure_state"] == "unknown"
+    assert "live_attribution_stale" in result["unavailable"]
+    with engine.begin() as conn:
+        assert conn.exec_driver_sql("SELECT net_quantity FROM public.strategy_position_projection").scalar() == 75
+        conn.exec_driver_sql("DELETE FROM public.strategy_position_projection")
+    assert collect()["unavailable"] == ["live_option_protection_active"]
+
+
+def test_shared_option_order_conflict_cannot_leave_a_flat_book(live_book):
+    engine, collect = live_book
+    with engine.begin() as conn:
+        conn.exec_driver_sql("""INSERT INTO public.worker_live_execution_links VALUES
+            ('kite:live', 'exit', 'run_live')""")
+        conn.exec_driver_sql("""INSERT INTO public.live_order_intents VALUES
+            ('kite:live', 'exit', 'other_run')""")
+        conn.exec_driver_sql("""INSERT INTO public.order_trade_fills VALUES (
+            'kite:live', 'exit', 'trade', 123, 'NFO', 'INDEXCE', 'NRML', 'SELL', 75,
+            '2026-12-07T04:25:00+00:00', '{}')""")
+    assert collect()["unavailable"] == ["live_attribution_ambiguous"]
