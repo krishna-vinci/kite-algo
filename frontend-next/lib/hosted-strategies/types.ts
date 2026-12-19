@@ -787,6 +787,14 @@ export type ManualInterventionAction =
   | { action: "exit_now" | "takeover" | "resolve"; incident_id: string };
 
 export type ExecutionDiagnosticLeg = {
+  requested_quantity: number | null;
+  outstanding_quantity: number | null;
+  bid: number | null;
+  ask: number | null;
+  quote_as_of: string | null;
+  decision_to_last_fill_ms: number | null;
+  charges_inr: number | null;
+  charges_status: "actual" | "estimated" | "unknown";
   step_no: number;
   state: string | null;
   exchange: string | null;

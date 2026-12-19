@@ -101,3 +101,46 @@ def test_diagnostics_exposes_only_the_authenticated_current_run_and_account(pg, 
             assert (await client.get(path)).status_code == 403
 
     asyncio.run(check())
+
+
+def test_release_spread_is_separate_from_slippage_and_order_cost_is_counted_once():
+    at = datetime(2026, 12, 17, 4, tzinfo=timezone.utc)
+    leg = {"exchange": "NFO", "tradingsymbol": "TESTCE", "product": "NRML", "side": "SELL",
+           "quantity": 10, "reference_price": 100, "broker_token": "1"}
+    step = {"step_no": 2, "spec": leg, "execution_order": {
+        "bid": 99, "ask": 101, "quantity": 8, "quote_as_of": at.isoformat()}}
+    fills = [{"order_id": "one", "instrument_token": 1, "exchange": "NFO", "symbol": "TESTCE",
+              "product": "NRML", "side": "SELL", "first_fill_at": at, "last_fill_at": at,
+              "quantity": 2, "notional": Decimal("198"), "charges": None, "charges_status": None,
+              "cost": {"charges_status": "estimated", "total_charges": "12"}} for _ in range(2)]
+    plan = {"resolved_plan": {"legs": [leg]}}
+    result = _leg_view(plan, step, [], {}, fills, decision_at=at - timedelta(seconds=2))
+    assert result["requested_quantity"] == 8 and result["outstanding_quantity"] == 4
+    assert (result["bid"], result["ask"], result["quote_as_of"]) == (99, 101, at.isoformat())
+    assert result["slippage_per_unit"] == 1 and result["decision_to_last_fill_ms"] == 2000
+    assert (result["charges_inr"], result["charges_status"]) == (12, "estimated")
+    for fill in fills:
+        fill.update(charges=Decimal("3"), charges_status="reconciled")
+    actual = _leg_view(plan, step, [], {}, fills)
+    assert (actual["charges_inr"], actual["charges_status"]) == (6, "actual")
+
+
+def test_no_fill_has_no_inferred_fee_or_outstanding_quantity():
+    result = _leg_view({}, {"step_no": 1, "spec": {"quantity": 10}}, [], {}, [])
+    assert result["requested_quantity"] == 10
+    assert result["charges_status"] == result["fill_coverage"] == "unknown"
+    for key in ("charges_inr", "filled_quantity", "outstanding_quantity", "decision_to_last_fill_ms"):
+        assert result[key] is None
+
+
+def test_mis_squareoff_uses_released_size_even_when_zero():
+    step = {"step_no": 1, "spec": {"quantity": 10}, "released_quantity": 4}
+    fill = {"first_fill_at": None, "last_fill_at": None, "order_id": "exit", "quantity": 4,
+            "notional": Decimal("600"), "symbol": "TEST", "exchange": "NSE",
+            "side": "SELL", "product": "MIS", "instrument_token": 1}
+    leg = _leg_view({}, step, [], {}, [fill])
+    assert leg["target_quantity"] == 10
+    assert leg["requested_quantity"] == leg["filled_quantity"] == 4
+    assert leg["outstanding_quantity"] == 0
+    step["released_quantity"] = 0
+    assert _leg_view({}, step, [], {}, [])["requested_quantity"] == 0

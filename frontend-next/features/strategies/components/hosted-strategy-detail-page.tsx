@@ -445,7 +445,10 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
       value: "limits",
       label: "Money",
       content: (
-        <HostedAuthorizationPanel strategy={strategy} versions={versions} options={optionsQuery.data} />
+        <HostedAuthorizationPanel
+          strategy={strategy} versions={versions} options={optionsQuery.data}
+          risk={!v2.isError && live?.mode === strategy.default_execution_mode ? live.risk : undefined}
+        />
       ),
     },
     {

@@ -40,8 +40,9 @@ function facts(rows: [string, string | number][]) {
 }
 
 function LegTiming({ leg, live }: Readonly<{ leg: ExecutionDiagnosticLeg; live: boolean }>) {
-  const quantity = leg.filled_quantity === null ? "Unknown" : leg.target_quantity === null
-    ? String(leg.filled_quantity) : `${leg.filled_quantity} of ${leg.target_quantity}`;
+  const requested = leg.requested_quantity ?? leg.target_quantity;
+  const quantity = leg.filled_quantity === null ? "Unknown" : requested === null
+    ? String(leg.filled_quantity) : `${leg.filled_quantity} of ${requested}`;
   const adverse = leg.slippage_per_unit === null ? "Unknown"
     : `${leg.slippage_per_unit > 0 ? "+" : ""}${PRICE.format(leg.slippage_per_unit)}`;
   return (
@@ -62,7 +63,15 @@ function LegTiming({ leg, live }: Readonly<{ leg: ExecutionDiagnosticLeg; live: 
         ["Last fill", timeLabel(leg.last_fill_at)],
         ["Recorded ACK to first fill", elapsed(leg.ack_to_first_fill_ms)],
         ["First to last fill", elapsed(leg.fill_span_ms)],
+        ["Decision to last fill", elapsed(leg.decision_to_last_fill_ms ?? null)],
+        ["Requested quantity", requested ?? "Unknown"],
         ["Filled quantity observed", quantity],
+        ["Unfilled quantity", leg.outstanding_quantity ?? "Unknown"],
+        ...(live ? [
+          ["Release quote", timeLabel(leg.quote_as_of)],
+          ["Release bid / ask (₹)", [leg.bid, leg.ask].map(value => value == null ? "Unknown" : PRICE.format(value)).join(" / ")],
+        ] as [string, string][] : []),
+        ["Charges (₹)", leg.charges_inr == null ? "Unknown" : `${PRICE.format(leg.charges_inr)} (${leg.charges_status})`],
         ["Decision price (₹)", leg.decision_price === null ? "Unknown" : PRICE.format(leg.decision_price)],
         ["Average fill price (₹)", leg.average_fill_price === null ? "Unknown" : PRICE.format(leg.average_fill_price)],
         ["Adverse slippage per unit (₹)", adverse],

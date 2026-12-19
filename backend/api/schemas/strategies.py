@@ -1287,7 +1287,26 @@ class StrategyPendingApproval(BaseModel):
     max_loss_inr: float | None
 
 
+class SetupConcentration(BaseModel):
+    underlying: str
+    exchange: str
+    product: str
+    unit: str
+    long_qty: int
+    short_qty: int
+
+
+class SetupRisk(BaseModel):
+    pending_inr: float
+    available_margin_inr: float | None
+    margin_as_of: datetime | None
+    covered: int
+    total: int
+    concentration: list[SetupConcentration]
+
+
 class StrategyOverviewRow(StrategyActionResult):
+    risk: SetupRisk
     name: str
     type: Literal["options_trade", "code"]
     template_key: str | None

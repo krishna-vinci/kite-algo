@@ -57,6 +57,7 @@ import {
   versionCapabilities,
 } from "@/features/strategies/lib/modes";
 import { rupees } from "@/lib/format";
+import type { SetupRisk } from "@/lib/owner/strategies-v2";
 import type {
   AdmissionPolicy,
   ExecutionGrant,
@@ -155,8 +156,10 @@ export function HostedAuthorizationPanel({
   strategy,
   versions,
   options,
+  risk,
 }: Readonly<{
   strategy: HostedStrategy;
+  risk?: SetupRisk;
   versions: HostedVersion[];
   options: HostedStrategyOptions | undefined;
 }>) {
@@ -402,6 +405,34 @@ export function HostedAuthorizationPanel({
 
   return (
     <div className="flex flex-col gap-5">
+      <section aria-label="Setup exposure" className="space-y-2 rounded-lg border p-3 text-sm tabular-nums">
+        <h3 className="font-semibold">This setup · {environmentLabel(strategy.default_execution_mode)}</h3>
+        <p>
+          {policyQuery.isError || policyQuery.isLoading ? "Saved limits unavailable" : (
+            <>Saved allocation {savedLimits?.allocation_inr == null ? "unset" : rupees(savedLimits.allocation_inr)}
+              {" · "}Daily loss limit {savedLimits?.daily_loss_budget_inr == null ? "unset" : rupees(savedLimits.daily_loss_budget_inr)}</>
+          )}
+        </p>
+        {risk ? (
+          <>
+            <p>Reserved for pending requests {rupees(risk.pending_inr)}
+              {strategy.default_execution_mode === "live" && (
+                <> · Available account margin at reservation · {risk.margin_as_of
+                  ? `${rupees(risk.available_margin_inr)} (${formatTimestamp(risk.margin_as_of)})`
+                  : "unavailable"}</>
+              )}
+            </p>
+            <p className="text-muted-foreground">
+              {risk.total ? `By underlying · ${risk.covered} of ${risk.total} open positions identified` : "No open positions reported"}
+            </p>
+            {risk.concentration.map((group) => (
+              <p key={[group.underlying, group.exchange, group.product, group.unit].join("/")}>
+                <strong>{group.underlying}</strong> {group.exchange} {group.product} · {group.unit} · {group.long_qty} long · {group.short_qty} short
+              </p>
+            ))}
+          </>
+        ) : <p className="text-muted-foreground">Reservations and exposure unavailable</p>}
+      </section>
       <div className="grid gap-3 md:grid-cols-2">
         <button
           type="button"

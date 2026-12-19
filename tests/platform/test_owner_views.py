@@ -467,3 +467,53 @@ def test_upcoming_exit_shows_while_holding(session_factory, monkeypatch):
 def test_flat_run_has_no_nearest_exit(session_factory, monkeypatch):
     flat = _option_row(session_factory, monkeypatch, status="exited", trades=CLOSED, increment=-3)
     assert flat["holdings"] == [] and flat["nearest_exit"] is None
+
+
+def test_setup_risk_only_counts_its_pending_book_and_fresh_margin(session_factory):
+    from backend.platform.strategy_overview import overview
+    from backend.strategies.models import HostedExecutionRequest
+
+    with session_factory.begin() as db:
+        _strategy(db)
+        _book(db, 7)
+        for index, (mode, status, amount) in enumerate([
+            ("live", "active", 120), ("live", "action_required", 40), ("paper", "active", 500),
+            ("live", "consumed", 500), ("live", "released", 500),
+        ]):
+            db.add(HostedExecutionRequest(
+                request_id=f"request-{index}", owner_id=OWNER, strategy_id="hs_1", canonical_strategy_id="hs_1",
+                account_id=ACCOUNT, execution_environment=mode, strategy_run_id="r", version_id="v",
+                source_sha256="s", policy_hash="p", plan_id=f"plan-{index}", plan_hash="p",
+                authorization_mode="approval_based", hold_status=status, hold_notional_inr=amount,
+                hold_margin_evidence={"usable": 3000 + index}, hold_margin_as_of=NOW - timedelta(seconds=index),
+                idempotency_key=f"key-{index}", request_hash="h",
+                hold_created_at=NOW, hold_valid_until=NOW + timedelta(days=1),
+            ))
+
+    def read(at):
+        return overview(session_factory, OWNER, next_run=lambda _s: None, ticks={}, now=at)["strategies"][0]["risk"]
+
+    risk = read(NOW)
+    assert risk["pending_inr"] == 160 and risk["available_margin_inr"] == 3000
+    assert risk["concentration"] == [
+        {"underlying": "NIFTYBEES", "exchange": "NSE", "product": "CNC", "unit": "shares",
+         "long_qty": 7, "short_qty": 0},
+    ]
+    assert read(NOW + timedelta(hours=1))["available_margin_inr"] is None
+
+
+def test_setup_risk_keeps_hedges_products_and_unidentified_contracts_separate():
+    from backend.platform.strategy_overview import _setup_risk
+
+    call = {"exchange": "NFO", "product": "NRML", "run_id": "r", "option_type": "CE",
+            "underlying": "NIFTY", "quantity": 65}
+    risk = _setup_risk([
+        call, {**call, "quantity": -65}, {**call, "option_type": "PE"}, {**call, "product": "MIS"},
+        {**call, "underlying": None}, {**call, "underlying": "BANKNIFTY", "quantity": 30},
+    ], [], NOW)
+    assert (risk["covered"], risk["total"]) == (5, 6)
+    assert [(g["underlying"], g["product"], g["unit"], g["long_qty"], g["short_qty"])
+            for g in risk["concentration"]] == [
+        ("BANKNIFTY", "NRML", "call units", 30, 0), ("NIFTY", "MIS", "call units", 65, 0),
+        ("NIFTY", "NRML", "call units", 65, 65), ("NIFTY", "NRML", "put units", 65, 0),
+    ]

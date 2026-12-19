@@ -258,6 +258,34 @@ class DerivationTests(unittest.TestCase):
         self.assertEqual(sell["price"], 99.8)
         self.assertGreaterEqual(sell["price"], sell["bound_price_inr"] - 1e-9)
 
+    def test_market_and_optional_limit_on_the_same_thin_book(self):
+        """Compare immediate executions only. No fill assumed for resting size."""
+        from decimal import Decimal
+        from backend.paper_runtime.service import PaperTradingService
+
+        paper = PaperTradingService(repository=Mock(), instruments_repository=Mock())
+        asks = [{"quantity": 2, "price": 100.20}, {"quantity": 8, "price": 101.00}]
+        limit = derive_bounded_limit("BUY", 100, {"ask": asks[0]["price"]}, 0.005, 0.05)
+
+        def simulate(order_type, price=None):
+            # Replay each available level as the new touch. The paper runtime
+            # prices a fill but does not itself cap size at displayed depth.
+            request = dict(order_type=order_type, transaction_type="BUY", price=price)
+            order = SimpleNamespace(**request)
+            remaining, adverse_inr = 10, Decimal(0)
+            for ask in asks:
+                snapshot = {"last_price": 100, "depth": {"sell": [ask]}}
+                if not paper._request_should_fill_immediately(request=request, market_snapshot=snapshot):
+                    break
+                quantity = min(remaining, ask["quantity"])
+                fill = paper._raw_fill_price(order, market_snapshot=snapshot, fallback=Decimal(100))
+                adverse_inr += (fill - 100) * quantity
+                remaining -= quantity
+            return 10 - remaining, remaining, adverse_inr
+
+        self.assertEqual(simulate("MARKET"), (10, 0, Decimal("8.40")))
+        self.assertEqual(simulate(limit["order_type"], str(limit["price"])), (2, 8, Decimal("0.40")))
+
     def test_a_book_side_beyond_the_band_is_clamped_not_widened(self):
         buy = derive_bounded_limit("BUY", 100.0, {"ask": 130.0, "ltp": 130.0}, 0.005, 0.05)
         self.assertEqual(buy["price"], 100.5)

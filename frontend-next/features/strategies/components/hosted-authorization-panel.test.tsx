@@ -3,6 +3,7 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { SetupRisk } from "@/lib/owner/strategies-v2";
 import { HostedAuthorizationPanel } from "./hosted-authorization-panel";
 import type {
   AuthorizationStatus,
@@ -108,13 +109,14 @@ function status(overrides: Partial<AuthorizationStatus> = {}): AuthorizationStat
   };
 }
 
-function renderPanel(versions: HostedVersion[] = VERSIONS, environment = "paper") {
+function renderPanel(versions: HostedVersion[] = VERSIONS, environment = "paper", risk?: SetupRisk) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={client}>
       <HostedAuthorizationPanel
         strategy={{ ...strategy(), default_execution_mode: environment }}
         versions={versions}
+        risk={risk}
         options={{
           account_scopes: ["kite:paper"],
           execution_modes: environment === "live" ? ["paper", "live"] : ["paper"],
@@ -494,4 +496,15 @@ describe("hosted authorization panel", () => {
       expect(revokeExecutionGrant).toHaveBeenCalledWith("s-1", { grant_id: "g-1", reason: null }),
     );
   });
+});
+it("shows the saved book, pending reserves and separate gross option units without a synthetic margin", async () => {
+  renderPanel(VERSIONS, "live", {
+    pending_inr: 1200, available_margin_inr: null, margin_as_of: null, covered: 2, total: 3,
+    concentration: [{ underlying: "NIFTY", exchange: "NFO", product: "NRML", unit: "call units", long_qty: 65, short_qty: 65 }],
+  });
+  const summary = await screen.findByRole("region", { name: "Setup exposure" });
+  expect(summary).toHaveTextContent("Reserved for pending requests ₹1,200");
+  expect(summary).toHaveTextContent("Available account margin at reservation · unavailable");
+  expect(summary).toHaveTextContent("2 of 3 open positions identified");
+  expect(summary).toHaveTextContent("NIFTY NFO NRML · call units · 65 long · 65 short");
 });

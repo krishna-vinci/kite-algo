@@ -13,10 +13,12 @@ from backend.options.strategy.ready_made import READY_MADE_STRUCTURES
 from backend.platform.owner_views import _last_log_lines, _latest_per_strategy
 from backend.platform.reason_text import is_missed_run, reason_text
 from backend.platform.strategy_pnl import StrategyPnlContext, get_strategy_pnl, mark, pnl_context
+from backend.strategies.admission import margin_max_age_seconds
 from backend.strategies.attribution_models import (
     OptionProtectionOwner, OrderRequestStep, StrategyPlan, StrategyPlanOptionRun,
     StrategyPositionProjection, StrategyScheduleOccurrence,
 )
+from backend.strategies.financing import PENDING_COMMITMENT_STATUSES
 from backend.strategies.market_session import IST
 from backend.strategies.models import HostedExecutionRequest, HostedStrategy, HostedStrategySchedule, StrategyJob
 from backend.strategies.risk_policy import worst_case_loss_inr
@@ -165,6 +167,7 @@ def _option_holdings(runs, ticks, broker_flat, *, broker=None, residue=None):
             item = _holding(*coordinate, quantity, average, mark(ticks, leg.get("instrument_token")), link.option_run_id)
             meta = leg.get("metadata") or {}
             item.update(
+                underlying=(run.protection or {}).get("underlying"),
                 strike=number(leg.get("strike") or meta.get("strike")),
                 option_type=leg.get("option_type") or meta.get("option_type"),
                 expiry=leg.get("expiry_key") or meta.get("expiry_key"),
@@ -344,6 +347,43 @@ def _runtimes(db, ids):
     }
 
 
+def _setup_risk(holdings, holds, now):
+    """Pending amounts and gross units in this setup's default book only."""
+    groups = defaultdict(lambda: [0, 0])
+    covered = 0
+    for row in holdings:
+        underlying = row.get("underlying")
+        unit = {"CE": "call units", "PE": "put units"}.get(row.get("option_type")) if row["run_id"] else "shares"
+        if not isinstance(underlying, str) or not underlying.strip() or not unit:
+            continue
+        covered += 1
+        qty = row["quantity"]
+        totals = groups[underlying, row["exchange"], row["product"], unit]
+        totals[0 if qty > 0 else 1] += abs(qty)
+
+    latest = max(
+        (hold for hold in holds if hold.hold_margin_as_of is not None),
+        key=lambda hold: hold.hold_margin_as_of, default=None,
+    )
+    observed = _timestamp(latest.hold_margin_as_of) if latest else None
+    available = None
+    if (observed and latest.execution_environment == "live"
+            and 0 <= (now - observed).total_seconds() <= margin_max_age_seconds()):
+        evidence = latest.hold_margin_evidence
+        usable = evidence.get("usable") if isinstance(evidence, dict) else None
+        available = number(usable) if not isinstance(usable, bool) else None
+    return {
+        "pending_inr": sum(hold.hold_notional_inr for hold in holds),
+        "available_margin_inr": available, "margin_as_of": observed if available is not None else None,
+        "covered": covered, "total": len(holdings),
+        "concentration": [
+            {"underlying": name, "exchange": exchange, "product": product, "unit": unit,
+             "long_qty": long_qty, "short_qty": short_qty}
+            for (name, exchange, product, unit), (long_qty, short_qty) in sorted(groups.items())
+        ],
+    }
+
+
 def overview(session_factory, owner, *, next_run, ticks, now):
     with session_factory() as db:
         strategies = db.scalars(select(HostedStrategy).where(
@@ -374,6 +414,14 @@ def overview(session_factory, owner, *, next_run, ticks, now):
         active = set(db.scalars(select(StrategyJob.strategy_id).where(
             StrategyJob.strategy_id.in_(ids), StrategyJob.status.in_(("queued", "starting", "running", "fencing")),
         )))
+        holds = defaultdict(list)
+        request = HostedExecutionRequest
+        for hold in db.execute(select(
+            request.strategy_id, request.account_id, request.execution_environment, request.hold_notional_inr,
+            request.hold_margin_as_of, request.hold_margin_evidence,
+        ).where(request.owner_id == owner, request.strategy_id.in_(ids),
+                request.hold_status.in_(PENDING_COMMITMENT_STATUSES))):
+            holds[hold.strategy_id, hold.account_id, hold.execution_environment].append(hold)
         books = defaultdict(list)
         for row in db.scalars(select(StrategyPositionProjection).where(
             StrategyPositionProjection.strategy_id.in_(ids), StrategyPositionProjection.net_quantity != 0,
@@ -402,7 +450,7 @@ def overview(session_factory, owner, *, next_run, ticks, now):
     try:
         return {"strategies": [
             _view(strategy, schedules, latest_job, latest_request, occurrences, logs, requests_by_strategy, unknown,
-                  active, books, runs, owner_rows, runtimes, plans, broker_flat, broker, next_run, ticks, now)
+                  active, books, runs, owner_rows, runtimes, plans, broker_flat, broker, next_run, ticks, now, holds)
             for strategy in strategies
         ]}
     finally:
@@ -410,7 +458,7 @@ def overview(session_factory, owner, *, next_run, ticks, now):
 
 
 def _view(strategy, schedules, jobs, requests, occurrences, logs, approvals, unknown, active, books,
-          runs, owner_rows, runtimes, plans, broker_flat, broker, next_run, ticks, now):
+          runs, owner_rows, runtimes, plans, broker_flat, broker, next_run, ticks, now, holds):
     sid, mode = strategy.id, strategy.default_execution_mode
     key = sid, mode
     schedule, job, request, occurrence = schedules.get(sid), jobs.get(sid), requests.get(sid), occurrences.get(sid)
@@ -424,10 +472,13 @@ def _view(strategy, schedules, jobs, requests, occurrences, logs, approvals, unk
     )
     book = [row for row in books[key] if (row.exchange, row.tradingsymbol, row.product) not in covered]
     for row in book:
-        holdings.append(_holding(
+        item = _holding(
             row.exchange, row.tradingsymbol, row.product, int(row.net_quantity),
             averages.get((row.instrument_token, row.product)), mark(ticks, row.instrument_token),
-        ))
+        )
+        if row.identity_kind == "canonical" and row.exchange in {"NSE", "BSE"}:
+            item["underlying"] = row.tradingsymbol
+        holdings.append(item)
     open_ids = {row["run_id"] for row in holdings}
     run = next((run for link, run in selected if link.option_run_id in open_ids or run.status in {
         "entering", "adjusting", "partial_entry", "exiting", "partial_exit",
@@ -544,6 +595,7 @@ def _view(strategy, schedules, jobs, requests, occurrences, logs, approvals, unk
         ),
         "needs_action": {"code": code, "text": _ACTION_TEXT[code]} if code else None,
         "incident": incident,
+        "risk": _setup_risk(holdings, holds[sid, strategy.default_account_scope, mode], now),
         "holds_text": _short_holdings(holdings, run, shape), "holdings": holdings, "pnl": pnl,
         "nearest_exit": _nearest(triggers),
         "next_run_text": _next_text(params, run, schedule, next_run, one_off),

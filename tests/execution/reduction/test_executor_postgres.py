@@ -401,6 +401,27 @@ async def test_executor_guards_before_claim(context, monkeypatch, case, code):
 
 
 @pytest.mark.asyncio
+async def test_manual_mis_close_while_reduction_queued_never_reverses(context, monkeypatch):
+    kite = context.kite
+    positions = kite.positions
+
+    def close_after_claim():
+        with context.factory() as db:
+            pending = db.scalar(text("SELECT count(*) FROM kite_write_claims WHERE state='pending'"))
+        if pending:
+            kite.qty, kite.sold = 0, 10
+        return positions()
+
+    monkeypatch.setattr(kite, "positions", close_after_claim)
+    result = await make_executor(context).reduce(context.target, context.authority)
+    assert (result.status, result.detail) == ("noop", "POSITION_FLAT")
+    assert not kite.sent and not kite.cancelled
+    with context.factory() as db:
+        assert db.execute(text("SELECT state FROM kite_write_claims")).scalar_one() == "not_sent"
+        assert db.execute(text("SELECT rounds_used FROM reduction_operations")).scalar_one() == 0
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("unstable", [False, True])
 async def test_queue_head_resizes_and_refunds_unsent_claims(context, monkeypatch, unstable):
     kite = context.kite

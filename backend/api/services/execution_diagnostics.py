@@ -9,8 +9,8 @@ from decimal import Decimal, InvalidOperation
 from sqlalchemy import text
 
 from backend.broker_api.core.timestamps import parse_kite_timestamp
-from backend.journaling.repositories.strategy_trades import LIVE_FILLS, PAPER_FILLS
-from backend.journaling.strategy_replay import _reference
+from backend.journaling.repositories.strategy_trades import FACTS, LIVE_FILLS, PAPER_FILLS
+from backend.journaling.strategy_replay import _reference, allocate_charges
 
 LIMIT = 20
 
@@ -52,7 +52,7 @@ def _benchmark(plan, *, exchange, symbol, product, side, token):
     legs = [leg for leg in candidates if isinstance(leg, dict)
             and (leg.get("broker_exchange") or leg.get("exchange")) == exchange
             and leg.get("product") == product
-            and (token is None or (leg.get("broker_token") or leg.get("instrument_token")) in (None, token))]
+            and (token is None or str(leg.get("broker_token") or leg.get("instrument_token") or "") in ("", str(token)))]
     try:
         value = _reference({"plan": {"resolved_plan": {"legs": legs}}, "symbol": symbol, "side": side})
     except (InvalidOperation, ValueError):
@@ -60,7 +60,28 @@ def _benchmark(plan, *, exchange, symbol, product, side, token):
     return value if value is not None and value.is_finite() and value > 0 else None
 
 
-def _leg_view(plan, step, orders, placements, fills, *, ambiguous=False):
+def _charges(fills, environment):
+    """Apply the journal's order allocation once, without inventing a zero fee."""
+    if not fills:
+        return None, "unknown"
+    rows = [{"charges": None, "cost": None, "charges_status": None, **fill} for fill in fills]
+    for row in rows:
+        if row.get("charges_status") not in ("reconciled", "estimated", "broker_quoted"):
+            row["charges"] = None
+        if row.get("charges") is None:
+            cost = row.get("cost")
+            if not isinstance(cost, dict) or cost.get("charges_status") not in ("estimated", "broker_quoted", "reconciled"):
+                return None, "unknown"
+    try:
+        allocate_charges(rows, environment)
+        total = sum(row["charges"] for row in rows)
+    except (InvalidOperation, TypeError, ValueError):
+        return None, "unknown"
+    actual = all(row.get("charges_status") == "reconciled" and row.get("charges") is not None for row in fills)
+    return (float(total), "actual" if actual else "estimated") if total.is_finite() else (None, "unknown")
+
+
+def _leg_view(plan, step, orders, placements, fills, *, ambiguous=False, decision_at=None, environment="live"):
     detail = step.get("spec") or {}
     exchange = detail.get("broker_exchange") or detail.get("exchange")
     symbol = detail.get("broker_symbol") or detail.get("tradingsymbol")
@@ -90,7 +111,18 @@ def _leg_view(plan, step, orders, placements, fills, *, ambiguous=False):
     slippage = (average - reference) * (1 if side == "BUY" else -1) if (
         side in ("BUY", "SELL") and average is not None and reference is not None
     ) else None
+    release = {} if ambiguous else step.get("execution_order") or {}
+    requested = step.get("released_quantity")
+    if requested is None:
+        requested = release.get("quantity", detail.get("quantity"))
+    outstanding = requested - quantity if requested is not None and quantity is not None and requested >= quantity else None
+    charges, status = _charges([] if ambiguous else fills, environment)
     return {
+        "requested_quantity": requested, "outstanding_quantity": outstanding,
+        "bid": release.get("bid"), "ask": release.get("ask"),
+        "quote_as_of": _iso(_aware(release.get("quote_as_of"))),
+        "decision_to_last_fill_ms": _elapsed(decision_at, last),
+        "charges_inr": charges, "charges_status": status,
         "step_no": step["step_no"], "state": step.get("state"), "exchange": exchange,
         "symbol": symbol, "product": product, "side": side,
         "target_quantity": detail.get("quantity"), "filled_quantity": quantity,
@@ -110,7 +142,8 @@ def _leg_view(plan, step, orders, placements, fills, *, ambiguous=False):
 def _step_evidence(db, args):
     snapshots = _rows(db, """
         SELECT s.plan_id, s.step_no, s.state, s.request_id, s.broker_order_ids,
-               s.detail -> 'step_spec' AS spec, c.created_at AS writer_claimed_at
+               s.detail -> 'step_spec' AS spec, s.detail -> 'execution_order' AS execution_order,
+               s.detail -> 'released_quantity' AS released_quantity, c.created_at AS writer_claimed_at
         FROM public.order_request_steps s
         LEFT JOIN public.kite_write_claims c ON c.claim_id=s.detail ->> 'kite_write_claim_id'
             AND c.account_id=s.account_id
@@ -149,6 +182,14 @@ def _step_evidence(db, args):
         key = (row["plan_id"], row["step_no"])
         steps.setdefault(key, {"step_no": row["step_no"]})
         orders[key][row["order_id"]] = row["ack"]
+    if args["environment"] == "paper" and orders:
+        sizes = {row["order_id"]: row["quantity"] for row in _rows(db, """
+            SELECT order_id, quantity FROM public.paper_orders
+            WHERE account_scope=:account AND order_id=ANY(:orders)
+        """, {**args, "orders": [order for ids in orders.values() for order in ids]})}
+        for key, ids in orders.items():
+            if ids.keys() <= sizes.keys():
+                steps[key]["spec"] = {"quantity": sum(sizes[order] for order in ids)}
     return steps, orders
 
 
@@ -158,17 +199,20 @@ def _order_evidence(db, args, ids):
     args = {**args, "orders": list(ids), "cutoff": datetime.now(timezone.utc)}
     # Keep the journal's physical fill semantics and coordinate normalization.
     fill_source = LIVE_FILLS if args["environment"] == "live" else PAPER_FILLS
+    args["source_types"] = ["live_fill", "broker_import"] if args["environment"] == "live" else ["paper_trade"]
     rows = _rows(db, f"""
-        SELECT order_id, instrument_token, exchange, symbol, product, side,
-               sum(quantity) AS quantity, sum(price * quantity) AS notional,
-               min(at) AS first_fill_at, max(at) AS last_fill_at
-        FROM ({fill_source} AND f.order_id=ANY(:orders)) AS fills
-        WHERE quantity > 0 AND price > 0 AND at >= :started_after
-        GROUP BY order_id, instrument_token, exchange, symbol, product, side
+        WITH ledger AS (
+            SELECT * FROM ({fill_source} AND f.order_id=ANY(:orders)) AS fills
+            WHERE quantity > 0 AND price > 0 AND at >= :started_after
+        )
+        {FACTS}
     """, args)
     fills = defaultdict(list)
     for row in rows:
-        fills[row["order_id"]].append(row)
+        fills[row["order_id"]].append({
+            **row, "first_fill_at": row["at"], "last_fill_at": row["at"],
+            "notional": row["price"] * row["quantity"],
+        })
     placements = defaultdict(set)
     if args["environment"] == "live":
         evidence = _rows(db, """
@@ -249,6 +293,7 @@ def execution_diagnostics(db, job):
             orders = orders_by_step[key]
             legs.append(_leg_view(plan, steps[key], [{"id": order, "ack": ack} for order, ack in sorted(orders.items())],
                                   placements, [fill for order in orders for fill in fills_by_order.get(order, ())],
+                                  decision_at=decision_at, environment=job.execution_mode,
                                   ambiguous=bool(orders.keys() & ambiguous_orders)))
         result["evaluations"].append({
             "evaluation_id": evaluation_id, "plan_id": plan_id, "request_id": request.get("request_id"),

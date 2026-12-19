@@ -76,7 +76,24 @@ export type StrategyPnl = {
   as_of: string | null;
 };
 
+export type SetupRisk = {
+  pending_inr: number;
+  available_margin_inr: number | null;
+  margin_as_of: string | null;
+  covered: number;
+  total: number;
+  concentration: {
+    underlying: string;
+    exchange: string;
+    product: string;
+    unit: string;
+    long_qty: number;
+    short_qty: number;
+  }[];
+};
+
 export type StrategyRowV2 = {
+  risk?: SetupRisk;
   strategy_id: string;
   name: string;
   type: StrategyKind;
