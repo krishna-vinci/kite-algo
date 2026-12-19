@@ -91,5 +91,15 @@ if __name__ == "__main__":
         except OSError:
             time.sleep(0.02)
         else:
+            if sys.argv[1:] == ["--check-gateway"]:
+                from contextlib import closing
+                from http.client import HTTPConnection
+
+                # Traverse the same private relay the hosted SDK uses.
+                with closing(HTTPConnection("127.0.0.1", 8777, timeout=2)) as connection:
+                    connection.request("GET", "/")
+                    if connection.getresponse().status != 403:
+                        raise SystemExit("Worker gateway did not deny the probe")
+                raise SystemExit(0)
             os.execl(sys.executable, sys.executable, "-m", "kite_algo_worker.hosted", "/source.py")
     raise SystemExit("Isolated worker bridge unavailable")

@@ -8,19 +8,6 @@ from tempfile import TemporaryDirectory
 from backend.strategies.supervisor_isolation import isolate
 
 
-# Exercise the actual sandbox mounts, Python and relay under the child UID.
-# A denied route needs no worker token and never reaches the API.
-_PROBE = """
-import subprocess
-reply = subprocess.check_output(
-    ["/usr/bin/socat", "-", "UNIX-CONNECT:/worker.sock"],
-    input=b"GET / HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n",
-)
-if reply.split()[1] != b"403":
-    raise SystemExit("Worker gateway did not deny the probe")
-"""
-
-
 def check_gateway():
     """Probe the mounted socket as a child, without inheriting supervisor secrets."""
     try:
@@ -59,15 +46,28 @@ def check_isolation():
         command, env = isolate(
             [sys.executable, "-m", "kite_algo_worker.hosted", __file__], {}, scratch
         )
-        # Replace only the strategy bootstrap. No strategy code runs here.
-        subprocess.run(
-            [*command[:-1], "-c", _PROBE], env=env, user=uid, group=gid, extra_groups=[],
-            stdin=subprocess.DEVNULL, timeout=10, check=True,
-        )
+        try:
+            subprocess.run(
+                [*command, "--check-gateway"], env=env, user=uid, group=gid, extra_groups=[],
+                stdin=subprocess.DEVNULL, timeout=10, check=True, stderr=subprocess.PIPE,
+            )
+        except subprocess.CalledProcessError as exc:
+            detail = (exc.stderr or b"").decode(errors="replace").strip()
+            if "namespace" in detail.lower():
+                raise SystemExit(
+                    "Bubblewrap namespace setup failed before gateway verification. "
+                    "Check user namespace limits and runtime security policy. Keep live restart disabled. "
+                    + detail
+                ) from None
+            raise SystemExit("Isolated worker preflight failed: " + detail) from None
 
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--check-gateway"]:
         raise SystemExit(check_gateway())
+    if sys.argv[1:] == ["--check-isolation"]:
+        os.environ["HOSTED_SUPERVISOR_CHILD_ISOLATION"] = "bwrap"
+        check_isolation()
+        raise SystemExit(0)
     check_isolation()
     os.execvp(sys.argv[1], sys.argv[1:])

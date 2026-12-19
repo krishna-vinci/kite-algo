@@ -110,12 +110,47 @@ def test_live_runner_probes_as_child_and_fails_closed_on_namespace_denial(monkey
     monkeypatch.setattr(entrypoint, "isolate", lambda *args: (["bwrap", "python", "-I", "/bootstrap.py"], {}))
 
     def denied(command, **options):
-        assert command[:4] == ["bwrap", "python", "-I", "-c"]
+        assert command == ["bwrap", "python", "-I", "/bootstrap.py", "--check-gateway"]
         assert options["user"] == options["group"] == 10002
         assert options["extra_groups"] == [] and options["env"] == {}
         assert options["check"] and options["timeout"] == 10
-        raise subprocess.CalledProcessError(1, command)
+        raise subprocess.CalledProcessError(1, command, stderr=b"bwrap: Creating new namespace failed")
 
     monkeypatch.setattr(entrypoint.subprocess, "run", denied)
-    with pytest.raises(subprocess.CalledProcessError):
+    with pytest.raises(SystemExit, match="namespace setup failed before gateway verification"):
         entrypoint.check_isolation()
+
+
+@pytest.mark.skipif(os.getenv("HOSTED_ISOLATION_TEST") != "1", reason="requires Linux user namespaces, bwrap and socat")
+def test_isolation_preflight_reaches_only_the_denied_route(tmp_path, monkeypatch):
+    from http.server import BaseHTTPRequestHandler
+    from socketserver import UnixStreamServer
+    from threading import Thread
+
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append((self.path, self.headers.get("Authorization")))
+            self.send_response_only(self.server.status)
+            self.end_headers()
+
+    scratch = tmp_path / "work"
+    scratch.mkdir()
+    gateway = tmp_path / "gateway.sock"
+    monkeypatch.setenv("HOSTED_SUPERVISOR_WORKER_SOCKET", str(gateway))
+    with UnixStreamServer(str(gateway), Handler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            command, env = entrypoint.isolate(
+                ["/usr/bin/python3", "-m", "kite_algo_worker.hosted", __file__], {}, scratch,
+            )
+            for status in (403, 200):
+                server.status = status
+                result = subprocess.run([*command, "--check-gateway"], env=env, timeout=10)
+                assert (result.returncode == 0) == (status == 403)
+        finally:
+            server.shutdown()
+            thread.join(timeout=2)
+    assert requests == [("/", None), ("/", None)]
