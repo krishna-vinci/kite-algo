@@ -3,7 +3,7 @@
 Owner goal (17 Dec 2026): reach a fully autonomous algo trading AND investing standard: code strategies of every
 cadence (every tick/second to monthly), running 24/7 where markets are open, self-healing, safe, and easy to use.
 
-**Current working plan** · [Platform essentials](#platform-essentials) · [Groups 6–8](#practice-investing-analytics) · [Latest engineering checkpoint](#reliability-checkpoint). Sections 0 and 0b govern authority and risk. Section 4.9 governs qualification.
+**Current working plan** · [Platform essentials](#platform-essentials) · [Groups 6–8](#practice-investing-analytics) · [Latest engineering checkpoint](#reliability-checkpoint) · [Deployed revision](#essentials-rollout). Sections 0 and 0b govern authority and risk. Section 4.9 governs qualification.
 
 Process (owner-defined):
 1. DeepSeek (small assistant, reads and summarises only): compare kite-algo with OpenAlgo, list where we lag. -> §2
@@ -24,6 +24,7 @@ Process (owner-defined):
 - Approval-based live entries today; autonomous mode exists with grants.
 - Phone alerts go to ntfy (app + external watchdog).
 - **Open-source hosting (owner decision).** Keep the full platform deployable on one machine through Docker Compose. No home/cloud split, standby trading server, specific cloud provider or VPN required. Operators choose how to meet broker connectivity requirements. External uptime monitoring is optional and has no trading authority.
+- **Live recovery on self-hosted systems.** Keep the normal setup on standard Docker Compose. Package the necessary safeguards with the project so operators do not have to maintain custom host security profiles or grant privileged container access. Verify isolation and safe recovery before enabling automatic live restart.
 - **Option backup eligibility (owner, 17 Dec).** Neutral strategies and all two-leg strategies use server protection only, including directional two-leg spreads. Other directional strategies qualify for automatic ATO only when one supported boundary exactly matches the authorized exit and the shorts-only rules below hold. Otherwise use server protection and independent monitoring. No backup picker. Server-only exits depend on app availability.
 - Backup broker-side protection = Kite ATO, NOT GTT, for option structures (owner, 17 Dec). HARD RULE from a real incident:
   a basket can leave an uncovered short if its buy-back fails while the hedge sale fills. Therefore the backup ATO may
@@ -1131,3 +1132,29 @@ Feature work is frozen. The proposed pilot is one fresh, single-cycle, server-pr
 | 1.4 · `98ce49b` | All 905 decisions committed in each run. With 20 SDK processes, protection p99 rose from 0.354 to 0.584 ms. Original mode rose from 0.356 to 0.820 ms. | Both exceeded the 10% gate. Keep capacity and calendar restrictions. |
 
 The packaged Python SDK replay ran as the child user. The previous and candidate packages both report version 0.14.0. Check the runner revision and installed features. No package publication, live approval or practice credit. Fundamentals refresh and §4.9 proofs remain separate.
+
+### 5.14 Self-hosting constraint · 19 December 2026
+
+Krishna reaffirmed simple self-hosting for recovery. Test a clean Compose installation with the default host security settings. A replacement must have exclusive authority, and uncertain order or position evidence must still block a restart. The §5.13 live restart gate remains open.
+
+An opt-in paper experiment passed all five seeded cases. Docker restarted a single worker container after a crash. The test driver handled the supervisor handoff. Three cases resumed with fresh credentials and two blocked on conflicting evidence or missing cleanup confirmation. RAM usage was not measured. The 512 MiB test limit is a ceiling. No additional production service was installed. Defer a worker pool while keeping automatic live restart gated.
+
+Local experimental files and reproduction on the disposable test host. These test edits remain outside the deployed revision.
+
+- `tests/integration/test_session_decision_recovery_postgres.py` adds the optional drill to the five decision cases.
+- `tests/support/compose_attempt.py` runs the paper SDK worker and simulates the crash.
+- `tests/support/compose_recovery.py` drives the handoff and checks token retirement.
+- `tests/support/compose_recovery.yml` isolates the worker from external networks.
+
+The temporary image tag was removed after testing. To repeat, supply a locally built runner image under that tag or substitute its name. Use only the disposable PostgreSQL test server.
+
+```sh
+KITE_TEST_COMPOSE_RUNNER_IMAGE=kite-lab-8cvsk6xe-runner:new HOSTED_FOUNDATION_PG_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test PGTZ=UTC RECONCILIATION_PG_ADMIN=postgresql://postgres:testonly@127.0.0.1:15433/postgres PYTHONDONTWRITEBYTECODE=1 PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql+psycopg2://postgres:testonly@127.0.0.1:15433/kite_a3_uncreated .venv/bin/python -m pytest -q --disable-warnings --tb=short tests/integration/test_session_decision_recovery_postgres.py -x --show-capture=no -vv
+```
+
+<a id="essentials-rollout"></a>
+### 5.15 Essentials release · 19 December 2026
+
+[Release evidence, verification and remaining checks](../operations/2026-12-19-essentials-rollout.md). Krishna approved the scoped cleanup after a private backup. Six historical live protection records were released using the existing lifecycle, including closing the two flat 16 December runs. Original fills and orders were preserved. API, runner with SDK and frontend deployed at `5003aa1`. No new grants or broker writes. The release checks passed with one writer and zero pending work.
+
+Live qualification stays open. Verify NIFTY market data at the next session and reconcile other setups’ outstanding projections. Keep live automatic restart disabled and the worker pool deferred. The §4.9 practice, capacity, rollback and separately authorized real-money requirements still apply.
