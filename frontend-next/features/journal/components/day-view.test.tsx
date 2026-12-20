@@ -12,7 +12,7 @@ const day = (over: Partial<JournalDay> = {}): JournalDay => ({
   environment: "live",
   date: "2026-12-16",
   as_of: "2026-12-16T10:08:00Z",
-  summary: { trades: 2, closed: 1, open: 1, wins: 1, win_rate: 0.6, expectancy: 309.5, gross: 331.5, charges: 22, net: 309.5, by_strategy: {}, by_exit_reason: {} },
+  summary: { trades: 2, closed: 1, open: 1, wins: 1, win_rate: 1, expectancy: 309.5, gross: 331.5, charges: 22, net: 309.5, by_strategy: {}, by_exit_reason: {} },
   trades: [
     trade(),
     trade({
@@ -39,8 +39,9 @@ describe("Journal day view", () => {
   it("shows the win rate as a percentage of the fraction the API sends", async () => {
     renderWithQueryClient(<DayView environment="live" date="2026-12-16" />);
     const numbers = await screen.findByLabelText("The day in numbers");
-    expect(within(numbers).getByText("60.0%")).toBeInTheDocument();
-    expect(within(numbers).queryByText("0.6%")).not.toBeInTheDocument();
+    // One win in one closed trade, sent as the fraction 1.
+    expect(within(numbers).getByText("100.0%")).toBeInTheDocument();
+    expect(within(numbers).queryByText("1.0%")).not.toBeInTheDocument();
     expect(within(numbers).getByText("1 closed / 1 open")).toBeInTheDocument();
     expect(within(numbers).getByText("1 of 1 closed trades")).toBeInTheDocument();
     // Net result and expectancy are the same figure here.
@@ -78,7 +79,7 @@ describe("Journal day view", () => {
   it("flags a run that could not be reconciled with the broker", async () => {
     vi.mocked(fetchJournalDay).mockResolvedValue(day({ trades: [trade({ status: "unreconciled", reconciliation_reason: "broker_position_unknown" })] }));
     renderWithQueryClient(<DayView environment="live" date="2026-12-16" />);
-    expect(await screen.findByText("Check")).toBeInTheDocument();
+    expect(await screen.findByText("Position unverified")).toBeVisible();
   });
 
   it("says so for an empty day and for a day that cannot be loaded", async () => {

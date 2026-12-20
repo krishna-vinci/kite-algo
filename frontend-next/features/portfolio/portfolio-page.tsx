@@ -12,7 +12,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { MutualFundsTab } from "@/features/portfolio/mutual-funds";
 import { orderState, productName, type OrderState } from "@/features/portfolio/order-text";
 import { StackedRow } from "@/features/portfolio/stacked-row";
-import { clockTime, gainClass, price, rupees, signedPercent, signedRupees, units } from "@/lib/format";
+import { clockTime, dayAndTime, gainClass, price, rupees, sentenceCase, signedPercent, signedRupees, units } from "@/lib/format";
 import { usePortfolio } from "@/lib/owner/queries";
 import type { Portfolio, PortfolioHolding, PortfolioOrder, PortfolioPosition, StrategyShare } from "@/lib/owner/types";
 import { cn } from "@/lib/utils";
@@ -294,6 +294,12 @@ function Totals({ portfolio }: Readonly<{ portfolio: Portfolio }>) {
   );
 }
 
+/** "today, 10:45 am IST", or "time unknown" when the stamp cannot be read. */
+function savedAt(value: string): string {
+  const when = dayAndTime(value, new Date());
+  return when ? `${when} IST` : "time unknown";
+}
+
 export function PortfolioPage() {
   const query = usePortfolio();
   const portfolio = query.data;
@@ -306,9 +312,9 @@ export function PortfolioPage() {
         description={
           portfolio ? (
             portfolio.stale || query.isError ? (
-              <span className="text-warn">Kite is not answering. This is from {clockTime(portfolio.as_of)}.</span>
+              <span className="text-warn">Showing saved portfolio · {sentenceCase(savedAt(portfolio.as_of))}</span>
             ) : (
-              `From Kite at ${clockTime(portfolio.as_of)}.`
+              `From Kite · ${savedAt(portfolio.as_of)}`
             )
           ) : (
             "Everything in your Kite account, and which part belongs to a strategy."

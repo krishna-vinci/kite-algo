@@ -1201,23 +1201,23 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 
 ## 9. Frontend map (`frontend-next/app/(app)`)
 
-**Menu:** Home, Strategies, Portfolio, Alerts, Options, Journal, Safety, Settings. Phones show the first four in a
+**Menu:** Market, Strategies, Portfolio, Alerts, Options, Journal, Safety, Settings. Phones show the first four in a
 bottom bar and the rest under More (`lib/navigation.ts`, `components/left-rail.tsx`). Orange means real money and
-nothing else. Product rules are in `documents/PRODUCT.md`.
+nothing else. The phone header links entry status to Safety independently of real-money permission (`components/top-bar.tsx`). Product rules are in `documents/PRODUCT.md`.
 
 | Route | What it shows |
 | --- | --- |
-| `/dashboard` | Home: one headline, what needs the owner, cash and holdings, strategies at work, today's runs and orders, next runs, system checks |
-| `/strategies` | Grouped by what the owner must do; state, holding, result and next run per strategy |
+| `/dashboard` | Market charts and movers, with sigma, options, global markets and events below (`features/market/components/market-page.tsx`) |
+| `/strategies` | Status tabs and money and type filters. The summary labels the P&L book and account funds separately. Pending approvals show the money mode and an expandable request reference. A failed initial load shows a retry without a zero summary. |
 | `/strategies/new` | Ready-made Nifty trend or own code; paper by default |
-| `/strategies/[id]` | Tabs in `?tab=`: overview, activity, schedule, limits, options (only if used), code |
+| `/strategies/[id]` | Overview, Setup, Performance, Timeline, Schedule, Money and Advanced. In mixed books the page labels positions and Exit now separately from the selector for the options list, history, performance and Flatten. A live position row also triggers the real-order warning. |
 | `/strategies/[id]/jobs/[jobId]` | One run: log, stop, clear a held run |
-| `/strategies/approvals` | Trades waiting for a yes or no |
-| `/portfolio` | Holdings, positions and today's orders from Kite, with the strategy that owns each part |
-| `/alerts`, `/alerts/*` | Alerts, screeners, share lists, delivery and health |
-| `/options` | Chain, payoff, exits and governed setup launch from the builder (§6) |
-| `/journal/*` | Daily, week, month, trades, analytics |
-| `/safety` | Account close, kill switch, orders with an unknown result |
+| `/strategies/approvals` | The request reference expands to the full ID. Approval names the money mode. When available, margin shows the time of the check and the observed shortfall. |
+| `/portfolio` | Holdings, positions and today's orders from Kite, with the strategy that owns each part. Saved snapshots show the date and IST time when known. |
+| `/alerts`, `/alerts/*` | Alerts, screeners, share lists, delivery and health. Live price refers to the quote. |
+| `/options` | Chain, payoff, exits and governed setup launch from the builder (§6). A completed price tap reveals B and S. Selecting a side edits the draft. |
+| `/journal/*` | Daily, week, month, trades and analytics. Unreconciled trades say Position unverified. Strategy comparison places the net result beside the name. |
+| `/safety` | Entry readiness and active close or kill-switch operations are reported separately. The account-wide preview shows eligible positions, orders and exclusions. Unknown order results have a separate panel. |
 | `/settings` | Real-money lanes and account loss limit, Kite login, options data, index lists, worker tokens, accounts |
 
 - **Read-only owner documents** (`backend/platform/owner_views.py`, routes in `backend/api/routers/platform.py`):

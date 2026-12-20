@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
 import { AppShell } from "@/components/app-shell";
+import { fetchTradingReadiness } from "@/lib/platform/api";
 import { navigation } from "@/lib/navigation";
 import { renderWithQueryClient } from "@/tests/render-with-query-client";
 
@@ -51,9 +52,19 @@ describe("AppShell", () => {
     expect(await screen.findByRole("link", { name: "Safety" })).toHaveAttribute("href", "/safety");
   });
 
-  it("says when buying is blocked and what trades with real money", async () => {
+  it("keeps the Safety link when entry status is unknown", async () => {
+    vi.mocked(fetchTradingReadiness).mockRejectedValueOnce(new Error("offline"));
     renderShell("/dashboard");
-    expect(await screen.findByText("Buying is blocked")).toBeInTheDocument();
+    expect((await screen.findByText("Status unknown")).closest("a")).toHaveAttribute("href", "/safety");
+    expect(screen.queryByText("Ready")).not.toBeInTheDocument();
+  });
+
+  it("says when entries are blocked and what trades with real money", async () => {
+    renderShell("/dashboard");
+    const state = await screen.findByText("Entries blocked");
+    // The words stay visible on a phone when entries are blocked, and link to Safety.
+    expect(state).not.toHaveClass("max-sm:sr-only");
+    expect(state.closest("a")).toHaveAttribute("href", "/safety");
     expect(
       await screen.findByText((_, element) => element?.tagName === "SPAN" && element.textContent === "Real money: delivery"),
     ).toBeInTheDocument();

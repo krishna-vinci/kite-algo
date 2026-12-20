@@ -131,7 +131,7 @@ function RowQuote({
     <div className="flex flex-col gap-0.5">
       <span className="flex items-center gap-2">
         <span className="text-sm font-medium tabular-nums">{formatPrice(presentation.price)}</span>
-        <StatusBadge tone={presentation.tone}>{presentation.label}</StatusBadge>
+        <StatusBadge tone={presentation.tone}>{presentation.fresh ? "Live price" : presentation.label}</StatusBadge>
       </span>
       {rule ? (
         <span className="text-xs text-muted-foreground">

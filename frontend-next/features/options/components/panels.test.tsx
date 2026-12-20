@@ -145,15 +145,21 @@ describe("chain table", () => {
     expect(onPick).toHaveBeenCalledTimes(2);
   });
 
-  it("shows the buttons for a tapped price on a touch screen", async () => {
-    const { fireEvent } = await import("@testing-library/react");
-    renderWithQueryClient(<ChainTable {...base} set="basic" />);
+  it("reveals the controls after a price tap and adds a leg only on the next tap", async () => {
+    const user = (await import("@testing-library/user-event")).default.setup();
+    const onPick = vi.fn();
+    renderWithQueryClient(<ChainTable {...base} phone set="basic" onPick={onPick} />);
     const cell = screen.getAllByRole("cell", { name: /26,000 put at 170\.00/ })[0];
-    const buttons = within(cell).getByRole("button", { name: /Buy 26,000 put/ }).parentElement as HTMLElement;
-    expect(buttons).toHaveClass("hidden");
-    fireEvent.pointerDown(cell, { pointerType: "touch" });
-    expect(buttons).toHaveClass("inline-flex");
-    expect(buttons).not.toHaveClass("hidden");
+    const buy = within(cell).getByRole("button", { name: /Buy 26,000 put/ });
+    await user.pointer({ target: cell, keys: "[TouchA>]" });
+    // If the controls appear under the finger now, the same tap can select a side.
+    expect(buy.parentElement).toHaveClass("hidden");
+    await user.pointer({ target: cell, keys: "[/TouchA]" });
+    expect(buy.parentElement).toHaveClass("inline-flex");
+    expect(onPick).not.toHaveBeenCalled();
+    await user.pointer({ target: buy, keys: "[TouchB]" });
+    expect(onPick).toHaveBeenCalledTimes(1);
+    expect(onPick).toHaveBeenCalledWith(expect.objectContaining({ side: "pe", sell: false }));
   });
 
   it("explains OI change in its column header, and labels the spot line in the strike column only", () => {

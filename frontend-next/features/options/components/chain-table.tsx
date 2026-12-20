@@ -154,13 +154,17 @@ function Cell({
       const name = `${whole(strike)} ${side === "ce" ? "call" : "put"}`;
       const buttons = "size-[18px] rounded-sm border text-[11px] leading-none font-semibold";
       const shown = active ? "inline-flex" : "hidden group-focus-within/ltp:inline-flex group-hover/ltp:inline-flex";
-      // The cell itself does nothing; its B and S buttons add a leg. Keyboard: focus the cell and press B or S.
+      // Wait for click. Showing B/S on pointer down can turn the same tap into a leg.
       return (
         <td
           tabIndex={0}
           title={tooltip(contract) || undefined}
           aria-label={`${name} at ${price(contract.ltp)}. Press B to buy, S to sell`}
-          onPointerDown={(event) => event.pointerType === "touch" && onTouch()}
+          onClick={(event) => {
+            if (event.target instanceof Element && event.target.closest("button")) return;
+            if ("pointerType" in event.nativeEvent && event.nativeEvent.pointerType === "mouse") return;
+            onTouch();
+          }}
           onKeyDown={(event) => {
             if (event.ctrlKey || event.metaKey || event.altKey) return;
             const key = event.key.toLowerCase();

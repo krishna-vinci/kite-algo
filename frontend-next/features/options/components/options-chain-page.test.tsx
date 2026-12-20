@@ -72,6 +72,7 @@ describe("OptionsChainPage", () => {
     search = "builder=1";
     const user = userEvent.setup();
     renderWithQueryClient(<OptionsChainPage />);
+    expect(await screen.findByText(/tap or hover over a price/i)).toBeInTheDocument();
     await user.click(await screen.findByRole("button", { name: /^Buy 25,900 call at 130\.00/ }));
     const builder = screen.getByRole("region", { name: "Builder and payoff" });
     expect(within(builder).getByText("Max profit")).toBeInTheDocument();

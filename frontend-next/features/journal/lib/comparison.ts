@@ -22,9 +22,9 @@ export type SortState = { key: SortKey; dir: "asc" | "desc" };
 
 export const COLUMNS: { key: SortKey; label: string; numeric: boolean }[] = [
   { key: "name", label: "Strategy", numeric: false },
+  { key: "net", label: "Net result", numeric: true },
   { key: "trades", label: "Trades", numeric: true },
   { key: "win_rate", label: "Win rate", numeric: true },
-  { key: "net", label: "Net result", numeric: true },
   { key: "expectancy", label: "Expectancy", numeric: true },
   { key: "avg_win", label: "Average win", numeric: true },
   { key: "avg_loss", label: "Average loss", numeric: true },

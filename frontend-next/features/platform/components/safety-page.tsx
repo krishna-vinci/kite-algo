@@ -80,7 +80,7 @@ export function SafetyPage() {
         <p role="status" className="text-sm">
           {readiness.isError ? `Real-money trading checks could not be loaded. ${NO_CONFIRMATION}`
             : readiness.isPending ? "Checking whether real-money trading is ready…"
-            : readiness.data.entry_open ? "All checks passed." : "A check is failing, so new real-money trades are blocked."}
+            : readiness.data.entry_open ? "Entry checks passed." : "A check is failing, so new real-money trades are blocked."}
         </p>
         {checking && <p role="status" className="text-sm">Checking what is running…</p>}
         {(discoveryFailed || (close.progress.isError && accountRunning)) && (
@@ -94,7 +94,7 @@ export function SafetyPage() {
           </div>
         )}
         {!checking && !discoveryFailed && !accountRunning && !killRunning && (
-          <p className="text-sm text-muted-foreground">Nothing is running.</p>
+          <p className="text-sm text-muted-foreground">No account close or kill switch is in progress.</p>
         )}
         {acceptedClose && !accountStatus && accountRunning && (
           <p role="status" className="text-sm">Close account is in progress. Loading positions…</p>

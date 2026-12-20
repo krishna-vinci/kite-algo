@@ -25,7 +25,10 @@ function PreviewPositions({ preview }: { preview: AccountClosePreview }) {
         <TableRow>
           <TableHead className="w-[30%] whitespace-normal px-1">Symbol</TableHead>
           <TableHead className="w-[16%] px-1">Product</TableHead>
-          <TableHead className="w-[17%] break-words whitespace-normal px-1">Quantity</TableHead>
+          <TableHead className="w-[17%] px-1" aria-label="Quantity">
+            <span className="sm:hidden">Qty</span>
+            <span className="hidden sm:inline">Quantity</span>
+          </TableHead>
           <TableHead className="whitespace-normal px-1">What will happen</TableHead>
         </TableRow>
       </TableHeader>
@@ -142,7 +145,7 @@ export function AccountClosePanel({
     <Panel aria-labelledby="close-account-heading" className="space-y-4 p-3 sm:p-5">
       <h2 id="close-account-heading" className="text-lg font-semibold">Close account</h2>
       <p className="text-sm text-muted-foreground">
-        Review your open positions and orders in Kite. Closing the account also turns off new real-money trades.
+        This affects eligible positions and orders across all strategies and manual trades in Kite. It also turns off new real-money trades.
       </p>
       <Button
         variant="outline"
@@ -150,7 +153,7 @@ export function AccountClosePanel({
         disabled={unavailable || load.isPending || post.pending}
         onClick={() => void loadPreview()}
       >
-        {load.isPending ? "Loading review…" : "Review what would be closed"}
+        {load.isPending ? "Loading review…" : "Review eligible positions and orders"}
       </Button>
       {notice && <p role="alert" className="text-sm font-medium">{notice}</p>}
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}

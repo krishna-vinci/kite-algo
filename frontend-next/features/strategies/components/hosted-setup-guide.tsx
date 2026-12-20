@@ -29,10 +29,10 @@ const BACKUP_INVENTORY_FRESH_SECONDS = 60;
 
 function Step({ title, action, children }: Readonly<{ title: string; action?: ReactNode; children: ReactNode }>) {
   return (
-    <li className="grid gap-2 px-4 py-3 sm:grid-cols-[1fr_auto]">
-      <div className="space-y-1">
+    <li className="grid gap-2 px-3 py-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:px-4">
+      <div className="min-w-0 space-y-1 break-words">
         <h3 className="font-medium">{title}</h3>
-        <div className="space-y-1 text-sm text-muted-foreground">{children}</div>
+        <div className="space-y-1 text-sm text-muted-foreground tabular-nums">{children}</div>
       </div>
       {action ? <div className="flex flex-wrap items-start gap-2">{action}</div> : null}
     </li>
@@ -158,7 +158,15 @@ export function HostedSetupGuide({ strategy, versions, jobs, optionRuns, optionR
             : <p>Use a paper setup with the same version of the source for practice.</p>}
           {practice ? <p>Open the run for logs, fills and execution diagnostics.</p> : null}
           <p>Practice runs send no real orders. A replay re-runs the same code, so its results are not a promise of live fills.</p>
-          <p>If a run made no trades, open it and check in order: the logs for errors, whether the trigger fired, whether the market data arrived, and whether a limit or permission blocked an order.</p>
+          <details>
+            <summary className="w-fit cursor-pointer text-foreground">If a run made no trades</summary>
+            <ol className="list-decimal space-y-0.5 pt-1 pl-5">
+              <li>Open the run and read its logs for errors.</li>
+              <li>Check that the trigger fired.</li>
+              <li>Check that market data arrived.</li>
+              <li>Check whether a limit or permission blocked an order.</li>
+            </ol>
+          </details>
         </Step>
         <Step title="Money and permission" action={
           <Button variant="outline" size="sm" asChild><Link href="?tab=limits">Review permission</Link></Button>

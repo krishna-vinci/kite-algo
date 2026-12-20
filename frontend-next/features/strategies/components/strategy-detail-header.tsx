@@ -11,6 +11,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Pnl, StateLabel, TypeChip } from "@/features/strategies/components/strategy-parts";
 import { useArchiveActions, usePauseResume } from "@/features/strategies/hooks/use-strategies-v2";
 import { hostedErrorMessage } from "@/features/strategies/lib/format";
+import { executionModeLabel } from "@/features/strategies/lib/modes";
 import { rowActions, stateView } from "@/features/strategies/lib/v2-model";
 import type { StrategyRowV2 } from "@/lib/owner/strategies-v2";
 import type { SetupInfo } from "@/features/ideas/hooks/use-ideas";
@@ -125,7 +126,7 @@ export function StrategyDetailHeader({
             loading ? (
               <Skeleton className="h-12 w-52" />
             ) : setup ? (
-              <dl className="flex gap-7" aria-label="Result of this setup">
+              <dl className="flex flex-wrap gap-x-7 gap-y-2 tabular-nums" aria-label="Result of this setup">
                 <div>
                   <dt className="text-xs text-muted-foreground">Net</dt>
                   <dd className="text-xl font-semibold">
@@ -142,7 +143,7 @@ export function StrategyDetailHeader({
                 </div>
               </dl>
             ) : row ? (
-              <dl className="flex gap-7" aria-label="Result so far">
+              <dl className="flex gap-7 tabular-nums" aria-label="Result so far">
                 <div>
                   <dt className="text-xs text-muted-foreground">P&amp;L today</dt>
                   <dd className="text-xl font-semibold">
@@ -164,7 +165,13 @@ export function StrategyDetailHeader({
       {row && actions ? (
         <div className="flex flex-wrap gap-2">
           {actions.exit || actions.exiting ? (
-            <Button variant="outline" className="border-loss text-loss hover:text-loss" onClick={onExit} disabled={actions.exiting}>
+            <Button
+              variant="outline"
+              className="border-loss text-loss hover:text-loss"
+              onClick={onExit}
+              disabled={actions.exiting}
+              title={`Closes what this strategy holds in its ${executionModeLabel(row.mode)} book`}
+            >
               {actions.exiting ? "Exiting" : "Exit now"}
             </Button>
           ) : null}

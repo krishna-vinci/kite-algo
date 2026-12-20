@@ -88,7 +88,7 @@ export function LegsEditor({ legs, onChange, expiries, strikesFor, missing }: Le
         ) : null}
       </div>
       {legs.length === 0 ? (
-        <p className="text-[13px] text-muted-foreground">Pick a strategy above, or hover a price in the chain and press B or S.</p>
+        <p className="text-[13px] text-muted-foreground">Pick a strategy above, or tap or hover over a price in the chain. Choose B to buy or S to sell.</p>
       ) : (
         <ul className="divide-y border-y">
           {legs.map((leg) => {

@@ -215,6 +215,10 @@ describe("analytics pages", () => {
     );
     expect(screen.getByText("All strategies together")).toBeInTheDocument();
     expect(screen.getAllByText("75.0%").length).toBeGreaterThanOrEqual(1);
+    // Net result sits right after the strategy name so a phone can read both before scrolling.
+    const [first, second] = screen.getAllByRole("columnheader");
+    expect(first).toHaveTextContent("Strategy");
+    expect(second).toHaveTextContent("Net result");
   });
 
   it("comparison: shows an error with retry when the fetch fails", async () => {

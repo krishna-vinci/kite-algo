@@ -1158,3 +1158,38 @@ KITE_TEST_COMPOSE_RUNNER_IMAGE=kite-lab-8cvsk6xe-runner:new HOSTED_FOUNDATION_PG
 [Release evidence, verification and remaining checks](../operations/2026-12-19-essentials-rollout.md). Krishna approved the scoped cleanup after a private backup. Six historical live protection records were released using the existing lifecycle, including closing the two flat 16 December runs. Original fills and orders were preserved. API, runner with SDK and frontend deployed at `5003aa1`. No new grants or broker writes. The release checks passed with one writer and zero pending work.
 
 Live qualification stays open. Verify NIFTY market data at the next session and reconcile other setups’ outstanding projections. Keep live automatic restart disabled and the worker pool deferred. The §4.9 practice, capacity, rollback and separately authorized real-money requirements still apply.
+
+### 5.16 Strategy screens · 19 December 2026
+
+Local frontend work after the §5.15 release. The production revision and live permissions are unchanged. Sonnet 5.5 used the owner's first-party Claude subscription. Codex reviewed the edits, refined the warnings and tested the result.
+
+Under `frontend-next/features/strategies/components/`
+
+- `strategies-list-page.tsx` makes the summary more compact, labels account funds and distinguishes approvals from other issues.
+- `strategies-list-page.test.tsx` checks the pending approval message and failed initial load.
+- `strategy-detail-header.tsx` identifies the exit book on hover and wraps results.
+- `hosted-strategy-detail-page.tsx` labels the two action targets and warns when the positions row is live even on a practice schedule.
+- `hosted-strategy-detail-page.test.tsx` checks both directions of the book mismatch, switching and confirmation.
+- `hosted-setup-guide.tsx` puts no-trade troubleshooting in a short expandable checklist.
+- `timeline-feed.tsx` improves warning visibility, touch targets and long identifiers.
+- `timeline-feed.test.tsx` covers a feed without warnings.
+- `execution-diagnostics-card.tsx` places each leg's fills, charges and outstanding quantity before broker timings.
+
+The following checks ran from `frontend-next/`. Vitest passed 71 tests across six files. ESLint passed for all nine files. Static Chromium previews of five synthetic component states at 360 and 1280 pixels showed no page-level horizontal overflow. These checks did not use a live account.
+
+```sh
+npx vitest run features/strategies/components/{strategies-list-page,hosted-strategy-detail-page,timeline-feed,execution-diagnostics-card}.test.tsx features/strategies/lib/{modes,v2-model}.test.ts
+npx eslint features/strategies/components/{execution-diagnostics-card,hosted-setup-guide,hosted-strategy-detail-page,hosted-strategy-detail-page.test,strategies-list-page,strategies-list-page.test,strategy-detail-header,timeline-feed,timeline-feed.test}.tsx
+```
+
+### 5.17 Frontend review and handoff · 20 December 2026
+
+Claude Sonnet 5.5 reviewed seven user journeys using synthetic previews. Codex checked the implementation and wrote the [five-step frontend plan](2026-12-20-frontend-ux-audit.md). Start with request identity and dated margin in Approvals, then clarify Safety and exit scope. The plan lists the remaining phone, portfolio, options, diagnostics and journal checks.
+
+The disposable frontend baseline passed 109 tests across 15 files. The plan records the targeted reruns and limits of the 34 static previews. Implementation and interactive verification remain open. The §5.16 changes remain local. No change to the §5.15 deployment or live permissions.
+
+### 5.18 Frontend implementation · 20 December 2026
+
+Completed the [five-step local frontend pass](2026-12-20-frontend-ux-audit.md#implementation-results--20-december-2026) with first-party Claude Sonnet 5.5 and Codex. Approvals identify the request, money mode and time of the margin check. Safety distinguishes entry checks from ongoing operations. Portfolio, alerts and journal clarify freshness, ownership and uncertain results.
+
+Chromium reproduced a phone tap on an option price adding a draft sell leg. The first tap now only reveals controls. Explicit side selection and keyboard entry were verified. Targeted Vitest passed 160/160, interactive Chromium passed 13/13 synthetic journeys, TypeScript passed and ESLint reported two existing warnings. The browser used mocked requests. No deployment, live-account action or change to §4.9 qualification.

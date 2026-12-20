@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactElement } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -86,6 +86,7 @@ import {
   runHostedStrategy,
 } from "@/lib/hosted-strategies/api";
 import { fetchStrategiesOverviewV2 } from "@/lib/owner/strategies-v2";
+import { strategyRowV2 } from "@/tests/strategy-v2";
 import { toast } from "sonner";
 
 function renderPage(
@@ -398,12 +399,20 @@ describe("HostedStrategyDetailPage real-order targets and Setup", () => {
     expect(await screen.findByText("Real orders may be sent.")).toBeInTheDocument();
     await waitFor(() => expect(fetchOptionRuns).toHaveBeenCalledWith("s-1", "live"));
     expect(fetchOptionRuns).not.toHaveBeenCalledWith("s-1", "paper");
-    expect(screen.getByTestId("scope-banner")).toHaveTextContent(/Option list, history, performance and Flatten show Real money, what it is doing now\./);
+    const banner = screen.getByTestId("scope-banner");
+    expect(banner).toHaveAttribute("role", "alert");
+    expect(banner).toHaveTextContent("Real orders may be sent.");
+    const book = within(banner).getByTestId("scope-book");
+    expect(book).toHaveTextContent("Options list, history, performance and Flatten");
+    expect(within(book).getByRole("button", { name: "Real money" })).toHaveAttribute("aria-pressed", "true");
+    expect(book).toHaveTextContent("Schedule · Real money");
 
     // The practice book stays one labelled click away, and is read on its own.
     await userEvent.setup().click(screen.getByRole("button", { name: "Practice" }));
     await waitFor(() => expect(fetchOptionRuns).toHaveBeenCalledWith("s-1", "paper"));
-    expect(screen.getByTestId("scope-banner")).toHaveTextContent(/show Practice\./);
+    expect(within(screen.getByTestId("scope-banner")).getByRole("button", { name: "Practice" })).toHaveAttribute("aria-pressed", "true");
+    expect(within(screen.getByTestId("scope-banner")).getByRole("button", { name: "Real money" })).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByTestId("scope-banner")).toHaveTextContent("Real orders may be sent.");
   });
 
   it("follows the run going now over a live default, and never reads a test-only default as live", async () => {
@@ -412,7 +421,10 @@ describe("HostedStrategyDetailPage real-order targets and Setup", () => {
     vi.mocked(fetchHostedSchedule).mockResolvedValue(null);
     const first = renderPage();
     await waitFor(() => expect(fetchOptionRuns).toHaveBeenCalledWith("s-1", "paper"));
-    expect(screen.getByTestId("scope-banner")).toHaveTextContent(/It can also act in Real money/);
+    const banner = screen.getByTestId("scope-banner");
+    expect(banner).toHaveTextContent("Real orders may be sent.");
+    expect(within(banner).getByRole("button", { name: "Practice" })).toHaveAttribute("aria-pressed", "true");
+    expect(within(banner).getByRole("button", { name: "Real money" })).toHaveAttribute("aria-pressed", "false");
     await userEvent.setup().click(screen.getByRole("button", { name: "Real money" }));
     await waitFor(() => expect(fetchOptionRuns).toHaveBeenCalledWith("s-1", "live"));
     first.unmount();
@@ -488,11 +500,16 @@ describe("HostedStrategyDetailPage real-order targets and Setup", () => {
     try {
       renderPage();
       // The lists follow the live schedule; the row and its Exit now are Practice, and the page says so.
-      expect(await screen.findByTestId("row-book-note")).toHaveTextContent(
-        /Exit now are for the Practice book.*Real money, only sets the option list, history, performance and Flatten/,
-      );
+      const positions = await screen.findByTestId("row-book-note");
+      expect(positions).toHaveTextContent("Positions, P&L and Exit now");
+      expect(positions).toHaveTextContent("Practice");
+      const banner = screen.getByTestId("scope-banner");
+      expect(banner).toHaveTextContent("Real orders may be sent.");
+      const lists = within(banner).getByTestId("scope-book");
+      expect(lists).toHaveTextContent("Options list, history, performance and Flatten");
+      expect(within(lists).getByRole("button", { name: "Real money" })).toHaveAttribute("aria-pressed", "true");
       await waitFor(() => expect(fetchOptionRuns).toHaveBeenCalledWith("s-1", "live"));
-      expect(screen.getByTestId("overview-book-note")).toHaveTextContent(/for Practice, not the Real money book/);
+      expect(screen.getByTestId("overview-book-note")).toHaveTextContent("Positions and figures are for Practice. History below is Real money.");
       expect(screen.getByRole("button", { name: "Exit now" })).toBeEnabled();
       // Confirmation names the actual book and sends nothing by itself.
       await userEvent.setup().click(screen.getByRole("button", { name: "Exit now" }));
@@ -500,6 +517,20 @@ describe("HostedStrategyDetailPage real-order targets and Setup", () => {
     } finally {
       vi.mocked(fetchStrategiesOverviewV2).mockRejectedValue(new Error("overview unavailable"));
     }
+  });
+
+  it("warns when the position is live even if the only scheduled book is practice", async () => {
+    prime({});
+    vi.mocked(fetchHostedSchedule).mockResolvedValue(schedule({ execution_mode: "paper" }));
+    vi.mocked(fetchStrategiesOverviewV2).mockResolvedValueOnce({
+      strategies: [strategyRowV2({ strategy_id: "s-1", mode: "live" })],
+    });
+    renderPage();
+    const banner = await screen.findByTestId("scope-banner");
+    expect(banner).toHaveTextContent("Real orders may be sent.");
+    expect(within(banner).getByTestId("row-book-note")).toHaveTextContent("Real money");
+    expect(within(banner).getByTestId("scope-book")).toHaveTextContent("Practice");
+    expect(within(banner).queryByRole("button", { name: "Real money" })).not.toBeInTheDocument();
   });
 
   it("treats an unreadable schedule as possibly live, and a practice setup with a practice schedule as not", async () => {

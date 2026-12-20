@@ -144,7 +144,7 @@ describe("AlertsListPage", () => {
     // lifecycle: active with a real evaluation and a live feed
     expect(screen.getByText("Watching")).toBeInTheDocument();
     // freshness: independent of the lifecycle
-    expect(screen.getByText("Live")).toBeInTheDocument();
+    expect(screen.getByText("Live price")).toBeInTheDocument();
     expect(screen.getByText(/checked 12s ago/)).toBeInTheDocument();
     expect(screen.getByText(/NSE:INFY/)).toBeInTheDocument();
   });

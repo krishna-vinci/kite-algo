@@ -62,7 +62,12 @@ describe("Strategies page", () => {
     expect(within(summary).getByText("₹21,648")).toBeInTheDocument();
     expect(within(summary).getByText("Waiting for your yes or no")).toBeInTheDocument();
     expect(within(summary).getByRole("button", { name: "Review" })).toBeInTheDocument();
-    expect(within(summary).getByText("Nothing needs you")).toBeInTheDocument();
+    // One approval is waiting and no other issue exists, so it must not claim that nothing needs the owner.
+    expect(within(summary).queryByText("Nothing needs you")).not.toBeInTheDocument();
+    expect(within(summary).getByText("No issues besides approvals")).toBeInTheDocument();
+    expect(within(summary).getByText("Account funds in use")).toBeInTheDocument();
+    expect(within(summary).getByText("₹78,352 free")).toBeInTheDocument();
+    expect(within(summary).getByText("Real-money strategies only")).toBeInTheDocument();
 
     expect(screen.getByRole("tab", { name: /Active/ })).toHaveTextContent("4");
     expect(screen.getByRole("tab", { name: /Paused/ })).toHaveTextContent("1");
@@ -111,6 +116,14 @@ describe("Strategies page", () => {
     expect(within(finished).getByText("–")).toBeInTheDocument();
   });
 
+  it("does not imply zero exposure or an all-clear when strategies fail to load", async () => {
+    vi.mocked(fetchStrategiesOverviewV2).mockRejectedValue(new Error("Unavailable"));
+    renderPage();
+    expect(await screen.findByText("Could not load your strategies.")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Summary")).not.toBeInTheDocument();
+    expect(screen.queryByText("Nothing needs you")).not.toBeInTheDocument();
+  });
+
   it("filters by money and kind, and the counts follow", async () => {
     const user = userEvent.setup();
     renderPage();
@@ -133,12 +146,36 @@ describe("Strategies page", () => {
     const row = await screen.findByTestId("strategy-hs_wait");
     expect(within(row).getByText("Waiting")).toBeInTheDocument();
     expect(within(row).getByText("Max loss ₹3,120")).toBeInTheDocument();
+    expect(within(row).getByRole("button", { name: /^Approve with real money/ })).toHaveAccessibleDescription("Ref req_1");
     expect(screen.getByTestId("state-hs_wait")).toHaveAttribute("title", expect.stringContaining("Buys 25900 CE"));
     expect(within(row).queryByRole("button", { name: /Exit/ })).not.toBeInTheDocument();
-    await user.click(within(row).getByRole("button", { name: "Approve NIFTY bull call spread 25900/26000" }));
+    await user.click(within(row).getByRole("button", { name: "Approve with real money: NIFTY bull call spread 25900/26000" }));
     await waitFor(() => expect(approveExecutionRequest).toHaveBeenCalledWith("hs_wait", "req_1"));
     await user.click(within(row).getByRole("button", { name: "Reject NIFTY bull call spread 25900/26000" }));
     await waitFor(() => expect(rejectExecutionRequest).toHaveBeenCalledWith("hs_wait", "req_1"));
+  });
+
+  it("names the practice approval and submits once while busy", async () => {
+    const user = userEvent.setup();
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    vi.mocked(approveExecutionRequest).mockImplementationOnce(async () => {
+      await pending;
+      return {} as never;
+    });
+    const paperWaiting = { ...waiting, strategy_id: "hs_pw", name: "Practice spread", mode: "paper" as const };
+    vi.mocked(fetchStrategiesOverviewV2).mockResolvedValue({ strategies: [paperWaiting] });
+    renderPage();
+    const row = await screen.findByTestId("strategy-hs_pw");
+    const button = within(row).getByRole("button", { name: "Approve practice: Practice spread" });
+    expect(button).toHaveTextContent("Approve practice");
+    await user.click(button);
+    await waitFor(() => expect(button).toBeDisabled());
+    await user.click(button);
+    expect(approveExecutionRequest).toHaveBeenCalledTimes(1);
+    expect(approveExecutionRequest).toHaveBeenCalledWith("hs_pw", "req_1");
+    finish();
+    await waitFor(() => expect(button).toBeEnabled());
   });
 
   it("pauses a row without leaving the page", async () => {

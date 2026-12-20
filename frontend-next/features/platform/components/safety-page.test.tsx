@@ -116,7 +116,7 @@ async function advance(ms: number) {
 }
 
 async function openPreview() {
-  const review = screen.getByRole("button", { name: "Review what would be closed" });
+  const review = screen.getByRole("button", { name: "Review eligible positions and orders" });
   await waitFor(() => expect(review).toBeEnabled());
   fireEvent.click(review);
   return screen.findByRole("button", { name: "Close these 3 positions" });
@@ -126,13 +126,16 @@ describe("Safety", () => {
   it("shows the close order and expires a review after two minutes", async () => {
     renderWithQueryClient(<SafetyPage />);
     // Let queries finish before switching to a fake clock for the review.
-    await screen.findByText("Nothing is running.");
+    await screen.findByText("No account close or kill switch is in progress.");
+    expect(await screen.findByText("Entry checks passed.")).toBeInTheDocument();
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-12-08T09:00:00Z"));
 
-    fireEvent.click(screen.getByRole("button", { name: "Review what would be closed" }));
+    fireEvent.click(screen.getByRole("button", { name: "Review eligible positions and orders" }));
     await advance(5);
     const table = screen.getByRole("table", { name: "Positions in this review" });
+    expect(screen.getByText("No account close or kill switch is in progress.")).toBeInTheDocument();
+    expect(within(table).getByRole("columnheader", { name: "Quantity" })).toBeInTheDocument();
     const rows = within(table).getAllByRole("row");
     expect(rows.slice(1).map((row) => within(row).getAllByRole("cell")[0].textContent)).toEqual(["SHORTCENFO", "ITCNSE", "LONGPENFO"]);
     expect(screen.getByText(/ITC \(MIS\).*Stop-loss/)).toBeVisible();
@@ -149,15 +152,20 @@ describe("Safety", () => {
     expect(screen.getByText(/This review expired/)).toBeVisible();
     fireEvent.click(close);
     expect(postCalls("account-close")).toHaveLength(0);
-    fireEvent.click(screen.getByRole("button", { name: "Review what would be closed" }));
+    // A shorter server expiry takes precedence over the two-minute local limit.
+    onPreview = async () => ({ ...preview(), confirm_token: `${Math.floor(Date.now() / 1000) + 15}.signed` });
+    fireEvent.click(screen.getByRole("button", { name: "Review eligible positions and orders" }));
     await advance(5);
     expect(screen.getByRole("button", { name: "Close these 3 positions" })).toBeEnabled();
+    expect(screen.getByRole("timer")).toHaveTextContent("15 seconds");
+    await advance(15_000);
+    expect(screen.getByRole("button", { name: "Close these 3 positions" })).toBeDisabled();
   });
 
   it("offers no submission when the review has no closeable positions or orders", async () => {
     onPreview = async () => ({ ...preview(), rows: [] });
     renderWithQueryClient(<SafetyPage />);
-    const button = screen.getByRole("button", { name: "Review what would be closed" });
+    const button = screen.getByRole("button", { name: "Review eligible positions and orders" });
     await waitFor(() => expect(button).toBeEnabled());
     fireEvent.click(button);
     expect(await screen.findByText("There is nothing to close.")).toBeVisible();
@@ -168,7 +176,7 @@ describe("Safety", () => {
     const orphan = { ...preview().rows[1], quantity_at_start: 0, phase: 0 };
     onPreview = async () => ({ ...preview(), rows: [orphan] });
     renderWithQueryClient(<SafetyPage />);
-    const review = screen.getByRole("button", { name: "Review what would be closed" });
+    const review = screen.getByRole("button", { name: "Review eligible positions and orders" });
     await waitFor(() => expect(review).toBeEnabled());
     fireEvent.click(review);
     const button = await screen.findByRole("button", { name: "Cancel this order" });
@@ -238,7 +246,7 @@ describe("Safety", () => {
   it("requires the exact kill switch phrase and a reason, then polls to completion", async () => {
     const final = { ...killStatus, status: "complete", account_close: { ...closeStatus, state: "complete", complete: true } };
     renderWithQueryClient(<SafetyPage />);
-    await screen.findByText("Nothing is running.");
+    await screen.findByText("No account close or kill switch is in progress.");
     const button = screen.getByRole("button", { name: "Activate kill switch" });
     const phrase = screen.getByLabelText("Type FLATTEN ALL to confirm");
     fireEvent.change(phrase, { target: { value: "FLATTEN ALL" } });
@@ -287,7 +295,7 @@ describe("Safety", () => {
     expect(getCalls("account-close/active")).toHaveLength(1);
     expect(getCalls("account-close/close-1")).toHaveLength(1);
     expect(screen.getByText("Waiting for Kite.")).toBeVisible();
-    expect(screen.getByRole("button", { name: "Review what would be closed" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Review eligible positions and orders" })).toBeDisabled();
 
     onProgress = async () => ({
       ...closeStatus,

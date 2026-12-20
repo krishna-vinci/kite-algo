@@ -50,7 +50,7 @@ function TradingState() {
   const lanes = status.data?.live.enabled ? status.data.live.lanes_open : [];
 
   return (
-    <div className="flex items-center gap-3">
+    <div className="flex items-center gap-3 max-sm:flex-col max-sm:gap-0.5">
       {status.data ? (
         <span
           className={cn(
@@ -81,13 +81,13 @@ function TradingState() {
             unknown ? "bg-dim" : blocked ? "bg-loss" : problems.length > 0 ? "bg-warn" : readiness.data ? "bg-gain" : "bg-dim",
           )}
         />
-        <span className="max-sm:sr-only">
+        <span className="max-sm:text-xs">
         {unknown
-          ? "Status not known"
+          ? "Status unknown"
           : !readiness.data
             ? "Checking"
             : blocked
-              ? "Buying is blocked"
+              ? "Entries blocked"
               : problems.length > 0
                 ? `${problems.length} ${problems.length === 1 ? "problem" : "problems"}`
                 : "Ready"}
@@ -118,7 +118,7 @@ export function TopBar() {
   const closed = marketClosed(readiness.data);
 
   return (
-    <header className="sticky top-0 z-30 flex h-12 items-center justify-between gap-4 border-b bg-background px-4 lg:px-5">
+    <header className="sticky top-0 z-30 flex h-12 items-center justify-between gap-2 border-b bg-background px-2 sm:gap-4 sm:px-4 lg:px-5">
       <IndexStrip />
       <div className="flex shrink-0 items-center gap-3 lg:gap-4">
         <LiveBadge holiday={closed} />

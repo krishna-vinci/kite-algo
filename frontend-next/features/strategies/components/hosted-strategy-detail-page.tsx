@@ -323,10 +323,11 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
   const rowBook = rowMode ? executionModeLabel(rowMode) : null;
   const overviewNote = rowElsewhere ? (
     <p role="status" className="text-sm text-muted-foreground" data-testid="overview-book-note">
-      These positions and figures are for <span className="font-medium">{rowBook}</span>, not the{" "}
-      {executionModeLabel(scope)} book chosen for the history below.
+      Positions and figures are for <span className="font-medium text-foreground">{rowBook}</span>. History below is {executionModeLabel(scope)}.
     </p>
   ) : null;
+  const realOrders = targets.realOrders || hostedScopeOf(rowMode) === "live";
+  const scheduledBook = hostedScopeOf(scheduleQuery.data?.execution_mode);
 
   if (strategyQuery.isLoading) {
     return (
@@ -500,15 +501,8 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
           </>
         }
       />
-      {rowElsewhere ? (
-        <p role="status" className="text-sm" data-testid="row-book-note">
-          The figures above and <span className="font-medium">Exit now</span> are for the{" "}
-          <span className="font-medium">{rowBook}</span> book. The book chosen below, {executionModeLabel(scope)}, only sets
-          the option list, history, performance and Flatten.
-        </p>
-      ) : null}
       {status && (!live || status.kind === "attention" || status.kind === "waiting") ? (
-        <p className="flex flex-wrap items-center gap-x-3 gap-y-1">
+        <p className="flex flex-wrap items-center gap-x-3 gap-y-1 break-words">
           <StatusLabel kind={status.kind} label={status.label} />
           <span className="text-muted-foreground">{status.sentence}</span>
           {status.kind === "attention" || status.kind === "waiting" ? (
@@ -518,29 +512,43 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
           ) : null}
         </p>
       ) : null}
-      {targets.mixed || targets.realOrders ? (
-        <div role="alert" className="flex flex-wrap items-center gap-x-3 gap-y-2 text-sm" data-testid="scope-banner">
-          <p>
-            {targets.realOrders ? <span className="font-medium text-live">Real orders may be sent.</span> : null}
-            {targets.mixed ? (
-              <>
-                {" "}Option list, history, performance and Flatten show <span className="font-medium">{executionModeLabel(scope)}</span>
-                {scope === targets.primary ? ", what it is doing now" : ""}. It can also act in{" "}
-                {targets.scopes.filter((item) => item !== scope).map(executionModeLabel).join(" and ")}. The two are never mixed.
-              </>
-            ) : null}
-            {scheduleQuery.isError ? " Its schedule could not be read." : ""}
-          </p>
-          {targets.mixed ? (
-            <span className="flex items-center gap-1" role="group" aria-label="Book for the option list, history, performance and Flatten">
-              <span className="text-muted-foreground">Book:</span>
-              {targets.scopes.map((item) => (
-                <Button key={item} size="sm" variant={item === scope ? "default" : "outline"}
-                  aria-pressed={item === scope} onClick={() => setPicked(item)}>
-                  {executionModeLabel(item)}
-                </Button>
-              ))}
-            </span>
+      {targets.mixed || realOrders || rowElsewhere ? (
+        <div
+          role={targets.mixed || realOrders ? "alert" : undefined}
+          className={`space-y-2 rounded-md border px-3 py-2 text-sm ${realOrders ? "border-live/40" : ""}`}
+          data-testid="scope-banner"
+        >
+          {realOrders || scheduleQuery.isError ? (
+            <p>
+              {realOrders ? <span className="font-medium text-live">Real orders may be sent.</span> : null}
+              {scheduleQuery.isError ? " Its schedule could not be read." : ""}
+            </p>
+          ) : null}
+          {targets.mixed || rowElsewhere ? (
+            <div className="flex flex-wrap gap-x-8 gap-y-2">
+              {rowBook ? (
+                <div role="status" data-testid="row-book-note">
+                  <div className="text-xs text-muted-foreground">Positions, P&amp;L and Exit now</div>
+                  <div className="py-1 font-medium">{rowBook}</div>
+                </div>
+              ) : null}
+              <div data-testid="scope-book">
+                <div className="text-xs text-muted-foreground">Options list, history, performance and Flatten</div>
+                {targets.mixed ? (
+                  <div className="mt-1 flex flex-wrap items-center gap-1" role="group" aria-label="Book for the option list, history, performance and Flatten">
+                    {targets.scopes.map((item) => (
+                      <Button key={item} size="sm" variant={item === scope ? "default" : "outline"}
+                        aria-pressed={item === scope} onClick={() => setPicked(item)}>
+                        {executionModeLabel(item)}
+                      </Button>
+                    ))}
+                    {scheduledBook ? <span className="ml-1 text-xs text-muted-foreground">Schedule · {executionModeLabel(scheduledBook)}</span> : null}
+                  </div>
+                ) : (
+                  <div className="py-1 font-medium">{executionModeLabel(scope)}</div>
+                )}
+              </div>
+            </div>
           ) : null}
         </div>
       ) : null}

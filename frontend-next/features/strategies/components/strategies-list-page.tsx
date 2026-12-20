@@ -10,6 +10,7 @@ import { ModeChip } from "@/components/shared/mode-chip";
 import { Stat, StatGrid } from "@/components/shared/stat-grid";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { ApprovalReference, referenceLength } from "@/features/strategies/components/approval-reference";
 import { EditExitsSheet } from "@/features/strategies/components/edit-exits-sheet";
 import { ExitNowDialog } from "@/features/strategies/components/exit-now-dialog";
 import { Pnl, StateLabel, TypeChip } from "@/features/strategies/components/strategy-parts";
@@ -92,12 +93,13 @@ function Strip({
   const portfolio = usePortfolio();
   const figures = useMemo(() => stripFigures(rows, mode), [rows, mode]);
   const funds = portfolio.data?.funds;
-  const scope = figures.scope === "live" ? "real-money strategies" : "practice strategies";
+  const scope = figures.scope === "live" ? "Real-money strategies only" : "Practice strategies only";
+  const cell = "px-3 py-2 sm:px-4 sm:py-3";
   if (loading) {
     return (
       <StatGrid columns="five" label="Summary">
-        {["P&L today", "Money in use", "Open strategies", "Approvals waiting", "Needs action"].map((label, index) => (
-          <Stat key={label} label={label} loading className={index === 4 ? "col-span-2 lg:col-span-1" : undefined}>
+        {["P&L today", "Account funds in use", "Open strategies", "Approvals waiting", "Needs action"].map((label, index) => (
+          <Stat key={label} label={label} loading className={cn(cell, index === 4 && "col-span-2 lg:col-span-1")}>
             {null}
           </Stat>
         ))}
@@ -106,19 +108,20 @@ function Strip({
   }
   return (
     <StatGrid columns="five" label="Summary">
-      <Stat label="P&L today" note={`${scope}${figures.unknown > 0 ? `, ${figures.unknown} not known` : ""}`}>
+      <Stat className={cell} label="P&L today" note={`${scope}${figures.unknown > 0 ? `, ${figures.unknown} not known` : ""}`}>
         <Pnl value={figures.pnlToday} />
       </Stat>
       <Stat
-        label="Money in use"
+        className={cell}
+        label="Account funds in use"
         note={funds ? `${rupees(funds.available)} free` : portfolio.isError ? "Not known right now" : "Loading"}
       >
         {funds ? rupees(funds.used) : <span className="text-dim">–</span>}
       </Stat>
-      <Stat label="Open strategies" note="holding something now">
+      <Stat className={cell} label="Open strategies" note={figures.scope === "live" ? "Real money" : "Practice"}>
         {figures.holding}
       </Stat>
-      <Stat label="Approvals waiting" note={figures.approvals > 0 ? "Waiting for your yes or no" : "Nothing to approve"}>
+      <Stat className={cell} label="Approvals waiting" note={figures.approvals > 0 ? "Waiting for your yes or no" : "Nothing to approve"}>
         {figures.approvals}
         {figures.approvals > 0 ? (
           <Button size="xs" variant="outline" onClick={onReview}>
@@ -128,14 +131,14 @@ function Strip({
       </Stat>
       <Stat
         label="Needs action"
-        className="col-span-2 lg:col-span-1"
+        className={cn(cell, "col-span-2 lg:col-span-1 max-sm:flex max-sm:items-center max-sm:gap-2 max-sm:[&>dd]:flex max-sm:[&>dd]:items-center max-sm:[&>dd]:gap-2")}
         note={
           figures.needsAction > 0 ? (
             "Open the red rows"
           ) : (
             <span className="inline-flex items-center gap-1.5">
-              <span aria-hidden className="size-1.5 rounded-full bg-gain" />
-              Nothing needs you
+              <span aria-hidden className={cn("size-1.5 rounded-full", figures.approvals > 0 ? "bg-warn" : "bg-gain")} />
+              {figures.approvals > 0 ? "No issues besides approvals" : "Nothing needs you"}
             </span>
           )
         }
@@ -158,17 +161,26 @@ type RowHandlers = {
 
 function RowActions({ row, handlers }: Readonly<{ row: StrategyRowV2; handlers: RowHandlers }>) {
   const actions = rowActions(row);
+  const requestRef = row.pending_approval ? `request-${row.pending_approval.request_id}` : undefined;
+  const approvalLabel = row.mode === "live" ? "Approve with real money" : "Approve practice";
   const busy = handlers.busy === row.strategy_id;
   const href = `/strategies/${encodeURIComponent(row.strategy_id)}`;
   return (
     <div className="flex flex-wrap items-center gap-1.5 @4xl:flex-nowrap @4xl:justify-end">
       {actions.approve ? (
-        <Button size="sm" disabled={busy} onClick={() => handlers.onDecide(row, "approve")} aria-label={`Approve ${row.name}`}>
-          Approve
+        <Button
+          size="sm"
+          disabled={busy}
+          onClick={() => handlers.onDecide(row, "approve")}
+          aria-describedby={requestRef}
+          aria-label={`${approvalLabel}: ${row.name}`}
+          className={cn("h-auto min-h-8 whitespace-normal text-left", row.mode === "live" && "bg-live text-primary-foreground hover:bg-live/90")}
+        >
+          {approvalLabel}
         </Button>
       ) : null}
       {actions.reject ? (
-        <Button size="sm" variant="outline" disabled={busy} onClick={() => handlers.onDecide(row, "reject")} aria-label={`Reject ${row.name}`}>
+        <Button size="sm" variant="outline" disabled={busy} onClick={() => handlers.onDecide(row, "reject")} aria-describedby={requestRef} aria-label={`Reject ${row.name}`}>
           Reject
         </Button>
       ) : null}
@@ -238,10 +250,11 @@ function RowActions({ row, handlers }: Readonly<{ row: StrategyRowV2; handlers: 
 
 function ListRow({
   row,
+  refLength,
   selected,
   onSelect,
   handlers,
-}: Readonly<{ row: StrategyRowV2; selected: boolean; onSelect: (checked: boolean) => void; handlers: RowHandlers }>) {
+}: Readonly<{ row: StrategyRowV2; refLength: number; selected: boolean; onSelect: (checked: boolean) => void; handlers: RowHandlers }>) {
   const view = stateView(row);
   const done = row.tab === "done";
   // Only something held has an exit ahead of it.
@@ -250,7 +263,13 @@ function ListRow({
   const approval = row.pending_approval;
   return (
     <li
-      className={cn("border-b px-2 py-3 last:border-b-0 hover:bg-secondary/40", ROW_GRID, selected && "bg-secondary/40")}
+      className={cn(
+        "border-b border-l-2 border-l-transparent px-2 py-3 last:border-b-0 hover:bg-secondary/40",
+        ROW_GRID,
+        view.tone === "red" && "border-l-loss",
+        view.tone === "wait" && "border-l-warn",
+        selected && "bg-secondary/40",
+      )}
       data-testid={`strategy-${row.strategy_id}`}
     >
       <div className="col-start-1 row-start-1 pt-0.5 @4xl:col-auto @4xl:row-auto">
@@ -280,6 +299,7 @@ function ListRow({
       >
         <StateLabel tone={view.tone}>{view.label}</StateLabel>
         {outcome ? <span className="text-[13px] text-muted-foreground">{outcome}</span> : null}
+        {approval ? <ApprovalReference id={approval.request_id} length={refLength} /> : null}
         {approval?.max_loss_inr != null ? (
           <span className="text-xs text-muted-foreground">Max loss {rupees(approval.max_loss_inr)}</span>
         ) : null}
@@ -290,6 +310,7 @@ function ListRow({
           <span className="text-dim">–</span>
         ) : (
           <>
+            <div className="text-xs text-dim @4xl:hidden">Today</div>
             <div>
               <Pnl value={row.pnl.today} />
             </div>
@@ -300,8 +321,21 @@ function ListRow({
         )}
       </div>
 
-      <div className={cn("col-span-2 col-start-2 row-start-3 min-w-0 text-[13px] text-muted-foreground", AT_WIDE)}>
-        {exit || <span className="text-dim">–</span>}
+      <div
+        className={cn(
+          "col-span-2 col-start-2 row-start-3 min-w-0 text-[13px] break-words text-muted-foreground",
+          !exit && "hidden @4xl:block",
+          AT_WIDE,
+        )}
+      >
+        {exit ? (
+          <>
+            <span className="text-dim @4xl:hidden">Nearest exit · </span>
+            {exit}
+          </>
+        ) : (
+          <span className="text-dim">–</span>
+        )}
       </div>
 
       <div className={cn("col-span-2 col-start-2 row-start-4", AT_WIDE)}>
@@ -330,6 +364,7 @@ export function StrategiesListPage() {
   const shown = useMemo(() => filterRows(rows, mode, kind), [rows, mode, kind]);
   const counts = useMemo(() => tabCounts(shown), [shown]);
   const inTab = useMemo(() => sortRows(shown.filter((row) => row.tab === tab)), [shown, tab]);
+  const refLength = referenceLength(inTab.flatMap((row) => row.pending_approval ? [row.pending_approval.request_id] : []));
   const tabInfo = TABS.find((item) => item.value === tab) ?? TABS[0];
   const exitRow = rows.find((row) => row.strategy_id === exiting) ?? null;
   const editRow = rows.find((row) => row.strategy_id === editing) ?? null;
@@ -353,7 +388,7 @@ export function StrategiesListPage() {
     onDecide: (row, decision) =>
       void guard(row.strategy_id, async () => {
         await decide.mutateAsync({ row, decision });
-        toast.success(decision === "approve" ? `Approved. Sending orders for ${row.name}.` : "Rejected. Nothing was sent.");
+        toast.success(decision === "approve" ? `Approved ${row.name}. Check strategy activity for updates.` : "Rejected. Nothing was sent.");
       }),
     onPause: (row, enabled) =>
       void guard(row.strategy_id, async () => {
@@ -409,12 +444,11 @@ export function StrategiesListPage() {
   }
 
   return (
-    <div className="flex flex-col gap-5">
+    <div className="flex flex-col gap-3 sm:gap-5">
       <PageHeader
         title="Strategies"
-        description="What each one is doing, what it holds and what happens next."
         actions={
-          <Button asChild>
+          <Button asChild size="sm">
             <Link href="/strategies/new">
               <PlusIcon className="size-4" aria-hidden />
               New strategy
@@ -423,7 +457,9 @@ export function StrategiesListPage() {
         }
       />
 
-      <Strip rows={rows} mode={mode} loading={overview.isLoading} onReview={goToApproval} />
+      {overview.isLoading || overview.data ? (
+        <Strip rows={rows} mode={mode} loading={overview.isLoading} onReview={goToApproval} />
+      ) : null}
 
       <div>
         <div role="tablist" aria-label="Strategy state" className="flex gap-0.5 overflow-x-auto border-b [scrollbar-width:none]">
@@ -447,11 +483,11 @@ export function StrategiesListPage() {
           ))}
         </div>
 
-        <div className="my-3 flex flex-wrap items-center gap-3">
+        <div className="my-2 flex flex-wrap items-center gap-x-3 gap-y-1.5 sm:my-3">
           <Segment label="Money" value={mode} options={MODE_OPTIONS} onChange={setMode} />
           <Segment label="Kind" value={kind} options={KIND_OPTIONS} onChange={setKind} />
-          <span className="flex-1" />
-          <span className="text-xs text-dim">Results are before brokerage, taxes and other charges.</span>
+          <span className="hidden flex-1 sm:block" />
+          <span className="basis-full text-xs text-dim sm:basis-auto">Results are before brokerage, taxes and other charges.</span>
         </div>
 
         {selectedIds.length > 0 ? (
@@ -508,6 +544,7 @@ export function StrategiesListPage() {
                   {inTab.map((row) => (
                     <ListRow
                       key={row.strategy_id}
+                      refLength={refLength}
                       row={row}
                       selected={selected.has(row.strategy_id)}
                       onSelect={(checked) => toggle(row.strategy_id, checked)}
@@ -522,7 +559,6 @@ export function StrategiesListPage() {
             ) : null}
           </div>
         </Surface>
-        <p className="mt-3 text-xs text-dim">Practice strategies use pretend money. P&amp;L in the strip counts real-money strategies only.</p>
       </div>
 
       <ExitNowDialog row={exitRow} onOpenChange={(open) => !open && setExiting(null)} />

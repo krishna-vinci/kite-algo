@@ -41,7 +41,7 @@ function groupByStrategy(trades: JournalTrade[]): Group[] {
 
 function TradeLine({ trade, onOpen }: Readonly<{ trade: JournalTrade; onOpen: () => void }>) {
   const outcome = outcomeParts(trade);
-  const open = trade.status === "open" || trade.status === "unreconciled";
+  const unverified = trade.status === "unreconciled";
   return (
     <li>
       <button
@@ -57,8 +57,8 @@ function TradeLine({ trade, onOpen }: Readonly<{ trade: JournalTrade; onOpen: ()
               {outcome.reason} {signedOrDash(outcome.net)}
             </span>
           ) : (
-            <span className="inline-flex items-center gap-2">
-              <StateLabel tone={trade.status === "unreconciled" ? "wait" : "ok"}>{open && trade.status === "unreconciled" ? "Check" : "Open"}</StateLabel>
+            <span className="inline-flex items-center gap-2 max-sm:flex-col max-sm:items-end max-sm:gap-0.5">
+              <StateLabel tone={unverified ? "wait" : "ok"}>{unverified ? "Position unverified" : "Open"}</StateLabel>
               <Pnl value={runNet(trade)} />
             </span>
           )}
