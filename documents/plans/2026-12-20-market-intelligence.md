@@ -1,6 +1,6 @@
 # Market intelligence and trading journal implementation plan
 
-20 December 2026 · Proposed work under [autonomous master §4.15](2026-12-17-autonomous-master-plan.md#415-market-intelligence-and-journal--20-december-2026). Track delivery in master §5.30–31. I1–I7 have local implementations. [Scope and qualification limits](#i4i7-local-delivery-and-recovery) apply. The deployed pilot remains open.
+20 December 2026 · Delivery under [autonomous master §4.15](2026-12-17-autonomous-master-plan.md#415-market-intelligence-and-journal--20-december-2026). Track delivery in master §5.30–32. I1–I7 are [deployed with off-hours checks](../operations/2026-12-20-assistant-rollout.md). [Scope and qualification limits](#i4i7-local-delivery-and-recovery) apply. The live market-session pilot remains open.
 
 > **For implementers** Use the repo’s `executing-plans` skill one phase at a time. Start with the acceptance example, add a failing test, implement the smallest change, then record the result and remaining gaps. Confirm commit and deployment authority separately.
 

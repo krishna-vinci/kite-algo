@@ -1285,3 +1285,9 @@ Krishna corrected the application boundary. [Plan](2026-12-20-in-app-assistant.m
 [Local implementation, checks and open limits](2026-12-20-market-intelligence.md#i4i7-local-delivery-and-recovery) supersede the I4–I7 status in §5.30. The dedicated AI page, company, news and derivatives tools, read-only journal review and approved memory are implemented locally. No workflow or remote memory was activated.
 
 The NSE cash calendar checks at 05:45 IST. Index lists and derived weight inputs check at 08:40 IST. Both retry before 09:00. Changed baskets require verified replacement weights. Special hours and segment-specific cutoffs still need review. 218 Python and 49 frontend tests passed, along with isolated migration and browser checks. Live-source validation, resource measurement and a read-only pilot remain open. No deployment or trading permission change.
+
+### 5.32 In-app assistant deployed · 20 December 2026
+
+[Release record, test commands and outstanding checks](../operations/2026-12-20-assistant-rollout.md). I1–I7 shipped in `65fe6e6`, API journal fix `477cec6` and frontend dependency update `846004e`. Seven migrations applied through `20261220_learning`. One writer and unchanged grants verified. Local memory and research scheduling are enabled. No personal rule was activated. External memory remains off.
+
+Filled only missing bars across 486 verified trading sessions. Monday requires a current roster and fresh earnings. The first eligible new close brief follows the session. Weighted NIFTY attribution still needs a complete baseline including BSE. The calendar ends on 31 December. Verify options priming and session performance at the open. OpenCode Go reported a weekly limit with retry around 05:30 IST. A one-time local check is scheduled at 08:58 IST on 21 December. This release grants no live trading authority.

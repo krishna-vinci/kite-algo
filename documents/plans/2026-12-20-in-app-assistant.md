@@ -6,7 +6,7 @@
 
 **Recommended first release.** One conversation beside Market. Ask a factual question, inspect the evidence, refine the question and optionally follow the answer. Scheduled checks and memory ship separately after that conversation works. No trading tools, portfolio export, pattern discovery, persona picker or user-written agent code.
 
-**Implementation checkpoint.** The current build and outstanding acceptance work are in [§6](#6-local-implementation-and-release-evidence). Checkboxes distinguish verified steps from broader release gates. The original trader walkthrough below is a target. Some examples still need additional data or filters.
+**Deployment.** See the [20 December release and remaining checks](../operations/2026-12-20-assistant-rollout.md). [§6](#6-local-implementation-and-release-evidence) records the earlier local build. Checkboxes distinguish verified steps from broader release gates. The original trader walkthrough below is a target. Some examples still need additional data or filters.
 
 ## 1. Where chat lives
 
@@ -140,7 +140,7 @@ The standard stack keeps the assistant disabled. The optional [Compose overlay](
 | `KITE_OPENCODE_GO_KEY` | Next server only. Use an authorized service credential for the two fixed models. Never set a public browser variable. |
 | `KITE_ASSISTANT_NEWSY_FILE` | Source path for the existing authorized client config. The overlay mounts one file at `/run/secrets/newsy` in FastAPI. The reader derives API port 8765 from the linked client definition and uses GET only. |
 | `KITE_ASSISTANT_WATCHES` | Explicitly set to 1 after qualifying sampling. Off by default. The chat can operate independently. |
-| `KITE_ASSISTANT_MEMORY_ENABLED`, `KITE_ASSISTANT_MEMORY_URL`, `KITE_ASSISTANT_MEMORY_TOKEN` | Enable only for an approved Hindsight installation. Supply the trusted service root and any required credential to FastAPI alone. |
+| `KITE_ASSISTANT_MEMORY_ENABLED`, `KITE_ASSISTANT_MEMORY_URL`, `KITE_ASSISTANT_MEMORY_TOKEN` | Enable local memory independently. Remote use also needs an approved Hindsight installation, `KITE_ASSISTANT_MEMORY_REVIEWED=1`, the trusted service root and any required credential in FastAPI alone. |
 
 The overlay sets `KITE_ASSISTANT_ENABLED=1`. Removing this opt-in disables chat and checks on the next application start. Leave stored data intact. The migration refuses downgrade when data remains. Rollback should disable the feature and preserve the database.
 
