@@ -173,6 +173,16 @@ def test_exit_evidence_reads_trailing_stop_and_rule_levels():
     assert boundary_evidence["unit"] == "points"
 
 
+def test_exit_evidence_distinguishes_flat_confirmation_from_exit_reason():
+    run = {"metadata": {"protection_exit_evidence": "broker_and_ledger_flat"}}
+    fill = {"order_id": "exit-order"}
+    assert exit_evidence(None, run, fill)["reason"] == "unknown"
+    run["orders"] = [{"reason": "manual", "legs": [fill]}]
+    assert exit_evidence(None, run, fill)["reason"] == "owner"
+    run["metadata"]["protection_exit_evidence"] = {"reason": "stoploss"}
+    assert exit_evidence(None, run, fill)["reason"] == "stop"
+
+
 def test_exit_evidence_reads_backend_expiry_trigger():
     trigger = {
         "triggered_at": _dt(5),

@@ -227,8 +227,10 @@ def exit_evidence(trigger, run, last_fill):
     details = state.get("details") or {}
     rule = details.get("option_rule") or {}
     key = rule.get("key") or state.get("triggered_rule")
-    evidence = metadata.get("protection_exit_evidence") or {}
-    reason = _exit_reason(key or metadata.get("exit_reason") or evidence.get("reason"))
+    # Staged exits also store a flat-position confirmation string here.
+    evidence = metadata.get("protection_exit_evidence")
+    evidence_reason = evidence.get("reason") if isinstance(evidence, dict) else None
+    reason = _exit_reason(key or metadata.get("exit_reason") or evidence_reason)
     metric = rule.get("metric")
     level = rule.get("threshold")
     if rule and reason == "trailing":
