@@ -1193,3 +1193,11 @@ The disposable frontend baseline passed 109 tests across 15 files. The plan reco
 Completed the [five-step local frontend pass](2026-12-20-frontend-ux-audit.md#implementation-results--20-december-2026) with first-party Claude Sonnet 5.5 and Codex. Approvals identify the request, money mode and time of the margin check. Safety distinguishes entry checks from ongoing operations. Portfolio, alerts and journal clarify freshness, ownership and uncertain results.
 
 Chromium reproduced a phone tap on an option price adding a draft sell leg. The first tap now only reveals controls. Explicit side selection and keyboard entry were verified. Targeted Vitest passed 160/160, interactive Chromium passed 13/13 synthetic journeys, TypeScript passed and ESLint reported two existing warnings. The browser used mocked requests. No deployment, live-account action or change to §4.9 qualification.
+
+### 5.19 Frontend release · 20 December 2026
+
+Deployed `733103f870dffb51f9cab32ce16b32630bac7868` to `kite-frontend-next` at 08:33:03–08:33:18 IST. This includes §§5.16–5.18. Built the production Docker target from a Git archive of the committed frontend. Checked the login page and unauthenticated redirect in an isolated container. Replaced only the frontend on port 13000, preserving the existing network, configuration and session. The previous image `5003aa1` is tagged `kite-algo-frontend-next:rollback-20261220-083302`. The host rollback inventory is `rollback-20261220-083302-ui-733103f`.
+
+Both post-switch passes verified the running image and health, 11 pages, seven API GETs through the frontend and 36 JavaScript assets, all HTTP 200. The bundles contained six updated labels. The API and runner remain on `5003aa1`. Container IDs and start times for those services, the gateway, market runtime, Redis and PostgreSQL were unchanged. Release checks found no unsettled work, one writer and unchanged grants. No migrations, broker actions or live qualification changes.
+
+Follow up separately on the npm audit output. Production installation reported seven advisories (two moderate, four high, one critical). The full build installation reported 25 including development dependencies. Package manifests and lockfile are unchanged from `5003aa1`. Next.js also warned about the existing middleware convention. The release commit is unsigned after local GPG signing failed.

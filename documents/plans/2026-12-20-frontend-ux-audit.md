@@ -2,7 +2,7 @@
 
 **Goal** — A trader should know what a click affects, whether it uses real money and how recent the evidence is. On a phone, the first priority is checking exposure and intervening. On a desktop, preserve the dense workspace for building and reviewing trades.
 
-**Status** — [Implemented and verified locally](#implementation-results--20-december-2026). This pass builds on the local [master plan §5.16](2026-12-17-autonomous-master-plan.md#516-strategy-screens--19-december-2026) work on top of `217885a`. The last recorded deployment is §5.15.
+**Status** — [Implemented and verified locally](#implementation-results--20-december-2026), then [deployed as `733103f` in §5.19](2026-12-17-autonomous-master-plan.md#519-frontend-release--20-december-2026). The release includes the [§5.16 strategy screens](2026-12-17-autonomous-master-plan.md#516-strategy-screens--19-december-2026).
 
 **Assignment** — Claude Sonnet 5.5 owns the React and TypeScript work in `frontend-next/`. Codex verifies data contracts, reviews each diff and checks the resulting journeys. Follow the repo executing-plans skill during implementation. Use existing components, typography, spacing, TanStack Query hooks and Vitest fixtures. Keep [product rules](../PRODUCT.md) and [platform map §9](../kite-algo-platform-reference.md#9-frontend-map-frontend-nextappapp) in view.
 
