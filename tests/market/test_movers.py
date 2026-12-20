@@ -151,3 +151,18 @@ def test_period_validation_and_default_unchanged(deps, fake_kite) -> None:
     one_day = asyncio.run(get_movers(deps, "NIFTY 50"))
     assert one_day.data["period"] == "1D" and one_day.data["period_start"] is None
     assert one_day.data["stocks"][0]["points"] == pytest.approx(200.0 * 20900 / 20000)
+
+
+def test_opening_weights_do_not_drift_with_the_move_or_missing_quotes():
+    rows = [dict(tradingsymbol=s, baseline_ff_factor=1) for s in ("A", "B")]
+    quotes = {"A": {"ltp": 120, "prev_close": 100}, "B": {"ltp": 100, "prev_close": 100}}
+    data = compute_movers(rows, quotes, 1000, 1100, strict_prev=True)
+    assert data["stocks"][0]["weight_pct"] == 50
+    assert data["stocks"][0]["points"] == pytest.approx(100)
+    rows[0]["needs_weight_review"] = True
+    assert all(s["points"] is None for s in compute_movers(rows, quotes, 1000, 1100)["stocks"])
+    rows[0]["needs_weight_review"] = False
+    del quotes["B"]
+    data = compute_movers(rows, quotes, 1000, 1100)
+    assert data["breadth"]["advancers"] == 1
+    assert all(s["weight_pct"] is None and s["points"] is None for s in data["stocks"])

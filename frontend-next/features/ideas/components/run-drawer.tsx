@@ -24,7 +24,7 @@ import type { JournalEnvironment, JournalTrade } from "@/lib/journal/v3";
 /** Which run to show. `tradeId` is a journal trade; without it the open run of `strategyId` (a setup) is shown. */
 export type RunRef = { environment: JournalEnvironment; date?: string; tradeId?: string; strategyId?: string };
 
-const RunDrawerContext = createContext<{ openRun: (ref: RunRef) => void }>({ openRun: () => undefined });
+const RunDrawerContext = createContext<{ openRun: (ref: RunRef) => void; active: boolean }>({ openRun: () => undefined, active: false });
 
 export const useRunDrawer = () => useContext(RunDrawerContext);
 
@@ -217,7 +217,7 @@ function Drawer({ run, onClose }: Readonly<{ run: RunRef; onClose: () => void }>
 /** The one Run drawer, opened from the setup page, the journal and the dock. */
 export function RunDrawerProvider({ children }: Readonly<{ children: ReactNode }>) {
   const [run, setRun] = useState<RunRef | null>(null);
-  const value = useMemo(() => ({ openRun: setRun }), []);
+  const value = useMemo(() => ({ openRun: setRun, active: run !== null }), [run]);
   return (
     <RunDrawerContext.Provider value={value}>
       {children}

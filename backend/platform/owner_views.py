@@ -238,6 +238,24 @@ class PortfolioCache:
         self._value: Optional[Dict[str, Any]] = None
         self._tried_at = float("-inf")
 
+    def peek_holdings(self, account_id: str) -> Optional[Dict[str, Any]]:
+        """Read only cached equity holdings without initiating or waiting on a Kite read."""
+        if not account_id or not self._lock.acquire(blocking=False):
+            return None
+        try:
+            if self._account != account_id or self._value is None:
+                return None
+            return {
+                "as_of": self._value["as_of"],
+                "stale": self._value["stale"],
+                "holdings": [
+                    {key: row[key] for key in ("exchange", "symbol", "quantity")}
+                    for row in self._value["holdings"]
+                ],
+            }
+        finally:
+            self._lock.release()
+
     def read(self, account_id: str, build: Callable[[], Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         with self._lock:
             if self._account != account_id:

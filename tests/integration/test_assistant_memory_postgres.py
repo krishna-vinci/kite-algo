@@ -1,0 +1,139 @@
+import asyncio
+import pytest
+import httpx
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from backend.app.auth import AppUser, require_app_user
+from backend.assistant import (
+    memory_learning as learning,
+    memory_routes,
+    preferences,
+    router,
+)
+from tests.integration.test_assistant_postgres import sessions  # noqa: F401
+
+
+@pytest.fixture
+def client(sessions, monkeypatch):  # noqa: F811
+    app = FastAPI()
+    app.include_router(memory_routes.build_router(router.memory_owner, router.factory))
+    app.dependency_overrides[router.factory] = lambda: sessions
+    app.dependency_overrides[require_app_user] = lambda: AppUser("one")
+    monkeypatch.setenv("KITE_ASSISTANT_ENABLED", "1")
+    monkeypatch.setenv("KITE_ASSISTANT_MEMORY_ENABLED", "1")
+    monkeypatch.setenv("KITE_ASSISTANT_MEMORY_URL", "https://example.test")
+    monkeypatch.delenv("KITE_ASSISTANT_MEMORY_REVIEWED", raising=False)
+    return TestClient(app, headers={"X-Kite-Assistant": "1"})
+
+
+def test_reflection_and_corrections(client, monkeypatch):
+    def deny(*a, **kw):
+        raise AssertionError("Local only")
+
+    monkeypatch.setattr(preferences, "memory", deny)
+    lesson = dict(kind="lesson", text="Watch breadth before entry")
+    assert client.post("/memory", json=lesson).status_code == 422
+    for i in range(2):
+        result = client.post(
+            "/memory", json=dict(lesson, approved=True, source_id=f"trade-{i}")
+        ).json()
+    assert result["warning"] and not result["remote_enabled"]
+    item = result["items"][0]
+    state = client.post("/memory/reflect", json={}).json()
+    proposal = next(x for x in state["items"] if x["status"] == "suggested")
+    assert item["id"] in proposal["citations"]
+    client.post("/memory/" + proposal["id"] + "/approve", json={}).raise_for_status()
+    state = client.post(
+        "/memory/" + item["id"] + "/edit",
+        json={"approved": True, "text": "Watch events instead"},
+    ).json()
+    assert len(state["items"]) == 2
+    assert not any(x["id"] in (item["id"], proposal["id"]) for x in state["items"])
+    client.app.dependency_overrides[require_app_user] = lambda: AppUser("two")
+    assert not client.get("/memory").json()["items"]
+    assert (
+        client.post(
+            "/memory/" + state["items"][0]["id"] + "/forget", json={}
+        ).status_code
+        == 404
+    )
+
+
+def test_provider_failure_and_revocation(client, monkeypatch, sessions):  # noqa: F811
+    monkeypatch.setenv("KITE_ASSISTANT_MEMORY_REVIEWED", "1")
+    calls = []
+    fail = True
+
+    async def remote(owner, path, payload=None, **kwargs):
+        calls.append((owner, path, payload, kwargs))
+        if payload is None and fail:
+            raise httpx.ConnectError("offline")
+        return {"success": True}
+
+    monkeypatch.setattr(preferences, "memory", remote)
+    lesson = dict(
+        kind="lesson",
+        text="OI changed when account private-id held 326 contracts",
+        scope="NIFTY",
+        source_id="secret-trade",
+        approved=True,
+    )
+    item = client.post("/memory", json=lesson).json()["items"][0]
+    assert (
+        item["synced"]
+        and "private-id" not in str(calls)
+        and "secret-trade" not in str(calls)
+    )
+    result = client.post("/memory/" + item["id"] + "/forget", json={}).json()
+    assert result["pending_cleanup"] == 1 and not result["items"]
+    assert not asyncio.run(learning.recall(sessions, "app:one", "NIFTY"))
+    fail = False
+    asyncio.run(learning.maintain(sessions))
+    assert client.get("/memory").json()["pending_cleanup"] == 0
+
+
+def test_forgotten_proposal_and_local_consent_survive_restart(
+    client,
+    monkeypatch,
+    sessions,  # noqa: F811
+):  # noqa: F811
+    async def deny(*args, **kwargs):
+        raise AssertionError("Local approvals must stay local")
+
+    monkeypatch.setattr(preferences, "memory", deny)
+    asyncio.run(preferences.remember(sessions, "app:one", "TCS"))
+    for source in ("one", "two"):
+        client.post(
+            "/memory",
+            json=dict(
+                kind="lesson", text="Watch events", source_id=source, approved=True
+            ),
+        ).raise_for_status()
+    state = client.post("/memory/reflect", json={}).json()
+    proposal = next(x for x in state["items"] if x["status"] == "suggested")
+    client.post("/memory/" + proposal["id"] + "/approve", json={}).raise_for_status()
+    client.post("/memory/" + proposal["id"] + "/forget", json={}).raise_for_status()
+    monkeypatch.setenv("KITE_ASSISTANT_MEMORY_REVIEWED", "1")
+    asyncio.run(learning.maintain(sessions))
+    assert asyncio.run(preferences.preference(sessions, "app:one", "TCS"))[0]
+    assert len(client.post("/memory/reflect", json={}).json()["items"]) == 2
+
+
+def test_legacy_outage_never_restores_preference(sessions, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("KITE_ASSISTANT_MEMORY_ENABLED", "1")
+    monkeypatch.setenv("KITE_ASSISTANT_MEMORY_URL", "https://example.test")
+    monkeypatch.setenv("KITE_ASSISTANT_MEMORY_REVIEWED", "1")
+
+    async def remote(owner, path, payload=None):
+        if payload is None:
+            raise httpx.ConnectError("offline")
+        return {"success": True}
+
+    monkeypatch.setattr(preferences, "memory", remote)
+    asyncio.run(preferences.remember(sessions, "app:user", "TCS"))
+    asyncio.run(preferences.forget(sessions, "app:user", "TCS"))
+    assert asyncio.run(preferences.preference(sessions, "app:user", "TCS")) == (
+        False,
+        None,
+    )
+    assert learning.listing(sessions, "app:user")["pending_cleanup"] == 1

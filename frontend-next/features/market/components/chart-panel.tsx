@@ -28,6 +28,7 @@ import { DEFAULT_WINDOWS, dailySigma, levelsFor } from "@/features/market/lib/si
 import { sessionState } from "@/features/market/lib/market-hours";
 import type { ChartRange, IndexKey } from "@/features/market/types";
 import { Skeleton } from "@/components/ui/skeleton";
+import { AskButton } from "@/features/assistant/components/ask-button";
 
 type ChartPanelProps = Readonly<{
   index: IndexKey;
@@ -193,6 +194,7 @@ export function ChartPanel({
       quietBelowS={15}
       actions={
         <>
+          <AskButton scope={focusSymbol ?? index} />
           {focusSymbol ? (
             <button
               type="button"

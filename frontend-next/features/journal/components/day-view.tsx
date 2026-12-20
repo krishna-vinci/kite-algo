@@ -1,9 +1,11 @@
 "use client";
 
 import Link from "next/link";
+import type { ReactNode } from "react";
 
 import { Empty, LoadError, LoadingRows, Surface } from "@/components/shared/page";
 import { Stat, StatGrid } from "@/components/shared/stat-grid";
+import { useAssistant } from "@/features/assistant/components/assistant-provider";
 import { useRunDrawer } from "@/features/ideas/components/run-drawer";
 import { outcomeParts, runNet } from "@/features/ideas/lib/run";
 import { useJournalDay } from "@/features/journal/hooks/use-journal-v3";
@@ -39,15 +41,15 @@ function groupByStrategy(trades: JournalTrade[]): Group[] {
   return [...groups.values()];
 }
 
-function TradeLine({ trade, onOpen }: Readonly<{ trade: JournalTrade; onOpen: () => void }>) {
+function TradeLine({ trade, onOpen, ask }: Readonly<{ trade: JournalTrade; onOpen: () => void; ask?: ReactNode }>) {
   const outcome = outcomeParts(trade);
   const unverified = trade.status === "unreconciled";
   return (
-    <li>
+    <li className="flex items-center border-b">
       <button
         type="button"
         onClick={onOpen}
-        className="grid w-full grid-cols-[56px_minmax(0,1fr)_auto] items-center gap-x-4 border-b px-3 py-2.5 text-left text-[13px] hover:bg-secondary/40 sm:grid-cols-[70px_minmax(0,1.6fr)_minmax(0,1fr)]"
+        className="grid min-w-0 flex-1 grid-cols-[56px_minmax(0,1fr)_auto] items-center gap-x-4 px-3 py-2.5 text-left text-[13px] hover:bg-secondary/40 sm:grid-cols-[70px_minmax(0,1.6fr)_minmax(0,1fr)]"
       >
         <span className="text-dim tabular-nums">{clock(trade.opened_at)}</span>
         <span className="break-words">{trade.setup_label ?? trade.strategy_name}</span>
@@ -64,6 +66,7 @@ function TradeLine({ trade, onOpen }: Readonly<{ trade: JournalTrade; onOpen: ()
           )}
         </span>
       </button>
+      {ask}
     </li>
   );
 }
@@ -81,6 +84,15 @@ export function DayView({ environment, date }: Readonly<{ environment: JournalEn
   const isToday = date === istDate(new Date());
   const query = useJournalDay(environment, date, isToday);
   const { openRun } = useRunDrawer();
+  // Ask Journal is local-only and appears only where the assistant is enabled.
+  const enabled = Boolean(useAssistant()?.status);
+  const askLink = (extra: Record<string, string>, text: string, label: string, className: string) =>
+    enabled ? (
+      <Link href={`/assistant?${new URLSearchParams({ tab: "tools", mode: environment, date, ...extra })}`} aria-label={label} className={className}>
+        {text}
+      </Link>
+    ) : null;
+  const askClass = "shrink-0 px-3 py-2.5 text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground";
 
   if (query.isLoading) {
     return (
@@ -132,6 +144,7 @@ export function DayView({ environment, date }: Readonly<{ environment: JournalEn
         <h2 className="text-[15px] font-semibold">
           Daily review <span className="text-sm font-normal text-dim">written by the app</span>
         </h2>
+        {askLink({}, "Ask Journal about this day", "Ask Journal about this day", "mt-1 inline-block text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground")}
         {preview ? <p className="mt-0.5 text-xs text-dim">A preview. The final review is written after the market closes.</p> : null}
         {review?.text ? (
           <ul className="mt-2 list-disc pl-5 text-[13px] text-muted-foreground">
@@ -165,11 +178,17 @@ export function DayView({ environment, date }: Readonly<{ environment: JournalEn
               </Link>
             </h2>
             <span className="flex-1" />
+            {askLink({ strategy: group.key }, "Ask Journal", `Ask Journal about ${group.name}`, "text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground")}
             <Pnl value={group.net} />
           </div>
           <ul className="border-t">
             {group.trades.map((trade) => (
-              <TradeLine key={trade.id} trade={trade} onOpen={() => openRun({ environment, date, tradeId: trade.id })} />
+              <TradeLine
+                key={trade.id}
+                trade={trade}
+                onOpen={() => openRun({ environment, date, tradeId: trade.id })}
+                ask={askLink({ trade_id: trade.id }, "Ask", `Ask Journal about ${trade.setup_label ?? trade.strategy_name}`, askClass)}
+              />
             ))}
           </ul>
         </section>

@@ -104,13 +104,13 @@ plans.
 | Time | Job |
 | --- | --- |
 | 02:00 | fundamentals |
-| 05:45 | exchange calendar |
-| 06:30 | index refresh check (runs monthly) |
+| 05:45 | NSE calendar, up to two hourly retries before 09:00 |
 | 08:00 | token refresh, retried every 30 s |
 | 08:20 | instruments |
+| 08:40 | daily index members and weights, retries every five minutes before 09:00 |
 | 16:00 | daily candle finalisation |
 
-Sources: `backend/app/schedulers.py:50-320`, `backend/broker_api/broker_api.py:1045-1055`,
+Sources: `backend/app/schedulers.py:50-417`, `backend/broker_api/broker_api.py:1045-1055`,
 `backend/broker_api/market/daily_candle_finalization.py:346`.
 
 **Runtime efficiency (finance-app):** Rare-path heavy libraries stay lazy (`mibian` and the fundamentals/pandas
@@ -119,6 +119,8 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 `MALLOC_ARENA_MAX=2`, and startup performs `gc.collect()` followed by `gc.freeze()` before serving.
 
 ## 2. Market data
+
+- **Local Pi brief: PARTIAL.** [Usage](../ai/market-brief/README.md). The optional project Pi extension and run-once CLI in `ai/market-brief/` share a display of NIFTY 50 breadth, India events and locally matched Newsy headlines. `sources.mjs` uses worker market-data GETs and the direct Newsy articles API. `cli.mjs` can record a local comparison state. `index.mjs` exposes the brief and explicit Hindsight feedback/review commands. This is separate from the app dashboard and execution loops. No schedule or push delivery is installed.
 
 - **market-runtime (Go): EXISTS.** Uses `gokiteconnect/v4` (`market-runtime/go.mod:8`).
   - Writes `SET market:tick:{token}` (TTL 900 s) and `PUBLISH market:ticks`, `market:order_updates` and
@@ -1201,7 +1203,15 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 
 ## 9. Frontend map (`frontend-next/app/(app)`)
 
-**Menu:** Market, Strategies, Portfolio, Alerts, Options, Journal, Safety, Settings. Phones show the first four in a
+**AI and chart Ask · LOCAL (20 Dec 2026).** The [optional overlay](../compose.assistant.yml) starts disabled. The rail and phone More link to `frontend-next/app/(app)/assistant/page.tsx`. Chart Ask shares its conversation. `backend/assistant/threads.py:166` serves stored evidence, visits and owner-only threads. General chat uses the Pi SDK, DeepSeek intent selection and optional Jev headline labels. `backend/assistant/research.py:61` exposes typed local checks. Company research and eligible cached portfolio matches use a public Newsy sample. `derivatives.py:278` compares fixed contracts. `journal_review.py:519` reads Journal v3 separately for paper and live. Use Ask Journal for private questions. No order actions. [Scope, configuration and tests](plans/2026-12-20-market-intelligence.md#i4i7-local-delivery-and-recovery).
+
+**Approved memory.** `backend/assistant/memory_learning.py:92,227,393` ranks approved items, drafts weekly suggestions and retries cleanup. PostgreSQL keeps the text. The additional `KITE_ASSISTANT_MEMORY_REVIEWED` gate must be enabled before optional Hindsight sync. Trader and Journal use separate owner-hashed banks. New lessons share topic labels and opaque IDs. The existing results preference shares the selected symbol when enabled.
+
+**NIFTY research · LOCAL (I1–I3, 20 Dec 2026).** [Usage, defaults and limits](plans/2026-12-20-market-intelligence.md#local-implementation-and-verification). `backend/assistant/market_history.py:38–131,219–291` observes membership, derives dated weights and reads consolidated earnings. `candles.py:22–72,135–189,226–286` checks local history and supports operator-only gap filling. `nifty_report.py:57–199,217–279` computes the checklist and attribution. `briefs.py:19–116,139–244` separates close evidence, intraday estimates and sampled news. `observations.py:21–110,159–211` samples only available chains and pinned ticks. The journal context view is a time link to market evidence. It does not attribute any position.
+
+**Scheduled research.** `backend/assistant/recipes.py:20–181,234–312` bounds reports, rankings and divergence alerts. `workflow_routes.py:33–101` uses the existing signed-in watch owner and same-origin check. `workflows.py:28–147,233–418` stores previews, claims due work and fences each result by version and lease. `backend/app/bootstrap.py:1026–1049` runs observation and schedule loops only with both assistant and watches enabled. The chart panel and Alerts share `frontend-next/features/assistant/components/{report,workflows}.tsx`. Current limitations include dated coverage, corporate actions, feed access and deployment verification.
+
+**Menu:** Market, Strategies, Portfolio, Alerts, optional AI, Options, Journal, Safety, Settings. Phones show the first four in a
 bottom bar and the rest under More (`lib/navigation.ts`, `components/left-rail.tsx`). Orange means real money and
 nothing else. The phone header links entry status to Safety independently of real-money permission (`components/top-bar.tsx`). Product rules are in `documents/PRODUCT.md`.
 
@@ -1287,6 +1297,8 @@ nothing else. The phone header links entry status to Safety independently of rea
 | Order bundle | `intent_bundle` | EXISTS | MISSING | — | — |
 
 ## 12. Known gaps, ranked by production risk
+
+**Optional assistant · PARTIAL.** The synthetic app path passed locally. Real stock-news coverage, live session sampling, resource overhead and Hindsight bank configuration are unqualified. Weekly suggestions require explicit approval. Follows deliver in-app only. The assistant stays disabled by default and outside execution.
 
 **Option ownership · PARTIAL (18 Dec 2026).** Governed live increases now refuse shared
 contracts in either direction. Existing ambiguous ownership requires reconciliation. Protection
@@ -1517,11 +1529,11 @@ and the [Python walkthroughs](../sdk/python/README.md). These changes require ro
 - Volatility: `sigma_N = std(last 252 daily log returns, ddof=1) * sqrt(N)` plus a `recent` variant using the last
   N returns; levels `price * exp(+-k*sigma)`. It replaces the old std-of-rolling-vol method. `mode=iv` uses the
   nearest-expiry ATM IV from the option chain, falling back to India VIX for NIFTY 50.
-- Movers use live free-float weights from `kite_ticker_tickers` (`ensure_fresh_live_metrics`) and Kite quotes:
+- Movers derive daily weight estimates from dated free-float factors and prior closes. Longer period views use current weights. See `backend/market/movers.py:29–115` and `backend/broker_api/instruments/index_ingestion.py:445,707` for full basket validation and point contribution.
   `points = index_prev_close * weight/100 * change_pct/100`, plus sector totals, breadth and residual points.
 - Kite quote budget: all market-package `kite.quote` calls share one process-wide batcher (`QuoteBatcher` in
   `sources/kite_source.py`): at most one call per 3 s, concurrent callers merged (max 500 keys). Indices and
-  movers TTL 5 s while NSE is open (exchange calendar, weekday hours as fallback), 10 min otherwise.
+  movers TTL 5 s while NSE is open and 10 min otherwise. `backend/market/market_hours.py:19–48` uses verified IST hours, including special sessions, and treats missing coverage as closed. `backend/broker_api/market/nse_calendar_source.py:278` allows scheduled current-year repair while the following year is unpublished. Holiday data alone cannot supply special hours.
 - Daily history is cached 1 h per (symbol, lookback) and the last bar is patched with the live LTP; volatility and
   returns cache only the derived result for 60 s.
 - `oi_buildup[].oi_change` = OI minus the first OI seen that IST day (Redis baseline per underlying/expiry/strike/type;

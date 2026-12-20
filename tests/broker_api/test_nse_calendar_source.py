@@ -5,7 +5,7 @@ import json
 import sys
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -138,6 +138,10 @@ def _official_payload_bytes(payload):
 _2026_HOLIDAYS = (_holiday("26-Jan-2026"), _holiday("15-Aug-26"), _holiday("02 October, 2026"), _holiday("2026-12-25"))
 
 
+# Synthetic full-year fixtures for source sanity checks.
+_FULL_YEAR = (*_2026_HOLIDAYS, *(_holiday(f"2026-{m:02d}-02") for m in (2, 3, 4, 6, 7, 9, 11, 12)))
+
+
 # ---------------------------------------------------------------------------
 # Official holiday parsing and canonical year generation
 # ---------------------------------------------------------------------------
@@ -266,7 +270,7 @@ def test_merge_preserves_outside_years_and_verified_special_sessions():
 
 
 def test_synchronize_imports_one_new_version_when_source_changed():
-    raw = _official_payload_bytes(_payload(*_2026_HOLIDAYS))
+    raw = _official_payload_bytes(_payload(*_FULL_YEAR))
     conn = _conn(
         observed_sha="a" * 64,
         active_rows=[
@@ -294,9 +298,13 @@ def test_synchronize_imports_one_new_version_when_source_changed():
     assert conn.commits >= 1
 
 
-def test_synchronize_skips_import_when_official_source_is_unchanged():
-    raw = _official_payload_bytes(_payload(*_2026_HOLIDAYS))
-    conn = _conn(observed_sha=hashlib.sha256(raw).hexdigest())
+def test_synchronize_skips_import_when_canonical_rows_are_unchanged():
+    raw = _official_payload_bytes(_payload(*_FULL_YEAR))
+    active = build_canonical_year_rows(parse_cm_holidays(_payload(*_FULL_YEAR), 2026), 2026)
+    conn = _conn(observed_sha="a" * 64, active_rows=[
+        _active_row(row["session_date"], row["session_type"], row["opens_at"], row["closes_at"])
+        for row in active
+    ])
     import_mock = Mock()
     with patch_object(nse_module, "import_calendar_csv", import_mock):
         result = synchronize_official_calendar(conn, [2026], client=_FakeClient(raw=raw), now=datetime(2026, 8, 1, tzinfo=timezone.utc))
@@ -341,6 +349,63 @@ def test_synchronize_partial_release_preserves_active_calendar_and_records_healt
     assert "last_failure_at" in state_calls[0][0]
     assert "COALESCE(EXCLUDED.active_calendar_version" in state_calls[0][0]
     assert conn.rollbacks == 0
+
+
+@pytest.mark.parametrize("future", [(), (_holiday("2027-01-26"),)])
+def test_scheduled_refresh_repairs_current_coverage_even_if_source_hash_already_seen(future):
+    raw = _official_payload_bytes(_payload(*_FULL_YEAR, *future))
+    conn = _conn(observed_sha=hashlib.sha256(raw).hexdigest(), active_rows=[
+        _active_row(date(2026, 8, 15), "SPECIAL", "17:15", "18:15"),
+        _active_row(date(2025, 12, 25), "HOLIDAY"),
+    ])
+    imported = Mock(return_value={"calendar_version": 3})
+    with patch_object(nse_module, "import_calendar_csv", imported):
+        result = synchronize_official_calendar(
+            conn, [2026, 2027], client=_FakeClient(raw), scheduled=True,
+            now=datetime(2026, 12, 10, tzinfo=timezone.utc),
+        )
+    assert result["status"] == "success"
+    assert result["awaiting_release_years"] == [2027]
+    sessions = parse_canonical_csv(imported.call_args.args[1], schema_version="nse_cm_sessions_v1")
+    assert len(sessions) == 366 and sessions[-1]["session_date"] == date(2026, 12, 31)
+    assert sessions[0]["session_date"] == date(2025, 12, 25)
+    assert next(s for s in sessions if s["session_date"] == date(2026, 8, 15))["session_type"] == "SPECIAL"
+
+
+def test_scheduled_refresh_accepts_an_independently_published_next_year():
+    future = tuple(_holiday(f"2027-{month:02d}-01") for month in range(1, 13))
+    future += (_holiday("2027-02-02"), _holiday("2027-03-02"))
+    raw = _official_payload_bytes(_payload(*_FULL_YEAR, *future))
+    imported = Mock(return_value={"calendar_version": 3})
+    with patch_object(nse_module, "import_calendar_csv", imported):
+        result = synchronize_official_calendar(
+            _conn(), [2026, 2027], client=_FakeClient(raw), scheduled=True,
+            now=datetime(2026, 12, 10, tzinfo=timezone.utc),
+        )
+    assert result["refreshed_years"] == [2026, 2027]
+    assert result["awaiting_release_years"] == []
+    assert result["session_count"] == 730
+
+
+@pytest.mark.parametrize("payload, error", [
+    (_payload(_holiday("2025-12-25")), "missing current year"),
+    (_payload(_holiday("2026-01-26")), "incomplete"),
+    (_payload(*_FULL_YEAR), "would reopen"),
+])
+def test_scheduled_refresh_refuses_missing_truncated_or_removed_holidays(payload, error):
+    conn = _conn(active_rows=[_active_row(date(2026, 1, 5), "HOLIDAY")])
+    imported = Mock()
+    # Jan 1 in India, still Dec 31 in UTC.
+    now = datetime(2025, 12, 31, 23, tzinfo=timezone.utc)
+    retry_at = now + timedelta(hours=1)
+    with patch_object(nse_module, "import_calendar_csv", imported):
+        result = synchronize_official_calendar(
+            conn, [2026, 2027], client=_FakeClient(_official_payload_bytes(payload)),
+            scheduled=True, now=now, retry_at=retry_at,
+        )
+    assert result["status"] == "failure" and error in result["error"]
+    imported.assert_not_called()
+    assert conn.log[-1][1][-1] == retry_at
 
 
 def test_synchronize_failed_refresh_records_failure_and_retains_active_version():
@@ -425,7 +490,8 @@ def _run_scheduler_once(*, now_sequence, refresh_result=None, refresh_error=None
         )
         await asyncio.wait_for(task, timeout=2)
 
-    asyncio.run(main())
+    with patch_object(schedulers, "_alert_calendar_ending", AsyncMock()):
+        asyncio.run(main())
     return sleeps, refresh_calls
 
 
@@ -441,18 +507,18 @@ def test_scheduler_runs_once_daily_at_0545_ist_with_current_and_next_year():
     assert refresh_calls == [[2026, 2027]]
 
 
-def test_scheduler_after_0545_sleeps_to_next_day_without_rapid_retry():
+def test_scheduler_after_0545_catches_up_before_open():
     ist = timezone(timedelta(hours=5, minutes=30))
     start = datetime(2026, 9, 5, 6, 0, tzinfo=ist)
     sleeps, refresh_calls = _run_scheduler_once(
         now_sequence=[start, datetime(2026, 9, 6, 5, 45, tzinfo=ist), datetime(2026, 9, 6, 5, 45, tzinfo=ist)],
         refresh_result={"status": "failure", "error": "boom"},
     )
-    assert sleeps[0] == 24 * 3600 - 900  # 06:00 -> next day 05:45
+    assert sleeps[0] == 1  # missed the usual slot, catch up before the open
     assert len(refresh_calls) == 1  # exactly one refresh per daily window, no rapid retry
 
 
-def test_scheduler_failure_is_not_retried_until_next_daily_window():
+def test_scheduler_failure_uses_hourly_retry_before_open():
     ist = timezone(timedelta(hours=5, minutes=30))
     start = datetime(2026, 9, 5, 5, 40, tzinfo=ist)
     sleeps, refresh_calls = _run_scheduler_once(
@@ -460,7 +526,7 @@ def test_scheduler_failure_is_not_retried_until_next_daily_window():
         refresh_error=RuntimeError("official source unreachable"),
     )
     assert len(refresh_calls) == 1
-    assert sleeps[1] > 20 * 3600  # waits until the next daily execution
+    assert sleeps[1] == 3600
 
 
 def test_scheduler_cancellation_stops_cleanly():

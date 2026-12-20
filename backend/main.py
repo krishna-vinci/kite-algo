@@ -11,6 +11,7 @@ from backend.api.config.openapi import OPENAPI_TAGS
 from backend.app.bootstrap import combined_lifespan
 from backend.app.database import SessionLocal
 from backend.app.middleware import setup_middleware
+from backend.assistant.router import router as assistant_router
 
 from backend.api.routers import ALL_ROUTERS
 from backend.market.router import router as market_router, worker_router as market_worker_router
@@ -73,6 +74,7 @@ for router, prefix in ALL_ROUTERS:
 
 app.include_router(options_market_router)
 app.include_router(market_router)
+app.include_router(assistant_router)
 app.include_router(market_worker_router)
 
 logger = logging.getLogger(__name__)

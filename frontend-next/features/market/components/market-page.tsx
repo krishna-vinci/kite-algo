@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 
+import { useAssistant } from "@/features/assistant/components/assistant-provider";
 import { EventsPanel } from "@/features/market/components/events-panel";
 import { MarketCharts } from "@/features/market/components/market-charts";
 import { GlobalPanel } from "@/features/market/components/global-panel";
@@ -23,7 +24,7 @@ type BottomTab = "sigma" | "options" | "global" | "events";
 /** The Market page: chart and movers on top, sigma, options, global and events below. */
 export function MarketPage() {
   const { view, update } = useMarketView();
-  const layout = useLayoutMode();
+  const layout = useLayoutMode(useAssistant()?.open);
   const readiness = useSafetyReadiness();
   const holiday = marketClosed(readiness.data);
   const [focus, setFocus] = useState<string | null>(null);

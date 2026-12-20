@@ -3,13 +3,18 @@ import hashlib
 import io
 import json
 import logging
+import math
+import re
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
 import psycopg2.extras
 import requests
 
+from backend.assistant.market_history import capture_members
+from backend.market.index_membership import EXPECTED_MEMBERS, REVIEWED_SOURCES, ROSTER_MAX_AGE_DAYS
 from backend.app.database import SessionLocal, get_db_connection
 from backend.broker_api.session.kite_session import build_kite_client, get_system_access_token
 
@@ -147,12 +152,12 @@ def normalize_source_list(value: str) -> str:
 
 
 def parse_constituent_csv(text: str) -> List[Dict[str, str]]:
-    reader = csv.DictReader(io.StringIO(text.strip()))
+    reader = csv.DictReader(io.StringIO(text.lstrip("\ufeff").strip()), strict=True)
     rows: List[Dict[str, str]] = []
     for row in reader:
-        symbol = str(row.get("Symbol") or "").strip()
-        if not symbol:
-            continue
+        symbol = str(row.get("Symbol") or "").strip().upper()
+        if not symbol or None in row:
+            raise ValueError("Malformed index constituent row")
         rows.append(
             {
                 "symbol": symbol,
@@ -177,6 +182,37 @@ def is_tradable_constituent(item: Mapping[str, Any]) -> bool:
     )
 
 
+
+
+def _validate_constituents(source_list, items):
+    expected = EXPECTED_MEMBERS[source_list]
+    symbols = {item["symbol"] for item in items}
+    isins = {item["isin_code"] for item in items}
+    if (len(items) != expected or len(symbols) != expected or len(isins) != expected
+            or not all(re.fullmatch(r"[A-Z]{2}[A-Z0-9]{9}[0-9]", isin) for isin in isins)
+            or not all(item["series"] and item["company_name"] for item in items)):
+        raise ValueError(f"{source_list}: expected {expected} unique tradable members with valid identifiers, got {len(items)}")
+
+
+def _positive(value):
+    try:
+        number = float(value)
+    except (ValueError, TypeError):
+        return None
+    return number if math.isfinite(number) and number > 0 else None
+
+
+def _reviewed_basket(rows):
+    return bool(rows) and len({r.get("baseline_as_of_date") for r in rows}) == 1 and all(
+        r.get("weight_source") in REVIEWED_SOURCES and r.get("baseline_as_of_date")
+        and not r.get("needs_weight_review") and _positive(r.get("baseline_ff_factor"))
+        for r in rows
+    )
+
+
+def _lock_index(cur, source_list):
+    # Serialize the short publish step only, never the network fetch.
+    cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("index:" + source_list,))
 
 
 def compute_points_contribution(index_previous_close: Optional[float], return_attribution: Optional[float]) -> Optional[float]:
@@ -276,9 +312,7 @@ def _resolve_nse_instrument_map(
         }
         for item in constituents:
             official_symbol = str(item.get("symbol") or "").strip()
-            if tradingsymbol == official_symbol or str(tradingsymbol).startswith(
-                f"{official_symbol}-"
-            ):
+            if tradingsymbol == official_symbol or re.fullmatch(re.escape(official_symbol) + r"-[A-Z0-9]{2}", str(tradingsymbol)):
                 candidates.setdefault(official_symbol, []).append(value)
 
     resolved: Dict[str, Dict[str, Any]] = {}
@@ -335,43 +369,31 @@ def _load_existing_rows(conn, source_list: str) -> Dict[str, Dict[str, Any]]:
         return {str(row["tradingsymbol"]): dict(row) for row in cur.fetchall()}
 
 
-def _upsert_refresh_state(
-    conn,
-    *,
-    source_list: str,
-    added_symbols: Sequence[str],
-    removed_symbols: Sequence[str],
-    needs_review: bool,
-    last_error: Optional[str] = None,
-    constituent_refresh_at: Optional[datetime] = None,
-    live_refresh_at: Optional[datetime] = None,
-) -> None:
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            INSERT INTO public.index_refresh_state (
-                source_list, last_constituent_refresh_at, last_live_refresh_at,
-                added_symbols_json, removed_symbols_json, needs_review, last_error, updated_at
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, NOW())
-            ON CONFLICT (source_list) DO UPDATE SET
-                last_constituent_refresh_at = COALESCE(EXCLUDED.last_constituent_refresh_at, public.index_refresh_state.last_constituent_refresh_at),
-                last_live_refresh_at = COALESCE(EXCLUDED.last_live_refresh_at, public.index_refresh_state.last_live_refresh_at),
-                added_symbols_json = EXCLUDED.added_symbols_json,
-                removed_symbols_json = EXCLUDED.removed_symbols_json,
-                needs_review = EXCLUDED.needs_review,
-                last_error = EXCLUDED.last_error,
-                updated_at = NOW()
-            """,
-            (
-                source_list,
-                constituent_refresh_at,
-                live_refresh_at,
-                json.dumps(list(added_symbols)),
-                json.dumps(list(removed_symbols)),
-                needs_review,
-                last_error,
-            ),
-        )
+def _weight_basis(rows, source_list):
+    if source_list == SOURCE_LIST_NIFTY500 or len(rows) != EXPECTED_MEMBERS[source_list]:
+        return None
+    for key in ("tradingsymbol", "instrument_token", "isin_code"):
+        if len({row[key] for row in rows if row[key]}) != len(rows):
+            return None
+    if not _reviewed_basket(rows):
+        return None
+    if any(r["weight_source"] == "manual_normalized_seed" for r in rows):
+        return "legacy_estimate"
+    return "reviewed_estimate"
+
+
+def mask_unavailable_weights(rows, source_list):
+    """Keep the previous roster visible without presenting an unverified weight as current."""
+    basis = _weight_basis(rows, source_list)
+    weights = [_positive(row.get("index_weight")) for row in rows]
+    if (not basis or not all(weights) or abs(sum(weights) - 100) > 0.5
+            or len({row.get("last_updated") for row in rows}) > 1):
+        for row in rows:
+            row.update(index_weight=None, freefloat_marketcap=None, return_attribution=None,
+                       points_contribution=None, needs_weight_review=not basis and source_list != SOURCE_LIST_NIFTY500)
+            if source_list == SOURCE_LIST_NIFTY500:
+                row["baseline_ff_factor"] = None
+    return rows
 
 
 def _load_refresh_state_row(conn, source_list: str) -> Dict[str, Any]:
@@ -379,10 +401,10 @@ def _load_refresh_state_row(conn, source_list: str) -> Dict[str, Any]:
         cur.execute("SELECT * FROM public.index_refresh_state WHERE source_list = %s", (source_list,))
         row = cur.fetchone() or {"source_list": source_list}
         cur.execute(
-            "SELECT COUNT(*) AS pending_review_count FROM public.kite_ticker_tickers WHERE source_list = %s AND needs_weight_review = TRUE",
-            (source_list,),
+            """SELECT tradingsymbol, instrument_token, isin_code, weight_source, baseline_as_of_date, needs_weight_review, baseline_ff_factor
+               FROM public.kite_ticker_tickers WHERE source_list = %s""", (source_list,),
         )
-        pending = cur.fetchone() or {"pending_review_count": 0}
+        basket = cur.fetchall()
     state = dict(row)
     for key in ("added_symbols_json", "removed_symbols_json"):
         raw = state.get(key)
@@ -392,7 +414,22 @@ def _load_refresh_state_row(conn, source_list: str) -> Dict[str, Any]:
             state[key] = []
     state["added_symbols"] = state.pop("added_symbols_json", [])
     state["removed_symbols"] = state.pop("removed_symbols_json", [])
-    state["pending_review_count"] = int(pending["pending_review_count"])
+    size = EXPECTED_MEMBERS[source_list]
+    refreshed = state.get("last_success_at")
+    recent = bool(refreshed and timedelta(0) <= datetime.now(timezone.utc) - refreshed <= timedelta(days=ROSTER_MAX_AGE_DAYS))
+    state["complete"] = bool(state.get("complete") and recent and len(basket) == size
+                             and state.get("expected_member_count") == state.get("actual_member_count") == size)
+    basis = _weight_basis(basket, source_list)
+    state["weight_basis"] = basis
+    state["weights_verified"] = basis == "reviewed_estimate"
+    state["baseline_as_of_date"] = basket[0]["baseline_as_of_date"] if basis else None
+    state["needs_review"] = not basis and source_list != SOURCE_LIST_NIFTY500
+    state["pending_review_count"] = len(basket) if state["needs_review"] else 0
+    if state["needs_review"]:
+        state["weight_review_hint"] = (
+            "Refresh the official list, then save every current member’s previous-close weight "
+            "in Settings → Index baselines. Weights must total 100%."
+        )
     return state
 
 
@@ -417,8 +454,11 @@ def refresh_single_index_constituents(source_list: str, *, client: Optional[NseD
             item for item in parse_constituent_csv(constituent_csv)
             if is_tradable_constituent(item)
         ]
+        _validate_constituents(normalized, constituents)
         source_checksum = hashlib.sha256(constituent_csv.encode("utf-8")).hexdigest()
         instrument_map = _load_instrument_map(conn, constituents)
+        with conn.cursor() as cur:
+            _lock_index(cur, normalized)
         existing_rows = _load_existing_rows(conn, normalized)
         old_symbols = set(existing_rows.keys())
         new_symbols = {
@@ -439,11 +479,10 @@ def refresh_single_index_constituents(source_list: str, *, client: Optional[NseD
                 continue
             resolved_symbol = str(instrument["tradingsymbol"])
             existing = existing_rows.get(resolved_symbol, {})
+            if (existing.get("isin_code") != item["isin_code"]
+                    or existing.get("instrument_token") != instrument["instrument_token"]):
+                existing = {}
             needs_review = bool(existing.get("needs_weight_review"))
-            if resolved_symbol in added_symbols:
-                needs_review = True
-            if normalized in {SOURCE_LIST_NIFTY50, SOURCE_LIST_NIFTYBANK} and existing.get("baseline_ff_factor") is None:
-                needs_review = True
             prepared_rows.append(
                 {
                     "instrument_token": instrument["instrument_token"],
@@ -483,12 +522,19 @@ def refresh_single_index_constituents(source_list: str, *, client: Optional[NseD
             raise RuntimeError(
                 f"Unmatched NSE constituents for {normalized}: {', '.join(sorted(unmatched_symbols))}"
             )
-        if not prepared_rows or any(row["exchange"] != "NSE" for row in prepared_rows):
+        if (len(new_symbols) != len(constituents)
+                or len({r["instrument_token"] for r in prepared_rows}) != len(constituents)
+                or any(r["exchange"] != "NSE" or not r["instrument_token"] for r in prepared_rows)):
             raise RuntimeError(
                 f"No complete NSE constituent snapshot prepared for {normalized}; keeping previous snapshot"
             )
 
+        # A new identity invalidates the denominator for the whole basket.
+        mask_unavailable_weights(prepared_rows, normalized)
+        needs_review = any(row["needs_weight_review"] for row in prepared_rows)
         with conn.cursor() as cur:
+            if normalized == SOURCE_LIST_NIFTY50:
+                capture_members(cur)
             cur.execute("DELETE FROM public.kite_ticker_tickers WHERE source_list = %s", (normalized,))
             insert_sql = """
                 INSERT INTO public.kite_ticker_tickers (
@@ -504,37 +550,39 @@ def refresh_single_index_constituents(source_list: str, *, client: Optional[NseD
                     %(isin_code)s, %(series)s, %(source_url)s, %(weight_source)s,
                     %(open)s, %(high)s, %(low)s, %(close)s, %(ltp)s, %(change_1d)s, %(net_change)s, %(net_change_percent)s,
                     %(return_attribution)s, %(index_weight)s, %(freefloat_marketcap)s, %(points_contribution)s,
-                    COALESCE(%(last_updated)s, NOW()), %(last_refreshed_at)s,
+                    %(last_updated)s, %(last_refreshed_at)s,
                     %(baseline_close)s, %(baseline_index_weight)s, %(baseline_freefloat_marketcap)s,
                     %(baseline_ff_factor)s, %(baseline_as_of_date)s, %(needs_weight_review)s
                 )
             """
             psycopg2.extras.execute_batch(cur, insert_sql, prepared_rows)
-            _upsert_refresh_state(
-                conn,
-                source_list=normalized,
-                added_symbols=added_symbols,
-                removed_symbols=removed_symbols,
-                needs_review=bool(added_symbols or removed_symbols or any(row["needs_weight_review"] for row in prepared_rows)),
-                constituent_refresh_at=now_utc,
-            )
-            cur.execute(
-                """UPDATE public.index_refresh_state SET official_source_url=%s, source_checksum=%s,
-                    expected_member_count=%s, actual_member_count=%s, complete=%s, last_attempt_at=%s,
-                    last_success_at=%s, last_failure_at=NULL, next_attempt_at=NULL, last_error=NULL WHERE source_list=%s""",
-                (config.constituent_csv_url, source_checksum, len(constituents), len(prepared_rows), len(constituents) == len(prepared_rows), now_utc, now_utc, normalized),
-            )
+            cur.execute("""
+                INSERT INTO public.index_refresh_state (
+                    source_list, last_constituent_refresh_at, added_symbols_json, removed_symbols_json,
+                    needs_review, official_source_url, source_checksum, expected_member_count,
+                    actual_member_count, complete, last_attempt_at, last_success_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, TRUE, %s, %s)
+                ON CONFLICT (source_list) DO UPDATE SET
+                    last_constituent_refresh_at=EXCLUDED.last_constituent_refresh_at,
+                    last_live_refresh_at=CASE WHEN NOT EXCLUDED.needs_review THEN index_refresh_state.last_live_refresh_at END,
+                    added_symbols_json=EXCLUDED.added_symbols_json, removed_symbols_json=EXCLUDED.removed_symbols_json,
+                    needs_review=EXCLUDED.needs_review, official_source_url=EXCLUDED.official_source_url,
+                    source_checksum=EXCLUDED.source_checksum, expected_member_count=EXCLUDED.expected_member_count,
+                    actual_member_count=EXCLUDED.actual_member_count, complete=TRUE, last_attempt_at=EXCLUDED.last_attempt_at,
+                    last_success_at=EXCLUDED.last_success_at, last_failure_at=NULL, next_attempt_at=NULL,
+                    last_error=NULL, updated_at=NOW()
+            """, (normalized, now_utc, json.dumps(added_symbols), json.dumps(removed_symbols), needs_review,
+                  config.constituent_csv_url, source_checksum, EXPECTED_MEMBERS[normalized], len(prepared_rows),
+                  now_utc, now_utc))
+            if normalized in {SOURCE_LIST_NIFTY50, SOURCE_LIST_NIFTYBANK}:
+                capture_members(cur)
         conn.commit()
-
-        if normalized == SOURCE_LIST_NIFTY50:
-            apply_manual_baseline_seed(normalized, NIFTY50_MANUAL_BASELINES, client=client)
-        elif normalized == SOURCE_LIST_NIFTYBANK:
-            apply_manual_baseline_seed(normalized, NIFTYBANK_MANUAL_BASELINES, client=client)
 
         return {
             "source_list": normalized,
             "status": "success",
             "updated_rows": len(prepared_rows),
+            "needs_review": needs_review,
             "added_symbols": added_symbols,
             "removed_symbols": removed_symbols,
             "unmatched_symbols": unmatched_symbols,
@@ -542,20 +590,19 @@ def refresh_single_index_constituents(source_list: str, *, client: Optional[NseD
     except Exception as exc:
         conn.rollback()
         try:
-            _upsert_refresh_state(
-                conn,
-                source_list=normalized,
-                added_symbols=[],
-                removed_symbols=[],
-                needs_review=True,
-                last_error=str(exc),
-            )
             with conn.cursor() as cur:
+                _lock_index(cur, normalized)
                 cur.execute(
-                    """UPDATE public.index_refresh_state SET complete=FALSE, last_attempt_at=NOW(),
-                        last_failure_at=NOW(), next_attempt_at=NOW() + INTERVAL '5 minutes' WHERE source_list=%s""",
-                    (normalized,),
+                    """INSERT INTO public.index_refresh_state
+                           (source_list, last_error, last_attempt_at, last_failure_at, next_attempt_at)
+                       VALUES (%s, %s, NOW(), NOW(), NOW() + INTERVAL '5 minutes')
+                       ON CONFLICT (source_list) DO UPDATE SET complete=FALSE, last_error=EXCLUDED.last_error,
+                         last_attempt_at=NOW(), last_failure_at=NOW(), updated_at=NOW(),
+                         next_attempt_at=EXCLUDED.next_attempt_at""",
+                    (normalized, str(exc)),
                 )
+                if normalized in {SOURCE_LIST_NIFTY50, SOURCE_LIST_NIFTYBANK}:
+                    capture_members(cur)
             conn.commit()
         except Exception:
             conn.rollback()
@@ -570,6 +617,22 @@ def refresh_single_index_constituents(source_list: str, *, client: Optional[NseD
                 pass
 
 
+def _check_publish_target(cur, conn, source_list, existing):
+    _lock_index(cur, source_list)
+    if _load_existing_rows(conn, source_list) != existing:
+        raise RuntimeError("Index data changed during quote retrieval. Retry the refresh.")
+
+
+def _validate_baseline(source_list, existing, baselines):
+    if (set(baselines) != set(existing) or len(existing) != EXPECTED_MEMBERS[source_list]
+            or not all(_positive(item.get("weight")) for item in baselines.values())):
+        raise ValueError("Enter a positive weight for each current member, with no extra symbols.")
+    total = sum(float(item["weight"]) for item in baselines.values())
+    if abs(total - 100) > 0.5:
+        raise ValueError("Reviewed previous-close weights must total 100% (within 0.5 percentage points).")
+    return total
+
+
 def apply_manual_baseline_seed(
     source_list: str,
     baselines: Mapping[str, Mapping[str, float]],
@@ -579,181 +642,96 @@ def apply_manual_baseline_seed(
     normalized_total: float = NORMALIZED_BASELINE_TOTAL,
     normalize_freefloat: bool = True,
 ) -> Dict[str, Any]:
+    """Replace one reviewed basket atomically. Never mix factors from different closes."""
     normalized = normalize_source_list(source_list)
+    if normalized == SOURCE_LIST_NIFTY500:
+        raise ValueError("Nifty500 is a membership-only list.")
+    if not _positive(normalized_total):
+        raise ValueError("The free-float total must be positive.")
     own_client = client is None
     client = client or NseDataClient()
     conn = get_db_connection()
     try:
-        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-            cur.execute(
-                "SELECT instrument_token, tradingsymbol, close, baseline_close, baseline_ff_factor FROM public.kite_ticker_tickers WHERE source_list = %s",
-                (normalized,),
-            )
-            rows = cur.fetchall()
-
-        updated = 0
-        missing_symbols: List[str] = []
-        supplied_weight_total = sum(float(item.get("weight") or 0.0) for item in baselines.values())
+        existing = _load_existing_rows(conn, normalized)
+        total = _validate_baseline(normalized, existing, baselines)
+        if not _load_refresh_state_row(conn, normalized).get("complete"):
+            raise ValueError("Refresh the official constituent list before reviewing weights.")
+        quotes = _fetch_quote_snapshots(list(existing.values()), client)
+        confirmed = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+        updates = []
+        for symbol, row in existing.items():
+            info = (quotes.get(symbol) or {}).get("priceInfo") or {}
+            close = _positive(info.get("previousClose") or info.get("close"))
+            if not close:
+                raise ValueError(f"No previous close for {symbol}. Refresh quotes and retry the full basket.")
+            item = baselines[symbol]
+            weight = float(item["weight"])
+            if normalize_freefloat:
+                weight *= 100 / total
+            ffm = weight * normalized_total / 100
+            if not normalize_freefloat and item.get("freefloat_marketcap") is not None:
+                ffm = _positive(item["freefloat_marketcap"])
+            factor = compute_baseline_ff_factor(ffm, close)
+            if not _positive(factor):
+                raise ValueError(f"Invalid free-float factor for {symbol}.")
+            updates.append((close, weight, ffm, factor, confirmed, weight, ffm, close,
+                            row["instrument_token"], normalized))
         with conn.cursor() as cur:
-            for row in rows:
-                symbol = str(row["tradingsymbol"])
-                baseline = baselines.get(symbol)
-                if not baseline:
-                    missing_symbols.append(symbol)
-                    continue
-                if not force and row.get("baseline_ff_factor") not in (None, 0):
-                    continue
-                baseline_close = row.get("close") or row.get("baseline_close")
-                if baseline_close in (None, 0):
-                    quote = client.fetch_equity_quote(symbol)
-                    price_info = quote.get("priceInfo") or {}
-                    baseline_close = price_info.get("previousClose") or price_info.get("close") or row.get("close")
-                try:
-                    baseline_close = float(baseline_close) if baseline_close is not None else None
-                except (TypeError, ValueError):
-                    baseline_close = None
-                baseline_weight = float(baseline["weight"])
-                if normalize_freefloat and supplied_weight_total > 0:
-                    baseline_weight = baseline_weight * 100.0 / supplied_weight_total
-                if normalize_freefloat or baseline.get("freefloat_marketcap") is None:
-                    baseline_ffm = float(normalized_total) * baseline_weight / 100.0
-                else:
-                    baseline_ffm = float(baseline["freefloat_marketcap"])
-                baseline_ff_factor = compute_baseline_ff_factor(baseline_ffm, baseline_close)
-                cur.execute(
-                    """
-                    UPDATE public.kite_ticker_tickers
-                    SET baseline_close = %s,
-                        baseline_index_weight = %s,
-                        baseline_freefloat_marketcap = %s,
-                        baseline_ff_factor = %s,
-                        baseline_as_of_date = %s,
-                        needs_weight_review = FALSE,
-                        weight_source = %s,
-                        index_weight = COALESCE(index_weight, %s),
-                        freefloat_marketcap = COALESCE(freefloat_marketcap, %s),
-                        close = COALESCE(close, %s),
-                        last_refreshed_at = NOW()
-                    WHERE instrument_token = %s AND source_list = %s
-                    """,
-                    (
-                        baseline_close,
-                        baseline_weight,
-                        baseline_ffm,
-                        baseline_ff_factor,
-                        date.today(),
-                        "manual_normalized_seed" if normalize_freefloat else "manual_user_seed",
-                        baseline_weight,
-                        baseline_ffm,
-                        baseline_close,
-                        row["instrument_token"],
-                        normalized,
-                    ),
-                )
-                updated += 1
-            pending_review = [symbol for symbol in missing_symbols if normalized in {SOURCE_LIST_NIFTY50, SOURCE_LIST_NIFTYBANK}]
-            _upsert_refresh_state(
-                conn,
-                source_list=normalized,
-                added_symbols=[],
-                removed_symbols=[],
-                needs_review=bool(pending_review),
+            _check_publish_target(cur, conn, normalized, existing)
+            cur.execute(
+                """UPDATE public.index_refresh_state SET needs_review=FALSE,
+                       last_live_refresh_at=NULL, updated_at=NOW()
+                   WHERE source_list=%s AND complete""", (normalized,),
             )
+            if not cur.rowcount:
+                raise ValueError("Refresh the official constituent list before reviewing weights.")
+            psycopg2.extras.execute_batch(cur, """
+                UPDATE public.kite_ticker_tickers
+                SET baseline_close=%s, baseline_index_weight=%s, baseline_freefloat_marketcap=%s,
+                    baseline_ff_factor=%s, baseline_as_of_date=%s, needs_weight_review=FALSE,
+                    weight_source='manual_confirmed', index_weight=%s, freefloat_marketcap=%s,
+                    close=%s, return_attribution=NULL, points_contribution=NULL, last_updated=NULL
+                WHERE instrument_token=%s AND source_list=%s
+            """, updates)
+            if normalized in {SOURCE_LIST_NIFTY50, SOURCE_LIST_NIFTYBANK}:
+                capture_members(cur)
         conn.commit()
-        return {
-            "source_list": normalized,
-            "status": "success",
-            "updated": updated,
-            "missing_symbols": missing_symbols,
-        }
+        return {"source_list": normalized, "status": "success", "updated": len(updates), "missing_symbols": []}
     finally:
         conn.close()
         if own_client:
-            try:
-                client._nse.close()
-                client._nifty.close()
-            except Exception:
-                pass
+            client._nse.close()
+            client._nifty.close()
 
 
 def _build_live_metric_payloads(rows: Sequence[Mapping[str, Any]], quotes: Mapping[str, Mapping[str, Any]], index_previous_close: Optional[float]) -> List[Dict[str, Any]]:
-    total_live_freefloat = 0.0
-    live_freefloat_by_symbol: Dict[str, Optional[float]] = {}
+    """Compute current weights and prior-close attribution using complete baskets only."""
+    payloads = []
     for row in rows:
-        symbol = str(row["tradingsymbol"])
-        quote = quotes.get(symbol)
-        if not quote:
-            live_freefloat_by_symbol[symbol] = None
-            continue
-        price_info = quote.get("priceInfo") or {}
-        last_price = price_info.get("lastPrice")
-        try:
-            last_price = float(last_price) if last_price is not None else None
-        except (TypeError, ValueError):
-            last_price = None
-        factor = row.get("baseline_ff_factor")
-        try:
-            factor = float(factor) if factor is not None else None
-        except (TypeError, ValueError):
-            factor = None
-        live_ffm = round(factor * last_price, 2) if factor and last_price else None
-        live_freefloat_by_symbol[symbol] = live_ffm
-        if live_ffm is not None:
-            total_live_freefloat += live_ffm
-
-    payloads: List[Dict[str, Any]] = []
-    for row in rows:
-        symbol = str(row["tradingsymbol"])
-        quote = quotes.get(symbol)
-        if not quote:
-            continue
-        price_info = quote.get("priceInfo") or {}
-        intra = price_info.get("intraDayHighLow") or {}
-        change_1d = price_info.get("pChange")
-        net_change = price_info.get("change")
-        previous_close = price_info.get("previousClose") or price_info.get("close")
-        last_price = price_info.get("lastPrice")
-        open_price = price_info.get("open")
-        try:
-            change_1d = float(change_1d) if change_1d is not None else None
-        except (TypeError, ValueError):
-            change_1d = None
-        try:
-            net_change = float(net_change) if net_change is not None else None
-        except (TypeError, ValueError):
-            net_change = None
-        try:
-            previous_close = float(previous_close) if previous_close is not None else None
-        except (TypeError, ValueError):
-            previous_close = None
-        try:
-            last_price = float(last_price) if last_price is not None else None
-        except (TypeError, ValueError):
-            last_price = None
-        try:
-            open_price = float(open_price) if open_price is not None else None
-        except (TypeError, ValueError):
-            open_price = None
-        live_ffm = live_freefloat_by_symbol.get(symbol)
-        live_weight = compute_live_weight(total_live_freefloat, live_ffm)
-        return_attribution = round(change_1d * live_weight / 100.0, 4) if change_1d is not None and live_weight is not None else None
-        payloads.append(
-            {
-                "instrument_token": row["instrument_token"],
-                "open": open_price,
-                "high": intra.get("max"),
-                "low": intra.get("min"),
-                "close": previous_close,
-                "ltp": last_price,
-                "change_1d": change_1d,
-                "net_change": net_change,
-                "net_change_percent": change_1d,
-                "freefloat_marketcap": live_ffm,
-                "index_weight": live_weight,
-                "return_attribution": return_attribution,
-                "points_contribution": compute_points_contribution(index_previous_close, return_attribution),
-            }
-        )
+        info = (quotes.get(row["tradingsymbol"]) or {}).get("priceInfo") or {}
+        intra = info.get("intraDayHighLow") or {}
+        price = _positive(info.get("lastPrice"))
+        close = _positive(info.get("previousClose") or info.get("close"))
+        change = price - close if price and close else None
+        pct = change * 100 / close if change is not None else None
+        payloads.append(dict(
+            instrument_token=row["instrument_token"], open=_positive(info.get("open")),
+            high=_positive(intra.get("max")), low=_positive(intra.get("min")), close=close,
+            ltp=price, change_1d=pct, net_change=change, net_change_percent=pct,
+            freefloat_marketcap=None, index_weight=None, return_attribution=None,
+            points_contribution=None,
+        ))
+    if not rows or not _weight_basis(rows, rows[0]["source_list"]) or any(item["change_1d"] is None for item in payloads):
+        return payloads
+    factors = [float(r["baseline_ff_factor"]) for r in rows]
+    total_live = sum(f * item["ltp"] for f, item in zip(factors, payloads))
+    total_prev = sum(f * item["close"] for f, item in zip(factors, payloads))
+    for factor, item in zip(factors, payloads):
+        live = factor * item["ltp"]
+        attribution = factor * item["net_change"] * 100 / total_prev
+        item.update(freefloat_marketcap=live, index_weight=compute_live_weight(total_live, live),
+                    return_attribution=attribution,
+                    points_contribution=compute_points_contribution(_positive(index_previous_close), attribution))
     return payloads
 
 
@@ -807,7 +785,10 @@ def _fetch_quote_snapshots(rows: Sequence[Mapping[str, Any]], client: NseDataCli
             logger.warning("Broker batch quote fetch failed; falling back to NSE quote API: %s", exc)
 
     for symbol in missing_symbols:
-        quotes[symbol] = client.fetch_equity_quote(symbol)
+        try:
+            quotes[symbol] = client.fetch_equity_quote(symbol)
+        except Exception as exc:
+            logger.warning("Missing NSE quote for %s: %s", symbol, exc)
     return quotes
 
 
@@ -818,43 +799,24 @@ def refresh_live_metrics(source_list: str, *, client: Optional[NseDataClient] = 
     client = client or NseDataClient()
     conn = get_db_connection()
     try:
-        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-            cur.execute(
-                """
-                SELECT instrument_token, tradingsymbol, baseline_ff_factor, baseline_close,
-                       baseline_index_weight, baseline_freefloat_marketcap, exchange
-                FROM public.kite_ticker_tickers
-                WHERE source_list = %s
-                ORDER BY tradingsymbol
-                """,
-                (normalized,),
-            )
-            rows = cur.fetchall()
-        if not rows:
-            return {"source_list": normalized, "status": "success", "updated": 0, "skipped": "no_rows"}
-
-        index_previous_close: Optional[float] = None
+        existing = _load_existing_rows(conn, normalized)
+        rows = list(existing.values())
+        if len(rows) != EXPECTED_MEMBERS[normalized]:
+            raise RuntimeError("Incomplete basket. Refresh official constituents first.")
+        index_previous_close = None
         if config.tracker_name:
-            overview = client.fetch_index_overview(config.tracker_name)
-            index_previous_close = overview.get("previousClose")
+            try:
+                overview = client.fetch_index_overview(config.tracker_name)
+                index_previous_close = _positive(overview.get("previousClose"))
+            except Exception as exc:
+                logger.warning("Index close unavailable for %s: %s", normalized, exc)
 
-        failed_symbols: List[str] = []
-        quotes: Dict[str, Dict[str, Any]] = {}
-        try:
-            quotes = _fetch_quote_snapshots(rows, client)
-        except Exception as exc:
-            logger.warning("Primary quote snapshot fetch failed for %s: %s", normalized, exc)
-            for row in rows:
-                symbol = str(row["tradingsymbol"])
-                try:
-                    quotes[symbol] = client.fetch_equity_quote(symbol)
-                except Exception as inner_exc:
-                    logger.warning("Failed to refresh live quote for %s/%s: %s", normalized, symbol, inner_exc)
-                    failed_symbols.append(symbol)
-
+        quotes = _fetch_quote_snapshots(rows, client)
         payloads = _build_live_metric_payloads(rows, quotes, index_previous_close)
+        failed_symbols = [r["tradingsymbol"] for r, item in zip(rows, payloads) if item["change_1d"] is None]
         now_utc = datetime.now(timezone.utc)
         with conn.cursor() as cur:
+            _check_publish_target(cur, conn, normalized, existing)
             update_sql = """
                 UPDATE public.kite_ticker_tickers
                 SET open = %(open)s,
@@ -872,41 +834,23 @@ def refresh_live_metrics(source_list: str, *, client: Optional[NseDataClient] = 
                     last_updated = %(last_updated)s
                 WHERE instrument_token = %(instrument_token)s AND source_list = %(source_list)s
             """
-            enriched_payloads = [dict(item, last_updated=now_utc, source_list=normalized) for item in payloads]
+            enriched_payloads = [
+                dict(item, last_updated=now_utc if item["change_1d"] is not None else None, source_list=normalized)
+                for item in payloads
+            ]
             psycopg2.extras.execute_batch(cur, update_sql, enriched_payloads, page_size=50)
-            state = _load_refresh_state_row(conn, normalized)
-            _upsert_refresh_state(
-                conn,
-                source_list=normalized,
-                added_symbols=state.get("added_symbols", []),
-                removed_symbols=state.get("removed_symbols", []),
-                needs_review=bool(state.get("needs_review") or state.get("pending_review_count")),
-                live_refresh_at=now_utc,
-            )
+            # A quote fetch cannot certify membership or erase an earlier CSV error.
+            cur.execute("""UPDATE public.index_refresh_state SET last_live_refresh_at=%s,
+                           updated_at=NOW() WHERE source_list=%s""",
+                        (None if failed_symbols else now_utc, normalized))
         conn.commit()
         return {
             "source_list": normalized,
-            "status": "success",
-            "updated": len(payloads),
+            "status": "partial_success" if failed_symbols else "success",
+            "updated": len(payloads) - len(failed_symbols),
             "failed_symbols": failed_symbols,
             "index_previous_close": index_previous_close,
         }
-    except Exception as exc:
-        conn.rollback()
-        state = _load_refresh_state_row(conn, normalized)
-        try:
-            _upsert_refresh_state(
-                conn,
-                source_list=normalized,
-                added_symbols=state.get("added_symbols", []),
-                removed_symbols=state.get("removed_symbols", []),
-                needs_review=bool(state.get("needs_review") or state.get("pending_review_count")),
-                last_error=str(exc),
-            )
-            conn.commit()
-        except Exception:
-            conn.rollback()
-        raise
     finally:
         conn.close()
         if own_client:
@@ -922,7 +866,10 @@ def ensure_fresh_live_metrics(source_list: str, *, max_age_seconds: int = 900) -
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT MAX(last_updated) FROM public.kite_ticker_tickers WHERE source_list = %s", (normalized,))
+            cur.execute(
+                """SELECT CASE WHEN COUNT(*)=COUNT(last_updated) THEN MIN(last_updated) END
+                   FROM public.kite_ticker_tickers WHERE source_list = %s""", (normalized,),
+            )
             row = cur.fetchone()
         last_updated = row[0] if row else None
     finally:
@@ -968,7 +915,10 @@ def refresh_live_metrics_for_indices(source_lists: Optional[Iterable[str]] = Non
     try:
         for source_list in normalized_lists:
             try:
-                results.append(refresh_live_metrics(source_list, client=client))
+                result = refresh_live_metrics(source_list, client=client)
+                results.append(result)
+                if result["status"] == "partial_success":
+                    failures.append({"source_list": source_list, "error": "Incomplete quote basket"})
             except Exception as exc:
                 logger.error("Live metric refresh failed for %s: %s", source_list, exc, exc_info=True)
                 failures.append({"source_list": source_list, "error": str(exc)})
@@ -1017,7 +967,6 @@ def index_refresh_is_due(state: Mapping[str, Any], *, month_key: str, timezone_n
         return True
     if getattr(refreshed, "tzinfo", None) is None:
         refreshed = refreshed.replace(tzinfo=timezone.utc)
-    from zoneinfo import ZoneInfo
     return refreshed.astimezone(ZoneInfo(timezone_name)).strftime("%Y-%m") != month_key
 
 
@@ -1032,11 +981,13 @@ def get_worker_index_snapshot(source_list: str) -> Dict[str, Any]:
             members = [dict(row) for row in cur.fetchall()]
     finally:
         conn.close()
-    identities = [(row.get("exchange"), row.get("tradingsymbol"), row.get("instrument_token")) for row in members]
-    if not members or len(identities) != len(set(identities)):
+    if not status["complete"] or not members:
         raise RuntimeError("INDEX_UNIVERSE_INCOMPLETE")
-    complete = bool(status["complete"])
-    if not complete:
+    published = datetime.fromisoformat(status["source_as_of"])
+    if (len(members) != status.get("actual_member_count", len(members))
+            or len({r["tradingsymbol"] for r in members}) != len(members)
+            or len({r["instrument_token"] for r in members}) != len(members)
+            or any(r["last_refreshed_at"] != published for r in members)):
         raise RuntimeError("INDEX_UNIVERSE_INCOMPLETE")
     effective_date = str(status["source_as_of"])[:10]
     return {

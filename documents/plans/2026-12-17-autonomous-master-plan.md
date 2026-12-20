@@ -830,7 +830,7 @@ Use the repository testing policy for every changed area, including the affected
 
 ### 4.13 Practice, investing and analytics
 
-Krishna authorized these three groups after the remaining engineering work. Use the existing setup, worker SDK, recording format and journal. Keep AI and agentic features out of scope.
+Krishna authorized these three groups after the remaining engineering work. Use the existing setup, worker SDK, recording format and journal. AI stays outside these three groups. See §5.20 for the separate research track.
 
 | Group and owner | Deliverable | Acceptance |
 |---|---|---|
@@ -839,6 +839,18 @@ Krishna authorized these three groups after the remaining engineering work. Use 
 | 8 · Codex backend, Claude UI | Add a recovery factor and excluded-trade count to closed-trade performance and comparison. Make warnings easy to find in the timeline. Explain practice and troubleshooting in onboarding and SDK examples. | Preserve separate paper/live and date filters. Missing values stay unavailable. Show incomplete coverage and retain the complete timeline by default. |
 
 **Group 7 exclusions.** No new cash allocation feature, dividend reinvestment or portfolio drift monitoring. Existing funding safeguards and owner-defined investing limits stay in place. The example's selection rules are configurable in strategy source and carry no live authority.
+
+### 4.14 In-app assistant · 20 December 2026
+
+**Owner decision, superseding §5.25 and the delivery approach in §5.26.** Embed the Pi AI SDK in Kite-algo. Per §5.28, use DeepSeek Flash for interpreting questions and Jev for classifying public headlines. No other application model or automatic provider fallback. Development tools are separate. Keep direct Newsy API access and scoped Hindsight memory. The local Pi extension is a prototype.
+
+**Recommended sequence.** Follow the [in-app implementation plan and acceptance checks](2026-12-20-in-app-assistant.md). First prove a conversation from the signed-in Market chart with inspectable breadth. Then add stock news, scheduled events and history. Add explicitly confirmed watches through Alerts, then preference learning. Keep all order, execution, risk and permission changes outside the assistant.
+
+### 4.15 Market intelligence and journal · 20 December 2026
+
+**Owner scope.** Build on §4.14 with reusable user-defined research, an AI page, specialist skills, historical context and a journal that learns from approved feedback. Keep one assistant and the existing deployment. No expansion of trading authority.
+
+**Proposed order.** Follow the [phase tasks, owners and acceptance checks](2026-12-20-market-intelligence.md). I1 preserves dated market and decision evidence. I2 answers the NIFTY 50 question. I3 makes it repeatable and proves a second recipe without code. Pilot the morning brief here. I4 adds the dedicated AI page. I5 adds derivatives, company, news and portfolio analysis. I6 connects questions and reviews to the journal. I7 adds owner-controlled Hindsight learning. Record each result in §5.
 
 ## 5. Implementation progress
 | Date | Item | Status | Commit / evidence |
@@ -1201,3 +1213,75 @@ Deployed `733103f870dffb51f9cab32ce16b32630bac7868` to `kite-frontend-next` at 0
 Both post-switch passes verified the running image and health, 11 pages, seven API GETs through the frontend and 36 JavaScript assets, all HTTP 200. The bundles contained six updated labels. The API and runner remain on `5003aa1`. Container IDs and start times for those services, the gateway, market runtime, Redis and PostgreSQL were unchanged. Release checks found no unsettled work, one writer and unchanged grants. No migrations, broker actions or live qualification changes.
 
 Follow up separately on the npm audit output. Production installation reported seven advisories (two moderate, four high, one critical). The full build installation reported 25 including development dependencies. Package manifests and lockfile are unchanged from `5003aa1`. Next.js also warned about the existing middleware convention. The release commit is unsigned after local GPG signing failed.
+
+### 5.20 AI decision support research · 20 December 2026
+
+Krishna reopened AI research with a general agent, a possible real-time agent, Newsy, Pi, skills and selective Jev use. The [research report](../research/2026-12-20-ai-decision-support.md) compares three approaches, works through trading and investing examples and proposes an offline comparison against simple rules. The active Finance feed returned no indexed articles. Coverage remains unverified. Product scope awaits review. No inference trial, implementation, deployment or change in trade authority.
+
+### 5.21 Trader walkthrough · 20 December 2026
+
+The [written walkthrough](../research/2026-12-20-ai-trader-walkthrough.md) and simulated chart exercise cover an options trader, market discovery and an investor. The key distinction is between the current ATM reference, a fixed pair of contracts and the trader’s owned legs. The proposed experience starts on Market. No product code or permissions changed.
+
+### 5.22 User-defined abilities · discussion
+
+Krishna wants to teach the assistant what to follow and when to notify him. First proposal for discussion is “Find this again”. The trader marks a chart example and a near miss. The assistant shows what distinguishes them, previews matching cases and offers to follow the pattern. Hindsight can consolidate feedback, maintain a mental model of the distinction and reflect on disagreements. The proposed watcher runs the confirmed definition independently. Scope and learning permissions remain open. No watch activated.
+
+### 5.23 Focused recurring jobs · supersedes §5.22
+
+Krishna rejected pattern discovery as the starting point. Focus on user-defined work involving market breadth, stock-specific news and scheduled events. Use skills and evolving Hindsight memory to follow the owner’s instructions. [GitHub comparisons and one proposed job](../research/2026-12-20-user-defined-finance-agents.md). The specific schedule and update permissions are examples awaiting discussion. No runtime changes.
+
+### 5.24 Agent creation and initial scope
+
+**Owner decision.** The development agent creates new agents in the codebase. Omit an in-app agent builder. Keep self-hosting light. Users can still teach an existing agent which jobs to perform and how to report them.
+
+**Proposed starting point.** One on-demand general assistant and one background market watcher sharing breadth, stock news and calendar skills. Use one execution path for a manual check and a scheduled check. No always-running model per role. Discuss the general assistant first. No runtime changes.
+
+### 5.25 Jev through Pi
+
+> Superseded by §4.14 and §5.27. Historical experiment only.
+
+**Owner decision.** Use [Pi’s classifier API](https://docs.pi.dev/latest/models#use-decision-models) for Jev across the proposed agents. Use the same Pi SDK for conversation and classification. Route typed questions through `models.classify`. No separate Jev HTTP client or service.
+
+**Proposed default.** Select `opencode/jev-1.13-free` explicitly for ambiguous public news, such as a results announcement versus a meeting notice. No paid fallback. If unavailable, retain unclassified items for review. Compute breadth, dates and alert conditions in code.
+
+**Offline evidence.** Installed Pi 1.10.0 resolved the free classifier under `opencode` and Jev 1.14 under `opencode-go`. A mocked boolean question passed through the System One adapter and returned the expected probability. Jotty’s pinned 1.5.2 package also documents the free model. Live provider access and classification accuracy remain untested. No application changes.
+
+### 5.26 Local Pi market brief · 20 December 2026
+
+[Plan, owners, verification and scope](2026-12-20-pi-market-brief.md). A first shared ability is available from Pi and a run-once CLI. It reads NIFTY 50 breadth, Indian calendar and Newsy headline inputs. Direct Newsy GETs succeeded with the owner-authorized linked credential. The two Pi skills and three commands loaded. 18 targeted tests passed. No live Kite, classifier or application-memory qualification. No autonomous role processes, deployment, trade permission changes or notification schedules.
+
+### 5.27 In-app Pi SDK and DeepSeek only · 20 December 2026
+
+> The owner restored Jev in §5.28. The embedded SDK decision remains in effect.
+
+Krishna corrected the application boundary. [Plan](2026-12-20-in-app-assistant.md) proposes Ask in the rail and on Market charts, a right-side conversation on desktop and a full-height view on phones. Checked shell, market state, auth, data sources, Dockerfile and the installed Pi SDK. Node 20 in the frontend image is below the inspected SDK 1.10.0 minimum of 22.19.0. Resolve in an isolated build before rollout. Planning only. The in-app conversation, real DeepSeek exchange, stock news coverage, watches and runtime memory remain unverified.
+
+### 5.28 Ask in Kite-algo · 20 December 2026
+
+**Owner correction.** Use Jev too. Pi AI SDK 1.10.0 runs in the Next.js server with OpenCode Go DeepSeek 4.1 Flash for intent and Jev 1.14 for advisory news labels. Sonnet 5.5 implemented the frontend through Pi. Two reused DeepSeek Flash sessions built market evidence and Newsy adapters and fixtures. Codex integrated, corrected and tested the application.
+
+**Local implementation, disabled by default.** Chart and rail entry, phone More, owner-scoped conversation history, breadth, Indian economic events and Newsy, confirmed in-app watches and explicit results preferences. [Implementation, checks, changed files and release gaps](2026-12-20-in-app-assistant.md#6-local-implementation-and-release-evidence). In-app notices are isolated from the workflow outbox because deliveries require a signal event. No synthetic trading workflows. No execution tools or change in broker authority.
+
+**Proof.** 15 Python and 17 frontend tests passed, including the migration and watch replay on disposable PostgreSQL. Chromium reached real DeepSeek and Jev via the built application with synthetic data, confirmed a follow and opened Ask from a phone chart. The direct Newsy GET succeeded with zero relevant items in the three-stock sample. No production deployment or database changes. Live coverage, deployed resource checks, longer watcher qualification and runtime Hindsight remain open.
+
+### 5.29 Market intelligence and journal planning · 20 December 2026
+
+**Plan written, implementation pending.** [I1–I7](2026-12-20-market-intelligence.md) starts with source coverage, five-minute spot history and evidence that cannot reliably be recreated later. First proof is a reproducible NIFTY 50 brief with inspectable coverage and an explicitly confirmed schedule. Data availability, thresholds and retention defaults need validation. No backfill, bank provisioning, scheduling, deployment or live permission change.
+
+### 5.30 Market intelligence I1–I3 · 20 December 2026
+
+**Local implementation, pilot pending.** [Usage, defaults, limitations and exact checks](2026-12-20-market-intelligence.md#local-implementation-and-verification). Astra 6.3 Medium handled the history loader, candle tools, observation capture, report calculations and scheduling. Sonnet 5.5 via the existing Anthropic Pi session handled the frontend. Codex integrated the recipes, chart, persistence, app lifecycle and verification.
+
+| Phase | Evidence | Still open |
+|---|---|---|
+| I1 | Interrupted import resumed, dated inputs and pinned quotes tested, journal links exclude future observations | Actual source access, calendar depth, corporate actions, backfill and disk measurements |
+| I2 | Synthetic 50-member report, weighted participation, 30/40/50-session estimates, dates, missing coverage and close snapshots | Real weights are estimates. Coverage grows only with observations. Confirm live news and market feeds |
+| I3 | Two different report recipes and the intraday condition, preview and confirmation, version and owner isolation, missed runs and one delivery on replay | Read-only session pilot, deployed resource impact and actual notification timing |
+
+93 Python and 16 frontend tests passed. Empty migration reversal and re-upgrade passed on disposable PostgreSQL. Chromium component checks passed at 360 and 1600 px. The dedicated AI page and later specialist, journal and memory phases remain I4–I7. No production, trading or permission changes.
+
+### 5.31 Market intelligence I4–I7 and scheduled recovery · 20 December 2026
+
+[Local implementation, checks and open limits](2026-12-20-market-intelligence.md#i4i7-local-delivery-and-recovery) supersede the I4–I7 status in §5.30. The dedicated AI page, company, news and derivatives tools, read-only journal review and approved memory are implemented locally. No workflow or remote memory was activated.
+
+The NSE cash calendar checks at 05:45 IST. Index lists and derived weight inputs check at 08:40 IST. Both retry before 09:00. Changed baskets require verified replacement weights. Special hours and segment-specific cutoffs still need review. 218 Python and 49 frontend tests passed, along with isolated migration and browser checks. Live-source validation, resource measurement and a read-only pilot remain open. No deployment or trading permission change.

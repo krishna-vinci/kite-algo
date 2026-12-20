@@ -7,6 +7,7 @@ from fastapi import APIRouter, HTTPException, WebSocket
 from backend.broker_api.instruments.index_ingestion import (
     ensure_fresh_live_metrics,
     get_index_refresh_state,
+    mask_unavailable_weights,
     normalize_source_list,
 )
 from backend.app.database import get_db_connection
@@ -37,8 +38,9 @@ async def _get_index_data(source_list: str):
                 (source_list,),
             )
             sectors = {}
-            for row in cur.fetchall():
-                sectors.setdefault(row["sector"], []).append(dict(row))
+            rows = [dict(row) for row in cur.fetchall()]
+            for row in mask_unavailable_weights(rows, source_list):
+                sectors.setdefault(row["sector"], []).append(row)
             return sectors
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))

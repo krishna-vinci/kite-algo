@@ -109,7 +109,7 @@ export function MoversPanel({ indexName, view, onView, period, onPeriod, selecte
         {(data) =>
           data.stocks.length === 0 || !weighted ? (
             <p className="text-[13px] text-muted-foreground">
-              No index weights for {indexName}. Refresh the index baselines in <SettingsLink>Settings</SettingsLink>.
+              No index weights for {indexName}. Check quote coverage and the baseline in <SettingsLink>Settings</SettingsLink>.
             </p>
           ) : (
             <>
@@ -119,6 +119,7 @@ export function MoversPanel({ indexName, view, onView, period, onPeriod, selecte
                 <LeadersLaggards movers={data} onSelect={onSelect} showSectors={!compact} />
               )}
               <Footer movers={data} />
+              {data.weight_basis ? <p className="text-xs text-dim">{data.weight_basis}</p> : null}
             </>
           )
         }

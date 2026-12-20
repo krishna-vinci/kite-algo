@@ -3,7 +3,7 @@
 Reads the official NSE holiday master, regenerates deterministic canonical
 years, merges them with the active immutable calendar version, and imports the
 complete merged CSV exactly once. The active version is never touched on
-failure, and an unchanged official source never creates a new version.
+failure, and unchanged canonical sessions never create a new version.
 """
 from __future__ import annotations
 
@@ -161,8 +161,12 @@ def merge_with_active_calendar(conn: Any, generated_rows: List[Dict[str, Any]], 
     Dates outside the refreshed years are preserved as-is; verified SPECIAL
     sessions inside refreshed years survive regeneration.
     """
+    _, active_rows = _load_active_calendar_sessions(conn)
+    return _merge_rows(active_rows, generated_rows, refreshed_years)
+
+
+def _merge_rows(active_rows, generated_rows, refreshed_years):
     refreshed = {int(year) for year in refreshed_years}
-    _version, active_rows = _load_active_calendar_sessions(conn)
     merged: Dict[date, Dict[str, Any]] = {}
 
     for row in active_rows:
@@ -212,7 +216,7 @@ def _next_daily_attempt(now: datetime) -> datetime:
     return next_run.astimezone(timezone.utc)
 
 
-def _record_refresh_failure(conn: Any, now: datetime, message: str) -> None:
+def _record_refresh_failure(conn: Any, now: datetime, message: str, retry_at: Optional[datetime] = None) -> None:
     conn.rollback()
     with conn.cursor() as cur:
         cur.execute(
@@ -225,7 +229,7 @@ def _record_refresh_failure(conn: Any, now: datetime, message: str) -> None:
                    last_error = EXCLUDED.last_error,
                    next_attempt_at = EXCLUDED.next_attempt_at,
                    updated_at = NOW()""",
-            (EXCHANGE, SEGMENT, now, now, message[:2000], _next_daily_attempt(now)),
+            (EXCHANGE, SEGMENT, now, now, message[:2000], retry_at or _next_daily_attempt(now)),
         )
     conn.commit()
 
@@ -262,21 +266,23 @@ def _record_refresh_success(
     conn.commit()
 
 
-def _read_previous_observed_sha(conn: Any) -> Optional[str]:
-    with conn.cursor() as cur:
-        cur.execute("SELECT observed_source_sha256 FROM public.exchange_calendar_refresh_state WHERE exchange=%s AND segment=%s", (EXCHANGE, SEGMENT))
-        row = cur.fetchone()
-    return str(row[0]).strip().lower() if row and row[0] else None
+def _plausible_year(holidays: List[date]) -> bool:
+    # The holiday master has no release-complete flag. Reject sparse or
+    # truncated lists before expanding weekdays into verified open sessions.
+    return (
+        sum(day.weekday() < 5 for day in holidays) >= 10
+        and len({(day.month - 1) // 3 for day in holidays}) == 4
+    )
 
 
-def synchronize_official_calendar(conn: Any, years: Iterable[int], client: Optional[NseCalendarSourceClient] = None, now: Optional[datetime] = None) -> Dict[str, Any]:
-    """Refresh the canonical calendar from the official NSE source.
+def synchronize_official_calendar(
+    conn: Any, years: Iterable[int], client: Optional[NseCalendarSourceClient] = None,
+    now: Optional[datetime] = None, *, scheduled: bool = False, retry_at: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Refresh verified years, preserving operator sessions and other years.
 
-    Returns a result dict with ``released`` and ``changed`` flags. The active
-    immutable version is only replaced when every requested year has been
-    released AND the official source hash changed; a partial or missing release
-    yields a healthy awaiting_release result, and any failure retains the
-    existing active version.
+    Manual requests keep the all-years release barrier. A scheduled refresh
+    can update this year while waiting for next year's full publication.
     """
     years = sorted({int(year) for year in years})
     if not years:
@@ -291,26 +297,34 @@ def synchronize_official_calendar(conn: Any, years: Iterable[int], client: Optio
         payload = json.loads(raw.decode("utf-8"))
     except Exception as exc:
         message = f"official NSE source fetch failed: {exc}"
-        _record_refresh_failure(conn, now, message)
+        _record_refresh_failure(conn, now, message, retry_at)
         return {"status": "failure", "released": False, "changed": False, "error": message}
 
     official_sha = hashlib.sha256(raw).hexdigest()
+    current = now.astimezone(ZoneInfo("Asia/Kolkata")).year
     try:
-        released_rows: Dict[int, List[Dict[str, Any]]] = {}
-        for year in years:
-            holidays = parse_cm_holidays(payload, year)
-            if holidays:
+        published = {year: parse_cm_holidays(payload, year) for year in years}
+        if current in published and not published[current]:
+            raise NseCalendarSourceError(f"missing current year {current} CM holidays")
+        missing = [year for year, days in published.items() if not days]
+        released_rows = {}
+        if scheduled or not missing:
+            for year, holidays in published.items():
+                if not holidays:
+                    continue
+                if not _plausible_year(holidays):
+                    if scheduled and year > current:
+                        missing.append(year)
+                        continue
+                    raise NseCalendarSourceError(f"incomplete CM holiday list for {year}")
                 released_rows[year] = build_canonical_year_rows(holidays, year)
     except Exception as exc:
         message = f"official NSE source parse failed: {exc}"
-        _record_refresh_failure(conn, now, message)
+        _record_refresh_failure(conn, now, message, retry_at)
         return {"status": "failure", "released": False, "changed": False, "official_source_sha256": official_sha, "error": message}
 
-    awaiting_release_years = sorted(set(years) - set(released_rows))
-    if awaiting_release_years:
-        # Any requested year without official data — including a partial release
-        # where only the current year is available — preserves the active
-        # calendar and records a healthy awaiting state, never a failure.
+    awaiting_release_years = sorted(missing)
+    if not released_rows:
         _record_refresh_success(conn, now, observed_sha=official_sha, next_attempt=_next_daily_attempt(now))
         return {
             "status": "awaiting_release",
@@ -322,14 +336,33 @@ def synchronize_official_calendar(conn: Any, years: Iterable[int], client: Optio
 
     refreshed_years = sorted(released_rows)
     generated_rows = [row for year in refreshed_years for row in released_rows[year]]
-    merged_rows = merge_with_active_calendar(conn, generated_rows, refreshed_years)
+    # Keep the comparison and merge on one active version, including any
+    # concurrent operator override. Readers remain unblocked.
+    with conn.cursor() as cur:
+        cur.execute("LOCK TABLE public.exchange_calendar_source_documents IN SHARE ROW EXCLUSIVE MODE NOWAIT")
+    active_version, active_rows = _load_active_calendar_sessions(conn)
+    for row in active_rows:
+        day = row["session_date"]
+        if (day.year in released_rows and row["session_type"] == "HOLIDAY"
+                and day.weekday() < 5 and day not in published[day.year]):
+            message = f"official NSE source would reopen {day.isoformat()}; review required"
+            _record_refresh_failure(conn, now, message, retry_at)
+            return {"status": "failure", "released": False, "changed": False, "official_source_sha256": official_sha, "error": message}
+
+    merged_rows = _merge_rows(active_rows, generated_rows, refreshed_years)
     canonical_csv = render_canonical_csv(merged_rows)
     canonical_sha = sha256_text(canonical_csv)
 
-    if _read_previous_observed_sha(conn) == official_sha:
-        _record_refresh_success(conn, now, observed_sha=official_sha, next_attempt=_next_daily_attempt(now))
+    if render_canonical_csv(active_rows) == canonical_csv:
+        _record_refresh_success(
+            conn, now, observed_sha=official_sha, active_version=active_version,
+            coverage_start=merged_rows[0]["session_date"], coverage_end=merged_rows[-1]["session_date"],
+            next_attempt=_next_daily_attempt(now),
+        )
         return {
             "status": "unchanged",
+            "awaiting_release_years": awaiting_release_years,
+            "calendar_version": active_version,
             "released": True,
             "changed": False,
             "refreshed_years": refreshed_years,
@@ -361,6 +394,7 @@ def synchronize_official_calendar(conn: Any, years: Iterable[int], client: Optio
     )
     return {
         "status": "success",
+        "awaiting_release_years": awaiting_release_years,
         "released": True,
         "changed": True,
         "refreshed_years": refreshed_years,

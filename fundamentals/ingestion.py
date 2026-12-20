@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+from backend.assistant.market_history import capture_earnings
 from backend.app.database import get_db_connection
 from fundamentals.features import compute_features_from_rows
 from fundamentals.index_scopes import resolve_index_symbols
@@ -262,6 +263,9 @@ def _write_symbol_state(symbol: str, statement_scope: str, *, status: str, fetch
                 (symbol, statement_scope, status, etag, last_modified, fingerprint, fetched_at,
                  fetched_at if status in {"success", "unchanged"} else None, error, source_url),
             )
+            if (statement_scope == "consolidated" and status in {"success", "unchanged"}
+                    and (source_url or "").endswith("/consolidated/")):
+                capture_earnings(cur, symbol, fetched_at, source_url)
         conn.commit()
     except Exception:
         conn.rollback()

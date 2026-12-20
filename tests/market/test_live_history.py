@@ -87,17 +87,44 @@ def test_off_hours_ttl_serves_cache_for_ten_minutes(deps, fake_kite) -> None:
     assert fake_kite.calls.count("index_quotes") == 1
 
 
-def test_market_hours_fall_back_to_weekday_session(monkeypatch) -> None:
-    def no_calendar(_day):
-        raise RuntimeError("calendar missing")
+def test_market_hours_fail_closed_then_recheck_and_refresh(monkeypatch) -> None:
+    monday = datetime(2026, 12, 14, 10, tzinfo=IST)
+    sessions = iter([None, (monday, monday + timedelta(hours=1)), None])
 
-    monkeypatch.setattr(market_hours, "_load_session", no_calendar)
-    market_hours._session_cache.clear()
-    monday = datetime(2026, 12, 14, tzinfo=IST)
-    assert asyncio.run(is_market_open(monday.replace(hour=10))) is True
-    assert asyncio.run(is_market_open(monday.replace(hour=16))) is False
-    assert asyncio.run(is_market_open(datetime(2026, 12, 13, 10, tzinfo=IST))) is False
-    market_hours._session_cache.clear()
+    def load(_day):
+        if clock == 0:
+            raise RuntimeError("calendar missing")
+        return next(sessions)
+
+    monkeypatch.setattr(market_hours, "_load_session", load)
+    monkeypatch.setattr(market_hours, "_session_cache", {})
+    monkeypatch.setattr(market_hours, "monotonic", lambda: clock)
+    clock = 0
+    assert not asyncio.run(is_market_open(monday))
+    clock += market_hours.OPEN_TTL_SECONDS
+    assert not asyncio.run(is_market_open(monday))  # verified holiday
+    clock += market_hours.SESSION_TTL_SECONDS
+    assert asyncio.run(is_market_open(monday))  # corrected session
+    assert asyncio.run(is_market_open(monday))
+    assert not asyncio.run(is_market_open(monday + timedelta(days=1)))
+    assert len(market_hours._session_cache) == 1
+
+
+def test_market_hours_parse_imported_weekend_special_in_ist(monkeypatch) -> None:
+    from unittest.mock import Mock
+    from backend.app import database
+    from backend.broker_api.market import exchange_calendar
+
+    conn = Mock()
+    session = {"session_type": "SPECIAL", "opens_at": "18:15:00", "closes_at": "19:15:00", "verified": True}
+    monkeypatch.setattr(database, "get_db_connection", lambda: conn)
+    monkeypatch.setattr(exchange_calendar, "get_calendar_sessions", lambda *a, **kw: {"sessions": [session]})
+    monkeypatch.setattr(market_hours, "_session_cache", {})
+    start = datetime(2026, 12, 12, 12, 45, tzinfo=timezone.utc)
+    assert not asyncio.run(is_market_open(start - timedelta(seconds=1)))
+    assert asyncio.run(is_market_open(start))
+    assert not asyncio.run(is_market_open(start + timedelta(hours=1)))
+    conn.close.assert_called_once()
 
 
 def test_market_hours_use_the_exchange_calendar_holiday(monkeypatch) -> None:

@@ -153,6 +153,19 @@ def test_next_day_the_share_is_found_in_the_holding_even_when_kite_calls_it_bse(
     assert view["orders"][0]["strategy"] is None
 
 
+def test_peek_holdings_is_account_bound_and_leaves_the_cache_untouched():
+    cache = owner_views.PortfolioCache()
+    assert cache.peek_holdings("a") is None
+    holding = {"exchange": "NSE", "symbol": "INFY", "quantity": 1}
+    snapshot = {"as_of": "t", "stale": False, "orders": [], "holdings": [{**holding, "pnl": 10}]}
+    cache.read("a", lambda: snapshot)
+    assert cache.peek_holdings("b") is None
+    result = cache.peek_holdings("a")
+    assert result == {"as_of": "t", "stale": False, "holdings": [holding]}
+    result["holdings"][0]["quantity"] = 20
+    assert cache.read("a", lambda: None)["holdings"][0]["quantity"] == 1
+
+
 def test_one_kite_read_is_shared_and_a_failure_keeps_the_last_answer_marked_old(monkeypatch):
     moment = [100.0]
     monkeypatch.setattr(owner_views.clock, "monotonic", lambda: moment[0])

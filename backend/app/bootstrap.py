@@ -25,7 +25,7 @@ from backend.app.background import (
     start_reduction_recovery,
     stop_reduction_recovery,
 )
-from backend.app.schedulers import daily_token_ready, _schedule_daily_token_refresh, _schedule_exchange_calendar_refresh, _schedule_fundamentals_nightly_refresh, _schedule_monthly_index_refresh
+from backend.app.schedulers import daily_token_ready, _schedule_daily_token_refresh, _schedule_exchange_calendar_refresh, _schedule_fundamentals_nightly_refresh, _schedule_daily_index_refresh
 from backend.broker_api.broker_api import (
     schedule_daily_instruments_update,
 )
@@ -905,7 +905,7 @@ async def _app_lifespan(app: FastAPI, writer_changed: asyncio.Event, token_recov
         set_meta("daily_token_gate", {"ready": True, "last_changed_at": datetime.utcnow().isoformat()})
         scheduler_task = asyncio.create_task(_schedule_daily_token_refresh())
         daily_instruments_refresh_task = asyncio.create_task(schedule_daily_instruments_update())
-        index_refresh_task = asyncio.create_task(_schedule_monthly_index_refresh())
+        index_refresh_task = asyncio.create_task(_schedule_daily_index_refresh())
         calendar_refresh_task = asyncio.create_task(_schedule_exchange_calendar_refresh())
         strategy_schedule_task = asyncio.create_task(_strategy_schedule_loop(app))
         fundamentals_sync_task = asyncio.create_task(_schedule_fundamentals_nightly_refresh())
@@ -1023,6 +1023,22 @@ async def _app_lifespan(app: FastAPI, writer_changed: asyncio.Event, token_recov
 
     start_reduction_recovery(app)
 
+    assistant_tasks = []
+    if os.getenv("KITE_ASSISTANT_ENABLED") == "1" and os.getenv("KITE_ASSISTANT_WATCHES") == "1":
+        from backend.assistant import briefs, watches, workflows
+        from backend.market.deps import get_market_deps
+
+        assistant_tasks = [
+            asyncio.create_task(watches.run(SessionLocal, get_market_deps()), name="assistant-watches"),
+            asyncio.create_task(workflows.run(SessionLocal), name="assistant-workflows"),
+            asyncio.create_task(briefs.collect(SessionLocal, app), name="assistant-observations"),
+        ]
+
+    if os.getenv("KITE_ASSISTANT_ENABLED") == "1" and os.getenv("KITE_ASSISTANT_MEMORY_ENABLED") == "1":
+        from backend.assistant import memory_learning
+
+        assistant_tasks.append(asyncio.create_task(memory_learning.run(SessionLocal), name="assistant-memory"))
+
     # Keep long-lived startup objects out of future GC collections.
     gc.collect()
     gc.freeze()
@@ -1031,6 +1047,10 @@ async def _app_lifespan(app: FastAPI, writer_changed: asyncio.Event, token_recov
     
     # Cleanup on shutdown
     set_component_status("app", "stopping", detail="Application shutdown in progress")
+    for task in assistant_tasks:
+        task.cancel()
+    if assistant_tasks:
+        await asyncio.gather(*assistant_tasks, return_exceptions=True)
     # Drain handed-off callbacks before cancelling their calling loops. The
     # writer keeps its lock until the rest of the lifespan has stopped.
     await stop_reduction_recovery(app)

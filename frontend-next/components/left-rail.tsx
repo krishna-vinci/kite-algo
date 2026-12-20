@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { usePathname } from "next/navigation";
 import { useEffect, useState } from "react";
 import {
   BellRing,
@@ -13,11 +14,13 @@ import {
   PanelLeftOpen,
   Settings,
   ShieldAlert,
+  Sparkles,
   Workflow,
   type LucideIcon,
 } from "lucide-react";
 
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { useAssistant } from "@/features/assistant/components/assistant-provider";
 import { usePendingApprovals } from "@/features/strategies/hooks/use-hosted-strategies-queries";
 import { isActive, type NavigationItem } from "@/lib/navigation";
 import { cn } from "@/lib/utils";
@@ -27,6 +30,7 @@ const ICONS: Record<string, LucideIcon> = {
   "/strategies": Workflow,
   "/portfolio": BriefcaseBusiness,
   "/alerts": BellRing,
+  "/assistant": Sparkles,
   "/options": Layers,
   "/journal": BookOpen,
   "/safety": ShieldAlert,
@@ -82,6 +86,16 @@ function NavLink({
   );
 }
 
+const AI_ITEM: NavigationItem = { label: "AI", href: "/assistant", group: "trade" };
+
+/** The assistant's home page. Absent unless the server reports the assistant enabled. Chart Ask buttons still open the panel. */
+function AiNav({ iconOnly = false, onNavigate }: Readonly<{ iconOnly?: boolean; onNavigate?: () => void }>) {
+  const assistant = useAssistant();
+  const active = isActive(AI_ITEM, usePathname() ?? "");
+  if (!assistant?.status) return null;
+  return <NavLink item={AI_ITEM} active={active} iconOnly={iconOnly} onNavigate={onNavigate} />;
+}
+
 const COLLAPSED_KEY = "kite-algo:rail-collapsed";
 
 /** Desktop menu: labelled, grouped by what the owner is doing. Folds to icons to give pages more width. */
@@ -104,6 +118,10 @@ export function LeftRail({ navigation, activeHref }: NavProps) {
       // Storage blocked: the choice lasts until reload.
     }
   }
+  useEffect(() => {
+    document.documentElement.style.setProperty("--rail-w", collapsed ? "56px" : "208px");
+    return () => { document.documentElement.style.removeProperty("--rail-w"); };
+  }, [collapsed]);
   const ToggleIcon = collapsed ? PanelLeftOpen : PanelLeftClose;
   return (
     <aside
@@ -123,6 +141,7 @@ export function LeftRail({ navigation, activeHref }: NavProps) {
         {navigation.map((item, index) => (
           <div key={item.href} className={cn(index > 0 && navigation[index - 1].group !== item.group && "mt-5")}>
             <NavLink item={item} active={isActive(item, activeHref)} iconOnly={collapsed} />
+            {item.href === "/alerts" ? <AiNav iconOnly={collapsed} /> : null}
           </div>
         ))}
       </nav>
@@ -148,7 +167,7 @@ export function BottomTabs({ navigation, activeHref }: NavProps) {
   const [open, setOpen] = useState(false);
   const primary = navigation.filter((item) => item.primary);
   const more = navigation.filter((item) => !item.primary);
-  const moreActive = more.some((item) => isActive(item, activeHref));
+  const moreActive = more.some((item) => isActive(item, activeHref)) || isActive(AI_ITEM, activeHref);
   const tab = "relative flex h-14 flex-col items-center justify-center gap-0.5 text-xs font-medium";
 
   return (
@@ -189,6 +208,7 @@ export function BottomTabs({ navigation, activeHref }: NavProps) {
             <SheetTitle>More</SheetTitle>
           </SheetHeader>
           <div className="flex flex-col gap-1 px-3">
+            <AiNav onNavigate={() => setOpen(false)} />
             {more.map((item) => (
               <NavLink
                 key={item.href}

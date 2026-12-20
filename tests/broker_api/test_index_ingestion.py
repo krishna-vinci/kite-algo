@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 from datetime import datetime, timezone
 from unittest.mock import Mock, patch
@@ -6,7 +7,7 @@ from tests.support.test_support import install_dependency_stubs
 
 install_dependency_stubs()
 
-from backend.broker_api.instruments.index_ingestion import (
+from backend.broker_api.instruments.index_ingestion import (  # noqa: E402
     NIFTY50_MANUAL_BASELINES,
     NIFTYBANK_MANUAL_BASELINES,
     SOURCE_LIST_NIFTY50,
@@ -23,10 +24,40 @@ from backend.broker_api.instruments.index_ingestion import (
     normalize_source_list,
     parse_constituent_csv,
     _resolve_nse_instrument_map,
+    _validate_constituents,
+    mask_unavailable_weights,
 )
 
 
 class IndexIngestionHelpersTests(unittest.TestCase):
+    def test_index_size_and_duplicate_identifiers_are_rejected(self):
+        items = [dict(symbol=f"S{n}", isin_code=f"INE{n:09}", series="EQ", company_name=f"Share {n}") for n in range(50)]
+        _validate_constituents(SOURCE_LIST_NIFTY50, items)
+        for rows in (items[:-1], items + [items[0]], [*items[:-1], items[0]]):
+            with self.assertRaisesRegex(ValueError, "50 unique"):
+                _validate_constituents(SOURCE_LIST_NIFTY50, rows)
+        self.assertEqual(_resolve_nse_instrument_map([{"symbol": "BAJAJ"}], [("BAJAJ-AUTO", 123, "NSE")]), {})
+
+    def test_nifty500_never_needs_weight_review(self):
+        rows = [dict(index_weight=10, points_contribution=3, needs_weight_review=True)]
+        result = mask_unavailable_weights(rows, SOURCE_LIST_NIFTY500)[0]
+        self.assertFalse(result["needs_weight_review"])
+        self.assertIsNone(result["index_weight"])
+        self.assertIsNone(result["points_contribution"])
+
+    def test_undated_defaults_and_duplicate_manual_entries_are_rejected(self):
+        from fastapi import HTTPException
+        from backend.api.routers import ingestion
+
+        with self.assertRaises(HTTPException) as error:
+            asyncio.run(ingestion.seed_default_baseline())
+        self.assertEqual(error.exception.status_code, 409)
+        entry = ingestion.ManualBaselineItem(symbol="S1", weight=50)
+        payload = ingestion.ManualBaselineRequest(entries=[entry, entry])
+        with self.assertRaises(HTTPException) as error:
+            asyncio.run(ingestion.seed_index_baseline_endpoint("Nifty50", payload))
+        self.assertEqual(error.exception.status_code, 422)
+
     def test_nse_series_symbol_wins_over_exact_bse_symbol(self):
         resolved = _resolve_nse_instrument_map(
             [{"symbol": "SCHNEIDER", "series": "EQ"}],

@@ -55,6 +55,7 @@ export type MoverStock = {
 export type MoverSector = { sector: string; weight_pct: number; points: number };
 
 export type MoversData = {
+  weight_basis?: string;
   index: string;
   index_ltp: number;
   index_prev_close: number;

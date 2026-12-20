@@ -1,0 +1,21 @@
+# Optional overlay. Supply the same random service secret to both processes.
+services:
+  finance-app:
+    environment:
+      KITE_ASSISTANT_ENABLED: "1"
+      KITE_ASSISTANT_SECRET: ${KITE_ASSISTANT_SECRET:?provide an assistant secret of at least 32 characters}
+      KITE_ASSISTANT_WATCHES: ${KITE_ASSISTANT_WATCHES:-0}
+      KITE_ASSISTANT_MEMORY_ENABLED: ${KITE_ASSISTANT_MEMORY_ENABLED:-0}
+      KITE_ASSISTANT_MEMORY_REVIEWED: ${KITE_ASSISTANT_MEMORY_REVIEWED:-0}
+      KITE_ASSISTANT_MEMORY_URL: ${KITE_ASSISTANT_MEMORY_URL:-}
+      KITE_ASSISTANT_MEMORY_TOKEN: ${KITE_ASSISTANT_MEMORY_TOKEN:-}
+      KITE_ASSISTANT_NEWSY_FILE: /run/secrets/newsy
+    secrets:
+      - newsy
+  frontend-next:
+    environment:
+      KITE_ASSISTANT_SECRET: ${KITE_ASSISTANT_SECRET:?provide assistant secret}
+      KITE_OPENCODE_GO_KEY: ${KITE_OPENCODE_GO_KEY:?provide OpenCode Go service key}
+secrets:
+  newsy:
+    file: ${KITE_ASSISTANT_NEWSY_FILE:?path to private Newsy client config}

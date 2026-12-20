@@ -33,6 +33,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { AssistantWatches } from "@/features/assistant/components/assistant-watches";
 import { ScopeSelect } from "@/features/alerts/components/scope-select";
 import {
   ChangeFrequencyDialog,
@@ -567,6 +568,7 @@ function AlertsListPageInner() {
           </Table>
         </div>
       )}
+      <AssistantWatches />
     </div>
   );
 }
