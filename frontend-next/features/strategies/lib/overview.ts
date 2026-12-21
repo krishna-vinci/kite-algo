@@ -170,7 +170,7 @@ export function strategyResult(
   let value = strategy.realized_pnl;
   let complete = true;
   for (const item of strategy.holding) {
-    const last = prices.get(item.symbol);
+    const last = prices.get(`${item.exchange}:${item.symbol}`) ?? prices.get(item.symbol);
     if (last && item.average_price != null) value += (last - item.average_price) * item.quantity;
     else complete = false;
   }

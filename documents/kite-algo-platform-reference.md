@@ -1238,6 +1238,7 @@ nothing else. The phone header links entry status to Safety independently of rea
     `/api/holdings_kite` and `/api/orders` need a separate browser Kite session, which the web app does not have.
   - `GET /api/platform/strategies`: one row per strategy plus recent runs.
   - `GET /api/platform/strategies/{id}/trades`: the fills behind one strategy's book.
+  - `GET /api/platform/strategies/{id}/practice-holdings` reads the owner's simulated positions by account and instrument token. The Practice overview uses matching live stream quotes within the page's subscription limit, then dated cash-market closes from the last 30 days. Each fallback requires a verified session and a daily bar updated at least 15 minutes after the close. Missing prices stay unknown. The NIFTY 500 example (source `660f7038497d`) also shows “Why this portfolio?” for a matching saved target, including breadth, the trend window, momentum allocation and ranks. Other versions need review before inheriting those rules. The options overview is separate.
   - A strategy's result is reported only when its fills add up to its book. Otherwise it is `null` ("Not known").
 - Migration `20261209_000063` corrects live fill times when the raw timestamp matches the old UTC-labelled
   clock and the as-of catalog identity stays the same. It stashes the original timestamp in that row's payload

@@ -572,6 +572,74 @@ def strategies_overview(
     }
 
 
+# Only interpret the rules of the reviewed NIFTY 500 example. A renamed setup
+# still works, while an edited strategy cannot inherit an old explanation.
+_NIFTY500_SOURCE = "660f7038497d035ebac351039781c95314e7cc64777e3582b74d4e28efb002f5"
+
+
+def _portfolio_reason(decision, held):
+    if not decision or decision.source_sha256 != _NIFTY500_SOURCE:
+        return None
+    state = decision.next_state or {}
+    target = state.get("target") or {}
+    # A membership removal reuses old signals. A proposed target may also
+    # differ from the actual book after a refusal or partial fill.
+    if not target.get("month") or target.get("day") != decision.day:
+        return None
+    momentum, pullbacks = target["momentum"], target["pullback"]
+    quantities = {key: momentum.get(key, 0) + pullbacks.get(key, 0) for key in target["tokens"]}
+    if quantities != held:
+        return None
+    return {
+        "day": target["day"],
+        "breadth": target["breadth"],
+        "momentum_fraction": target["exposure"],
+        "trend_sessions": 200 if state["before"].get("exposure") == 1 else 150,
+        "ranks": {key: i for i, key in enumerate(target["ranking"], 1) if key in momentum},
+        "pullbacks": list(pullbacks),
+    }
+
+
+def practice_holdings(db, strategy):
+    """Only completed cash-session candles can stand in for a live quote."""
+    scope = dict(owner=strategy.owner_id, sid=strategy.id, account=strategy.default_account_scope)
+    rows = db.execute(text("""
+        SELECT p.exchange || ':' || p.tradingsymbol AS key, p.instrument_token, p.net_quantity,
+               p.product, bar.close, bar.session_date
+        FROM public.strategy_position_projection p
+        LEFT JOIN LATERAL (
+            SELECT c.close, s.session_date
+            FROM public.historical_candles c
+            JOIN public.exchange_calendar_sessions s
+              ON s.exchange=p.exchange AND s.segment='CM'
+             AND s.session_date=CAST(c.ts AT TIME ZONE 'Asia/Kolkata' AS date)
+             AND s.calendar_version=(SELECT max(calendar_version)
+                 FROM public.exchange_calendar_source_documents WHERE exchange=p.exchange AND segment='CM')
+            WHERE c.instrument_token=p.instrument_token AND c.interval='day' AND c.close>0
+              AND c.ts BETWEEN now() - interval '30 days' AND now()
+              AND s.verified AND s.session_type IN ('REGULAR','SPECIAL')
+              AND c.updated_at BETWEEN
+                  ((s.session_date + s.closes_at) AT TIME ZONE 'Asia/Kolkata') + interval '15 minutes' AND now()
+            ORDER BY c.ts DESC LIMIT 1
+        ) bar ON true
+        WHERE p.strategy_id=:sid AND p.account_id=:account AND p.execution_environment='paper'
+          AND p.net_quantity<>0 AND p.identity_kind='canonical' AND p.unresolved_reason IS NULL
+    """), scope).mappings().all()
+    decision = db.execute(text("""
+        SELECT d.next_state, v.source_sha256,
+               CAST(CAST(d.decision_time AT TIME ZONE 'Asia/Kolkata' AS date) AS text) AS day
+        FROM public.hosted_session_decisions d
+        JOIN public.hosted_strategy_versions v ON v.strategy_id=d.strategy_id AND v.id=d.version_id
+        WHERE d.strategy_id=:sid AND d.owner_id=:owner AND d.account_id=:account
+          AND d.execution_environment='paper' AND d.status IN ('delivered','noop')
+        ORDER BY d.revision DESC LIMIT 1
+    """), scope).mappings().first()
+    return {
+        "marks": {r.key: {"token": r.instrument_token, "close": r.close, "day": r.session_date} for r in rows},
+        "reason": _portfolio_reason(decision, {r.key: r.net_quantity for r in rows if r.product == "CNC"}),
+    }
+
+
 def strategy_trades(session_factory: Callable[[], Any], strategy: Any) -> List[Dict[str, Any]]:
     """The strategy's own fills, newest first."""
     fills = [fill for fill in strategy_fills(session_factory, strategy) if not fill.conversion]

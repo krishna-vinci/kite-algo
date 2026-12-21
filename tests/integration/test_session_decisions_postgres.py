@@ -303,3 +303,41 @@ async def test_session_race_fences_crashes_and_replays_one_frozen_plan(worker, m
             assert db.scalar(text("SELECT count(*) FROM public.strategy_plans")) == 1
             assert db.scalar(text("SELECT count(*) FROM public.hosted_session_decisions")) == 5
             assert db.scalar(text("SELECT count(*) FROM public.hosted_session_decisions WHERE status='noop'")) == 4
+
+
+def test_practice_prices_skip_unfinished_bars_and_other_books(worker):
+    from backend.platform.owner_views import practice_holdings
+    from backend.strategies.models import HostedStrategy
+
+    _, factory, _, _ = worker
+    with factory() as db:
+        db.execute(text("""
+            INSERT INTO strategies (id, owner_id, name, account_scope)
+                VALUES ('other','another-owner','another setup','different');
+            INSERT INTO strategy_position_projection
+            (account_id,strategy_id,execution_environment,identity_kind,identity_key,canonical_instrument_id,
+             instrument_token,exchange,tradingsymbol,product,net_quantity,projection_version)
+            VALUES ('kite:paper','setup','paper','canonical','a',gen_random_uuid(),100,'NSE','TEST','CNC',2,1),
+                   ('kite:paper','setup','live','canonical','b',gen_random_uuid(),200,'NSE','LIVE','CNC',3,1),
+                   ('different','other','paper','canonical','c',gen_random_uuid(),300,'NSE','OTHER','CNC',4,1);
+            WITH doc AS (
+                INSERT INTO exchange_calendar_source_documents
+                (exchange,segment,official_source_reference,official_source_document_sha256,
+                 canonical_csv_sha256,parser_version,calendar_version,actor,reason)
+                VALUES ('NSE','CM','test',repeat('a',64),repeat('b',64),'test',9876,'test','test')
+                RETURNING source_document_id
+            )
+            INSERT INTO exchange_calendar_sessions
+            SELECT 'NSE','CM',current_date-n,9876,'REGULAR','09:15','15:30',true,source_document_id
+            FROM doc, generate_series(2,3) n;
+            INSERT INTO historical_candles (instrument_token,interval,ts,open,high,low,close,updated_at)
+            SELECT 100,'day',CAST(current_date-n AS timestamp) AT TIME ZONE 'Asia/Kolkata',90,120,80,
+                   100+n, (current_date-n + time '12:00') AT TIME ZONE 'Asia/Kolkata'
+            FROM generate_series(2,3) n;
+            UPDATE historical_candles SET updated_at=now() WHERE instrument_token=100 AND close=103
+        """))
+        result = practice_holdings(db, db.get(HostedStrategy, "setup"))
+        assert result["marks"] == {"NSE:TEST": {
+            "token": 100, "day": db.scalar(text("SELECT current_date-3")), "close": 103,
+        }}
+        assert result["reason"] is None

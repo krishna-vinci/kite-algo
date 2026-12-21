@@ -9,6 +9,25 @@ export function fetchStrategiesOverview(signal?: AbortSignal) {
   return apiFetch<StrategiesOverview>("/api/platform/strategies", { signal });
 }
 
+export type PracticeHoldings = {
+  marks: Record<string, { token: number; close: string | number | null; day: string | null }>;
+  reason: {
+    day: string;
+    breadth: number;
+    momentum_fraction: number;
+    trend_sessions: number;
+    ranks: Record<string, number>;
+    pullbacks: string[];
+  } | null;
+};
+
+export function fetchPracticeHoldings(strategyId: string, signal?: AbortSignal) {
+  return apiFetch<PracticeHoldings>(
+    `/api/platform/strategies/${encodeURIComponent(strategyId)}/practice-holdings`,
+    { signal },
+  );
+}
+
 export function fetchStrategyTrades(strategyId: string, signal?: AbortSignal) {
   return apiFetch<{ strategy_id: string; trades: StrategyTrade[] }>(
     `/api/platform/strategies/${encodeURIComponent(strategyId)}/trades`,

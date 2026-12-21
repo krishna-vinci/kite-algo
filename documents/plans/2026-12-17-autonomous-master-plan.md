@@ -1311,3 +1311,35 @@ The isolated runtime parsed both official PDFs. Its first dependency comparison 
 **Deployed 21 December before 06:00 IST.** API `57f3b88`, frontend `846004e`, runner `5003aa1`. The [release record](../operations/2026-12-20-assistant-rollout.md#21-december-follow-up) supersedes the external-memory and baseline status in §5.32. The 08:40 production job matched all 50 and 14 constituents to the 30 November report, restored BSE and refreshed all 500 NIFTY 500 identities. At 08:58 all four services were healthy, both inference probes passed and recent earnings coverage was 50/50.
 
 **Live decision.** Live-data observation and paper rehearsal can proceed. No new real-money approval. The seven option projections described in §5.15 persist despite balanced recorded fills by contract and a flat NFO account read. A contract total cannot settle ownership. Match fills by setup before trusting those records. Existing delivery holdings include units outside the trend strategy. No position edits, new orders or permission changes. Keep §4.9 in force. Confirm which research strategies to use before implementing the pair.
+
+### 5.42 Practice holding prices and the NIFTY 500 decision · 21 December 2026
+
+The prior overview could price only 5 of the 15 Practice holdings because it relied on the connected Kite portfolio. The saved quantities and 15 fills matched. The new read-only view uses the paper book, matching stream prices and dated closes. All 15 verified closes for December 21 total ₹99,272.34 against ₹99,490.52 in simulated purchases, a ₹218.18 loss before costs. Ranking, breadth and the trend window describe the saved decision. The 40% rule, strategy source, schedules and grants are unchanged.
+
+**Changed files**
+
+- `backend/api/routers/platform.py` adds the owner-only Practice read.
+- `backend/platform/owner_views.py` scopes marks to the paper book, selects completed daily candles and recognizes the reviewed NIFTY 500 source and matching allocation.
+- `frontend-next/lib/owner/api.ts` types the new response.
+- `frontend-next/lib/owner/queries.ts` loads Practice marks independently of the connected account.
+- `frontend-next/features/strategies/lib/overview.ts` accepts exchange-qualified prices for results.
+- `frontend-next/features/strategies/components/strategy-overview-tab.tsx` shows price sources and the saved investing decision. Options use their separate overview.
+- `tests/platform/test_owner_views.py` checks decision attribution and suppressed explanations on mismatch.
+- `tests/integration/test_session_decisions_postgres.py` checks incomplete candles and isolation of accounts and environments.
+- `frontend-next/features/strategies/components/hosted-strategy-detail-page.test.tsx` covers valuation, ranks, the explanation and a mismatched live tick.
+- `documents/kite-algo-platform-reference.md` records the endpoint, fallback and display restrictions.
+- `documents/plans/2026-12-17-autonomous-master-plan.md` records the checks and release.
+- `AGENT_MEMORY.md` records the handoff.
+
+**Verification** · 24 backend tests, 1 PostgreSQL test on a disposable database at 127.0.0.1:15433 and 32 frontend tests passed. ESLint, TypeScript and the production build passed. A first offline build could not reuse npm layers and was canceled. The standard build reused the cached dependencies.
+
+```sh
+PYTHON_DOTENV_DISABLED=1 .venv/bin/python -m pytest tests/platform/test_owner_views.py -q -x
+SESSION_DECISION_PG_TEST=1 PYTHON_DOTENV_DISABLED=1 .venv/bin/python -m pytest tests/integration/test_session_decisions_postgres.py -q -x -k practice_prices --tb=short --disable-warnings
+cd frontend-next
+npx eslint features/strategies/components/{strategy-overview-tab,hosted-strategy-detail-page.test}.tsx features/strategies/lib/overview.ts lib/owner/{api,queries}.ts
+npx tsc --noEmit
+npx vitest run features/strategies/components/hosted-strategy-detail-page.test.tsx features/strategies/lib/overview.test.ts
+```
+
+**Deployed at 17:14 IST.** API `code-58a8882c76c8`, UI `code-ad9af65cd062`. Verified backup and rollback inventories `rollback-20261221-170834-code-58a8882` and `rollback-20261221-171343-ui-ad9af65`. The first UI candidate failed a browser check because the API represents decimal prices as strings. Normalized the price and covered this exact case before deploying the UI. Chrome at 1366 and 390 px verified 15 closing prices, ranks, valuation, P&L and the saved decision on the final candidate and production. Unauthorized requests, missing IDs and live setups were refused. Two rounds of 23 checks after each rollout, journal replay (23 live and 11 paper), gateway, runner, API, frontend and writer checks passed. No grant, schedule, strategy, migration or broker order changes. Live quote substitution verified with simulated ticks only. Evidence under `_local/practice-overview-20261221/{release.log,ui3/release.log}`. No commit or push.

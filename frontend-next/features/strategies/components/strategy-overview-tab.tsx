@@ -4,12 +4,15 @@ import Link from "next/link";
 
 import { Figure, Figures, LoadError, LoadingRows, Section, Surface } from "@/components/shared/page";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { useInstrumentLimit, useLiveQuotes } from "@/features/live/hooks";
+import { pageBudget } from "@/features/live/keys";
 import { productName } from "@/features/portfolio/order-text";
 import { KeepOvernight, UnknownKeeps } from "@/features/strategies/components/keep-overnight";
 import { useAdmissionPolicy } from "@/features/strategies/hooks/use-hosted-strategies-queries";
 import { runMessage, strategyResult } from "@/features/strategies/lib/overview";
 import {
   dayAndTime,
+  dayName,
   gainClass,
   price,
   rupees,
@@ -17,21 +20,68 @@ import {
   signedRupees,
   units,
 } from "@/lib/format";
+import type { PracticeHoldings } from "@/lib/owner/api";
 import { portfolioPrices } from "@/lib/owner/prices";
-import { useNow, usePortfolio, useStrategyTrades } from "@/lib/owner/queries";
+import { useNow, usePortfolio, usePracticeHoldings, useStrategyTrades } from "@/lib/owner/queries";
 import type { StrategyOverview } from "@/lib/owner/types";
 import { cn } from "@/lib/utils";
 
+function PortfolioReason({ reason }: { reason: NonNullable<PracticeHoldings["reason"]> }) {
+  const { breadth, momentum_fraction: fraction, trend_sessions: sessions, pullbacks } = reason;
+  return (
+    <Section title="Why this portfolio?" note={reason.day}>
+      <Surface className="space-y-2 p-4 text-sm">
+        <p>
+          <strong>{(breadth * 100).toFixed(2)}%</strong> of eligible NIFTY 500 stocks closed above their
+          200-day average. {fraction === 0
+            ? "Breadth fell below 40%, so the momentum target was zero."
+            : `Breadth met the 40% cutoff. The index closed ${fraction === 1 ? "above" : "at or below"} its ${sessions}-day average, setting a ${fraction * 100}% momentum target.`}
+        </p>
+        <p className="text-muted-foreground">
+          {fraction > 0 ? "Momentum selects up to 15 affordable stocks by 252-session return. " : null}
+          {fraction === 1
+            ? "Full momentum allocation left no budget for pullbacks."
+            : `${pullbacks.length} of 5 pullback slots used from the remaining budget.`}
+        </p>
+      </Surface>
+    </Section>
+  );
+}
+
 export function StrategyOverviewTab({ strategy }: Readonly<{ strategy: StrategyOverview }>) {
   const now = useNow();
-  const portfolio = usePortfolio();
+  const paper = strategy.mode === "paper";
+  const portfolio = usePortfolio(!paper);
+  const practice = usePracticeHoldings(strategy.strategy_id, paper && (!!strategy.last_run || strategy.holding.length > 0));
+  const details = paper ? practice.data : undefined;
+  const limit = useInstrumentLimit();
+  const keys = Object.keys(details?.marks ?? {}).slice(0, pageBudget(limit));
+  const quotes = useLiveQuotes(keys, keys.length > 0);
   const trades = useStrategyTrades(strategy.strategy_id);
   const limits = useAdmissionPolicy(strategy.strategy_id);
-  const prices = portfolioPrices(portfolio.data);
+  const prices = new Map(paper ? [] : portfolioPrices(portfolio.data));
+  const closes = new Map<string, string>();
+  for (const [key, mark] of Object.entries(details?.marks ?? {})) {
+    const tick = quotes.get(key);
+    const close = Number(mark.close);
+    if (tick?.freshness === "LIVE" && tick.broker_token === mark.token && tick.last_price != null && tick.last_price > 0) {
+      prices.set(key, tick.last_price);
+    } else if (mark.day && Number.isFinite(close) && close > 0) {
+      prices.set(key, close);
+      closes.set(key, mark.day);
+    }
+  }
+  function lastPrice(row: StrategyOverview["holding"][number]) {
+    if (paper && row.problem) return undefined;
+    return prices.get(paper ? `${row.exchange}:${row.symbol}` : row.symbol);
+  }
   const result = strategyResult(strategy, prices);
+  const resultNote = result?.complete
+    ? (closes.size ? "Includes closing prices, before charges" : "Before charges")
+    : (paper ? "Partial result, before charges" : "Closed trades only, before charges");
   const run = strategy.last_run;
   const value = strategy.holding.reduce<number | null>((sum, row) => {
-    const last = prices.get(row.symbol);
+    const last = lastPrice(row);
     return sum == null || !last ? null : sum + Math.abs(row.quantity) * last;
   }, 0);
 
@@ -42,7 +92,7 @@ export function StrategyOverviewTab({ strategy }: Readonly<{ strategy: StrategyO
           label="Result so far"
           value={result ? signedRupees(result.value) : strategy.fills === 0 || !run ? "No trades yet" : "Not known"}
           tone={result ? gainClass(result.value) : undefined}
-          note={result ? (result.complete ? "Before charges" : "Closed trades only, before charges") : undefined}
+          note={result ? resultNote : undefined}
         />
         <Figure
           label="Holds now"
@@ -80,9 +130,11 @@ export function StrategyOverviewTab({ strategy }: Readonly<{ strategy: StrategyO
       </Figures>
 
       {strategy.mode === "live" ? <UnknownKeeps strategyId={strategy.strategy_id} /> : null}
+      {details?.reason ? <PortfolioReason reason={details.reason} /> : null}
 
       {strategy.holding.length > 0 ? (
         <Section title="What it holds">
+          {paper && practice.isError ? <LoadError what="Practice prices" onRetry={() => void practice.refetch()} /> : null}
           <Surface>
             <Table>
               <TableHeader>
@@ -90,19 +142,33 @@ export function StrategyOverviewTab({ strategy }: Readonly<{ strategy: StrategyO
                   <TableHead>Share</TableHead>
                   <TableHead className="text-right">Quantity</TableHead>
                   <TableHead className="text-right">Bought at</TableHead>
-                  <TableHead className="hidden text-right sm:table-cell">Price now</TableHead>
+                  <TableHead className="hidden text-right sm:table-cell">{paper ? "Latest price" : "Price now"}</TableHead>
                   <TableHead className="text-right">Gain or loss</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {strategy.holding.map((row) => {
-                  const last = prices.get(row.symbol);
+                  const key = `${row.exchange}:${row.symbol}`;
+                  const last = lastPrice(row);
+                  const closeDay = closes.get(key);
+                  const rank = details?.reason?.ranks[key];
+                  const pullback = details?.reason?.pullbacks.includes(key);
                   const gain = last && row.average_price != null ? (last - row.average_price) * row.quantity : null;
                   return (
                     <TableRow key={`${row.exchange}:${row.symbol}:${row.product}`}>
                       <TableCell>
                         <span className="font-medium">{row.symbol}</span>
-                        <span className="block text-muted-foreground">{productName(row.product)}</span>
+                        <span className="block text-muted-foreground">
+                          {productName(row.product)}
+                          {rank ? ` · Momentum #${rank}` : null}
+                          {pullback ? " · Pullback" : null}
+                        </span>
+                        {paper && last ? (
+                          <span className="block text-xs text-muted-foreground">
+                            <span className="sm:hidden">{price(last)} · </span>
+                            {closeDay ? `Close · ${dayName(closeDay, now)}` : "Live"}
+                          </span>
+                        ) : null}
                         {row.problem ? (
                           <span className="block text-warn">Not matched to a known share ({row.problem})</span>
                         ) : row.product === "MIS" && row.quantity > 0 && ["NSE", "BSE"].includes(row.exchange) ? (

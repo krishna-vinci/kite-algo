@@ -5,6 +5,10 @@ import type { ReactElement } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { HostedStrategyDetailPage } from "./hosted-strategy-detail-page";
+import { StrategyOverviewTab } from "./strategy-overview-tab";
+import { useLiveQuotes } from "@/features/live/hooks";
+import { fetchPortfolio, fetchPracticeHoldings } from "@/lib/owner/api";
+import { strategyOverview } from "@/tests/strategy-overview";
 import { hostedKeys } from "@/features/strategies/hooks/keys";
 import { ApiClientError } from "@/lib/api/client";
 import type { AuthorizationStatus, HostedJobSummary, HostedSchedule, HostedStrategy, HostedStrategyOptions, SourceReadiness } from "@/lib/hosted-strategies/types";
@@ -36,7 +40,7 @@ vi.mock("@/lib/hosted-strategies/api", () => ({
   fetchAuthorization: vi.fn(),
   fetchExecutionGrants: vi.fn(),
   fetchExecutionRequests: vi.fn(),
-  fetchAdmissionPolicy: vi.fn(),
+  fetchAdmissionPolicy: vi.fn().mockResolvedValue(null),
   fetchHostedSchedule: vi.fn(),
   fetchHostedScheduleOccurrences: vi.fn(),
   fetchOperatorCalendar: vi.fn(),
@@ -64,9 +68,15 @@ vi.mock("@/lib/owner/strategies-v2", async (importOriginal) => ({
 }));
 
 vi.mock("@/lib/owner/api", () => ({
+  fetchPracticeHoldings: vi.fn(),
   fetchPortfolio: vi.fn().mockRejectedValue(new Error("not needed")),
   fetchStrategiesOverview: vi.fn().mockResolvedValue({ strategies: [], recent_runs: [] }),
   fetchStrategyTrades: vi.fn().mockResolvedValue({ strategy_id: "s-1", trades: [] }),
+}));
+
+vi.mock("@/features/live/hooks", async (original) => ({
+  ...(await original<typeof import("@/features/live/hooks")>()),
+  useLiveQuotes: vi.fn(() => new Map()),
 }));
 
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
@@ -166,6 +176,54 @@ function prime(partial: { strategy?: Partial<HostedStrategy>; options?: Partial<
   vi.mocked(fetchHostedVersions).mockResolvedValue({ versions: [VERSION] });
   vi.mocked(fetchHostedJobs).mockResolvedValue({ jobs: partial.jobs ?? [] });
 }
+
+describe("Practice holdings", () => {
+  const share = { exchange: "NSE", symbol: "ABC", product: "CNC", quantity: 2, average_price: 100 };
+  const setup = strategyOverview({ fills: 1, holding: [share] });
+
+  it("shows dated closes, valuation and the saved allocation without a broker portfolio", async () => {
+    vi.mocked(fetchPortfolio).mockClear();
+    vi.mocked(fetchPracticeHoldings).mockResolvedValueOnce({
+      marks: { "NSE:ABC": { token: 10, close: "105.000000", day: "2026-12-21" } },
+      reason: { day: "2026-12-21", breadth: 239 / 493, momentum_fraction: 1, trend_sessions: 150,
+        ranks: { "NSE:ABC": 2 }, pullbacks: [] },
+    });
+    renderPage(<StrategyOverviewTab strategy={setup} />);
+    const why = await screen.findByRole("region", { name: "Why this portfolio?" });
+    expect(why).toHaveTextContent("48.48%");
+    expect(why).toHaveTextContent("150-day average");
+    expect(why).toHaveTextContent("100% momentum");
+    expect(screen.getByText(/Momentum #2/)).toBeInTheDocument();
+    expect(screen.getByText(/Close ·/)).toBeInTheDocument();
+    expect(screen.getAllByText(/₹105\.00/)).toHaveLength(2);
+    expect(screen.getByText("₹210")).toBeInTheDocument();
+    expect(screen.getAllByText("+₹10")).toHaveLength(2);
+    expect(fetchPortfolio).not.toHaveBeenCalled();
+  });
+
+  it("keeps exchanges separate and rejects a mismatched tick without adding an investing panel", async () => {
+    vi.mocked(fetchPracticeHoldings).mockResolvedValueOnce({
+      marks: { "NSE:ABC": { token: 10, close: 105, day: "2026-12-21" },
+        "BSE:ABC": { token: 11, close: 102, day: "2026-12-21" } },
+      reason: null,
+    });
+    const tick = {
+      freshness: "LIVE", broker_token: 10, origin: "tick", session_state: "open", age_ms: 0,
+      change_absolute: null, change_percent: null, ohlc: null, exchange_timestamp: null,
+      received_at: null, server_time: null,
+    } as const;
+    vi.mocked(useLiveQuotes).mockReturnValue(new Map([
+      ["NSE:ABC", { ...tick, instrument_key: "NSE:ABC", last_price: 110 }],
+      ["BSE:ABC", { ...tick, instrument_key: "BSE:ABC", last_price: 999 }],
+    ]));
+    const other = strategyOverview({ fills: 2, holding: [share, { ...share, exchange: "BSE" }] });
+    renderPage(<StrategyOverviewTab strategy={other} />);
+    expect(await screen.findByText("₹424")).toBeInTheDocument();
+    expect(screen.getByText("+₹24")).toBeInTheDocument();
+    expect(screen.queryByText("Why this portfolio?")).not.toBeInTheDocument();
+    vi.mocked(useLiveQuotes).mockReturnValue(new Map());
+  });
+});
 
 describe("HostedStrategyDetailPage run-now gating", () => {
   beforeEach(() => {

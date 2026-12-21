@@ -530,3 +530,22 @@ def test_setup_risk_keeps_hedges_products_and_unidentified_contracts_separate():
         ("BANKNIFTY", "NRML", "call units", 30, 0), ("NIFTY", "MIS", "call units", 65, 0),
         ("NIFTY", "NRML", "call units", 65, 65), ("NIFTY", "NRML", "put units", 65, 0),
     ]
+
+
+def test_portfolio_reason_uses_the_saved_decision_only_for_matching_nifty_book():
+    from types import SimpleNamespace
+
+    # The immutable v3 publication remains identifiable even when the example changes.
+    published = "660f7038497d035ebac351039781c95314e7cc64777e3582b74d4e28efb002f5"
+    key = "NSE:TEST"
+    target = dict(day="2026-12-21", month="2026-12", momentum={key: 2}, tokens={key: 100},
+                  pullback={}, ranking=["NSE:EXPENSIVE", key], exposure=1, breadth=239 / 493)
+    decision = SimpleNamespace(source_sha256=published, day=target["day"],
+                               next_state={"target": target, "before": {}})
+    assert owner_views._portfolio_reason(decision, {key: 2}) == dict(
+        day=target["day"], breadth=239 / 493, momentum_fraction=1, trend_sessions=150,
+        ranks={key: 2}, pullbacks=[],
+    )
+    assert owner_views._portfolio_reason(decision, {key: 1}) is None
+    decision.source_sha256 = "unrelated"
+    assert owner_views._portfolio_reason(decision, {key: 2}) is None

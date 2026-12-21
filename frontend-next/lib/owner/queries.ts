@@ -3,7 +3,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 
-import { fetchPortfolio, fetchShareChanges, fetchStrategiesOverview, fetchStrategyTrades } from "@/lib/owner/api";
+import { fetchPortfolio, fetchPracticeHoldings, fetchShareChanges, fetchStrategiesOverview, fetchStrategyTrades } from "@/lib/owner/api";
 import { pollEvery } from "@/lib/owner/market";
 
 export const ownerKeys = {
@@ -13,13 +13,23 @@ export const ownerKeys = {
   trades: (strategyId: string) => ["owner", "strategies", strategyId, "trades"] as const,
 };
 
-export function usePortfolio() {
+export function usePortfolio(enabled = true) {
   return useQuery({
+    enabled,
     queryKey: ownerKeys.portfolio,
     queryFn: ({ signal }) => fetchPortfolio(signal),
     refetchInterval: pollEvery(15_000, 300_000),
     refetchOnWindowFocus: true,
     staleTime: 10_000,
+  });
+}
+
+export function usePracticeHoldings(strategyId: string, enabled: boolean) {
+  return useQuery({
+    enabled,
+    queryKey: ["owner", "strategies", strategyId, "practice-holdings"],
+    queryFn: ({ signal }) => fetchPracticeHoldings(strategyId, signal),
+    refetchInterval: pollEvery(30_000, 300_000),
   });
 }
 

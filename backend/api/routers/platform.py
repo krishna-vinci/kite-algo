@@ -398,6 +398,23 @@ def get_strategies_overview(
     return strategies_overview(owner, session_factory=session_factory, next_run=next_run)
 
 
+@router.get("/platform/strategies/{strategy_id}/practice-holdings")
+def get_practice_holdings(
+    strategy_id: str,
+    owner: str = Depends(require_strategy_owner),
+    session_factory: Any = Depends(_platform_db),
+) -> dict:
+    """Read the Practice book without requiring a connected broker portfolio."""
+    from backend.platform.owner_views import practice_holdings
+    from backend.strategies.repository import SqlAlchemyStrategyRepository
+
+    strategy = SqlAlchemyStrategyRepository(session_factory).get_strategy(owner, strategy_id)
+    if strategy is None or strategy.default_execution_mode != "paper":
+        raise HTTPException(404, "Practice setup not found")
+    with session_factory() as db:
+        return practice_holdings(db, strategy)
+
+
 @router.get("/platform/strategies/{strategy_id}/trades")
 def get_strategy_trades(
     strategy_id: str,
