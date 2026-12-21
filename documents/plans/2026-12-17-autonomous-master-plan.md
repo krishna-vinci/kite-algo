@@ -1307,3 +1307,7 @@ PYTHON_DOTENV_DISABLED=1 ASSISTANT_TEST_PG=1 .venv/bin/python -m pytest -q tests
 ```
 
 The isolated runtime parsed both official PDFs. Its first dependency comparison showed an unintended Soup Sieve patch upgrade. Pinned the existing 4.1.5 release. The isolated container needed the credential owner’s UID when running without Linux capabilities. Verified both banks with that UID and a read-only mount. The private file remains mode 0600.
+
+**Deployed 21 December before 06:00 IST.** API `57f3b88`, frontend `846004e`, runner `5003aa1`. The [release record](../operations/2026-12-20-assistant-rollout.md#21-december-follow-up) supersedes the external-memory and baseline status in §5.32. The 08:40 production job matched all 50 and 14 constituents to the 30 November report, restored BSE and refreshed all 500 NIFTY 500 identities. At 08:58 all four services were healthy, both inference probes passed and recent earnings coverage was 50/50.
+
+**Live decision.** Live-data observation and paper rehearsal can proceed. No new real-money approval. The seven option projections described in §5.15 persist despite balanced recorded fills by contract and a flat NFO account read. A contract total cannot settle ownership. Match fills by setup before trusting those records. Existing delivery holdings include units outside the trend strategy. No position edits, new orders or permission changes. Keep §4.9 in force. Confirm which research strategies to use before implementing the pair.

@@ -1300,7 +1300,7 @@ nothing else. The phone header links entry status to Safety independently of rea
 
 ## 12. Known gaps, ranked by production risk
 
-**Optional assistant · PARTIAL.** The deployed app passed off-hours checks. Real stock-news coverage, live session sampling, resource overhead and Hindsight bank configuration remain unqualified. Weekly suggestions require explicit approval. Follows deliver in-app only. The assistant is opt-in and outside execution.
+**Optional assistant · PARTIAL.** The deployed app passed the 21 December pre-open checks. Hindsight is enabled for approved labels. Synthetic bank retention, recall, reflection and removal passed. Real stock-news coverage, live session sampling and resource overhead remain unqualified. Weekly suggestions require explicit approval. Follows deliver in-app only. The assistant is opt-in and outside execution.
 
 **Option ownership · PARTIAL (18 Dec 2026).** Governed live increases now refuse shared
 contracts in either direction. Existing ambiguous ownership requires reconciliation. Protection
