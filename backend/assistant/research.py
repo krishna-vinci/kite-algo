@@ -43,11 +43,11 @@ async def run(factory, owner, body, now):
     return await specialists.analyze(factory, owner, body, now)
 
 
-async def contextualize(db, user, result, scope):
+async def contextualize(db, user, result, scope, kind):
     # Never write these rows to a workflow, shared market cache or conversation.
     card = result["card"]
     try:
-        items = await memory_learning.recall(db, user, scope)
+        items = await memory_learning.recall(db, user, scope, kind)
     except Exception:
         card["warnings"].append("Saved context unavailable.")
         return result
@@ -80,7 +80,7 @@ def build_router(active, factory):
             if isinstance(body, Straddle)
             else "ALL"
         )
-        return await contextualize(db, user, result, scope)
+        return await contextualize(db, user, result, scope, body.kind)
 
     @router.post("/journal")
     async def journal(
@@ -94,6 +94,6 @@ def build_router(active, factory):
             raise HTTPException(422, str(exc)) from None
         if strict:
             return result
-        return await contextualize(db, user, result, body.strategy or "ALL")
+        return await contextualize(db, user, result, body.strategy or "ALL", "journal")
 
     return router

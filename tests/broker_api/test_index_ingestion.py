@@ -269,3 +269,28 @@ class IndexIngestionHelpersTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_monthly_report_matches_wrapped_weight_and_rejects_bad_data():
+    from datetime import date
+    import pytest
+    from backend.broker_api.instruments.index_monthly import parse_report
+
+    month = date(2026, 11, 30)
+    report = "Constituents of NIFTY Bank\nNovember 30, 2026\n"
+    report += "  Long Company Name     7.14\n S1  Finance  55.00   5000\n"
+    report += "".join(f" S{i}   Company   Finance  90.00   5000    7.14\n" for i in range(2, 15))
+    day, rows = parse_report(report, "NiftyBank", month)
+    assert day == month
+    assert rows["S1"]["close"] == 55
+    assert sum(r["weight"] for r in rows.values()) == pytest.approx(100)
+    for bad in (
+        report.replace("S14 ", "S12 "),
+        report.replace("7.14", "8.14", 1),
+        report.replace("November", "October"),
+        report.replace("NIFTY Bank", "NIFTY 50"),
+        report.replace(" 55.00", " 0.00"),
+        report.rsplit(" S14", 1)[0],
+    ):
+        with pytest.raises(ValueError):
+            parse_report(bad, "NiftyBank", month)

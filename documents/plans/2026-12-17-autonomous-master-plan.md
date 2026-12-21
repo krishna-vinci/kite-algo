@@ -1291,3 +1291,19 @@ The NSE cash calendar checks at 05:45 IST. Index lists and derived weight inputs
 [Release record, test commands and outstanding checks](../operations/2026-12-20-assistant-rollout.md). I1–I7 shipped in `65fe6e6`, API journal fix `477cec6` and frontend dependency update `846004e`. Seven migrations applied through `20261220_learning`. One writer and unchanged grants verified. Local memory and research scheduling are enabled. No personal rule was activated. External memory remains off.
 
 Filled only missing bars across 486 verified trading sessions. Monday requires a current roster and fresh earnings. The first eligible new close brief follows the session. Weighted NIFTY attribution still needs a complete baseline including BSE. The calendar ends on 31 December. Verify options priming and session performance at the open. OpenCode Go reported a weekly limit with retry around 05:30 IST. A one-time local check is scheduled at 08:58 IST on 21 December. This release grants no live trading authority.
+
+### 5.33 Dated index factors and Hindsight · 20–21 December 2026
+
+Krishna approved commit and deployment after checks starting after 05:40 IST. Keep grant settings and broker permissions unchanged. Use one [NSE monthly archive](https://www.niftyindices.com/reports/monthly-reports) for the two separate index calculations. Require current constituent matches, use the reported close and index market cap together and preserve the observation date. A replacement without matching data continues to block weights. Hindsight gets approved topic labels and opaque identifiers for lessons. Journal text and source IDs stay local. A related topic can prompt a review question. Approval is still required.
+
+The first run began at 05:41 IST. Both reports from 30 November matched the current NSE rosters, including BSE. Hindsight retention initially timed out. The API now writes verbatim labels to two owner-specific banks, suppresses automatic observations and allows a slow save to finish after the local response. A synthetic two-bank check verified save, recall, structured reflection and deletion. One synthetic reflection took 71 seconds. The review screen returns the local suggestion while enrichment continues. Interactive recall falls back to approved local records after three seconds. DeepSeek and Jev answered both synthetic checks correctly.
+
+**Verification.** Disposable PostgreSQL on port 15433, 122 passed on the final run. Three deprecation warnings. Repeat only with the disposable database, never the production DSN.
+
+```sh
+PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test .venv/bin/alembic -c backend/alembic.ini upgrade head
+PYTHON_DOTENV_DISABLED=1 ASSISTANT_TEST_PG=1 .venv/bin/python -m pytest -q tests/assistant tests/integration/test_assistant*_postgres.py tests/integration/test_observations_postgres.py tests/market/test_movers.py tests/market/test_live_history.py tests/app/test_index_refresh.py tests/integration/test_index_ingestion_postgres.py tests/broker_api/test_index_ingestion.py tests/api/test_algo_worker_api.py::test_worker_index_status_route_locks_v1_contract tests/api/test_algo_worker_api.py::test_worker_index_constituents_route_locks_v1_contract --tb=short
+.venv/bin/ruff check backend/assistant/{memory_learning,memory_routes,research,preferences}.py backend/broker_api/instruments/index_monthly.py tests/app/test_index_refresh.py tests/integration/test_assistant_memory_postgres.py tests/integration/test_index_ingestion_postgres.py
+```
+
+The isolated runtime parsed both official PDFs. Its first dependency comparison showed an unintended Soup Sieve patch upgrade. Pinned the existing 4.1.5 release. The isolated container needed the credential owner’s UID when running without Linux capabilities. Verified both banks with that UID and a read-only mount. The private file remains mode 0600.

@@ -14,6 +14,7 @@ import psycopg2.extras
 import requests
 
 from backend.assistant.market_history import capture_members
+from backend.broker_api.instruments import index_monthly
 from backend.market.index_membership import EXPECTED_MEMBERS, REVIEWED_SOURCES, ROSTER_MAX_AGE_DAYS
 from backend.app.database import SessionLocal, get_db_connection
 from backend.broker_api.session.kite_session import build_kite_client, get_system_access_token
@@ -633,6 +634,70 @@ def _validate_baseline(source_list, existing, baselines):
     return total
 
 
+def _publish_baseline(conn, normalized, existing, updates):
+    with conn.cursor() as cur:
+        _check_publish_target(cur, conn, normalized, existing)
+        cur.execute(
+            """UPDATE public.index_refresh_state SET needs_review=FALSE,
+                   last_live_refresh_at=NULL, updated_at=NOW()
+               WHERE source_list=%s AND complete""", (normalized,),
+        )
+        if not cur.rowcount:
+            raise ValueError("Refresh the official constituent list before reviewing weights.")
+        psycopg2.extras.execute_batch(cur, """
+            UPDATE public.kite_ticker_tickers
+            SET baseline_close=%s, baseline_index_weight=%s, baseline_freefloat_marketcap=%s,
+                baseline_ff_factor=%s, baseline_as_of_date=%s, needs_weight_review=FALSE,
+                weight_source=%s, index_weight=%s, freefloat_marketcap=%s,
+                close=%s, return_attribution=NULL, points_contribution=NULL, last_updated=NULL
+            WHERE instrument_token=%s AND source_list=%s
+        """, updates)
+        if normalized in {SOURCE_LIST_NIFTY50, SOURCE_LIST_NIFTYBANK}:
+            capture_members(cur)
+    conn.commit()
+
+
+def apply_monthly_baseline(name, as_of, rows):
+    """Commit a whole matched basket without presenting month-end prices as live."""
+    conn = get_db_connection()
+    try:
+        existing = _load_existing_rows(conn, name)
+        _validate_baseline(name, existing, rows)
+        state = _load_refresh_state_row(conn, name)
+        if not state.get("complete"):
+            raise ValueError(f"Missing official roster for {name}")
+        if any(r.get("weight_source") in ("manual_confirmed", "nse_monthly")
+               and r.get("baseline_as_of_date") and r["baseline_as_of_date"] >= as_of
+               for r in existing.values()):
+            return False
+        updates = []
+        for symbol, r in existing.items():
+            item = rows[symbol]
+            close, cap = _positive(item["close"]), _positive(item["freefloat_marketcap"])
+            factor = compute_baseline_ff_factor(cap, close)
+            if not _positive(factor):
+                raise ValueError(f"Invalid monthly factor for {symbol}")
+            updates.append((close, item["weight"], cap, factor, as_of, "nse_monthly",
+                            None, None, None, r["instrument_token"], name))
+        _publish_baseline(conn, name, existing, updates)
+        return True
+    finally:
+        conn.close()
+
+
+def refresh_monthly_baselines(names, month):
+    archive = index_monthly.download(month)
+    failed = []
+    for name in names:
+        try:
+            as_of, rows = index_monthly.read_report(archive, name, month)
+            apply_monthly_baseline(name, as_of, rows)
+        except Exception:
+            logger.warning("Could not refresh %s monthly weights", name, exc_info=True)
+            failed.append(name)
+    return failed
+
+
 def apply_manual_baseline_seed(
     source_list: str,
     baselines: Mapping[str, Mapping[str, float]],
@@ -674,28 +739,9 @@ def apply_manual_baseline_seed(
             factor = compute_baseline_ff_factor(ffm, close)
             if not _positive(factor):
                 raise ValueError(f"Invalid free-float factor for {symbol}.")
-            updates.append((close, weight, ffm, factor, confirmed, weight, ffm, close,
+            updates.append((close, weight, ffm, factor, confirmed, "manual_confirmed", weight, ffm, close,
                             row["instrument_token"], normalized))
-        with conn.cursor() as cur:
-            _check_publish_target(cur, conn, normalized, existing)
-            cur.execute(
-                """UPDATE public.index_refresh_state SET needs_review=FALSE,
-                       last_live_refresh_at=NULL, updated_at=NOW()
-                   WHERE source_list=%s AND complete""", (normalized,),
-            )
-            if not cur.rowcount:
-                raise ValueError("Refresh the official constituent list before reviewing weights.")
-            psycopg2.extras.execute_batch(cur, """
-                UPDATE public.kite_ticker_tickers
-                SET baseline_close=%s, baseline_index_weight=%s, baseline_freefloat_marketcap=%s,
-                    baseline_ff_factor=%s, baseline_as_of_date=%s, needs_weight_review=FALSE,
-                    weight_source='manual_confirmed', index_weight=%s, freefloat_marketcap=%s,
-                    close=%s, return_attribution=NULL, points_contribution=NULL, last_updated=NULL
-                WHERE instrument_token=%s AND source_list=%s
-            """, updates)
-            if normalized in {SOURCE_LIST_NIFTY50, SOURCE_LIST_NIFTYBANK}:
-                capture_members(cur)
-        conn.commit()
+        _publish_baseline(conn, normalized, existing, updates)
         return {"source_list": normalized, "status": "success", "updated": len(updates), "missing_symbols": []}
     finally:
         conn.close()

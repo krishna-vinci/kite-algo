@@ -50,3 +50,31 @@ def test_preopen_catchup_and_retry_only_incomplete_lists(monkeypatch):
     assert sleeps[:2] == [1, 300]
     assert sleeps[2] > 23 * 3600
     assert schedulers._preopen_slot(now.replace(hour=10), 8, 40, False).day == 22
+
+
+def test_daily_check_repairs_before_quotes_and_skips_already_dated_reports(monkeypatch):
+    now = datetime(2026, 12, 21, 8, 40, tzinfo=IST)
+    month = now.date().replace(month=11, day=30)
+    calls = []
+    state = dict(complete=True, last_success_at=now, needs_review=True)
+
+    def monthly(names, target):
+        calls.append(("report", names, target))
+        state.update(needs_review=False, baseline_as_of_date=month)
+        return []
+
+    def quotes(names):
+        calls.append(("quotes", names))
+        state["last_live_refresh_at"] = now
+        return {"status": "success"}
+
+    monkeypatch.setattr(
+        schedulers, "get_index_refresh_state", lambda name: state.copy()
+    )
+    monkeypatch.setattr(schedulers, "refresh_monthly_baselines", monthly)
+    monkeypatch.setattr(schedulers, "refresh_live_metrics_for_indices", quotes)
+    for _ in range(2):
+        assert (
+            asyncio.run(schedulers._refresh_index_lists(["Nifty50"], now.date())) == []
+        )
+    assert calls == [("report", ["Nifty50"], month), ("quotes", ["Nifty50"])]

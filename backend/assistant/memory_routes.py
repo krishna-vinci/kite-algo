@@ -1,5 +1,6 @@
 """Local approvals only. No chat tool can mutate these records."""
 
+import asyncio
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -34,9 +35,9 @@ def build_router(memory_owner, factory):
         return await learning.change(db, user, "save", None, body)
 
     @router.post("/reflect")
-    def reflect(user=Depends(memory_owner), db=Depends(factory)):
-        learning.reflect(db, user)
-        return learning.listing(db, user)
+    async def reflect(user=Depends(memory_owner), db=Depends(factory)):
+        await learning.run_once(db, user, learning.reflect, interactive=True)
+        return await asyncio.to_thread(learning.listing, db, user)
 
     @router.post("/{ident}/{action}")
     async def change(

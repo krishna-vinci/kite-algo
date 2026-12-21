@@ -241,3 +241,46 @@ def test_published_basket_reaches_report_and_movers(feed, monkeypatch):
     quotes = {r["tradingsymbol"]: dict(ltp=101, prev_close=100) for r in rows}
     data = movers.compute_movers(rows, quotes, 1000, 1010)
     assert data["residual_points"] == pytest.approx(0)
+
+
+def test_monthly_baseline_reprices_from_report_close_and_repairs_rebalance(feed):
+    from datetime import date
+
+    client, db = feed
+    source = "NiftyBank"
+    client.fetch_text.return_value = csv()
+    indices.refresh_single_index_constituents(source, client=client)
+    day = date(2026, 10, 30)
+    basket = {
+        f"S{i}": dict(
+            weight=100 / 14, close=50 if i == 1 else 100, freefloat_marketcap=5000
+        )
+        for i in range(1, 15)
+    }
+    assert indices.apply_monthly_baseline(source, day, basket)
+    with db.cursor() as cur:
+        cur.execute("""
+            SELECT baseline_ff_factor,baseline_as_of_date,weight_source,index_weight,last_updated
+            FROM kite_ticker_tickers WHERE tradingsymbol='S1'
+        """)
+        assert cur.fetchone() == (100, day, "nse_monthly", None, None)
+    indices.refresh_live_metrics(source, client=client)
+    assert not indices.apply_monthly_baseline(source, day, basket)
+    with db.cursor() as cur:
+        cur.execute(
+            "SELECT index_weight FROM kite_ticker_tickers WHERE tradingsymbol='S1'"
+        )
+        assert float(cur.fetchone()[0]) == pytest.approx(
+            100 * 202 / (202 + sum(range(102, 115))), abs=0.0001
+        )
+    client.fetch_text.return_value = csv(2, 15)
+    indices.refresh_single_index_constituents(source, client=client)
+    with pytest.raises(ValueError, match="each current member"):
+        indices.apply_monthly_baseline(source, day, basket)
+    assert indices.get_index_refresh_state(source)["needs_review"]
+    basket["S15"] = basket.pop("S1")
+    assert indices.apply_monthly_baseline(source, date(2026, 11, 30), basket)
+    assert not indices.get_index_refresh_state(source)["needs_review"]
+    assert not indices.apply_monthly_baseline(source, day, basket)
+    indices.apply_manual_baseline_seed(source, basket, client=client)
+    assert not indices.apply_monthly_baseline(source, date(2026, 11, 30), basket)

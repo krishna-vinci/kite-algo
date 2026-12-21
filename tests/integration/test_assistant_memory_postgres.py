@@ -137,3 +137,88 @@ def test_legacy_outage_never_restores_preference(sessions, monkeypatch):  # noqa
         None,
     )
     assert learning.listing(sessions, "app:user")["pending_cleanup"] == 1
+
+
+def test_scoped_recall_and_reflection_only_share_labels(client, monkeypatch, sessions):  # noqa: F811
+    monkeypatch.setenv("KITE_ASSISTANT_MEMORY_REVIEWED", "1")
+    calls, ids = [], []
+
+    async def remote(owner, path, payload=None, **kwargs):
+        calls.append((path, payload))
+        assert kwargs["journal"]
+        if path == "/memories":
+            ids.append(payload["items"][0]["document_id"])
+            return {"success": True}
+        if path == "/reflect":
+            assert (
+                set(payload["tags"]) == set(ids)
+                and payload["tags_match"] == "any_strict"
+            )
+            return {
+                "structured_output": {"topic": "volatility"},
+                "text": "untrusted prose",
+            }
+        assert path == "/memories/recall" and "volatility" in payload["query"]
+        return {"results": [{"document_id": x} for x in ("invalid", *ids)]}
+
+    monkeypatch.setattr(preferences, "memory", remote)
+    for i in range(2):
+        client.post(
+            "/memory",
+            json=dict(
+                approved=True,
+                kind="lesson",
+                text=f"private {i} breadth versus IV 3894",
+                scope="private-strategy",
+                source_id=f"private-source-{i}",
+            ),
+        ).raise_for_status()
+    state = client.post("/memory/reflect", json={}).json()
+    draft = next(r for r in state["items"] if r["status"] == "suggested")
+    assert "Did volatility" in draft["text"] and "untrusted" not in str(state)
+    assert set(draft["citations"]) == set(ids)
+    client.post("/memory/reflect", json={}).raise_for_status()
+    assert [path for path, _ in calls].count("/reflect") == 1
+    items = asyncio.run(
+        learning.recall(sessions, "app:one", "private-strategy", "derivatives")
+    )
+    assert [item["id"] for item in items] == ids
+    assert (
+        "private" not in str(calls) and "3894" not in calls[0][1]["items"][0]["content"]
+    )
+
+
+def test_slow_remote_save_survives_response_and_concurrent_forget(
+    client,
+    monkeypatch,
+    sessions,  # noqa: F811
+):
+    from backend.assistant.memory_routes import New
+
+    monkeypatch.setenv("KITE_ASSISTANT_MEMORY_REVIEWED", "1")
+    owner = "app:one"
+    release = asyncio.Event()
+    calls = []
+
+    async def delayed(who, path, payload=None, **kwargs):
+        calls.append(path)
+        if payload:
+            await release.wait()
+        return {"success": True}
+
+    monkeypatch.setattr(preferences, "memory", delayed)
+
+    async def check():
+        values = New(kind="lesson", text="Check breadth", approved=True)
+        state = await learning.change(sessions, owner, "save", None, values)
+        saved = state["items"][0]
+        assert not saved["synced"] and calls == ["/memories"]
+        learning._change(sessions, owner, "forget", saved["id"], None)
+        release.set()
+        await learning.maintain(sessions)
+        await learning.maintain(sessions)
+        state = learning.listing(sessions, owner)
+        assert not state["items"] and not state["pending_cleanup"]
+        assert calls == ["/memories", "/documents/" + saved["id"]]
+
+    asyncio.run(check())

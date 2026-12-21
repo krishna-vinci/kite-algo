@@ -11,8 +11,10 @@ from backend.broker_api.instruments.index_ingestion import (
     get_index_refresh_state,
     list_supported_index_source_lists,
     refresh_supported_indices,
+    refresh_monthly_baselines,
     refresh_live_metrics_for_indices,
 )
+from backend.broker_api.instruments.index_monthly import report_month
 from backend.app.monitor import heartbeat, set_component_status, set_meta
 from backend.platform.owner_alerts import alert_owner_nowait
 
@@ -356,25 +358,43 @@ async def _refresh_index_lists(source_lists, today):
         result = await asyncio.to_thread(refresh_supported_indices, due)
         set_meta("index_refresh_scheduler", {"last_result": result})
 
-    # Verify the committed generations. A price refresh cannot repair an
-    # incomplete company list or supply factors for a new constituent.
-    missing, quotes, review = [], [], []
+    # A monthly report can repair a changed roster only when every symbol matches.
+    missing, quotes, review, monthly = [], [], [], []
+    month = report_month(today)
+    states = {}
     for name in source_lists:
         state = await asyncio.to_thread(get_index_refresh_state, name)
         refreshed = state.get("last_success_at")
         if not state.get("complete") or not refreshed or refreshed.astimezone(ZoneInfo("Asia/Kolkata")).date() != today:
             missing.append(name)
         elif name in ("Nifty50", "NiftyBank"):
-            quoted = state.get("last_live_refresh_at")
-            if state.get("needs_review"):
-                review.append(name)
-            elif not quoted or quoted < refreshed:
-                quotes.append(name)
+            states[name] = state
+            baseline = state.get("baseline_as_of_date")
+            if (state.get("needs_review") or state.get("weight_basis") == "legacy_estimate"
+                    or (baseline and baseline < month.replace(day=1))):
+                monthly.append(name)
+    failed = []
+    if monthly:
+        try:
+            failed = await asyncio.to_thread(refresh_monthly_baselines, monthly, month)
+        except Exception as exc:
+            logging.warning("NSE monthly archive unavailable: %s", exc)
+            failed = monthly
+    for name, state in states.items():
+        if name in monthly:
+            state = await asyncio.to_thread(get_index_refresh_state, name)
+        quoted = state.get("last_live_refresh_at")
+        if state.get("needs_review"):
+            review.append(name)
+        elif not quoted or quoted < state["last_success_at"]:
+            quotes.append(name)
     if quotes:
         result = await asyncio.to_thread(refresh_live_metrics_for_indices, quotes)
         set_meta("index_refresh_scheduler", {"last_runtime_result": result})
         if result.get("status") != "success":
             raise RuntimeError("Incomplete quotes for " + ", ".join(quotes))
+    if failed:
+        raise RuntimeError("Monthly weight refresh pending for " + ", ".join(failed))
     if missing:
         raise RuntimeError("Incomplete index membership for " + ", ".join(missing))
     set_meta("index_refresh_scheduler", {"last_success_at": datetime.utcnow().isoformat(), "review": review})

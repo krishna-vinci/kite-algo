@@ -22,6 +22,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     gdb \
+    poppler-utils \
     libpq5 \
     && rm -rf /var/lib/apt/lists/*
 

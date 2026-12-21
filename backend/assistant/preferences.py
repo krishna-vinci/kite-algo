@@ -3,6 +3,7 @@
 import asyncio
 from hashlib import sha256
 import os
+from pathlib import Path
 from urllib.parse import urlsplit
 from ipaddress import ip_address
 from uuid import uuid4
@@ -86,6 +87,9 @@ def _forget(factory, owner, scope):
             return row.id
 
 
+_configured = set()
+
+
 async def memory(owner, path, payload=None, *, journal=False):
     if not remote_enabled():
         raise ValueError("Remote memory disabled")
@@ -99,13 +103,41 @@ async def memory(owner, path, payload=None, *, journal=False):
         + path
     )
     token = os.getenv("KITE_ASSISTANT_MEMORY_TOKEN")
+    if token_file := os.getenv("KITE_ASSISTANT_MEMORY_TOKEN_FILE"):
+        try:
+            token = Path(token_file).read_text(encoding="utf-8").strip()
+        except OSError:
+            raise ValueError("Memory credential unavailable") from None
+        if not token or not token.isascii() or any(c.isspace() for c in token):
+            raise ValueError("Invalid memory credential")
     headers = {"Authorization": f"Bearer {token}"} if token else {}
-    async with httpx.AsyncClient(timeout=5, trust_env=False, headers=headers) as client:
+    # Synchronous retention and reflection involve inference. Interactive
+    # recall and save paths have their own short budgets and local fallback.
+    timeout = {"/memories": 90, "/reflect": 180}.get(path, 6)
+    async with httpx.AsyncClient(
+        timeout=timeout, trust_env=False, headers=headers
+    ) as client:
         if payload is None:
             response = await client.delete(url)
             if response.status_code != 404:
                 response.raise_for_status()
             return {}
+        if path == "/memories":
+            # The application has already reduced each lesson to safe labels.
+            # Avoid extracting them again or generating uncited observations.
+            root = url.removesuffix(path)
+            if root not in _configured:
+                profile = await client.put(
+                    root,
+                    json={
+                        "name": "Kite Journal" if journal else "Kite Research",
+                        "retain_extraction_mode": "verbatim",
+                        "enable_observations": False,
+                        "enable_reranking": False,
+                    },
+                )
+                profile.raise_for_status()
+                _configured.add(root)
         response = await client.post(url, json=payload)
         response.raise_for_status()
         return response.json()
