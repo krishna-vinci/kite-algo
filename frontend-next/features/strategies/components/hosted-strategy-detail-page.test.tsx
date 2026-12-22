@@ -181,6 +181,13 @@ describe("Practice holdings", () => {
   const share = { exchange: "NSE", symbol: "ABC", product: "CNC", quantity: 2, average_price: 100 };
   const setup = strategyOverview({ fills: 1, holding: [share] });
 
+  it("does not show an unpublished Practice fill as a flat book", () => {
+    renderPage(<StrategyOverviewTab strategy={{ ...setup, holding: [], holdings_updating: true }} />);
+    expect(screen.getByRole("status")).toHaveTextContent("Updating Practice holdings");
+    expect(screen.queryByText("Nothing")).toBeNull();
+    expect(screen.queryByText("No trades yet")).toBeNull();
+  });
+
   it("shows dated closes, valuation and the saved allocation without a broker portfolio", async () => {
     vi.mocked(fetchPortfolio).mockClear();
     vi.mocked(fetchPracticeHoldings).mockResolvedValueOnce({

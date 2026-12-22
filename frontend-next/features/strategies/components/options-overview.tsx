@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useMemo } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 
 import { Button } from "@/components/ui/button";
 import { ExitRulesCard } from "@/features/strategies/components/exit-rules-card";
@@ -52,6 +52,87 @@ export function PositionTable({ row }: Readonly<{ row: StrategyRowV2 }>) {
   );
 }
 
+const STALE_MS = 30_000;
+
+/** e.g. "21 Dec 2026, 10:12 IST". An unreadable stamp is shown as unknown. */
+function ist(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "time unknown";
+  return `${date.toLocaleString("en-IN", { timeZone: "Asia/Kolkata", day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23" })} IST`;
+}
+
+function useClock(): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 5_000);
+    return () => clearInterval(timer);
+  }, []);
+  return now;
+}
+
+const INTERVENTION: Record<string, string> = {
+  waiting: "Waiting for you",
+  claimed: "Claimed, being handled",
+  takeover: "Manual takeover in progress",
+  resolved: "Resolved",
+};
+
+/**
+ * Four facts about one open run: the exit nearest to firing, the last check on record, the legs left and any manual
+ * intervention. It reports records only. It never says the position is covered, and an absent record is not a good sign.
+ */
+function ProtectionGlance({ row }: Readonly<{ row: StrategyRowV2 }>) {
+  const now = useClock();
+  const check = row.protection_check;
+  const checkedAt = check?.checked_at ?? null;
+  const stale = checkedAt != null && now - Date.parse(checkedAt) > STALE_MS;
+  const state = check?.intervention ?? null;
+  const open = state != null && state !== "resolved";
+  const late = open && check?.deadline != null && Date.parse(check.deadline) < now;
+  const exit = row.nearest_exit;
+  const legs = row.holdings.length;
+
+  const item = (name: string, body: ReactNode) => (
+    <div className="min-w-0">
+      <dt className="text-xs text-dim">{name}</dt>
+      <dd className="mt-0.5 break-words">{body}</dd>
+    </div>
+  );
+  return (
+    <section aria-label="Protection at a glance" className="mt-1 px-4 py-3">
+      <dl className="grid grid-cols-2 gap-x-4 gap-y-3 sm:grid-cols-4">
+        {item("Active exit", exit ? <>{exit.label}{exit.distance_text ? <span className="block text-xs text-muted-foreground">{exit.distance_text}</span> : null}</> : "None found")}
+        {item(
+          "Last recorded check",
+          check === undefined ? "Not available" : checkedAt == null ? "No check recorded" : (
+            <>
+              <time dateTime={checkedAt}>{ist(checkedAt)}</time>
+              {stale ? <span className="block text-xs font-medium text-warn">Stale · over 30 seconds old</span> : null}
+              {check?.incomplete ? <span className="block text-xs font-medium text-warn">Incomplete</span> : null}
+            </>
+          ),
+        )}
+        {item("Legs left", `${legs} ${legs === 1 ? "leg" : "legs"}`)}
+        {item(
+          "Manual intervention",
+          check === undefined ? "Not available" : state == null ? "None recorded" : (
+            <>
+              {state === "waiting" ? <span className="block font-medium text-warn">Action needed</span> : null}
+              <span className={open ? "font-medium" : undefined}>{INTERVENTION[state] ?? `${state.charAt(0).toUpperCase()}${state.slice(1).replace(/_/g, " ")}`}</span>
+              {open && check?.deadline ? (
+                <span className={`block text-xs ${late ? "font-medium text-warn" : "text-muted-foreground"}`}>
+                  {late ? "Deadline passed" : "Act by"} <time dateTime={check.deadline}>{ist(check.deadline)}</time>
+                </span>
+              ) : null}
+            </>
+          ),
+        )}
+      </dl>
+      <p className="mt-2 text-xs text-muted-foreground">Records only. The last check does not show the position is covered right now.</p>
+    </section>
+  );
+}
+
 /** "1 lot, 65 per leg" when every leg holds the same quantity. */
 function lotsText(row: StrategyRowV2): string | null {
   const sizes = new Set(row.holdings.map((holding) => Math.abs(holding.quantity)));
@@ -76,6 +157,7 @@ export function OptionsOverview({ row, onEdit }: Readonly<{ row: StrategyRowV2; 
 
   return (
     <>
+      {runId && row.holdings.length > 0 && row.holdings.every((leg) => leg.run_id === runId) ? <ProtectionGlance row={row} /> : null}
       <div className="mt-1 grid border-y lg:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)] lg:divide-x max-lg:divide-y">
         <section aria-label="Open run" className="min-w-0 px-4 py-3.5">
           <header className="mb-2 flex min-h-8 items-center gap-3">

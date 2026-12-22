@@ -51,9 +51,10 @@ function PortfolioReason({ reason }: { reason: NonNullable<PracticeHoldings["rea
 export function StrategyOverviewTab({ strategy }: Readonly<{ strategy: StrategyOverview }>) {
   const now = useNow();
   const paper = strategy.mode === "paper";
+  const updating = paper && strategy.holdings_updating;
   const portfolio = usePortfolio(!paper);
-  const practice = usePracticeHoldings(strategy.strategy_id, paper && (!!strategy.last_run || strategy.holding.length > 0));
-  const details = paper ? practice.data : undefined;
+  const practice = usePracticeHoldings(strategy.strategy_id, paper && !updating && (!!strategy.last_run || strategy.holding.length > 0));
+  const details = paper && !updating ? practice.data : undefined;
   const limit = useInstrumentLimit();
   const keys = Object.keys(details?.marks ?? {}).slice(0, pageBudget(limit));
   const quotes = useLiveQuotes(keys, keys.length > 0);
@@ -75,7 +76,7 @@ export function StrategyOverviewTab({ strategy }: Readonly<{ strategy: StrategyO
     if (paper && row.problem) return undefined;
     return prices.get(paper ? `${row.exchange}:${row.symbol}` : row.symbol);
   }
-  const result = strategyResult(strategy, prices);
+  const result = updating ? null : strategyResult(strategy, prices);
   const resultNote = result?.complete
     ? (closes.size ? "Includes closing prices, before charges" : "Before charges")
     : (paper ? "Partial result, before charges" : "Closed trades only, before charges");
@@ -87,18 +88,19 @@ export function StrategyOverviewTab({ strategy }: Readonly<{ strategy: StrategyO
 
   return (
     <div className="flex flex-col gap-8">
+      {updating ? <p role="status">Updating Practice holdings from fills. This page refreshes automatically.</p> : null}
       <Figures>
         <Figure
           label="Result so far"
-          value={result ? signedRupees(result.value) : strategy.fills === 0 || !run ? "No trades yet" : "Not known"}
+          value={updating ? "Updating" : result ? signedRupees(result.value) : strategy.fills === 0 || !run ? "No trades yet" : "Not known"}
           tone={result ? gainClass(result.value) : undefined}
           note={result ? resultNote : undefined}
         />
         <Figure
           label="Holds now"
-          value={strategy.holding.length === 0 ? "Nothing" : value == null ? "Value not known" : rupees(value)}
+          value={updating ? "Updating" : strategy.holding.length === 0 ? "Nothing" : value == null ? "Value not known" : rupees(value)}
           note={
-            strategy.holding.length > 0
+            !updating && strategy.holding.length > 0
               ? strategy.holding.map((row) => `${units(row.quantity)} ${row.symbol}`).join(", ")
               : undefined
           }
@@ -132,7 +134,7 @@ export function StrategyOverviewTab({ strategy }: Readonly<{ strategy: StrategyO
       {strategy.mode === "live" ? <UnknownKeeps strategyId={strategy.strategy_id} /> : null}
       {details?.reason ? <PortfolioReason reason={details.reason} /> : null}
 
-      {strategy.holding.length > 0 ? (
+      {!updating && strategy.holding.length > 0 ? (
         <Section title="What it holds">
           {paper && practice.isError ? <LoadError what="Practice prices" onRetry={() => void practice.refetch()} /> : null}
           <Surface>
@@ -199,7 +201,7 @@ export function StrategyOverviewTab({ strategy }: Readonly<{ strategy: StrategyO
       ) : null}
 
       <Section title="Trades" note={strategy.mode === "live" ? undefined : "on practice"}>
-        {trades.isLoading ? (
+        {updating || trades.isLoading ? (
           <Surface>
             <LoadingRows rows={2} />
           </Surface>

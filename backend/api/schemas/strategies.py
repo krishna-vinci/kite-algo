@@ -1305,7 +1305,15 @@ class SetupRisk(BaseModel):
     concentration: list[SetupConcentration]
 
 
+class RecordedProtectionCheck(BaseModel):
+    checked_at: datetime | None
+    incomplete: bool
+    intervention: str | None
+    deadline: datetime | None
+
+
 class StrategyOverviewRow(StrategyActionResult):
+    protection_check: RecordedProtectionCheck | None = None
     risk: SetupRisk
     name: str
     type: Literal["options_trade", "code"]

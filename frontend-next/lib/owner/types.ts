@@ -115,6 +115,7 @@ export type StrategyRun = {
 };
 
 export type StrategyOverview = {
+  holdings_updating?: boolean;
   strategy_id: string;
   name: string;
   description: string | null;

@@ -10,7 +10,7 @@ from backend.options.execution.durable_store import DurableOptionRunStore
 from backend.options.protection.policy_edit import number, option_rule_views, rule_view
 from backend.options.protection.staged_exit import StagedStructureExit, known_run_legs, unresolved_stage_claim
 from backend.options.strategy.ready_made import READY_MADE_STRUCTURES
-from backend.platform.owner_views import _last_log_lines, _latest_per_strategy
+from backend.platform.owner_views import _last_log_lines, _latest_per_strategy, pending_practice_books
 from backend.platform.reason_text import is_missed_run, reason_text
 from backend.platform.strategy_pnl import StrategyPnlContext, get_strategy_pnl, mark, pnl_context
 from backend.strategies.admission import margin_max_age_seconds
@@ -68,6 +68,22 @@ def _timestamp(value):
         return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
     except (AttributeError, TypeError, ValueError):
         return None
+
+
+def _protection_check(run, open_ids):
+    """A persisted observation belongs to one structure, never a whole setup."""
+    if not run or open_ids != {run.strategy_run_id}:
+        return None
+    observations = run.metadata.get("protection_metric_observations") or {}
+    times = [_timestamp(v.get("checked_at") or v.get("observed_at"))
+             for v in observations.values() if isinstance(v, dict)]
+    incident = (run.metadata.get("manual_intervention") or {}).get("incident") or {}
+    return {
+        "checked_at": max((stamp for stamp in times if stamp), default=None),
+        "incomplete": bool(run.metadata.get("protection_metric_errors")),
+        "intervention": incident.get("state"),
+        "deadline": _timestamp(incident.get("deadline")) if incident.get("state") == "waiting" else None,
+    }
 
 
 def _contract(leg, run):
@@ -422,6 +438,7 @@ def overview(session_factory, owner, *, next_run, ticks, now):
         ).where(request.owner_id == owner, request.strategy_id.in_(ids),
                 request.hold_status.in_(PENDING_COMMITMENT_STATUSES))):
             holds[hold.strategy_id, hold.account_id, hold.execution_environment].append(hold)
+        pending = pending_practice_books(db, ids)
         books = defaultdict(list)
         for row in db.scalars(select(StrategyPositionProjection).where(
             StrategyPositionProjection.strategy_id.in_(ids), StrategyPositionProjection.net_quantity != 0,
@@ -450,7 +467,7 @@ def overview(session_factory, owner, *, next_run, ticks, now):
     try:
         return {"strategies": [
             _view(strategy, schedules, latest_job, latest_request, occurrences, logs, requests_by_strategy, unknown,
-                  active, books, runs, owner_rows, runtimes, plans, broker_flat, broker, next_run, ticks, now, holds)
+                  active, books, runs, owner_rows, runtimes, plans, broker_flat, broker, next_run, ticks, now, holds, pending)
             for strategy in strategies
         ]}
     finally:
@@ -458,11 +475,13 @@ def overview(session_factory, owner, *, next_run, ticks, now):
 
 
 def _view(strategy, schedules, jobs, requests, occurrences, logs, approvals, unknown, active, books,
-          runs, owner_rows, runtimes, plans, broker_flat, broker, next_run, ticks, now, holds):
+          runs, owner_rows, runtimes, plans, broker_flat, broker, next_run, ticks, now, holds, pending):
     sid, mode = strategy.id, strategy.default_execution_mode
     key = sid, mode
     schedule, job, request, occurrence = schedules.get(sid), jobs.get(sid), requests.get(sid), occurrences.get(sid)
-    pnl = get_strategy_pnl(sid, mode)
+    updating = mode == "paper" and (sid, strategy.default_account_scope) in pending
+    pnl = (dict(today=None, total=None, realized=None, unrealized=None, as_of=now)
+           if updating else get_strategy_pnl(sid, mode))
     averages = pnl_context.get().averages.get(key, {})
     selected = [(link, run) for link, run in runs.get(sid, []) if link.execution_environment == mode]
     residue = []
@@ -559,6 +578,8 @@ def _view(strategy, schedules, jobs, requests, occurrences, logs, approvals, unk
         code = "FAILED_WITH_OPEN_POSITION"
 
     tab, state = _status(strategy, schedule, status, holdings, sid in active, approval, code, failed, one_off, finished)
+    if updating and not code and not run and strategy.archived_at is None:
+        tab, state = "active", "running"
     if strategy.archived_at is not None:
         code = None
     if raw:
@@ -589,15 +610,16 @@ def _view(strategy, schedules, jobs, requests, occurrences, logs, approvals, unk
     return {
         "strategy_id": sid, "name": strategy.name, "type": "options_trade" if shape else "code",
         "template_key": template_key, "mode": mode, "tab": tab, "state": state,
-        "state_text": "The strategy is archived." if tab == "archived" else (
+        "state_text": "Updating Practice holdings from fills." if updating and not code else "The strategy is archived." if tab == "archived" else (
             "The strategy is holding open positions and its schedule is paused."
             if state == "holding" and schedule_enabled is False else _STATE_TEXT[state]
         ),
         "needs_action": {"code": code, "text": _ACTION_TEXT[code]} if code else None,
         "incident": incident,
         "risk": _setup_risk(holdings, holds[sid, strategy.default_account_scope, mode], now),
-        "holds_text": _short_holdings(holdings, run, shape), "holdings": holdings, "pnl": pnl,
+        "holds_text": "Updating holdings" if updating else _short_holdings(holdings, run, shape), "holdings": holdings, "pnl": pnl,
         "nearest_exit": _nearest(triggers),
+        "protection_check": _protection_check(run, open_ids),
         "next_run_text": _next_text(params, run, schedule, next_run, one_off),
         "outcome_text": (
             _close_text(runtime, run, pnl) if finished else (

@@ -245,6 +245,25 @@ def test_overview_reports_one_row_per_strategy(session_factory, monkeypatch):
     assert (live["fills"], live["realized_pnl"], live["holding"][0]["average_price"]) == (2, None, None)
 
 
+def test_practice_fill_pending_never_claims_flat_or_zero_pnl(session_factory):
+    from backend.platform import strategy_overview
+    from backend.strategies.attribution_models import StrategyProjectionState
+
+    with session_factory.begin() as db:
+        _strategy(db, mode="paper")
+        db.add(StrategyProjectionState(account_id=ACCOUNT, strategy_id="hs_1", execution_environment="paper"))
+    view = owner_views.strategies_overview(OWNER, session_factory=session_factory, next_run=lambda _: None)
+    row = view["strategies"][0]
+    assert row["holdings_updating"] and row["realized_pnl"] is None
+    summary = strategy_overview.overview(session_factory, OWNER, next_run=lambda _: None, ticks={}, now=NOW)
+    row = summary["strategies"][0]
+    assert row["holds_text"] == "Updating holdings" and row["pnl"]["total"] is None
+    with session_factory.begin() as db:
+        db.query(StrategyProjectionState).one().last_rebuild_at = NOW
+    view = owner_views.strategies_overview(OWNER, session_factory=session_factory, next_run=lambda _: None)
+    assert not view["strategies"][0]["holdings_updating"]
+
+
 def test_v2_pnl_uses_average_cost_and_last_close_for_a_carried_book(session_factory, monkeypatch):
     from backend.platform import strategy_pnl
 
@@ -281,6 +300,22 @@ def test_v2_pnl_preserves_unknown_journal_values(monkeypatch):
     }
     monkeypatch.setattr(strategy_pnl, "strategy_pnl", lambda *args, **kwargs: {**expected, "net": None})
     assert strategy_pnl.get_strategy_pnl("hs_1", "live") == expected
+
+
+def test_protection_check_is_scoped_to_one_held_structure():
+    from types import SimpleNamespace
+    from backend.platform.strategy_overview import _protection_check
+
+    run = SimpleNamespace(strategy_run_id="run", metadata={
+        "protection_metric_observations": {"index": {"checked_at": NOW.isoformat()}},
+        "protection_metric_errors": {"index": "unavailable"},
+        "manual_intervention": {"incident": {"state": "waiting", "deadline": NOW.isoformat()}},
+    })
+    assert _protection_check(run, {"run"}) == dict(
+        checked_at=NOW, incomplete=True, intervention="waiting", deadline=NOW,
+    )
+    assert _protection_check(run, {"other", "run"}) is None
+    assert _protection_check(run, set()) is None
 
 
 def test_v2_option_overview_does_not_report_flat_run_legs():

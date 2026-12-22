@@ -92,8 +92,22 @@ export type SetupRisk = {
   }[];
 };
 
+/**
+ * The last recorded protection check of a single-run position and any manual-intervention incident.
+ * A record of what happened, not a statement that anything is being monitored now.
+ * `intervention` is waiting, claimed, takeover, resolved or another state; null when no incident was recorded.
+ */
+export type ProtectionCheck = {
+  checked_at: string | null;
+  incomplete: boolean;
+  intervention: string | null;
+  deadline: string | null;
+};
+
 export type StrategyRowV2 = {
   risk?: SetupRisk;
+  /** Absent: the server does not report it (or the row is not a single run). Null: nothing recorded. */
+  protection_check?: ProtectionCheck | null;
   strategy_id: string;
   name: string;
   type: StrategyKind;

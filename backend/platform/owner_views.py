@@ -24,6 +24,7 @@ from backend.strategies.attribution import SqlAttributionStore
 from backend.strategies.attribution_models import (
     StrategyPlanOptionRun,
     StrategyPositionProjection,
+    StrategyProjectionState,
     StrategyRunBinding,
     StrategyScheduleOccurrence,
 )
@@ -424,6 +425,16 @@ def _option_attention(session: Any, ids: Sequence[str]) -> Dict[str, int]:
     return counts
 
 
+def pending_practice_books(session, ids):
+    state = StrategyProjectionState
+    return set(session.execute(
+        select(state.strategy_id, state.account_id).where(
+            state.strategy_id.in_(ids), state.execution_environment == "paper",
+            state.last_rebuild_at.is_(None),
+        )
+    ))
+
+
 def strategies_overview(
     owner: str,
     *,
@@ -476,6 +487,7 @@ def strategies_overview(
         ):
             waiting[str(strategy_id)][str(status)] = int(count)
         option_attention = _option_attention(session, ids)
+        pending = pending_practice_books(session, ids)
         book: Dict[tuple, List[Any]] = defaultdict(list)
         for row in session.execute(
             select(StrategyPositionProjection).where(
@@ -491,7 +503,8 @@ def strategies_overview(
         sid = str(strategy.id)
         schedule, request, missed = schedules.get(sid), requests.get(sid), occurrences.get(sid)
         job = latest_jobs.get(sid)
-        results = _results_or_none(session_factory, strategy) if job is not None else None
+        updating = strategy.default_execution_mode == "paper" and (sid, strategy.default_account_scope) in pending
+        results = _results_or_none(session_factory, strategy) if job is not None and not updating else None
         holding = book[(sid, str(strategy.default_execution_mode))]
         # Shares the broker squared off, or the owner adjusted by hand, leave fills
         # that no longer pair up. A result built from them would be wrong.
@@ -549,6 +562,7 @@ def strategies_overview(
                     if schedule is not None
                     else None
                 ),
+                "holdings_updating": updating,
                 "holding": [
                     {
                         "symbol": str(row.tradingsymbol),
