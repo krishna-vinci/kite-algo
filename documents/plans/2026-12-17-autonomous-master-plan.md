@@ -1845,3 +1845,29 @@ GitHub received the 112 commits and `3e0bc64` on development. [The 0.15.0 build]
 ### 5.49 SDK 0.15.1 published and installed · 22 December 2026
 
 The [verification build](https://github.com/krishna-vinci/kite-algo/actions/runs/50995818743) and [tagged release](https://github.com/krishna-vinci/kite-algo/actions/runs/50996088574) passed at `5d16cb6`. Installed [kite-algo-worker 0.15.1](https://pypi.org/project/kite-algo-worker/0.15.1/) from PyPI in the separate research environment. All 66 Python and skill files matched. The published package passed 25 synthetic checks. A fresh Sonnet 5.6 session using only packaged material produced two report examples. Both validated, handled missing data, flagged an older target without reports and stopped at local export. [Checks and limits](../operations/2026-12-22-sdk-015.md). The separate MCP HTTP job failed. No app deployment, activation or trading permission.
+
+### 5.50 Production SDK runtime and MCP test fixture · 22 December 2026
+
+Krishna approved the app and runner deployment. Deployed the API and runner as `code-a7b8e319a479` and web app as `release-a7b8e319a479` from `70ab640` and matching PyPI 0.15.1 runtime sources. Kept the research modules, datasets and extra dependencies out of production. The existing worker gateway reconnected with the API. Verified a database backup and retained rollback images. All seven service health checks passed. Confirmed 57 API and 54 runner hashes, one writer, no unsettled work and unchanged schedules, grants and schema `20261220_learning`. Private evidence is in `_local/sdk015-release/`.
+
+The existing 15-position Practice book passed read-only checks. At 1366 and 390 pixels a signed-in browser opened a locally exported ETF file on the new strategy page. Static readiness returned 200 and the Practice save button became available. No save, schedule, activation, broker action or live qualification. The separate research environment remains on the published wheel.
+
+The MCP fixture failed because the HTTP server required a bearer token. `tests/mcp/test_go_parity.py` now generates one per isolated server and authenticates the client. The service and its authentication policy are unchanged. Local verification passed.
+
+```sh
+/usr/local/go/bin/go build -C mcp/go -o /tmp/ka-sdk22/kite-algo-mcp ./cmd/kite-algo-mcp
+KITE_MCP_PARITY_BIN=/tmp/ka-sdk22/kite-algo-mcp .venv/bin/python -m pytest tests/mcp -q --tb=short
+# 5 passed
+/usr/local/go/bin/go test -C mcp/go ./cmd/kite-algo-mcp -run 'TestValidateHTTPToken|TestBearerGuard' -count=1 -v
+# 2 tests and 21 subtests passed
+```
+
+### 5.51 SDK Practice check and qualification review · 22 December 2026
+
+**Practice only.** Imported a one-share, paper-only NIFTYBEES diagnostic from the published SDK 0.15.1 through the signed-in app. Confirmed the exact source, paper account, empty book, fresh quote and absent schedule. Started one finite job. The request waited for manual Practice approval, then recorded one simulated CNC fill at ₹288.64. One holding, the decision-linked report and the fill matched on desktop and mobile. The simulated unit remains in that isolated book. The job stopped. No change to schedules or grants, no live action. The timeline incorrectly described the manual owner approval as automatic. The execution request recorded manual approval with no grant. Track the display correction separately. Private evidence in `_local/etf-check22/`.
+
+**Research stays separate.** Compared the published SDK and NIFTY 500 example with the frozen §5.34 pair on 115 archived sessions. All six monthly Top 15 lists matched. Three of 170 pullback candidate observations differed due to the full 200-session history requirement. Breadth crossed the 40% cutoff differently twice. The original study and the whole-share, next-open simulation are not performance-equivalent. Keep the approved §5.35 rules unchanged. Research files and measurements remain outside the repo in the separate SDK research workspace.
+
+**Qualification remains on hold.** The [action inventory](../operations/2026-12-22-safety-evidence.md) still applies. The available engineering template has no complete candidate identities for its 13 actions. The checker returned unqualified as expected. No signed candidate bundle was located in the reviewed evidence. This manual diagnostic earns no scheduled H2 credit. Neither a replay nor a single portfolio run establishes five clean, shadow-compared sessions. Clear the load and recovery gates, pin the intended candidate and policy, collect the five sessions including a due action and verify missed-period handling. Seek separate bounded owner approval for each proof. No automatic grant, live restart or ATO activation.
+
+Rechecked the authenticated MCP fixture from §5.50. Five tests passed. The MCP correction and progress log are separate from the web-only timeline fix.
