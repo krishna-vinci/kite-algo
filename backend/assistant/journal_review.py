@@ -196,6 +196,53 @@ def prior_candle(db, symbol, at, *, strict):
     return f"{symbol} · 5m close {bar.close:,.2f} · bar starting {stamp(bar.ts)}"
 
 
+def daily_proposals(db, owner, q, start, end):
+    # Count once per saved intention. A dispatch acknowledgement proves no fill.
+    # Group by step first so a later full fill resolves only its own partial.
+    return db.execute(
+        text("""
+        WITH steps AS (
+            SELECT p.proposal_id, p.proposal_status, e.step_no,
+                   bool_or(e.event = 'filled' AND e.filled_quantity > 0) AS complete,
+                   bool_or(e.event = 'partially_filled' AND e.filled_quantity > 0) AS partial,
+                   bool_or(r.request_id IS NOT NULL OR
+                       e.event IN ('rejected', 'failed', 'cancelled', 'residual_abandoned')) AS failed,
+                   bool_or(e.event = 'no_op') AS noop
+            FROM strategy_plans p
+            JOIN strategy_run_bindings b ON b.strategy_run_id=p.strategy_run_id
+                AND b.strategy_id=p.strategy_id AND b.account_id=p.account_id
+            JOIN strategies s ON s.id=p.strategy_id AND s.owner_id=b.owner_id
+                AND s.account_scope=p.account_id
+            LEFT JOIN strategy_plan_execution_events e ON e.plan_id=p.plan_id AND e.created_at<=:end
+            LEFT JOIN hosted_execution_requests r ON r.plan_id=p.plan_id
+                AND r.canonical_strategy_id=p.strategy_id AND r.account_id=p.account_id
+                AND r.owner_id=b.owner_id AND r.execution_environment=b.execution_environment
+                AND r.strategy_run_id=p.strategy_run_id AND r.job_id IS NOT DISTINCT FROM p.job_id
+                AND r.status IN ('refused','rejected') AND r.updated_at<=:end
+            WHERE b.owner_id=:owner AND b.execution_environment=:mode
+                AND p.created_at BETWEEN :start AND :end
+                AND (CAST(:strategy AS text) IS NULL OR s.id=:strategy OR s.idea_id=:strategy OR s.name=:strategy)
+            GROUP BY p.proposal_id, p.proposal_status, e.step_no
+        ), proposals AS (
+            SELECT proposal_id,
+                   bool_or(complete OR partial) IS TRUE AS has_fill,
+                   bool_or(partial AND complete IS NOT TRUE) AS partial,
+                   bool_or((complete OR partial OR noop OR failed) IS NOT TRUE) AS missing,
+                   bool_and(noop) IS TRUE AS noop,
+                   proposal_status='refused' OR bool_or(failed) IS TRUE AS refused
+            FROM steps GROUP BY proposal_id, proposal_status
+        )
+        SELECT count(*) AS total, count(*) FILTER (WHERE has_fill) AS filled,
+               count(*) FILTER (WHERE partial) AS partial,
+               count(*) FILTER (WHERE refused) AS refused,
+               count(*) FILTER (WHERE missing AND NOT refused) AS missing,
+               count(*) FILTER (WHERE noop) AS noop
+        FROM proposals
+        """),
+        dict(owner=owner, mode=q.mode, strategy=q.strategy, start=start, end=end),
+    ).one()
+
+
 def decisions(db, owner, q, start, end, strict, selected):
     # A committed decision is immutable. Do not project its later delivery or status backwards.
     args = dict(
@@ -442,6 +489,31 @@ def build(db, owner, q, now):
         cohort = [t for t in trades if not t["closed_at"] or t["closed_at"] >= start]
         current = metrics(cohort)
         summary = describe(current)
+        if (
+            not selected
+            and start.date() == end.astimezone(IST).date()
+            and not (divergence or "straddle" in question)
+        ):
+            counts = daily_proposals(db, owner, q, start, end)
+            rows.append(
+                dict(
+                    label="Saved proposals",
+                    value=f"{counts.total} total · {counts.filled} with fill evidence · {counts.noop} no-op",
+                )
+            )
+            if counts.total:
+                rows.append(
+                    dict(
+                        label="Exceptions",
+                        value=f"{counts.missing} missing fill evidence · {counts.partial} partial · {counts.refused} refused or failed",
+                    )
+                )
+                if counts.missing or counts.partial or counts.refused:
+                    summary += f" · Review proposals ({rows[-1]['value']})"
+                warnings.append(
+                    "Only saved proposals and recorded steps for this day. Exceptions can overlap. "
+                    "Missing evidence may mean pending approval. Charges cover settled trades separately."
+                )
         if week:
             previous = metrics(
                 [t for t in trades if t["closed_at"] and t["closed_at"] < start]

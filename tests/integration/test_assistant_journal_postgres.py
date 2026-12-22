@@ -108,3 +108,64 @@ def test_review_read_only_migrated():
         finally:
             tx.rollback()
     engine.dispose()
+
+
+@pytest.mark.skipif(os.getenv("ASSISTANT_TEST_PG") != "1", reason="disposable PG only")
+def test_daily_review_counts_once_per_proposal_and_scopes_execution(monkeypatch):
+    now = datetime(2026, 12, 21, 16, tzinfo=IST)
+    engine = create_engine("postgresql://postgres:testonly@127.0.0.1:15433/postgres")
+    with engine.connect() as conn:
+        conn.execute(
+            text("""
+            CREATE TEMP TABLE strategies AS
+              SELECT id, id AS name, id AS idea_id, owner_id, 'acc' AS account_scope
+              FROM (VALUES ('s','alice'),('other','bob'),('s2','alice')) t(id,owner_id);
+            CREATE TEMP TABLE strategy_run_bindings AS
+              SELECT id AS strategy_id, owner_id, account_scope AS account_id,
+                id||mode AS strategy_run_id, mode AS execution_environment
+              FROM strategies CROSS JOIN (VALUES ('paper'),('live')) m(mode);
+            CREATE TEMP TABLE strategy_plans AS
+              SELECT n proposal_id, CASE WHEN n<>4 THEN n END plan_id,
+                CASE WHEN n=4 THEN 'refused' ELSE 'validated' END proposal_status,
+                strategy_id, account_id, strategy_run_id, 'job' job_id, :at created_at
+              FROM strategy_run_bindings, generate_series(1,11) n
+              WHERE strategy_run_id=CASE n WHEN 8 THEN 'slive' WHEN 9 THEN 'otherpaper'
+                  WHEN 10 THEN 's2paper' ELSE 'spaper' END;
+            CREATE TEMP TABLE strategy_plan_execution_events AS
+              SELECT *, CASE WHEN qty=99 THEN :later ELSE :at END created_at, qty filled_quantity
+              FROM (VALUES (1,1,'submitted',0),(1,1,'filled',99),(2,1,'partially_filled',2),
+                (2,2,'filled',1),(3,1,'partially_filled',1),(3,1,'filled',2),(5,1,'no_op',0),
+                (7,1,'rejected',0),(8,1,'filled',2),(9,1,'filled',1),(10,1,'filled',1),
+                (11,1,'filled',1),(11,2,'submitted',0))
+                e(plan_id,step_no,event,qty);
+            CREATE TEMP TABLE hosted_execution_requests AS
+              SELECT plan_id, plan_id AS request_id, 's' canonical_strategy_id, 'acc' account_id,
+                'alice' owner_id, 'paper' execution_environment, 'spaper' strategy_run_id,
+                'job' job_id, status, :at updated_at
+              FROM (VALUES (1,'executed'), (6,'refused'), (6,'refused')) t(plan_id,status);
+        """),
+            dict(at=now - timedelta(hours=1), later=now + timedelta(minutes=1)),
+        )
+        monkeypatch.setattr(jr, "load_trades", lambda *a, **kw: ([], []))
+        monkeypatch.setattr(jr, "decisions", lambda *a, **kw: [])
+
+        def review(mode):
+            return jr.build(
+                conn, "alice", jr.JournalQuery(mode=mode, strategy="s"), now
+            )
+
+        paper = review("paper")
+        rows = paper["card"]["rows"]
+        assert rows[0]["value"] == "8 total · 3 with fill evidence · 1 no-op"
+        assert (
+            rows[1]["value"]
+            == "2 missing fill evidence · 1 partial · 3 refused or failed"
+        )
+        assert rows[1]["value"] in paper["summary"]
+        live = review("live")
+        assert (
+            live["card"]["rows"][0]["value"]
+            == "1 total · 1 with fill evidence · 0 no-op"
+        )
+        assert "Review proposals" not in live["summary"]
+    engine.dispose()
