@@ -165,7 +165,7 @@ function CodeTab({ strategyId, versions }: Readonly<{ strategyId: string; versio
   const now = useNow();
   const latest = versions[versions.length - 1];
   return (
-    <div className="flex flex-col gap-8">
+    <div id="strategy-code" className="flex scroll-mt-20 flex-col gap-8">
       <Section title={latest ? `Code, version ${latest.version}` : "Code"}>
         <AddVersionForm key={latest?.version_id ?? "first"} strategyId={strategyId} latest={latest} />
       </Section>

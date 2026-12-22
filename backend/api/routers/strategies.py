@@ -507,6 +507,7 @@ async def create_strategy(
         row = repo.create_strategy(
             owner_id=owner,
             name=name,
+            create_code_idea=True,
             description=parsed.description,
             execution_mode=parsed.execution_mode,
             job_kind=parsed.job_kind,

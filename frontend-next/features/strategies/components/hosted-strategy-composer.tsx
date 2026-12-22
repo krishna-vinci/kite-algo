@@ -26,6 +26,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
+import { ideaKeys } from "@/features/ideas/hooks/use-ideas";
 import {
   CheckCircle2Icon,
   ChevronDownIcon,
@@ -80,6 +81,7 @@ import {
   APPROVAL_BASED,
   AUTONOMOUS,
   LIVE_MODE,
+  PAPER_MODE,
   authorizationModeExplanation,
   authorizationModeLabel,
   environmentLabel,
@@ -411,6 +413,31 @@ export function HostedStrategyComposer() {
     setScheduleDraft((current) => ({ ...current, scheduleKind: "daily", atTime: next.atTime }));
   }
 
+  function insertStarter() {
+    if (source.trim() && source !== HOSTED_STARTER_SOURCE &&
+        !window.confirm("Replace the current Python code and settings with the read-only starter?")) return;
+    setExample(null);
+    setFields([]);
+    setAdvancedSchema(false);
+    setSchemaText("");
+    setPermissions({ data: true, trade: false, notify: false });
+    setAuthorization(APPROVAL_BASED);
+    setEnvironmentChoice(preferredCreateMode(options?.execution_modes ?? []));
+    setAccountChoice(null);
+    setJobKindChoice("finite");
+    setRunStyle("now");
+    onSourceChange(HOSTED_STARTER_SOURCE);
+  }
+
+  function downloadSource() {
+    const url = URL.createObjectURL(new Blob([source], { type: "text/x-python" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = (name.trim().replace(/[^\w-]+/g, "_") || "strategy") + ".py";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
   const readinessStale =
     readiness.kind !== "idle" && "source" in readiness && readiness.source !== source;
   const readinessBlocks =
@@ -437,7 +464,7 @@ export function HostedStrategyComposer() {
     return `${parts.join(", ")}.`;
   }, [desiredMode, environment, name, permissions.notify, trades]);
 
-  function validate(): string | null {
+  function validate(saveOnly: boolean): string | null {
     if (!source.trim()) return "Paste or choose the Python code first.";
     // `sourceNotice` is deliberately NOT checked here: it reports an input
     // action that was refused while leaving the source untouched, so refusing
@@ -464,11 +491,13 @@ export function HostedStrategyComposer() {
       return "Real-money trading is off right now.";
     }
     if (!versionSchema.ok) return versionSchema.error;
-    if (trades && desiredMode === AUTONOMOUS && !limitsPayload(limits).allocation_inr) {
-      return "Set the money for this strategy.";
-    }
+    if (saveOnly && environment !== PAPER_MODE) return "Choose Practice to save without starting.";
     if (!trades && !permissions.data && !permissions.notify) {
       return "Choose at least one thing it may do, or the strategy can do nothing.";
+    }
+    if (saveOnly) return null;
+    if (trades && desiredMode === AUTONOMOUS && !limitsPayload(limits).allocation_inr) {
+      return "Set the money for this strategy.";
     }
     if (!paramValues.valid) {
       return `Check the settings: ${Object.values(paramValues.errors)[0] ?? "a value is missing."}`;
@@ -594,8 +623,8 @@ export function HostedStrategyComposer() {
     }
   }
 
-  async function submit() {
-    const invalid = validate();
+  async function submit(saveOnly = false) {
+    const invalid = validate(saveOnly);
     if (invalid) {
       toast.error(invalid);
       return;
@@ -641,6 +670,11 @@ export function HostedStrategyComposer() {
           // later retry still know the server was not left autonomous.
           next.serverMode = APPROVAL_BASED;
         } catch (error) {
+          if (error instanceof ApiClientError && error.status === 409) {
+            setFailure("That name is already taken. Choose another name or open the existing setup in Strategies. Your code is still here.");
+            return;
+          }
+          if (saveOnly) throw error;
           // Either the name is taken, or the response was lost after the row was
           // written. Both are recovered the same way, and only for a strategy
           // whose defaults are ALL the ones this page is showing.
@@ -661,8 +695,6 @@ export function HostedStrategyComposer() {
             // A strategy with this name exists but is not this one: the refusal
             // above names the difference and nothing is adopted or changed.
             return;
-          } else if (error instanceof ApiClientError && error.status === 409) {
-            return;
           } else {
             throw error;
           }
@@ -670,6 +702,7 @@ export function HostedStrategyComposer() {
         if (!next.strategyId) return;
         setSteps({ ...next });
         void client.invalidateQueries({ queryKey: hostedKeys.strategies() });
+        void client.invalidateQueries({ queryKey: ideaKeys.all });
       }
 
       if (next.versionId && next.versionFingerprint !== versionKey) {
@@ -706,6 +739,12 @@ export function HostedStrategyComposer() {
           );
           setSteps({ ...next });
         }
+      }
+
+      if (saveOnly) {
+        toast.success("Saved to Strategies in Practice. No run or schedule was started.");
+        router.push(`/strategies/${next.strategyId}?tab=advanced#strategy-code`);
+        return;
       }
 
       // The owner's own numbers are recorded in BOTH modes: admission checks
@@ -855,8 +894,8 @@ export function HostedStrategyComposer() {
   return (
     <div className="flex flex-col gap-5">
       <PageHeader
-        title="New strategy"
-        description="Start on practice. You can move it to real money later."
+        title="New code strategy"
+        description="Write one Python file, check it here and save it in Practice before running it."
       />
       <div className="grid gap-3 md:grid-cols-2">
         <button
@@ -907,15 +946,32 @@ export function HostedStrategyComposer() {
       </Panel>
       <Panel title="Code">
         <div className="flex flex-col gap-3">
+          <details className="rounded-lg border bg-secondary/30 p-3 text-sm">
+            <summary className="cursor-pointer font-medium">First strategy and Python reference</summary>
+            <ol className="mt-3 list-decimal space-y-1 pl-5">
+              <li>Name it “Nifty price check” and choose Insert starter. It reads NIFTY 50 once with trading turned off.</li>
+              <li>Wait for the automatic code check. It checks the entry point and imports without running Python.</li>
+              <li>Choose Save without running. To try it, open the setup and choose Run now in Practice. Look for the last price in the run log.</li>
+            </ol>
+            <div className="mt-3 space-y-2 text-[13px]">
+              <p><code>def main(ctx):</code> is the entry point. Return 0 when done. Use <code>ctx.progress(&quot;Reading prices&quot;)</code> for progress.</p>
+              <p><code>ctx.params.get(&quot;symbol&quot;, &quot;NSE:NIFTY 50&quot;)</code> reads a setting. Define a text field named <code>symbol</code> below to change the ticker without editing Python.</p>
+              <p><code>ctx.quotes([symbol])</code> reads a quote batch. Check for missing or stale prices. For a trading strategy, check <code>ctx.ready_book()</code> and stop if it returns <code>None</code>.</p>
+              <p>Use Run now for one check, On a schedule for repeated checks, or All day for a market session. A code check cannot verify market data, fills or risk.</p>
+            </div>
+          </details>
           <div className="flex flex-wrap items-center gap-2">
             <Button
               type="button"
               variant="outline"
               size="sm"
-              onClick={() => onSourceChange(HOSTED_STARTER_SOURCE)}
+              onClick={insertStarter}
             >
               <FileCode2Icon className="size-4" aria-hidden />
               Insert starter
+            </Button>
+            <Button type="button" variant="outline" size="sm" disabled={!source.trim()} onClick={downloadSource}>
+              Download .py
             </Button>
             <Label
               htmlFor="composer-file"
@@ -1528,15 +1584,27 @@ export function HostedStrategyComposer() {
                   </span>
                 ) : steps.strategyId ? (
                   <span className="mt-2 block">
-                    What was already saved is kept. Press Start again to continue.
+                    What was already saved is kept. Retry the same action to continue.
                   </span>
                 ) : null}
               </AlertDescription>
             </Alert>
           ) : null}
+          {environment === PAPER_MODE && !steps.versionId ? (
+            <p className="text-xs text-muted-foreground">
+              Save without running keeps the code, settings schema and permissions in Practice.
+              Run inputs, money limits, approvals and schedules are configured separately.
+            </p>
+          ) : null}
           <div className="flex flex-wrap items-center gap-3">
+            {environment === PAPER_MODE && !steps.versionId ? (
+              <Button type="button" variant="outline" onClick={() => void submit(true)}
+                disabled={Boolean(busy) || optionsQuery.isLoading || readinessBlocks || readinessStale}>
+                Save without running
+              </Button>
+            ) : null}
             <Button
-              onClick={submit}
+              onClick={() => void submit()}
               disabled={Boolean(busy) || optionsQuery.isLoading || readinessBlocks || readinessStale}
             >
               {busy ? (

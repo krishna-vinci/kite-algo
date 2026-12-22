@@ -74,11 +74,19 @@ def _main(ctx):
     return module.main(ctx)
 
 
-def test_starter_reads_the_default_index_ticker_and_reports_it():
+def test_starter_reads_the_default_index_ticker_and_reports_it(capsys):
     ctx, calls, notes = _context({})
     assert _main(ctx) == 0
     assert calls["quotes"] == [["NSE:NIFTY 50"]]
     assert notes == ["reading NSE:NIFTY 50", "NSE:NIFTY 50 last price 24850.25"]
+    assert capsys.readouterr().out.strip() == notes[-1]
+
+
+def test_starter_reports_unavailable_prices_in_the_run_log(capsys):
+    for row in ({"last_price": 100, "is_stale": True}, {"last_price": None}):
+        ctx, _, _ = _context({}, quotes=[row])
+        assert _main(ctx) == 1
+        assert "Missing or stale price" in capsys.readouterr().out
 
 
 def test_starter_accepts_an_optional_symbol_parameter():

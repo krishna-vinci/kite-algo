@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { HostedStrategyComposer } from "./hosted-strategy-composer";
 import { HOSTED_STARTER_SOURCE } from "@/features/strategies/lib/starter";
+import { ApiClientError } from "@/lib/api/client";
 import type { SourceReadiness } from "@/lib/hosted-strategies/types";
 
 const push = vi.fn();
@@ -401,12 +402,35 @@ describe("hosted strategy composer", () => {
 
   it("offers the data-only starter that needs no hidden parameters", async () => {
     renderComposer();
-    await userEvent.setup().click(screen.getByRole("button", { name: /insert starter/i }));
+    const user = userEvent.setup();
+    await user.type(screen.getByLabelText(/^name$/i), "Read Nifty");
+    await user.click(screen.getByRole("button", { name: /insert starter/i }));
     expect(screen.getByLabelText(/python code/i)).toHaveValue(HOSTED_STARTER_SOURCE);
     expect(HOSTED_STARTER_SOURCE).not.toContain("strategy_id");
     await waitFor(() => expect(screen.getByTestId("readiness-ready")).toBeInTheDocument(), {
       timeout: 15_000,
     });
+    await user.click(screen.getByRole("button", { name: /save without running/i }));
+    await waitFor(() => expect(push).toHaveBeenCalledWith("/strategies/s-1?tab=advanced#strategy-code"));
+    expect(createHostedStrategy).toHaveBeenCalledWith(expect.objectContaining({ execution_mode: "paper", job_kind: "finite" }));
+    expect(createHostedVersion).toHaveBeenCalledWith("s-1", expect.objectContaining({
+      capabilities: { data: true, trade: false, notify: false }, source: HOSTED_STARTER_SOURCE,
+    }));
+    for (const mutation of [runHostedStrategy, saveHostedSchedule, setAuthorizationMode, saveAdmissionPolicy, issueExecutionGrant]) {
+      expect(mutation).not.toHaveBeenCalled();
+    }
+  });
+
+  it("keeps the code and refuses to adopt an existing setup on a definite name conflict", async () => {
+    vi.mocked(createHostedStrategy).mockRejectedValueOnce(new ApiClientError(409, {}));
+    vi.mocked(fetchHostedStrategies).mockResolvedValue({ strategies: [CREATED_STRATEGY] });
+    renderComposer();
+    const user = await fillBasics();
+    await user.click(screen.getByRole("button", { name: /^start$/i }));
+    expect(await screen.findByTestId("composer-error")).toHaveTextContent("already taken");
+    expect(screen.getByLabelText(/python code/i)).toHaveValue(READY_SOURCE);
+    expect(createHostedVersion).not.toHaveBeenCalled();
+    expect(runHostedStrategy).not.toHaveBeenCalled();
   });
 
   it("sends exactly the operator's parameter values, even under a strict schema", async () => {
@@ -595,7 +619,9 @@ describe("hosted strategy composer", () => {
     });
 
     // A different environment on an already-created strategy cannot be applied.
+    vi.spyOn(window, "confirm").mockReturnValueOnce(true);
     await user.click(screen.getByRole("button", { name: /insert starter/i }));
+    vi.mocked(window.confirm).mockRestore();
     setSource(READY_SOURCE);
     await waitFor(() => expect(screen.getByTestId("readiness-ready")).toBeInTheDocument(), {
       timeout: 15_000,

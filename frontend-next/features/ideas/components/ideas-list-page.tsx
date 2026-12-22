@@ -78,12 +78,12 @@ export function IdeasListPage() {
               </Button>
             ) : null}
             <Button variant="outline" asChild>
-              <Link href="/strategies/new">Code</Link>
+              <Link href="/strategies/new">New code strategy</Link>
             </Button>
             <Button asChild>
               <Link href="/options">
                 <PlusIcon className="size-4" aria-hidden />
-                New strategy
+                Build options
               </Link>
             </Button>
           </>

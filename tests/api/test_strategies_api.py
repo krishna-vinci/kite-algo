@@ -35,7 +35,7 @@ from sqlalchemy import create_engine  # noqa: E402
 from sqlalchemy.orm import sessionmaker  # noqa: E402
 from sqlalchemy.pool import StaticPool  # noqa: E402
 
-from backend.api.routers import strategies as strategies_router  # noqa: E402
+from backend.api.routers import strategies as strategies_router, strategy_ideas  # noqa: E402
 from backend.app.auth import AppUser
 from backend.strategies import models  # noqa: F401 (table registration)
 from backend.workflows.repository import Base
@@ -68,6 +68,7 @@ def _app(session_factory, monkeypatch, user):
     monkeypatch.setattr(auth_module, "get_optional_app_user", lambda _request: user)
     app = FastAPI()
     app.include_router(strategies_router.router, prefix="/api")
+    app.include_router(strategy_ideas.router, prefix="/api")
     app.dependency_overrides[strategies_router._strategies_db] = lambda: session_factory
     return app
 
@@ -181,6 +182,8 @@ async def test_malformed_scope_is_422_before_authorization(session_factory, monk
 
 @pytest.mark.asyncio
 async def test_create_list_get_roundtrip_and_template_id(session_factory, monkeypatch):
+    # Journal P&L uses PostgreSQL-qualified views. This SQLite setup has no trades.
+    monkeypatch.setattr("backend.api.services.strategy_ideas.strategy_pnl_by_setup", lambda *a, **kw: {})
     async with _client(session_factory, monkeypatch) as client:
         created = await _create(client)
         assert created["template_id"] == f"hosted:{created['strategy_id']}"
@@ -189,6 +192,22 @@ async def test_create_list_get_roundtrip_and_template_id(session_factory, monkey
         assert [item["strategy_id"] for item in listed] == [created["strategy_id"]]
         fetched = (await client.get(f"{BASE}/{created['strategy_id']}")).json()
         assert fetched["name"] == "intraday-fut"
+        ideas = (await client.get("/api/strategy-ideas?status=active")).json()["items"]
+        assert [(i["name"], i["kind"], i["setup_count"]) for i in ideas] == [("intraday-fut", "code", 1)]
+        detail = (await client.get("/api/strategy-ideas/" + ideas[0]["id"])).json()
+        assert [s["id"] for s in detail["setups"]] == [created["strategy_id"]]
+    async with _client(session_factory, monkeypatch, username="other") as client:
+        assert (await client.get("/api/strategy-ideas?status=all")).json()["items"] == []
+
+
+@pytest.mark.asyncio
+async def test_idea_name_conflict_does_not_save_an_invisible_setup(session_factory, monkeypatch):
+    async with _client(session_factory, monkeypatch) as client:
+        response = await client.post("/api/strategy-ideas", json={"name": "intraday-fut", "kind": "code"})
+        assert response.status_code == 201
+        assert (await client.post(BASE, json=_payload())).status_code == 409
+        assert (await client.get(BASE)).json()["strategies"] == []
+        assert (await client.get("/api/strategy-ideas")).json()["items"][0]["setup_count"] == 0
 
 
 @pytest.mark.asyncio

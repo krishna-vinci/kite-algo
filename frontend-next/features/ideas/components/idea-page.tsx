@@ -202,9 +202,16 @@ export function IdeaPage({ ideaId }: Readonly<{ ideaId: string }>) {
               >
                 {archived ? "Restore" : "Archive"}
               </Button>
-              {!archived ? (
+              {!archived && idea.kind === "code" && detail.setups.length === 1 ? (
                 <Button asChild>
-                  <Link href={idea.kind === "code" ? "/strategies/new" : "/options"}>
+                  <Link href={`/strategies/${encodeURIComponent(detail.setups[0].id)}?idea=${encodeURIComponent(ideaId)}&tab=advanced#strategy-code`}>
+                    Edit code
+                  </Link>
+                </Button>
+              ) : null}
+              {!archived && idea.kind === "options" ? (
+                <Button asChild>
+                  <Link href="/options">
                     <PlusIcon className="size-4" aria-hidden />
                     New run
                   </Link>

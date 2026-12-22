@@ -32,6 +32,7 @@ import copy
 import os
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
+from uuid import uuid4
 
 from sqlalchemy import and_, delete, func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
@@ -40,6 +41,7 @@ from sqlalchemy.orm import Session
 from backend.strategies.attribution_models import (
     ExternalStrategyAdapter,
     Strategy,
+    StrategyIdea,
     StrategyScheduleOccurrence,
 )
 from backend.strategies.models import (
@@ -183,6 +185,7 @@ class SqlAlchemyStrategyRepository:
         max_duration_s: int,
         progress_deadline_s: int,
         stale_exit_policy: str,
+        create_code_idea: bool = False,
     ) -> HostedStrategy:
         strategy_id = service.new_strategy_id()
         row = HostedStrategy(
@@ -201,6 +204,13 @@ class SqlAlchemyStrategyRepository:
         )
         session = self._session()
         try:
+            # The public code composer owns a new list entry. The options
+            # builder already links its own (possibly shared) idea.
+            idea_id = None
+            if create_code_idea:
+                idea_id = f"si_{uuid4().hex}"
+                session.add(StrategyIdea(id=idea_id, owner_id=owner_id, name=name, kind="code"))
+                session.flush()
             # Canonical identity and the hosted adapter are written together: the
             # adapter is only a compute adapter over the canonical strategy, so a
             # partial write would be identity drift. The canonical row goes first
@@ -212,6 +222,7 @@ class SqlAlchemyStrategyRepository:
                     name=name,
                     account_scope=account_scope,
                     status="active",
+                    idea_id=idea_id,
                 )
             )
             session.flush()

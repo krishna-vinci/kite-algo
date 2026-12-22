@@ -38,10 +38,16 @@ def main(ctx):
     rows = quotes.get("quotes") or []
     if not rows:
         ctx.progress("no quote came back for " + symbol)
+        print("No quote for " + symbol)
         return 1
 
     quote = rows[0] or {}
     last_price = quote.get("ltp", quote.get("last_price"))
-    ctx.progress(symbol + " last price " + str(last_price))
+    if last_price is None or quote.get("is_stale"):
+        print("Missing or stale price for " + symbol)
+        return 1
+    message = symbol + " last price " + str(last_price)
+    ctx.progress(message)
+    print(message)
     return 0
 `;

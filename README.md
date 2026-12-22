@@ -9,6 +9,7 @@ It gives traders and strategy developers one backend-owned control plane for bro
 ## Quick links
 
 - [Quick start](#quick-start)
+- [Create your first Python strategy in Practice](documents/code-strategies.md)
 - [Production auth and admin password hash](#production-auth-and-admin-password-hash)
 - [Why traders use it](#why-traders-use-it)
 - [Trader-facing capabilities](#trader-facing-capabilities)

@@ -6,6 +6,8 @@ Kite Algo is a self-hosted algorithmic trading platform for Zerodha/Kite workflo
 
 ## Hosted strategies (start here)
 
+[Create a strategy in the app](../../documents/code-strategies.md) to check a price, save your Python file and try it in Practice. No local SDK installation is needed for that walkthrough.
+
 A hosted strategy is one Python file with `def main(ctx)`. It reads market
 data and proposes targets. The platform checks the proposal, governs execution
 and tracks fills and protection. Enable the version's data and trade

@@ -73,12 +73,12 @@ export function ReadinessView({
     return (
       <Alert data-testid="readiness-ready">
         <CheckCircle2Icon className="size-4" aria-hidden />
-        <AlertTitle>Ready to run</AlertTitle>
+        <AlertTitle>Code check passed</AlertTitle>
         <AlertDescription>
           {/* One child: the description is a grid, so an inline <code> would
               otherwise be laid out as its own row. */}
           <span>
-            The code starts correctly and everything it needs is installed.
+            The entry point and imports passed the static check. The code has not run yet.
           </span>
         </AlertDescription>
       </Alert>

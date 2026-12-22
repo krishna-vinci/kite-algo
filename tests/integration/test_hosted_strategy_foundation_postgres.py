@@ -145,7 +145,7 @@ def factory(temp_db):
     engine.dispose()
 
 
-def _strategy(repo, name=None):
+def _strategy(repo, name=None, *, create_code_idea=False):
     # Unique per call: the module-scoped temp database is shared across tests.
     return repo.create_strategy(
         owner_id=OWNER,
@@ -157,7 +157,31 @@ def _strategy(repo, name=None):
         max_duration_s=21600,
         progress_deadline_s=600,
         stale_exit_policy="exit_on_worker_stale",
+        create_code_idea=create_code_idea,
     )
+
+
+def test_code_group_is_atomic_and_builder_can_supply_its_own(factory):
+    from backend.api.services.strategy_ideas import read_ideas
+    from backend.strategies.attribution_models import Strategy, StrategyIdea
+    from backend.strategies.repository import StrategyConflict
+
+    repo = SqlAlchemyStrategyRepository(factory)
+    code = _strategy(repo, create_code_idea=True)
+    builder = _strategy(repo)
+    with pytest.raises(StrategyConflict):
+        _strategy(repo, name=builder.name, create_code_idea=True)
+    with factory() as db:
+        rows = db.execute(text("""
+            SELECT s.id, i.kind, i.name FROM strategies s LEFT JOIN strategy_ideas i
+            ON s.idea_id=i.id AND s.owner_id=i.owner_id WHERE s.id IN (:code, :builder)
+        """), {"code": code.id, "builder": builder.id})
+        assert set(rows) == {(code.id, "code", code.name), (builder.id, None, None)}
+        idea = db.get(StrategyIdea, db.get(Strategy, code.id).idea_id)
+        detail = read_ideas(db, OWNER, [idea], detail=True)[0]
+        assert [s["id"] for s in detail["setups"]] == [code.id]
+        assert not db.scalar(text("SELECT count(*) FROM strategy_ideas WHERE owner_id=:owner AND name=:name"),
+                             {"owner": OWNER, "name": builder.name})
 
 
 def _version(repo, strategy_id, source="print('hi')\n"):
