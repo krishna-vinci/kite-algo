@@ -587,6 +587,10 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   `occurrence_key`, `due_at`) and proposes with that `evaluation_id` and `evaluation_kind="scheduled_occurrence"`.
   For run-now children it is `None`.
 
+**SDK 0.15 · source tree, 22 December 2026.** [Author guide](../sdk/python/README.md#write-a-strategy-on-your-pc). The five commands live in `sdk/python/kite_algo_worker/cli.py`. Offline discovery and AST checks use `capabilities.py`. Input preparation and paper starters reuse the cadence and governed request APIs. Optional local research uses daily bars and synthetic next-bar fills. `study.py` executes trusted user code only for backtest. Historical option fills and automatic deployment are unsupported.
+
+**Practice file import · PARTIAL.** `handoff.py` exports a review document. The composer’s `sdk-import-panel.tsx` previews it and creates a new Practice setup. `backend/api/routers/strategies.py:create_version` recomputes the review document and checks runner readiness. `backend/strategies/repository.py:create_version` enforces the first Practice revision under the parent lock. No existing book, grant, job or schedule is changed. A lost create response can leave an empty setup. The UI reads saved versions after an ambiguous version response. Existing-book upgrades, rollback and checkpoint migration are outside this path. Availability requires the updated server, UI and runner.
+
 ### 4.6 Examples (`examples/hosted_platform/`, `examples/hosted_acceptance/`)
 
 | Example | What it shows |

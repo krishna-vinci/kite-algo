@@ -2,6 +2,10 @@
 
 Start with a single price check. You can save it, find it in **Strategies** and read its output without installing Python or giving it trading permission. You need a configured Practice account and a working market data connection to see a current price.
 
+## Work on your PC
+
+Follow the [SDK 0.15 guide](../sdk/python/README.md#write-a-strategy-on-your-pc) to copy one paper starter, inspect its permissions and export a local review file. In a compatible app, choose **Strategies → New code strategy → Import from your computer**. A successful import shows a new Practice version and leaves it idle. The saved source hash and the complete review document hash cover different inputs. Keep your existing setup and its protection intact. Reconcile outstanding work before considering a separate version change.
+
 ## Get your first result
 
 1. Open **Strategies → New code strategy**. Name it **Nifty price check**.

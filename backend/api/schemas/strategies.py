@@ -193,6 +193,8 @@ class RebuildResponse(BaseModel):
 class VersionCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    sdk_payload: Optional[str] = Field(default=None, max_length=524288)
+    sdk_sha256: Optional[str] = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     source: str = Field(min_length=1)
     parameters_schema: Optional[Dict[str, Any]] = None
     #: Explicit capability declaration for this version. Omitted/empty means

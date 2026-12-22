@@ -70,6 +70,7 @@ import {
   TIMEZONES,
   WEEKDAYS,
 } from "@/features/strategies/components/hosted-schedule-panel";
+import { SdkImportPanel } from "@/features/strategies/components/sdk-import-panel";
 import { IntervalFields, intervalPayload, intervalProblem } from "@/features/strategies/components/interval-fields";
 import { hostedKeys } from "@/features/strategies/hooks/keys";
 import {
@@ -929,6 +930,7 @@ export function HostedStrategyComposer() {
           </AlertDescription>
         </Alert>
       ) : null}
+      <SdkImportPanel classify={classifyReadiness} />
       <Panel>
         <div className="grid gap-4 md:grid-cols-2">
           <div className="grid gap-1.5">

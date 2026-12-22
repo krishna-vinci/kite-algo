@@ -659,3 +659,25 @@ async def test_edit_exits_audit_stale_digest_and_live_protection_reload(session_
         assert view["holdings"][0]["quantity"] == 65
         assert view["nearest_exit"]["rule"] == "max_loss_inr"
         assert view["nearest_exit"]["distance"] == -10
+
+
+@pytest.mark.asyncio
+async def test_sdk_import_binds_the_review_to_first_practice_version(session_factory, monkeypatch):
+    import json
+    from kite_algo_worker.handoff import make_draft
+
+    async with _client(session_factory, monkeypatch) as client:
+        sid = (await _create(client))["strategy_id"]
+        path = f"{BASE}/{sid}/versions"
+        draft = make_draft("def main(ctx):\n    return 0\n")
+        version = json.loads(draft["payload"])
+        version.pop("target")
+        version.update(sdk_payload=draft["payload"], sdk_sha256=draft["sha256"])
+        for change in ({"source": version["source"] + "#"}, {"sdk_sha256": None},
+                       {"capabilities": {"data": True, "trade": True}}):
+            assert (await client.post(path, json={**version, **change})).status_code == 422
+        saved = await client.post(path, json=version)
+        assert saved.status_code == 200, saved.text
+        assert saved.json()["source"] == version["source"]
+        assert (await client.post(path, json=version)).status_code == 409
+        assert len((await client.get(path)).json()["versions"]) == 1

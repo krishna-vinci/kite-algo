@@ -438,12 +438,14 @@ class SqlAlchemyStrategyRepository:
         capabilities_snapshot: Dict[str, Any],
         risk_policy: Optional[Dict[str, Any]] = None,
         created_by: str,
+        first_practice_version: bool = False,
     ) -> HostedStrategyVersion:
         """Append the next immutable version under a row lock."""
         session = self._session()
         try:
-            session.execute(
-                select(HostedStrategy.id).where(HostedStrategy.id == strategy_id).with_for_update()
+            mode = session.execute(
+                select(HostedStrategy.default_execution_mode)
+                .where(HostedStrategy.id == strategy_id).with_for_update()
             ).scalar_one_or_none()
             current_max = session.execute(
                 select(HostedStrategyVersion.version)
@@ -452,6 +454,8 @@ class SqlAlchemyStrategyRepository:
                 .limit(1)
             ).scalar_one_or_none()
             next_version = int(current_max or 0) + 1
+            if first_practice_version and (mode != "paper" or next_version != 1):
+                raise StrategyConflict("SDK imports require a new Practice setup. Check saved versions.")
             row = HostedStrategyVersion(
                 id=service.new_version_id(),
                 strategy_id=strategy_id,

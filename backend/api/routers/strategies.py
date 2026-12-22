@@ -2518,7 +2518,23 @@ async def create_version(
     repo: SqlAlchemyStrategyRepository = Depends(_repository),
 ):
     enforce_same_origin(request)
-    _owned_strategy(repo, owner, strategy_id)
+    strategy = _owned_strategy(repo, owner, strategy_id)
+    importing = payload.sdk_payload is not None or payload.sdk_sha256 is not None
+    if importing:
+        from kite_algo_worker.handoff import make_draft
+
+        if strategy.default_execution_mode != "paper":
+            raise HTTPException(status_code=409, detail="Import into a new Practice setup.")
+        try:
+            reviewed = make_draft(payload.source, payload.parameters_schema,
+                                  payload.capabilities, payload.risk_policy)
+            if (reviewed["payload"] != payload.sdk_payload or reviewed["sha256"] != payload.sdk_sha256):
+                raise ValueError("Draft changed. Export and review it again.")
+            checks = readiness.assess_source_readiness(payload.source)
+            if checks["status"] != "ready" or any(c["status"] == "unknown" for c in checks["checks"]):
+                raise ValueError("Resolve the hosted runner readiness checks before importing.")
+        except (ValueError, RecursionError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
     try:
         source, digest = service.validate_source(payload.source)
         schema = service.validate_parameters_schema(payload.parameters_schema)
@@ -2535,6 +2551,7 @@ async def create_version(
             capabilities_snapshot=capabilities,
             risk_policy=risk_policy,
             created_by=owner,
+            **({"first_practice_version": True} if importing else {}),
         )
     except StrategyConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

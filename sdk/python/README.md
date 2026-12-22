@@ -4,7 +4,40 @@ Kite Algo is a self-hosted algorithmic trading platform for Zerodha/Kite workflo
 
 **The contract:** strategy code owns decisions. Kite Algo owns execution, attribution, grouped accounting, protection state, and journal-visible truth.
 
-## Hosted strategies (start here)
+## Write a strategy on your PC
+
+Python 3.9+ with the base package supports authoring, static checks and exporting a file for review. It needs no broker login. Start in an empty directory.
+
+```sh
+python -m pip install kite-algo-worker==0.15.0
+kite-algo status --target hosted --json
+kite-algo init etf --skills
+kite-algo validate strategy.py --target hosted
+kite-algo upload strategy.py --schema schema.json --trade
+```
+
+- **Choose a starter.** Use `etf` for a 50-session moving average, `portfolio` for monthly ranking of five stocks or `spread` for a finite NIFTY bull call spread. All three refuse live operation. Read the file and change the example settings before use. For the spread, also review `risk.json` and pass `--risk-policy risk.json` to upload. The portfolio needs a saved universe matching its names. On each monthly check it resolves that universe and verifies the revision.
+- **Understand the checks.** `status` reports the local SDK, operation signatures, report bounds and optional packages. Without fresh evidence, deployment support and grants remain unknown. Both status and validate accept `--profile profile.json` with target, target_id, checked_at (ISO timestamp), operations, permissions and packages. Use the app to confirm. Static checks cannot prove arbitrary Python safe or predict every runtime import. They do not execute the strategy.
+- **Review the file.** Despite its name, `upload` writes only `strategy.kite.json` locally. It includes the source, schema, permissions and version risk policy. It excludes local params and datasets. Check for credentials yourself even when the scanner passes. The SHA-256 digest detects changes and provides no proof of authorship. The trade flag requests a version capability. It does not grant execution authority.
+- **Save separately.** In a compatible app, open Strategies → New code strategy → Import from your computer. Check the source, settings and digest. Save to a new Practice setup and keep the version receipt. Nothing runs on save. A name conflict requires owner review. If a response is lost, look up the saved setup and version before retrying. Never duplicate a run to recover a receipt. Older apps can use their existing Python editor once their runner supports the imported helpers.
+- **Operate separately.** Copy the intended parameter values into the app. The ETF and portfolio use an NSE market session. Run the spread once on a fresh Practice setup. An external worker needs its own available machine. A hosted file needs only the dependencies already on the runner.
+- **Use a coding assistant if useful.** `--skills` copies four guides to this project's `.agents/skills`. No agent software or credentials are installed. Existing files are preserved. For new projects omit the flag when no copy is needed. The CLI also exposes Python functions in `kite_algo_worker.cli`.
+
+### Optional daily research on a separate machine
+
+```sh
+python -m pip install "kite-algo-worker[research]==0.15.0"
+kite-algo validate strategy.py --data bars.csv
+kite-algo backtest strategy.py --data bars.csv --params params.json --capital 10000 --output result.json
+```
+
+Only backtest executes your Python file. Run trusted code in an isolated environment without credentials. The SDK does not sandbox arbitrary Python. A CSV needs `session,symbol,open,close` and optionally volume. Use ISO session dates and exact symbols such as `NSE:NIFTYBEES`. Pass `--mapping columns.json` with a reviewed source-to-field map such as `{"date":"session","tradingsymbol":"symbol"}`. Parquet reads use PyArrow. A Quant ML India root uses `raw/cash_prices.parquet` and strips the NSE prefix for lookup. Use a bounded `--start` and `--end` and include enough warm-up history. The NIFTY 500 cash roster may lack the ETF.
+
+The daily runner calls the same `targets(inputs)` as the starter. It reads confirmed closes and attempts whole units at the next observed open. The monthly example uses the first observed close of each month. Missing prices, a changing roster, corporate actions and publication times need separate verification. Prices need consistent adjustments. Gross-only is the default. Supply a reviewed `--fees fees.json` object with buy_bps, sell_bps, buy_fixed and sell_fixed as appropriate. The Python runner also accepts dated schedules. Sale proceeds normally become available after the fill session. Simulated outcomes cannot qualify Practice, prove live fills or establish options execution.
+
+Use `research.data.load_data` with a path or reader, `point_in_time` with dated effective and known-at evidence, `research.results.first_divergence` to explain changed results, and `research.experiments.walk_forward` for bounded comparisons. Each is under `kite_algo_worker`. Inspect the daily timeline, data fingerprint, trial count and limitations before comparing returns.
+
+## Hosted strategies
 
 [Create a strategy in the app](../../documents/code-strategies.md) to check a price, save your Python file and try it in Practice. No local SDK installation is needed for that walkthrough.
 
@@ -12,11 +45,7 @@ A hosted strategy is one Python file with `def main(ctx)`. It reads market
 data and proposes targets. The platform checks the proposal, governs execution
 and tracks fills and protection. Enable the version's data and trade
 capabilities for the two paper examples below.
-The convenience methods below require an SDK from this checkout and a hosted
-runner built with it.
-Both the earlier and updated local builds report version 0.14.0. To check
-for the new helpers in the installed package, run this in the same Python
-environment as the worker.
+Confirm the installed SDK and the hosted runner both provide the required helpers.
 
 ```sh
 python -c 'from kite_algo_worker.hosted import ChildContext; from kite_algo_worker.practice import compare_replay; print(ChildContext.ready_book, compare_replay)'
@@ -225,14 +254,14 @@ helpers below). Everything after this point documents the full client.
 ## Package status and install
 
 ```bash
-python3 -m pip install kite-algo-worker==0.14.0
+python3 -m pip install kite-algo-worker==0.15.0
 ```
 
 Extras:
 
 ```bash
-python3 -m pip install "kite-algo-worker[dataframe]==0.14.0"
-python3 -m pip install "kite-algo-worker[indicators]==0.14.0"
+python3 -m pip install "kite-algo-worker[dataframe]==0.15.0"
+python3 -m pip install "kite-algo-worker[indicators]==0.15.0"
 ```
 
 - base SDK: HTTP/WebSocket clients, typed models, order helpers
