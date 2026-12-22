@@ -41,6 +41,7 @@ import { OptionsOverview } from "@/features/strategies/components/options-overvi
 import { StrategyDetailHeader } from "@/features/strategies/components/strategy-detail-header";
 import { StrategyOverviewTab } from "@/features/strategies/components/strategy-overview-tab";
 import { StatusLabel } from "@/features/strategies/components/strategy-row";
+import { StrategyReports } from "@/features/strategies/components/strategy-reports";
 import { TimelineFeed } from "@/features/strategies/components/timeline-feed";
 import { PerformancePanel } from "@/features/journal/components/performance-panel";
 import {
@@ -370,12 +371,14 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
           <div className="flex flex-col gap-6">
             {overviewNote}
             <OptionsOverview row={live} onEdit={() => setEditing(true)} />
+            <StrategyReports strategyId={strategyId} mode={scope} />
             {history}
           </div>
         ) : row ? (
           <div className="flex flex-col gap-8">
             {overviewNote}
             <StrategyOverviewTab strategy={row} />
+            <StrategyReports strategyId={strategyId} mode={scope} />
             <Section title="Latest" action={<Link href="?tab=activity" replace scroll={false} className="text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline">All events</Link>}>
               <TimelineFeed events={timeline.events} loading={timeline.isLoading} error={timeline.isError} onRetry={timeline.refetch} limit={3} />
             </Section>
