@@ -1,4 +1,4 @@
-"""Bounded, insert-only Nifty500 daily warm-up after the normal close pass."""
+"""Bounded, insert-only index member daily warm-up after the normal close pass."""
 
 import asyncio
 from datetime import date, datetime, timedelta
@@ -7,9 +7,10 @@ from sqlalchemy import text
 
 from backend.assistant.candles import IST, expected_slots, inspect_series
 from backend.broker_api.market.exchange_calendar import get_calendar_sessions
+from backend.market.index_membership import EXPECTED_MEMBERS
 
 
-def coverage(engine, day, now):
+def coverage(engine, day, now, source_lists):
     """One aggregate read. Require the complete same-day roster and verified sessions."""
     with engine.connect() as db:
         calendar = get_calendar_sessions(db.connection, exchange="NSE", segment="CM",
@@ -17,9 +18,9 @@ def coverage(engine, day, now):
         sessions = [s for s in calendar["sessions"] if s["session_type"] in ("REGULAR", "SPECIAL")]
         slots = expected_slots(sessions[-253:], "day", now)
         if len(slots) != 253 or slots[-1].date() != day:
-            raise ValueError("Nifty500 warm-up needs 253 final NSE sessions")
+            raise ValueError("Index warm-up needs 253 final NSE sessions")
         rows = db.execute(text("""
-            SELECT t.instrument_token, t.tradingsymbol, bars.days
+            SELECT t.instrument_token, t.tradingsymbol, bars.days, t.source_list, s.expected_member_count
             FROM kite_ticker_tickers t JOIN index_refresh_state s USING (source_list)
             CROSS JOIN LATERAL (
                 SELECT array_agg(DISTINCT (ts AT TIME ZONE 'Asia/Kolkata')::date) AS days
@@ -27,19 +28,35 @@ def coverage(engine, day, now):
                 WHERE instrument_token=t.instrument_token AND interval='day'
                   AND ts >= :start AND ts < :end
             ) bars
-            WHERE t.source_list='Nifty500' AND t.exchange='NSE' AND s.complete
-              AND s.expected_member_count=500 AND s.actual_member_count=500
+            WHERE t.source_list=ANY(:sources) AND t.exchange='NSE' AND s.complete
+              AND s.expected_member_count=s.actual_member_count
               AND t.last_refreshed_at=s.last_success_at
               AND (s.last_success_at AT TIME ZONE 'Asia/Kolkata')::date=:day
-        """), dict(start=slots[0], end=slots[-1] + timedelta(days=1), day=now.date())).all()
-    if len(rows) != 500 or len({r[0] for r in rows}) != 500 or len({r[1] for r in rows}) != 500:
-        raise ValueError("No complete Nifty500 roster for today")
-    return slots, rows
+        """), dict(start=slots[0], end=slots[-1] + timedelta(days=1), day=now.date(), sources=list(source_lists))).all()
+    # Missing or stale optional baskets must not block recovery for healthy ones.
+    members, unavailable = {}, []
+    for source in source_lists:
+        size = EXPECTED_MEMBERS[source]
+        basket = [r for r in rows if r[3] == source and r[4] == size]
+        if len(basket) != size or len({r[0] for r in basket}) != size or len({r[1] for r in basket}) != size:
+            unavailable.append(source)
+            continue
+        for token, symbol, days, _, _ in basket:
+            if token in members and members[token][1] != symbol:
+                raise ValueError("Conflicting index instrument token")
+            members[token] = (token, symbol, days)
+    if not members:
+        raise ValueError("No complete index roster for today")
+    if len({m[1] for m in members.values()}) != len(members):
+        raise ValueError("Conflicting index trading symbol")
+    return slots, members.values(), unavailable
 
 
-async def repair_member_history(engine, ingestion, day: date, *, budget=40, now=None):
-    """Prioritize gaps inside a series and missing latest closes over short listings."""
-    slots, rows = await asyncio.to_thread(coverage, engine, day, now or datetime.now(IST))
+async def repair_member_history(engine, ingestion, day: date, *, source_lists=tuple(EXPECTED_MEMBERS), budget=40, now=None):
+    """Prioritize gaps inside a series and missing latest closes over short histories."""
+    slots, rows, unavailable = await asyncio.to_thread(
+        coverage, engine, day, now or datetime.now(IST), source_lists
+    )
     expected = {t.date() for t in slots}
     gaps, short = [], []
     for token, symbol, observations in rows:
@@ -69,4 +86,5 @@ async def repair_member_history(engine, ingestion, day: date, *, budget=40, now=
                 prefix_only = (result["first"] and result["gap_count"] == 1
                                and result["gaps"][0][1] < result["first"])
                 (partial if prefix_only else pending).append(symbol)
-    return dict(requests=requests, pending=sorted(pending), short_history=sorted(partial))
+    return dict(requests=requests, pending=sorted(pending), short_history=sorted(partial),
+                listing_dates_verified=False, unavailable_rosters=sorted(unavailable))

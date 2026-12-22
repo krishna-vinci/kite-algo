@@ -92,6 +92,41 @@ def csv(first=1, last=14):
     )
 
 
+@pytest.mark.parametrize("source,size", [("Nifty50", 50), ("NiftyBank", 14), ("Nifty500", 500)])
+def test_member_replacement_and_symbol_change_require_a_fresh_weight_basis(feed, source, size):
+    from datetime import date
+
+    client, db = feed
+    client.fetch_text.return_value = csv(last=size)
+    indices.refresh_single_index_constituents(source, client=client)
+    weighted = source != "Nifty500"
+    if weighted:
+        basket = {
+            f"S{i}": dict(weight=100 / size, close=100, freefloat_marketcap=5000)
+            for i in range(1, size + 1)
+        }
+        assert indices.apply_monthly_baseline(source, date(2026, 10, 30), basket)
+
+    # S1 leaves and S2 changes its trading symbol while keeping the same ISIN.
+    client.fetch_text.return_value = csv(2, size + 1).replace(",S2,", ",S999,")
+    result = indices.refresh_single_index_constituents(source, client=client)
+    assert result["removed_symbols"] == ["S1", "S2"]
+    assert set(result["added_symbols"]) == {"S999", f"S{size + 1}"}
+    assert result["needs_review"] is weighted
+    with db.cursor() as cur:
+        cur.execute("SELECT count(*),count(index_weight),count(points_contribution) FROM kite_ticker_tickers")
+        assert cur.fetchone() == (size, 0, 0)
+        cur.execute("SELECT isin_code,baseline_ff_factor FROM kite_ticker_tickers WHERE tradingsymbol='S999'")
+        assert cur.fetchone() == ("INE000000002", None)
+    if weighted:
+        with pytest.raises(ValueError, match="each current member"):
+            indices.apply_monthly_baseline(source, date(2026, 10, 30), basket)
+        basket["S999"] = basket.pop("S2")
+        basket[f"S{size + 1}"] = basket.pop("S1")
+        assert indices.apply_monthly_baseline(source, date(2026, 11, 30), basket)
+        assert indices.get_index_refresh_state(source)["weights_verified"]
+
+
 def test_index_rebalance_keeps_last_good_roster_and_requires_review(feed):
     client, db = feed
     client.fetch_text.return_value = csv()

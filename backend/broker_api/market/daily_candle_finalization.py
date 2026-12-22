@@ -289,7 +289,10 @@ async def run_daily_candle_finalization(
 ) -> dict[str, Any]:
     """Resolve the calendar/universe and run one finalization pass."""
     now_ist = (now or datetime.now(IST)).astimezone(IST)
-    source_lists = list(source_lists or _configured_source_lists())
+    # Keep the normal close overwrite limited to its original universe. Only
+    # insert-only gap recovery spans all indexes unless explicitly restricted.
+    default_scope = not source_lists and "CANDLE_FINALIZATION_SOURCE_LISTS" not in os.environ
+    source_lists = [normalize_source_list(name) for name in source_lists] if source_lists else _configured_source_lists()
     sessions = _load_calendar(today=now_ist.date())
     decision = decide_finalization_window(
         sessions,
@@ -328,20 +331,23 @@ async def run_daily_candle_finalization(
         tail_sessions=tail_sessions,
         ingestion=CandleIngestion(kite),
     )
-    # Only the scheduled Nifty500 pass warms up older gaps. A failure here
+    # Only the scheduled pass warms up older gaps. A failure here
     # must not repeat 500 finalizations or hide the original close result.
-    if (require_current_session and "Nifty500" in source_lists and result["success_count"]
+    if (require_current_session and source_lists and result["success_count"]
             and all(item["status"] == "no_data" for item in result["failures"])):
         from backend.app.database import engine
         from backend.broker_api.market.index_history import repair_member_history
 
         try:
-            history = await repair_member_history(engine, CandleIngestion(kite), decision.session_date)
+            history = await repair_member_history(
+                engine, CandleIngestion(kite), decision.session_date, now=now_ist,
+                source_lists=tuple(SUPPORTED_INDEXES) if default_scope else source_lists,
+            )
             result["history"] = history
-            if history["pending"]:
+            if history["pending"] or history["unavailable_rosters"]:
                 result["status"] = "partial_success"
         except Exception as exc:
-            logger.warning("Nifty500 historical warm-up unavailable: %s", type(exc).__name__)
+            logger.warning("Index historical warm-up unavailable: %s", type(exc).__name__)
             result.update(status="partial_success", history_error=type(exc).__name__)
     result.update({"source_lists": source_lists, "completed_at": datetime.now(timezone.utc).isoformat()})
     component_status = "healthy" if result["status"] == "success" else "degraded"

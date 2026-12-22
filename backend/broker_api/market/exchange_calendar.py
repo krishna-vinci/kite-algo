@@ -6,6 +6,7 @@ import hashlib
 import io
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Dict, List
+from zoneinfo import ZoneInfo
 
 CSV_SCHEMA_VERSION = "nse_cm_sessions_v1"
 REQUIRED_COLUMNS = {"session_date", "session_type", "opens_at", "closes_at", "verified"}
@@ -96,7 +97,7 @@ def get_calendar_status(conn: Any, exchange: str, segment: str, *, now: datetime
 
     Coverage is derived exclusively from the active immutable calendar version.
     ``complete`` requires every date between coverage_start and coverage_end to
-    exist exactly once, all rows to be verified, and coverage to reach today;
+    exist exactly once, all rows to be verified, and coverage to include today in IST;
     a gapped, duplicated, or unverified calendar is never reported complete.
     Missing calendar data yields a truthful incomplete status; it never infers
     sessions. Missing migration/schema fails closed with
@@ -160,6 +161,7 @@ def get_calendar_status(conn: Any, exchange: str, segment: str, *, now: datetime
                 distinct_dates = int(coverage_row[3])
                 unverified_sessions = int(coverage_row[4])
 
+    today = now.astimezone(ZoneInfo("Asia/Kolkata")).date()
     complete = False
     if active_version is not None and coverage_start and coverage_end:
         expected_days = (date.fromisoformat(coverage_end) - date.fromisoformat(coverage_start)).days + 1
@@ -167,9 +169,9 @@ def get_calendar_status(conn: Any, exchange: str, segment: str, *, now: datetime
             total_sessions == expected_days
             and distinct_dates == expected_days
             and unverified_sessions == 0
-            and date.fromisoformat(coverage_end) >= now.date()
+            and date.fromisoformat(coverage_start) <= today <= date.fromisoformat(coverage_end)
         )
-    expiry_warning = bool(coverage_end and date.fromisoformat(coverage_end) < (now.date() + timedelta(days=warning_days)))
+    expiry_warning = bool(coverage_end and date.fromisoformat(coverage_end) < (today + timedelta(days=warning_days)))
     return {
         "schema_version": 1,
         "source": "exchange_calendar_refresh",

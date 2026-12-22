@@ -120,14 +120,36 @@ def test_nifty500_prioritizes_missing_sessions_and_never_invents_listing_history
                 FROM generate_series(1,500) i CROSS JOIN generate_series(0,252) n
                 WHERE NOT (i=1 AND n>4) AND NOT (i=2 AND n=8);
             """), {"now": now})
-        assert run(1) == dict(requests=1, short_history=["S1"], pending=[])
+        short_only = dict(requests=1, short_history=["S1"], pending=[],
+                          listing_dates_verified=False, unavailable_rosters=["Nifty50", "NiftyBank"])
+        assert run(1) == short_only
         assert calls == [(2, days[-9], days[-9])]
-        assert run(2) == dict(requests=1, short_history=["S1"], pending=[])
+        assert run(2) == short_only
         assert calls[-1] == (1, days[0], days[-6])
+        # Shared names should cost one request, even when all three rosters contain them.
+        # Each smaller basket also has one member missing from the 500.
+        with engine.begin() as db:
+            db.execute(text("""
+                INSERT INTO index_refresh_state VALUES
+                   ('Nifty50', true, 50, 50, :now), ('NiftyBank', true, 14, 14, :now);
+                INSERT INTO kite_ticker_tickers
+                  SELECT s.source_list, 'NSE', i, 'S' || i, :now
+                  FROM index_refresh_state s, generate_series(1,49) i
+                  WHERE s.source_list='Nifty50' OR (s.source_list='NiftyBank' AND i<=13);
+                INSERT INTO kite_ticker_tickers VALUES
+                  ('Nifty50','NSE',501,'S501',:now), ('NiftyBank','NSE',502,'S502',:now);
+                INSERT INTO historical_candles
+                  SELECT i, interval, ts, open, high, low, close, volume
+                  FROM historical_candles CROSS JOIN generate_series(501,502) i
+                  WHERE instrument_token=2 AND ts < date_trunc('day', CAST(:now AS timestamptz), 'Asia/Kolkata');
+            """), {"now": now})
+        assert run(3) == {**short_only, "requests": 3, "unavailable_rosters": []}
+        assert sorted(calls[2:4]) == [(i, days[-1], days[-1]) for i in (501, 502)]
+        assert calls[4] == (1, days[0], days[-6])
         with engine.begin() as db:
             db.execute(text("UPDATE index_refresh_state SET complete=false"))
         with pytest.raises(ValueError, match="roster"):
             run(2)
-        assert len(calls) == 2
+        assert len(calls) == 5
     finally:
         engine.dispose()

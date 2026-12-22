@@ -89,19 +89,28 @@ class DailyCandleFinalizationTests(unittest.IsolatedAsyncioTestCase):
         from backend.broker_api.market import index_history
 
         with (
+            patch.dict(finalizer.os.environ, {"CANDLE_FINALIZATION_SOURCE_LISTS": "Nifty500"}),
             patch.object(finalizer, "_load_calendar", return_value=[_session("2026-12-21")]),
-            patch.object(finalizer, "load_finalization_instruments", return_value=[]),
+            patch.object(finalizer, "load_finalization_instruments", return_value=[]) as load,
             patch.object(finalizer, "_load_kite_client"),
             patch.object(finalizer, "finalize_daily_candles", return_value={
                 "status": "partial_success", "success_count": 499, "failures": [{"status": "no_data"}],
             }),
-            patch.object(index_history, "repair_member_history", return_value={"pending": []}) as warm,
+            patch.object(index_history, "repair_member_history", return_value={"pending": [], "unavailable_rosters": []}) as warm,
         ):
             result = await finalizer.run_daily_candle_finalization(
-                source_lists=["Nifty500"], require_current_session=True,
+                require_current_session=True,
                 now=datetime(2026, 12, 21, 16, tzinfo=IST),
             )
-        warm.assert_awaited_once()
+            warm.assert_awaited_once()
+            self.assertEqual(warm.await_args.kwargs["source_lists"], ["Nifty500"])
+            del finalizer.os.environ["CANDLE_FINALIZATION_SOURCE_LISTS"]
+            await finalizer.run_daily_candle_finalization(
+                require_current_session=True, now=datetime(2026, 12, 21, 16, tzinfo=IST),
+            )
+            load.assert_called_with(["Nifty500"])
+            self.assertEqual(set(warm.await_args.kwargs["source_lists"]), {"Nifty50", "NiftyBank", "Nifty500"})
+        self.assertIn("history", result)
         self.assertEqual(result["status"], "partial_success")
 
     async def test_force_refreshes_tail_sessions_and_rate_limits_globally(self):
