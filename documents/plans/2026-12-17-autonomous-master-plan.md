@@ -3,7 +3,7 @@
 Owner goal (17 Dec 2026): reach a fully autonomous algo trading AND investing standard: code strategies of every
 cadence (every tick/second to monthly), running 24/7 where markets are open, self-healing, safe, and easy to use.
 
-**Current working plan** · [Platform essentials](#platform-essentials) · [Groups 6–8](#practice-investing-analytics) · [Latest engineering checkpoint](#reliability-checkpoint) · [Deployed revision](#essentials-rollout). Sections 0 and 0b govern authority and risk. Section 4.9 governs qualification.
+**Current working plan** · [Overall checklist](#overall-checklist) · [Implementation details](#next-phase) · [Practice release](#542-practice-holding-prices-and-the-nifty-500-decision--21-december-2026) · [Platform essentials](#platform-essentials) · [Groups 6–8](#practice-investing-analytics). Sections 0 and 0b govern authority and risk. Section 4.9 governs qualification.
 
 Process (owner-defined):
 1. DeepSeek (small assistant, reads and summarises only): compare kite-algo with OpenAlgo, list where we lag. -> §2
@@ -23,6 +23,7 @@ Process (owner-defined):
 - Single trading account XJJ446 (Zerodha Kite); no multi-broker for now unless the plan argues for it.
 - Approval-based live entries today; autonomous mode exists with grants.
 - Phone alerts go to ntfy (app + external watchdog).
+- **NIFTY 500 Momentum & Mean Reversion sizing (owner, 21 Dec).** Aim for 15 equal momentum positions. At sizing, cap each at 10% of the capital assigned to momentum after the daily exposure adjustment. If one share exceeds the cap, use the next affordable monthly rank and keep the skipped stock eligible for future rebalances. Mean reversion has a separate allocation, so combined exposure to a shared stock can exceed this cap. See §5.36.
 - **Open-source hosting (owner decision).** Keep the full platform deployable on one machine through Docker Compose. No home/cloud split, standby trading server, specific cloud provider or VPN required. Operators choose how to meet broker connectivity requirements. External uptime monitoring is optional and has no trading authority.
 - **Live recovery on self-hosted systems.** Keep the normal setup on standard Docker Compose. Package the necessary safeguards with the project so operators do not have to maintain custom host security profiles or grant privileged container access. Verify isolation and safe recovery before enabling automatic live restart.
 - **Option backup eligibility (owner, 17 Dec).** Neutral strategies and all two-leg strategies use server protection only, including directional two-leg spreads. Other directional strategies qualify for automatic ATO only when one supported boundary exactly matches the authorized exit and the shorts-only rules below hold. Otherwise use server protection and independent monitoring. No backup picker. Server-only exits depend on app availability.
@@ -852,6 +853,147 @@ Krishna authorized these three groups after the remaining engineering work. Use 
 
 **Proposed order.** Follow the [phase tasks, owners and acceptance checks](2026-12-20-market-intelligence.md). I1 preserves dated market and decision evidence. I2 answers the NIFTY 50 question. I3 makes it repeatable and proves a second recipe without code. Pilot the morning brief here. I4 adds the dedicated AI page. I5 adds derivatives, company, news and portfolio analysis. I6 connects questions and reviews to the journal. I7 adds owner-controlled Hindsight learning. Record each result in §5.
 
+<a id="next-phase"></a>
+### 4.16 Next phase implementation plan · 21 December 2026
+
+**Goal** — Open a setup and know what it owns, why it acted or waited, what changed and whether the next run can proceed. Prove this first on NIFTY 500 Momentum & Mean Reversion and separately on a protected index spread.
+
+**Architecture** — Keep the existing Python execution and attribution services, PostgreSQL fill records, Next.js overview and journal. Calculate positions, prices and decisions deterministically. AI may explain saved evidence and flag missing inputs. It has no execution authority. Keep one self-hosted stack.
+
+**Scope** — Planning only. Use the repository's `executing-plans` skill for implementation. Record results in §5. Preserve §0, §0b and §4.9. No new deployment, grant, schedule, production repair, broker action or notification rule is authorized here.
+
+#### A. Establish a reproducible release and reliable inputs · offline first
+
+- [ ] **Codex, release review.** Start at `5708fc0`. Compare the shipped files with the local manifests in §5.37–42. Group prior work into index ingestion and investing examples, assistant rendering, strategy creation and documentation, then quote handling and batched compilation. Use the v3 source and schema in place of the superseded v1 pair. Inspect each untracked source and test deliberately. Keep private evidence, credentials and unrelated edits out of Git. After authorization, commit each reviewed group and reproduce the relevant tests from a clean checkout. Verify production behavior can be rebuilt without local helper files.
+- [ ] **Codex, calendar.** Verify the daily refresh and warning in [schedulers.py](../../backend/app/schedulers.py#L128) against [the NSE importer](../../backend/broker_api/market/nse_calendar_source.py#L285). Check the next year, holiday, special session, delayed publication and restart cases. Test December → January and the first monthly occurrence. Retain verified dates, show a blocked next run beyond known coverage and never infer a session from a weekday. Verify derivatives cutoffs separately from cash hours.
+- [ ] **DeepSeek, read-only checks.** Before each pilot session compare all three constituent lists with the last successful snapshots. Verify identities, effective dates, matching weight factors and prior closes. Exercise a removed stock, a new member with short history, a symbol change and a missing weight. Show incomplete coverage for affected calculations. A missing research weight must not shut down an unrelated setup.
+
+**Pass** — Reviewed files have an identifiable revision. Each scheduled action has a verified date and its own required data. December rehearsals can proceed within coverage while January is pending.
+
+#### B. Make Practice holdings update automatically · first engineering task
+
+**PARTIAL.** §5.42 fixed pricing for existing rows. §5.41 needed a manual publication after 15 simulated fills. [The snapshot reader](../../backend/strategies/execution_snapshot.py#L315) can refresh a paper book on demand. [The existing PostgreSQL test](../../tests/integration/test_paper_execution_postgres.py#L638) calls the publisher explicitly. Neither demonstrates automatic publication after a hosted decision finishes.
+
+- [ ] **Codex.** Reproduce the issue on disposable PostgreSQL. In `test_end_to_end_proposal_to_attributed_settlement_evidence`, check the book after the real executor returns and **before** the test calls `service.publish`. Add a hosted target-weights case where the worker exits before approval and the owner never opens the page. Capture order, fill, publication and first overview read times. If already correct, isolate whether the delay was in the API or its cache before changing code.
+
+```python
+# Existing ten-share fixture in tests/integration/test_paper_execution_postgres.py
+published = _rows(disposable_db, """
+    SELECT net_quantity FROM public.strategy_position_projection
+    WHERE account_id=:account AND strategy_id=:sid AND execution_environment='paper'
+      AND net_quantity <> 0
+""", {"account": ACCOUNT, "sid": STRATEGY})
+assert [row[0] for row in published] == [10]
+```
+
+- [ ] **Codex.** Trace [dispatch](../../backend/strategies/execution_requests.py#L1308), [paper fills](../../backend/strategies/execution.py#L749) and [publication](../../backend/strategies/attribution.py#L1489). If publication is missing, reuse the existing service after durable fills, coalescing the batch by account, setup and paper environment. Cover delayed fills and restart after a committed fill. Repair from recorded fills only. A publication failure must never resubmit an order or label unknown holdings as flat.
+- [ ] **Claude, only if needed.** In [the overview](../../frontend-next/features/strategies/components/strategy-overview-tab.tsx#L53) distinguish updating holdings, unavailable prices and confirmed zero holdings. Make the affected screen refresh on its normal polling cycle. Keep page reads free of accounting writes.
+
+**Pass** — Without a manual rebuild or worker read, the first normal refresh after publication agrees with fills, average cost and the journal. Check the 15-stock batch, rejection, partial fill then completion, duplicate event, restart and full sale. Two replays give identical net quantities. No change to a sibling setup or live book.
+
+#### C. Resolve ownership and recovery evidence · parallel to B
+
+- [ ] **DeepSeek inventory, Codex review.** Recheck the seven historical option discrepancies last reported in §5.33 separately from the six retired protection records in §5.15. Link each to its setup, run, product, order and trade IDs. Compare the saved position with the independent fill reconstruction and broker evidence. Use read-only inspection. [The collector](../../backend/strategies/reconciliation_service.py#L181) can publish missing state by default, so disable that option for diagnosis. Produce a per-setup result of matched, stale or ambiguous. Seek scoped approval for any production correction. Never infer ownership from a flat account total.
+- [ ] **Codex.** On an isolated stack, interrupt a worker before and after a decision, drop a response after submission, delay the feed and expire the login. Verify one decision, no duplicate send, continued protection, alert delivery and a reconciled restart within 60 seconds of dependency recovery when eligible. Otherwise show the exact block. Exercise the [restart checks](../../backend/strategies/session_restart.py#L120), rollback and one-writer handoff. Keep live automatic restart off pending proof.
+- [ ] **Independent review.** Simulate a manual leg close, simultaneous exit and a stale queued close. Verify one 60-second incident deadline, fresh ownership before each send, shorts closed before hedges and no effect on another setup. Measure tick to protection claim under the intended pilot load. Preserve the §4.8 capacity test before wider rollout.
+
+**Pass** — Each discrepancy has a traceable disposition. Ambiguity blocks the affected proof. A crash, delayed reply or failed display refresh cannot create a second trade.
+
+#### D. Run two independent Practice pilots · market hours
+
+**Proposed earliest dates** — December 22, 23, 24, 28 and 29 IST using the verified NSE cash calendar. Recheck before starting. Move forward if prerequisites slip. Count five consecutive clean sessions per category on the candidate under §4.9. A safety failure or material behavior change resets that category. The manually repaired December 21 run is diagnostic evidence.
+
+| Pilot | Use | Required observations |
+|---|---|---|
+| Investing | Continue the Practice copy ending `be9bf` from §5.41 with its actual book. Keep the empty original paused. Confirm schedule and paper authority before starting. | One decision per due session. Explain holds and skips. Compare prior-close inputs, monthly ranks, 40% breadth, 150/200-day trend, active allocation, the 10% sizing cap and net whole shares with an independent calculation. Verify dates on fallback closes and fresh quotes while open. |
+| Index options | Separate Practice setup for a protected two-leg spread under §0. Server exits only. | Verify entry, hedge before short, active protection after worker exit, independent stop or time exit, no residual orders and matched journal. Simulate unsafe cases offline. No ATO or live permission. |
+
+- [ ] **Codex.** Replay below, exactly at and above 40% breadth, full → half → zero → full momentum, pullback overlap, expensive replacements, removal, cash handoff, partial rebalance, blocked sale and late month start. Compare the [strategy](../../examples/hosted_platform/nifty500_dual_engine.py#L57) with [the replay](../../examples/hosted_platform/replay_nifty500_dual_engine.py#L15). Record the first differing decision. A return simulation cannot prove settlement. Observe a genuine due monthly rebalance separately.
+- [ ] **Daily evidence in §5.** Record date, setup, version, environment, expected and observed action, exclusions, fill and publication times, remaining quantities, protection, alerts and pass or reason for failure. Mark unexercised actions explicitly. Approvals in Practice do not prove autonomous grant behavior.
+
+#### E. Use the app daily and build on optional strategy reports
+
+**Read-only pilot alongside D.** Preview the existing [morning workflow](../../backend/assistant/workflows.py#L28), [NIFTY 50 report](../../backend/assistant/nifty_report.py#L168), portfolio events and [paper journal review](../../backend/assistant/journal_review.py#L379). Check weighted versus equal breadth, dated earnings, top contributors, relevant Newsy headlines and scheduled events against their sources. Test missing data and repeated alerts. Verify approved, redacted memory can be recalled, corrected and forgotten with local fallback during an outage. Activate personal schedules only after confirmation.
+
+| Priority and owner | User question and smallest useful change | Done when |
+|---|---|---|
+| 1 · Codex and Claude | **What changed, and why did it act or wait?** Extend the existing setup overview with a read-only comparison of held, last target, filled and pending quantities. Show additions, reductions, skips, cash and the governing reason. Start with NIFTY 500. | A user can distinguish no signal, stale data, unaffordable stock, pending approval and partial fill. Never imply tomorrow's order is certain. Keep trading screens unchanged. |
+| 2 · Codex and Claude | **Is this trade protected?** On the existing options overview, consolidate the active exit, last evaluated time, remaining legs, pending close and any action required. Reuse available status and controls. | A phone user can identify stale protection and the affected setup without reading logs. A paused entry schedule never implies that exits stopped. |
+| 3 · Codex and Claude | **Did the strategy behave as intended?** Link the run's recorded inputs and target to actual fills, costs and the journal. Show the first difference and a short end-of-day exception summary. | Every number leads to evidence. Keep paper and live separate. Group repeated warnings. AI summarizes only verified facts and never adjusts strategy logic. |
+
+Build each improvement only where the pilot exposes a gap. Reuse existing pages. Defer a general SDK rewrite, new agents, a new backtester, extra servers and expansion to more instruments.
+
+#### F. Review proof readiness by action
+
+Codex assembles the evidence. Krishna decides each real-money lifecycle separately under §4.9. Prioritize H2 delivery and H1 protected index options independently, then H3 portfolio rebalance. Credit earlier evidence only for the exact behavior it covers. A small delivery test cannot certify an entire portfolio. Keep autonomous grants, live recovery, ATO, adjustments and re-entry separate. No pilot amount or date is assumed.
+
+**Targeted checks for implementation** — Run each PostgreSQL file separately on the disposable server. Start with the specific case, then apply the repository's broader area policy if execution or attribution changes. Run the existing UI suites for the components changed, lint and type-check per AGENTS.md. No test may connect to the production broker.
+
+```sh
+export PYTHON_DOTENV_DISABLED=1
+PAPER_EXEC_PG_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test .venv/bin/python -m pytest tests/integration/test_paper_execution_postgres.py -q -x -k 'end_to_end_proposal_to_attributed_settlement_evidence or invested_cnc'
+ATTRIBUTION_PG_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test .venv/bin/python -m pytest tests/integration/test_durable_strategy_attribution_postgres.py -q -x
+.venv/bin/python -m pytest tests/strategies/test_nifty500_dual_engine.py tests/platform/test_owner_views.py -q -x
+.venv/bin/python -m pytest tests/broker_api/test_nse_calendar_source.py tests/broker_api/test_exchange_calendar.py -q -x
+.venv/bin/python -m pytest tests/assistant/test_nifty_report.py tests/assistant/test_workflow_schedule.py tests/assistant/test_journal_review.py -q -x
+(cd frontend-next && npx vitest run features/strategies/components/hosted-strategy-detail-page.test.tsx features/strategies/lib/overview.test.ts)
+```
+
+<a id="overall-checklist"></a>
+### 4.17 Overall checklist · 22 December 2026
+
+Track completion here and link each result in §5. [§4.16](#next-phase) covers implementation and tests. Start 1 and 2 together. Group 3 is the next product priority. Run 4 and 5 in parallel when their inputs are ready. Group 6 applies separately to each action. A checked item requires evidence.
+
+**1. Release and data reliability · §4.16 A–B**
+
+- [x] 1.1 Reproduce automatic publication of simulated fills before any manual rebuild. Fix the confirmed gap, then check partial fills, restarts, duplicate events, exits and the journal.
+- [x] 1.2 Reconcile the earlier deployed changes with release manifests. With authorization, commit reviewed groups separately and verify a clean checkout.
+- [ ] 1.3 Confirm official 2027 calendar coverage, rollover, holidays and segment-specific cutoffs. Show unavailable dates explicitly.
+- [ ] 1.4 Prove index additions, removals, symbol changes, factor refresh and missing candle recovery across NIFTY 50, NIFTY Bank and NIFTY 500. Distinguish missing history from a new listing.
+
+**2. Trading safety and recovery · §4.16 C**
+
+- [ ] 2.1 Recheck the seven previously reported option discrepancies by setup and fill. Report ambiguous ownership separately. Production corrections require scoped approval.
+- [x] 2.2 Verify independent exits, ownership at send time, overlapping contracts, partial fills, manual intervention and one exit per remaining quantity.
+- [ ] 2.3 Rehearse worker, network, login and host recovery, stale data, ntfy delivery, rollback and single-writer handoff. Measure the 60-second recovery target and protection latency under load, including 20 setups with five streaming. Keep live restart off until qualified.
+
+**3. Strategy-defined reporting · §4.16 E**
+
+- [x] 3.1 Design an optional Python `ctx.report()` using [existing decision logging](../../sdk/python/kite_algo_worker/hosted.py#L371) where suitable. Accept short text, metrics, bounded tables and simple chart series. Keep no-report strategies compatible. Document one investing and one trading example.
+- [x] 3.2 Validate and save a dated report against its setup, version, run, environment and decision. Deduplicate retries. Keep private worker state out of the response. Invalid or unavailable reporting must never interrupt exits, alter a decision or resend an order.
+- [ ] 3.3 Render the same safe components on desktop and mobile. Label report time and stale values. No executable HTML or user scripts. Positions, P&L, pending orders and protection status remain backend-owned.
+- [x] 3.4 Replace the need for new [source-specific explanations](../../backend/platform/owner_views.py#L577) with reports from the next reviewed version. Preserve historical v3 decisions. Demonstrate a second strategy with different metrics and no new frontend code. Compare targets before and after the change.
+
+**4. Practice pilots · §4.16 D**
+
+- [ ] 4.1 Confirm the held Practice setup and schedule before running. Use one NIFTY 500 book. Verify fresh market prices, closing fallback, daily decisions and five consecutive clean sessions with independent comparisons.
+- [ ] 4.2 Exercise allocation changes, whole-share caps, replacements, overlap, cash handoff, denied sales and late starts in replay. Observe a genuine monthly rebalance separately.
+- [ ] 4.3 Qualify a protected index spread independently for five clean sessions. Verify hedge order, worker-independent protection, short-first exit, zero residuals and matched costs. Track unexercised actions.
+
+**5. Daily use, AI and journal · §4.16 E**
+
+- [ ] 5.1 Compare current holdings, proposed changes, skips, fills, pending quantities and remaining cash in the existing investing overview. Label estimates and their time.
+- [ ] 5.2 Make the active exit, last protection check, remaining legs and intervention status easy to verify on a phone.
+- [ ] 5.3 Pilot NIFTY 50 morning research, weighted breadth, earnings, contribution, Newsy headlines, events and user-defined alerts. Check sources, stale inputs, duplicate suppression and explicit activation.
+- [ ] 5.4 Compare saved intentions with fills, fees and exceptions in a daily journal review. Verify evidence links, separate Practice and live history, approved Hindsight recall, correction, deletion and local fallback.
+
+**6. Live qualification · §4.9 and §4.16 F**
+
+- [x] 6.1 Audit prior evidence per action. Record passed, partial and missing proofs. Present separate bounded proposals for delivery, protected index options and portfolio rebalancing when eligible.
+- [ ] 6.2 Obtain explicit approval for each real-money lifecycle. Reconcile through the next session before considering a separate standing grant for that specific setup.
+- [ ] 6.3 Qualify staged reductions, re-entry, automatic restart and eligible ATO independently where needed. Keep neutral and two-leg structures server-only. Later categories are MIS, futures including rolls, then MCX, each with its own Practice and live evidence.
+
+### 4.18 Optional local research SDK · proposal for review, 22 December 2026
+
+Krishna asked what advanced testing could add on his own computer or a separate server. This is a proposal. The existing §0 testing scope stays in force until he adopts a change. No new service on the trading host.
+
+1. **Make the strategy portable.** Keep the small [worker package](../../sdk/python/pyproject.toml), [hosted decision protocol](../../sdk/python/kite_algo_worker/decisions.py) and [recording replay](../../sdk/python/kite_algo_worker/practice.py). Extract reusable inputs, state and target calculation behind a plain Python function. Give the research runner a simulated clock, read-only data and a simulated portfolio. Keep broker credentials, authorization and order delivery exclusively in the hosted runtime. Compare the exact same source, parameters and dated snapshots one decision at a time. Start with the existing [portfolio](../../examples/hosted_platform/nifty500_dual_engine.py).
+2. **Test investing first.** An optional Python package or CLI on the research machine reads local, versioned data. Require point-in-time membership, delistings, symbol changes, corporate actions, publication times and an exchange calendar. Reject or label missing coverage. Compute portfolio weights, integer shares, cash shared between sleeves, trade eligibility, realistic delays, charges and slippage. A decision using the final close cannot fill at that same close. Compare momentum alone, mean reversion alone, their combination and a benchmark over identical dates and starting capital.
+3. **Measure robustness.** Report net return, drawdown depth and recovery, turnover, cash drag, costs, individual sleeve contributions and skipped orders. Evaluate predeclared baselines over rolling unseen periods, including the 40% breadth boundary and expensive shares under reduced allocation. Keep a final untouched period. Save the strategy, data and parameter fingerprints plus a compact decision log with every result. Reconcile the first difference with Practice.
+4. **Expand only with evidence.** Add event replay when time-ordered contract data, lot sizes, expiries and bid/ask history are available. Require explicit assumptions for partial fills, liquidity, leg order and margin. With index bars alone, study the signal and mark the options execution result unavailable. Keep the detailed outputs local. A future owner-initiated import may show a summary, with no promotion to live.
+
+First acceptance case — for a known decision, explain every selected or skipped stock, the rounded quantities and cash difference using only data available then. Reproduce identical targets in Practice and the research runner before comparing returns. No SDK rewrite, optimizer or automatic upload is authorized by this proposal.
+
 ## 5. Implementation progress
 | Date | Item | Status | Commit / evidence |
 |---|---|---|---|
@@ -1312,6 +1454,202 @@ The isolated runtime parsed both official PDFs. Its first dependency comparison 
 
 **Live decision.** Live-data observation and paper rehearsal can proceed. No new real-money approval. The seven option projections described in §5.15 persist despite balanced recorded fills by contract and a flat NFO account read. A contract total cannot settle ownership. Match fills by setup before trusting those records. Existing delivery holdings include units outside the trend strategy. No position edits, new orders or permission changes. Keep §4.9 in force. Confirm which research strategies to use before implementing the pair.
 
+### 5.34 Investing research pair · 21 December 2026
+
+Verified Gitea `quant-ml-india` development at `5f1ed7fc369de002bb1eb035f7e7cfa5c0720561`. The local tracking ref at `b33d264` missed two commits. In `src/quant_ml_india/research/mean_reversion/validation.py`, use `default_frozen_champion_config()` to identify `connors_pullback_trend_200`. A bare Connors configuration omits the index trend filter. Both the stock and NIFTY 500 must be above their 200-day averages for entry. Signals use the close and fills are simulated at the following open.
+
+`scripts/generate_nifty500_combined_momentum_mr_report.py` pairs this with plain 12-month Top 15 momentum. `combination.py` scales the separate mean-reversion return and exposure by the fraction momentum leaves idle each day. The fixed 70/30 allocation belongs to a separate study. With momentum at 50% and two of five equal mean-reversion slots filled, total exposure is 70%. A synthetic five-day check returned 100%, 70%, 40%, 70%, 100% as expected.
+
+**Implementation boundary.** The combined study scales daily curves. It does not simulate shared holdings, settlement or reclaiming cash for momentum. The September Kite rule in `examples/hosted_platform/nifty500_momentum.py` goes to cash when only breadth fails, while research retains 50%. Preserve the approved Kite rule pending an explicit decision. Rehearse handoff and overlapping names in paper before any live use. No live changes or historical performance rerun.
+
+**Verification.** Six passed, zero failed in the extracted research snapshot after supplying Plotly 6.7.0 in a temporary directory. The exact local command was
+
+```sh
+cd /home/krishna/kite-algo/_local/quant-ml-india-5f1ed7f
+PYTHONDONTWRITEBYTECODE=1 PYTHON_DOTENV_DISABLED=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 OPENBLAS_NUM_THREADS=1 PYTHONPATH=src:/tmp/quant-portfolio-review.HNPHIAxI/plot-deps:/home/krishna/quant-ml-india/.venv_local/lib/python3.11/site-packages /home/krishna/kite-algo/.venv/bin/python -m pytest -p no:cacheprovider -q --tb=short tests/test_mean_reversion_combination.py tests/test_separate_sleeve_report.py tests/test_mean_reversion_baselines.py::test_build_connors_pullback_signals_marks_oversold_candidates tests/test_mean_reversion_baselines.py::test_new_entries_execute_on_following_trading_day
+```
+
+### 5.35 NIFTY 500 Dual Engine and index recovery · 21 December 2026
+
+**Implemented locally.** Krishna approved giving momentum first use of capital and allowing independent Trend 200 pullbacks when weak breadth takes momentum to cash. The existing standalone strategy remains unchanged. The [hosted source](../../examples/hosted_platform/nifty500_dual_engine.py) and [parameters](../../examples/hosted_platform/nifty500_dual_engine.schema.json) are ready to import for a dedicated paper setup. No setup, grant, order, deployment or production write was made in this step.
+
+**Setup.** Use a dedicated NSE cash market-session schedule near the open, data and governed proposal access, a saved index universe with source list `Nifty500`, and `budget_inr` equal to the setup's CNC allocation. Set `universe` to the saved name. The setup needs today's verified membership and prior-session local data. Keep one schedule and a clean starting book. Never attach this source to an unrelated position book.
+
+- Monthly Top 15 ranks 252-session returns on first run and month changes. The daily regime uses 200 sessions when fully invested and 150 for re-entry. Breadth below 40% sets momentum to zero. Above the breadth threshold it uses 100% or 50% based on trend. A removed selection forces a fresh ranking. Quantity changes also apply on exposure changes or if drift exceeds the allocation.
+- Five equal pullback slots share unused marked capital. Full momentum reserves rounding cash. The stock and index must both exceed their 200-session means for a new entry. A position can exit on 5-day recovery, RSI(2) of 55, an 8% close-based decline or seven completed sessions. The stop is a daily signal using the entry reference quote. It cannot ensure an 8% realized loss ceiling. An exited name cannot re-enter at the same open.
+- Each engine tracks whole units. A shared stock gets one net target. A fresh quote prices active and held names. Final closes price unheld zero targets. The session ledger stores the prior and intended allocations. Confirmed holdings must match one of these by token and quantity. Pending work, unknown ownership, partial fills that match neither snapshot or inconsistent history block a new plan. A removed holding gets a reduction-only target, one removed name per pass before new purchases. Gross performance by engine uses reference marks and excludes fees and fill differences. The broker and platform retain actual accounting.
+- Delivery sales remain subject to existing ownership, settlement and authorization checks. Missing data can prevent evaluation, including exits. Check the actual authority and settlement path in paper and separately approved live proofs. No live qualification is implied.
+
+**Read-only production evidence.** The 08:40 IST list import on 21 December published 500/500 NIFTY 500, 50/50 NIFTY 50 and 14/14 NIFTY Bank members. Each worker snapshot had unique symbols and tokens. Against the NIFTY 500 tracker's last 253 completed sessions through 18 December, 467 stocks had complete bars, 29 had shorter contiguous histories, and CHOLAFIN, HEGAM, HFCL and MOTHERSON had gaps or stale bars. No missing quote or candle was synthesized. Production repair requires separate approval. The NSE cash calendar currently ends on 31 December 2026.
+
+**Recovery in source.** A late API restart checks the three lists even after 09:00. Only stale or incomplete lists are downloaded again. After the normal scheduled closing pass, [member history repair](../../backend/broker_api/market/index_history.py) reads the verified calendar and current roster, prioritizes internal and trailing gaps, and uses the existing insert-only writer. Limit 40 ranges per pass, three per stock. Incomplete coverage remains visible. Older missing prefixes can mean either recent listings or gaps in the cache. Unavailable bars require review if they persist.
+
+**Evidence.** 1,378 tests and 76 subtests passed, with two supervisor environment skips. The additional database and close verification had 20 passes on a disposable PostgreSQL database after applying Alembic head. The final focused rerun had 19 passes including the staged portfolio and partial close checks. Counts overlap. Two existing Ruff findings in `tests/broker_api/test_daily_candle_finalization.py` reproduced on HEAD (F401 and E402). Source readiness and parameter validation passed.
+
+[Offline replay](../../examples/hosted_platform/replay_nifty500_dual_engine.py) exercised 1,240 sessions from 22 April 2021 to 21 April 2026 using a hypothetical ₹100,000. Both engines held positions on 29 sessions, shared at least one name on 18 and returned the portfolio from open pullbacks to full momentum six times. The replay charges 10 bps per side, caps sizing by available equity with a fee allowance, uses next-open prices and assumes immediate sale proceeds. The hosted strategy uses the configured allocation and actual funding gates. Earlier history had very sparse special sessions. The replay uses the cached universe, omits unavailable signals, and does not establish point-in-time membership, returns or fill quality.
+
+Commands used for verification, with the integration tests restricted to a disposable instance
+
+```sh
+PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test timeout 180 .venv/bin/python -m pytest -q tests/strategies tests/app/test_index_refresh.py --tb=short
+PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test .venv/bin/alembic -c backend/alembic.ini upgrade head
+PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test ASSISTANT_TEST_PG=1 .venv/bin/python -m pytest -q tests/integration/test_index_ingestion_postgres.py tests/integration/test_assistant_candles_postgres.py tests/assistant/test_candles.py tests/broker_api/test_daily_candle_finalization.py tests/app/test_index_refresh.py --tb=short
+PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test timeout 45 .venv/bin/python -m pytest -q tests/broker_api/test_daily_candle_finalization.py tests/app/test_index_refresh.py tests/strategies/test_nifty500_dual_engine.py --tb=short
+PYTHONDONTWRITEBYTECODE=1 PYTHON_DOTENV_DISABLED=1 OPENBLAS_NUM_THREADS=1 PYTHONPATH=/home/krishna/quant-ml-india/.venv_local/lib/python3.11/site-packages .venv/bin/python examples/hosted_platform/replay_nifty500_dual_engine.py /home/krishna/quant-ml-india/storage/market_data/nifty500 --capital 100000
+.venv/bin/ruff check backend/app/schedulers.py backend/broker_api/market/{daily_candle_finalization,index_history}.py examples/hosted_platform/{nifty500_dual_engine,replay_nifty500_dual_engine}.py tests/app/test_index_refresh.py tests/broker_api/test_daily_candle_finalization.py tests/integration/test_assistant_candles_postgres.py tests/strategies/test_nifty500_dual_engine.py
+```
+
+### 5.36 Whole-share sizing, backfill and release candidate · 21 December 2026
+
+Krishna approved the active momentum cap and ranked substitutions for this strategy. Live operation still requires separate authorization.
+
+**Paper candidate.** Size momentum using the setup budget multiplied by its current 0%, 50% or 100% exposure. Aim for 15 equal allocations. Cap each momentum target at 10% of the active momentum amount at evaluation prices. A whole share exactly on the boundary fits. Retain the monthly ranking and use deeper ranks when minimum share costs displace a selection. Cash can remain when another whole share would overshoot the ceiling, worsen the fit or exceed available capital. Recheck on regime changes and when a holding exceeds the ceiling. The five pullback slots are separate. An overlapping stock can exceed this percentage in the combined book. No intraday cap, change to an existing live book or evidence of optimal returns is implied.
+
+**Observed.** At approximately 10:53 IST, 27/500 quotes exceeded ₹7,000, including 5/50 NIFTY 50 and 0/14 NIFTY Bank. Kite supplied batch last prices without exchange timestamps in this sample. The first 15 ranks through 18 December had just one above ₹7,000, MTARTECH at ₹7,341.50. At ₹1 lakh active the candidate retained all 15. At ₹50,000 active it excluded SANSERA and MTARTECH, selected HONASA and SONACOMS, and left ₹1,134.53. Over 60 archived first-of-month opens at a fixed ₹50,000, the 10% rule displaced 49/900 original picks versus 69/900 with a strict equal-share maximum. This checks ranking fidelity using cached membership. It does not measure relative returns. DeepSeek Flash reviewed the 500-row sample in Pi. Local evidence is in `_local/dual-release-20261221/price-review.md` and its two CSVs.
+
+**Production history repaired.** After a verified database backup, 33 requests added 4,854 missing bars. The 253-session window now has 125,692 member bars through 18 December. All four internal or trailing gaps in §5.35 are resolved. Ten contiguous shorter histories still lack older data from the provider and stay out of the 252-session ranking. The three index series each have 253 verified daily bars. Existing bars and trading permissions were preserved.
+
+**Release status at 11:06 IST.** The candidate adds the late roster check, post-close history repair and Kite REST timestamp mapping. The new strategy checks both receipt and exchange time, with a five-second limit. Candidate `dual-1563ca934ed1` passed image file and import checks, read-only journal replay and a deployment dry run. The one-time user timer `kite-dual-release-20261221.timer` is scheduled for 15:47 IST. It requires unchanged files, an idle system and the existing writer and grant checks. The paper definition is unscheduled with no new grant. Verify deployment and version registration from `_local/dual-release-20261221/release.log` after the window. No commit, push or real-money test in this step.
+
+**Verification.** Strategy and scheduler tests passed 1,381 with 76 subtests and 2 environment skips. Quote tests passed 10 with 166 deselected. The focused strategy run passed 11. The 1,240-session replay had 305 sessions with trades, 29 with both engines, 18 with overlap and six handoffs. Counts overlap. The two pre-existing Ruff findings in §5.35 remain.
+
+```sh
+PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test timeout 180 .venv/bin/python -m pytest -q tests/strategies tests/app/test_index_refresh.py --tb=short
+PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test timeout 75 .venv/bin/python -m pytest -q tests/api/test_worker_market_depth.py tests/api/test_algo_worker_api.py -k 'quote or depth or market_snapshot' --tb=short
+PYTHONDONTWRITEBYTECODE=1 PYTHON_DOTENV_DISABLED=1 OPENBLAS_NUM_THREADS=1 PYTHONPATH=/home/krishna/quant-ml-india/.venv_local/lib/python3.11/site-packages .venv/bin/python examples/hosted_platform/replay_nifty500_dual_engine.py /home/krishna/quant-ml-india/storage/market_data/nifty500 --capital 100000
+PYTHONPATH=examples/hosted_platform .venv/bin/python _local/dual-release-20261221/analyze_alloc.py
+PYTHONDONTWRITEBYTECODE=1 PYTHON_DOTENV_DISABLED=1 OPENBLAS_NUM_THREADS=1 PYTHONPATH=examples/hosted_platform:/home/krishna/quant-ml-india/.venv_local/lib/python3.11/site-packages .venv/bin/python _local/dual-release-20261221/historical_check.py /home/krishna/quant-ml-india/storage/market_data/nifty500
+.venv/bin/ruff check backend/app/schedulers.py backend/broker_api/market/{daily_candle_finalization,index_history}.py examples/hosted_platform/{nifty500_dual_engine,replay_nifty500_dual_engine}.py tests/app/test_index_refresh.py tests/broker_api/test_daily_candle_finalization.py tests/integration/test_assistant_candles_postgres.py tests/strategies/test_nifty500_dual_engine.py backend/api/services/market_data.py tests/api/test_worker_market_depth.py
+python3 -B _local/dual-release-20261221/deploy.py
+```
+
+### 5.37 Production deployment · 21 December 2026, 11:13 IST
+
+Krishna requested immediate deployment during market hours. The one-time release applied only a time exception. Idle, single-writer, unchanged-grant and backup checks passed. This supersedes the afternoon schedule in §5.36. The 15:47 timer was stopped and verified absent.
+
+- Deployed API image `dual-1563ca934ed1` over `57f3b88`. All four production file hashes matched. API, gateway, runner and unchanged frontend healthy. No commit, push or schema change. Preserve the release manifest until source is committed.
+- Registered NIFTY 500 Dual Engine v1, source digest prefix `4e8453797900`, universe `nifty500-dual` with 500 members. Paper default, approval based. Production SELECT verified zero schedules, jobs and grants for this strategy. All three rosters complete. No strategy run or live proof.
+- Ran `bash _local/dual-release-20261221/release-now.sh`. Both post-release passes of `python3 -B _local/dual-release-20261221/verify.py` passed all 23 checks each. Read-only journal replay matched 23 live and 10 paper trades before and after release. Backup inventory `rollback-20261221-111201-dual-1563ca9`. Evidence in `_local/dual-release-20261221/release.log`.
+
+### 5.38 AI page crash fixed in production · 21 December 2026, 11:26 IST
+
+The signed-in page returned HTTP 200 but crashed while rendering because the Journal layout alone mounts WorkspaceProvider. The earlier component test mocked that provider. Sonnet 5.5 provided an implementation from a synthetic example without access to the repository. The owner authorized the immediate frontend-only deployment.
+
+- `frontend-next/features/assistant/components/assistant-home.tsx` reads the Journal mode only on Tools, without requiring the Journal layout.
+- `frontend-next/components/workspace/workspace-provider.tsx` exposes the existing initial mode reader and handles blocked session storage.
+- `frontend-next/features/assistant/components/assistant-home.test.tsx` removes the mock and tests saved paper mode and explicit live links.
+- `documents/kite-algo-platform-reference.md` describes the route and browser verification.
+- `AGENT_MEMORY.md` records the release.
+
+The new regression test first reproduced the exact production exception. After the patch, 18 tests passed, TypeScript passed and the Next production build passed. The two existing ESLint react-hooks/set-state-in-effect errors at workspace-provider.tsx lines 264 and 290 also occurred on HEAD at 261 and 287. Both assistant files passed lint.
+
+```sh
+cd frontend-next
+npx vitest run features/assistant/components/assistant-home.test.tsx features/assistant/components/assistant-links.test.tsx tests/workspace-provider-sync.test.tsx
+npx tsc --noEmit
+npx eslint components/workspace/workspace-provider.tsx features/assistant/components/assistant-home{,.test}.tsx
+git show HEAD:frontend-next/components/workspace/workspace-provider.tsx | npx eslint --stdin --stdin-filename components/workspace/workspace-provider.tsx
+npx eslint features/assistant/components/assistant-home{,.test}.tsx
+```
+
+Frontend image `ai-8f34ec7b8f57` is healthy. Verified all five AI tabs and paper and live Journal links at 1366 and 390 px in Chrome on the candidate and production. Browser writes blocked. Two passes of 23 HTTP checks each succeeded. Trading services kept their IDs and start times. Writer and grants unchanged. Evidence in `_local/ai-page-20261221/{candidate,deploy}.log`. No commit or push.
+
+### 5.39 Code strategies in the Strategies list · 21 December 2026
+
+Krishna approved linking the existing setup and deploying the fixes. The list reads ideas, and the hosted API used to save a setup without creating its list entry. The existing setup `hs_498dfb1595ea4d699d6172f3023efcd1` now belongs to code idea `si_bb3b8a115a9ba9a8cde162d5773f80da`. The display name across the idea, setup and hosted record is **NIFTY 500 Momentum & Mean Reversion**. Historical v1 source, schema, decision IDs and universe remain unchanged. The name in §5.35–37 describes that earlier release.
+
+The design review with Opus 5.5 via Pi covered three decisions. Keep one list entry per new code strategy. Separate a Practice save from starting work. Make the first example observable and reopen the saved file directly. A failed version request can leave a visible setup that needs a version. Retry or open Advanced. No background draft service was added.
+
+**Files changed**
+
+- `backend/api/routers/strategies.py` requests a list entry on public hosted creation.
+- `backend/strategies/repository.py` creates the owner’s idea and linked setup atomically, preserving builder grouping.
+- `tests/api/test_strategies_api.py` checks list visibility, owner isolation and duplicate names.
+- `tests/integration/test_hosted_strategy_foundation_postgres.py` verifies PostgreSQL grouping, rollback and builder behavior.
+- `frontend-next/features/ideas/components/ideas-list-page.tsx` distinguishes New code strategy from Build options.
+- `frontend-next/features/ideas/components/idea-page.tsx` opens the existing single setup through Edit code.
+- `frontend-next/features/strategies/components/hosted-strategy-detail-page.tsx` anchors the version editor.
+- `frontend-next/features/strategies/components/hosted-strategy-composer.tsx` adds Practice save, source download, starter reset, inline help and list refresh.
+- `frontend-next/features/strategies/components/hosted-strategy-composer.test.tsx` tests the read-only starter and save path.
+- `frontend-next/features/strategies/components/hosted-composer-parts.tsx` describes the static code check.
+- `frontend-next/features/strategies/lib/starter.ts` prints the price and stops on missing or stale prices.
+- `tests/strategies/test_hosted_starter_source.py` checks the output and unavailable-price cases.
+- `examples/hosted_platform/nifty500_dual_engine.py` updates the example heading.
+- `examples/hosted_platform/nifty500_dual_engine.schema.json` updates the schema title.
+- [Code strategy guide](../code-strategies.md) takes a first-time author from a blank editor to the run log and a reusable parameter.
+- `README.md` links the guide from Quick links.
+- `sdk/python/README.md` links the hosted walkthrough.
+- `documents/kite-algo-platform-reference.md` explains creation, visibility and version registration.
+- `documents/plans/2026-12-17-autonomous-master-plan.md` records the current name in §0 and the release here.
+- `AGENT_MEMORY.md` supersedes the unlinked-setup status.
+
+**Checks** from the repo root, with disposable PostgreSQL on port 15433 for the foundation test only. Counts overlap because the starter checks were repeated after the logging change.
+
+```sh
+PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test timeout 210 .venv/bin/python -m pytest -q tests/strategies tests/api/test_strategies_api.py tests/platform/test_strategy_ideas.py tests/api/test_hosted_starter_first_read.py --tb=short
+PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test HOSTED_FOUNDATION_PG_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test .venv/bin/python -m pytest -q tests/integration/test_hosted_strategy_foundation_postgres.py --tb=short
+PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test timeout 65 .venv/bin/python -m pytest -q tests/strategies/test_hosted_starter_source.py tests/api/test_hosted_starter_first_read.py --tb=short
+cd frontend-next
+npx vitest run features/strategies/components/hosted-strategy-composer.test.tsx features/strategies/components/hosted-strategy-detail-page.test.tsx features/ideas
+npx eslint features/strategies/lib/starter.ts features/strategies/components/hosted-composer-parts.tsx features/ideas/components/ideas-list-page.tsx features/ideas/components/idea-page.tsx features/strategies/components/hosted-strategy-composer.tsx features/strategies/components/hosted-strategy-composer.test.tsx features/strategies/components/hosted-strategy-detail-page.tsx
+npx tsc --noEmit
+```
+
+Backend 1,411 passed, 2 skipped and 76 subtests passed. PostgreSQL 10 passed. Final starter checks 7 passed using synthetic prices. UI 47 passed in four files. ESLint and TypeScript passed. Verified the documented starter matches the editor exactly, compiled the Python examples, parsed the JSON and checked the guide's links.
+
+**Production** at 12:13 IST. API and frontend `code-750c094029ba` healthy with the original runner and gateway images. Verified backup index, journal replay (23 live, 10 paper), unchanged grants and writer ownership, and two rounds of 23 HTTP checks after each rollout. Chrome at 1366 and 390 px verified one active list entry, Edit code opening the existing source, and the starter, readiness and save control in the candidate and deployed UI. No browser creation or launch in production. Read-only verification found zero unlinked strategies. The linked setup is in Practice with approval required and zero schedules, jobs or grants. No broker action, commit or push. Evidence in `_local/code-create-20261221/{candidate,release}.log`. Hindsight retain returned database recovery mode.
+
+### 5.40 NIFTY 500 Momentum & Mean Reversion · 21 December 2026 Practice check
+
+**Blocked before proposal.** One paper session requested with ₹100,000 simulated from the replay, approval based. The main setup's first job `hsj_a32e8599e35f4643a7edb21a519dc298` expired before handoff because I disabled the schedule while queued (`session_schedule_changed`). The dated slot cannot replay. An isolated Practice copy with the same v1 digest ran job `hsj_fa23da8ab08549798089f5a43df5997d` from 14:35:56 to 14:36:21 IST. Exit 1, `Incomplete or stale portfolio quotes` at the [freshness check](../../examples/hosted_platform/nifty500_dual_engine.py#L295). Both schedules disabled, copy archived, original active. Verified zero session decisions, plans, execution requests or grants across both. No orders.
+
+Read-only reconstruction at 14:37 IST showed 48.48% breadth and 15 momentum candidates, no pullbacks. All three REST samples returned all 15. Three exchange timestamps exceeded five seconds in the first sample, none in the second, two in the third. The original error did not identify the specific quote. Next candidate change is a bounded retry of the complete batch and clear reporting without relaxing freshness. A single-session launch would avoid the schedule workaround. No changes to deployed code. No fills or accounting verified.
+
+Local commands (one-off audit record, do not rerun launches) after sourcing the local UI session helper and setting PYTHONPATH to `_local/dual-release-20261221` were `python3 -B _local/nifty-practice-20261221/check.py start`, `python3 -B _local/nifty-practice-20261221/practice.py create start`, and `python3 -B _local/nifty-practice-20261221/archive.py`. Read-only diagnostic via `docker exec -i -e PYTHON_DOTENV_DISABLED=1 -e PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=18000' kite-app python -B - < _local/nifty-practice-20261221/quotes.py`. Evidence in `_local/nifty-practice-20261221/{practice,quotes}.log`.
+
+### 5.41 Investing quote age and NIFTY 500 portfolio compilation · 21 December 2026
+
+**Decision.** Krishna approved a three-minute limit for portfolio sizing, configurable in the investing strategy. Trading defaults stay unchanged. The existing ₹100,000 simulated budget was recorded only on Practice setups. No live grant, automatic schedule, migration or broker order. The original setup remains approval-based.
+
+**Changes**
+
+- `examples/hosted_platform/nifty500_dual_engine.py` checks receipt and exchange time at sizing, honors feed staleness, retries stale/incomplete batches twice at two-second intervals, and checks age again at decision time. Before requesting buys it reads the held targets again at 15 seconds or tighter, checks the whole-share budget, momentum cap, market and holdings. Reductions alone skip the new buy check. Only decision submission gets a 45-second HTTP timeout. Live CNC pre-send checks are unchanged.
+- `examples/hosted_platform/nifty500_dual_engine.schema.json` exposes optional `sizing_quote_age_s` (integer 1–180, default 180).
+- `tests/strategies/test_nifty500_dual_engine.py` covers age boundaries, batch retries, account limits, price refresh, no extra check for reductions and transport timeout restoration.
+- `backend/broker_api/instruments/catalog.py` adds a bound symbol list to the existing as-of query.
+- `backend/strategies/compiler/base.py` groups portfolio coordinates by exchange and excludes ambiguous matches at the pinned generation.
+- `backend/strategies/compiler/target_weights.py` uses batched mappings in revision order, retaining all zero-weight members.
+- `tests/strategies/test_proposals.py` checks historical remapping, exchange isolation, missing and ambiguous symbols.
+- `documents/code-strategies.md` explains session setup, the allocation requirement and sizing settings.
+- `documents/kite-algo-platform-reference.md` documents portfolio checks and the batched read.
+- `documents/plans/2026-12-17-autonomous-master-plan.md` and `AGENT_MEMORY.md` record the release and evidence.
+
+**What happened.** Practice v2 got through selection and validation. Its SDK timed out after 10 seconds while delivery took 14.392 seconds. Practice v3 allowed more time but delivery held the job lock for about 15 seconds and the attempt required recovery. Both test setups had zero execution requests and order steps. The regular paper reconciliation endpoint verified the interrupted attempt, and both test entries were archived. The compiler had resolved the 500 symbols with individual database queries. The candidate recompiled both stored snapshots read-only in 0.086 s and 0.051 s, with exact equality of the logical and resolved plans. Those two timings measure compilation, not end-to-end time.
+
+**Tests** from the repo root. Counts overlap.
+
+```sh
+PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test .venv/bin/python -m pytest -q tests/strategies/test_nifty500_dual_engine.py --tb=short
+PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test .venv/bin/python -m pytest -q tests/strategies/test_nifty500_dual_engine.py tests/strategies/test_proposals.py --tb=short
+PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test timeout 270 .venv/bin/python -m pytest -q tests/strategies --tb=short
+PYTHON_DOTENV_DISABLED=1 DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test PROPOSALS_PG_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test .venv/bin/python -m pytest -q tests/integration/test_proposals_plans_postgres.py --tb=short
+python3 -B _local/nifty-batch-20261221/compare_runner.py
+```
+
+13 focused passed, 74 paired passed with 14 subtests, 1,382 strategy tests passed with 76 subtests and 2 skipped. All 19 PostgreSQL tests passed on disposable port 15433. Both read-only comparisons passed. Local evidence in `_local/nifty-{v2,v3,batch}-20261221/`. No commit or push.
+
+**Deployed** 15:01 IST. API `code-9647fa6f214e`, rollback inventory `rollback-20261221-145933-code-9647fa6`. All three deployed hashes verified. Two passes of 23 checks and both journal replays passed, live grants and writer unchanged. Original setup `hs_498dfb1595ea4d699d6172f3023efcd1` pinned to v3 `hsv_917910d0ca8e421183fbf45ddc79b257`, digest prefix `660f7038497d`, ₹100,000 paper allocation, disabled NSE schedule with start offset 0. Earlier versions remain immutable.
+
+**Practice verification** at 15:01–15:02 IST. The original dated slot was already consumed. An isolated test with the same source digest, parameters and paper permissions used setup `hs_fb6df9e5288148258c8c7366f5fbe9bf`, job `hsj_a07a46eed52e460898dcf04befbdf7f1` and request `48a3f4e7-e3a4-4ea4-b545-384f29ff31b7`. Approved only the matching simulation. Breadth 48.48%, 15 momentum names, no pullbacks. Decision delivery 0.384252 s. Checked target ₹99,495.82. All 15 simulated buys filled, 94 shares for ₹99,490.52 before costs. 485 zero-delta members. No pending quantity, no broker order IDs. Child exit 0. First projected position read returned zero. The paper-only rebuild folded 15 facts with no anomalies or unresolved identities. Compared each symbol and net quantity against the frozen target with zero differences. The simulated positions remain on the separate Practice setup, both schedules off. Do not start a duplicate portfolio on the same paper account. No evidence yet for opening time, later rebalances, exits or live trading. The explicit refresh did not prove automatic UI publication after fills.
+
+Release commands recorded for traceability only. The one-off test launch must not be repeated against the held book.
+
+```sh
+python3 -B _local/nifty-batch-20261221/deploy.py apply
+python3 -B _local/nifty-v3-20261221/deploy.py deploy
+python3 -B _local/nifty-v3-20261221/retest.py verify trial
+```
+
 ### 5.42 Practice holding prices and the NIFTY 500 decision · 21 December 2026
 
 The prior overview could price only 5 of the 15 Practice holdings because it relied on the connected Kite portfolio. The saved quantities and 15 fills matched. The new read-only view uses the paper book, matching stream prices and dated closes. All 15 verified closes for December 21 total ₹99,272.34 against ₹99,490.52 in simulated purchases, a ₹218.18 loss before costs. Ranking, breadth and the trend window describe the saved decision. The 40% rule, strategy source, schedules and grants are unchanged.
@@ -1343,3 +1681,24 @@ npx vitest run features/strategies/components/hosted-strategy-detail-page.test.t
 ```
 
 **Deployed at 17:14 IST.** API `code-58a8882c76c8`, UI `code-ad9af65cd062`. Verified backup and rollback inventories `rollback-20261221-170834-code-58a8882` and `rollback-20261221-171343-ui-ad9af65`. The first UI candidate failed a browser check because the API represents decimal prices as strings. Normalized the price and covered this exact case before deploying the UI. Chrome at 1366 and 390 px verified 15 closing prices, ranks, valuation, P&L and the saved decision on the final candidate and production. Unauthorized requests, missing IDs and live setups were refused. Two rounds of 23 checks after each rollout, journal replay (23 live and 11 paper), gateway, runner, API, frontend and writer checks passed. No grant, schedule, strategy, migration or broker order changes. Live quote substitution verified with simulated ticks only. Evidence under `_local/practice-overview-20261221/{release.log,ui3/release.log}`. No commit or push.
+
+### 5.43 Next phase planning and baseline · 21 December 2026
+
+[§4.16](#next-phase) is the proposed sequence. §5.42 was committed locally as `5708fc0`. Earlier same-day work is still separate. Read-only manifest checks matched the assistant page, code creation, compiler, v3 and final overview files. The earlier investing manifest differed only on the strategy and schema superseded by v3.
+
+At 18:03 IST the application's read-only market tools reported complete memberships of 50/50, 500/500 and 14/14. Membership completeness alone does not establish weight or price quality. NSE CM calendar v4 reported an expiry warning with coverage through 31 December 2026. A cross-year request failed. The covered range returned verified regular sessions on 22–24 and 28–29 December with 25–27 closed. Those are possible rehearsal dates only. The first genuine January rebalance remains unverified.
+
+Documentation only. No activation, production repair, code change, broker action or new proof. First engineering check is automatic post-fill publication before any explicit rebuild in the existing PostgreSQL test.
+
+### 5.44 Overall task list · 22 December 2026
+
+[§4.17](#overall-checklist) consolidates the next phase and adds optional strategy reports. The existing NIFTY 500 v3 explanation remains in place. At 09:51 IST the app reported a successful 05:45 calendar refresh and an expiry warning with NSE cash coverage still ending on 31 December 2026. No rehearsal credit, schedule, release or live permission follows from this planning update.
+
+
+### 5.45 Practice, reports and recovery · 22 December 2026
+
+Krishna authorized deployment with schedules and live permissions unchanged. Stopped further offline rehearsals at his request. [Verification, changed files and commands](../operations/2026-12-22-release-checks.md) · [safety inventory](../operations/2026-12-22-safety-evidence.md) · [assistant pilot](../operations/2026-12-22-assistant-pilot.md).
+
+- **Release** — Reconciled earlier work in `b99932a`, `ee2454d`, `363ae05`, `ef77014` and `c3581c0`. Implemented data repair `660edce`, journal `2fcb971`, reports `f5c12ff` and `9589944`, portfolio example `27f74f8`, Practice `2b1b524` and owner views `da5eb67`. Built from a clean Git archive of the affected source. The API and runner used their prior deployed images with updated API and SDK sources. Frontend used the full tracked frontend. Verified 548 manifest entries, 20 running API file hashes, three installed SDK hashes and three image IDs.
+- **Production** — API and runner `code-78a907fa9b5d`, frontend `release-78a907fa9b5d`. Verified backup inventory `rollback-20261222-105055-code-78a907f` and frontend rollback `rollback-20261222-105326-ui-78a907f`. Gateway restarted on its existing image. Schema unchanged at `20261220_learning`. Idle gates, single writer, grants and schedules verified. Two passes of 23 checks after each switch, read-only journal replay of 23 live and 11 paper records, and signed-in 1366 and 390 pixel checks on candidate and production passed. The held book showed all 15 prices, ranks and its saved explanation. No strategy activation, new order, production correction or live qualification.
+- **Remaining** — Confirm official 2027 dates, segment cutoffs and listing dates. Seven historical projections were stale relative to fills, including two with incomplete option ledger matching. Broker confirmation and repair remain separate. Load timing still failed and live restart stays off. The new reports work in focused tests. A populated production example, actual protected option phone check, AI provider checks, five-session pilots, genuine monthly rebalance and approved real-money lifecycles remain open. The hosted v3 portfolio was left intact. §4.18 is an offer for review only.

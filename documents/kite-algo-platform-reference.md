@@ -107,11 +107,13 @@ plans.
 | 05:45 | NSE calendar, up to two hourly retries before 09:00 |
 | 08:00 | token refresh, retried every 30 s |
 | 08:20 | instruments |
-| 08:40 | daily index members, monthly NSE factor check and daily quote refresh, retries every five minutes before 09:00 |
-| 16:00 | daily candle finalisation |
+| 08:40 | Daily Nifty50, NiftyBank and Nifty500 members, monthly factor check and quote refresh for the two weighted lists. A late start checks today's state. Retry failures every five minutes before 09:00 and every 30 minutes thereafter until the day ends. |
+| 16:00 | Daily candle finalisation followed by bounded index member history repair on scheduled trading days |
 
 Sources: `backend/app/schedulers.py:50-417`, `backend/broker_api/broker_api.py:1045-1055`,
-`backend/broker_api/market/daily_candle_finalization.py:346`.
+`backend/broker_api/market/daily_candle_finalization.py:331`.
+
+**Index history · EXISTS in source.** [The warm-up](../backend/broker_api/market/index_history.py) checks 253 final NSE sessions across fresh NIFTY 50, Bank and 500 rosters. Overlapping members share the budget. A missing basket is reported separately, and explicit source restrictions also apply to repair. Calendar coverage must include today in IST. It uses the existing rate-limited historical reader and insert-only gap repair, with up to 40 ranges per pass and three per symbol. Missing latest and internal bars have priority over missing prefixes. The original three-session close correction still refreshes existing bars. A partial close with only empty responses among its failures may still warm other stocks. Transport failures or zero successes skip warm-up. The job records pending gaps and short histories separately. A short history does not prove a recent listing.
 
 **Runtime efficiency (finance-app):** Rare-path heavy libraries stay lazy (`mibian` and the fundamentals/pandas
 chain), while the tick and option-snapshot JSON paths use `orjson` through `backend/shared/fastjson.py`.
@@ -427,7 +429,9 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     `backend/cli/backfill_strategy_ideas.py` groups builder setups by structure across
     underlyings and code setups by source hash and normalized name. Merges and backfill
     update the nullable setup-to-idea link in `strategies.idea_id`.
-  - `GET /api/strategies/overview` powers the Strategies list, detail header and dock. It reports
+  - **Code strategy visibility.** [Strategies](../frontend-next/features/ideas/components/ideas-list-page.tsx) lists ideas. For hosted code, [POST /api/strategies](../backend/api/routers/strategies.py) asks the [repository](../backend/strategies/repository.py) to write a code idea and its linked setup in the same transaction. Internal callers opt out by default so the options builder can still group setups. This does not backfill earlier setups.
+  - [New code strategy](../frontend-next/features/strategies/components/hosted-strategy-composer.tsx) can save a Practice setup and its first version without requesting a job, schedule or grant. Version registration is a separate request. If it fails after setup creation, reopen the setup under Advanced to finish. Single-setup code ideas link directly to the editor. See the [Python walkthrough](code-strategies.md).
+  - `GET /api/strategies/overview` supplies the list's approval count, detail header and dock. It reports
     positions from the strategy book and option-run ledgers, exit distances from protection metrics,
     and only actionable owner alerts (`backend/platform/strategy_overview.py`). The overview reads
     gross strategy P&L from journal v3 through `backend/platform/strategy_pnl.py:get_strategy_pnl`.
@@ -592,6 +596,7 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 | `index_indicator_strategy.py` | An index plus indicator signal trades one instrument through proposal → request → wait |
 | `index_universe_equal_weight.py` | An owner universe driving an equal-weight rebalance |
 | `nifty500_momentum.py` | A momentum portfolio with a breadth gate; calendar-aware |
+| [NIFTY 500 Momentum & Mean Reversion](../examples/hosted_platform/nifty500_dual_engine.py) | **PARTIAL** · One session decision nets monthly Top 15 and daily Connors positions into a CNC target. Whole shares are capped at 10% of active momentum capital per name at sizing. Deeper monthly ranks can replace unaffordable shares. Overlapping pullbacks are separate. The optional `sizing_quote_age_s` caps receipt and exchange ages at 180 s by default. Stale feed flags still block use. Two whole-batch retries are available. Before requesting increases, the strategy rechecks the frozen quantities against current prices (15 s or tighter), the portfolio budget and momentum cap. The SDK timeout is 45 s only during this strategy’s session decision. Live CNC buy handoff retains its own [quote and money checks](../backend/strategies/live_adapter.py). The REST fallback preserves Kite’s timestamp in [market_data.py](../backend/api/services/market_data.py). See [setup, proofs and limits](plans/2026-12-17-autonomous-master-plan.md#535-nifty-500-dual-engine-and-index-recovery--21-december-2026). One [hosted Practice entry](plans/2026-12-17-autonomous-master-plan.md#541-investing-quote-age-and-nifty-500-portfolio-compilation--21-december-2026) matched its target after a paper book refresh. Rebalances, exits and live operation remain unproven. |
 | `options_index_setup_adjustment.py` | An index setup plus premiums and Greeks, with one bounded adjustment |
 | `options_dynamic_straddle.py` | A straddle with wings: entry, delta-threshold resize, days-to-expiry roll, exit. **One decision per run.** |
 | `options_ready_made.py` | One entry per one-off evaluation on a flat setup. Scheduled evaluations manage recurring entries. The server chooses strikes and enforces the attached exits. |
@@ -623,7 +628,7 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   are **not** checked (`single_instrument.py:29-108`).
 - **`intent_bundle`.** EQ legs only, with no cap on leg count. **Paper only**: live refuses it with
   `LIVE_PLAN_KIND_UNSUPPORTED`.
-- **`target_weights`.** Needs a universe revision, reference prices, a capital basis and a cash buffer.
+- **`target_weights`.** Needs a universe revision, reference prices and a capital basis. The cash buffer defaults to zero. The [compiler](../backend/strategies/compiler/target_weights.py) looks up symbols in one query per exchange at the pinned generation, preserving the revision order and zero-weight members. Ambiguous, missing or inactive coordinates still refuse the plan. See [pinned reads](../backend/strategies/compiler/base.py) and [catalog queries](../backend/broker_api/instruments/catalog.py).
   - CNC quantity targets must be whole numbers at or above zero. The single-instrument compiler enforces this
     for standalone and bundle legs (`backend/strategies/compiler/single_instrument.py`).
 - **`target_futures`.**
@@ -1204,6 +1209,14 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 ## 9. Frontend map (`frontend-next/app/(app)`)
 
 **AI and chart Ask · DEPLOYED (20 Dec 2026).** The [optional overlay](../compose.assistant.yml) is opt-in. This installation enables research, watches and local memory. External memory sharing is off. The rail and phone More link to `frontend-next/app/(app)/assistant/page.tsx`. Chart Ask shares its conversation. `backend/assistant/threads.py:166` serves stored evidence, visits and owner-only threads. General chat uses the Pi SDK, DeepSeek intent selection and optional Jev headline labels. `backend/assistant/research.py:61` exposes typed local checks. Company research and eligible cached portfolio matches use a public Newsy sample. `derivatives.py:278` compares fixed contracts. `journal_review.py:519` reads Journal v3 separately for paper and live. Use Ask Journal for private questions. No order actions. [Scope, configuration and tests](plans/2026-12-20-market-intelligence.md#i4i7-local-delivery-and-recovery).
+
+**Decision reports and execution.** The hosted [SDK](../sdk/python/kite_algo_worker/hosted.py) accepts an optional display-only report after deciding. The [owner query](../backend/platform/strategy_reports.py) selects one setup, mode and job and returns up to eight recent titles plus independent recorded CNC steps when present. A request alone cannot establish a fill. [Overview](../frontend-next/features/strategies/components/strategy-reports.tsx) labels strategy commentary separately. Older deployed code continues to use its original behavior. The new NIFTY 500 example needs a separately reviewed version change on a hosted setup. See the [author guide](code-strategies.md).
+
+**Practice publication.** A [bound fill](../backend/paper_runtime/repository.py) marks its paper book pending in the same transaction. [Plan completion](../backend/strategies/execution.py) publishes the batch and the [dispatcher](../backend/strategies/execution_dispatcher.py) retries from recorded facts after delayed fills or interruption. Pending position reads return 503. The owner views distinguish updating from a confirmed flat position. [Option overview](../backend/platform/strategy_overview.py) exposes a persisted metric observation and incident for one held structure only. The timestamp is historical evidence, never a guarantee of current coverage.
+
+**Journal review.** A [daily review](../backend/assistant/journal_review.py) counts saved intentions, recorded fills and exceptions scoped to owner and environment. Missing evidence can include requests waiting for approval. Fees are based on settled trades.
+
+**Assistant page and Journal mode.** The [AI page](../frontend-next/features/assistant/components/assistant-home.tsx) runs outside the Journal layout. Only Tools needs the starting mode for Ask Journal. It reads the explicit link mode, then the saved session mode, then defaults to live if neither is available. The selection only scopes the journal query. Verify a signed-in browser renders Today and both Tools modes, since a successful HTTP response alone cannot detect a client render failure.
 
 **Index weights.** [Monthly ingestion](../backend/broker_api/instruments/index_monthly.py) reads the previous completed month’s [NSE Indices archive](https://www.niftyindices.com/reports/monthly-reports). The [scheduler](../backend/app/schedulers.py) refreshes the roster first. Each index uses its own reported index market cap divided by the same day’s closing price. The [publisher](../backend/broker_api/instruments/index_ingestion.py) requires a full match, checks the printed weights and prevents an older report from replacing a newer manual confirmation. Only a complete price basket supplies derived weights. A new stock may have to wait for a matching monthly report or a full manual review. Share, float and cap changes between reports can affect estimates. History starts at observation time. The API image includes `pdftotext` from `poppler-utils`.
 
