@@ -7,7 +7,6 @@ import { AssistantProvider } from "@/features/assistant/components/assistant-pro
 
 const nav = vi.hoisted(() => ({ params: new URLSearchParams() }));
 vi.mock("next/navigation", () => ({ useSearchParams: () => nav.params, usePathname: () => "/assistant" }));
-vi.mock("@/components/workspace/workspace-provider", () => ({ useWorkspace: () => ({ selectedMode: "live" }) }));
 
 const NOW = "2026-12-21T04:42:00Z";
 const ON = { enabled: true, chat: true, jev: false, watches: true, memory: true };
@@ -146,6 +145,20 @@ describe("Chat", () => {
 });
 
 describe("Tools", () => {
+  it("uses the saved journal mode outside the journal layout unless the link specifies a mode", async () => {
+    window.sessionStorage.setItem("workspace.v1.mode", "paper");
+    try {
+      mockApi(ON);
+      renderHome("tab=tools");
+      expect((await screen.findByRole("radio", { name: "paper" }) as HTMLInputElement).checked).toBe(true);
+      cleanup();
+      renderHome("tab=tools&mode=live");
+      expect((await screen.findByRole("radio", { name: "live" }) as HTMLInputElement).checked).toBe(true);
+    } finally {
+      window.sessionStorage.removeItem("workspace.v1.mode");
+    }
+  });
+
   it("asks the journal locally with the link's prefill, never touching /turn, and saves a lesson only on confirmation", async () => {
     const answer = {
       summary: "Three trades, net positive after charges.", card: { title: "Sampled trades", as_of: NOW, source: "Journal", warnings: [], rows: [{ label: "Sample", value: "3" }] },

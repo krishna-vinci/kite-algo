@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import type { ReactNode } from "react";
 
-import { useWorkspace } from "@/components/workspace/workspace-provider";
+import { getInitialMode } from "@/components/workspace/workspace-provider";
 import { useAssistant } from "@/features/assistant/components/assistant-provider";
 import { AskJournal } from "@/features/assistant/components/journal-ask";
 import { MemoryTab } from "@/features/assistant/components/memory";
@@ -46,7 +46,6 @@ function Notice({ children, action }: Readonly<{ children: string; action?: Reac
 export function AssistantHome() {
   const a = useAssistant();
   const params = useSearchParams();
-  const { selectedMode } = useWorkspace();
 
   if (!a || a.phase === "loading") return <p role="status" aria-busy="true" className="text-[13px] text-muted-foreground">Loading the assistant…</p>;
   if (a.phase === "disabled") return <Notice>The assistant is not enabled for this account.</Notice>;
@@ -105,7 +104,7 @@ export function AssistantHome() {
       {tab === "tools" ? (
         <div className="flex flex-col gap-3">
           <p className="text-[13px] text-muted-foreground">Specialist tools read your own data on this server and never use the chat model. Start with Ask Journal for questions about your trades.</p>
-          <AskJournal key={params?.toString() ?? ""} defaultMode={selectedMode === "paper" ? "paper" : "live"} initial={prefill} />
+          <AskJournal key={params?.toString() ?? ""} defaultMode={getInitialMode()} initial={prefill} />
           <ResearchTools />
         </div>
       ) : null}
