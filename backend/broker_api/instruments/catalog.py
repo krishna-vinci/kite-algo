@@ -1200,6 +1200,13 @@ class PinnedInstrumentCatalog:
         if filters.get("broker_symbol"):
             clauses.append("UPPER(m.broker_symbol) = :broker_symbol")
             params["broker_symbol"] = str(filters["broker_symbol"]).upper()
+        symbols = filters.get("broker_symbols")
+        if symbols is not None:
+            if not symbols:
+                return []
+            binds = {f"symbol_{i}": symbol.upper() for i, symbol in enumerate(symbols)}
+            clauses.append("UPPER(m.broker_symbol) IN (" + ", ".join(":" + k for k in binds) + ")")
+            params.update(binds)
         if filters.get("instrument_id"):
             clauses.append("m.instrument_id = :instrument_id")
             params["instrument_id"] = str(filters["instrument_id"])
@@ -1230,7 +1237,7 @@ class PinnedInstrumentCatalog:
               ON r.instrument_id = m.instrument_id
             WHERE {' AND '.join(clauses)}
             ORDER BY m.instrument_id
-            LIMIT 2
+            {"LIMIT 2" if symbols is None else ""}
             """,
             params,
         )

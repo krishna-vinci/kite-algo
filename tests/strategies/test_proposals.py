@@ -261,6 +261,17 @@ class PinnedCatalogReadTests(ProposalTestCase):
             ]
         self.assertEqual(current, [INST_NEW])
 
+    def test_batch_pin_matches_single_lookup_and_refuses_ambiguous_symbols(self):
+        self.seed_remapped_catalog()
+        keys = [("NSE", "RELIANCE"), ("BSE", "RELIANCE"), ("NSE", "UNKNOWN")]
+        for generation in (G1, G2):
+            pinned = self._read(generation)
+            self.assertEqual(pinned.resolve_symbols(keys), {
+                keys[0]: pinned.resolve_symbol(*keys[0]),
+            })
+        self.seed_mapping("ambiguous", INST_OLD, token=999, symbol="reliance", valid_from=G2)
+        self.assertEqual(self._read(G2).resolve_symbols(keys), {})
+
     def test_pinned_read_rejects_unpublished_generation(self):
         from backend.strategies.compiler.base import PinnedCatalogRead, ValidationRefusal
 

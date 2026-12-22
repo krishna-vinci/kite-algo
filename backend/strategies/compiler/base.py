@@ -233,6 +233,28 @@ class PinnedCatalogRead:
     def resolve_symbol(self, exchange: str, symbol: str) -> Optional[Dict[str, Any]]:
         return self._resolve(exchange=exchange, symbol=symbol)
 
+    def resolve_symbols(self, coordinates: List[tuple[str, str]]) -> Dict[tuple[str, str], Dict[str, Any]]:
+        """Resolve a portfolio at one pin. Omit missing or ambiguous coordinates."""
+        self.pin()
+        by_exchange: Dict[str, set[str]] = {}
+        for exchange, symbol in coordinates:
+            if exchange and symbol:
+                by_exchange.setdefault(exchange.upper(), set()).add(symbol.upper())
+        result = {}
+        for exchange, symbols in by_exchange.items():
+            rows = self._catalog.mappings_as_of(
+                self._published_at, broker_exchange=exchange, broker_symbols=sorted(symbols),
+            )
+            seen = set()
+            for row in rows:
+                key = (exchange, row["broker_symbol"].upper())
+                if key in seen:
+                    result.pop(key, None)
+                else:
+                    seen.add(key)
+                    result[key] = self._mapping(row)
+        return result
+
     def futures_contracts(
         self, underlying: str, exchange: Optional[str] = None
     ) -> List[Dict[str, Any]]:

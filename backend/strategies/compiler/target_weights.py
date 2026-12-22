@@ -379,19 +379,17 @@ class TargetWeightsCompiler(TargetCompiler):
                 payload["screen_snapshot"], revision["members"], alias_to_member, normalized,
             )
 
-        legs: List[Dict[str, Any]] = []
+        # Resolve the whole revision while the session decision holds its job
+        # lock. One catalog round trip per member can starve lease renewal.
+        coordinates = []
         for member in revision["members"]:
+            exchange, separator, symbol = str(member).upper().partition(":")
+            coordinates.append((exchange, symbol) if separator else ("NSE", exchange))
+        mappings = pinned.resolve_symbols(coordinates)
+        legs: List[Dict[str, Any]] = []
+        for member, key in zip(revision["members"], coordinates):
             weight = float(normalized.get(member, DEFAULT_WEIGHT))
-            # A persisted membership may be the bare NSE symbol set or the
-            # exchange-qualified public keys the universe service validates. Both
-            # are resolved here, and a qualified member keeps its own exchange
-            # instead of being re-prefixed into ``NSE:NSE:SYMBOL``.
-            member_key = str(member)
-            if ":" in member_key:
-                member_exchange, _, member_symbol = member_key.partition(":")
-                mapping = pinned.resolve_symbol(member_exchange.upper(), member_symbol.upper())
-            else:
-                mapping = pinned.resolve_symbol("NSE", member_key.upper())
+            mapping = mappings.get(key)
             if mapping is None:
                 raise ValidationRefusal(
                     "UNIVERSE_MEMBER_UNRESOLVED",
