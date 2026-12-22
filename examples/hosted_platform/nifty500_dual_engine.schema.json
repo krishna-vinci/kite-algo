@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "NIFTY 500 Momentum & Mean Reversion",
+  "description": "One NSE market-session portfolio. Run near the open with an index universe backed by Nifty500 and a dedicated CNC allocation.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["budget_inr", "universe"],
+  "properties": {
+    "sizing_quote_age_s": {"type": "integer", "minimum": 1, "maximum": 180, "default": 180, "description": "Maximum quote age in seconds for portfolio sizing. New buys require another price check within 15 seconds."},
+    "budget_inr": {"type": "number", "exclusiveMinimum": 0, "description": "Must match this setup's approved capital allocation in rupees."},
+    "universe": {"type": "string", "minLength": 1, "description": "Name of the owner's Nifty500 index universe."}
+  }
+}
