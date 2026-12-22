@@ -415,6 +415,21 @@ def get_practice_holdings(
         return practice_holdings(db, strategy)
 
 
+@router.get("/platform/strategies/{strategy_id}/reports")
+def get_strategy_reports(
+    strategy_id: str,
+    mode: Literal["paper", "live", "dry_run"],
+    job_id: str | None = None,
+    owner: str = Depends(require_strategy_owner),
+    session_factory: Any = Depends(_platform_db),
+) -> dict:
+    """Latest optional panels for the selected setup run, never raw worker state."""
+    from backend.platform.strategy_reports import strategy_reports
+
+    with session_factory() as db:
+        return strategy_reports(db, owner, strategy_id, mode, job_id)
+
+
 @router.get("/platform/strategies/{strategy_id}/trades")
 def get_strategy_trades(
     strategy_id: str,

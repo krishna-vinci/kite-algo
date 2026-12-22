@@ -967,9 +967,11 @@ class KiteAlgoWorkerClient:
         session_nonce: Optional[str] = None,
         **payload: Any,
     ) -> JsonDict:
+        report = "strategy_report" in (payload.get("metadata") or {})
         return self._request(
             "POST",
             f"/worker/runs/{strategy_run_id}/decision-events",
+            **({"timeout": min(self.config.timeout, 0.5)} if report else {}),
             json=dict(payload),
             headers=session_headers(session_nonce),
         )
@@ -1600,7 +1602,7 @@ class KiteAlgoWorkerClient:
         raise AssertionError("unreachable")
 
     def _request_url(self, method: str, url: str, **kwargs: Any) -> JsonDict:
-        response = self.session.request(method, url, timeout=self.config.timeout, **kwargs)
+        response = self.session.request(method, url, timeout=kwargs.pop("timeout", self.config.timeout), **kwargs)
         if 200 <= response.status_code < 300:
             if response.status_code == 204 or not response.content:
                 return {}

@@ -1645,12 +1645,23 @@ async def create_worker_decision_event(
     _assert_run_access(token, run)
     await require_active_worker_run_session(request, run)
 
+    is_report = "strategy_report" in payload.metadata
+    if is_report:
+        await enforce_hosted_attempt_authority(request, token, run)
     account_id = str(run.get("account_scope") or "")
 
     def _persist() -> Dict[str, Any]:
         db = SessionLocal()
         try:
-            if payload.related_resource_type and payload.related_resource_id:
+            related_type, related_id = payload.related_resource_type, payload.related_resource_id
+            if is_report:
+                from backend.platform.strategy_reports import report_identity
+
+                related_type = "strategy_report"
+                related_id, previous = report_identity(db, strategy_run_id, account_id, payload)
+                if previous is not None:
+                    return {"cursor": previous, "duplicate": True}
+            elif payload.related_resource_type and payload.related_resource_id:
                 _validate_decision_related_ref(
                     db=db,
                     strategy_run_id=strategy_run_id,
@@ -1666,8 +1677,8 @@ async def create_worker_decision_event(
                 event_kind="decision",
                 event_source="worker",
                 event_type=f"decision.{payload.decision_type}",
-                related_resource_type=payload.related_resource_type,
-                related_resource_id=payload.related_resource_id,
+                related_resource_type=related_type,
+                related_resource_id=related_id,
                 summary=payload.summary,
                 payload={
                     "decision_type": payload.decision_type,
@@ -1688,7 +1699,8 @@ async def create_worker_decision_event(
             db.close()
 
     event = await asyncio.to_thread(_persist)
-    await publish_event(f"worker.execution.events:{strategy_run_id}", event)
+    if not event.get("duplicate"):
+        await publish_event(f"worker.execution.events:{strategy_run_id}", event)
     return event
 
 async def worker_ticks_ws(websocket: WebSocket):

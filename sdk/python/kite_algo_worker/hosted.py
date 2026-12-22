@@ -27,6 +27,7 @@ from typing import Any, Dict, Iterable, Mapping, Optional, TypedDict, Union
 __all__ = ["ChildContext", "cnc_target", "build_context", "load_strategy_main", "run_child"]
 
 _IST = timezone(timedelta(hours=5, minutes=30))
+_ReportFields = Dict[str, Optional[Union[str, int, float, bool]]]
 
 
 @dataclass
@@ -367,6 +368,29 @@ class ChildContext:
     def option_chain(self, underlying: str, *, expiry: Optional[str] = None) -> Dict[str, Any]:
         """The live option chain (Greeks included) for an index underlying."""
         return self.client.options.get_chain(underlying, expiry=expiry)
+
+    def report(
+        self, title: str, *, summary: str = "", metrics: Optional[_ReportFields] = None,
+        rows: Optional[list[_ReportFields]] = None, series: Optional[Dict[str, list[float]]] = None,
+        decision_id: Optional[str] = None,
+    ) -> bool:
+        """Log a display-only snapshot after deciding. Failure never retries a decision.
+
+        Use a stable decision_id per evaluation. Only include owner-visible data.
+        """
+        try:
+            from .reports import validate_report
+
+            report = dict(title=title, summary=summary, decision_id=decision_id,
+                          metrics={} if metrics is None else metrics,
+                          rows=[] if rows is None else rows,
+                          series={} if series is None else series)
+            validate_report(report)
+            self.log_decision(decision_type="note", action="observe", summary=summary.strip() or title,
+                              metadata={"strategy_report": report})
+            return True
+        except Exception:
+            return False
 
     def log_decision(self, **payload: Any) -> Dict[str, Any]:
         """Record why the strategy did what it did (lands in the journal)."""
