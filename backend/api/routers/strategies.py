@@ -148,6 +148,7 @@ from backend.strategies import service
 from backend.strategies import readiness
 from backend.strategies.attribution import (
     EXECUTION_ENVIRONMENTS,
+    PaperProjectionPending,
     SqlAttributionStore,
     StrategyAttributionService,
 )
@@ -2449,11 +2450,14 @@ async def list_positions(
     """
     hosted = _owned_strategy(repo, owner, strategy_id)
     env = _environment_param(environment)
-    rows = await _attribution_service(request).open_positions(
-        account_id=str(hosted.default_account_scope),
-        strategy_id=strategy_id,
-        execution_environment=env,
-    )
+    try:
+        rows = await _attribution_service(request).open_positions(
+            account_id=str(hosted.default_account_scope),
+            strategy_id=strategy_id,
+            execution_environment=env,
+        )
+    except PaperProjectionPending as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     return PositionListResponse(
         strategy_id=strategy_id,
         environment=env,

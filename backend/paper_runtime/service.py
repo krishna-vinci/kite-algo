@@ -347,6 +347,12 @@ class PaperTradingService:
             if not self._order_should_trigger(order, request=request, market_snapshot=tick):
                 continue
             async with self._account_lock(order.account_scope):
+                if order.status == PaperOrderStatus.PARTIALLY_FILLED.value:
+                    # Another tick or cancellation may have settled this
+                    # remainder while this tick waited for the account lock.
+                    current = await asyncio.to_thread(self.repository.get_order, order.account_scope, order.order_id)
+                    if not current or current.status != order.status or current.filled_quantity != order.filled_quantity:
+                        continue
                 account = await self.ensure_account(order.account_scope)
                 existing_position = await asyncio.to_thread(self.repository.get_position, order.account_scope, order.instrument_token, order.product)
                 instrument = await asyncio.to_thread(self.instruments_repository.get_instrument_by_exchange_symbol, order.exchange, order.tradingsymbol or "")
@@ -1225,7 +1231,7 @@ class PaperTradingService:
         from backend.paper_runtime.partial_fills import next_tranche, partial_fill_ratio
 
         ratio = partial_fill_ratio()
-        if ratio >= 1.0 or not order.account_scope:
+        if (ratio >= 1.0 and not order.filled_quantity) or not order.account_scope:
             # 1.0 is the pre-existing behaviour: one instant, full fill.
             return await self._fill_order(
                 order=order, account=account, request=request, instrument=instrument,
@@ -1242,48 +1248,42 @@ class PaperTradingService:
             paper_order_id=order.order_id,
             quantity=order.quantity,
         )
-        remaining = int(progress.remaining_quantity or order.quantity)
-        tranche = next_tranche(remaining, ratio)
-
-        if tranche >= remaining:
-            result = await self._fill_order(
-                order=order, account=account, request=request, instrument=instrument,
-                fill_price=fill_price, existing_position=existing_position,
-            )
+        if not progress.is_open or progress.filled_quantity != order.filled_quantity:
+            raise RuntimeError("Inconsistent paper order fill progress")
+        tranche = next_tranche(progress.remaining_quantity, ratio)
+        result = await self._fill_order(
+            order=order, account=account, request={**request, "quantity": tranche}, instrument=instrument,
+            fill_price=fill_price, existing_position=existing_position,
+        )
+        if result["status"] in {"filled", "partially_filled"}:
             await asyncio.to_thread(
                 store.record_fill,
                 account_scope=order.account_scope,
                 paper_order_id=order.order_id,
-                filled_quantity=remaining,
+                filled_quantity=tranche,
                 quantity=order.quantity,
             )
-            return result
+        return result
 
-        tranche_order = order.model_copy(update={"quantity": tranche})
-        tranche_request = {**request, "quantity": tranche}
-        await self._fill_order(
-            order=tranche_order, account=account, request=tranche_request, instrument=instrument,
-            fill_price=fill_price, existing_position=existing_position,
-        )
-        updated = await asyncio.to_thread(
-            store.record_fill,
-            account_scope=order.account_scope,
-            paper_order_id=order.order_id,
-            filled_quantity=tranche,
-            quantity=order.quantity,
-        )
-        partly = order.model_copy(
-            update={
-                "status": PaperOrderStatus.PARTIALLY_FILLED,
-                "filled_quantity": int(updated.filled_quantity),
-                "pending_quantity": int(updated.remaining_quantity),
-                "average_price": fill_price,
-                "updated_at": _utcnow(),
-            }
-        )
-        partly = await asyncio.to_thread(self.repository.update_order, partly)
-        await publish_event("paper.orders.events", paper_order_event_payload(event_type="partially_filled", order=partly))
-        return {"mode": "paper", "status": "partially_filled", "order": partly.model_dump(mode="json")}
+    @staticmethod
+    def _fill_metadata(order: PaperOrder) -> Dict[str, Any]:
+        # Keep the original estimate on the order. Only the first trade
+        # settles its reservation and charges, even across a restart.
+        if order.filled_quantity:
+            return {**order.metadata, "reserved_margin": "0", "estimated_charges": "0", "cost_contract": {}}
+        return dict(order.metadata)
+
+    @staticmethod
+    def _order_after_fill(order: PaperOrder, quantity: int, price: Decimal) -> PaperOrder:
+        filled = order.filled_quantity + quantity
+        remaining = order.quantity - filled
+        average = ((order.average_price or Decimal("0")) * order.filled_quantity + price * quantity) / filled
+        now = _utcnow()
+        return order.model_copy(update={
+            "status": PaperOrderStatus.PARTIALLY_FILLED if remaining else PaperOrderStatus.FILLED,
+            "filled_quantity": filled, "pending_quantity": remaining, "average_price": average,
+            "updated_at": now, "completed_at": None if remaining else now,
+        })
 
     async def _fill_order(
         self,
@@ -1311,13 +1311,14 @@ class PaperTradingService:
             await self._publish_staged_results(events, [result])
             return result
 
-        reserved_margin = Decimal(str((order.metadata or {}).get("reserved_margin") or "0"))
+        fill_metadata = self._fill_metadata(order)
+        reserved_margin = Decimal(str(fill_metadata.get("reserved_margin") or "0"))
         old_margin = self._position_margin_in_use(existing_position, instrument_type=instrument.get("instrument_type"), reference_price=fill_price)
         new_position = self._apply_fill_to_position(account_scope=order.account_scope, position=existing_position, request=request, fill_price=fill_price, instrument=instrument)
         new_position = new_position.model_copy(update={"account_scope": order.account_scope})
         new_margin = self._position_margin(new_position, instrument_type=instrument.get("instrument_type"), reference_price=fill_price)
         margin_adjustment = new_margin - (old_margin + reserved_margin)
-        charges = Decimal(str((order.metadata or {}).get("estimated_charges") or "0"))
+        charges = Decimal(str(fill_metadata.get("estimated_charges") or "0"))
         projected_available = Decimal(account.available_funds) - margin_adjustment - charges
         if projected_available < 0 and not self._reduces_risk(existing_position, new_position):
             rejected = order.model_copy(update={"status": PaperOrderStatus.REJECTED, "updated_at": _utcnow(), "metadata": {**order.metadata, "rejection_reason": "Insufficient funds for fill-time margin adjustment"}})
@@ -1342,16 +1343,9 @@ class PaperTradingService:
             account = account.model_copy(update={"realized_pnl": Decimal(account.realized_pnl) + realized_delta, "updated_at": _utcnow()})
             account = await asyncio.to_thread(self.repository.upsert_account, account)
 
-        completed = order.model_copy(
-            update={
-                "status": PaperOrderStatus.FILLED,
-                "filled_quantity": order.quantity,
-                "pending_quantity": 0,
-                "average_price": fill_price,
-                "updated_at": _utcnow(),
-                "completed_at": _utcnow(),
-            }
-        )
+        quantity = int(request["quantity"])
+        completed = self._order_after_fill(order, quantity, fill_price)
+        status = completed.status.value
         completed = await asyncio.to_thread(self.repository.update_order, completed)
         trade = await asyncio.to_thread(
             self.repository.insert_trade,
@@ -1361,11 +1355,11 @@ class PaperTradingService:
                 order_id=order.order_id,
                 instrument_token=order.instrument_token,
                 transaction_type=order.transaction_type,
-                quantity=order.quantity,
+                quantity=quantity,
                 price=fill_price,
                 trade_timestamp=_utcnow(),
                 metadata={
-                    **dict(order.metadata or {}),
+                    **fill_metadata,
                     "exchange": order.exchange,
                     "tradingsymbol": order.tradingsymbol,
                     "product": order.product,
@@ -1385,8 +1379,8 @@ class PaperTradingService:
                     product=order.product,
                     source_trade_id=trade.trade_id,
                     source_order_id=order.order_id,
-                    open_quantity=order.quantity,
-                    remaining_quantity=order.quantity,
+                    open_quantity=quantity,
+                    remaining_quantity=quantity,
                     entry_price=fill_price,
                     opened_at=trade.trade_timestamp,
                     metadata=dict(order.metadata or {}),
@@ -1397,7 +1391,7 @@ class PaperTradingService:
                 account_scope=order.account_scope,
                 instrument_token=order.instrument_token,
                 product=order.product,
-                quantity=order.quantity,
+                quantity=quantity,
                 preferred_strategy_id=exit_strategy_id,
                 strict_preference=bool(exit_strategy_id),
             )
@@ -1412,12 +1406,12 @@ class PaperTradingService:
             }
         )
         new_position = await asyncio.to_thread(self.repository.upsert_position, new_position)
-        await publish_event("paper.orders.events", paper_order_event_payload(event_type="filled", order=completed))
+        await publish_event("paper.orders.events", paper_order_event_payload(event_type=status, order=completed))
         await publish_event("paper.trades.events", paper_trade_event_payload(event_type="filled", trade=trade))
         await publish_event("paper.positions.events", paper_position_event_payload(event_type="updated", position=new_position))
         return {
             "mode": "paper",
-            "status": "filled",
+            "status": status,
             "order": completed.model_dump(mode="json"),
             "trade": trade.model_dump(mode="json"),
             "position": new_position.model_dump(mode="json"),
@@ -1545,7 +1539,8 @@ class PaperTradingService:
         staged_events: List[Tuple[str, Dict[str, Any]]],
         option_margin: PaperOptionMargin | None = None,
     ) -> Tuple[Dict[str, Any], PaperAccount]:
-        reserved_margin = Decimal(str((order.metadata or {}).get("reserved_margin") or "0"))
+        fill_metadata = self._fill_metadata(order)
+        reserved_margin = Decimal(str(fill_metadata.get("reserved_margin") or "0"))
         new_position = self._apply_fill_to_position(account_scope=order.account_scope, position=existing_position, request=request, fill_price=fill_price, instrument=instrument)
         new_position = new_position.model_copy(update={"account_scope": order.account_scope})
         if str(instrument.get("instrument_type") or "").upper() in OPTION_TYPES:
@@ -1554,11 +1549,12 @@ class PaperTradingService:
             margin_adjustment = option_margin.delta - reserved_margin
             new_margin = option_margin.by_position[PaperOptionMargin.key(new_position)]
             order = order.model_copy(update={"metadata": {**order.metadata, "margin_source": option_margin.source}})
+            fill_metadata["margin_source"] = option_margin.source
         else:
             old_margin = self._position_margin_in_use(existing_position, instrument_type=instrument.get("instrument_type"), reference_price=fill_price)
             new_margin = self._position_margin(new_position, instrument_type=instrument.get("instrument_type"), reference_price=fill_price)
             margin_adjustment = new_margin - (old_margin + reserved_margin)
-        charges = Decimal(str((order.metadata or {}).get("estimated_charges") or "0"))
+        charges = Decimal(str(fill_metadata.get("estimated_charges") or "0"))
 
         projected_available = Decimal(account.available_funds) - margin_adjustment - charges
         if projected_available < 0 and not self._reduces_risk(existing_position, new_position):
@@ -1597,16 +1593,9 @@ class PaperTradingService:
             account = account.model_copy(update={"realized_pnl": Decimal(account.realized_pnl) + realized_delta, "updated_at": _utcnow()})
             account = uow.upsert_account(account)
 
-        completed = order.model_copy(
-            update={
-                "status": PaperOrderStatus.FILLED,
-                "filled_quantity": order.quantity,
-                "pending_quantity": 0,
-                "average_price": fill_price,
-                "updated_at": _utcnow(),
-                "completed_at": _utcnow(),
-            }
-        )
+        quantity = int(request["quantity"])
+        completed = self._order_after_fill(order, quantity, fill_price)
+        status = completed.status.value
         completed = uow.update_order(completed)
         trade = uow.insert_trade(
             PaperTrade(
@@ -1615,11 +1604,11 @@ class PaperTradingService:
                 order_id=order.order_id,
                 instrument_token=order.instrument_token,
                 transaction_type=order.transaction_type,
-                quantity=order.quantity,
+                quantity=quantity,
                 price=fill_price,
                 trade_timestamp=_utcnow(),
                 metadata={
-                    **dict(order.metadata or {}),
+                    **fill_metadata,
                     "exchange": order.exchange,
                     "tradingsymbol": order.tradingsymbol,
                     "product": order.product,
@@ -1637,8 +1626,8 @@ class PaperTradingService:
                     product=order.product,
                     source_trade_id=trade.trade_id,
                     source_order_id=order.order_id,
-                    open_quantity=order.quantity,
-                    remaining_quantity=order.quantity,
+                    open_quantity=quantity,
+                    remaining_quantity=quantity,
                     entry_price=fill_price,
                     opened_at=trade.trade_timestamp,
                     metadata=dict(order.metadata or {}),
@@ -1650,7 +1639,7 @@ class PaperTradingService:
                 account_scope=order.account_scope,
                 instrument_token=order.instrument_token,
                 product=order.product,
-                quantity=order.quantity,
+                quantity=quantity,
                 preferred_strategy_id=exit_strategy_id,
                 strict_preference=bool(exit_strategy_id),
             )
@@ -1676,13 +1665,13 @@ class PaperTradingService:
         )
         new_position = uow.upsert_position(new_position)
 
-        staged_events.append(("paper.orders.events", paper_order_event_payload(event_type="filled", order=completed)))
+        staged_events.append(("paper.orders.events", paper_order_event_payload(event_type=status, order=completed)))
         staged_events.append(("paper.trades.events", paper_trade_event_payload(event_type="filled", trade=trade)))
         staged_events.append(("paper.positions.events", paper_position_event_payload(event_type="updated", position=new_position)))
 
         return {
             "mode": "paper",
-            "status": "filled",
+            "status": status,
             "order": completed.model_dump(mode="json"),
             "trade": trade.model_dump(mode="json"),
             "position": new_position.model_dump(mode="json"),
@@ -2194,6 +2183,8 @@ class PaperTradingService:
         last_price = Decimal(str(market_snapshot.get("last_price") or 0))
         if last_price <= 0:
             return False
+        if str(request["order_type"]).upper() == "MARKET":
+            return order is not None and order.status == PaperOrderStatus.PARTIALLY_FILLED.value
         if str(request["order_type"]).upper() == "LIMIT":
             return self._limit_order_fillable(request=request, market_snapshot=market_snapshot)
         if str(request["order_type"]).upper() == "SL":

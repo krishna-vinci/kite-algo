@@ -1047,6 +1047,17 @@ class OwnerStrategyApiTests(_OwnerApiHarness):
             self.assertEqual(rebuilt.status_code, 200, rebuilt.text)
             self.assertEqual(rebuilt.json()["execution_environment"], "paper")
 
+            with self.factory() as db:
+                db.execute(text("""
+                    UPDATE strategy_projection_state SET last_rebuild_at=NULL
+                    WHERE strategy_id=:sid AND execution_environment='paper'
+                """), {"sid": sid})
+                db.commit()
+            updating = await client.get(f"{BASE}/{sid}/positions?environment=paper")
+            self.assertEqual(updating.status_code, 503, updating.text)
+            self.assertEqual(updating.json()["detail"], "PAPER_HOLDINGS_UPDATING")
+            self.assertEqual((await client.get(f"{BASE}/{sid}/positions?environment=live")).status_code, 200)
+
             bad_env = await client.post(f"{BASE}/{sid}/positions/rebuild?environment=banana")
             self.assertEqual(bad_env.status_code, 422)
         finally:

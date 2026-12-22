@@ -709,6 +709,22 @@ class SqlAlchemyPaperRepository:
         ).fetchone()
 
     def _insert_trade_row(self, db: Session, trade: PaperTrade) -> Any:
+        # Invalidate the bound Practice book in the fill's own transaction.
+        # Preserve its last good rows/version. A crash before publication then
+        # leaves a durable retry signal without ever replaying an order.
+        if trade.metadata and ("attribution" in trade.metadata or "strategy_run_id" in trade.metadata):
+            db.execute(text("""
+                INSERT INTO public.strategy_projection_state
+                    (account_id, strategy_id, execution_environment, last_rebuild_at)
+                SELECT b.account_id, b.strategy_id, 'paper', NULL
+                FROM public.paper_orders o
+                JOIN public.strategy_run_bindings b ON b.account_id = o.account_scope
+                  AND b.strategy_run_id = COALESCE(o.metadata_json #>> '{attribution,strategy_run_id}',
+                                                   o.metadata_json ->> 'strategy_run_id')
+                WHERE o.order_id = :order AND o.account_scope = :account AND b.execution_environment = 'paper'
+                ON CONFLICT (account_id, strategy_id, execution_environment)
+                DO UPDATE SET last_rebuild_at = NULL, updated_at = now()
+            """), {"order": trade.order_id, "account": trade.account_scope})
         return db.execute(
             text(
                 """

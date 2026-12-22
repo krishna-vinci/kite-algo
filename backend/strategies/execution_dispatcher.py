@@ -101,6 +101,33 @@ class HostedExecutionDispatcher:
         if self._wake_event is not None:
             self._wake_event.set()
 
+    def _repair_paper_publications(self) -> int:
+        """Fold delayed fills and interrupted plans without dispatching orders."""
+        from sqlalchemy import select
+
+        from backend.strategies.attribution import publish_book_now
+        from backend.strategies.attribution_models import StrategyProjectionState as State
+
+        with self.session_factory() as db:
+            books = db.execute(
+                select(State.account_id, State.strategy_id)
+                .where(State.execution_environment == "paper", State.last_rebuild_at.is_(None))
+                .order_by(State.updated_at)
+                .limit(self.limit)
+            ).all()
+        errors = []
+        for account_id, strategy_id in books:
+            try:
+                publish_book_now(
+                    self.session_factory, account_id=account_id,
+                    strategy_id=strategy_id, execution_environment="paper",
+                )
+            except Exception as exc:
+                errors.append(f"{strategy_id}: {exc}")
+        if errors:
+            raise RuntimeError("; ".join(errors))
+        return len(books)
+
     async def poll_once(self) -> Dict[str, Any]:
         """One bounded pass. Never raises: a degraded pass is reported."""
         counts: Dict[str, Any] = {
@@ -183,6 +210,13 @@ class HostedExecutionDispatcher:
             elif status == "refused":
                 counts["refused"] += 1
 
+        if self.session_factory is not None:
+            try:
+                counts["paper_books_rebuilt"] = await asyncio.to_thread(self._repair_paper_publications)
+            except Exception as exc:
+                counts["errors"] += 1
+                counts["publication_error"] = str(exc)
+
         self._last_pass_at = self._clock()
         self._last_counts = counts
         self._note(state="degraded" if counts["errors"] else "ok")
@@ -190,7 +224,7 @@ class HostedExecutionDispatcher:
             self._note(
                 last_error="; ".join(
                     str(counts[key])
-                    for key in ("recovery_error", "claim_error")
+                    for key in ("recovery_error", "claim_error", "publication_error")
                     if counts.get(key)
                 )
                 or "dispatch error"

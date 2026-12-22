@@ -37,6 +37,8 @@ trail. In-process threads are additionally serialized on a per-plan lock.
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import math
 import threading
 import uuid
@@ -76,6 +78,7 @@ REFUSAL_REASONS = (
     "STRATEGY_RUN_BINDING_MISSING",
     "ACCOUNT_SCOPE_MISMATCH",
     "PLAN_ALREADY_EXECUTED",
+    "PAPER_HOLDINGS_UPDATING",
     "PAPER_ORDER_REJECTED",
     "PAPER_EXECUTION_FAILED",
     "PLAN_UNITS_UNPINNED",
@@ -276,6 +279,11 @@ class PaperPlanExecutor:
                 option_target = self._resolve_option_target(plan, binding)
                 steps_spec = self._option_run_steps(plan, option_target)
             else:
+                from backend.strategies.attribution import paper_publication_pending
+
+                with self.session_factory() as session:
+                    if paper_publication_pending(session, str(plan["account_id"]), str(plan["strategy_id"])):
+                        raise ExecutionRefusal("PAPER_HOLDINGS_UPDATING", {"plan_id": plan_id})
                 steps_spec = self._plan_steps(plan, binding)
             # Capacity is reserved only when exposure increases (D-6): a bundle
             # whose every leg reduces risk needs no reservation, while any
@@ -806,6 +814,19 @@ class PaperPlanExecutor:
             failed=failed,
             submitted_any=submitted_any,
         )
+
+        if filled_ids:
+            from backend.strategies.attribution import publish_book_now
+
+            # One fold for the whole plan. A failed projection is separately
+            # retryable by the dispatcher and cannot change execution status.
+            try:
+                await asyncio.to_thread(
+                    publish_book_now, self.session_factory, account_id=str(plan["account_id"]),
+                    strategy_id=str(plan["strategy_id"]), execution_environment=PAPER_ENVIRONMENT,
+                )
+            except Exception:
+                logging.getLogger(__name__).exception("Practice publication pending for plan %s", plan_id)
 
         if failed:
             status = "failed"

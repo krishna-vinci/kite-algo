@@ -314,8 +314,8 @@ class OwnedWorkSnapshotService:
     ) -> Dict[str, Any]:
         """``refresh_book`` recomputes the book for a strategy that asks for it.
 
-        Paper fills have no other publisher. A live book is published only when
-        it changes, so a holding older than the staleness bound needs this too.
+        A holding older than the staleness bound, or a paper fill awaiting
+        dispatcher publication, may need a fresh fold.
         """
         moment = now or self._clock()
         strategy_id = str(strategy_id)

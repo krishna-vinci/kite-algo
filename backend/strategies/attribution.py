@@ -173,6 +173,21 @@ class RunBindingInput:
     binding_source: str
 
 
+class PaperProjectionPending(RuntimeError):
+    """A committed Practice fill has not reached the projected book yet."""
+
+
+def paper_publication_pending(session: Any, account_id: str, strategy_id: str) -> bool:
+    return session.scalar(
+        select(StrategyProjectionState.strategy_id).where(
+            StrategyProjectionState.account_id == account_id,
+            StrategyProjectionState.strategy_id == strategy_id,
+            StrategyProjectionState.execution_environment == "paper",
+            StrategyProjectionState.last_rebuild_at.is_(None),
+        )
+    ) is not None
+
+
 class SqlAttributionStore:
     """Durable binding + fact-source + publication store.
 
@@ -1092,6 +1107,16 @@ class SqlAttributionStore:
                 # A fill writer must commit before this snapshot, or stamp its fills after it.
                 lock_fill_evidence(session, account_id)
                 rebuilt_at = session.scalar(text("SELECT clock_timestamp()"))
+            state_query = select(StrategyProjectionState).where(
+                StrategyProjectionState.account_id == account_id,
+                StrategyProjectionState.strategy_id == strategy_id,
+                StrategyProjectionState.execution_environment == execution_environment,
+            )
+            if execution_environment == "paper":
+                # A fill committing after this snapshot must dirty the book
+                # *after* we publish, even when net exposure is unchanged.
+                state_query = state_query.with_for_update()
+            state = session.execute(state_query).scalar_one_or_none()
             bound = self.bound_run_ids(
                 account_id=account_id,
                 strategy_id=strategy_id,
@@ -1100,16 +1125,10 @@ class SqlAttributionStore:
             )
             rows, content_sha256 = resolve_and_fold(session, bound)
 
-            state = session.execute(
-                select(StrategyProjectionState).where(
-                    StrategyProjectionState.account_id == account_id,
-                    StrategyProjectionState.strategy_id == strategy_id,
-                    StrategyProjectionState.execution_environment == execution_environment,
-                )
-            ).scalar_one_or_none()
-
             if state is not None and state.content_sha256 == content_sha256:
-                if execution_environment == "live":
+                if execution_environment == "live" or (
+                    execution_environment == "paper" and state.last_rebuild_at is None
+                ):
                     state.last_rebuild_at = rebuilt_at
                 if on_before_commit is not None:
                     on_before_commit()
@@ -1438,6 +1457,8 @@ class StrategyAttributionService:
     ) -> List[Dict[str, Any]]:
         session = self.store.session_factory()
         try:
+            if execution_environment == "paper" and paper_publication_pending(session, account_id, strategy_id):
+                raise PaperProjectionPending("PAPER_HOLDINGS_UPDATING")
             rows = session.execute(
                 select(StrategyPositionProjection)
                 .where(

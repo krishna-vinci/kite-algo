@@ -635,12 +635,18 @@ def test_end_to_end_proposal_to_attributed_settlement_evidence(disposable_db, pa
     assert [row[0] for row in barrier_rows] == ["work_created", "work_resolved"]
     assert barrier_rows[0][1] == f"plan:{plan['plan_id']}:step:1"
 
-    # G1's paper fold attributes the fill: the strategy's OWN paper book.
+    # The book is published before the first owner read, without a manual fold.
     service = StrategyAttributionService(SqlAttributionStore(session_factory=disposable_db))
-    report = run(service.publish(
+    positions = run(service.open_positions(
         account_id=ACCOUNT, strategy_id=STRATEGY, execution_environment="paper"
     ))
-    assert report["folded_facts"] == 1
+    assert [(p["execution_environment"], p["net_quantity"]) for p in positions] == [("paper", 10)]
+    for _ in range(2):
+        report = run(service.publish(
+            account_id=ACCOUNT, strategy_id=STRATEGY, execution_environment="paper"
+        ))
+        assert report["folded_facts"] == 1
+        assert report["projection_version"] == positions[0]["projection_version"]
     positions = run(service.open_positions(
         account_id=ACCOUNT, strategy_id=STRATEGY, execution_environment="paper"
     ))
@@ -657,6 +663,54 @@ def test_end_to_end_proposal_to_attributed_settlement_evidence(disposable_db, pa
     )
     assert latest["assessment_id"] == assessment["assessment_id"]
     assert latest["stale"] is False
+
+
+def test_publication_failure_and_delayed_fill_recovered_without_resubmission(disposable_db, paper_env, monkeypatch):
+    from backend.strategies.attribution import PaperProjectionPending
+    from backend.strategies.execution_dispatcher import HostedExecutionDispatcher
+
+    sf = disposable_db
+    monkeypatch.setenv("PAPER_PARTIAL_FILL_RATIO", "0.5")
+    plan = _prepared(sf)
+    admit_and_reserve(sf, plan, allocation=100000.0)
+    book = StrategyAttributionService(SqlAttributionStore(session_factory=sf))
+    scope = dict(account_id=ACCOUNT, strategy_id=STRATEGY, execution_environment="paper")
+    with patch("backend.strategies.attribution.publish_book_now", side_effect=RuntimeError("interrupted")):
+        result = run(build_executor(sf, _paper_service(sf)).execute(plan, actor=OWNER))
+    assert result["steps"][0]["event"] == "partially_filled"
+    with pytest.raises(PaperProjectionPending):
+        run(book.open_positions(**scope))
+    assert run(book.open_positions(**{**scope, "execution_environment": "live"})) == []
+    _, second = submit_plan(sf, evaluation_id="eval-2")
+    with pytest.raises(ExecutionRefusal, match="PAPER_HOLDINGS_UPDATING"):
+        run(build_executor(sf, _paper_service(sf)).execute(second["plan"], actor=OWNER))
+
+    dispatcher = HostedExecutionDispatcher(sf, enabled=lambda: True)
+    assert run(dispatcher.poll_once())["paper_books_rebuilt"] == 1
+    assert [p["net_quantity"] for p in run(book.open_positions(**scope))] == [5]
+    # A fresh runtime receives the remaining fill after a restart.
+    monkeypatch.setenv("PAPER_PARTIAL_FILL_RATIO", "1")
+    paper = _paper_service(sf)
+    for _ in range(2):
+        run(paper.process_tick({"instrument_token": TOKEN, "last_price": PRICE}))
+    assert run(dispatcher.poll_once())["paper_books_rebuilt"] == 1
+    assert run(dispatcher.poll_once())["paper_books_rebuilt"] == 0
+    assert [p["net_quantity"] for p in run(book.open_positions(**scope))] == [10]
+    assert _rows(sf, "SELECT quantity, filled_quantity, pending_quantity FROM paper_orders") == [(10, 10, 0)]
+    assert _rows(sf, "SELECT quantity FROM paper_trades") == [(5,), (5,)]
+    cost = _scalar(sf, "SELECT (metadata_json->>'estimated_charges')::numeric FROM paper_orders")
+    assert cost > 0
+    assert _scalar(sf, "SELECT sum((metadata_json->>'estimated_charges')::numeric) FROM paper_trades") == cost
+
+
+def test_rejected_paper_order_does_not_mark_a_book_for_publication(disposable_db, paper_env):
+    sf = disposable_db
+    plan = _prepared(sf)
+    admit_and_reserve(sf, plan, allocation=100000.0)
+    result = run(build_executor(sf, _paper_service(sf, starting_balance="1")).execute(plan, actor=OWNER))
+    assert result["status"] == "rejected"
+    assert _scalar(sf, "SELECT count(*) FROM paper_trades") == 0
+    assert _scalar(sf, "SELECT count(*) FROM strategy_projection_state") == 0
 
 
 def test_settled_assessment_goes_stale_when_new_work_appears(disposable_db, paper_env):
@@ -715,8 +769,8 @@ def test_invested_cnc_intent_bundle_can_rebalance(disposable_db, paper_env, monk
     status = ledger.get(reservation["reservation_id"])["status"]
     assert status == ("consumed" if first_fill == 10 else "renewed")
     attribution = StrategyAttributionService(SqlAttributionStore(session_factory=sf))
-    report = attribution.publish_now(account_id=ACCOUNT, strategy_id=STRATEGY, execution_environment="paper")
-    assert report["folded_facts"] == 1
+    positions = run(attribution.open_positions(account_id=ACCOUNT, strategy_id=STRATEGY, execution_environment="paper"))
+    assert [p["net_quantity"] for p in positions] == [first_fill]
 
     second = target(first_fill + 5)
     verdict = service.evaluate(second, execution_environment="paper")
@@ -737,13 +791,13 @@ def test_invested_cnc_intent_bundle_can_rebalance(disposable_db, paper_env, monk
 def test_capacity_after_consumption_cannot_double_spend(disposable_db, paper_env):
     plan = _prepared(disposable_db)
     ledger, reservation = admit_and_reserve(disposable_db, plan, allocation=15000.0)
-    run(build_executor(disposable_db, _paper_service(disposable_db)).execute(plan, actor=OWNER))
+    # Before publication, even a direct ledger claim must count the full
+    # consumption. After publication the book itself carries the exposure.
+    with patch("backend.strategies.attribution.publish_book_now", side_effect=RuntimeError("offline")):
+        run(build_executor(disposable_db, _paper_service(disposable_db)).execute(plan, actor=OWNER))
     assert ledger.for_plan(plan["plan_id"])["status"] == "consumed"
-
-    # Consumed exposure still counts against the allocation: a second plan's
-    # claim for the same capacity is refused, never double-spent.
     assert ledger.held_notional(account_id=ACCOUNT) == 15000.0
-    _, second = submit_plan(disposable_db, evaluation_id="eval-2")
+    _, second = submit_plan(disposable_db, evaluation_id="eval-2", target_quantity=20)
     with pytest.raises(CapacityExceeded):
         ReservationLedger(session_factory=disposable_db).claim(
             ClaimRequest(
@@ -758,6 +812,12 @@ def test_capacity_after_consumption_cannot_double_spend(disposable_db, paper_env
                 actor_id=OWNER,
             )
         )
+    from backend.strategies.execution_dispatcher import HostedExecutionDispatcher
+
+    assert run(HostedExecutionDispatcher(disposable_db, enabled=lambda: True).poll_once())["paper_books_rebuilt"] == 1
+    admission = AdmissionService(disposable_db, market_session_provider=lambda *_: {"open": True})
+    verdict = admission.evaluate(second["plan"], execution_environment="paper")
+    assert verdict.refusal_reason == "ALLOCATION_EXCEEDED", verdict.as_dict()
     assert (
         _scalar(
             disposable_db,
@@ -1282,6 +1342,101 @@ def test_interval_verified_calendar_and_daily_identity(interval_schedule):
     assert job(due[-1].occurrence_key).identity_json["evaluation_id"] == due[-1].evaluation_id
 
 
+def test_portfolio_worker_exits_before_approval_and_first_overview_has_all_fills(
+    interval_schedule, disposable_db, paper_env,
+):
+    from backend.journaling.repositories.strategy_trades import load_strategy_evidence
+    from backend.platform.owner_views import practice_holdings
+    from backend.strategies.execution_requests import ExecutionRequestService
+    from backend.strategies.plan_pipeline import PlanExecutionPipeline
+
+    sf = disposable_db
+    start, tick, _, prepare, release, job, repo, schedule, _ = interval_schedule
+    (key,) = tick(start)["fired"]
+    queued = job(key)
+    launch = prepare(queued)
+    current = repo.get_job_by_id(queued.id)
+    gen, revision = str(uuid.uuid4()), str(uuid.uuid4())
+    symbols = {f"STOCK{i}": TOKEN + i for i in range(15)}
+    _exec(sf, """
+        INSERT INTO instrument_catalog_generations (id, status, published_at) VALUES (:gen, 'published', now());
+        WITH stocks AS (
+            INSERT INTO instrument_catalog_records (instrument_id, identity_key, public_key, exchange,
+                   tradingsymbol, instrument_type, lot_size, lifecycle_status, current_generation_id)
+            SELECT gen_random_uuid(), 'NSE:' || symbol, 'NSE:' || symbol, 'NSE',
+                   symbol, 'EQ', 1, 'active', :gen FROM unnest(:symbols) AS symbol
+            RETURNING instrument_id, tradingsymbol
+        )
+        INSERT INTO instrument_broker_mappings (instrument_id, broker, broker_exchange, broker_symbol,
+            broker_token, valid_from_generation, is_current)
+        SELECT instrument_id, 'kite', 'NSE', tradingsymbol,
+               :token + CAST(substr(tradingsymbol, 6) AS int), :gen, true FROM stocks;
+        INSERT INTO universes (id, owner_id, name, kind) VALUES (:uid, :owner, 'Portfolio', 'explicit');
+        INSERT INTO universe_revisions (id, universe_id, revision, members, member_count, source_generation)
+        VALUES (:rid, :uid, 1, :symbols, 15, :gen)
+    """, dict(gen=gen, uid=str(uuid.uuid4()), owner=OWNER, rid=revision, symbols=list(symbols), token=TOKEN))
+
+    class Catalog:
+        def get_instrument_by_exchange_symbol(self, exchange, tradingsymbol):
+            return dict(instrument_token=symbols[tradingsymbol], exchange=exchange, tradingsymbol=tradingsymbol,
+                        lot_size=1, instrument_type="EQ", last_price=PRICE)
+
+    admission = AdmissionService(sf, market_session_provider=lambda *_: {"open": True})
+    admission.upsert_policy(strategy_id=schedule.strategy_id, account_id=ACCOUNT, allocation_inr=100000, updated_by=OWNER)
+    requests = ExecutionRequestService(sf, pipeline=PlanExecutionPipeline(
+        sf, admission_service=admission,
+        paper_executor_factory=lambda: build_executor(sf, _paper_service(sf, catalog=Catalog())),
+    ))
+    proposed = ProposalStore(session_factory=sf).submit(ProposalSubmission(
+        strategy_id=current.strategy_id, account_id=ACCOUNT, evaluation_id=current.identity_json["evaluation_id"],
+        evaluation_kind="scheduled_occurrence", job_id=current.id, strategy_run_id=launch["run_id"],
+        target_kind="target_weights", payload=dict(
+            universe_revision_id=revision, target_weights=dict.fromkeys(symbols, 0.05),
+            reference_prices=dict.fromkeys(symbols, PRICE),
+        ),
+    ))
+    assert proposed["status"] == "validated", proposed
+    # The worker produced the plan. A request still pending at release
+    # prevents a clean exit, so delivery here follows a proven clean exit.
+    released = release(current)
+    assert not released["replacement_blocked"], released
+    current = repo.get_job_by_id(queued.id)
+    initial_version = _scalar(sf, "SELECT max(projection_version) FROM strategy_projection_state") or 0
+    requested = requests.create_for_job(
+        job=current, plan_id=proposed["plan"]["plan_id"], idempotency_key="portfolio", now=start,
+    )["request"]
+    approval = requests.approve(
+        requested["request_id"], owner_id=OWNER, strategy_id=schedule.strategy_id, actor=OWNER, now=start,
+    )
+    assert approval["approved"], (released, approval["request"]["refusal_code"])
+    (claimed,) = requests.claim_next(now=start, paper_only=True)
+    result = run(requests.dispatch(claimed["request_id"], claim_id=claimed["dispatch_claim_id"], now=start))
+    assert result["status"] == "executed", (result["refusal_code"], result["refusal_detail"])
+    with sf() as db:
+        strategy = repo.get_strategy(OWNER, schedule.strategy_id)
+        overview = practice_holdings(db, strategy)
+        read_at = db.scalar(text("SELECT clock_timestamp()"))
+        (evidence,) = load_strategy_evidence(db, environment="paper", cutoff=read_at,
+                                             owner=OWNER, strategy_id=schedule.strategy_id)
+    assert set(overview["marks"]) == {f"NSE:{s}" for s in symbols}
+    assert sorted((f["symbol"], f["quantity"], f["price"]) for f in evidence[4]) == [
+        (s, 3, PRICE) for s in sorted(symbols)
+    ]
+    rows = _rows(sf, """
+        SELECT p.tradingsymbol, p.net_quantity, a.average_price, o.placed_at, t.trade_timestamp,
+               state.last_rebuild_at, state.projection_version
+        FROM strategy_position_projection p
+        JOIN strategy_projection_state state USING (account_id, strategy_id, execution_environment)
+        JOIN paper_positions a ON a.account_scope=p.account_id AND a.instrument_token=p.instrument_token
+        JOIN paper_trades t ON t.account_scope=p.account_id AND t.instrument_token=p.instrument_token
+        JOIN paper_orders o ON o.account_scope=t.account_scope AND o.order_id=t.order_id
+        ORDER BY p.tradingsymbol
+    """)
+    assert [tuple(r[:3]) for r in rows] == [(s, 3, PRICE) for s in sorted(symbols)]
+    assert all(placed <= filled <= published <= read_at and version == initial_version + 1
+               for _, _, _, placed, filled, published, version in rows)
+
+
 @pytest.mark.parametrize("partial", [False, True], ids=["settled", "pending-fill"])
 def test_interval_buys_and_sells_through_paper_requests(interval_schedule, disposable_db, paper_env, monkeypatch, partial):
     from backend.api.routers.worker_proposals import _require_bound_evaluation
@@ -1344,7 +1499,6 @@ def test_interval_buys_and_sells_through_paper_requests(interval_schedule, dispo
             assert [step["event"] for step in result["execution_detail"]["result"]["steps"]] == ["partially_filled"]
         else:
             assert result["status"] == "executed", (result["refusal_code"], result["refusal_detail"])
-        attribution.publish_now(account_id=ACCOUNT, strategy_id=schedule.strategy_id, execution_environment="paper")
         positions = run(attribution.open_positions(
             account_id=ACCOUNT, strategy_id=schedule.strategy_id, execution_environment="paper",
         ))
