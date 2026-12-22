@@ -83,6 +83,27 @@ class _FakeIngestion:
 
 
 class DailyCandleFinalizationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_one_empty_symbol_does_not_block_other_members_history(self):
+        from unittest.mock import patch
+        from backend.broker_api.market import daily_candle_finalization as finalizer
+        from backend.broker_api.market import index_history
+
+        with (
+            patch.object(finalizer, "_load_calendar", return_value=[_session("2026-12-21")]),
+            patch.object(finalizer, "load_finalization_instruments", return_value=[]),
+            patch.object(finalizer, "_load_kite_client"),
+            patch.object(finalizer, "finalize_daily_candles", return_value={
+                "status": "partial_success", "success_count": 499, "failures": [{"status": "no_data"}],
+            }),
+            patch.object(index_history, "repair_member_history", return_value={"pending": []}) as warm,
+        ):
+            result = await finalizer.run_daily_candle_finalization(
+                source_lists=["Nifty500"], require_current_session=True,
+                now=datetime(2026, 12, 21, 16, tzinfo=IST),
+            )
+        warm.assert_awaited_once()
+        self.assertEqual(result["status"], "partial_success")
+
     async def test_force_refreshes_tail_sessions_and_rate_limits_globally(self):
         ingestion = _FakeIngestion({
             101: [{"status": "success", "fetched": 3, "inserted": 1, "updated": 2}],

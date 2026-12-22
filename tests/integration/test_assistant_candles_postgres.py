@@ -73,3 +73,61 @@ def test_gap_repair_commits_and_resumes_without_replacing_stored_bars():
             )
     finally:
         engine.dispose()
+
+
+@pytest.mark.skipif(os.getenv("ASSISTANT_TEST_PG") != "1", reason="disposable PostgreSQL only")
+def test_nifty500_prioritizes_missing_sessions_and_never_invents_listing_history(monkeypatch):
+    from backend.broker_api.market import index_history
+    from backend.broker_api.market.candle_ingestion import CandleIngestion
+
+    engine = create_engine(
+        "postgresql://postgres:testonly@127.0.0.1:15433/kite_test", poolclass=StaticPool
+    )
+    now = datetime(2026, 12, 21, 16, 30, tzinfo=IST)
+    days = [(now - timedelta(days=i)).date() for i in reversed(range(253))]
+    sessions = [dict(session_date=d.isoformat(), verified=True, session_type="REGULAR",
+                     opens_at="09:15", closes_at="15:30") for d in days]
+    monkeypatch.setattr(index_history, "get_calendar_sessions", lambda *_a, **_kw: dict(sessions=sessions))
+    calls = []
+
+    class Source(CandleIngestion):
+        async def fetch_raw_records(self, token, interval, start, end):
+            calls.append((token, start.date(), end.date()))
+            if token == 1:  # Newly listed, nothing before its first bar.
+                return []
+            return [dict(date=start, open=10, high=11, low=9, close=10, volume=100)]
+
+    def run(budget):
+        return asyncio.run(index_history.repair_member_history(
+            engine, Source(None), days[-1], now=now, budget=budget))
+
+    try:
+        with engine.begin() as db:
+            db.execute(text("""
+                CREATE TEMP TABLE index_refresh_state AS
+                  SELECT 'Nifty500' AS source_list, true AS complete, 500 AS expected_member_count,
+                         500 AS actual_member_count, CAST(:now AS timestamptz) AS last_success_at;
+                CREATE TEMP TABLE kite_ticker_tickers AS
+                  SELECT 'Nifty500' AS source_list, 'NSE' AS exchange, i AS instrument_token,
+                         'S' || i AS tradingsymbol, CAST(:now AS timestamptz) AS last_refreshed_at
+                  FROM generate_series(1,500) i;
+                CREATE TEMP TABLE historical_candles (
+                    instrument_token bigint, interval text, ts timestamptz, open numeric, high numeric,
+                    low numeric, close numeric, volume bigint, PRIMARY KEY(instrument_token,interval,ts));
+                INSERT INTO historical_candles
+                SELECT i, 'day', date_trunc('day', CAST(:now AS timestamptz), 'Asia/Kolkata')
+                    - n * interval '1 day', 10,11,9,10,100
+                FROM generate_series(1,500) i CROSS JOIN generate_series(0,252) n
+                WHERE NOT (i=1 AND n>4) AND NOT (i=2 AND n=8);
+            """), {"now": now})
+        assert run(1) == dict(requests=1, short_history=["S1"], pending=[])
+        assert calls == [(2, days[-9], days[-9])]
+        assert run(2) == dict(requests=1, short_history=["S1"], pending=[])
+        assert calls[-1] == (1, days[0], days[-6])
+        with engine.begin() as db:
+            db.execute(text("UPDATE index_refresh_state SET complete=false"))
+        with pytest.raises(ValueError, match="roster"):
+            run(2)
+        assert len(calls) == 2
+    finally:
+        engine.dispose()

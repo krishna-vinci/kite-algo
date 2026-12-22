@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -414,15 +415,21 @@ async def _schedule_daily_index_refresh(*, now_fn=None, sleep_fn=None) -> None:
     while True:
         try:
             now = now_fn()
-            next_run = retry_at or _preopen_slot(now, 8, 40, attempted)
-            wait = max(1, int((next_run - now).total_seconds()))
+            # A late start must still check today's lists. The refresh skips
+            # successful imports, so an API restart won't republish the roster.
+            slot = now.replace(hour=8, minute=40, second=0, microsecond=0)
+            if now >= slot:
+                slot = slot + timedelta(days=1) if attempted else now
+            next_run = retry_at or slot
+            wait = max(1, math.ceil((next_run - now).total_seconds()))
             set_meta(key, {"next_run": next_run.isoformat(), "sleep_seconds": wait, "source_lists": source_lists})
             heartbeat(key, detail="Waiting for the next index check", meta={"next_run": next_run.isoformat()})
             await sleep_fn(wait)
             attempted = True
             retry_at = None
             current = now_fn()
-            if current.hour >= 9:
+            if current.date() != next_run.date():
+                attempted = False
                 continue
             set_component_status(key, "running", detail="Checking official index constituents")
             review = await _refresh_index_lists(source_lists, current.date())
@@ -434,8 +441,9 @@ async def _schedule_daily_index_refresh(*, now_fn=None, sleep_fn=None) -> None:
             set_component_status(key, "stopped", detail="Daily index refresh scheduler cancelled")
             break
         except Exception as exc:
-            candidate = now_fn() + timedelta(minutes=5)
-            retry_at = candidate if candidate.hour < 9 else None
+            now = now_fn()
+            candidate = now + timedelta(minutes=5 if now.hour < 9 else 30)
+            retry_at = candidate if candidate.date() == now.date() else None
             logging.warning("[SCHED] Index refresh failed: %s", exc)
             set_component_status(key, "degraded", detail=str(exc))
             set_meta(key, {"last_failure_at": datetime.utcnow().isoformat(), "last_error": str(exc)})

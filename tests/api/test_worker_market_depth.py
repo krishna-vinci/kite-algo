@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta, timezone
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 from tests.support.test_support import install_dependency_stubs
 
@@ -31,6 +31,19 @@ def _service_for_tick(tick):
     service.resolve_many = AsyncMock(return_value={"instruments": [_INSTRUMENT], "missing": []})
     service._get_tick = AsyncMock(return_value=tick)
     return service
+
+
+def test_rest_quote_preserves_exchange_time_without_inventing_missing_timestamps():
+    service = _service_for_tick(None)
+    kite = Mock()
+    service._get_system_kite_client = AsyncMock(return_value=kite)
+    tick = {"timestamp": datetime(2026, 12, 21, 10, 52), "last_price": 100}
+    kite.quote.return_value = {"NSE:INFY": tick}
+    request = WorkerQuoteRequest(symbols=["NSE:INFY"])
+    first = asyncio.run(service.get_quotes(request))["quotes"][0]
+    assert first["exchange_timestamp"] == "2026-12-21T10:52:00+05:30"
+    del tick["timestamp"]
+    assert asyncio.run(service.get_quotes(request))["quotes"][0]["exchange_timestamp"] is None
 
 
 def test_full_tick_preserves_ordered_depth_levels_and_stale_metadata():

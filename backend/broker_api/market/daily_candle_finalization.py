@@ -328,6 +328,21 @@ async def run_daily_candle_finalization(
         tail_sessions=tail_sessions,
         ingestion=CandleIngestion(kite),
     )
+    # Only the scheduled Nifty500 pass warms up older gaps. A failure here
+    # must not repeat 500 finalizations or hide the original close result.
+    if (require_current_session and "Nifty500" in source_lists and result["success_count"]
+            and all(item["status"] == "no_data" for item in result["failures"])):
+        from backend.app.database import engine
+        from backend.broker_api.market.index_history import repair_member_history
+
+        try:
+            history = await repair_member_history(engine, CandleIngestion(kite), decision.session_date)
+            result["history"] = history
+            if history["pending"]:
+                result["status"] = "partial_success"
+        except Exception as exc:
+            logger.warning("Nifty500 historical warm-up unavailable: %s", type(exc).__name__)
+            result.update(status="partial_success", history_error=type(exc).__name__)
     result.update({"source_lists": source_lists, "completed_at": datetime.now(timezone.utc).isoformat()})
     component_status = "healthy" if result["status"] == "success" else "degraded"
     set_component_status(

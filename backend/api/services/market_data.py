@@ -14,6 +14,7 @@ from fastapi import HTTPException, WebSocket
 from pydantic import BaseModel, Field, field_validator
 
 from backend.algo_runtime.models import CandleSeriesSpec
+from backend.broker_api.core.timestamps import parse_kite_timestamp
 from backend.broker_api.instruments.catalog import AmbiguousInstrumentError
 from backend.broker_api.instruments.instruments_repository import InstrumentsRepository
 from backend.broker_api.orders.market_runtime_client import FeedGap, RUNTIME_TICKS_CHANNEL
@@ -855,6 +856,12 @@ class WorkerMarketDataService:
             if instrument is None or not isinstance(raw_tick, dict):
                 continue
             tick = dict(raw_tick)
+            # Kite's REST quote calls this field timestamp. Preserve exchange
+            # time separately from receipt time, even for an illiquid stock.
+            if tick.get("exchange_timestamp") is None and tick.get("timestamp") is not None:
+                stamp = parse_kite_timestamp(tick["timestamp"])
+                if stamp is not None:
+                    tick["exchange_timestamp"] = stamp.isoformat()
             tick.setdefault("mode", mode)
             tick.setdefault("received_at", utcnow().isoformat())
             quotes.append(self._quote_payload(instrument, tick, mode=mode))
