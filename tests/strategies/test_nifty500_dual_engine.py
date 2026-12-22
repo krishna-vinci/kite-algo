@@ -11,6 +11,7 @@ from backend.strategies.financing import weight_target_quantity
 from backend.strategies.live_sequence import LaneContext, RULE_STAGED_FUNDING_GATE, build_portfolio_steps
 from examples.hosted_platform import nifty500_dual_engine as dual
 from kite_algo_worker.client import AlgoWorkerConfig
+from kite_algo_worker.reports import validate_report
 
 
 def signal(pullback=False):
@@ -89,6 +90,12 @@ def test_removed_holding_is_reduced_before_new_entries():
     assert result["proposal"]["target_kind"] == "single_instrument"
     assert result["proposal"]["payload"]["target_quantity"] == 0
     assert not dual.combined(result["next_state"]["target"])
+    # A denied removal keeps the old, still-owned position on the next replay.
+    ctx = Mock()
+    ctx.ready_book.return_value = dict(option_runs=[], positions=[dict(
+        identity_kind="canonical", exchange="NSE", tradingsymbol="OLD",
+        product="CNC", net_quantity=200, instrument_token=123)])
+    assert dual.settled(ctx, result["next_state"]) == old
 
 
 def test_rounding_survives_platform_whole_lot_floor():
@@ -235,14 +242,24 @@ def test_paper_session_to_real_compiler_and_repeat_guard(monkeypatch):
         lease_epoch=1, decision_time=now.isoformat())
     def commit(body, **kwargs):
         assert client.config.timeout == 45
-        return {"status": "delivered", "proposal_result": {"status": "validated"}}
+        return {"status": "delivered", "evaluation_id": body["evaluation_id"],
+                "proposal_result": {"status": "validated"}}
 
     client.commit_decision.side_effect = commit
     ctx.report_execution.return_value = 0
+    ctx.report.side_effect = TimeoutError("Display service unavailable")
     assert dual.main(ctx) == 0
     assert client.config is config
     assert ctx.quotes.call_count == 2
     body = client.commit_decision.call_args.args[0]
+    assert [call[0] for call in ctx.mock_calls if call[0] in
+            ("request_decision_execution", "report", "report_execution")] == [
+                "request_decision_execution", "report", "report_execution"]
+    panel = ctx.report.call_args.kwargs
+    validate_report(dict(title=ctx.report.call_args.args[0], series={}, **panel))
+    assert panel["decision_id"] == body["evaluation_id"]
+    assert {r["Stock"]: r["Target"] for r in panel["rows"]} == dual.combined(body["next_state"]["target"])
+    assert panel["metrics"]["Est. unused allocation (INR)"] == 0
     assert body["proposal"]["target_kind"] == "target_weights"
     compiler = TargetWeightsCompiler()
     monkeypatch.setattr(compiler, "_load_revision", lambda *_: dict(universe_revision_id="rev2", members=keys))
@@ -276,3 +293,29 @@ def test_paper_session_to_real_compiler_and_repeat_guard(monkeypatch):
     assert dual.main(ctx) == 0
     client.commit_decision.assert_called_once()
     ctx.request_decision_execution.assert_called_once()
+
+
+def test_report_handles_breadth_boundary_replacement_and_no_report_sdk():
+    day = "2026-12-01"
+    stocks = {f"NSE:S{n}": dict(signal(), momentum=20-n, trend=n < 8) for n in range(20)}
+    choice = dual.select({}, [day], [100]*199 + [101], stocks)
+    assert choice["breadth"] == .40 and choice["exposure"] == 1
+    names = choice["ranking"]
+    prices = dict.fromkeys(names, 100)
+    prices[names[0]] = 10001
+    data = dict(day=day, stamp=day + "T09:45:00+05:30", selection=choice,
+                prices=prices, budget=100000, tokens=dict(zip(names, range(20))), revision="r", before={})
+    output = dual.plan(data)
+    target = output["next_state"]["target"]
+    ctx = Mock()
+    decision = dict(evaluation_id="e")
+    dual.report_target(ctx, decision, data, {}, target)
+    rows = {r["Stock"]: r for r in ctx.report.call_args.kwargs["rows"]}
+    assert rows[names[0]]["Skip reason"] == "Above 10% cap"
+    assert rows[names[15]]["Change"] == target["momentum"][names[15]] > 0
+    dual.report_target(SimpleNamespace(), decision, data, {}, target)
+    assert output == dual.plan(data)
+    dual.report_target(ctx, decision, data, {}, target, "Held after a late quote", held=True)
+    assert "rows" not in ctx.report.call_args.kwargs
+    stocks[names[0]]["trend"] = False
+    assert dual.select({}, [day], [100]*199 + [101], stocks)["exposure"] == 0

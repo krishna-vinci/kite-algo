@@ -96,6 +96,26 @@ For this portfolio, choose **All day** with an NSE session. A plain Run now job 
 
 The optional `sizing_quote_age_s` setting accepts whole seconds from 1 to 180 and defaults to 180. It controls the maximum age for sizing in this strategy only. A stale feed flag still blocks the quote. If a batch is incomplete or stale, the strategy requests the batch again up to twice, two seconds apart. Before requesting any increase, it rechecks the planned quantities against the budget and momentum cap using quotes at most 15 seconds old, or your tighter limit. Check the run log for the affected symbols if a batch fails.
 
+## Explain a decision on the Overview tab
+
+Call `ctx.report()` after the decision is saved and any execution request is sent. Keep it outside the pure decision callback. If an exit is due, handle it first. Ignore the return value. The report is optional and must never trigger a retry of the decision or order.
+
+For example, a trading strategy can show a completed candle and its signal. Here the inputs come from that strategy's own calculation and `result` is the committed session decision.
+
+```python
+ctx.report(
+    "Moving average signal",
+    decision_id=result["evaluation_id"],
+    summary="Fast average above slow" if fast > slow else "Fast average at or below slow",
+    metrics={"Candle closed": candle_time.isoformat(), "Fast": fast, "Slow": slow},
+    series={"Completed closes": closes[-20:]},
+)
+```
+
+Use a stable title for each panel. Repeating the same title and decision ID in a run preserves the first report. Use plain text and JSON values, including finite numbers. Keep the report within 16 KiB, with at most 12 metrics, 25 rows sharing the same 8 or fewer columns, and 3 numeric series of up to 60 points each. Only include owner-visible facts. Leave secrets and private checkpoints out.
+
+The [investing example](../examples/hosted_platform/nifty500_dual_engine.py) uses the same call for a table of holdings at decision time, targets, differences and sizing skips. Unused allocation is an estimate at sizing prices before fees. The platform's book and execution records show actual fills and pending quantities. The new example needs a separately reviewed version. The existing v3 setup keeps its original explanation and holdings.
+
 ## When something goes wrong
 
 | Symptom | Next step |

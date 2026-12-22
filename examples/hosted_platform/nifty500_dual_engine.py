@@ -436,6 +436,54 @@ def check_buys(ctx, state, target, budget):
     print(f"Checked portfolio at current quotes: INR {cost:.2f} of {budget:.2f}")
 
 
+def report_target(ctx, result, data, state, target, reason=None, *, held=False):
+    """Optional owner display. Nothing here changes the frozen decision or requests."""
+    try:
+        if not hasattr(ctx, "report"):
+            return
+        metrics = {"Session": data["day"], "Oldest sizing quote": data["stamp"]}
+        if held:
+            ctx.report("Portfolio decision", decision_id=result["evaluation_id"],
+                       summary=reason, metrics=metrics)
+            return
+        if not reason:
+            reason = ("Index removal. Reduce the removed stock first." if "removed" in data
+                      else "Ranking refreshed or momentum allocation changed." if data["selection"]["resize"]
+                      else "Daily sizing or pullback change.")
+        old, book = combined(state), combined(target)
+        prices, skips = data["prices"], {}
+        if "removed" not in data:
+            capital = Decimal(str(data["budget"])) * Decimal(str(target["exposure"]))
+            metrics.update({"Breadth": f"{target['breadth']:.2%}",
+                            "Index average": f"{200 if state.get('exposure') == 1 else 150} sessions",
+                            "Momentum allocation": f"{target['exposure']:.0%}"})
+            if capital and needs_resize(state, data["selection"], prices, capital, data["budget"]):
+                for key in target["ranking"][:15]:
+                    if key not in target["momentum"]:
+                        skips[key] = ("Above 10% cap" if Decimal(str(prices[key])) > capital / 10
+                                      else "Minimum shares exceed budget")
+            for key in data["selection"]["entries"].keys() - target["pullback"].keys():
+                skips[key] = "Above pullback slot"
+            cost = math.fsum(prices[k] * n for k, n in book.items())
+            metrics["Est. unused allocation (INR)"] = round(data["budget"] - cost, 2)
+        rows = []
+        for key in sorted(old.keys() | book.keys() | skips.keys()):
+            before, after = old.get(key, 0), book.get(key, 0)
+            source = " + ".join(label for name, label in (("momentum", "Momentum"), ("pullback", "Pullback"))
+                                if key in target[name])
+            rows.append({"Stock": key, "Held": before, "Target": after, "Change": after - before,
+                         "Source": source or ("Exit" if before else "Skipped"),
+                         "Skip reason": skips.get(key)})
+        rows.sort(key=lambda row: (row["Change"] == 0, not row["Skip reason"]))
+        summary = reason + " Held at decision time. Targets use sizing quotes and exclude fees."
+        if len(rows) > 25:
+            summary += f" Showing 25 of {len(rows)} stocks, changes first."
+        ctx.report("Portfolio decision", decision_id=result["evaluation_id"],
+                   summary=summary, metrics=metrics, rows=rows[:25])
+    except Exception:
+        print("Portfolio report unavailable. Check the decision and execution records.")
+
+
 def main(ctx):
     require(ctx.session is not None, "Use a dedicated NSE market-session setup")
     require(positive(ctx.params["budget_inr"]), "Expected a positive portfolio allocation")
@@ -473,14 +521,21 @@ def main(ctx):
         ctx.client.config = config
     if result["status"] == "noop":
         if output["proposal"]:
-            print("Held because quotes expired or the decision revision changed.")
+            reason = "Held because quotes expired or the decision revision changed."
+            print(reason)
+            report_target(ctx, result, data, state, target, reason, held=True)
             return 1
         print("No net change to the portfolio.")
+        report_target(ctx, result, data, state, target, "No net change to the portfolio.")
         return 0
     receipt = result.get("proposal_result") or {}
     if result["status"] != "delivered" or receipt.get("status") != "validated":
         print("No execution requested", receipt.get("refusal") or result["status"])
+        if result["status"] == "delivered":
+            report_target(ctx, result, data, state, target, "Proposal did not validate. No execution requested.")
         return 1
     check_buys(ctx, state, target, data["budget"])
     require(ctx.session.market_open() and settled(ctx, saved) == state, "Session or holdings changed")
-    return ctx.report_execution(ctx.request_decision_execution(result))
+    request = ctx.request_decision_execution(result)
+    report_target(ctx, result, data, state, target)
+    return ctx.report_execution(request)
