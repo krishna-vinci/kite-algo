@@ -986,7 +986,7 @@ Track completion here and link each result in §5. [§4.16](#next-phase) covers 
 <a id="sdk-redesign"></a>
 ### 4.18 Python SDK redesign and local research · 22 December 2026
 
-**Status — 0.15.0 release candidate.** Krishna approved implementation and publication of the SDK on 22 December. See §5.47 for delivered limits and verification. The checklist below retains the full design and acceptance criteria. No change to live permissions or production deployment.
+**Status — 0.15.1 release candidate.** Krishna approved implementation and publication of the SDK on 22 December. See §5.47 for delivered limits and verification. The checklist below retains the full design and acceptance criteria. No change to live permissions or production deployment.
 
 **Goal.** A developer on a PC can write a small strategy, understand what it can do, supply its data, reproduce a decision, build a useful dashboard and submit the exact reviewed source to Kite Algo. An agent should be able to assist from the installed SDK and its skills alone. A user with no agent follows the same steps.
 
@@ -1837,3 +1837,7 @@ Krishna approved pushing the 112 earlier development commits plus the reviewed c
 - **S1–S3** — Five CLI commands, offline catalog with optional supplied profile, static checks, three Practice templates, four project-local skills and existing bounded reports. Runtime profile collection is manual. No claim of full static analysis, first-decision performance or new schedule-aware phone diagnostics.
 - **S4–S6** — Optional local research, mapped daily data, point-in-time filtering for dated observations, next-bar simulation, comparisons, bounded trials, read-only options study and receipt explanations. Synthetic checks in a separate directory. No real archive study in this checkout. NIFTY 500 example differs from hosted timing and uses the existing allocation functions. Corporate actions need resolved inputs. No simulated option execution, fundamental refresh redesign or qualification credit.
 - **S7** — Save a reviewed first Practice version only, with digest, permissions, server checks and readback. Existing books, checkpoint migration, rollback, activation and live operations remain outside this path. No production restart, migration, broker action or schedule change.
+
+### 5.48 SDK release correction · 22 December 2026
+
+GitHub received the 112 commits and `3e0bc64` on development. [The 0.15.0 build](https://github.com/krishna-vinci/kite-algo/actions/runs/50995346342) failed at test collection with missing `psycopg`, before the publication job. At Krishna’s request preserve that tag and use 0.15.1 with the explicit `postgresql+psycopg2` test driver used by the backend. SDK behavior is unchanged. [Verification notes](../operations/2026-12-22-sdk-015.md).

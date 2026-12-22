@@ -9,7 +9,7 @@ Kite Algo is a self-hosted algorithmic trading platform for Zerodha/Kite workflo
 Python 3.9+ with the base package supports authoring, static checks and exporting a file for review. It needs no broker login. Start in an empty directory.
 
 ```sh
-python -m pip install kite-algo-worker==0.15.0
+python -m pip install kite-algo-worker==0.15.1
 kite-algo status --target hosted --json
 kite-algo init etf --skills
 kite-algo validate strategy.py --target hosted
@@ -26,7 +26,7 @@ kite-algo upload strategy.py --schema schema.json --trade
 ### Optional daily research on a separate machine
 
 ```sh
-python -m pip install "kite-algo-worker[research]==0.15.0"
+python -m pip install "kite-algo-worker[research]==0.15.1"
 kite-algo validate strategy.py --data bars.csv
 kite-algo backtest strategy.py --data bars.csv --params params.json --capital 10000 --output result.json
 ```
@@ -254,14 +254,14 @@ helpers below). Everything after this point documents the full client.
 ## Package status and install
 
 ```bash
-python3 -m pip install kite-algo-worker==0.15.0
+python3 -m pip install kite-algo-worker==0.15.1
 ```
 
 Extras:
 
 ```bash
-python3 -m pip install "kite-algo-worker[dataframe]==0.15.0"
-python3 -m pip install "kite-algo-worker[indicators]==0.15.0"
+python3 -m pip install "kite-algo-worker[dataframe]==0.15.1"
+python3 -m pip install "kite-algo-worker[indicators]==0.15.1"
 ```
 
 - base SDK: HTTP/WebSocket clients, typed models, order helpers
