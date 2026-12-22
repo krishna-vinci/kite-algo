@@ -48,7 +48,9 @@ function requestEvents(request: ExecutionRequestRow): TimelineEvent[] {
   }
   const decided = request.decision_at;
   if (decided && request.decision_kind) {
-    const owner = request.decision_actor === "owner" || request.decision_actor == null;
+    // Automatic decisions can name the owner who issued the grant.
+    const owner = request.decision_kind === "manual" ||
+      (request.decision_kind !== "automatic" && (request.decision_actor === "owner" || request.decision_actor == null));
     const approve = request.status !== "rejected" && !/reject|deny/i.test(request.decision_kind);
     events.push({
       key: `decision:${request.request_id}`,

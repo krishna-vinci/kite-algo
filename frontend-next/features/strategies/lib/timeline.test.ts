@@ -30,6 +30,17 @@ describe("strategy timeline", () => {
     ]);
   });
 
+  it.each([
+    ["manual", "app:admin", "Approved by you."],
+    ["automatic", "owner", "Approved automatically."],
+  ])("uses the %s decision kind even when the actor looks different", (kind, actor, text) => {
+    const request = {
+      request_id: "r", decision_at: "2026-12-22T07:25:54Z", decision_kind: kind,
+      decision_actor: actor, status: "executed",
+    } as ExecutionRequestRow;
+    expect(buildTimeline({ requests: [request] })[0].text).toBe(text);
+  });
+
   it("says a refused request was not placed, in a sentence", () => {
     const request = { request_id: "r", created_at: null, decision_at: null, decision_kind: null, status: "refused", refusal_code: "MARKET_CLOSED", updated_at: "2026-12-16T05:30:00Z", execution_detail: {}, refusal_detail: {} } as unknown as ExecutionRequestRow;
     const [event] = buildTimeline({ requests: [request] });
