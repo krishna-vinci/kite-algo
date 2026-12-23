@@ -28,10 +28,22 @@ export function useIdea(ideaId: string) {
     queryKey: ideaKeys.detail(ideaId),
     queryFn: ({ signal }) => fetchIdea(ideaId, signal),
     refetchInterval: pollEvery(10_000, 60_000),
+    enabled: Boolean(ideaId),
   });
 }
 
 export type SetupInfo = { ideaId: string; ideaName: string; kind: string; setup: SetupRow };
+
+/** Linked setups share the strategy page's query. Direct links first need to find their parent. */
+export function useSetup(strategyId: string, parent: string | null): SetupInfo | null {
+  const { index } = useSetupIndex(!parent);
+  const ideaId = parent || index.get(strategyId)?.ideaId || "";
+  const detail = useIdea(ideaId);
+  const setup = detail.data?.setups.find((item) => item.id === strategyId);
+  if (detail.isError || !setup || detail.data?.idea.id !== ideaId) return null;
+  const { name, kind } = detail.data.idea;
+  return { ideaId, ideaName: name, kind, setup };
+}
 
 /**
  * Temporary adapter. The strategies overview rows carry no strategy name or setup label, so the dock and the setup page
@@ -39,7 +51,7 @@ export type SetupInfo = { ideaId: string; ideaName: string; kind: string; setup:
  */
 export function useSetupIndex(enabled = true) {
   const list = useIdeas("all", undefined, enabled);
-  const ids = (list.data?.items ?? []).slice(0, 40).map((item) => item.id);
+  const ids = enabled ? (list.data?.items ?? []).slice(0, 40).map((item) => item.id) : [];
   const details = useQueries({
     queries: ids.map((id) => ({
       queryKey: ideaKeys.detail(id),

@@ -62,6 +62,14 @@ export function StrategyDetailHeader({
   const archive = useArchiveActions();
   const actions = row ? rowActions(row) : null;
   const view = row ? stateView(row) : null;
+  // Keep the two amounts and timestamp together. The overview can lag the single strategy
+  // during a refresh, but still owns unavailable results while fills are reconciling.
+  const mark = setup?.setup;
+  const pnl = row && mark?.id === row.strategy_id && mark.mode === row.mode &&
+    row.pnl.today != null && row.pnl.total != null && mark.pnl_today != null && mark.pnl_total != null &&
+    mark.as_of && (!row.pnl.as_of || Date.parse(mark.as_of) >= Date.parse(row.pnl.as_of))
+    ? { today: mark.pnl_today, total: mark.pnl_total, as_of: mark.as_of }
+    : row?.pnl;
 
   async function togglePause() {
     if (!row || !actions?.pause) return;
@@ -127,23 +135,23 @@ export function StrategyDetailHeader({
           actions={
             loading ? (
               <Skeleton className="h-12 w-52" />
-            ) : row ? (
+            ) : pnl ? (
               <dl className="grid grid-cols-2 gap-x-7 gap-y-1 tabular-nums" aria-label="Result of this setup">
                 <div>
                   <dt className="text-xs text-muted-foreground">P&amp;L today</dt>
                   <dd className="text-xl font-semibold">
-                    <Pnl value={row.pnl.today} />
+                    <Pnl value={pnl.today} />
                   </dd>
                 </div>
                 <div>
                   <dt className="text-xs text-muted-foreground">Total P&amp;L</dt>
                   <dd className="text-xl font-semibold">
-                    <Pnl value={row.pnl.total} />
+                    <Pnl value={pnl.total} />
                   </dd>
                 </div>
                 <div className="col-span-2 text-xs text-muted-foreground">
                   <dt className="sr-only">Basis</dt>
-                  <dd>Before charges{row.pnl.as_of ? ` · As of ${dayAndTime(row.pnl.as_of, now)}` : ""}</dd>
+                  <dd>Before charges{pnl.as_of ? ` · As of ${dayAndTime(pnl.as_of, now)}` : ""}</dd>
                 </div>
               </dl>
             ) : null

@@ -7,7 +7,7 @@ import { ShieldPlusIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { RunHistory } from "@/features/ideas/components/setup-runs";
-import { useSetupIndex } from "@/features/ideas/hooks/use-ideas";
+import { useSetup } from "@/features/ideas/hooks/use-ideas";
 import { ModeChip } from "@/components/shared/mode-chip";
 import { LoadError, LoadingRows, Section, Surface } from "@/components/shared/page";
 import { UrlTabs, type UrlTab } from "@/components/shared/url-tabs";
@@ -312,8 +312,7 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
   const timeline = useStrategyTimeline(strategyId);
   const [exiting, setExiting] = useState(false);
   const [editing, setEditing] = useState(false);
-  const setups = useSetupIndex();
-  const setup = setups.index.get(strategyId) ?? null;
+  const setup = useSetup(strategyId, search.get("idea")?.trim() || null);
 
   const versions = versionsQuery.data?.versions ?? [];
   const row = overview.data?.strategies.find((item) => item.strategy_id === strategyId);

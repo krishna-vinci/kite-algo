@@ -11,6 +11,7 @@ import { PortfolioDecision } from "./portfolio-decision";
 import { fetchPortfolio, fetchPracticeHoldings } from "@/lib/owner/api";
 import { strategyOverview } from "@/tests/strategy-overview";
 import { hostedKeys } from "@/features/strategies/hooks/keys";
+import { ideaKeys } from "@/features/ideas/hooks/use-ideas";
 import { ApiClientError } from "@/lib/api/client";
 import type { AuthorizationStatus, HostedJobSummary, HostedSchedule, HostedStrategy, HostedStrategyOptions, SourceReadiness } from "@/lib/hosted-strategies/types";
 
@@ -596,6 +597,39 @@ describe("HostedStrategyDetailPage real-order targets and Setup", () => {
       expect(await screen.findByText(/Exit NIFTY trend \(Practice\) now\?/)).toBeInTheDocument();
     } finally {
       vi.mocked(fetchStrategiesOverviewV2).mockRejectedValue(new Error("overview unavailable"));
+    }
+  });
+
+  it.each(["idea=parent", ""])("refreshes the setup from its own strategy marks (%s)", async (search) => {
+    prime({});
+    vi.mocked(fetchHostedSchedule).mockResolvedValue(null);
+    vi.mocked(fetchStrategiesOverviewV2).mockResolvedValueOnce({
+      strategies: [strategyRowV2({ strategy_id: "s-1", mode: "paper" })],
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+    const idea = { id: "parent", name: "Momentum", kind: "code", updated_at: "2026-12-16T05:30:00Z" };
+    const mark = { id: "s-1", label: "Portfolio", mode: "paper", as_of: "2026-12-16T06:01:30Z", pnl_today: 700.25, pnl_total: 30.25 };
+    const refresh = (change: Partial<typeof mark>) => client.setQueryData(ideaKeys.detail(idea.id), {
+      idea, setups: [{ ...mark, id: "other", pnl_total: 999 }, { ...mark, ...change }],
+    });
+    client.setQueryData(ideaKeys.list("all"), { items: [idea] });
+    refresh({});
+    searchMock.value = search;
+    try {
+      renderPage(<HostedStrategyDetailPage strategyId="s-1" />, client);
+      const result = await screen.findByLabelText("Result of this setup");
+      await waitFor(() => expect(result).toHaveTextContent("+₹700.25"));
+      expect(result).toHaveTextContent("+₹30.25");
+      refresh({ pnl_today: 711, pnl_total: 41 });
+      await waitFor(() => expect(result).toHaveTextContent("+₹41"));
+      refresh({ as_of: "2026-12-16T06:00:45Z" });
+      await waitFor(() => expect(result).toHaveTextContent("+₹208"));
+      refresh({});
+      await waitFor(() => expect(result).toHaveTextContent("+₹30.25"));
+      refresh({ mode: "live" });
+      await waitFor(() => expect(result).toHaveTextContent("+₹208"));
+    } finally {
+      searchMock.value = "";
     }
   });
 

@@ -2364,3 +2364,9 @@ source _local/minute-2312/testvars.sh
 (cd frontend-next && npx tsc --noEmit)
 git diff --check
 ```
+
+### 5.83 Setup P&L freshness · 23 December 2026 IST
+
+Release f091d74 passed 711/711 top bar price comparisons in a production browser. Three concurrent reads found the Practice setup using a 17.8–35.8 second older mark than the strategy. The owner approved a frontend-only correction. Linked setups subscribe to the same parent detail query as the strategy page. Direct links discover the parent first. The header takes today, total and time from the newer matching setup or overview and respects unavailable overview figures during reconciliation. Controls remain on the overview.
+
+68 targeted tests passed including direct links, linked navigation, price refresh with unchanged strategy metadata, older marks and mismatched modes. ESLint and TypeScript passed. Production evidence belongs in the local release receipt.
