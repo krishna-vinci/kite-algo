@@ -130,6 +130,19 @@ describe("row buttons", () => {
     expect(rowActions(waiting)).toMatchObject({ approve: true, reject: true, exit: false, pause: null });
   });
 
+  it("offers Reject but not Approve when the run behind a request is gone", () => {
+    const stale = { ...waiting, blocked_approvals: { req_1: "The run stopped." }, needs_action: { code: "APPROVAL_STALE", text: "The run stopped." } };
+    expect(rowActions(stale)).toMatchObject({ approve: false, reject: true });
+    expect(needsYou(stale)).toBe(true);
+    expect(stripFigures([stale], "all")).toMatchObject({ approvals: 0, needsAction: 1 });
+    expect(rowDetail(stale).match(/The run stopped\./g)).toHaveLength(1);
+  });
+
+  it("keeps Exit now while a trade waits on a strategy that holds something", () => {
+    const holding = strategyRowV2({ pending_approval: waiting.pending_approval });
+    expect(rowActions(holding)).toMatchObject({ approve: true, reject: true, exit: true });
+  });
+
   it("offers Unarchive on archived rows and the journal on done rows", () => {
     expect(rowActions(strategyRowV2({ tab: "archived", holdings: [] })).unarchive).toBe(true);
     expect(rowActions(done)).toMatchObject({ journal: true, exit: false });

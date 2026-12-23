@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 
-import { missedRun, runMessage, strategyResult, strategyStatus } from "./overview";
+import { missedRun, needsStatus, runMessage, strategyResult, strategyStatus } from "./overview";
 import { DAILY_SCHEDULE, strategyOverview } from "@/tests/strategy-overview";
+import { codeRowV2 } from "@/tests/strategy-v2";
 
 const NOW = new Date("2026-12-08T12:00:00Z");
 const run = strategyOverview().last_run!;
@@ -52,6 +53,21 @@ describe("strategyStatus", () => {
       /not enough cash/,
     );
     expect(strategyStatus(strategyOverview(refused), NOW).kind).toBe("idle");
+  });
+
+  it("does not invite an approval after the run behind it crashed", () => {
+    const status = strategyStatus(strategyOverview({ awaiting_approval: 1, last_run: { ...run, status: "failed" } }), NOW);
+    expect(status.kind).toBe("attention");
+    expect(status.sentence).toMatch(/cannot be approved now/);
+    expect(status.href).not.toBe("/strategies/approvals");
+  });
+
+  it("takes a real need from the live row, never a plain approval", () => {
+    expect(needsStatus(codeRowV2({ needs_action: { code: "EXIT_STUCK", text: "The exit has not finished." } }))).toMatchObject({
+      kind: "attention", sentence: "The exit has not finished.",
+    });
+    expect(needsStatus(codeRowV2({ needs_action: { code: "APPROVAL_WAITING", text: "x" } }))).toBeNull();
+    expect(needsStatus(undefined)).toBeNull();
   });
 
   it("never calls a paused schedule scheduled", () => {

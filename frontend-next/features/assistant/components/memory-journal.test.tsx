@@ -46,6 +46,36 @@ describe("memory approval", () => {
   });
 });
 
+describe("strategy comparison", () => {
+  it("fills an example without conflicting fields and keeps unknown results unknown", async () => {
+    const side = {
+      label: "Straddle", settled: 2, wins: 2, losses: 0, flat: 0, win_rate: 1, net: 150, gross: 170, charges: 20, average: 75,
+      avg_win: 75, avg_loss: null, max_drawdown: 0, worst: 50, excluded: {}, uncosted: 0,
+    };
+    const none = {
+      ...side, label: "Strangle", settled: 0, wins: 0, win_rate: null, net: null, gross: null, charges: null, average: null,
+      avg_win: null, max_drawdown: null, worst: null, excluded: { open: 1 },
+    };
+    const fetchMock = vi.fn<(url: string, init?: RequestInit) => ReturnType<typeof reply>>(() => reply({
+      summary: "Summary", trades: [], analysis: [side, none], card: { title: "Facts", as_of: NOW, source: "Journal", warnings: [], rows: [] },
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    const user = userEvent.setup();
+    render(<AskJournal defaultMode="paper" initial={{ date: "2026-12-01", strategy: "iron", trade_id: "t1" }} />);
+    await user.click(screen.getByRole("button", { name: "Straddle and strangle" }));
+    expect(fetchMock).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Ask Journal" }));
+
+    const table = await screen.findByRole("table", { name: "Strategy results" });
+    expect(JSON.parse(fetchMock.mock.calls[0][1]!.body as string)).toEqual({
+      mode: "paper", period: "day", question: "Compare straddle and strangle this month",
+    });
+    expect(within(table).getByRole("row", { name: "Net after charges ₹150 Unknown" })).toBeTruthy();
+    expect(within(table).getByRole("row", { name: "Average loss No losses Unknown" })).toBeTruthy();
+    expect(within(table).getByRole("row", { name: "Excluded None 1 open" })).toBeTruthy();
+  });
+});
+
 describe("journal evidence", () => {
   it("shows sample, exclusions, comparison and local counterexample links", async () => {
     const answer = {

@@ -13,9 +13,11 @@ import { useIdeas } from "@/features/ideas/hooks/use-ideas";
 import { stateTone, stateWord } from "@/features/ideas/lib/model";
 import { Pnl, StateLabel } from "@/features/strategies/components/strategy-parts";
 import { useStrategiesV2 } from "@/features/strategies/hooks/use-strategies-v2";
+import { authorityLabel } from "@/features/strategies/lib/modes";
+import { canApprove } from "@/features/strategies/lib/v2-model";
 import { dayAndTime, isSameDay } from "@/lib/format";
 import { useNow } from "@/lib/owner/queries";
-import type { IdeaBook, IdeaRow, SetupMode } from "@/lib/strategy-ideas/types";
+import type { IdeaActivity, IdeaBook, IdeaRow, SetupMode } from "@/lib/strategy-ideas/types";
 import { cn } from "@/lib/utils";
 
 /** Real money always comes first, and the two are never added together. */
@@ -115,6 +117,17 @@ export function PlainRow({ href, title, meta, status }: Readonly<RowProps>) {
   );
 }
 
+/** A problem first, then the state, then an approval the state does not show by itself. */
+export function ActivityStatus({ activity }: Readonly<{ activity: IdeaActivity }>) {
+  return (
+    <span className="flex flex-col items-start">
+      {activity.needs_attention ? <StateLabel tone="red">Needs you</StateLabel> : null}
+      <StateLabel tone={stateTone(activity.state)}>{stateWord(activity.state)}</StateLabel>
+      {activity.approvals_waiting && activity.state !== "waiting" ? <StateLabel tone="wait">Needs approval</StateLabel> : null}
+    </span>
+  );
+}
+
 /** Shown when a refresh failed and older figures are still on screen. */
 export function StaleNotice({ onRetry }: Readonly<{ onRetry: () => void }>) {
   return (
@@ -133,13 +146,13 @@ const isSorted = (idea: IdeaRow) => MODES.some(({ mode }) => bookOf(idea, mode))
 
 function BookRow({ idea, book, now, tagged = false }: Readonly<{ idea: IdeaRow; book: IdeaBook; now: Date; tagged?: boolean }>) {
   const old = book.as_of && !isSameDay(book.as_of, now) ? dayAndTime(book.as_of, now) : "";
-  const meta = [plural(book.setup_count, "setup"), book.open_run_count > 0 ? `${book.open_run_count} open` : "", old ? `As of ${old}` : ""];
+  const meta = [plural(book.setup_count, "setup"), book.open_run_count > 0 ? `${book.open_run_count} open` : "", authorityLabel(book.authorization_mode), old ? `As of ${old}` : ""];
   return (
     <MoneyRow
       href={ideaHref(idea)}
       title={tagged ? <>{idea.name} <ModeTag mode={book.mode} /></> : idea.name}
       meta={meta.filter(Boolean).join(" · ")}
-      status={<StateLabel tone={stateTone(book.state)}>{stateWord(book.state)}</StateLabel>}
+      status={<ActivityStatus activity={book} />}
       today={book.pnl_today}
       total={book.pnl_total}
     />
@@ -152,7 +165,7 @@ function UnsortedRow({ idea }: Readonly<{ idea: IdeaRow }>) {
       href={ideaHref(idea)}
       title={idea.name}
       meta={idea.setup_count === 0 ? "No setups yet" : "P&L hidden: Real or Practice not reported"}
-      status={<StateLabel tone={stateTone(idea.state)}>{stateWord(idea.state)}</StateLabel>}
+      status={<ActivityStatus activity={idea} />}
     />
   );
 }
@@ -248,7 +261,7 @@ function IdeasList() {
   const now = useNow();
   const all = useIdeas("all");
   const approvals = useStrategiesV2();
-  const waiting = (approvals.data?.strategies ?? []).filter((row) => row.pending_approval).length;
+  const waiting = (approvals.data?.strategies ?? []).filter(canApprove).length;
 
   const items = all.data?.items ?? [];
   const active = items.filter((idea) => idea.status !== "archived");

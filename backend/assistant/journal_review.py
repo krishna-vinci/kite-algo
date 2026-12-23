@@ -544,6 +544,12 @@ def describe(m):
 
 
 def build(db, owner, q, now):
+    # Imported here because the analyst reuses this module's helpers.
+    from backend.assistant import strategy_analyst
+
+    q, words = strategy_analyst.interpret(q, now)
+    if analysis := strategy_analyst.answer(db, owner, q, words, now):
+        return analysis
     start, end, strict = window(q, now)
     rows, warnings, refs = [], [], []
     current = previous = selected = proof = None

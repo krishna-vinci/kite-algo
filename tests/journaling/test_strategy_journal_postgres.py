@@ -666,8 +666,9 @@ def test_idea_rollup_preserves_trade_identity_and_pnl(disposable_db):
     real, practice = listing["books"]
     assert real == detail["idea"]["books"][0]
     assert real["mode"] == "live" and real["pnl_total"] == detail["idea"]["pnl_total"]
-    assert practice == {
+    assert {key: value for key, value in practice.items() if key != "authorization_mode"} == {
         "mode": "paper", "state": "open", "setup_count": 1, "open_run_count": 1,
+        "approvals_waiting": 0, "needs_attention": 0,
         "pnl_today": -42, "pnl_total": -42, "pnl_at_start": 0, "as_of": NOW,
     }
     setup = next(row for row in mixed["setups"] if row["mode"] == "paper")

@@ -1,6 +1,6 @@
 """Read-only owner API for a strategy's option runs (B2.6a).
 
-Two GET routes and no mutation:
+Three GET routes and no mutation:
 
 * ``GET /api/strategies/{strategy_id}/option-runs`` - the strategy's own option
   runs for its derived ``(account, environment)`` scope, with an explicit
@@ -8,6 +8,8 @@ Two GET routes and no mutation:
 * ``GET /api/strategies/{strategy_id}/option-runs/{option_run_id}`` - the same
   run object plus its binding edges, frozen policies, named refusals, and the
   greeks / P&L this phase can honestly answer.
+* ``GET .../option-runs/{option_run_id}/insight`` - the run's recent P&L change
+  from recorded marks, and its current greeks. Read on demand.
 
 What this router deliberately does NOT do:
 
@@ -28,7 +30,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Literal, Mapping, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import select
@@ -40,6 +42,7 @@ from backend.api.schemas.strategy_option_runs import (
     OptionRunEdgeResponse,
     OptionRunFrozenResponse,
     OptionRunGreeksResponse,
+    OptionRunInsightResponse,
     OptionRunLegResponse,
     OptionRunListResponse,
     OptionRunPnlResponse,
@@ -48,6 +51,7 @@ from backend.api.schemas.strategy_option_runs import (
     OptionRunTrailingResponse,
 )
 from backend.api.services.hosted_strategy_authz import authorize_account_scope
+from backend.api.services.option_run_change import recent_change
 from backend.options.api.market_router import get_options_session_manager
 from backend.options.execution.plan_binding import _leg_identity, _run_leg_identity
 from backend.options.execution.repair import REPAIRABLE_RUN_STATUSES
@@ -960,6 +964,44 @@ def _trailing(run: Any, owner: Dict[str, Any]) -> Optional[OptionRunTrailingResp
     )
 
 
+def _scoped_run(
+    request: Request,
+    session_factory: Any,
+    *,
+    strategy_id: str,
+    account_id: str,
+    environment: str,
+    option_run_id: str,
+) -> tuple:
+    """One run's row and binding edges in the strategy's own scope, or a 404."""
+    rows, _coverage = _snapshot_service(request, session_factory).option_runs_for_scope(
+        account_id=account_id,
+        strategy_id=str(strategy_id),
+        environment=environment,
+        owner_report=True,
+    )
+    edges = _owned_run_binding(
+        session_factory,
+        strategy_id=str(strategy_id),
+        account_id=account_id,
+        environment=environment,
+        option_run_id=option_run_id,
+    )
+    row = next(
+        (
+            item
+            for item in rows
+            if str(item.get("option_run_id") or "") == str(option_run_id)
+        ),
+        None,
+    )
+    if row is None:
+        if not edges:
+            raise HTTPException(status_code=404, detail="Option run not found")
+        row = _degraded_row(option_run_id, edges)
+    return row, edges
+
+
 @router.get("/{strategy_id}/option-runs", response_model=OptionRunListResponse)
 async def list_option_runs(
     strategy_id: str,
@@ -1016,32 +1058,14 @@ async def get_option_run(
     is reported as ``coverage: "unknown"`` rather than 404.
     """
     account_id, env = _option_run_scope(repo, owner, strategy_id, environment)
-    service = _snapshot_service(request, session_factory)
-    rows, _coverage = service.option_runs_for_scope(
-        account_id=account_id,
-        strategy_id=str(strategy_id),
-        environment=env,
-        owner_report=True,
-    )
-    edges = _owned_run_binding(
+    row, edges = _scoped_run(
+        request,
         session_factory,
-        strategy_id=str(strategy_id),
+        strategy_id=strategy_id,
         account_id=account_id,
         environment=env,
         option_run_id=option_run_id,
     )
-    row = next(
-        (
-            item
-            for item in rows
-            if str(item.get("option_run_id") or "") == str(option_run_id)
-        ),
-        None,
-    )
-    if row is None:
-        if not edges:
-            raise HTTPException(status_code=404, detail="Option run not found")
-        row = _degraded_row(option_run_id, edges)
 
     reads = _RunReads(
         session_factory,
@@ -1065,4 +1089,56 @@ async def get_option_run(
         greeks=_greeks(row, run_out.legs, request, durable_run),
         pnl=_pnl(durable_run, session_factory),
         trailing=_trailing(durable_run, reads.owner_row(str(option_run_id))),
+    )
+
+
+@router.get(
+    "/{strategy_id}/option-runs/{option_run_id}/insight",
+    response_model=OptionRunInsightResponse,
+)
+async def get_option_run_insight(
+    strategy_id: str,
+    option_run_id: str,
+    request: Request,
+    environment: Literal["live", "paper"] = Query(),
+    owner: str = Depends(require_strategy_owner),
+    repo: SqlAlchemyStrategyRepository = Depends(_repository),
+    session_factory: Any = Depends(_option_runs_db),
+):
+    """What changed this run's P&L recently, and how exposed it is now.
+
+    The environment is required, and the run needs a binding edge in it. A run
+    whose own metadata names another scope is reported as unreadable.
+    """
+    account_id, env = _option_run_scope(repo, owner, strategy_id, environment)
+    row, edges = _scoped_run(
+        request,
+        session_factory,
+        strategy_id=strategy_id,
+        account_id=account_id,
+        environment=env,
+        option_run_id=option_run_id,
+    )
+    if not edges:
+        raise HTTPException(status_code=404, detail="Option run not found")
+    reads = _RunReads(session_factory, _run_store(request, session_factory))
+    run = reads.durable_run(str(option_run_id))
+    metadata = getattr(run, "metadata", None) or {}
+    if (
+        metadata.get("account_id", account_id) != account_id
+        or metadata.get("execution_environment", env) != env
+    ):
+        run = None
+    if run is None:
+        greeks = OptionRunGreeksResponse(available=False, reason=OPTION_RUN_UNREADABLE)
+    else:
+        legs = _option_run_out(row, reads, account_id, env).legs
+        greeks = _greeks(row, legs, request, run)
+    now = datetime.now(timezone.utc)
+    return OptionRunInsightResponse(
+        option_run_id=str(option_run_id),
+        environment=env,
+        read_at=now,
+        greeks=greeks,
+        change=recent_change(session_factory, run, greeks, now=now),
     )

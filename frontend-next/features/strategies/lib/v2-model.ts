@@ -39,6 +39,11 @@ export function needsYou(row: Pick<StrategyRowV2, "tab" | "needs_action">): bool
   return row.tab !== "archived" && row.tab !== "done" && row.needs_action != null && row.needs_action.code !== "APPROVAL_WAITING";
 }
 
+/** A trade waits and the server would still accept a yes. */
+export function canApprove(row: Pick<StrategyRowV2, "pending_approval" | "blocked_approvals">): boolean {
+  return row.pending_approval != null && !row.blocked_approvals?.[row.pending_approval.request_id];
+}
+
 export function tabCounts(rows: StrategyRowV2[]): Record<StrategyTab, number> {
   const counts: Record<StrategyTab, number> = { active: 0, scheduled: 0, paused: 0, done: 0, archived: 0 };
   for (const row of rows) counts[row.tab] += 1;
@@ -89,7 +94,7 @@ export function stripFigures(rows: StrategyRowV2[], mode: ModeFilter): Strip {
     pnlTotal,
     unknown,
     holding: inScope.filter((row) => row.holdings.length > 0).length,
-    approvals: rows.filter((row) => row.tab !== "archived" && row.pending_approval != null).length,
+    approvals: rows.filter((row) => row.tab !== "archived" && canApprove(row)).length,
     needsAction: rows.filter(needsYou).length,
   };
 }
@@ -124,9 +129,10 @@ export function rowDetail(row: StrategyRowV2): string {
     : "";
   const holds = row.holdings.length > 0 ? `Holds: ${sentence(row.holds_text)}` : "";
   const next = row.tab === "scheduled" || row.tab === "paused" ? sentence(row.next_run_text) : "";
+  const blocked = row.pending_approval ? sentence(row.blocked_approvals?.[row.pending_approval.request_id]) : "";
   const incident = row.incident ? sentence(row.incident.text) : "";
   const raw = row.raw_error ? `Details: ${sentence(row.raw_error)}` : "";
-  return [needs, approval, holds, next, sentence(row.last_event_text) || sentence(row.state_text), incident, raw]
+  return [needs, approval, needs.includes(blocked) ? "" : blocked, holds, next, sentence(row.last_event_text) || sentence(row.state_text), incident, raw]
     .filter(Boolean)
     .join("\n");
 }
@@ -195,15 +201,18 @@ export function rowActions(row: StrategyRowV2): RowActions {
   };
   if (row.tab === "archived") return { ...none, unarchive: true };
   if (row.tab === "done") return { ...none, journal: true };
-  if (row.pending_approval) return { ...none, approve: true, reject: true };
   const holds = row.holdings.length > 0;
-  return {
+  const actions: RowActions = {
     ...none,
     exit: holds && row.state !== "exiting",
     exiting: row.state === "exiting",
     pause: row.schedule_enabled == null ? null : row.schedule_enabled ? "pause" : "resume",
     edit: row.type === "options_trade" && row.option_run_id && holds ? "exits" : row.type === "code" ? "settings" : null,
   };
+  if (!row.pending_approval) return actions;
+  const approve = canApprove(row);
+  // A waiting trade never takes away the way out of a position.
+  return { ...actions, approve, reject: true, ...(approve && !holds ? { pause: null, edit: null } : {}) };
 }
 
 /** Rows the dock lists: strategies holding, entering, exiting or running now. Real money first. */

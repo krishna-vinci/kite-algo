@@ -91,6 +91,10 @@ vi.mock("@/features/live/hooks", async (original) => ({
   useLiveQuotes: vi.fn(() => new Map()),
 }));
 
+vi.mock("@/features/strategies/hooks/use-decision-journal", () => ({
+  useDecisionJournal: () => ({ isLoading: true, data: undefined, refetch: vi.fn() }),
+}));
+
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 
 import {

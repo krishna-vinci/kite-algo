@@ -6,7 +6,9 @@
  */
 
 import { refusalSentence } from "@/features/strategies/lib/request-text";
+import { needsYou } from "@/features/strategies/lib/v2-model";
 import { dayAndTime, units } from "@/lib/format";
+import type { StrategyRowV2 } from "@/lib/owner/strategies-v2";
 import type { StrategyOverview, StrategyRun } from "@/lib/owner/types";
 
 export type OverviewKind = "attention" | "waiting" | "running" | "scheduled" | "idle" | "off";
@@ -73,6 +75,17 @@ export function scheduleIsOn(strategy: StrategyOverview): boolean {
   return Boolean(strategy.enabled && schedule?.enabled && !schedule.paused && schedule.next_run_at);
 }
 
+/** What the live row says needs the owner. It knows about exits and dead approvals, so it goes before `strategyStatus`. */
+export function needsStatus(row: StrategyRowV2 | undefined): OverviewStatus | null {
+  if (!row?.needs_action || !needsYou(row)) return null;
+  return {
+    kind: "attention",
+    label: "Needs you",
+    sentence: row.needs_action.text,
+    href: `/strategies/${row.strategy_id}?tab=activity`,
+  };
+}
+
 export function strategyStatus(strategy: StrategyOverview, now: Date): OverviewStatus {
   const page = `/strategies/${strategy.strategy_id}`;
   const run = strategy.last_run;
@@ -95,6 +108,12 @@ export function strategyStatus(strategy: StrategyOverview, now: Date): OverviewS
   if (strategy.option_runs_needing_owner > 0) {
     return attention("An options trade is only partly done and needs you.", `${page}?tab=options`);
   }
+  if (strategy.awaiting_approval > 0 && runCrashed(run)) {
+    return attention(
+      "A trade is waiting, but the last run did not finish cleanly, so it cannot be approved now. Check that run first.",
+      runPage,
+    );
+  }
   if (strategy.awaiting_approval > 0) {
     return {
       kind: "waiting",
@@ -109,7 +128,7 @@ export function strategyStatus(strategy: StrategyOverview, now: Date): OverviewS
   if (!strategy.enabled) {
     return strategy.holding.length > 0
       ? attention(`Switched off, but it still holds ${holdingText(strategy)}.`)
-      : { kind: "off", label: "Off", sentence: "Switched off.", href: page };
+      : { kind: "off", label: "Off", sentence: "Switched off. Switch it on to run again.", href: page };
   }
   if (run && ACTIVE_RUN.has(run.status)) {
     return {
@@ -148,7 +167,7 @@ export function strategyStatus(strategy: StrategyOverview, now: Date): OverviewS
     };
   }
   if (strategy.schedule?.paused || (strategy.schedule && !strategy.schedule.enabled)) {
-    return { kind: "idle", label: "Paused", sentence: "Its schedule is paused.", href: `${page}?tab=schedule` };
+    return { kind: "idle", label: "Paused", sentence: "Its schedule is paused. Resume it to run again.", href: `${page}?tab=schedule` };
   }
   if (strategy.schedule) {
     return { kind: "idle", label: "Finished", sentence: "Its schedule has no more dates.", href: `${page}?tab=schedule` };

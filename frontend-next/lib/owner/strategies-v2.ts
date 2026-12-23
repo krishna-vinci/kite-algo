@@ -22,6 +22,7 @@ export type StrategyState =
 
 export type NeedsActionCode =
   | "APPROVAL_WAITING"
+  | "APPROVAL_STALE"
   | "EXIT_STUCK"
   | "ORDER_OUTCOME_UNKNOWN"
   | "POSITION_UNACCOUNTED"
@@ -132,6 +133,10 @@ export type StrategyRowV2 = {
   /** The untranslated error, kept for the "details" fold. */
   raw_error: string | null;
   pending_approval: PendingApproval | null;
+  /** Waiting requests the server would refuse to approve now, by request id, with the reason. */
+  blocked_approvals?: Record<string, string>;
+  /** approval_based or autonomous: the selected mode, never proof of an active permission. */
+  authorization_mode?: string | null;
   /** Null when the strategy has no schedule. */
   schedule_enabled: boolean | null;
   archived_at: string | null;

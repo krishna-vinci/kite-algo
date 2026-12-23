@@ -8,6 +8,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { useInstrumentLimit, useLiveQuotes } from "@/features/live/hooks";
 import { pageBudget } from "@/features/live/keys";
 import { productName } from "@/features/portfolio/order-text";
+import { DecisionJournal } from "@/features/strategies/components/decision-journal";
 import { KeepOvernight, UnknownKeeps } from "@/features/strategies/components/keep-overnight";
 import { useAdmissionPolicy } from "@/features/strategies/hooks/use-hosted-strategies-queries";
 import { runMessage } from "@/features/strategies/lib/overview";
@@ -67,6 +68,12 @@ export function StrategyOverviewTab({ strategy }: Readonly<{ strategy: StrategyO
     return prices.get(paper ? `${row.exchange}:${row.symbol}` : row.symbol);
   }
   const run = strategy.last_run;
+  const request = strategy.last_request;
+  // New activity on this page reloads the decisions beside it.
+  const activity = [
+    run?.job_id, run?.status, request?.at, request?.status, strategy.fills, updating,
+    ...strategy.holding.map((row) => `${row.exchange}:${row.symbol}:${row.product}:${row.quantity}`),
+  ].join("|");
   const value = strategy.holding.reduce<number | null>((sum, row) => {
     const last = lastPrice(row);
     return sum == null || !last ? null : sum + Math.abs(row.quantity) * last;
@@ -113,6 +120,7 @@ export function StrategyOverviewTab({ strategy }: Readonly<{ strategy: StrategyO
       </Figures>
 
       {strategy.mode === "live" ? <UnknownKeeps strategyId={strategy.strategy_id} /> : null}
+      <DecisionJournal strategyId={strategy.strategy_id} mode={strategy.mode} revision={activity} />
       {details?.reason ? <PortfolioReason reason={details.reason} /> : null}
 
       {!updating && strategy.holding.length > 0 ? (

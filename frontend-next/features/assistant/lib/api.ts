@@ -153,7 +153,16 @@ export type JournalEvidence = {
   comparison: { label: string; settled: number; wins: number; net: number | null; excluded: number } | null;
 };
 
+/** One analysed setup or option shape. Null means unknown, never zero. */
+export type StrategyResult = {
+  label: string; settled: number; wins: number; losses: number; flat: number; win_rate: number | null;
+  net: number | null; gross: number | null; charges: number | null; average: number | null;
+  avg_win: number | null; avg_loss: number | null; max_drawdown: number | null; worst: number | null;
+  excluded: Record<string, number>; uncosted: number;
+};
+
 export type JournalAnswer = {
+  analysis?: StrategyResult[] | null;
   evidence?: JournalEvidence | null;
   summary: string; card: Card; trades: { id: string; label: string; date: string; url: string; chart_url?: string | null }[];
   metrics?: Record<string, unknown> | null; previous?: Record<string, unknown> | null; watch_request?: string | null;

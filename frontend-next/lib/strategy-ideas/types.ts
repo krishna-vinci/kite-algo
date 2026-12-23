@@ -4,17 +4,26 @@
  */
 
 import type { PerformanceMetrics, EquityPoint } from "@/lib/journal/v3";
+import type { NeedsAction } from "@/lib/owner/strategies-v2";
 
 export type IdeaKind = "options" | "code";
 export type IdeaStatus = "active" | "archived";
-export type IdeaState = "open" | "waiting" | "paused" | "idle" | "archived";
+/** `waiting` means a trade waits for approval. `running` means a run is going and nothing waits. */
+export type IdeaState = "open" | "waiting" | "running" | "paused" | "idle" | "archived";
 export type SetupMode = "paper" | "live";
+
+/** Facts that `state` alone would hide, such as an approval behind an open trade. Absent on an older server. */
+export type IdeaActivity = {
+  state: IdeaState;
+  approvals_waiting?: number;
+  needs_attention?: number;
+};
 
 /**
  * One strategy's result in one book. Money is before charges: `pnl_today` is today's change, `pnl_total` is lifetime including open trades.
  * The only source for a strategy's Real or Practice P&L.
  */
-export type IdeaBook = {
+export type IdeaBook = IdeaActivity & {
   mode: SetupMode;
   setup_count: number;
   open_run_count: number;
@@ -22,10 +31,11 @@ export type IdeaBook = {
   pnl_total: number | null;
   pnl_at_start?: number | null;
   as_of: string | null;
-  state: IdeaState;
+  /** The mode all its setups share. Null when they differ or it is not known. Never proof of an active permission. */
+  authorization_mode?: string | null;
 };
 
-export type IdeaRow = {
+export type IdeaRow = IdeaActivity & {
   id: string;
   name: string;
   kind: IdeaKind;
@@ -41,7 +51,6 @@ export type IdeaRow = {
   /** Real and Practice together. Do not show it; use `books`. */
   pnl_total: number | null;
   win_rate: number | null;
-  state: IdeaState;
   /** Absent on an older server. Absent or empty means unclassified or no setup: show no money. */
   books?: IdeaBook[];
 };
@@ -71,6 +80,12 @@ export type SetupRow = {
   pnl_total?: number | null;
   as_of?: string | null;
   state: IdeaState | string;
+  needs_approval?: boolean;
+  /** The one cause to look at first. Null when there is none. */
+  attention?: NeedsAction | null;
+  /** Why it is paused and how to continue. */
+  state_reason?: string | null;
+  authorization_mode?: string | null;
   open_run: { id: string; option_run_id: string | null; opened_at: string | null; net: number | null } | null;
   next_run_at: string | null;
 };

@@ -2380,3 +2380,11 @@ Rejected the experimental 16-tick publisher after a maximum reconnect burst drop
 See `_local/fast2312/receipt.md` for the tests, timing boundaries and residual uncertainty. The exit scheduler, watchdog, trading authority and writer are unchanged. No production rollout or live test.
 
 All 276 simulated exits per version produced exactly one tested buyback. The expanded 102-sample scenarios measured single-exit p50 130.8 → 138.2 ms, p95 161.2 → 172.9 ms and p99 284.9 → 283.1 ms from scheduler input to fake venue. Three concurrent exits measured p99 703.0 → 636.2 ms. These mixed timings establish no writer speedup. Both disposable services were stopped.
+
+### 5.85 Monthly portfolio correction and strategy review · 23 December 2026 IST
+
+Compared the daily portfolio check with quant-ml-india at 5f1ed7f. Its monthly momentum weights drift between selections. The hosted implementation resized when the mark crossed initial cash. Replaying the same 23 December marks reproduced a sale and purchase in the original version and no proposal in the corrected one. Daily risk and pullback checks, the 10% momentum limit, the stricter breadth rule and the whole-share cash budget for buys remain. This is an event comparison, not return parity.
+
+The earlier unfilled Practice request was rejected and its timed-out job reconciled. Version 2 of the existing NIFTY 500 Momentum & Mean Reversion setup is pinned for 15:01 IST with a verified paper-only grant. The 15 holdings and 94 shares remained intact. Only the exact reviewed Practice sources can transfer the last settled checkpoint. The next scheduled occurrence must confirm the handoff and a later genuine change must confirm automatic execution. No live permissions changed.
+
+The six read-only improvements cover recent decisions, targets versus actual holdings, approval and recovery status, single-run option exposure, local Journal analysis and setup comparisons. They add no service or database migration. See the local release receipt in `_local/fast2312/invest/receipt.md` for verification and limitations.

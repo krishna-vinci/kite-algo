@@ -18,7 +18,7 @@ Pinned properties:
 from __future__ import annotations
 
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from types import SimpleNamespace
 
@@ -945,6 +945,131 @@ async def test_greeks_are_the_signed_sum_of_the_open_legs_contracts(
         "theta": -150.0 * -2.0 + 150.0 * -1.4,
         "vega": -150.0 * 8.0 + 150.0 * 6.0,
     }
+
+
+INSIGHT_NOW = datetime(2026, 11, 20, 9, 0, tzinfo=timezone.utc)
+
+
+def _seed_marks(session_factory, marks):
+    """Recorded marks as ``(minutes before now, mtm, index)``."""
+    with session_factory() as session:
+        session.execute(text(
+            "CREATE TABLE IF NOT EXISTS public.journal_v3_protection_observations ("
+            "option_run_id TEXT, observed_at TEXT, mtm NUMERIC, index_ltp NUMERIC)"
+        ))
+        for minutes, mtm, index in marks:
+            session.execute(text(
+                "INSERT INTO public.journal_v3_protection_observations VALUES ('opt_run_1', :at, :mtm, :index)"
+            ), {"at": INSIGHT_NOW - timedelta(minutes=minutes), "mtm": mtm, "index": index})
+        session.commit()
+
+
+def _insight_run(recorded_at="2026-11-20T04:00:00+00:00"):
+    run = _durable_run()
+    run.legs[0]["instrument_token"] = 1
+    for trade in run.trades:
+        trade["recorded_at"] = recorded_at
+    return run
+
+
+def _insight_client(session_factory, monkeypatch, run):
+    from backend.options.market import service
+
+    monkeypatch.setattr(option_runs_router, "datetime", SimpleNamespace(now=lambda _tz: INSIGHT_NOW))
+    monkeypatch.setattr(
+        service, "resolve_expiry_selector", partial(service.resolve_expiry_selector, today=INSIGHT_NOW.date())
+    )
+    at = INSIGHT_NOW.isoformat()
+    rows = [
+        {"strike": 22500, "ce": {"token": 1, "tsym": SHORT, "delta": -0.6, "gamma": 0.001,
+                                 "theta": -2.0, "vega": 8.0, "updated_at": at}},
+        {"strike": 21500, "pe": {"token": 2, "tsym": HEDGE, "delta": 0.35, "gamma": 0.0009,
+                                 "theta": -1.4, "vega": 6.0, "updated_at": at}},
+    ]
+    return _client(
+        session_factory, monkeypatch,
+        snapshot=_FakeSnapshot([_run_row()], {"coverage": "known", "reason": ""}),
+        run_store=_FakeRunStore({"opt_run_1": run}),
+        options_session_manager=_FakeOptionsSessionManager(
+            {"expiries": ["2026-11-26"], "per_expiry": {"2026-11-26": {"rows": rows}}}
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_insight_estimates_only_the_underlyings_share_of_the_last_hour(session_factory, monkeypatch):
+    # The two-hour-old mark is outside the window.
+    _seed_marks(session_factory, [(120, -9999, 24000), (50, 100, 25000), (20, 700, 25500), (0, 3100, 25020)])
+    async with _insight_client(session_factory, monkeypatch, _insight_run()) as client:
+        strategy_id = await _create(client)
+        _seed_edges(session_factory, strategy_id)
+        response = await client.get(f"{BASE}/{strategy_id}/option-runs/opt_run_1/insight?environment=paper")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert (body["option_run_id"], body["environment"]) == ("opt_run_1", "paper")
+    assert body["greeks"]["delta"] == pytest.approx(142.5)
+    change = body["change"]
+    assert change["available"] and not change["stale"]
+    assert (change["mtm_from"], change["mtm_to"], change["mtm_change"], change["index_change"]) == (100, 3100, 3000, 20)
+    # 142.5 * 20 - 0.5 * -0.015 * 20 ** 2
+    assert change["estimate"] == {"underlying": pytest.approx(2853), "remainder": pytest.approx(147)}
+
+
+@pytest.mark.parametrize(("marks", "recorded_at", "reason"), [
+    ([(50, 100, 25000), (0, 3100, 25020)], "2026-11-20T08:30:00+00:00", "fills_in_window"),
+    ([(50, 100, 25000), (0, 3100, 25020)], None, "fill_times_unknown"),
+    ([(50, 100, 25000), (5, 3100, 25020)], "2026-11-20T04:00:00+00:00", "mark_stale"),
+    ([(50, 100, None), (0, 3100, 25020)], "2026-11-20T04:00:00+00:00", "index_missing"),
+    ([(50, 100, 25000), (0, 3100, 25200)], "2026-11-20T04:00:00+00:00", "move_too_large"),
+])
+@pytest.mark.asyncio
+async def test_insight_keeps_the_change_but_withholds_an_unproven_cause(
+    session_factory, monkeypatch, marks, recorded_at, reason,
+):
+    _seed_marks(session_factory, marks)
+    async with _insight_client(session_factory, monkeypatch, _insight_run(recorded_at)) as client:
+        strategy_id = await _create(client)
+        _seed_edges(session_factory, strategy_id)
+        url = f"{BASE}/{strategy_id}/option-runs/opt_run_1/insight?environment=paper"
+        change = (await client.get(url)).json()["change"]
+    assert change["mtm_change"] == 3000
+    assert change["estimate"] is None and change["estimate_reason"] == reason
+
+
+@pytest.mark.parametrize(("marks", "reason"), [
+    (None, "marks_unreadable"), ([], "no_recorded_marks"), ([(2, 50, 25000), (0, 60, 25000)], "too_little_history"),
+])
+@pytest.mark.asyncio
+async def test_insight_names_missing_history(session_factory, monkeypatch, marks, reason):
+    if marks is not None:
+        _seed_marks(session_factory, marks)
+    async with _insight_client(session_factory, monkeypatch, _insight_run()) as client:
+        strategy_id = await _create(client)
+        _seed_edges(session_factory, strategy_id)
+        url = f"{BASE}/{strategy_id}/option-runs/opt_run_1/insight?environment=paper"
+        change = (await client.get(url)).json()["change"]
+    assert not change["available"] and change["reason"] == reason
+    assert change["mtm_change"] is None
+
+
+@pytest.mark.asyncio
+async def test_insight_is_scoped_to_the_owner_and_one_environment(session_factory, monkeypatch):
+    _seed_marks(session_factory, [(50, 100, 25000), (0, 3100, 25020)])
+    run = _insight_run()
+    async with _insight_client(session_factory, monkeypatch, run) as client:
+        strategy_id = await _create(client)
+        _seed_edges(session_factory, strategy_id)
+        url = f"{BASE}/{strategy_id}/option-runs/opt_run_1/insight"
+        assert (await client.get(url)).status_code == 422
+        assert (await client.get(f"{url}?environment=dry_run")).status_code == 422
+        # Bound in paper only, even though the discovery names the run.
+        assert (await client.get(f"{url}?environment=live")).status_code == 404
+        run.metadata["execution_environment"] = "live"
+        body = (await client.get(f"{url}?environment=paper")).json()
+        assert body["greeks"]["reason"] == body["change"]["reason"] == "option_run_unreadable"
+    for username, status in (("someone-else", 404), (None, 401)):
+        async with _client(session_factory, monkeypatch, username=username) as client:
+            assert (await client.get(f"{url}?environment=paper")).status_code == status
 
 
 @pytest.mark.asyncio

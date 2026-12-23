@@ -275,6 +275,14 @@ async def test_session_race_fences_crashes_and_replays_one_frozen_plan(worker, m
             assert retry["idempotent"] and retry["status"] == "awaiting_approval"
         with factory.begin() as db:
             assert db.scalar(text("SELECT count(*) FROM public.hosted_execution_requests")) == 1
+        from backend.platform.decision_journal import decision_journal
+
+        monkeypatch.setenv("HOSTED_STRATEGY_ACCOUNT_SCOPES", "kite:paper")
+        journal = decision_journal(factory, owner="owner", strategy_id="setup", environment="paper")
+        assert {item["outcome"] for item in journal["decisions"]} == {"hold", "proposed"}
+        proposal, = [item for item in journal["decisions"] if item["outcome"] == "proposed"]
+        assert proposal["changes"] == [{"instrument": "NSE:TEST", "target": 2, "previous": None}]
+        assert decision_journal(factory, owner="owner", strategy_id="setup", environment="live")["decisions"] == []
         # Even a modified SDK cannot attach an order proposal to a historical
         # reconstruction or to feedback from an execution.
         for seq, (key, data) in enumerate((
@@ -341,3 +349,48 @@ def test_practice_prices_skip_unfinished_bars_and_other_books(worker):
             "token": 100, "day": db.scalar(text("SELECT current_date-3")), "close": 103,
         }}
         assert result["reason"] is None
+
+
+def test_portfolio_handoff_requires_reviewed_sources_fresh_paper_grant_and_settlement(worker):
+    import hashlib
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from backend.strategies import portfolio_versions
+    from backend.strategies.session_decisions import SessionDecisions
+
+    source = Path("examples/hosted_platform/nifty500_dual_engine.py").read_bytes()
+    assert hashlib.sha256(source).hexdigest() == portfolio_versions.MONTHLY
+    _, factory, _, _ = worker
+    job = SimpleNamespace(strategy_id="setup", owner_id="owner", account_scope="kite:paper",
+                          execution_mode="paper", id="next", run_id="next", version_id="monthly",
+                          occurrence_key="tomorrow", lease_epoch=1, attempt=1)
+    prior = SimpleNamespace(status="delivered", version_id="original", job_id="job",
+                            occurrence_key="yesterday", run_id="run")
+    decisions = SessionDecisions(factory, job, "", "")
+    with factory() as db:
+        db.execute(text("""
+            INSERT INTO hosted_strategy_versions (id,strategy_id,version,source,source_sha256,created_by)
+            VALUES ('original','setup',3,'old',:old,'owner'),('monthly','setup',4,'new',:new,'owner');
+            UPDATE strategy_jobs SET version_id='original',status='stopped',reconciled_at=now() WHERE id='job';
+        """), {"old": portfolio_versions.ORIGINAL, "new": portfolio_versions.MONTHLY})
+        assert not decisions._paper_successor(db, prior)
+        db.execute(text("""
+            INSERT INTO hosted_execution_grants (grant_id,owner_id,strategy_id,canonical_strategy_id,
+              version_id,version_number,source_sha256,account_id,execution_environment,policy_hash,
+              issued_by,request_key,content_sha256)
+            VALUES ('g','owner','setup','setup','monthly',4,:new,'kite:paper','paper',repeat('a',64),
+                    'owner','paper-upgrade',repeat('b',64))
+        """), {"new": portfolio_versions.MONTHLY})
+        # The earlier SDK delivery test can leave a pending request in this module fixture.
+        if db.scalar(text("SELECT count(*) FROM hosted_execution_requests WHERE status='awaiting_approval'")):
+            assert not decisions._paper_successor(db, prior)
+            db.execute(text("UPDATE hosted_execution_requests SET status='rejected' WHERE status='awaiting_approval'"))
+        assert decisions._paper_successor(db, prior)
+        for field, value in (("status", "pending"), ("version_id", "v1"), ("occurrence_key", "tomorrow")):
+            assert not decisions._paper_successor(db, SimpleNamespace(**{**vars(prior), field: value}))
+        job.execution_mode = "live"
+        assert not decisions._paper_successor(db, prior)
+        job.execution_mode = "paper"
+        db.execute(text("UPDATE strategy_jobs SET reconciled_at=NULL WHERE id='job'"))
+        assert not decisions._paper_successor(db, prior)

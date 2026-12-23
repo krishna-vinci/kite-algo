@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import { IdeaPage } from "@/features/ideas/components/idea-page";
 import type { CompareRow, IdeaBook, IdeaDetail, IdeaRow, SetupRow } from "@/lib/strategy-ideas/types";
 
-const state = vi.hoisted(() => ({ query: {} as Record<string, unknown> }));
+const state = vi.hoisted(() => ({ query: {} as Record<string, unknown>, live: {} as Record<string, unknown> }));
 
 vi.mock("next/navigation", () => ({ useSearchParams: () => new URLSearchParams() }));
 vi.mock("next/link", async () => {
@@ -17,7 +17,7 @@ vi.mock("@/features/ideas/hooks/use-ideas", () => ({
   useIdeas: () => ({}),
   usePatchIdea: () => ({ mutateAsync: vi.fn(), isPending: false }),
 }));
-vi.mock("@/features/strategies/hooks/use-strategies-v2", () => ({ useStrategiesV2: () => ({}) }));
+vi.mock("@/features/strategies/hooks/use-strategies-v2", () => ({ useStrategiesV2: () => state.live }));
 vi.mock("@/lib/owner/queries", () => ({ useNow: () => new Date("2026-01-15T06:00:00Z") }));
 
 const book = (over: Partial<IdeaBook> = {}): IdeaBook => ({
@@ -122,6 +122,45 @@ describe("strategy page", () => {
     expect(html).toContain('href="/strategies/hs_1?idea=idea_1"');
     expect(html).toContain("Needs approval");
     expect(html).toContain('href="/strategies/approvals"');
+  });
+
+  it("does not call a busy run an approval", () => {
+    const html = show({ books: [book({ state: "running" })], setups: [setup({ state: "running", needs_approval: false })] });
+    expect(html).toContain("Running");
+    expect(html).not.toContain("Needs approval");
+    expect(html).not.toContain("Review approvals");
+  });
+
+  it("shows the problem, the open trade and the approval together, with the cause and the mode", () => {
+    const html = show({
+      books: [book()],
+      setups: [setup({
+        state: "open", needs_approval: true, authorization_mode: "autonomous",
+        open_run: { id: "t", option_run_id: null, opened_at: null, net: 1 },
+        attention: { code: "FAILED_WITH_OPEN_POSITION", text: "The run failed while the strategy still holds positions." },
+      })],
+    });
+    for (const text of ["Run failed", "Open", "Needs approval", "still holds positions", "Autonomous mode", "Needs you"]) expect(html).toContain(text);
+  });
+
+  it("explains a paused setup and never offers approvals for a stale request", () => {
+    const paused = show({ books: [book()], setups: [setup({ state: "paused", state_reason: "The schedule is paused. Resume it to run again." })] });
+    expect(paused).toContain("Resume it to run again.");
+    const stale = show({ books: [book()], setups: [setup({ needs_approval: false, attention: { code: "APPROVAL_STALE", text: "Reject it." } })] });
+    expect(stale).toContain("Approval stale");
+    expect(stale).not.toContain("Review approvals");
+  });
+
+  it("adds a stuck exit from the live row only for the same book", () => {
+    const row = { strategy_id: "hs_1", tab: "active", needs_action: { code: "EXIT_STUCK", text: "The exit has not finished." } };
+    try {
+      state.live = { data: { strategies: [{ ...row, mode: "paper" }] } };
+      expect(show({ books: [book()], setups: [setup()] })).not.toContain("Exit stuck");
+      state.live = { data: { strategies: [{ ...row, mode: "live" }] } };
+      expect(show({ books: [book()], setups: [setup()] })).toContain("Exit stuck");
+    } finally {
+      state.live = {};
+    }
   });
 
   it("keeps the main action and the menu", () => {

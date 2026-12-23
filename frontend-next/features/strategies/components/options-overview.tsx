@@ -5,6 +5,7 @@ import { useEffect, useMemo, useState, type ReactNode } from "react";
 
 import { Button } from "@/components/ui/button";
 import { ExitRulesCard } from "@/features/strategies/components/exit-rules-card";
+import { OptionRunInsight } from "@/features/strategies/components/option-run-insight";
 import { PayoffChart } from "@/features/strategies/components/payoff-chart";
 import { Pnl } from "@/features/strategies/components/strategy-parts";
 import { TimelineFeed } from "@/features/strategies/components/timeline-feed";
@@ -190,6 +191,7 @@ export function OptionsOverview({ row, onEdit }: Readonly<{ row: StrategyRowV2; 
           </section>
         )}
       </div>
+      <OptionRunInsight row={row} />
 
       <section aria-label="Latest" className="px-4 py-3.5">
         <header className="mb-1 flex min-h-8 items-center">

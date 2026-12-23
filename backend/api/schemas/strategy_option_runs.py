@@ -11,6 +11,7 @@ rather than as a zero, an empty list or a fabricated number.
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Dict, List, Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -190,6 +191,48 @@ class OptionRunPnlResponse(BaseModel):
     premium: Optional[float] = None
     mtm: Optional[float] = None
     premium_change_pct: Optional[float] = None
+
+
+class OptionRunChangeEstimateResponse(BaseModel):
+    """An approximate split of the P&L change, in INR."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    #: What the underlying's move explains at the current delta and gamma.
+    underlying: float
+    #: Everything else together: time decay, volatility, spreads, estimate error.
+    remainder: float
+
+
+class OptionRunChangeResponse(BaseModel):
+    """The run's P&L between two recorded marks, or the named reason it is unknown."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    available: bool = False
+    reason: str = ""
+    from_at: Optional[datetime] = None
+    to_at: Optional[datetime] = None
+    #: The last mark is too old to describe the position now.
+    stale: bool = False
+    mtm_from: Optional[float] = None
+    mtm_to: Optional[float] = None
+    mtm_change: Optional[float] = None
+    index_change: Optional[float] = None
+    estimate: Optional[OptionRunChangeEstimateResponse] = None
+    estimate_reason: str = ""
+
+
+class OptionRunInsightResponse(BaseModel):
+    """What changed one run's P&L recently, and its exposure when read."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    option_run_id: str
+    environment: Literal["live", "paper"]
+    read_at: datetime
+    greeks: OptionRunGreeksResponse
+    change: OptionRunChangeResponse
 
 
 class OptionRunTrailingResponse(BaseModel):

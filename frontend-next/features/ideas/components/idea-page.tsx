@@ -10,12 +10,14 @@ import { Stat, StatGrid } from "@/components/shared/stat-grid";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
-import { ModeHeading, MODES, Money, MoneyHeader, MoneyRow, PlainRow, StaleNotice } from "@/features/ideas/components/ideas-list-page";
+import { ActivityStatus, ModeHeading, MODES, Money, MoneyHeader, MoneyRow, PlainRow, StaleNotice } from "@/features/ideas/components/ideas-list-page";
 import { Sparkline } from "@/features/ideas/components/parts";
 import { useIdea, usePatchIdea } from "@/features/ideas/hooks/use-ideas";
-import { bestIndex, curveValues, entryText, exitsText, lotsText, nextText, stateTone, stateWord } from "@/features/ideas/lib/model";
+import { attentionWord, bestIndex, curveValues, entryText, exitsText, lotsText, nextText, stateTone, stateWord, withLiveAttention } from "@/features/ideas/lib/model";
 import { StateLabel } from "@/features/strategies/components/strategy-parts";
+import { useStrategiesV2 } from "@/features/strategies/hooks/use-strategies-v2";
 import { hostedErrorMessage } from "@/features/strategies/lib/format";
+import { authorityLabel } from "@/features/strategies/lib/modes";
 import { dayAndTime, signedRupees } from "@/lib/format";
 import { moneyOrDash, percentOf } from "@/lib/journal/format";
 import { useNow } from "@/lib/owner/queries";
@@ -24,11 +26,14 @@ import { cn } from "@/lib/utils";
 
 const setupHref = (setup: SetupRow, ideaId: string) => `/strategies/${encodeURIComponent(setup.id)}?idea=${encodeURIComponent(ideaId)}`;
 
+const needsApproval = (setup: SetupRow) => setup.needs_approval ?? setup.state === "waiting";
+
 function SetupStatus({ setup }: Readonly<{ setup: SetupRow }>) {
-  const waiting = setup.state === "waiting";
-  if (setup.open_run || waiting) {
+  const waiting = needsApproval(setup);
+  if (setup.open_run || waiting || setup.attention) {
     return (
       <span className="flex flex-col items-start">
+        {setup.attention ? <StateLabel tone="red">{attentionWord(setup.attention.code)}</StateLabel> : null}
         {setup.open_run ? <StateLabel tone="ok">Open</StateLabel> : null}
         {waiting ? <StateLabel tone="wait">Needs approval</StateLabel> : null}
       </span>
@@ -42,8 +47,15 @@ function SetupStatus({ setup }: Readonly<{ setup: SetupRow }>) {
   );
 }
 
-function setupMeta(setup: SetupRow): string {
-  return [setup.underlying, setup.entry ? entryText(setup.entry) : null, lotsText(setup.lots)].filter(Boolean).join(" · ");
+function setupMeta(setup: SetupRow): ReactNode {
+  const facts = [setup.underlying, setup.entry ? entryText(setup.entry) : null, lotsText(setup.lots), authorityLabel(setup.authorization_mode)];
+  const reason = setup.attention?.text ?? setup.state_reason;
+  return (
+    <>
+      {facts.filter(Boolean).join(" · ")}
+      {reason ? <span className={cn("block", setup.attention && "text-loss")}>{reason}</span> : null}
+    </>
+  );
 }
 
 type Line = { label: string; show: (setup: SetupRow, row: CompareRow | undefined) => ReactNode; rank?: (setup: SetupRow, row: CompareRow | undefined) => number | null };
@@ -194,6 +206,7 @@ function RenameForm({ ideaId, name, inputRef, onDone }: Readonly<{ ideaId: strin
 /** One strategy: Real money and Practice as separate sections, each with its P&L, its setups and a comparison on demand. */
 export function IdeaPage({ ideaId }: Readonly<{ ideaId: string }>) {
   const query = useIdea(ideaId);
+  const live = useStrategiesV2();
   const patch = usePatchIdea();
   const now = useNow();
   const [renaming, setRenaming] = useState(false);
@@ -216,9 +229,11 @@ export function IdeaPage({ ideaId }: Readonly<{ ideaId: string }>) {
       </Surface>
     );
   }
-  const { idea, setups, compare } = detail;
+  const { idea, compare } = detail;
+  const setups = detail.setups.map((setup) => withLiveAttention(setup, live.isError ? [] : (live.data?.strategies ?? [])));
   const archived = idea.status === "archived";
-  const waiting = idea.state === "waiting" || setups.some((setup) => setup.state === "waiting");
+  const waiting = idea.state === "waiting" || setups.some(needsApproval);
+  const activity = { ...idea, needs_attention: setups.filter((setup) => setup.attention).length };
   const sections = MODES.map(({ mode }) => ({
     mode,
     book: idea.books?.find((item) => item.mode === mode),
@@ -235,7 +250,7 @@ export function IdeaPage({ ideaId }: Readonly<{ ideaId: string }>) {
         </Link>
         <PageHeader
           title={idea.name}
-          badge={<StateLabel tone={stateTone(idea.state)}>{stateWord(idea.state)}</StateLabel>}
+          badge={<ActivityStatus activity={activity} />}
           description={idea.kind === "options" ? "Options strategy" : "Code strategy"}
           actions={
             <>

@@ -13,6 +13,7 @@ import { Button } from "@/components/ui/button";
 import { ApprovalReference, referenceLength } from "@/features/strategies/components/approval-reference";
 import { hostedKeys } from "@/features/strategies/hooks/keys";
 import { usePendingApprovals } from "@/features/strategies/hooks/use-hosted-strategies-queries";
+import { useBlockedApprovals } from "@/features/strategies/hooks/use-strategies-v2";
 import { hostedErrorMessage } from "@/features/strategies/lib/format";
 import { age, dayAndTime, rupees } from "@/lib/format";
 import { approveExecutionRequest, rejectExecutionRequest } from "@/lib/hosted-strategies/api";
@@ -51,6 +52,7 @@ function MarginLine({ margin, id, now }: { margin: OptionRequestMargin; id: stri
 export function ApprovalsInboxPage() {
   const now = useNow();
   const approvalsQuery = usePendingApprovals();
+  const blocked = useBlockedApprovals();
   const queryClient = useQueryClient();
   const [busy, setBusy] = useState<string | null>(null);
   const items = approvalsQuery.data?.items ?? [];
@@ -102,17 +104,20 @@ export function ApprovalsInboxPage() {
                       <span data-testid={`expires-${item.request_id}`}>{expiresText(item.expires_at, now)}</span>
                       <ApprovalReference id={item.request_id} length={refLength} />
                     </div>
+                    {blocked[item.request_id] ? <p className="mt-1 text-warn">{blocked[item.request_id]}</p> : null}
                     {item.margin ? <MarginLine margin={item.margin} id={item.request_id} now={now} /> : null}
                   </div>
                   <div className="flex flex-wrap gap-2">
-                    <Button
-                      aria-describedby={`request-${item.request_id}`}
-                      disabled={busy === item.request_id}
-                      onClick={() => void decide(item, "approve")}
-                      className={live ? "bg-live text-primary-foreground hover:bg-live/90" : undefined}
-                    >
-                      {live ? "Approve with real money" : "Approve practice"}
-                    </Button>
+                    {blocked[item.request_id] ? null : (
+                      <Button
+                        aria-describedby={`request-${item.request_id}`}
+                        disabled={busy === item.request_id}
+                        onClick={() => void decide(item, "approve")}
+                        className={live ? "bg-live text-primary-foreground hover:bg-live/90" : undefined}
+                      >
+                        {live ? "Approve with real money" : "Approve practice"}
+                      </Button>
+                    )}
                     <Button variant="outline" aria-describedby={`request-${item.request_id}`} disabled={busy === item.request_id} onClick={() => void decide(item, "reject")}>
                       Reject
                     </Button>

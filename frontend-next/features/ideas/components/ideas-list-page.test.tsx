@@ -119,6 +119,23 @@ describe("strategies list", () => {
     expect(show([mixed])).toContain("Check approvals");
   });
 
+  it("does not count a request that can no longer be approved", () => {
+    state.approvals = { data: { strategies: [{ pending_approval: { request_id: "r1" }, blocked_approvals: { r1: "The run stopped." } }] }, isError: false };
+    expect(show([mixed])).not.toContain("to approve");
+  });
+
+  it("shows the problem and the approval of an open book, each in its own section", () => {
+    const html = show([idea({ books: [
+      book({ state: "open", open_run_count: 1, approvals_waiting: 1, needs_attention: 1, authorization_mode: "approval_based" }),
+      book({ mode: "paper", state: "running" }),
+    ] })]);
+    const real = section(html, "Real money");
+    for (const text of ["Needs you", "Open", "Needs approval", "Approval-based"]) expect(real).toContain(text);
+    const practice = section(html, "Practice");
+    expect(practice).toContain("Running");
+    expect(practice).not.toContain("Needs");
+  });
+
   it("warns when a refresh failed but older figures remain", () => {
     state.ideas = { data: { items: [mixed] }, isLoading: false, isError: true, refetch: vi.fn() };
     expect(renderToStaticMarkup(createElement(IdeasListPage))).toContain("These figures may be old");

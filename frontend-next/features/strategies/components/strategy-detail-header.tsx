@@ -11,7 +11,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Pnl, StateLabel, TypeChip } from "@/features/strategies/components/strategy-parts";
 import { useArchiveActions, usePauseResume } from "@/features/strategies/hooks/use-strategies-v2";
 import { hostedErrorMessage } from "@/features/strategies/lib/format";
-import { executionModeLabel } from "@/features/strategies/lib/modes";
+import { authorityLabel, executionModeLabel } from "@/features/strategies/lib/modes";
 import { rowActions, stateView } from "@/features/strategies/lib/v2-model";
 import type { StrategyRowV2 } from "@/lib/owner/strategies-v2";
 import type { SetupInfo } from "@/features/ideas/hooks/use-ideas";
@@ -62,6 +62,7 @@ export function StrategyDetailHeader({
   const archive = useArchiveActions();
   const actions = row ? rowActions(row) : null;
   const view = row ? stateView(row) : null;
+  const authority = authorityLabel(row?.authorization_mode);
   // Keep the two amounts and timestamp together. The overview can lag the single strategy
   // during a refresh, but still owns unavailable results while fills are reconciling.
   const mark = setup?.setup;
@@ -128,6 +129,11 @@ export function StrategyDetailHeader({
             <span className="flex flex-wrap items-center gap-1.5">
               {row ? <TypeChip kind={row.type} /> : null}
               <ModeChip mode={mode} />
+              {authority ? (
+                <span className="text-[13px] text-muted-foreground" title="The selected mode. The Money tab shows whether a permission is active.">
+                  {authority}
+                </span>
+              ) : null}
               {view ? <StateLabel tone={view.tone} className="ml-1.5">{view.label}</StateLabel> : null}
             </span>
           }

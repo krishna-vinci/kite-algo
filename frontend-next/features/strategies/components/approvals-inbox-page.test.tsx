@@ -14,6 +14,9 @@ const apiMocks = vi.hoisted(() => ({
 
 vi.mock("@/lib/hosted-strategies/api", () => apiMocks);
 
+const blocked = vi.hoisted(() => ({ value: {} as Record<string, string> }));
+vi.mock("@/features/strategies/hooks/use-strategies-v2", () => ({ useBlockedApprovals: () => blocked.value }));
+
 vi.mock("sonner", () => ({
   toast: {
     success: vi.fn(),
@@ -146,6 +149,22 @@ describe("ApprovalsInboxPage", () => {
 
     await waitFor(() => expect(apiMocks.approveExecutionRequest).toHaveBeenCalledTimes(1));
     expect(apiMocks.approveExecutionRequest).toHaveBeenCalledWith("s2", "a1b2c3d4-2222-live");
+  });
+
+  it("offers only Reject, with the reason, when the run behind a request is gone", async () => {
+    apiMocks.fetchPendingApprovals.mockResolvedValue({ count: 1, items: [{
+      strategy_id: "s1", strategy_name: "Condor", request_id: "dead", plan_id: "plan", environment: "paper",
+      summary: "Iron condor NIFTY", created_at: "2026-12-11T06:40:00Z", expires_at: null,
+    }] });
+    blocked.value = { dead: "The run that asked for this trade has stopped." };
+    try {
+      renderWithQueryClient(<ApprovalsInboxPage />);
+      expect(await screen.findByText("The run that asked for this trade has stopped.")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /Approve/ })).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Reject" })).toBeEnabled();
+    } finally {
+      blocked.value = {};
+    }
   });
 
   it("shows an empty state when nothing is waiting", async () => {

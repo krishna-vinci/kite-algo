@@ -479,6 +479,72 @@ async def test_overview_and_archive_lifecycle(session_factory, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_status_separates_running_waiting_and_stale_approvals(session_factory, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from uuid import uuid4
+
+    from backend.strategies.models import HostedExecutionRequest, StrategyJob
+
+    monkeypatch.setattr("backend.api.services.strategy_ideas.strategy_pnl_by_setup", lambda *a, **kw: {})
+    async with _client(session_factory, monkeypatch) as client:
+        sid = (await _create(client))["strategy_id"]
+        version = (await client.post(f"{BASE}/{sid}/versions", json={"source": "print('ready')\n"})).json()
+        launched = await client.post(f"{BASE}/{sid}/jobs", json={
+            "version_id": version["version_id"], "idempotency_key": "status-test",
+        })
+        assert launched.status_code == 200, launched.text
+        idea_id = (await client.get("/api/strategy-ideas")).json()["items"][0]["id"]
+
+        async def read():
+            row = (await client.get(f"{BASE}/overview")).json()["strategies"][0]
+            detail = (await client.get(f"/api/strategy-ideas/{idea_id}")).json()
+            return row, detail["setups"][0], detail["idea"]["books"][0]
+
+        def set_job(**values):
+            with session_factory.begin() as db:
+                job = db.query(StrategyJob).filter_by(strategy_id=sid).one()
+                for key, value in values.items():
+                    setattr(job, key, value)
+                return job.id
+
+        def ask(request_id, environment="paper", status="awaiting_approval"):
+            with session_factory.begin() as db:
+                db.add(HostedExecutionRequest(
+                    request_id=request_id, owner_id="app:admin", strategy_id=sid, canonical_strategy_id=sid,
+                    account_id="kite:paper", execution_environment=environment, strategy_run_id="", job_id=job_id,
+                    version_id=version["version_id"], source_sha256="x", policy_hash="x", plan_id=str(uuid4()),
+                    plan_hash="x", authorization_mode="approval_based", status=status,
+                    idempotency_key=request_id, request_hash="x",
+                ))
+
+        # A busy job is not an approval, and another book's request never leaks into this one.
+        job_id = set_job(status="running", run_id=None, lease_until=datetime.now(timezone.utc) + timedelta(hours=1))
+        ask("other-book", environment="live")
+        row, setup, book = await read()
+        assert row["state"] == "running" and row["pending_approval"] is None
+        assert (setup["state"], setup["needs_approval"], book["approvals_waiting"]) == ("running", False, 0)
+        assert row["authorization_mode"] == setup["authorization_mode"] == "approval_based"
+
+        ask("ask")
+        row, setup, book = await read()
+        assert row["state"] == "waiting_approval" and "ask" not in row["blocked_approvals"]
+        assert (setup["state"], setup["needs_approval"], book["approvals_waiting"]) == ("waiting", True, 1)
+
+        # The worker died first: the request stays visible, but nobody is invited to approve it.
+        set_job(status="failed", lease_until=None)
+        row, setup, book = await read()
+        assert row["needs_action"]["code"] == "APPROVAL_STALE" and row["state"] == "error"
+        assert row["pending_approval"]["request_id"] == "ask"
+        assert row["blocked_approvals"]["ask"] == row["needs_action"]["text"]
+        assert setup["attention"]["code"] == "APPROVAL_STALE"
+        assert (setup["needs_approval"], book["approvals_waiting"], book["needs_attention"]) == (False, 0, 1)
+
+        ask("lost", status="dispatch_unresolved")
+        row, setup, _ = await read()
+        assert row["needs_action"]["code"] == setup["attention"]["code"] == "ORDER_OUTCOME_UNKNOWN"
+
+
+@pytest.mark.asyncio
 async def test_bulk_actions_keep_independent_results(session_factory, monkeypatch):
     from backend.strategies.attribution_models import StrategyPositionProjection
 

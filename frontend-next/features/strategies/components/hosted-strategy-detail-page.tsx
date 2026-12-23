@@ -39,6 +39,7 @@ import { HostedSetupGuide } from "@/features/strategies/components/hosted-setup-
 import { RunNow } from "@/features/strategies/components/run-now-dialog";
 import { StrategyAssistant } from "@/features/strategies/components/strategy-assistant";
 import { OptionsOverview } from "@/features/strategies/components/options-overview";
+import { DecisionJournal } from "@/features/strategies/components/decision-journal";
 import { StrategyDetailHeader } from "@/features/strategies/components/strategy-detail-header";
 import { StrategyOverviewTab } from "@/features/strategies/components/strategy-overview-tab";
 import { StatusLabel } from "@/features/strategies/components/strategy-row";
@@ -60,7 +61,7 @@ import { useStrategiesV2 } from "@/features/strategies/hooks/use-strategies-v2";
 import { useStrategyTimeline } from "@/features/strategies/hooks/use-strategy-timeline";
 import { hostedErrorMessage, jobStatusLabel, jobStatusTone } from "@/features/strategies/lib/format";
 import { executionModeLabel, hostedScopeOf, hostedTargets, LIVE_MODE, type HostedScope } from "@/features/strategies/lib/modes";
-import { ACTIVE_RUN, strategyStatus } from "@/features/strategies/lib/overview";
+import { ACTIVE_RUN, needsStatus, strategyStatus } from "@/features/strategies/lib/overview";
 import { dayAndTime, sentenceCase } from "@/lib/format";
 import type { HostedJobSummary, HostedStrategy, HostedVersion } from "@/lib/hosted-strategies/types";
 import { useNow, useStrategiesOverview } from "@/lib/owner/queries";
@@ -317,7 +318,7 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
   const versions = versionsQuery.data?.versions ?? [];
   const row = overview.data?.strategies.find((item) => item.strategy_id === strategyId);
   const live = v2.data?.strategies.find((item) => item.strategy_id === strategyId);
-  const status = row ? strategyStatus(row, now) : null;
+  const status = needsStatus(live) ?? (row ? strategyStatus(row, now) : null);
   const activeJob = jobs.find((job) => ACTIVE_RUN.has(job.status));
   // The positions, figures and Exit now come from the strategy's own row, whatever book is picked below.
   const rowMode = live?.mode ?? row?.mode;
@@ -372,6 +373,7 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
           <div className="flex flex-col gap-6">
             {overviewNote}
             <OptionsOverview row={live} onEdit={() => setEditing(true)} />
+            <DecisionJournal strategyId={strategyId} mode={live.mode} revision={live.option_run_id ?? ""} />
             <StrategyReports strategyId={strategyId} mode={scope} />
             {history}
           </div>
@@ -505,7 +507,7 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
           </>
         }
       />
-      {status && (!live || status.kind === "attention" || status.kind === "waiting") ? (
+      {status && (!live || live.tab === "paused" || status.kind === "attention" || status.kind === "waiting") ? (
         <p className="flex flex-wrap items-center gap-x-3 gap-y-1 break-words">
           <StatusLabel kind={status.kind} label={status.label} />
           <span className="text-muted-foreground">{status.sentence}</span>

@@ -56,6 +56,11 @@ export function authorizationModeLabel(mode: string | null | undefined): string 
   return AUTHORIZATION_MODE_LABELS[key] ?? (key ? key : "Unknown");
 }
 
+/** The selected mode in two words, or null when it is not known. It does not say that a permission is active. */
+export function authorityLabel(mode: string | null | undefined): string | null {
+  return mode === APPROVAL_BASED ? "Approval-based" : mode === AUTONOMOUS ? "Autonomous mode" : null;
+}
+
 export function authorizationModeExplanation(mode: string | null | undefined): string {
   switch (String(mode ?? "").trim()) {
     case APPROVAL_BASED:

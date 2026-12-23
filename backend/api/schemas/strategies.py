@@ -1277,7 +1277,7 @@ class StrategyPnl(BaseModel):
 
 class StrategyNeedsAction(BaseModel):
     code: Literal[
-        "APPROVAL_WAITING", "EXIT_STUCK", "ORDER_OUTCOME_UNKNOWN",
+        "APPROVAL_WAITING", "APPROVAL_STALE", "EXIT_STUCK", "ORDER_OUTCOME_UNKNOWN",
         "POSITION_UNACCOUNTED", "FAILED_WITH_OPEN_POSITION",
     ]
     text: str
@@ -1334,6 +1334,10 @@ class StrategyOverviewRow(StrategyActionResult):
     last_event_text: str | None
     raw_error: str | None
     pending_approval: StrategyPendingApproval | None
+    #: Waiting requests the server would refuse to approve now, by id, with the reason.
+    blocked_approvals: dict[str, str] = Field(default_factory=dict)
+    #: The selected mode only. It never proves that an autonomous permission is active.
+    authorization_mode: Literal["approval_based", "autonomous"] | None = None
     option_run_id: str | None
     has_active_job: bool
     option_spot: float | None

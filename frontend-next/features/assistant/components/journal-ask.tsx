@@ -6,7 +6,7 @@ import { useRef, useState } from "react";
 import { useAssistant } from "@/features/assistant/components/assistant-provider";
 import { Evidence } from "@/features/assistant/components/evidence";
 import { WorkflowComposer } from "@/features/assistant/components/workflows";
-import { askJournal, saveMemory, type JournalAnswer, type JournalAsk, type JournalEvidence } from "@/features/assistant/lib/api";
+import { askJournal, saveMemory, type JournalAnswer, type JournalAsk, type JournalEvidence, type StrategyResult } from "@/features/assistant/lib/api";
 import { cn } from "@/lib/utils";
 
 const btn = "inline-flex h-8 items-center rounded-md border px-2.5 text-[13px] outline-none hover:bg-secondary focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50";
@@ -36,6 +36,45 @@ function Metrics({ title, data }: Readonly<{ title: string; data?: Record<string
 }
 
 const rupees = (n: number) => `₹${n.toLocaleString("en-IN", { maximumFractionDigits: 2 })}`;
+
+const orUnknown = (n: number | null) => (n === null ? "Unknown" : rupees(n));
+const RESULT_ROWS: [string, (r: StrategyResult) => string][] = [
+  ["Settled trades", (r) => String(r.settled)],
+  ["Won / lost / flat", (r) => (r.settled ? `${r.wins} / ${r.losses} / ${r.flat}` : "None")],
+  ["Win rate", (r) => (r.win_rate === null ? "Unknown" : `${Math.round(r.win_rate * 100)}%`)],
+  ["Net after charges", (r) => orUnknown(r.net)],
+  ["Net per trade", (r) => orUnknown(r.average)],
+  ["Average win", (r) => (r.settled && r.avg_win === null ? "No wins" : orUnknown(r.avg_win))],
+  ["Average loss", (r) => (r.settled && r.avg_loss === null ? "No losses" : orUnknown(r.avg_loss))],
+  ["Closed-trade drawdown", (r) => orUnknown(r.max_drawdown)],
+  ["Worst trade", (r) => orUnknown(r.worst)],
+  ["Excluded", (r) => Object.entries(r.excluded).map(([reason, n]) => `${n} ${reason}`).join(", ") || "None"],
+];
+
+/** One or two setups side by side. */
+function StrategyResults({ results }: Readonly<{ results: StrategyResult[] }>) {
+  return (
+    <div className="overflow-x-auto rounded-md border">
+      <table className="w-full text-[13px] tabular-nums">
+        <caption className="sr-only">Strategy results</caption>
+        <thead>
+          <tr className="border-b text-right">
+            <td />
+            {results.map((r) => <th key={r.label} scope="col" className="px-3 py-1.5 font-medium">{r.label}</th>)}
+          </tr>
+        </thead>
+        <tbody>
+          {RESULT_ROWS.map(([name, value]) => (
+            <tr key={name} className="text-right">
+              <th scope="row" className="px-3 py-1 text-left font-normal text-muted-foreground">{name}</th>
+              {results.map((r) => <td key={r.label} className="px-3 py-1">{value(r)}</td>)}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
 
 /** How much the answer rests on, and what argues the other way. */
 function Support({ data }: Readonly<{ data: JournalEvidence }>) {
@@ -129,6 +168,12 @@ export function AskJournal({ defaultMode, initial = {} }: Props) {
   const seq = useRef(0);
   const set = (k: keyof typeof f) => (e: { target: { value: string } }) => setF({ ...f, [k]: e.target.value });
 
+  // An example names its own period, so clear any field that would conflict with it.
+  function fillExample(question: string, strategy = "") {
+    setTradeId("");
+    setF({ ...f, period: "day", date: "", from_date: "", as_of: "", strategy, question });
+  }
+
   async function submit(e: { preventDefault(): void }) {
     e.preventDefault();
     if (busy) return;
@@ -198,6 +243,12 @@ export function AskJournal({ defaultMode, initial = {} }: Props) {
           Question (optional)
           <textarea value={f.question} rows={2} maxLength={300} onChange={set("question")} placeholder="What happened when I took this setup before?" className="resize-none rounded-md border bg-background px-2 py-1.5 text-[13px]" />
         </label>
+        <div role="group" aria-label="Example questions" className="col-span-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground sm:col-span-4">
+          Analyse or compare:
+          <button type="button" onClick={() => fillExample("Compare straddle and strangle this month")} className={cn(btn, "h-7")}>Straddle and strangle</button>
+          <button type="button" onClick={() => fillExample('Compare "first setup" and "second setup" for 30 days')} className={cn(btn, "h-7")}>Two setups</button>
+          {f.strategy.trim() ? <button type="button" onClick={() => fillExample("How did this setup do in the last 30 days?", f.strategy)} className={cn(btn, "h-7")}>This setup</button> : null}
+        </div>
         <button type="submit" disabled={busy} className={cn(btn, "col-span-2 sm:col-span-4 sm:justify-self-start")}>{busy ? "Asking…" : "Ask Journal"}</button>
       </form>
       {error ? <p role="alert" className="text-[13px] text-warn">{error}</p> : null}
@@ -205,6 +256,7 @@ export function AskJournal({ defaultMode, initial = {} }: Props) {
       {answer ? (
         <div className="flex flex-col gap-3 border-t pt-3">
           <p className="text-sm whitespace-pre-wrap">{answer.data.summary}</p>
+          {answer.data.analysis?.length ? <StrategyResults results={answer.data.analysis} /> : null}
           {answer.data.evidence ? <Support data={answer.data.evidence} /> : null}
           <Evidence card={answer.data.card} />
           <Metrics title="Results" data={answer.data.metrics} />

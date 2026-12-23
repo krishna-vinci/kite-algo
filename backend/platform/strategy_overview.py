@@ -30,18 +30,82 @@ _STATE_TEXT = {
     "waiting_approval": "This trade is waiting for your approval.",
     "running": "The strategy is running.",
     "scheduled": "The strategy is scheduled.",
-    "paused": "The schedule is paused.",
+    "paused": "The schedule is paused. Resume it to run again.",
     "done": "The strategy has finished.",
     "error": "The strategy needs attention.",
 }
 _ACTION_TEXT = {
     "APPROVAL_WAITING": _STATE_TEXT["waiting_approval"],
+    "APPROVAL_STALE": "A trade request can no longer be approved. Reject it, then run the strategy again.",
     "EXIT_STUCK": "The exit has not finished. Check the remaining positions.",
     "ORDER_OUTCOME_UNKNOWN": "The broker has not confirmed the outcome of an order.",
     "POSITION_UNACCOUNTED": "The app cannot account for an open position.",
     "FAILED_WITH_OPEN_POSITION": "The run failed while the strategy still holds positions.",
 }
 _TERMINAL = {"exited", "settled"}
+
+
+def paused_text(switched_on):
+    return _STATE_TEXT["paused"] if switched_on else "The strategy is switched off. Switch it on to run again."
+
+
+def approval_block(request, job, latest_job_id, now):
+    """Why Approve would be refused now, as (stale, text), or None when the attempt still has authority.
+
+    Mirrors ``ExecutionRequestService._attempt_refusal`` for display only. The server still decides on approval.
+    """
+    from backend.strategies.execution_requests import ATTEMPT_AUTHORITY_STATUSES, ExecutionRequestService
+
+    if job is None:
+        return True, "The app cannot confirm which run asked for this trade, so it cannot be approved. Reject it."
+    if ExecutionRequestService._interval_request_expired(job, now):
+        return True, "The time slot for this trade has passed, so it cannot be approved. Reject it."
+    ended = True, "The run that asked for this trade has stopped or been replaced. Reject it, then run the strategy again."
+    if (
+        job.id != latest_job_id or job.desired_state != "started" or job.stop_requested_at is not None
+        or (job.run_id or "") != (request.strategy_run_id or "")
+        or (request.token_id and job.token_id != request.token_id)
+        or (request.lease_epoch is not None and job.lease_epoch != request.lease_epoch)
+        or (request.attempt is not None and job.attempt != request.attempt)
+    ):
+        return ended
+    if job.status in ATTEMPT_AUTHORITY_STATUSES:
+        lease = _timestamp(job.lease_until)
+        return None if lease and lease > now else ended
+    if job.status == "stopped" and ExecutionRequestService._clean_exit_job(job):
+        return None
+    if (
+        job.status in {"stopped", "recovery_required"} and job.completion_state == "exited" and job.exit_code == 0
+        and job.process_cleanup_state != "unresolved" and job.reconciled_at is None
+    ):
+        return False, "The run finished, but its clean exit is not confirmed yet. Approval opens once it is."
+    return ended
+
+
+def open_requests(db, owner, ids, latest_job_ids, now):
+    """Requests waiting for the owner, why some cannot be approved, and books with an unknown order outcome."""
+    rows = db.scalars(select(HostedExecutionRequest).where(
+        HostedExecutionRequest.owner_id == owner, HostedExecutionRequest.strategy_id.in_(ids),
+        HostedExecutionRequest.status.in_(("awaiting_approval", "dispatch_unresolved")),
+    ).order_by(HostedExecutionRequest.created_at, HostedExecutionRequest.request_id)).all()
+    unknown = {(row.strategy_id, row.execution_environment) for row in rows if row.status == "dispatch_unresolved"}
+    unknown.update(db.execute(select(OrderRequestStep.strategy_id, OrderRequestStep.execution_environment).where(
+        OrderRequestStep.strategy_id.in_(ids), OrderRequestStep.state == "uncertain",
+    )).all())
+    waiting = [row for row in rows if row.status == "awaiting_approval"]
+    jobs = {(job.strategy_id, job.id): job for job in db.scalars(select(StrategyJob).where(
+        StrategyJob.owner_id == owner, StrategyJob.id.in_({row.job_id for row in waiting if row.job_id}),
+    ))}
+    approvals, blocked = {}, defaultdict(dict)
+    for row in waiting:
+        sid, key = row.strategy_id, (row.strategy_id, row.execution_environment)
+        block = approval_block(row, jobs.get((sid, row.job_id)), latest_job_ids.get(sid), now)
+        if block:
+            blocked[sid][row.request_id] = block
+        # An old request nobody can approve must not hide one that still can be.
+        if key not in approvals or (approvals[key].request_id in blocked[sid] and not block):
+            approvals[key] = row
+    return approvals, blocked, unknown
 
 
 def linked_runs(db, factory, ids, *, lock=False):
@@ -325,19 +389,28 @@ def _close_text(runtime, run, pnl):
     return label
 
 
-def _status(strategy, schedule, option_status, holdings, job_active, pending, action, failed, one_off, finished):
+def _action_code(*, unknown, stuck, unaccounted, failed_open, pending, stale):
+    """The most dangerous fact wins. A waiting approval never hides one."""
+    return next((code for code, applies in (
+        ("ORDER_OUTCOME_UNKNOWN", unknown), ("EXIT_STUCK", stuck), ("POSITION_UNACCOUNTED", unaccounted),
+        ("FAILED_WITH_OPEN_POSITION", failed_open), ("APPROVAL_STALE", pending and stale), ("APPROVAL_WAITING", pending),
+    ) if applies), None)
+
+
+def _status(strategy, schedule, option_status, holdings, job_active, action, failed, one_off, finished):
     if strategy.archived_at is not None:
         return "archived", "done"
-    if pending:
-        return "active", "waiting_approval"
     if option_status in {"exiting", "partial_exit", "exit_previewed"}:
         return "active", "exiting"
     if option_status in {"entering", "partial_entry", "adjusting"}:
         return "active", "entering"
-    if action:
+    # An old request is a note on a strategy that still holds or runs, not its state.
+    if action not in {None, "APPROVAL_WAITING"} and not (action == "APPROVAL_STALE" and (holdings or job_active)):
         return "active", "error"
     if holdings:
         return "active", "holding"
+    if action == "APPROVAL_WAITING":
+        return "active", "waiting_approval"
     if job_active:
         return "active", "running"
     if one_off and (finished or failed):
@@ -415,18 +488,9 @@ def overview(session_factory, owner, *, next_run, ticks, now):
         latest_request = _latest_per_strategy(db, HostedExecutionRequest, HostedExecutionRequest.created_at, ids)
         occurrences = _latest_per_strategy(db, StrategyScheduleOccurrence, StrategyScheduleOccurrence.due_at, ids)
         logs = _last_log_lines(db, (job.id for job in latest_job.values()))
-        requests = db.scalars(select(HostedExecutionRequest).where(
-            HostedExecutionRequest.strategy_id.in_(ids),
-            HostedExecutionRequest.status.in_(("awaiting_approval", "dispatch_unresolved")),
-        ).order_by(HostedExecutionRequest.created_at, HostedExecutionRequest.request_id)).all()
-        requests_by_strategy = {}
-        unknown = {(row.strategy_id, row.execution_environment) for row in requests if row.status == "dispatch_unresolved"}
-        for row in requests:
-            if row.status == "awaiting_approval":
-                requests_by_strategy.setdefault((row.strategy_id, row.execution_environment), row)
-        unknown.update(db.execute(select(OrderRequestStep.strategy_id, OrderRequestStep.execution_environment).where(
-            OrderRequestStep.strategy_id.in_(ids), OrderRequestStep.state == "uncertain",
-        )).all())
+        requests_by_strategy, blocked, unknown = open_requests(
+            db, owner, ids, {sid: job.id for sid, job in latest_job.items()}, now,
+        )
         active = set(db.scalars(select(StrategyJob.strategy_id).where(
             StrategyJob.strategy_id.in_(ids), StrategyJob.status.in_(("queued", "starting", "running", "fencing")),
         )))
@@ -466,7 +530,7 @@ def overview(session_factory, owner, *, next_run, ticks, now):
     token = pnl_context.set(StrategyPnlContext(session_factory, ticks, now))
     try:
         return {"strategies": [
-            _view(strategy, schedules, latest_job, latest_request, occurrences, logs, requests_by_strategy, unknown,
+            _view(strategy, schedules, latest_job, latest_request, occurrences, logs, requests_by_strategy, blocked, unknown,
                   active, books, runs, owner_rows, runtimes, plans, broker_flat, broker, next_run, ticks, now, holds, pending)
             for strategy in strategies
         ]}
@@ -474,7 +538,7 @@ def overview(session_factory, owner, *, next_run, ticks, now):
         pnl_context.reset(token)
 
 
-def _view(strategy, schedules, jobs, requests, occurrences, logs, approvals, unknown, active, books,
+def _view(strategy, schedules, jobs, requests, occurrences, logs, approvals, blocked, unknown, active, books,
           runs, owner_rows, runtimes, plans, broker_flat, broker, next_run, ticks, now, holds, pending):
     sid, mode = strategy.id, strategy.default_execution_mode
     key = sid, mode
@@ -563,21 +627,18 @@ def _view(strategy, schedules, jobs, requests, occurrences, logs, approvals, unk
         status in _TERMINAL or run.trades and status not in {"entering", "adjusting", "exiting"}
     ))
     finished = run_flat
-    code = None
-    if pending_row:
-        code = "APPROVAL_WAITING"
-    elif (key in unknown or stage and stage.get("state") == "unknown") and not run_flat:
-        code = "ORDER_OUTCOME_UNKNOWN"
-    elif exiting and holdings and since and (now - since).total_seconds() >= 30:
-        code = "EXIT_STUCK"
-    elif any(row.unresolved_reason or row.identity_kind == "raw" for row in book) or (
-        holdings and run and run.status in _TERMINAL
-    ):
-        code = "POSITION_UNACCOUNTED"
-    elif holdings and failed:
-        code = "FAILED_WITH_OPEN_POSITION"
+    block = blocked.get(sid, {}).get(pending_row.request_id) if pending_row else None
+    code = _action_code(
+        unknown=(key in unknown or stage and stage.get("state") == "unknown") and not run_flat,
+        stuck=exiting and holdings and since and (now - since).total_seconds() >= 30,
+        unaccounted=any(row.unresolved_reason or row.identity_kind == "raw" for row in book) or (
+            holdings and run and run.status in _TERMINAL
+        ),
+        failed_open=holdings and failed, pending=pending_row is not None, stale=block is not None and block[0],
+    )
+    action_text = block[1] if block and code in {"APPROVAL_STALE", "APPROVAL_WAITING"} else _ACTION_TEXT.get(code)
 
-    tab, state = _status(strategy, schedule, status, holdings, sid in active, approval, code, failed, one_off, finished)
+    tab, state = _status(strategy, schedule, status, holdings, sid in active, code, failed, one_off, finished)
     if updating and not code and not run and strategy.archived_at is None:
         tab, state = "active", "running"
     if strategy.archived_at is not None:
@@ -612,9 +673,12 @@ def _view(strategy, schedules, jobs, requests, occurrences, logs, approvals, unk
         "template_key": template_key, "mode": mode, "tab": tab, "state": state,
         "state_text": "Updating Practice holdings from fills." if updating and not code else "The strategy is archived." if tab == "archived" else (
             "The strategy is holding open positions and its schedule is paused."
-            if state == "holding" and schedule_enabled is False else _STATE_TEXT[state]
+            if state == "holding" and schedule_enabled is False
+            else paused_text(strategy.status == "active") if state == "paused" else _STATE_TEXT[state]
         ),
-        "needs_action": {"code": code, "text": _ACTION_TEXT[code]} if code else None,
+        "needs_action": {"code": code, "text": action_text} if code else None,
+        "authorization_mode": strategy.authorization_mode,
+        "blocked_approvals": {request_id: text for request_id, (_, text) in blocked.get(sid, {}).items()},
         "incident": incident,
         "risk": _setup_risk(holdings, holds[sid, strategy.default_account_scope, mode], now),
         "holds_text": "Updating holdings" if updating else _short_holdings(holdings, run, shape), "holdings": holdings, "pnl": pnl,

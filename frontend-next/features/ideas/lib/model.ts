@@ -2,12 +2,14 @@
 
 import type { EquityPoint } from "@/lib/journal/v3";
 import { rupees } from "@/lib/format";
+import type { StrategyRowV2 } from "@/lib/owner/strategies-v2";
 import type { IdeaState, SetupEntry, SetupRow } from "@/lib/strategy-ideas/types";
-import type { Tone } from "@/features/strategies/lib/v2-model";
+import { needsYou, type Tone } from "@/features/strategies/lib/v2-model";
 
 export const STATE_WORD: Record<string, string> = {
   open: "Open",
-  waiting: "Waiting",
+  waiting: "Needs approval",
+  running: "Running",
   paused: "Paused",
   idle: "Idle",
   archived: "Archived",
@@ -18,7 +20,25 @@ export function stateWord(state: IdeaState | string | null | undefined): string 
 }
 
 export function stateTone(state: IdeaState | string | null | undefined): Tone {
-  return state === "open" ? "ok" : state === "waiting" ? "wait" : "off";
+  return state === "open" || state === "running" ? "ok" : state === "waiting" ? "wait" : "off";
+}
+
+const ATTENTION_WORD: Record<string, string> = {
+  ORDER_OUTCOME_UNKNOWN: "Order unknown",
+  EXIT_STUCK: "Exit stuck",
+  POSITION_UNACCOUNTED: "Position unclear",
+  FAILED_WITH_OPEN_POSITION: "Run failed",
+  RUN_FAILED: "Run failed",
+  RUN_MISSED: "Missed run",
+  APPROVAL_STALE: "Approval stale",
+};
+
+export const attentionWord = (code: string) => ATTENTION_WORD[code] ?? "Needs you";
+
+/** The live row also sees stuck exits and unclear positions. It counts only for the same setup in the same book. */
+export function withLiveAttention(setup: SetupRow, rows: StrategyRowV2[]): SetupRow {
+  const row = rows.find((item) => item.strategy_id === setup.id && item.mode === setup.mode);
+  return row && needsYou(row) ? { ...setup, attention: row.needs_action } : setup;
 }
 
 export const modeWord = (mode: string | null | undefined) => (mode === "live" ? "Real" : "Practice");
@@ -64,6 +84,7 @@ export function nextText(setup: SetupRow): { kind: "open" | "text"; text: string
   if (setup.entry?.kind === "one_off") return { kind: "text", text: "One-off" };
   if (setup.state === "archived") return { kind: "text", text: "Archived" };
   if (setup.state === "waiting") return { kind: "text", text: "Approval" };
+  if (setup.state === "running") return { kind: "text", text: "Running" };
   if (setup.state === "paused") return { kind: "text", text: "Paused" };
   if (setup.next_run_at) return { kind: "text", text: `Next ${nextWhen(setup.next_run_at)}` };
   return { kind: "text", text: "–" };

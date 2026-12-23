@@ -44,6 +44,12 @@ export function useStrategiesV2() {
   });
 }
 
+/** Waiting requests that can no longer be approved, by request id, with the reason. Empty when the overview is not known. */
+export function useBlockedApprovals(): Record<string, string> {
+  const { data } = useStrategiesV2();
+  return Object.assign({}, ...(data?.strategies ?? []).map((row) => row.blocked_approvals ?? {}));
+}
+
 /** Every action changes what the list, the dock and the old overview show. */
 function useRefreshStrategies() {
   const client = useQueryClient();

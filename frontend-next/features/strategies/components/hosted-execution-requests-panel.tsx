@@ -17,6 +17,7 @@ import {
   useExecutionRequests,
   useHostedPlan,
 } from "@/features/strategies/hooks/use-hosted-strategies-queries";
+import { useBlockedApprovals } from "@/features/strategies/hooks/use-strategies-v2";
 import { hostedErrorMessage } from "@/features/strategies/lib/format";
 import { refusalCode, refusalSentence } from "@/features/strategies/lib/request-text";
 import { requestOutcome, requestTitle, type RequestOutcome } from "@/features/strategies/lib/request-text";
@@ -101,6 +102,7 @@ function RequestRow({
   now,
   onDecision,
   busy,
+  blocked,
 }: Readonly<{
   strategyId: string;
   request: ExecutionRequestRow;
@@ -108,6 +110,8 @@ function RequestRow({
   now: Date;
   onDecision: (request: ExecutionRequestRow, decision: "approve" | "reject") => void;
   busy: boolean;
+  /** Why it can no longer be approved, when that is known. */
+  blocked: string | undefined;
 }>) {
   const awaiting = request.status === "awaiting_approval";
   const [open, setOpen] = useState(awaiting);
@@ -168,14 +172,18 @@ function RequestRow({
 
       {awaiting ? (
         <div className="mt-3 flex flex-wrap items-center gap-2">
-          <Button
-            onClick={() => onDecision(request, "approve")}
-            disabled={busy}
-            className={live ? "bg-live text-primary-foreground hover:bg-live/90" : undefined}
-          >
-            {busy ? <Loader2Icon className="size-4 animate-spin" aria-hidden /> : null}
-            {live ? "Approve with real money" : "Approve"}
-          </Button>
+          {blocked ? (
+            <p className="basis-full text-warn">{blocked}</p>
+          ) : (
+            <Button
+              onClick={() => onDecision(request, "approve")}
+              disabled={busy}
+              className={live ? "bg-live text-primary-foreground hover:bg-live/90" : undefined}
+            >
+              {busy ? <Loader2Icon className="size-4 animate-spin" aria-hidden /> : null}
+              {live ? "Approve with real money" : "Approve"}
+            </Button>
+          )}
           <Button variant="outline" onClick={() => onDecision(request, "reject")} disabled={busy}>
             Reject
           </Button>
@@ -190,6 +198,7 @@ export function HostedExecutionRequestsPanel({ strategyId }: Readonly<{ strategy
   const requestsQuery = useExecutionRequests(strategyId);
   const trades = useStrategyTrades(strategyId);
   const decision = useExecutionRequestDecision(strategyId);
+  const blocked = useBlockedApprovals();
   const [deciding, setDeciding] = useState<string | null>(null);
   const requests = requestsQuery.data?.requests ?? [];
 
@@ -234,6 +243,7 @@ export function HostedExecutionRequestsPanel({ strategyId }: Readonly<{ strategy
             now={now}
             onDecision={onDecision}
             busy={deciding === request.request_id}
+            blocked={blocked[request.request_id]}
           />
         ))}
       </ul>

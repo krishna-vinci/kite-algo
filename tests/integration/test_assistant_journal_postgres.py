@@ -111,6 +111,31 @@ def test_review_read_only_migrated():
 
 
 @pytest.mark.skipif(os.getenv("ASSISTANT_TEST_PG") != "1", reason="disposable PG only")
+def test_analyst_finds_only_the_owners_setups_by_name_idea_or_id():
+    from backend.assistant import strategy_analyst
+
+    engine = create_engine("postgresql://postgres:testonly@127.0.0.1:15433/postgres")
+    with engine.connect() as conn:
+        conn.execute(
+            text("""
+            CREATE TEMP TABLE strategy_ideas AS
+              SELECT * FROM (VALUES ('i','alice','Trend')) t(id,owner_id,name);
+            CREATE TEMP TABLE strategies AS
+              SELECT * FROM (VALUES ('a','alice','Morning','i'), ('b','alice','Evening',NULL),
+                ('c','bob','Morning',NULL)) t(id,owner_id,name,idea_id);
+        """)
+        )
+
+        def found(*names):
+            rows = strategy_analyst.setups(conn, "alice", list(names))
+            return sorted(r["id"] for r in rows)
+
+        assert found("morning") == ["a"] and found("TREND", "b") == ["a", "b"]
+        assert found("c") == []
+    engine.dispose()
+
+
+@pytest.mark.skipif(os.getenv("ASSISTANT_TEST_PG") != "1", reason="disposable PG only")
 def test_daily_review_counts_once_per_proposal_and_scopes_execution(monkeypatch):
     now = datetime(2026, 12, 21, 16, tzinfo=IST)
     engine = create_engine("postgresql://postgres:testonly@127.0.0.1:15433/postgres")
