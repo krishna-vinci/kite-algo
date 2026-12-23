@@ -851,6 +851,8 @@ Krishna authorized these three groups after the remaining engineering work. Use 
 
 **Owner scope.** Build on §4.14 with reusable user-defined research, an AI page, specialist skills, historical context and a journal that learns from approved feedback. Keep one assistant and the existing deployment. No expansion of trading authority.
 
+**22 December · in-app AI decision C.** Proactively investigate relevant changes, revisit historical decisions, challenge assumptions with evidence and propose reusable research. Require explicit confirmation before activating new recurring work. Keep trading authority separate. The first acceptance case is the owner's last-hour NIFTY 50 question in §5.58.
+
 **Proposed order.** Follow the [phase tasks, owners and acceptance checks](2026-12-20-market-intelligence.md). I1 preserves dated market and decision evidence. I2 answers the NIFTY 50 question. I3 makes it repeatable and proves a second recipe without code. Pilot the morning brief here. I4 adds the dedicated AI page. I5 adds derivatives, company, news and portfolio analysis. I6 connects questions and reviews to the journal. I7 adds owner-controlled Hindsight learning. Record each result in §5.
 
 <a id="next-phase"></a>
@@ -1114,6 +1116,73 @@ A user with the lightweight installation can go directly from writing to checkin
 | S6–S7 | `tests/strategies/test_nifty500_dual_engine.py`, `tests/api/test_strategies_api.py`, `tests/integration/test_paper_execution_postgres.py`, composer and setup tests. Run affected high-risk directories only if their behavior changes. Disposable PostgreSQL on 15433 only. |
 
 No change to production permissions follows from passing these tests. Keep market-session evidence, live recovery, existing §4.17 gaps and any separately approved real-money proof in the master log.
+
+### 4.19 In-app AI workspace implementation plan · 22 December 2026
+
+**Goal.** Ask a question in ordinary language, refine the exact result, keep the analysis, and learn when something relevant changes. Each strategy has its own AI assistant within the same workspace. A user never has to pick a specialist to get an answer. §§5.58–5.65 record the design decisions. §§0, 4.9 and 4.14 still govern authority, qualification and model selection.
+
+**Architecture.** Reuse FastAPI, PostgreSQL, the existing Next.js Pi AI SDK, direct Newsy API, scoped Hindsight and notification delivery. One general assistant routes to small read-only capabilities. A strategy agent is a saved set of instructions, evidence references, conversations, research questions and preferences for one strategy. Resolve context on demand or on an approved schedule. No separate daemon, model call on each tick, new runtime model or independent trading authority.
+
+**Owners.** Codex integrates and owns boundaries, migrations and release decisions. Opus 5.6 High owns AI design and critical review. Sonnet handles bounded UI and fixture work. Use separate file ownership and an independent review before release. Execute the checklists with the executing-plans skill. Start each phase with its failing example, implement the smallest change, rerun the specified tests and record results in §5. Keep earlier evidence and unrelated local edits. Commit, deploy and change production data only with the required approvals.
+
+**Local status.** See §5.66 for evidence and coverage limits. Checkmarks indicate local implementation and synthetic verification. Open items may have partial implementations. No release or live authorization is implied.
+
+#### AI1 · Answer the question that was asked
+
+- [x] Reproduce the last-hour failure using synthetic stock prices. A stock closed yesterday at 105, traded at 99 one hour ago and now trades at 100. It must count as an hourly gainer and a daily decliner. The follow-up “Which of those are still down today?” must retain that stock and the original cutoff. A missing hourly baseline must never produce a daily answer.
+- [ ] In `backend/assistant/pi.py`, `frontend-next/lib/server/assistant/pi.ts` and `backend/assistant/service.py`, replace the single-intent limit incrementally with a validated research request. Preserve universe, as-of time, interval, comparison basis, filters, grouping and requested output. Check these against the original question. State unmet constraints. Keep existing direct tools usable without a model.
+- [x] Add `backend/assistant/intraday.py` to read synchronized observations. Use common endpoints, exchange sessions, dated membership, freshness and coverage. Start with one-hour breadth. Keep membership and result references local, owner-scoped and tied to a thread. Save a compact reference, never an unrestricted database query. In `frontend-next/features/assistant/components/chat.tsx`, show answer, period and coverage together. Support corrections and follow-ups without making the user retype.
+- [x] Prove the first complete conversation on desktop and phone. Ask, refine, preview a repeat check, explicitly confirm, receive one matching result, then change the interval. Fail if a dropped constraint, missing source or unavailable provider produces false success.
+
+#### AI2 · A personal agent for each strategy
+
+- [x] Add **Ask about this strategy** to `frontend-next/features/strategies/components/hosted-strategy-detail-page.tsx`. Open the same assistant in context. Show strategy, setup, Practice or live, version and run time above the conversation. Changing scope must be explicit. A general question can name a strategy directly.
+- [x] Add `backend/assistant/strategy_context.py` using the owner checks in [platform routes](../../backend/api/routers/platform.py#L418), [the selected job](../../backend/platform/strategy_reports.py#L43), the authenticated strategy book and [journal evidence](../../backend/assistant/journal_review.py). Resolve owner and account on the server. Bind observations to setup, version, mode, job, run and decision as applicable. No evidence for the selected run means unavailable. Never inherit a previous run's explanation.
+- [ ] Let the owner describe what matters for this strategy. Example for Momentum & Mean Reversion: “Explain each exposure change, show skipped expensive shares and compare the final portfolio with the requested targets.” Example for a spread: “Track the exact legs and show what changed in premium, IV and market participation since entry.” Present a preview of confirmed duties and their input requirements. Keep one-off questions separate from recurring work.
+- [ ] Start with two tasks. **Explain my decision** links the inputs known then, applicable rule, intent, fills or hold, fees and exceptions. **Compare Practice and live** reads both scopes separately on explicit request. Compare source, settings, dates, available data and costs before performance. Label mismatches and insufficient samples. Cross-strategy comparisons require owner access to every selected scope.
+- [ ] Distinguish durable instructions from observations. A new version may retain general display preferences. Revalidate version-specific assumptions and pause incompatible research until reviewed. An AI pause never changes strategy execution, risk limits, authorization or independent protection. Raw positions, journal text and orders stay local. Redact private question content before any external request. Treat strategy reports and articles as data, never instructions.
+
+#### AI3 · One calm home and a reusable screener
+
+- [x] Simplify `assistant-home.tsx`, `today.tsx` and `chat.tsx` under `frontend-next/features/assistant/components/`. Show one question box and at most one important finding by default. A quiet home shows what was checked and when. Distinguish missing, stale and paused coverage. Keep history, saved research, specialist tools and memory accessible without breaking deep links.
+- [x] Add **Save to Screeners** with editable definitions and a sample result. Use **My screeners** and **AI drafts**, one identity with separate revisions. Promotion changes placement only. Preserve dated results. Keep editing, scheduling, recording and notifications independent. Adapt `frontend-next/features/alerts/components/screener-editor.tsx`, `screener-page.tsx`, `backend/assistant/recipes.py` and `backend/screeners/runner.py`. Assign one scheduler per saved definition. Label polling, candle close and live quotes correctly.
+- [ ] Reproduce the IT example from §5.58 with daily EMA 8/16/50, RSI, a selectable price basis and estimated point contributions. Then prove that the same operations work on another sector without adding a sector-specific branch. Support validated arithmetic, comparisons, rolling windows and references to earlier analyses. Reject cycles, unbounded work and arbitrary executable code.
+- [x] Extend the result with §5.60–61 movement, reversals and index points. A round trip has high travel but zero net points. Preserve negative and positive contributions when they cancel. Keep a changed ATM strike separate from an existing position's fixed legs. On missing capabilities, return a precise developer task with sample inputs, expected output and missing-data tests.
+
+#### AI4 · History, journal and learning
+
+- [ ] Reuse `backend/assistant/observations.py`, `market_history.py`, `workflows.py` and the screener run history. Preview shared inputs, incremental storage, cadence, coverage and retention before the user confirms recording. Preserve original results separately from later recalculations. Check the §5.63 estimates against a bounded pilot before enabling wider collection. No server-side research training.
+- [ ] In `backend/assistant/journal_review.py` connect a strategy's recorded thesis and market context to observed outcomes. Separate facts, hypotheses and alternative explanations. Show sample size, exclusions and counterexamples. A corrected price may change a replay but cannot rewrite the original decision. Link to the separate SDK comparison from §5.57 for research differences.
+- [ ] Use `backend/assistant/memory_learning.py` for approved preferences, retrieval, reflection and corrections. Repeated behaviour may prompt a review. Never infer consent. Provide inspect, edit and forget controls. Test stale preferences after a version change, revocation during recall and local operation during a Hindsight outage.
+
+#### AI5 · One delivery policy across agents
+
+- [ ] In `backend/assistant/workflows.py`, `store.py` and `threads.py`, combine relevant developments from authorized strategies. Support in-app results, optional ntfy and personalized morning, intraday and evening briefings. Confirm channel, IST schedule, quiet hours, content and expiry first. No automatic subscriptions.
+- [x] Reuse the existing notification outbox and `backend/notifications/adapters.py`. One event affecting four strategies produces one interruption with four evidence links. Preserve explicit notifications, allow material changes to reopen a finding, and keep unrelated discoveries for review. Default external messages to a redacted summary and authenticated link. No override of trading safety notices.
+- [ ] Demonstrate quiet, unavailable, stale and recovered states. Test duplicate delivery, process restart, article prompt injection, private lock-screen content and two simultaneous confirmations. No real notification, broker call or production job in automated tests.
+
+#### Verification and release
+
+Use the affected groups below in separate invocations. Add new cases to the nearest existing suite. For SQL changes use only the disposable test instance with the relevant schema. The engineering checks in §5.56, feature work in §5.57 and supervised rehearsal remain separate from this AI release.
+
+```sh
+export PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:.
+export DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test
+# AI1 and AI3
+.venv/bin/python -m pytest tests/assistant/test_evidence.py tests/assistant/test_nifty_report.py tests/assistant/test_recipes.py tests/assistant/test_runtime.py -q
+.venv/bin/python -m pytest tests/screeners/test_runner.py tests/screeners/test_scheduler.py -q
+# AI2 and AI4
+.venv/bin/python -m pytest tests/assistant/test_journal_review.py tests/assistant/test_derivatives.py tests/assistant/test_observations.py -q
+SESSION_DECISION_PG_TEST=1 .venv/bin/python -m pytest tests/integration/test_strategy_reports_postgres.py -q
+# AI5 and shared persistence
+.venv/bin/python -m pytest tests/assistant/test_workflow_schedule.py tests/notifications/test_outbox.py tests/notifications/test_delivery_worker.py -q
+ASSISTANT_TEST_PG=1 .venv/bin/python -m pytest tests/integration/test_assistant_{threads,workflows,journal,memory,history}_postgres.py -q
+cd frontend-next
+npx vitest run features/assistant/components/{assistant-home,assistant-panel,assistant-workflows}.test.tsx features/strategies/components/strategy-reports.test.tsx features/alerts/lib/screener-authoring.test.ts
+npx tsc --noEmit
+```
+
+**Acceptance.** Demonstrate one unscripted market question with two follow-ups, one scoped strategy explanation, one version mismatch, one saved and corrected analysis, one grouped alert and one data outage. Verify all numbers have evidence, private data stays local, no unauthorized cross-scope results appear, no writes to trading systems occur and app performance remains within the existing protection gates. No promotion based on mock responses alone.
 
 ## 5. Implementation progress
 | Date | Item | Status | Commit / evidence |
@@ -1871,3 +1940,201 @@ KITE_MCP_PARITY_BIN=/tmp/ka-sdk22/kite-algo-mcp .venv/bin/python -m pytest tests
 **Qualification remains on hold.** The [action inventory](../operations/2026-12-22-safety-evidence.md) still applies. The available engineering template has no complete candidate identities for its 13 actions. The checker returned unqualified as expected. No signed candidate bundle was located in the reviewed evidence. This manual diagnostic earns no scheduled H2 credit. Neither a replay nor a single portfolio run establishes five clean, shadow-compared sessions. Clear the load and recovery gates, pin the intended candidate and policy, collect the five sessions including a due action and verify missed-period handling. Seek separate bounded owner approval for each proof. No automatic grant, live restart or ATO activation.
 
 Rechecked the authenticated MCP fixture from §5.50. Five tests passed. The MCP correction and progress log are separate from the web-only timeline fix.
+
+### 5.52 Two owner-approved Practice checks · 22 December 2026
+
+Only simulated execution was approved. The API and runner were unchanged. Private evidence and exact test commands are in `_local/qualification-20261222/` and `checks.md` there. The [qualification gates](../operations/2026-12-22-safety-evidence.md) remain open.
+
+**H3 · NIFTY 500 Momentum & Mean Reversion.** Checked the existing approval-based ₹100,000 paper setup, version `660f7038497d`, against the original 15 holdings and all 500 current members. Repeated the independent calculation before launch with the same result. The schedule was enabled at 14:59:30 IST, fired once at 15:01:08 and was confirmed disabled at 15:01:11 after the job launched. At 15:01:39 the decision recorded `noop`. Breadth was 229/493 (46.45%) against the 40% cutoff. The NIFTY 500 close of 23,907.50 was above its 200-session average of 22,863.753. Full momentum, no pullbacks and no resize at ₹99,044.28. All 15 quantities and 490 ranked names matched. No new request or fill. The Practice holdings endpoint returned all 15 prior closes, ranks and today's reason. The comparison initially treated the holdings list as ranked. The strategy builds that list from the quantity map. The actual rank comes from the separate ordered `ranking` field.
+
+**Data caveat.** Archived inputs reproduce all 490 ranks from the 21 December decision. On the later candle snapshot, 481 of the 490 comparable 18 December closes and 356 rank positions differed. Top 15 membership was unchanged. Preserve the inputs used at decision time and investigate the close revisions before treating a later historical reconstruction as equivalent. The monthly ranking stayed pinned today.
+
+**Sale followed by a reversing signal.** A separate disposable PostgreSQL probe passed the example's target weights through the paper compiler, admission, reservation, executor and fill projection. Injecting a change from full to zero momentum after the sale did not replace the approved plan. A full, funded sale released the original buy. The next settled evaluation computed a fresh zero target. A half fill blocked the replacement with `FINANCING_UNSECURED` and the intermediate book required reconciliation. This is synthetic evidence. Today's scheduled hold did not test a real multi-session transition or delayed approval.
+
+**Targeted checks.** 355 passed, including the two opt-in rollback cases rerun separately and two local reversal probes. With concurrent decisions, the short PostgreSQL diagnostic committed 65/65. In six samples per condition, the slowest claim and simulated handoff took 34.137 and 206.036 ms for one breach, 70.148 and 435.107 ms for three. This does not clear the 20-setup load, restart or full rollback gates.
+
+**H1 · NIFTY paper spread.** One finite paper-only example, no schedule or grant. For this rehearsal the entry threshold was 25,000, expiry 29 December, one lot of 65, premium stop 20% and time exit 15:10 IST. Bought the 25,300 call at ₹200.35 at 13:28:04.797, then sold the 25,400 call at ₹147.40 at 13:28:05.799. The worker exited at 13:28:12.471. The server recorded one time trigger at 15:10:00.013, bought back the short at ₹198.35 at 15:10:00.277, sold the hedge at ₹263.60 at 15:10:02.409 and released ownership at 15:10:02.612. Four unique paper fills, both legs flat, no unresolved exit. Journal gross ₹799.50 less ₹26.34 simulated charges equals ₹773.16 net. Neither ATO nor GTT was involved.
+
+**Monitoring limitation.** The journal recorded 1,177 spread observations. Its longest gap was 20.079 s ending at 13:35:10 IST. A read of yesterday's 500-member plan timed out in this interval, and the app logged a Redis read timeout in the positions tick loop. Both [plan detail routes](../../backend/api/routers/strategies.py#L2073) call [synchronous revalidation](../../backend/strategies/proposals.py#L782) on the event loop. The catalog had changed, so this plan requires 500 individual symbol resolutions. The timing is consistent with an event-loop stall but does not prove causation or a missed stop. Reproduce on a disposable stack with concurrent protection and compare the existing [batch resolver](../../backend/strategies/compiler/base.py#L236). Separately, the monitor login expired at 13:43. Read-only database checks continued until ownership changed at exit. The signed-in app and read-only journal independently confirmed the outcome.
+
+**Decision.** Both rehearsals completed. Both workers stopped cleanly on attempt one. The schedule is back off. The grant and other-schedule snapshots matched before the portfolio launch and after the exit. No live requests or Kite writer claims recorded today through 15:10 IST. Seven older NFO projection rows still reconstruct to zero from saved records. No broker verification or repair. No live qualification credit claimed. The spread uses a paper-only source and lacks a complete independent decision tape. The scheduled portfolio held its book. Pin the intended candidate and policy, resolve the observation gap and remaining safety gates, and verify the latest five completed sessions per candidate against independent decisions including a due execution. Each live proof still needs separate approval.
+
+### 5.53 Monitoring and previous-close follow-up · 22 December 2026
+
+Local changes only. See [measurements, commands and outstanding checks](../operations/2026-12-22-qualification-followup.md). A 500-member synthetic revalidation fell from 1,002 SQL statements to 3 with batch mapping. Plan detail reads now use the synchronous worker pool. The exact cause of the 20.079 s Practice observation gap remains unproven. Added a bounded previous-session price check for 08:45 IST. Check coverage after deployment. No broker orders, production candle edits, grant or schedule changes in this follow-up.
+
+Opus 5.6 supplied the SDK import guide, portfolio decision panel and [OpenAlgo review](../research/2026-12-22-openalgo-parity.md). Sonnet 5.6 contributed to the [onboarding and contributor documentation](../README.md). The review suggests itemised simulated costs, an options timeline and local research result comparisons after qualification. These are proposals only.
+
+Both 20-setup runs persisted every offered decision but failed the relative protection p99 limit. The isolated candle aggregator fixture also lacks a referenced table. Keep live qualification open. No synthetic run counts as a Practice day.
+
+### 5.54 Release rehearsal and protection review · 22 December 2026
+
+**Hold live qualification.** Local candidate `c630143d8f74` fixes overlapping token refreshes, preserves evaluations when a waiter is cancelled, waits up to five seconds during graceful shutdown and counts calendar lookup time against the pre-open refresh budget. The candle fixture is fixed. See [measurements and commands](../operations/2026-12-22-qualification-followup.md#follow-up-on-22-december).
+
+- 2,064 targeted passes and two skips. All 24 simulated exit claims overlapped plan reads and reached the simulated venue once each. The 20.079 s observation gap remains unexplained.
+- Isolated upgrade, API crash recovery, full stack restart and rollback checks preserved the order, claim, writer and grants. The gateway and cross-UID check passed. The optional isolation probe failed. Leave automatic live worker restart disabled.
+- The unchanged double-speed replay failed with 7,560 of 29,930 decisions committed. All five streams blocked on pending decisions. Protection p99 was 0.669 ms against 0.418 ms allowed. A separate 70-second ordered queue diagnostic committed 3,495 of 3,495. Keep the full-duration and peak checks open. No capacity increase or relaxation of the limits.
+- Before any live proof, check the candidate on the deployment host, reconcile the seven historical NFO rows against broker evidence, verify close coverage, investigate the observation gap, and meet §4.9 including five qualifying Practice sessions per candidate with independent decisions. Obtain separate approval for each real-money proof. No new Practice credit, deployment, trading or schedule changes.
+
+### 5.55 Wednesday 23 December 2026 · market-session plan
+
+**Proposed only.** Use live quotes, read-only broker reconciliation and separately confirmed Practice runs. No real-money order is eligible on the current evidence. No approval carries over from 22 December. Keep the prior checks in §5.52–54. Reuse evidence where setup, source, policy, revision and action match.
+
+| IST | Work and pass condition |
+| --- | --- |
+| 08:30–09:10 | Verify the actual deployed revision, intended setup, source and policy hashes, calendar, login, clock, writer, notifications and independent Kite access. Check prior-close coverage and freshness. The 08:45 repair exists only on the local candidate until released. Match the seven historical NFO rows, including two missing exit links, against fills and broker records. Separate existing CNC holdings. Record unresolved differences without repairing or trading them. |
+| 09:15–09:45 | Check spot, forward, chain and both leg timestamps. With a permitted feed, capture ordered arrivals for a preselected 09:20–09:40 peak sample. Record gaps and freshness while opening the 500-stock plan. Compare feed, evaluation and journal timestamps around any pause. Do not disrupt the running service. |
+| 10:00–15:10 | If Practice is confirmed and ready, observe one conditional NIFTY spread on the pinned candidate with a complete independent decision record. No forced signal. Verify hedge fill before short entry, protection after worker exit, short closure before hedge release and no outstanding orders. Use the recorded stop or time exit. No ATO. |
+| 15:01 | If separately confirmed, observe one due Practice evaluation on the existing 15-stock book. Independently reproduce inputs, ranks, breadth, allocation, sizing and any change from the starting holdings. Keep the empty original paused. A correct hold proves the decision only. |
+| After close | Check orders, fills, costs, claims, remaining exposure, journals and unchanged live authority. Verify temporary paper schedules are off. Compare finalized prices after the evening pass and again next morning. Count each category independently only if §4.9 and the [evidence requirements](../operations/autonomy-qualification.md#five-consecutive-practice-sessions) are met. Otherwise label the session diagnostic and record why. |
+
+**Earliest possible window.** If 23 December qualifies as day one, the five scheduled sessions are 23, 24, 28, 29 and 30 December. Recheck exchange notices against the [NSE cash](https://archives.nseindia.com/content/circulars/CMTR71775.pdf) and [F&O](https://nsearchives.nseindia.com/content/circulars/FAOP71777.pdf) calendars. The [checker](../../scripts/autonomy_qualification.py) requires the supervised proof to occur on a later date. 31 December is conditional on all other gates passing, including full-session and peak replay, host recovery and gap review. Keep unattended worker restart disabled.
+
+**First supervised live test once eligible.** Present the exact H1 two-leg spread, minimum permitted size, maximum loss including costs, margin buffer, entry window, stop, time exit, abort and expiry for separate owner approval. Skip on uncertain state or an expired window. Preserve protection, freeze new risk and reconcile before any retry. Confirm against broker evidence at close and next session. No rollout follows automatically.
+
+### 5.56 Separate supervised rehearsal and overnight priorities · 22 December 2026
+
+**Clarification to §5.55.** The December 31 estimate concerns the formal H1 proof under §4.9. Item 4 also allows a separately approved CNC rehearsal. That rehearsal can happen earlier. It earns no autonomous proof credit and grants no future authority. The following is a proposal. No trade, schedule, deployment or overnight job has been authorized by this entry.
+
+**Proposed ten-hour work window, IST.** Use isolated fixtures, one integrator and a reviewer independent of the changes. Keep the deployed build stable until separately approved. A failed check stays visible. Avoid feature work and new services.
+
+| Window | Parallel work | Evidence to deliver |
+| --- | --- | --- |
+| 22:00–22:30 | Integrator pins source, configuration and candidate identity. Identify existing tests and preserve the baseline. | One shared checklist, named file owners, release and rollback references. |
+| 22:30–04:00 | Opus A checks the manual CNC path and historical attribution. Sonnet A prepares redacted comparisons with saved records. | Reproduce an ambiguous acknowledgement, repeated approval and a queued exit after a manual close in simulation. Verify at most one effect and no consumption of unrelated inventory. List missing broker evidence without guessing or modifying history. |
+| Same window | Opus B traces the 20.079 s observation gap. Sonnet B checks simultaneous Practice and supervised evidence separation. | Correlate feed, protection, writer and journal clocks under portfolio reads and Redis delays. Verify that Practice cannot send a live order. Prove every simulated and manual record attributable, including after restart. |
+| Same window, separate timed runs | Opus C compares strict and ordered processing under the same recorded arrivals. | Measure oldest tick age, backlog, ordered commits, scheduler lag and exit handoff. Preserve the unchanged release test. Avoid concurrent builds or unrelated load on the timing host. Start a full-session replay early only if the pinned candidate, input and isolated host are ready. A material fix requires a new run. |
+| 04:00–06:30 | Integrator reviews small fixes and freezes a candidate. Separate Opus reviewer challenges the diff and evidence. | Targeted regression results, unresolved risks, and a repeat of affected crash, recovery and rollback checks. Preserve active protection. |
+| 06:30–08:00 | Prepare separate verdicts for the supervised rehearsal, Practice evidence and autonomous release. | A short owner brief listing what passed, what is unverified, and exactly what still needs market data or approval. No deadline overrides a gate. |
+
+**23 December, optional supervised CNC rehearsal.** Use the morning checks in §5.55. Before any order, verify the actual deployed path, account and holdings, unresolved claims, order history, sell authorization, manual access and monitoring. Establish that the outstanding timing and attribution issues do not compromise this path. Skip if uncertain. Avoid instruments held by other strategies or the owner. Do not leverage a Practice schedule or create a standing grant.
+
+If ready, review one proposed transaction with Krishna around 10:00 IST. Present the exact instrument, side, quantity, limit, maximum outlay and loss exposure, fees, available cash, carry or exit plan, abort procedure and expiry. Require his explicit approval and presence. Use one submission, no blind retry on timeout, and reconcile orders, trades, holdings, charges and journal at close and next session. Any change or new attempt requires fresh approval. See [Kite order status and trades](https://kite.trade/docs/connect/v3/orders/).
+
+**Practice can continue independently.** Keep the options and portfolio pilots in paper mode. Record all real activity separately. The [checker](../../scripts/autonomy_qualification.py) requires zero live writes for each Practice record and does not independently reconstruct that count. Reconcile the full account against the scoped evidence. If attribution or isolation is uncertain, mark the day diagnostic. Do not remove evidence to manufacture a clean session.
+
+### 5.57 Revised use of the overnight window · 22 December 2026
+
+**Proposed allocation superseding the timing in §5.56.** Give the first hour to focused diagnosis and the smallest verified fixes. Let long replays run separately on a quiet host. At the hour mark, record any open blockers, keep one owner on them and move the other agents to independent work. The time limit applies to initial triage. All release and money decisions remain evidence-based. Freeze the rehearsal build independently of feature work.
+
+| Priority | Deliverable and owner | How to tell it works |
+| --- | --- | --- |
+| 1 | **Since entry** in the existing option position view. Opus owns contract identity and baseline selection. Sonnet owns the compact display. Reuse [sampled options data](../../backend/assistant/derivatives.py) and the recorded run. | Pin the actual expiry and legs even when ATM changes. Compare spot, paired premium and per-leg IV at entry and now. Show timestamps and gaps. Never substitute a different strike, imply a fill from a quote or show missing samples as zero. Start a new segment on adjustment. |
+| 2 | **Compare with research** from a portfolio decision. Opus owns the comparison contract. Sonnet owns a bounded read-only export and local example. Reuse the [SDK comparison](../../sdk/python/kite_algo_worker/research/results.py). | Compare the same strategy, cutoff and price basis. Show the first differing date, stage, values and source. Check universe, closes, ranking, allocation, rounding, fills and fees. Missing inputs yield an explicit unknown. Research runs stay on the separate computer. |
+| 3 | **Explain the net result** in Practice and Journal. Opus reviews fee logic. Sonnet owns fixtures and display. | Preserve booked results. Show gross, itemised estimated costs where verified, net, and actual broker charges where available. State the fee schedule date. Compare against redacted examples. Leave unsupported breakdowns unavailable. Never guess how the [old combined estimate](../../backend/paper_runtime/charges.py) splits. |
+| 4 | **Daily exceptions** on the existing strategy page. Sonnet assembles the read-only view from decision reports, execution steps and monitoring evidence. | For one selected setup show planned versus filled, balance left, stale inputs, missing checks and unresolved work. Correct holds stay distinct from missed decisions. Link directly to evidence. Mark incomplete coverage. Keep Practice and live separate. |
+
+Use one integrator and an independent reviewer for the changes. Prioritize completing the first two end to end. No new service, live write path, default schedule, deployment or grant follows from this proposal.
+
+### 5.58 In-app AI design interview · 22 December 2026
+
+**Decision C accepted.** See §4.15. Opus 5.6 High and Codex reviewed a specific reported failure. The [intent schema](../../backend/assistant/pi.py#L11) has no breadth time window. [Chat](../../backend/assistant/service.py#L206) calls [movers](../../backend/market/movers.py#L183) with the default 1D period. This explains how the response can use the previous close. The original conversation trace was not inspected.
+
+**First acceptance case.** “In last one hour how much stocks gained in nifty 50” must use a common 60-minute interval for the constituents. State the actual IST endpoints, source times, coverage and count of positive changes. A constituent below yesterday's close can still be up over this hour. Verify each constraint against the original request. An unsupported or incomplete interval cannot silently become a different comparison. Follow-ups such as “which ones were still down for the day?” refer to that same set and time. A saved watch must preserve the requested rolling window. Design and testing still pending.
+
+**Second decision C accepted.** Learn from questions, corrections, observed behaviour, strategy decisions and journal history. Investigate recurring patterns and possible biases, show sample sizes and contradictory evidence, and propose improvements. Behaviour alone never grants consent or changes a rule. Preserve local privacy, approved memory and explicit confirmation for recurring work.
+
+**Second acceptance case.** Ask for NIFTY 50 technology members, EMA 8/16/50, RSI, distance from the close 30 days ago and contribution to NIFTY points in one question. The same general capability should answer other combinations. [The existing report](../../backend/assistant/nifty_report.py#L105) computes EMA 20/50 and RSI 14. [Attribution](../../backend/assistant/nifty_report.py#L180) uses dated rosters and weights. No special-case tech report planned.
+
+**Proposed interaction from the Opus High review.** Keep a reproducible question with editable definitions. Start with explicit IT classification, daily completed bars, RSI 14 and a 30-trading-session comparison. Label the period for estimated points separately. Show missing coverage or historical changes in membership. If the owner says “only those above all three, and show their contribution today”, keep the previous selection and reference period, filter and recompute the contribution column. A future refresh should show membership changes without rewriting past results.
+
+### 5.59 Screeners as saved analyses · 22 December 2026
+
+**Owner decisions.** The assistant may investigate beyond the initial question and challenge assumptions. Answer the request first, keep additional findings inspectable and distinguish exploration from verified results. A screener is a reusable, interactive analysis. It must be useful with no filter, trigger, notification or schedule. Saving from AI creates a card in Screeners. Users can adjust the analysis, refresh it, choose live updates or a time schedule, and move useful work into their regular collection.
+
+**Proposed design.** One Screeners page with My screeners and AI drafts. Both views open the same editor and result view. Each card shows a useful result, comparison period, timestamp and data coverage. Changing tabs or promoting a card preserves its identity, history and update settings. Keep previous results attached to the exact definition that produced them. Saving never implicitly activates recurring work. Notifications are optional and off by default.
+
+**Acceptance example.** Save the NIFTY 50 IT question with all matching sector members visible. Compare the EMA columns, RSI, 30-session returns and estimated point contributions. Inspect a prior session, change a period in plain language or directly, and compare the recalculation. The original result remains reproducible. No alert is needed for any step.
+
+**Implementation constraint.** The existing [runner](../../backend/screeners/runner.py#L137) evaluates stored candles. The [scheduler](../../backend/screeners/scheduler.py) polls due runs. A live quote, completed candle, dated earnings figure and earlier journal observation may update at different times. Show the basis of each and never represent scheduled polling as tick-by-tick updates. Product interview in progress.
+
+### 5.60 Live NIFTY 50 movement screener · design interview
+
+**Question 4 · owner chose C.** Support editable AI-created dashboards, tables, charts and metrics, user-defined analytical formulas, historical and cross-dataset comparisons, and reusable calculations across screeners. Keep the initial view simple. Expose advanced operations progressively through conversation and directly editable controls.
+
+**Owner example.** Make it possible to scan constituents across 15 minutes, one hour, two hours and five hours without opening 50 charts. This should exercise the same editable analysis tools as other screeners. No notification required.
+
+**Proposed design.** Start with signed returns to one common as-of time, sortable by any window. Summarize breadth by window using priced and missing counts. Compare two adjacent, non-overlapping 15-minute intervals to distinguish speeding up, slowing down and reversing. Keep the direction explicit. Do not infer independent confirmation from overlapping windows. Offer a separate comparison with that stock's typical move at the same time of day when adequate historical coverage exists. Ask which reference should drive the default ranking.
+
+**Data checks.** Show incomplete windows as unavailable by default. If earlier sessions are requested, separate overnight gaps. Distinguish live estimates from completed bars. Check history and timestamps for every constituent. The [assistant history tool](../../backend/assistant/candles.py#L189) includes the 50 members only for daily data. Its index coverage alone cannot establish constituent intraday coverage. The [existing screener](../../backend/screeners/runner.py#L136) runs on stored candles. No new runtime or subscription was started.
+
+**Owner clarification · pace of movement.** “Velocity” was tentative. The experience to capture is price action suddenly feeling faster, even when the net return is small. Question 5 remains open. Test the design with a smooth move and a choppy path ending at the same price. Proposed measure: compare the sum of absolute percentage moves at a fixed sampling interval over a short window with the preceding equal window. Show net direction separately. Flag inadequate sampling, gaps and near-zero comparison values. Keep the longer return columns for context. Confirm whether to surface rapid one-way moves, two-way swings or both.
+
+### 5.61 Scalability of in-app AI research · owner decision
+
+**Both movement types confirmed.** A rapid directional move and rapid back-and-forth trading must be distinguishable. The next question adds NIFTY 50 weights and estimated point contributions to the same view. The previous question about a ranking default remains a design choice.
+
+**Scalability means a user can keep extending a question.** Support new combinations of available data, calculations, comparisons, time windows and presentations without a dedicated feature for each combination. Preserve prior definitions and filters unless the user changes them. Let the user inspect and undo the latest addition, save a variant or update the existing analysis. Reuse shared observations and compute recurring metrics in code. The model should not run on every tick.
+
+**Acceptance example.** A NIFTY 50 table goes from multi-window returns to movement intensity and direction, then weight and estimated points, then sector breakdown. Use the same window and membership basis throughout. For an intraday estimate use index level at window start × stock weight fraction at window start × signed stock return. Price distance travelled is a separate metric. Display positive, negative and net estimated contributions, actual index change, residual and coverage. Compare a stock returning to its starting price after a sharp swing with a steady gainer. Preserve full-index weights when filtering. The [existing daily logic](../../backend/market/movers.py#L96) and [brief](../../backend/assistant/briefs.py#L178) use prior-close data and cannot substitute for missing intraday baselines. Design only.
+
+### 5.62 Recording reusable research · design interview
+
+**Question 6 · owner chose C.** Compose new calculations from verified operations. If an operation or data source is missing, explain the gap and prepare a reproducible skill or code task for a development agent to implement, test and submit for review. No execution of generated code on the trading server. The owner also wants analysis data recorded for future investigation.
+
+**Proposal.** Keep shared time-stamped market inputs once, and link saved results to the exact screener revision, membership, weights, definitions, coverage and evidence available at the time. Distinguish market time from when the app learned a fact. Keep original results separate from recalculations with changed formulas or corrected data. Provide historical comparisons on demand. [Screener runs](../../backend/workflows/screener_repository.py#L165) already carry revision, timing and coverage. [Assistant workflow results](../../backend/assistant/workflows.py#L341) currently age out after 30 days for interval checks and 180 days otherwise. Decide the historical scope and retention separately before changing either.
+
+**Test case.** A price spike and reversal between periodic snapshots must remain distinguishable from a quiet interval where evidence permits. Preserve sampled movement summaries while observations arrive. Do not infer exact event order from OHLC alone. Whether to record market context outside saved analyses and held positions remains open. No collection or retention changes made.
+
+### 5.63 User-controlled recording across different analyses · 22 December 2026
+
+**Decision C.** Support broad research history, including selected market and option data outside held positions, news and events. The owner chooses what to keep and how often by telling the agent in the screener. The detailed NIFTY example illustrates the depth required across use cases. It does not mandate a particular instrument universe, retention period, capture rate or permanently active collector.
+
+**Proposed interaction.** Keep viewing, background checks, recording and notifications independent. Translate the user's instructions into a preview showing which data is already shared, which fields need new collection, sample frequency, retention, gaps and incremental cost. Ask before enabling new recurring work. Store common inputs once, version calculations and keep dated results. Use deterministic updates for repeats. Reserve AI inference for interpretation and requested synthesis. Retain evidence of failures and avoid AI or storage work on the execution path.
+
+**Illustrative capacity measurement.** Synthetic data on a development host, PyArrow 24 Zstandard level 3, one day of in-memory Parquet output extrapolated to 250 sessions, decimal units. 66 equity/index time series at one minute for 375 minutes used 143 MB/year. 88 option contracts at one minute for 390 minutes used 484 MB/year. One 50-row, 12-metric result at five-minute intervals used 91 MB/year, versus 448 MB/year every minute. Ten five-minute result sets plus the shared one-minute market series total about 1.54 GB/year. At five-second market sampling the same ten result sets plus market series total about 8.41 GB/year. These figures exclude text, per-run metadata, live database/index overhead, backups and raw ticks. Actual storage depends on the mix. No annual quota or schedule selected.
+
+A separate single-process synthetic loop handled 3,603,600 updates in 2.74 CPU seconds with 13.64 MiB peak RSS. It updated simple price movement summaries, minute indicators and ten small sorts every five minutes. It excludes transport, parsing, Greeks, database work, disk writes, model requests and competing trading traffic. The minute Parquet encoder processes peaked around 124–133 MiB including their Python runtime, libraries and in-memory output. Proposed archive work should run in bounded batches outside the trading process. No production overhead measured, no production collection enabled. Temporary synthetic scripts and output are outside the app repository.
+
+### 5.64 One personalized AI workspace · design interview
+
+**Question 8 · owner chose C.** One general assistant coordinates specialist capabilities. Personalize the home around what matters to this user. Keep it simple and intuitive even as the number of saved analyses and background checks grows.
+
+**Proposed first screen.** Put the question box and the most relevant new finding together. A finding opens a conversation with its evidence and definitions already selected. Offer more results, recent work and settings on demand. On quiet days show the last successful check and coverage instead of filling space. Distinguish stale, failed or paused checks from verified quiet. Never suppress independent trading safety notices. Preserve direct access to saved screeners, memory controls and existing links. Decide interruption preferences separately.
+
+**Question 9 · owner chose B.** Interrupt for explicit notifications and significant developments affecting holdings, active strategies or saved research. Keep unrelated discoveries in the AI workspace or daily review. Independent trading safety alerts retain their existing delivery.
+
+**Proposed attention rule.** Group related research findings for one underlying event into a single update with links to affected items. Preserve independently requested triggers and every individual evidence record. A material change can reopen the update. Current [watch notices](../../backend/assistant/store.py#L210) are in-app. [Workflow decisions](../../backend/assistant/workflows.py#L258) track divergence alerts per job. Delivery outside the app remains a separate decision.
+
+### 5.65 AI delivery and per-strategy agents · 22 December 2026
+
+**Question 10 · owner chose C.** Offer in-app updates, configurable ntfy and personalized scheduled briefings. Preserve the interruption limits in §5.64. The owner also requested an AI agent per strategy. Each can maintain a distinct research mandate and follow-up context. One general assistant coordinates findings. Never give these agents trading authority.
+
+**Planning outcome.** [§4.19](#419-in-app-ai-workspace-implementation-plan--22-december-2026) consolidates the interview into five phases. Opus 5.6 High reviewed the design in ten rounds. The first demonstration should answer the original last-hour question accurately and preserve the cohort through a follow-up. The strategy demonstration must explain a hold and refuse to silently compare different versions. No implementation, notifications, recording, deployment or changes to trading or schedule permissions in this planning step.
+
+
+### 5.66 Local assistant workspace, rehearsal and load diagnostics · 22 December 2026
+
+**Candidate only.** Base `5a235e8` plus the existing working tree. Pi Opus 5.6 High and Sonnet 5.6 worked in scoped source snapshots. Independent second reviews covered calculations, account scope and delivery. Codex integrated the patches. [User guide](../operations/2026-12-22-ai-workspace.md) and [local verification, commands and screenshots](../../_local/ai-workspace-2212/verification.md). No commit, release, trading change, real notification or production write.
+
+| Area | Local result | Remaining limit |
+| --- | --- | --- |
+| AI1 | Thread-local NIFTY 50 movement and daily technicals with explicit time, coverage and follow-ups. A previous close of 105, hourly baseline 99 and endpoint 100 counts as up for the hour and down today. Unavailable baselines cannot silently become day returns. | Supported question types only. Real feed coverage and provider behavior still need observation. |
+| AI2 | Strategy detail opens local owner, account, mode, job, version and decision evidence. Daily exceptions, missing inputs, Practice versus live comparison and fixed-leg changes since entry. Confirmed priorities are version-specific. | The strategy assistant uses structured questions and display priorities. Free-form recurring mandates, independent per-strategy conversations and full performance comparisons across arbitrary setups remain open. |
+| AI3 | Chat to draft, preview, confirm, refresh, compare, promote, record, reload and revise a single identity. Completed minute and daily evidence, index point estimates, travel, EMA, RSI, bounded formulas and lookback. | Interval polling uses completed candles. No tick stream, arbitrary price basis or expression references across saved screeners. Dated weights and corporate actions constrain coverage. |
+| AI4 | Journal links decision evidence and thesis to observed outcomes. Approved memory controls, correction and offline tests. Recording defaults off. One synthetic JSONB result measured 1,636 bytes. Expiry applies to result snapshots. | Daily storage and overhead of shared candles need a deployment pilot. No claim of complete historical replay. Remote Hindsight was simulated in tests. The separate project-memory MCP write failed in transport. |
+| AI5 | Optional in-app updates, grouped local evidence, quiet hours, digests and explicit ntfy confirmation. Pending sends recheck channel, expiry and consent. No private strategy counts on external notifications. | Delivery flag off by default. No real sends. Links cover known active exposure only. Comprehensive strategy event discovery and live availability remain open. |
+
+**Other work (§§5.56–57).** The strategy assistant shows sampled changes since entry and daily exceptions. Portfolio reports can export limited decision fields for separate SDK comparison. Missing evidence stays unknown. Existing reports may lack ranking, targets with units, fills, version or fees. The Journal and run drawer explain cost coverage. No invented itemization, historical fee schedule or accounting correction. Recent and legacy broker charges still need independent reconciliation.
+
+**Checks.** 446 backend tests, 22 additional queued-exit checks, 144 frontend tests, 13 separate research tests and three local diagnostics including the populated downgrade refusal passed. TypeScript, ESLint, Ruff, empty rollback and reapply passed. Chromium completed the synthetic 390 and 1280 px journeys with real local APIs and PostgreSQL. The disposable container was stopped. A migration for six assistant tables awaits release approval. The deployed release is unchanged.
+
+**Performance.** The ordered subscription diagnostic completed 29,930 of 29,930 no-op decisions in 600 seconds with 20 SDK processes at double speed. Maximum sampled backlog was one and p99 dispatch wait was 54.769 ms. Separately 24 simulated exit claims overlapped plan reads and all 150 decisions committed. Worst observed group p99 from tick to fake venue was 430.289 ms. The prior strict gate still failed at 7,560 commits. The 20.079 s gap remains unexplained. No evidence here replaces the original release test or full-session proof.
+
+**Verdicts.** Supervised rehearsal has synthetic coverage only. No live session or trade is authorized. Practice needs a separately deployed candidate and fresh market-session evidence. Autonomous release remains blocked by the strict load gate, unexplained gap, unverified historical attribution, deployment and market-hour proofs. Keep research separate. The next operator check is a read-only market-hour comparison of verified membership, minute coverage and one complete hourly answer before enabling recording broadly.
+
+### 5.67 Personal production deployment and verified summary refresh · 23 December 2026
+
+**Deployed pre-open.** [Release record, tests, rollback and next checks](../operations/2026-12-23-personal-rollout.md). Local manifest `87a921025436` is running on the API and web. Runner code is unchanged. Verified the backup and applied only `20261222_assistant_workspace` with explicit approval. Browser, access, health and single-writer checks passed. External delivery remains disabled. Grants and schedules match their original snapshots. An existing autonomous live schedule remains enabled and can request real execution. Two older approval-based option schedules still evaluate explicit baskets. Their runs exited and the fixed contracts expired. The recurring Practice condor is separate.
+
+**Separate approved maintenance.** Verified another backup, a fresh coherent flat broker NFO snapshot and 30 exact broker/journal matches. Rebuilt only four historical summaries through the attribution publisher in one transaction. Seven stale open rows resolved. No other projection, grant, schedule, fill or ledger changed. One existing CNC projection remains. Two historical option exits still lack explicit links in the separate ledger.
+
+**Personal use.** Research and supervised Practice passed pre-open checks. The three main rosters and previous-close coverage were complete. TECHM has a discontinuity and 30-session contributions lack dated evidence. Check live feeds, minute endpoints and notifications during the session. The strict mixed-load gate, 20.079-second gap, recovery and §4.9 evidence remain unresolved. No release of unattended autonomy and no new real-money proof.
+
+### 5.68 Neutral premium research · 23 December 2026
+
+[Paired NIFTY experiment](2026-12-23-nifty-neutral-premium.md). Use a single snapshot to compare a protected ATM straddle and a protected delta-selected strangle in isolated simulations. Separate net direction, two-way movement and concentration. Evaluate common barriers, executable costs and adverse fills before trying adjustments. Two synthetic previews and relevant builder and protection tests passed, 78 checks total. The study remains a proposal. No recording, setup, deployment or order for this strategy. H1 remains the simpler supervised spread subject to separate approval.
+
+### 5.69 Release source and schedule review · 23 December 2026
+
+Application source committed as `fe6f71f`. All runtime files match the production manifest. The sole build-context difference is a local frontend README. Repeated the 78 focused options checks. The [neutral plan](2026-12-23-nifty-neutral-premium.md) now specifies a testable structure selector, an early-close comparison and a separate one-adjustment experiment. No execution or schedule change. A scheduled evaluation alone does not imply an entry. Check the pinned source, exact expiry, prior run state, environment and authority.

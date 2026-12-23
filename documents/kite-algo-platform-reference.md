@@ -108,6 +108,7 @@ plans.
 | 08:00 | token refresh, retried every 30 s |
 | 08:20 | instruments |
 | 08:40 | Daily Nifty50, NiftyBank and Nifty500 members, monthly factor check and quote refresh for the two weighted lists. A late start checks today's state. Retry failures every five minutes before 09:00 and every 30 minutes thereafter until the day ends. |
+| 08:45 | Recheck the previous verified daily close on trading mornings. Count calendar lookup time against the deadline, the earlier of 09:05 IST and ten minutes before open. Skip if less than ten minutes remain. The scheduler stops waiting at the deadline. A blocking request already running in a thread can finish later. No morning history warm-up. See [scheduler](../backend/broker_api/market/daily_candle_finalization.py). |
 | 16:00 | Daily candle finalisation followed by bounded index member history repair on scheduled trading days |
 
 Sources: `backend/app/schedulers.py:50-417`, `backend/broker_api/broker_api.py:1045-1055`,
@@ -554,6 +555,8 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 
 ### 4.5 SDK available to strategy code (`sdk/python/kite_algo_worker`)
 
+The [import guide](../frontend-next/features/strategies/components/sdk-draft-guide.tsx) provides copyable local ETF project commands. The [portfolio explanation](../frontend-next/features/strategies/components/portfolio-decision.tsx) shows the recorded breadth and allocation for NIFTY 500 Momentum & Mean Reversion. Neither panel places orders or changes a schedule.
+
 - **Imports and logs.** The package root defers client imports until they are requested. Hosted startup still loads the sync transport when attaching to a run. `ManagedRun.log_decision_event` forwards the attached session nonce. Pass `decision_type`, `action` and `summary` to `ctx.log_decision`. Strategy attribution returns `account_id` (`__init__.py`, `managed_run.py`, `examples/hosted_platform/autonomy/recipes.py`).
 - **Entry point.** `main(ctx)` receives a `ChildContext` with params, client, run, scratch, `execution_mode`,
   `progress`, `request_execution` and `owned_work` (`hosted.py:36-58,134-144`).
@@ -612,6 +615,8 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 ## 5. Proposal → plan → admission → execution
 
 ### 5.1 Proposals (`backend/strategies/proposals.py`)
+
+Both [plan detail handlers](../backend/api/routers/strategies.py) use FastAPI's synchronous worker pool. If the catalog has changed, [invalidation](../backend/strategies/proposals.py) resolves stored symbols in batches by exchange. This keeps synchronous lookups off the event loop. It makes no change to execution authority.
 
 - **Identity.** `UNIQUE(strategy_id, evaluation_id)` on `strategy_plans` (`attribution_models.py`). Evaluation kinds
   are `scheduled_occurrence` and `run_now`.
@@ -1043,8 +1048,13 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 
 ## 7. Protection (risk exits)
 
-- **Generic runtime: EXISTS.** Ticks schedule affected runs after a 250 ms debounce and order updates schedule every
-  exit-in-flight run; the 5 s loop remains a watchdog (`WORKER_PROTECTION_ENABLED`,
+- **Generic runtime: EXISTS.** The first tick schedules an immediate evaluation. Further ticks within 250 ms
+  coalesce into a trailing pass. Routing uses the latest successfully completed token map. A pending refresh
+  cannot suppress an earlier success, and a late older result cannot overwrite newer routing. After removing
+  listeners, graceful shutdown waits up to five seconds for scheduled work. The timeout logs unresolved work
+  and leaves any ongoing evaluation running until process shutdown. A crash can interrupt an exit.
+  See [scheduler](../backend/api/services/protection_scheduler.py) and [shutdown](../backend/app/background.py).
+  Order updates schedule every exit-in-flight run. The 5 s loop remains a watchdog (`WORKER_PROTECTION_ENABLED`,
   `WORKER_PROTECTION_INTERVAL_SECONDS`). Watchdog runs are evaluated concurrently (default 8), with a per-run lock
   preventing overlapping in-process evaluation. Option protection checks in-memory prices first. Missing,
   stale or invalid index and leg observations share a Redis MGET bounded to 100 ms per evaluation.
@@ -1220,6 +1230,8 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
 
 **Journal review.** A [daily review](../backend/assistant/journal_review.py) counts saved intentions, recorded fills and exceptions scoped to owner and environment. Missing evidence can include requests waiting for approval. Fees are based on settled trades.
 
+**Assistant workspace · DEPLOYED (23 Dec 2026).** [Release checks and data limits](operations/2026-12-23-personal-rollout.md). [Guide, examples and constraints](operations/2026-12-22-ai-workspace.md). [Turn handling](../backend/assistant/service.py) validates bounded market analyses locally and guards Pi responses. [Intraday movement](../backend/assistant/intraday.py) uses common minute endpoints from a verified session. [Daily technicals](../backend/assistant/technicals.py) uses dated observations. Only a confirmed interval definition with recording enabled requests [shared minute capture](../backend/broker_api/market/candle_aggregator.py). [Screeners](../frontend-next/features/assistant/components/analysis-library.tsx) uses the existing research scheduler and versioned previews. [Strategy context](../backend/assistant/strategy_context.py) and [since entry](../backend/assistant/since_entry.py) use local evidence. Preferences and [optional delivery](../backend/assistant/delivery.py) depend on migration `20261222_assistant_workspace`. Delivery requires a separate flag and confirmation. Raw journal and strategy evidence stays local. Approval, risk and exit authority remain unchanged.
+
 **Assistant page and Journal mode.** The [AI page](../frontend-next/features/assistant/components/assistant-home.tsx) runs outside the Journal layout. Only Tools needs the starting mode for Ask Journal. It reads the explicit link mode, then the saved session mode, then defaults to live if neither is available. The selection only scopes the journal query. Verify a signed-in browser renders Today and both Tools modes, since a successful HTTP response alone cannot detect a client render failure.
 
 **Index weights.** [Monthly ingestion](../backend/broker_api/instruments/index_monthly.py) reads the previous completed month’s [NSE Indices archive](https://www.niftyindices.com/reports/monthly-reports). The [scheduler](../backend/app/schedulers.py) refreshes the roster first. Each index uses its own reported index market cap divided by the same day’s closing price. The [publisher](../backend/broker_api/instruments/index_ingestion.py) requires a full match, checks the printed weights and prevents an older report from replacing a newer manual confirmation. Only a complete price basket supplies derived weights. A new stock may have to wait for a matching monthly report or a full manual review. Share, float and cap changes between reports can affect estimates. History starts at observation time. The API image includes `pdftotext` from `poppler-utils`.
@@ -1318,7 +1330,7 @@ nothing else. The phone header links entry status to Safety independently of rea
 
 ## 12. Known gaps, ranked by production risk
 
-**Optional assistant · PARTIAL.** The deployed app passed the 21 December pre-open checks. Hindsight is enabled for approved labels. Synthetic bank retention, recall, reflection and removal passed. Real stock-news coverage, live session sampling and resource overhead remain unqualified. Weekly suggestions require explicit approval. Follows deliver in-app only. The assistant is opt-in and outside execution.
+**Optional assistant · PARTIAL.** The workspace passed the 23 December pre-open API and browser checks. Dated NIFTY rosters begin on 21 December. Incomplete windows withhold point attribution. Hindsight is enabled for approved labels. Synthetic bank retention, recall, reflection and removal passed. Real stock-news coverage, live session sampling and resource overhead remain unqualified. Weekly suggestions require explicit approval. External delivery is deployed but disabled. Follows remain in-app only. The assistant is opt-in and outside execution.
 
 **Option ownership · PARTIAL (18 Dec 2026).** Governed live increases now refuse shared
 contracts in either direction. Existing ambiguous ownership requires reconciliation. Protection
