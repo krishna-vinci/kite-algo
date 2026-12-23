@@ -2193,3 +2193,18 @@ python3 -B _local/readiness-2312/summary.py
 ```
 
 **10:20 deployed analysis.** The one-day timer ran `bash _local/readiness-2312/hour.sh`. The storage-only control had insufficient minutes. The deployed evaluator fetched 51 series directly. For 09:20–10:20 IST it reported 17 up, 33 down, zero unchanged and a NIFTY 50 move of −0.12%. The independent calculation used the same raw Kite bars and the verified pre-open roster. The set of gainers, all 50 net returns and all 50 sums of absolute minute changes agreed. TECHM was down 0.03% net with 6.84% cumulative absolute movement. Point contributions are estimates. First response 16.49 s, cached repeat 12 ms. The check ran through the question parser and deployed evaluator, without a browser or model request. A separate post-release sample from 10:12:02 to 10:21:12 recorded 111 healthy watchdog reads out of 111. At 10:20 the same Practice condor was active and a fresh Kite read showed zero open NFO positions. Private evidence under `_local/history-2312/hour.log` and `_local/readiness-2312/post_release_watchdog.jsonl`.
+
+### 5.74 Daily index repair · 23 December 2026
+
+The normal close pass finalizes the configured universe. Its default NIFTY 500 scope omitted the two smaller index trackers. The bounded, insert-only warm-up now includes **each eligible tracker** alongside its constituents. A missing or ambiguous NSE identity is reported as pending and never guessed. No extra scheduler or increased fetch budget. The production API at 10:11 predates this change.
+
+The read-only coverage query for 253 completed sessions returned 503 unique instruments. Only the 21 and 22 December closes were missing from each of NIFTY 50 and NIFTY BANK. NIFTY 500 was complete. A separate dry run verified all four Kite OHLC rows against the exchange calendar. This establishes the repair scope, not completion of the insert.
+
+Verification used the disposable PostgreSQL instance on port 15433. Fourteen unit checks, two integration checks and lint passed.
+
+```sh
+export PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test
+.venv/bin/python -m pytest tests/broker_api/test_daily_candle_finalization.py tests/assistant/test_candles.py -q -x --tb=short --disable-warnings
+ASSISTANT_TEST_PG=1 .venv/bin/python -m pytest tests/integration/test_assistant_candles_postgres.py -q -x --tb=short --disable-warnings
+.venv/bin/ruff check backend/broker_api/market/index_history.py tests/integration/test_assistant_candles_postgres.py --output-format concise
+```

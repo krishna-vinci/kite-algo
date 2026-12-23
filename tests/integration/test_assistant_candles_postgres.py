@@ -97,9 +97,9 @@ def test_nifty500_prioritizes_missing_sessions_and_never_invents_listing_history
                 return []
             return [dict(date=start, open=10, high=11, low=9, close=10, volume=100)]
 
-    def run(budget):
+    def run(budget, **options):
         return asyncio.run(index_history.repair_member_history(
-            engine, Source(None), days[-1], now=now, budget=budget))
+            engine, Source(None), days[-1], now=now, budget=budget, **options))
 
     try:
         with engine.begin() as db:
@@ -107,6 +107,9 @@ def test_nifty500_prioritizes_missing_sessions_and_never_invents_listing_history
                 CREATE TEMP TABLE index_refresh_state AS
                   SELECT 'Nifty500' AS source_list, true AS complete, 500 AS expected_member_count,
                          500 AS actual_member_count, CAST(:now AS timestamptz) AS last_success_at;
+                CREATE TEMP TABLE kite_indices (instrument_token bigint, exchange text, tradingsymbol text);
+                INSERT INTO kite_indices VALUES
+                  (503,'NSE','NIFTY 500'), (504,'NSE','NIFTY 50'), (505,'NSE','NIFTY BANK');
                 CREATE TEMP TABLE kite_ticker_tickers AS
                   SELECT 'Nifty500' AS source_list, 'NSE' AS exchange, i AS instrument_token,
                          'S' || i AS tradingsymbol, CAST(:now AS timestamptz) AS last_refreshed_at
@@ -119,6 +122,11 @@ def test_nifty500_prioritizes_missing_sessions_and_never_invents_listing_history
                     - n * interval '1 day', 10,11,9,10,100
                 FROM generate_series(1,500) i CROSS JOIN generate_series(0,252) n
                 WHERE NOT (i=1 AND n>4) AND NOT (i=2 AND n=8);
+                INSERT INTO historical_candles
+                  SELECT i, interval, ts, open, high, low, close, volume
+                  FROM historical_candles CROSS JOIN generate_series(503,505) i
+                  WHERE instrument_token=3 AND
+                    (i=503 OR ts < date_trunc('day', CAST(:now AS timestamptz), 'Asia/Kolkata'));
             """), {"now": now})
         short_only = dict(requests=1, short_history=["S1"], pending=[],
                           listing_dates_verified=False, unavailable_rosters=["Nifty50", "NiftyBank"])
@@ -143,13 +151,19 @@ def test_nifty500_prioritizes_missing_sessions_and_never_invents_listing_history
                   FROM historical_candles CROSS JOIN generate_series(501,502) i
                   WHERE instrument_token=2 AND ts < date_trunc('day', CAST(:now AS timestamptz), 'Asia/Kolkata');
             """), {"now": now})
+        # A restricted pass must not fetch the other basket or its index.
+        assert run(2, source_lists=["Nifty50"]) == {**short_only, "requests": 2, "unavailable_rosters": []}
+        assert sorted(calls[2:4]) == [(i, days[-1], days[-1]) for i in (501, 504)]
         assert run(3) == {**short_only, "requests": 3, "unavailable_rosters": []}
-        assert sorted(calls[2:4]) == [(i, days[-1], days[-1]) for i in (501, 502)]
-        assert calls[4] == (1, days[0], days[-6])
+        assert sorted(calls[4:6]) == [(i, days[-1], days[-1]) for i in (502, 505)]
+        assert calls[6] == (1, days[0], days[-6])
+        with engine.begin() as db:
+            db.execute(text("INSERT INTO kite_indices VALUES (506,'NSE','NIFTY BANK')"))
+        assert run(0)["pending"] == ["NIFTY BANK"]
         with engine.begin() as db:
             db.execute(text("UPDATE index_refresh_state SET complete=false"))
         with pytest.raises(ValueError, match="roster"):
             run(2)
-        assert len(calls) == 5
+        assert len(calls) == 7
     finally:
         engine.dispose()
