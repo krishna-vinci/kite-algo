@@ -116,8 +116,7 @@ Sources: `backend/app/schedulers.py:50-417`, `backend/broker_api/broker_api.py:1
 
 **Index history · EXISTS in source.** [The warm-up](../backend/broker_api/market/index_history.py) checks 253 final NSE sessions across fresh NIFTY 50, Bank and 500 rosters. The 23 December source change also checks the NSE tracker for each complete basket in the same pass. A missing or ambiguous tracker stays pending. The normal overwrite scope is unchanged. Overlapping members share the budget. A missing basket is reported separately, and explicit source restrictions also apply to repair. Calendar coverage must include today in IST. It uses the existing rate-limited historical reader and insert-only gap repair, with up to 40 ranges per pass and three per symbol. Missing latest and internal bars have priority over missing prefixes. The original three-session close correction still refreshes existing bars. A partial close with only empty responses among its failures may still warm other stocks. Transport failures or zero successes skip warm-up. The job records pending gaps and short histories separately. A short history does not prove a recent listing.
 
-**Runtime efficiency (finance-app):** Rare-path heavy libraries stay lazy (`mibian` and the fundamentals/pandas
-chain), while the tick and option-snapshot JSON paths use `orjson` through `backend/shared/fastjson.py`.
+**Runtime efficiency (finance-app).** The [NIFTY checklist](../backend/assistant/nifty_report.py) imports the SDK indicators on first use. A checklist or worker indicator request can load pandas for the remaining process lifetime. The tick and option-snapshot JSON paths use `orjson` through `backend/shared/fastjson.py`.
 Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc at two arenas via
 `MALLOC_ARENA_MAX=2`, and startup performs `gc.collect()` followed by `gc.freeze()` before serving.
 
@@ -165,8 +164,9 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   original accepted timestamp and count, even when other exchanges advance the published generation.
   Acceptance marks missing contracts expired or retired and keeps the rows
   (`backend/broker_api/instruments/catalog.py:436-521,581-590,758-768,1000-1010`).
+  The publisher streams staging values to the driver in pages. The [Go store](../market-runtime/internal/instruments/store.go) shares symbol storage across its two indexes.
   The scheduled job downloads, publishes, upserts the legacy instrument table, and backfills on
-  a worker thread. Its PostgreSQL lock spans the job through Go's cache reload acknowledgement
+  a worker thread. The underlying backfill reads 1,000 instruments at a time by token and flushes each batch within the same transaction. Its PostgreSQL lock spans the job through Go's cache reload acknowledgement
   (`backend/broker_api/broker_api.py`).
   After two consecutive trading days on retained data, the publisher schedules one owner alert per exchange
   per trading day, including on failed refresh attempts. Alerts require verified calendar coverage. NSE, BSE,
@@ -1203,6 +1203,9 @@ Both [plan detail handlers](../backend/api/routers/strategies.py) use FastAPI's 
   including legs, charges, exit evidence, incidents and an automatic daily review. Audited fill reassignment
   is shared by the option ledger, attribution and journal. Strategy Performance and the Analytics comparison
   use the same closed trades. A text confirmation of a flat position is separate from the exit reason. When no reason was recorded on the trigger or run, the journal checks the matching exit stage and otherwise shows unknown. See [Journal v3 API](plans/api/journal-v3.md).
+  The [position lookup](../backend/journaling/repositories/strategy_trades.py) walks the existing observation index by instrument and product within the account and mode, then reads the latest mark through the requested cutoff. Existing observation history is preserved.
+  The [Practice journal trigger](../backend/alembic/versions/20261223_paper_minute_marks.py) records openings, position changes and closes immediately. During price-only updates the current position holds the newest tick. The next minute's first update, a position change or removal archives the preceding mark at its actual timestamp. A historical cutoff inside a minute can return an earlier mark. No synthetic ticks are added. Live reconciliation and option protection observations retain their existing cadence.
+  [Strategy P&L](../backend/journaling/strategy_pnl.py) and [idea summaries](../backend/api/services/strategy_ideas.py) seek the latest non-null option MTM through each cutoff for episodes still open in the fill ledger. [Journal detail](../backend/journaling/strategy_journal.py) keeps the observation path for relevant trades, including index-only rows for entry and exit movement. Option protection triggers and freshness checks are unchanged.
   Day trades carry idea ID, idea name, and setup label. The Performance endpoint accepts an idea ID
   for a rollup of its setups in the selected environment. Analytics supports `group=idea`
   alongside the setup and template groupings.

@@ -174,6 +174,34 @@ def _view_stats(engine):
     return int(generations), int(total), int(mcx)
 
 
+def test_underlying_backfill_batches_stay_in_one_transaction(engine):
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session
+    from backend.broker_api.broker_api import _parse_and_backfill_underlying
+
+    with engine.connect() as conn:
+        conn.execute(text("""
+            CREATE TEMP TABLE kite_instruments ON COMMIT DROP AS
+            SELECT i AS instrument_token, 'FAKE' || i AS tradingsymbol,
+                   CASE WHEN i=2501 THEN 'OTHER' ELSE 'EQ' END AS instrument_type,
+                   CASE WHEN i=1 THEN 'KEEP' END AS underlying, NULL::text AS option_type
+            FROM generate_series(1,2501) i
+        """))
+        with Session(conn, join_transaction_mode="create_savepoint") as db:
+            @event.listens_for(db, "after_flush", once=True)
+            def fail_first_batch(session, context):
+                assert len(session.dirty) <= 1000
+                raise RuntimeError("rollback test")
+
+            with pytest.raises(RuntimeError, match="rollback test"):
+                _parse_and_backfill_underlying(db)
+            assert db.scalar(text("SELECT count(underlying) FROM kite_instruments")) == 1
+            assert _parse_and_backfill_underlying(db) == dict(processed=2500, updated=2499, skipped=1)
+            assert _parse_and_backfill_underlying(db, only_nulls=False) == dict(
+                processed=2501, updated=1, skipped=2500,
+            )
+
+
 def test_full_then_scoped_refresh_keeps_single_generation(engine, publisher_factory):
     publisher = publisher_factory()
 

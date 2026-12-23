@@ -15,8 +15,9 @@ from tests.integration.test_durable_strategy_attribution_postgres import (
 from backend.journaling.fill_reassignment import ReassignmentConflict, reassign_live_fill
 from backend.journaling.live_projector import LiveJournalProjector
 from backend.journaling.repository import JournalRepository
+from backend.journaling.repositories.strategy_trades import POSITION_OBSERVATIONS
 from backend.journaling.strategy_journal import StrategyJournal, load_trades
-from backend.journaling.strategy_pnl import strategy_pnl
+from backend.journaling.strategy_pnl import strategy_pnl, strategy_pnl_by_setup
 from backend.options.execution.plan_binding import option_run_ledger_consistent
 from backend.strategies.attribution import SqlAttributionStore, StrategyAttributionService
 
@@ -236,6 +237,78 @@ def _protection_metric_snapshot(sf, option_run_id, observed_at, mtm, index):
     """, {"metadata": json.dumps(metadata), "run": option_run_id})
 
 
+def test_latest_mark_per_product_at_cutoff_is_account_and_mode_scoped(request):
+    sf = request.getfixturevalue("disposable_db")
+    _exec(sf, """
+        INSERT INTO public.journal_v3_position_observations VALUES
+            ('paper','A',10,'CNC','2026-12-15',1,90),
+            ('paper','A',10,'CNC','2026-12-16',2,95),
+            ('paper','A',10,'CNC','2026-12-17',3,100),
+            ('paper','A',10,'MIS','2026-12-15',0,NULL),
+            ('paper','A',20,'CNC','2026-12-17',4,110),
+            ('paper','A',30,'CNC','2026-12-15',5,120),
+            ('live','A',10,'MIS','2026-12-16',6,130),
+            ('paper','B',10,'MIS','2026-12-16',7,140)
+    """)
+    args = dict(environment="paper", account="A", cutoff="2026-12-16")
+    rows = _rows(sf, POSITION_OBSERVATIONS, args)
+    assert [(r.instrument_token, r.product, r.quantity, r.mark) for r in rows] == [
+        (10, "CNC", 2, 95), (10, "MIS", 0, None), (30, "CNC", 5, 120)
+    ]
+    assert not _rows(sf, POSITION_OBSERVATIONS, dict(args, cutoff="2026-12-14"))
+
+
+def test_practice_minute_marks_keep_current_ticks_and_position_changes(disposable_db):
+    sf = disposable_db
+    seed_paper_account(sf)
+    _exec(sf, """
+        INSERT INTO public.paper_positions
+            (account_scope, instrument_token, net_quantity, average_price, updated_at)
+        VALUES ('kite:paper-a', 101, -2, 100, '2026-12-16T04:00:01Z')
+    """)
+
+    def update(at, qty, pnl):
+        _exec(sf, """
+            UPDATE public.paper_positions SET updated_at = :at, net_quantity = :qty, unrealized_pnl = :pnl
+            WHERE account_scope = 'kite:paper-a' AND instrument_token = 101
+        """, {"at": f"2026-12-16T04:{at}Z", "qty": qty, "pnl": pnl})
+
+    def history():
+        return [tuple(row) for row in _rows(sf, """
+            SELECT to_char(observed_at AT TIME ZONE 'UTC', 'MI:SS'), quantity, mark
+            FROM public.journal_v3_position_observations
+            WHERE environment = 'paper' AND account_id = 'kite:paper-a' AND instrument_token = 101
+            ORDER BY observed_at
+        """)]
+
+    update("00:04", -2, 4)
+    update("00:55", -2, 10)
+    assert _scalar(sf, "SELECT unrealized_pnl FROM public.paper_positions WHERE instrument_token = 101") == 10
+    assert history() == [("00:01", -2, 100)]
+    update("01:03", -2, 6)
+    update("01:20", -2, 8)
+    update("01:44", -1, 4)
+    update("01:53", 0, 0)
+    assert history() == [
+        ("00:01", -2, 100), ("00:55", -2, 95), ("01:20", -2, 96),
+        ("01:44", -1, 96), ("01:53", 0, None),
+    ]
+    update("01:57", 1, 0)
+    update("03:12", 1, 7)
+    _exec(sf, "DELETE FROM public.paper_positions WHERE instrument_token = 101")
+    assert history()[-2:] == [("01:57", 1, 100), ("03:12", 1, 107)]
+
+
+def test_option_protection_retains_both_ticks_in_one_minute(disposable_db):
+    sf = disposable_db
+    _seed_strategy(sf, "opt")
+    _option(sf, "opt", seed_generation(sf, published_at="2026-12-16T03:00:00Z"))
+    _protection_metric_snapshot(sf, "opt-opt", "2026-12-16T04:01:00+00:00", 20, 25712)
+    _protection_metric_snapshot(sf, "opt-opt", "2026-12-16T04:01:01+00:00", -46, 25730)
+    assert _scalar(sf, """SELECT array_agg(mtm ORDER BY observed_at)
+        FROM public.journal_v3_protection_observations WHERE option_run_id = 'opt-opt'""") == [20, -46]
+
+
 def test_overnight_code_pnl_today_is_the_change_since_prior_close(disposable_db):
     sf = disposable_db
     _seed_strategy(sf, "code", account="kite:paper-a", mode="paper")
@@ -271,6 +344,32 @@ def test_overnight_code_pnl_today_is_the_change_since_prior_close(disposable_db)
         assert context.averages[("code", "paper")] == {(738561, "CNC"): 90}
     finally:
         pnl_context.reset(token)
+
+
+def test_summary_pnl_uses_latest_priced_mark_at_cutoff(request):
+    sf = request.getfixturevalue("disposable_db")
+    _seed_strategy(sf, "opt")
+    _option(sf, "opt", seed_generation(sf, published_at="2026-12-16T03:00:00Z"))
+    _option_fill(sf, "opt", "entry", "BUY", minute=0, price=100)
+    _exec(sf, """
+        INSERT INTO public.journal_v3_protection_observations VALUES
+            ('opt-opt','2026-12-16T03:59Z',1000,25000),
+            ('opt-opt','2026-12-16T04:01Z',20,25001),
+            ('opt-opt','2026-12-16T04:02Z',-46,25002),
+            ('opt-opt','2026-12-16T04:03Z',NULL,25003),
+            ('opt-opt','2026-12-16T04:09Z',300,25004)
+    """)
+    for minute, expected in [(0, None), (1, 20), (3, -46), (8, -46), (9, 300)]:
+        cutoff = NOW.replace(hour=4, minute=minute)
+        with sf() as db:
+            full, _ = load_trades(db, environment="live", strategy_id="opt", cutoff=cutoff)
+        summary = strategy_pnl("opt", "live", session_factory=sf, now=cutoff)
+        assert summary["total"] == full[0]["pnl"]["gross"] == expected
+        assert summary["as_of"] == full[0]["pnl"]["as_of"]
+        with sf() as db:
+            setups = strategy_pnl_by_setup(db, owner=OWNER, environment="live", now=cutoff, summary_only=True)
+            assert setups["opt"][0] == summary
+    assert full[0]["max_drawdown"] == 66
 
 
 def test_trigger_evidence_metrics_and_incidents(disposable_db):

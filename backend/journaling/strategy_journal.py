@@ -30,15 +30,26 @@ def review_refresh_due(now, previous, interval):
     return previous < close <= now
 
 
-def _evidence(db, runs, workers, cutoff, *, observations=True):
+def _evidence(db, runs, workers, cutoff, *, mark_runs, observations):
     args = {"option_runs": list(runs), "workers": list(workers), "cutoff": cutoff}
     marks = defaultdict(list)
-    if runs and observations:
-        for row in _rows(db, """
+    if mark_runs and observations:
+        args["mark_runs"] = list(mark_runs)
+        # P&L needs the last priced mark. Full trade views also need the path
+        # for drawdown and index movement, including index-only observations.
+        query = """
+            SELECT o.* FROM unnest(CAST(:mark_runs AS text[])) AS r(id)
+            CROSS JOIN LATERAL (
+                SELECT * FROM public.journal_v3_protection_observations
+                WHERE option_run_id = r.id AND observed_at <= :cutoff AND mtm IS NOT NULL
+                ORDER BY observed_at DESC LIMIT 1
+            ) o
+        """ if observations == "latest" else """
             SELECT * FROM public.journal_v3_protection_observations
-            WHERE option_run_id = ANY(:option_runs) AND observed_at <= :cutoff
+            WHERE option_run_id = ANY(:mark_runs) AND observed_at <= :cutoff
             ORDER BY observed_at
-        """, args):
+        """
+        for row in _rows(db, query, args):
             marks[row["option_run_id"]].append(row)
     triggers = defaultdict(list)
     if not workers and not runs:
@@ -159,7 +170,17 @@ def load_trades(
                     open_costs[key] = round(float(pos.average), 4)
         workers = {fill["worker_run"] for fill in fills if fill["worker_run"]}
         workers.update(run["worker_run_id"] for run in runs.values() if run["worker_run_id"])
-        marks, triggers = _evidence(db, runs, workers, cutoff, observations=observations)
+        mark_runs = {
+            episode.option_run_id for episode in folded
+            if episode.option_run_id in runs and (
+                episode.closed_at is None or (
+                    observations != "latest" and (day_start is None or episode.closed_at >= day_start)
+                )
+            )
+        }
+        marks, triggers = _evidence(
+            db, runs, workers, cutoff, mark_runs=mark_runs, observations=observations,
+        )
         account_trades = []
         for episode in folded:
             run_id = episode.option_run_id

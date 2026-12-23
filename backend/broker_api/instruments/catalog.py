@@ -632,7 +632,8 @@ class CatalogRefreshPublisher:
         return alerts
 
     def _stage_rows(self, cur: Any, generation_id: str, exchange: str, rows: Sequence[Mapping[str, Any]]) -> None:
-        values = [
+        # Let execute_values serialize one page at a time, even on expiry days.
+        values = (
             (
                 generation_id,
                 exchange,
@@ -655,7 +656,7 @@ class CatalogRefreshPublisher:
                 json.dumps(row["raw_record"], default=str),
             )
             for row in rows
-        ]
+        )
         psycopg2.extras.execute_values(
             cur,
             """

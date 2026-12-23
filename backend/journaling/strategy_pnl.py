@@ -54,19 +54,23 @@ def strategy_pnl(strategy_id: str, environment: str, *, session_factory=None, no
     with journal.session_factory() as db:
         trades, _ = load_trades(
             db, environment=environment, strategy_id=strategy_id, cutoff=now, open_costs=open_costs,
+            observations="latest",
         )
         prior = []
         if any(_is_active(trade) for trade in trades):
             prior, _ = load_trades(
                 db, environment=environment, strategy_id=strategy_id,
-                cutoff=_prior_cutoff(now), historical=True,
+                cutoff=_prior_cutoff(now), historical=True, observations="latest",
             )
     return pnl_from_trades(trades, prior)
 
 
-def strategy_pnl_by_setup(db, *, owner, environment, now, idea_id=None):
-    """Read evidence in one pass per environment and use the setup P&L calculation."""
-    current, _ = load_trades(db, environment=environment, owner=owner, idea_id=idea_id, cutoff=now)
+def strategy_pnl_by_setup(db, *, owner, environment, now, idea_id=None, summary_only=False):
+    """Setup summaries need the latest P&L, detailed trades also need the intratrade path."""
+    current, _ = load_trades(
+        db, environment=environment, owner=owner, idea_id=idea_id, cutoff=now,
+        observations="latest" if summary_only else True,
+    )
     trades = defaultdict(list)
     for trade in current:
         trades[trade["strategy_id"]].append(trade)
@@ -74,7 +78,7 @@ def strategy_pnl_by_setup(db, *, owner, environment, now, idea_id=None):
     if any(_is_active(trade) for trade in current):
         rows, _ = load_trades(
             db, environment=environment, owner=owner, idea_id=idea_id,
-            cutoff=_prior_cutoff(now), historical=True,
+            cutoff=_prior_cutoff(now), historical=True, observations="latest",
         )
         for trade in rows:
             prior[trade["strategy_id"]].append(trade)

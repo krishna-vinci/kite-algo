@@ -26,7 +26,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from backend.app.auth import require_app_user
 from backend.app.database import SessionLocal, database, engine
@@ -464,6 +464,22 @@ def _import_all_instruments(kite: KiteConnect):
         "results": results,
     }
 
+def _backfill_instruments(session: Session, only_nulls: bool):
+    query = session.query(KiteInstrument).options(load_only(
+        KiteInstrument.tradingsymbol, KiteInstrument.instrument_type,
+        KiteInstrument.underlying, KiteInstrument.option_type,
+    )).order_by(KiteInstrument.instrument_token)
+    if only_nulls:
+        query = query.filter(KiteInstrument.underlying.is_(None))
+
+    # Updating underlying changes the filtered set. Seek by token instead of offset.
+    page = query
+    while rows := page.limit(1000).all():
+        yield from rows
+        session.flush()
+        page = query.filter(KiteInstrument.instrument_token > rows[-1].instrument_token)
+
+
 def _parse_and_backfill_underlying(session: Session, only_nulls: bool = True) -> Dict[str, int]:
     """
     Internal helper to populate 'underlying' and 'option_type' columns in 'kite_instruments'.
@@ -481,17 +497,10 @@ def _parse_and_backfill_underlying(session: Session, only_nulls: bool = True) ->
     skipped_count = 0
 
     try:
-        if only_nulls:
-            instruments_to_process = session.query(KiteInstrument).filter(KiteInstrument.underlying == None).all()
-            logger.info(f"Starting backfill for {len(instruments_to_process)} instruments where underlying is NULL.")
-        else:
-            instruments_to_process = session.query(KiteInstrument).all()
-            logger.info(f"Starting full backfill for {len(instruments_to_process)} instruments.")
-        
         # Regex to extract underlying symbol from tradingsymbol for stock derivatives
         underlying_symbol_regex = re.compile(r"^([A-Z0-9.&-]+?)(?:\d{2}(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[A-Z]?\d*|(?:\d{2}[JFMASOND][\dCEPE]*))", re.IGNORECASE)
 
-        for instrument in instruments_to_process:
+        for instrument in _backfill_instruments(session, only_nulls):
             processed_count += 1
             tradingsymbol = instrument.tradingsymbol
             current_underlying = instrument.underlying
@@ -537,7 +546,7 @@ def _parse_and_backfill_underlying(session: Session, only_nulls: bool = True) ->
                 updated_count += 1
             else:
                 skipped_count += 1
-        
+
         session.commit()
         logger.info(f"Backfill completed: Processed {processed_count}, Updated {updated_count}, Skipped {skipped_count} instruments.")
         return {"processed": processed_count, "updated": updated_count, "skipped": skipped_count}

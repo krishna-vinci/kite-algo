@@ -199,6 +199,7 @@ def read_ideas(db, owner, ideas, *, detail=False, now=None):
     modes = {_setup_mode(strategy, hosted) for strategy, hosted, _ in rows}
     by_mode = {mode: strategy_pnl_by_setup(
         db, owner=owner, environment=mode, now=now, idea_id=ids[0] if len(ids) == 1 else None,
+        summary_only=True,
     ) for mode in modes if mode in {"paper", "live"}}
     empty_pnl = pnl_from_trades([], [])
     grouped = defaultdict(list)

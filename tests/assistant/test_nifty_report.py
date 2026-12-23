@@ -1,9 +1,24 @@
 import json
+import subprocess
+import sys
 from datetime import date, timedelta
 
 import pytest
 
 from backend.assistant.nifty_report import build_nifty_report
+
+
+def test_importing_nifty_report_does_not_load_indicator_stack():
+    # The rest of the test process may already have imported pandas.
+    subprocess.run(
+        [sys.executable, "-c", (
+            "import sys\n"
+            "from backend.assistant import nifty_report\n"
+            "assert 'kite_algo_worker.indicators' not in sys.modules\n"
+            "assert 'pandas' not in sys.modules"
+        )],
+        check=True,
+    )
 
 
 def _inputs():

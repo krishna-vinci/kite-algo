@@ -122,6 +122,35 @@ POSITIONS = {
 }
 
 
+# Walk the primary key once per instrument/product, then seek the latest mark
+# at the cutoff. A historical cutoff must also skip all later ticks efficiently.
+POSITION_OBSERVATIONS = """
+    WITH RECURSIVE keys AS (
+        (SELECT instrument_token, product
+         FROM public.journal_v3_position_observations
+         WHERE environment = :environment AND account_id = :account
+         ORDER BY instrument_token, product LIMIT 1)
+        UNION ALL
+        SELECT nxt.* FROM keys k CROSS JOIN LATERAL (
+            SELECT instrument_token, product
+            FROM public.journal_v3_position_observations
+            WHERE environment = :environment AND account_id = :account
+              AND (instrument_token, product) > (k.instrument_token, k.product)
+            ORDER BY instrument_token, product LIMIT 1
+        ) nxt
+    )
+    SELECT k.instrument_token, k.product, latest.* FROM keys k CROSS JOIN LATERAL (
+        SELECT observed_at AS at, quantity, mark
+        FROM public.journal_v3_position_observations
+        WHERE environment = :environment AND account_id = :account
+          AND instrument_token = k.instrument_token AND product = k.product
+          AND observed_at <= :cutoff
+        ORDER BY observed_at DESC LIMIT 1
+    ) latest
+    ORDER BY k.instrument_token, k.product
+"""
+
+
 def _rows(db, query, params):
     return db.execute(text(query), params).mappings().all()
 
@@ -197,21 +226,17 @@ def load_strategy_evidence(db, *, environment, cutoff, owner=None, strategy_id=N
             if strategy is None:
                 # An option order can have no worker intent, but it needs an exact run/order link.
                 continue
-            fills.append({
-                **row, "worker_run": run, "strategy_id": strategy, "option_run_id": option_run_id,
+            row.update({
+                "worker_run": run, "strategy_id": strategy, "option_run_id": option_run_id,
                 "correction": correction, "plan": plan, "step_no": step_no,
             })
+            fills.append(row)
+        del rows
         positions = {
             (row["instrument_token"], row["product"]): row for row in _rows(db, POSITIONS[environment], args)
             if row["at"] and row["at"] <= cutoff
         }
-        for row in _rows(db, """
-            SELECT DISTINCT ON (instrument_token, product) instrument_token, product,
-                   observed_at AS at, quantity, mark
-            FROM public.journal_v3_position_observations
-            WHERE environment = :environment AND account_id = :account AND observed_at <= :cutoff
-            ORDER BY instrument_token, product, observed_at DESC
-        """, args):
+        for row in _rows(db, POSITION_OBSERVATIONS, args):
             key = (row["instrument_token"], row["product"])
             if key not in positions or positions[key]["at"] < row["at"]:
                 positions[key] = row

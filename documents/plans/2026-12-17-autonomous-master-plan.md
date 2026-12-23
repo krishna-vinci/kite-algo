@@ -2242,3 +2242,108 @@ DATABASE_URL=sqlite:///:memory: .venv/bin/python -m pytest tests/api/test_reconc
 SETTLEMENT_PG_URL=$DATABASE_URL .venv/bin/python -m pytest tests/integration/test_settlement_barrier_postgres.py -q -x --tb=short --disable-warnings
 RECONCILIATION_PG_ADMIN=postgresql://postgres:testonly@127.0.0.1:15433/postgres .venv/bin/python -m pytest tests/integration/test_reconciliation_barrier_toctou_postgres.py -q -x --tb=short --disable-warnings
 ```
+
+### 5.77 Production repair and efficiency measurements · 23 December 2026 IST
+
+Deployed API and frontend build `6829a8f9e083` from `4af90aa` during the approved Practice window. Verified the database backup by listing and decoding the archive. Inserted four verified daily bars for NIFTY 50 and NIFTY BANK on 21 and 22 December. All three index trackers now cover 253 completed sessions. Of 503 distinct instruments, ten have shorter leading histories. All have uninterrupted coverage from their first bar in the window through 22 December. Listing dates remain unverified.
+
+Disabled the expired 09:55 and 09:59 spread schedules only. The owner reconciliation API recorded `TRADING_SETTLED_FLAT` for the 16 December 09:55 job at 11:05:37. The two older disabled 09:52 and 09:54 jobs remain held for separate review. No changes to trades, grants, or the investing Practice schedule.
+
+The Practice condor resumed with its original owner after a 20.83 s observation gap. This session does not count as uninterrupted qualification. The 11:12 readiness check reported healthy protection and zero errors. A fresh broker read showed no open NFO positions. The market runtime stayed up.
+
+**Verification.** Five passes of 23 release checks across preflight and rollout, eight browser route and viewport combinations, and journal replay of 23 live and 14 Practice records passed. The [efficiency report](../research/2026-12-23-efficiency-measurements.md) covers 20 timed trials per environment plus warm-ups, six Redis comparisons per environment and 14 isolated Next starts. The candle batching and Go variants remain experimental. The earlier code checks are in §§5.74–76.
+
+Local verification commands follow. Deployment and repair actions were one-time operations and are excluded from this list.
+
+```sh
+D=_local/finish-2312
+bash "$D/pre.sh"
+bash "$D/web.sh"
+docker exec -i -e PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=10000' kite-app python -B - < "$D/probe.py"
+bash _local/readiness-2312/run.sh now
+python3 -B _local/readiness-2312/summary.py
+bash "$D/bench/run.sh"
+API_IMAGE="$(cat "$D/finance-app.id")" bash "$D/sandbox/bench.sh"
+OLD_IMAGE=sha256:6282cc5f73778ed92f87183921201375dbba8c7cd8d4a60860d9e1cb44640c9f NEW_IMAGE="$(cat "$D/frontend-next.id")" bash "$D/sandbox/web.sh"
+```
+
+### 5.78 Memory budget · 23 December 2026 IST
+
+Krishna wants the app below 1 GB. Count all nine services, including PostgreSQL, unless scoped differently. [Follow-up measurements](../research/2026-12-23-efficiency-measurements.md#follow-up--target-below-1-gb-for-all-nine-containers) show 1,559 MiB median, including 657 MiB of active PostgreSQL file pages. The target remains open. Source defers loading the SDK indicator stack until the NIFTY checklist needs it. Three isolated pairs saved 28 MiB median RSS after options warm-up. No restart, deployment, cache flush, database write or resource cap.
+
+32 tests, lint on both files and 1,000 synthetic checklist comparisons passed. Test commands from the repo root follow.
+
+```sh
+export PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test
+.venv/bin/python -m pytest tests/assistant/test_nifty_report.py tests/assistant/test_specialists.py tests/assistant/test_technicals.py -q -x --tb=short --disable-warnings
+.venv/bin/ruff check backend/assistant/nifty_report.py tests/assistant/test_nifty_report.py --output-format concise
+python3 _local/ram2312/sample.py 18
+bash _local/ram2312/verify.sh parity old new old new old new
+```
+
+### 5.79 Whole-stack memory experiment · 23 December 2026 IST
+
+[Results, workload and limitations](../research/2026-12-23-efficiency-measurements.md#opus-review-and-implementation--1140-ist). Reused the Pi Opus 5.6 High review. Source now streams catalog staging values, shares repeated Go instrument strings, reuses journal fill dictionaries and seeks position marks by indexed key. No data retention, permissions or schema changes. No release or production settings changed.
+
+**Target still open.** Production used 1,415 MiB at 11:40 IST including 515 MiB of active file pages in PostgreSQL. At 176 MiB the disposable DB slowed indexed random lookups by 4.7× and scans by 3.1×. A 320 MiB budget approached baseline only for that synthetic workload. Preserve database headroom. Validate the source changes over a comparable full session after release approval.
+
+**Checks.** 26 catalog unit tests, 11 publication tests, two assistant journal tests, 160 journal tests and six Go tests passed. The nine skipped journal v2 tests passed separately with TEST_DATABASE_URL. The added account, mode and cutoff test passed again after fixture setup cleanup. The first sandboxed unit invocation stalled during the asyncio handoff and was interrupted before rerunning outside that restriction. Ruff passed on changed production modules. The two touched catalog and journal test files retain 17 pre-existing F401/F811 findings, including the disposable fixture imports. The prior NIFTY checks are in §5.78.
+
+```sh
+export PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test
+export CATALOG_TEST_DATABASE_URL=$DATABASE_URL ATTRIBUTION_PG_URL=$DATABASE_URL ASSISTANT_TEST_PG=1
+timeout 60 .venv/bin/python -m pytest tests/broker_api/test_instrument_catalog{,_publish,_refresh}.py tests/broker_api/test_daily_instruments_job.py -q -x --tb=short --disable-warnings -o faulthandler_timeout=15
+.venv/bin/python -m pytest tests/integration/test_catalog_publication_postgres.py -q -x --tb=short --disable-warnings
+.venv/bin/python -m pytest tests/integration/test_assistant_journal_postgres.py -q -x --tb=short --disable-warnings
+.venv/bin/python -m pytest tests/journaling/ -q -x --tb=short --disable-warnings
+TEST_DATABASE_URL=$DATABASE_URL .venv/bin/python -m pytest tests/journaling/test_v2_db_integration.py -q -x --tb=short --disable-warnings
+.venv/bin/python -m pytest tests/journaling/test_strategy_journal_postgres.py::test_latest_mark_per_product_at_cutoff_is_account_and_mode_scoped -q -x --tb=short --disable-warnings
+.venv/bin/ruff check backend/journaling/repositories/strategy_trades.py backend/broker_api/instruments/catalog.py backend/assistant/nifty_report.py tests/assistant/test_nifty_report.py
+.venv/bin/ruff check tests/journaling/test_strategy_journal_postgres.py tests/broker_api/test_instrument_catalog_publish.py --output-format concise
+(cd market-runtime && go test -v ./internal/instruments/...)
+```
+
+### 5.80 Python peak memory · 23 December 2026 IST
+
+Reused the same Pi Opus 5.6 High session. [Measurements and journal trade-offs](../research/2026-12-23-efficiency-measurements.md#python-backend-follow-up--23-december-1154-ist). Source pages instrument backfill by token under one transaction and seeks only the latest priced protection marks for strategy and Ideas P&L summaries. Full journal details retain their observation paths. Exact replay at different cutoffs, including prior close, remains available. No retention changes, no new memory limit, no production restart. 320 MiB remains an experimental database budget. The 1 GB target is open.
+
+252 distinct tests passed (12 catalog integration, 9 daily instruments and assistant review, 2 assistant journal database, 170 journal, 59 platform/API). After enabling the Ideas summary path, three journal tests passed again including the expanded parity check. A rollback failure in the discarded server-cursor implementation was corrected by keyset pagination. Ruff still reports the existing E402 in broker_api.py, F401 in strategy_ideas.py and fixture import warnings in test_strategy_journal_postgres.py. The isolated database was stopped.
+
+```sh
+export PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test
+export CATALOG_TEST_DATABASE_URL=$DATABASE_URL ATTRIBUTION_PG_URL=$DATABASE_URL ASSISTANT_TEST_PG=1 TEST_DATABASE_URL=$DATABASE_URL
+.venv/bin/python -m pytest tests/integration/test_catalog_publication_postgres.py -q -x --tb=short --disable-warnings
+.venv/bin/python -m pytest tests/broker_api/test_daily_instruments_job.py tests/assistant/test_journal_review.py -q -x --tb=short --disable-warnings
+.venv/bin/python -m pytest tests/integration/test_assistant_journal_postgres.py -q -x --tb=short --disable-warnings
+.venv/bin/python -m pytest tests/journaling/ -q -x --tb=short --disable-warnings
+.venv/bin/python -m pytest tests/journaling/test_strategy_journal_postgres.py -k 'summary_pnl or idea_rollup or trigger_evidence' -q -x --tb=short --disable-warnings
+.venv/bin/python -m pytest tests/platform/test_strategy_ideas.py tests/platform/test_owner_views.py tests/api/test_strategies_api.py -q -x --tb=short --disable-warnings
+.venv/bin/ruff check backend/journaling/strategy_journal.py backend/journaling/strategy_pnl.py backend/broker_api/broker_api.py backend/api/services/strategy_ideas.py tests/integration/test_catalog_publication_postgres.py tests/journaling/test_strategy_journal_postgres.py --output-format concise
+git diff --check -- backend tests
+```
+
+Local synthetic harnesses in `_local/ram2312` used `bash _local/ram2312/runfill.sh old` and `bash _local/ram2312/final-perf.sh` on the disposable server.
+
+### 5.81 Practice minute marks and backend memory release · 23 December 2026 IST
+
+Owner approved commit, backup, one Practice migration and API/market runtime rollout. Build `95141b3462ee` combines §§5.78–80 and `20261223_paper_minute_marks`. The current position continues to receive price updates. History retains the last observed mark per active minute on the next update across the boundary, plus immediate position changes. Trade fills, live reconciliation and option protection observations keep their existing cadence. No historical cleanup. See [measurements and limitations](../research/2026-12-23-efficiency-measurements.md#practice-minute-recording--release-95141b3462ee).
+
+Database backup `minute-20261223-120737-95141b3462ee` passed archive and checksum checks. Read-only candidate replay returned 23 live and 14 Practice trades. The preflight verified writer ownership, schedules, grants, active Practice protection, market ticks, web/API access and AI settings. PostgreSQL stays uncapped. Local timer `kite-ram-2412.timer` is set for 08:10 IST on 24 December to sample nine containers each minute through 16:05. The 1 GB goal remains unproven.
+
+Checks on disposable PostgreSQL passed upgrade, downgrade and re-upgrade. A one-hour synthetic replay at one tick per second saved 60 marks plus open and close. 206 combined backend checks, 13 MIS, 50 protection and six Go tests passed. The additional Practice execution suite stopped after 18 passes at `test_gold_mcx_selector_entry_then_the_roll_flow_moves_to_the_next_month`. The isolated case failed identically on the candidate and unmodified 4af90aa at `backend/strategies/execution.py:2757` with `ROLL_PLAN_QUANTITY_MISMATCH`. MCX roll remains unqualified.
+
+```sh
+export PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test
+export CATALOG_TEST_DATABASE_URL=$DATABASE_URL ATTRIBUTION_PG_URL=$DATABASE_URL ASSISTANT_TEST_PG=1 TEST_DATABASE_URL=$DATABASE_URL
+.venv/bin/alembic -c backend/alembic.ini heads
+.venv/bin/alembic -c backend/alembic.ini upgrade head
+.venv/bin/alembic -c backend/alembic.ini downgrade 20261222_assistant_workspace
+.venv/bin/alembic -c backend/alembic.ini upgrade head
+.venv/bin/python -m pytest tests/journaling/ tests/paper_runtime/ tests/integration/test_assistant_journal_postgres.py tests/integration/test_catalog_publication_postgres.py tests/assistant/test_nifty_report.py tests/broker_api/test_instrument_catalog_publish.py -q -x --tb=short --disable-warnings
+PAPER_EXEC_PG_URL=$DATABASE_URL .venv/bin/python -m pytest tests/integration/test_paper_execution_postgres.py -q -x --tb=short --disable-warnings
+MIS_PG_URL=$DATABASE_URL .venv/bin/python -m pytest tests/integration/test_mis_paper_postgres.py -q -x --tb=short --disable-warnings
+.venv/bin/python -m pytest tests/options/test_options_protection_evaluator.py tests/options/test_options_protection_routes.py -q -x --tb=short --disable-warnings
+PAPER_EXEC_PG_URL=$DATABASE_URL .venv/bin/python -m pytest tests/integration/test_paper_execution_postgres.py::test_gold_mcx_selector_entry_then_the_roll_flow_moves_to_the_next_month -q -x --tb=short --disable-warnings --show-capture=no
+(cd market-runtime && go test -v ./internal/instruments/...)
+.venv/bin/python _local/minute-2312/burst.py
+```

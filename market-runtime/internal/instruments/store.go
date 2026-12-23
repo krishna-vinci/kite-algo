@@ -130,6 +130,13 @@ func loadFromDB(ctx context.Context, db *sql.DB) (*Store, error) {
 		}
 		byToken[m.Token] = &m
 		key := m.Exchange + ":" + m.Tradingsymbol
+		// Both indexes live for the same generation. Share their symbol bytes.
+		m.Tradingsymbol = key[len(m.Exchange)+1:]
+		if m.Name == m.Underlying {
+			m.Name = m.Underlying
+		} else if m.Name == m.Tradingsymbol {
+			m.Name = m.Tradingsymbol
+		}
 		if existing := bySymbol[key]; existing != nil && existing.InstrumentID != m.InstrumentID {
 			db.Close()
 			return nil, fmt.Errorf("qualified symbol %s maps to multiple instrument identities", key)

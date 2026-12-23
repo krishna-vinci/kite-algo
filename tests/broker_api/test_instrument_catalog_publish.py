@@ -112,7 +112,7 @@ def stage_recorder(monkeypatch):
     calls = []
 
     def _record(cur, sql, values, *args, **kwargs):
-        calls.append(len(values))
+        calls.append(sum(1 for _ in values))
 
     monkeypatch.setattr(catalog_module.psycopg2.extras, "execute_values", _record)
     return calls

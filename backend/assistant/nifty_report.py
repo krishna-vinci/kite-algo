@@ -4,8 +4,6 @@ from collections import defaultdict
 from datetime import date
 from math import isfinite
 
-from kite_algo_worker.indicators import TechnicalAnalysis
-
 from backend.market.index_membership import EXPECTED_MEMBERS
 
 _INDEX = "NIFTY 50"
@@ -87,6 +85,9 @@ def _distance(lows, close, period):
 
 
 def _checklist(member, prices, benchmark, days, facts):
+    # Keep the SDK indicator stack out of API startup and attribution-only requests.
+    from kite_algo_worker.indicators import TechnicalAnalysis
+
     symbol = member["symbol"]
     earnings = facts.get(symbol, {})
     profit = _number(earnings.get("latest_quarter_net_profit"))
