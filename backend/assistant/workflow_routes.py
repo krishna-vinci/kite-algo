@@ -97,7 +97,7 @@ def build_router(watch_owner, factory):
             try:
                 async with asyncio.timeout(60):
                     return {
-                        "result": await recipes.evaluate(db, user, value, store.now())
+                        "result": await recipes.evaluate(db, user, value, store.now(), interactive=True)
                     }
             except TimeoutError:
                 raise HTTPException(

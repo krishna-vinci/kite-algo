@@ -350,8 +350,10 @@ class CandleAggregator:
         bucket_start = self._get_bucket_start(tick_ts, interval)
         current_state = self.candle_states.get(key)
         quiet = self._quiet(token, interval)
-        if quiet and current_state and bucket_start < current_state.bucket_start_ts:
-            return  # A late tick must not reopen a completed capture minute.
+        # Shared alert tokens also feed capture. Never reopen a completed minute.
+        if (interval == 'minute' and int(token) in self._capture_tokens
+                and current_state and bucket_start < current_state.bucket_start_ts):
+            return
         
         # Check if we need to finalize current candle and start a new one
         if current_state and current_state.bucket_start_ts != bucket_start:

@@ -2138,3 +2138,58 @@ A separate single-process synthetic loop handled 3,603,600 updates in 2.74 CPU s
 ### 5.69 Release source and schedule review · 23 December 2026
 
 Application source committed as `fe6f71f`. All runtime files match the production manifest. The sole build-context difference is a local frontend README. Repeated the 78 focused options checks. The [neutral plan](2026-12-23-nifty-neutral-premium.md) now specifies a testable structure selector, an early-close comparison and a separate one-adjustment experiment. No execution or schedule change. A scheduled evaluation alone does not imply an entry. Check the pinned source, exact expiry, prior run state, environment and authority.
+
+### 5.70 Session readiness and recurring Practice · 23 December 2026
+
+The owner requested the existing 15-stock investing Practice book continue every trading day. Re-enabled its existing market-session schedule after checking pinned version, simulated account, holdings and prior requests. Retain the existing approval policy. This supersedes the previous one-day pause instruction for this book. Other schedules and all grants matched before and after. No new live action.
+
+Pre-open control using the previous close found 212 of 493 eligible stocks above their 200-session average and the index above its own. Re-evaluate after refresh. A prior-close estimate is not an executed rebalance. Local one-day timers capture status, peak watchdog samples, movement arithmetic, the independent portfolio check and journal arithmetic. No market-hour results yet. The movement check needs a full hour of confirmed bars and capture remains opt-in. No broad recording authorization assumed.
+
+Pi Sonnet 5.6 spotted a late-tick path affecting shared alert tokens. A synthetic reproduction changed a completed minute close from 100 to 50. Local fix and regression test passed, pending deployment. 191 focused checks, 53 additional watchdog and market checks and 25 disposable PostgreSQL checks passed. The timing gap, strict capacity gate, real notification path and market-session proofs remain open. No autonomy qualification credit.
+
+### 5.71 On-demand NIFTY movement history · 23 December 2026
+
+Approved scope is direct one-off reads, including interactive refresh, with no recording requirement. [Guide](../operations/2026-12-22-ai-workspace.md#asking-without-recording). Shared storage has priority. Use Kite only for missing minute coverage in the verified session, with short-lived process memory and exact timestamp checks. Scheduled jobs and their previews retain the local-only policy. Daily inputs and historical weights still depend on dated evidence.
+
+**Local candidate** `e18786d33bcf` also includes the shared-token late-tick fix. Reused the Pi Sonnet review session. Read-only operator check for 14:30–15:30 IST on 22 December fetched all 51 instruments in 16.51 seconds. A separate calculation from the returned endpoints matched 40 advancing, 10 declining and zero unchanged. The repeat took 22 ms. These are sample timings. No stored candles, persistent screener, orders or grant changes resulted. Candidate import, compatibility and preflight checks passed. The market-hour test remains pending.
+
+**Verification** ran the following scoped commands. The 125 unit checks and 17 integration checks passed. PostgreSQL was disposable on localhost port 15433.
+
+```sh
+export PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test
+.venv/bin/python -m pytest tests/assistant/test_runtime.py tests/assistant/test_intraday.py tests/assistant/test_analysis.py tests/assistant/test_pi_analysis.py tests/assistant/test_recipes.py tests/assistant/test_workflow_schedule.py tests/broker_api/test_assistant_candle_coverage.py tests/broker_api/test_candle_aggregator.py -q --tb=short --disable-warnings
+ASSISTANT_TEST_PG=1 .venv/bin/python -m pytest tests/integration/test_assistant_history_postgres.py tests/integration/test_assistant_workflows_postgres.py tests/integration/test_assistant_postgres.py tests/integration/test_assistant_capture_postgres.py -q -x --tb=short --disable-warnings
+.venv/bin/ruff check backend/assistant/{minute_history,analysis,intraday,recipes,service,workflow_routes}.py tests/assistant/test_intraday.py --output-format concise
+```
+
+### 5.72 Market-open observations · 23 December 2026 IST
+
+At 09:29:15 the watchdog reported NSE and NFO open, healthy protection, one writer and no pending work. NIFTY spot age was 0.29 s and chain age 0.51 s. The two nearest expiries had streamed forward prices. Three later expiries had REST snapshots without forwards. The 10:00 condor is a one-lot Practice setup. Two other enabled live schedules still refer to 22 December contracts. Today's verified cash session runs 09:15–15:30. The active NSE CM calendar ends on 31 December.
+
+Read-only checks on the local candidate passed. `bash _local/history-2312/five.sh` returned 24 up, 25 down and one unchanged for 09:18–09:23. An independent count from the same 50 pairs of closes agreed. Fetching 51 series took 16.87 s and repeating the question took 20 ms. At 09:27 the one-hour question correctly reported insufficient elapsed time. Evidence in `_local/history-2312/{five,open-check}.log`. The 10:20 full-window check is pending. Production still uses the earlier image.
+
+Fresh rosters had all previous closes for 50, 14 and 500 constituents respectively. The local daily series for NIFTY 50 and NIFTY BANK lack 21 and 22 December, both present on Kite. Default daily finalization includes the NIFTY 500 tracker only. The wider gap repair scans constituents. Include the other verified trackers in bounded repair before relying on stored index closes. No production repair was run.
+
+The scheduled 09:30 live trend job uses Kite passthrough. The independent read returned 409 completed daily bars through 22 December, close 25,465.20 and EMA(50) 24,997.49. The job logged “no order needed: holding 6”, exited with code 0 on attempt 1 and reconciled automatically at 09:30:10.475. No live requests, write claims or fills since open. The broker confirmed sufficient holdings for the attributed quantity and no open NFO positions. This verifies the hold path only.
+
+`bash _local/readiness-2312/run.sh now` and `python3 -B _local/readiness-2312/summary.py` confirmed no pending work and 127 healthy watchdog reads out of 127 through 09:30:20. No exit latency or live fill proof. No deployment, manual orders or changes to grants, schedules or recording.
+
+### 5.73 Practice entry and production history release · 23 December 2026 IST
+
+**10:00 Practice.** The NIFTY 29 December condor entered one simulated lot, 65 per leg. Long 25,100 PE and 25,700 CE, short 25,200 PE and 25,600 CE. The server retained its active ₹1,500 strategy MTM stop and expiry cutoff policy when the worker exited. The live 25,750/25,850 basket reported it had already traded. The 25,800/25,900 schedule remained pending at 10:12 because the 16 December 09:55 job requires recovery. Its option run has exited, its owner is released and its position count is zero. The 3,600-second scheduler retry period is separate from a broker order. Preserve the job evidence. No settlement or schedule edits.
+
+**10:11 release.** Owner requested immediate deployment during the session. Used a dated operator window in a private copy of the pre-open release script. Kept existing idle and authority checks and verified the only live projection was six CNC NIFTYBEES units. No open broker NFO positions. The new API image is `code-e18786d33bcf` with image ID prefix `6055a5820fa6`. Rollback key `rollback-20261223-100951-code-e18786d`. Gateway and runner restarted on their existing images. Frontend and market runtime stayed up. No migration, grant, schedule, credential or recording change. Prior build tests are in §5.71. Deployment preceded the source commit.
+
+Preflight and both post-switch passes each verified seven pages, five platform APIs, eight assistant reads and three access checks. Read-only journal replay covered 23 live and 14 paper trades. The paper observation gap from 10:10:21.778 to 10:10:45.926 was 24.148 seconds. The same owner, stop and legs were present after restart. There is no evidence of evaluation inside that gap. Exclude this run from uninterrupted qualification. An independent calculation matched the deployed image's five-minute result from 10:06 to 10:11 with 7 up, 42 down and one unchanged. Cold runtime 16.49 s, repeat 14 ms. This exercised the analysis code in a separate process without creating a chat or placing an order.
+
+The opening sampler recorded 180 healthy reads and 74 failed reads between 09:19 and 09:41. Its failures started at 09:34:50. API logs showed 401 responses, and the independent 09:40 checkpoint succeeded. Keep the gap visible. A separate post-release sample cannot restore missing evidence. Operator commands below are historical. Do not repeat the release.
+
+```sh
+bash _local/history-2312/switch-1009/pre.sh
+bash _local/history-2312/switch-1009/pre.sh apply
+docker exec -i -e PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=10000' kite-app python -B - < _local/history-2312/five.py
+bash _local/readiness-2312/run.sh now
+python3 -B _local/readiness-2312/summary.py
+```
+
+**10:20 deployed analysis.** The one-day timer ran `bash _local/readiness-2312/hour.sh`. The storage-only control had insufficient minutes. The deployed evaluator fetched 51 series directly. For 09:20–10:20 IST it reported 17 up, 33 down, zero unchanged and a NIFTY 50 move of −0.12%. The independent calculation used the same raw Kite bars and the verified pre-open roster. The set of gainers, all 50 net returns and all 50 sums of absolute minute changes agreed. TECHM was down 0.03% net with 6.84% cumulative absolute movement. Point contributions are estimates. First response 16.49 s, cached repeat 12 ms. The check ran through the question parser and deployed evaluator, without a browser or model request. A separate post-release sample from 10:12:02 to 10:21:12 recorded 111 healthy watchdog reads out of 111. At 10:20 the same Practice condor was active and a fresh Kite read showed zero open NFO positions. Private evidence under `_local/history-2312/hour.log` and `_local/readiness-2312/post_release_watchdog.jsonl`.

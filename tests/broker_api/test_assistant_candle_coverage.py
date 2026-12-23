@@ -288,7 +288,10 @@ def test_only_session_minutes_are_stored_using_ist(env):
     assert stored(env) == [(INDEX, minute(0)), (INDEX, minute(374))]
 
 
-def test_late_tick_does_not_reopen_a_capture_minute(env):
+@pytest.mark.parametrize("shared", [False, True])
+def test_late_tick_does_not_reopen_a_capture_minute(env, shared):
+    if shared:
+        env.alert.add(INDEX)
     env.save(RULE)
     refresh(env)
     tick(env, INDEX, minute(0), 100)

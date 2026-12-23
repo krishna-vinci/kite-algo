@@ -290,12 +290,12 @@ async def check_condition(deps, r):
     )
 
 
-async def evaluate(factory, owner, recipe, now):
+async def evaluate(factory, owner, recipe, now, *, interactive=False):
     r = validate(recipe)
     if r["kind"] == "analysis":
         from backend.assistant import analysis
 
-        return await analysis.evaluate(factory, r, now)
+        return await analysis.evaluate(factory, r, now, interactive=interactive)
     if r["kind"] in SPECIALISTS:
         from backend.assistant import research
 
@@ -369,7 +369,7 @@ async def preview(factory, owner, body, now):
                 )
         except workflows.NoCalendar:
             raise ValueError("No verified calendar for this schedule.") from None
-    sample = await evaluate(factory, owner, r, now)
+    sample = await evaluate(factory, owner, r, now, interactive=r["schedule"] == "manual")
     if r["kind"] == "analysis":
         import json
 
@@ -384,7 +384,7 @@ async def preview(factory, owner, body, now):
                     "separate from saved results. A full window needs that many minutes of data"
                 )
             else:
-                timing["interval"] += ". Uses existing minute bars only. Coverage may be missing"
+                timing["interval"] += ". Scheduled checks use stored bars only. Interactive questions can fetch missing minutes from Kite"
         runs = 375 // r["minutes"] if r["schedule"] == "interval" else 1
         retention = r["retention"]
         estimate = len(json.dumps(sample).encode()) * runs * retention

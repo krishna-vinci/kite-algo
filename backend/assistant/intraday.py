@@ -1,4 +1,4 @@
-"""Deterministic NIFTY 50 breadth over recent minutes, from stored minute bars only."""
+"""Deterministic NIFTY 50 breadth over recent minutes, from completed minute bars."""
 
 from datetime import datetime, timedelta
 from math import isclose, isfinite
@@ -158,6 +158,7 @@ def _load(db, now):
         members=_members(snapshot, day, current.opens_at, daily),
         previous={s: c for s, c in closes.items() if isfinite(c) and c > 0},
         prices=prices,
+        tokens={symbol: token for token, symbol in tokens.items()},
     )
 
 
@@ -248,7 +249,7 @@ def _round(value):
     return round(value, 2) if value is not None else None
 
 
-def run(db, recipe: dict, now: datetime) -> dict:
+def _prepare(db, recipe, now):
     # Imported here so the analysis module can import this one.
     from backend.assistant.analysis import select_members
 
@@ -264,7 +265,7 @@ def run(db, recipe: dict, now: datetime) -> dict:
     first = windows[0]
 
     data = _load(db, now)
-    opens, prices, previous = data["opens"], data["prices"], data["previous"]
+    opens = data["opens"]
     sectors = {
         m["symbol"]: m.get("sector") for m in select_members(data["members"], sector)
     }
@@ -278,11 +279,40 @@ def run(db, recipe: dict, now: datetime) -> dict:
             f"The {_day(opens)} session has {last} minutes of trading, "
             f"too few for a {first}-minute window."
         )
+    return data, sectors, windows, last
+
+
+def run(db, recipe: dict, now: datetime) -> dict:
+    return _report(recipe, now, *_prepare(db, recipe, now))
+
+
+async def interactive(factory, recipe, now):
+    import asyncio
+
+    from backend.assistant.minute_history import supplement
+
+    def prepare():
+        with factory() as db:
+            return _prepare(db, recipe, now)
+
+    data, sectors, windows, last = await asyncio.to_thread(prepare)
+    used = await supplement(factory, data, [INDEX, *sectors], windows, last, MAX_LAG)
+    return _report(recipe, now, data, sectors, windows, last, used)
+
+
+def _report(recipe, now, data, sectors, windows, last, used_history=False):
+    opens, prices, previous = data["opens"], data["prices"], data["previous"]
+    direction = recipe.get("direction") or "all"
+    sector = recipe.get("sector")
+    symbols = list(sectors)
+    first = windows[0]
     end, missing = _endpoint(prices, symbols, last, first)
     as_of = (opens + end * MINUTE).astimezone(IST)
     when = f"{as_of:%H:%M} IST on {_day(as_of)}"
 
     warnings = []
+    if end < last:
+        warnings.append(f"The latest usable common close was {as_of:%H:%M} IST. Newer prices were incomplete.")
     if now >= data["closes"]:
         warnings.append(f"The market is closed. Prices are as of {when}, not live.")
     if missing:
@@ -423,7 +453,7 @@ def run(db, recipe: dict, now: datetime) -> dict:
         summary=summary,
         card=dict(
             title=f"{scope} {'breadth' if sign is None else direction}, {first} minutes",
-            source="Stored NSE minute candles",
+            source="NSE minute candles with Kite history" if used_history else "Stored NSE minute candles",
             as_of=as_of.isoformat(),
             rows=rows,
             warnings=warnings,

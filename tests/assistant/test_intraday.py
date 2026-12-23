@@ -176,3 +176,133 @@ def test_gaps_fail_instead_of_falling_back(data):
 def test_invalid_recipe(data, recipe):
     with pytest.raises(ValueError):
         run(**recipe)
+
+
+def test_question_fills_missing_minutes_once_without_recording(data, monkeypatch):
+    import asyncio
+    from contextlib import nullcontext
+    from copy import deepcopy
+
+    from uuid import uuid4
+
+    from backend.assistant import analysis, minute_history, service, store
+    from backend.assistant.analysis_parser import parse_question
+    from backend.assistant.router import Message
+
+    data["tokens"] = {s: i for i, s in enumerate(data["prices"], 1)}
+    data["prices"] = {s: {} for s in data["prices"]}
+    monkeypatch.setattr(intraday, "_load", lambda db, now: deepcopy(data))
+    monkeypatch.setattr(minute_history, "_cache", {})
+    calls = []
+    now = OPEN + timedelta(minutes=65, seconds=20)
+    message = Message(message_id=uuid4(), thread_id=uuid4(), scope="NIFTY",
+                      text="In last one hour how much stocks gained in nifty 50?")
+    recipe = analysis.validate(parse_question(message.text))
+    monkeypatch.setattr(store, "now", lambda: now)
+    monkeypatch.setattr(minute_history, "monotonic", lambda: 0)
+
+    class Reader:
+        async def fetch_raw_records(self, token, interval, start, end):
+            calls.append((token, interval, start, end))
+            await asyncio.sleep(0)
+            # Up in the last hour despite trading below yesterday's close.
+            slope = {1: 1, 2: 1, 3: -1, 4: 0}[token]
+            return [
+                dict(date=OPEN + timedelta(minutes=m), close=900 + m * slope)
+                for m in range(66)
+            ]
+
+    monkeypatch.setattr(minute_history, "_reader", lambda factory: Reader())
+
+    async def ask():
+        return await service.answer(message, [], None, nullcontext, "app:test")
+
+    async def check():
+        stored = await analysis.evaluate(nullcontext, recipe, now)
+        assert stored["matched"] is None and not calls
+        a, b = await asyncio.gather(ask(), ask())
+        assert a == b and "1 of 3 NIFTY 50 stocks rose" in a["answer"]
+        assert a["card"]["as_of"] == "2026-01-06T10:20:00+05:30"
+        assert "Kite" in a["card"]["source"]
+        assert column(a, "60m %")["A"] == round(60 / 904 * 100, 2)
+        assert column(a, "Day %")["A"] < 0
+        assert len(calls) == 4
+        assert all(item[1:] == ("minute", OPEN, OPEN + timedelta(minutes=65, seconds=-1)) for item in calls)
+        assert not any(data["prices"].values())
+        assert (await analysis.evaluate(nullcontext, recipe, now))["matched"] is None
+        monkeypatch.setattr(minute_history, "monotonic", lambda: 91)
+        assert await ask() == a and len(calls) == 8
+
+    asyncio.run(check())
+
+
+def test_interactive_respects_local_closes_and_reports_outages(data, monkeypatch):
+    import asyncio
+    from contextlib import nullcontext
+    from backend.assistant import analysis, minute_history
+
+    data["tokens"] = {s: i for i, s in enumerate(data["prices"], 1)}
+    monkeypatch.setattr(minute_history, "_cache", {})
+    calls = []
+
+    class Reader:
+        async def fetch_raw_records(self, token, interval, start, end):
+            calls.append(token)
+            raise RuntimeError("private upstream failure")
+
+    monkeypatch.setattr(minute_history, "_reader", lambda factory: Reader())
+
+    def ask():
+        return asyncio.run(analysis.evaluate(
+            nullcontext, dict(analysis="movement", windows=[60]), CLOSE, interactive=True
+        ))
+
+    assert ask()["card"]["source"] == "Stored NSE minute candles"
+    assert not calls
+    data["prices"]["A"].clear()
+    partial = ask()
+    assert calls == [2] and "1 of 3 could not be priced" in partial["summary"]
+    data["prices"][intraday.INDEX].clear()
+    blocked = ask()
+    assert blocked["matched"] is None
+    assert "missing" in blocked["summary"] and "private" not in blocked["summary"]
+
+
+def test_history_excludes_unfinished_invalid_and_conflicting_bars():
+    from backend.assistant.minute_history import _closes
+
+    rows = [
+        dict(date=OPEN.replace(tzinfo=None), close=101),
+        dict(date=OPEN + timedelta(minutes=1), close=102),
+        dict(date=OPEN + timedelta(minutes=1), close=103),
+        dict(date=OPEN + timedelta(minutes=2), close=float("nan")),
+        dict(date=OPEN + timedelta(minutes=2, seconds=5), close=104),
+        dict(date=OPEN + timedelta(minutes=3), close=999),
+    ]
+    assert _closes(rows, OPEN, {1, 2, 3}) == {1: 101}
+
+
+def test_lagged_kite_bars_use_an_exact_hour_and_disclose_cutoff(data, monkeypatch):
+    import asyncio
+    from contextlib import nullcontext
+    from backend.assistant import minute_history
+
+    data["tokens"] = {s: i for i, s in enumerate(data["prices"], 1)}
+    data["prices"] = {s: {} for s in data["prices"]}
+    monkeypatch.setattr(minute_history, "_cache", {})
+
+    class Reader:
+        async def fetch_raw_records(self, token, interval, start, end):
+            # The last available bar starts at 10:18 and closes at 10:19.
+            return [
+                dict(date=OPEN + timedelta(minutes=m), close=1000 + m)
+                for m in range(64) if OPEN + timedelta(minutes=m) >= start
+            ]
+
+    monkeypatch.setattr(minute_history, "_reader", lambda factory: Reader())
+    result = asyncio.run(intraday.interactive(
+        nullcontext, {"windows": [60]}, OPEN + timedelta(minutes=65)
+    ))
+    assert "09:19 to 10:19 IST" in result["summary"]
+    assert any("Newer prices were incomplete" in w for w in result["card"]["warnings"])
+    assert column(result, "60m %")["A"] == round(60 / 1003 * 100, 2)

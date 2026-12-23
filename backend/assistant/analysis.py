@@ -114,7 +114,7 @@ def select_members(members, sector):
     return selected
 
 
-async def evaluate(factory, recipe, now):
+async def evaluate(factory, recipe, now, *, interactive=False):
     def run():
         with factory() as db:
             if recipe["analysis"] == "movement":
@@ -122,6 +122,8 @@ async def evaluate(factory, recipe, now):
             return technicals.run(db, {k: recipe[k] for k in technicals.DEFAULTS}, now)
 
     try:
+        if interactive and recipe["analysis"] == "movement":
+            return await intraday.interactive(factory, recipe, now)
         return await asyncio.to_thread(run)
     except ValueError as exc:
         return dict(summary=str(exc), matched=None)

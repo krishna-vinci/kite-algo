@@ -116,7 +116,7 @@ async def _screen(result, factory, values):
         recipe = analysis.validate(values)
     except ValueError as exc:
         return dict(result, answer=str(exc))
-    sample = await analysis.evaluate(factory, recipe, store.now())
+    sample = await analysis.evaluate(factory, recipe, store.now(), interactive=True)
     return dict(
         result,
         skill="analysis",
