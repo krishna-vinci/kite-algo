@@ -37,7 +37,7 @@ type Service struct {
 	instruments         *instruments.Store
 	instrumentsMu       sync.RWMutex
 	orderSeenMu         sync.Mutex
-	orderSeen           map[string]time.Time
+	orderSeen           map[string]*orderPublication
 }
 
 func New(ctx context.Context, cfg config.Config) (*Service, error) {
@@ -332,38 +332,59 @@ func (s *Service) handleTick(normalized NormalizedTick) bool {
 	return true
 }
 
-// seenOrderUpdate reports whether an identical order update already arrived on another
-// connection: every Kite websocket of the account receives the same order postbacks.
-func (s *Service) seenOrderUpdate(order kiteconnect.Order) bool {
-	key := fmt.Sprintf("%s|%s|%v|%v", order.OrderID, order.Status, order.FilledQuantity, order.ExchangeUpdateTimestamp.Time.UnixNano())
-	now := time.Now()
-	s.orderSeenMu.Lock()
-	defer s.orderSeenMu.Unlock()
-	if s.orderSeen == nil {
-		s.orderSeen = map[string]time.Time{}
-	}
-	for k, at := range s.orderSeen {
-		if now.Sub(at) > 30*time.Second {
-			delete(s.orderSeen, k)
-		}
-	}
-	if _, dup := s.orderSeen[key]; dup {
-		return true
-	}
-	s.orderSeen[key] = now
-	return false
+// Identical postbacks arrive on every connection. Keep one spare while Redis
+// is busy so a failing publication cannot discard the other shard's copy.
+type orderPublication struct {
+	sentAt time.Time
+	spare  *OrderUpdateEnvelope
 }
 
 func (s *Service) handleOrderUpdate(order kiteconnect.Order, shardID int) {
-	if s.seenOrderUpdate(order) {
-		return
-	}
 	update := OrderUpdateEnvelope{ShardID: shardID, ReceivedAt: time.Now().UTC(), Order: order}
-	if err := s.publisher.PublishOrderUpdate(context.Background(), update); err != nil {
-		log.Printf("publish order update shard=%d order=%s status=%s: %T", shardID, order.OrderID, order.Status, err)
+	key := fmt.Sprintf("%s|%s|%s|%v|%d|%v|%v|%v|%v", order.AccountID, order.OrderID,
+		order.Status, order.FilledQuantity, order.ExchangeUpdateTimestamp.Time.UnixNano(),
+		order.Quantity, order.Price, order.TriggerPrice, order.AveragePrice)
+	s.orderSeenMu.Lock()
+	if s.orderSeen == nil {
+		s.orderSeen = make(map[string]*orderPublication)
+	}
+	for k, entry := range s.orderSeen {
+		if !entry.sentAt.IsZero() && update.ReceivedAt.Sub(entry.sentAt) > 30*time.Second {
+			delete(s.orderSeen, k)
+		}
+	}
+	if existing := s.orderSeen[key]; existing != nil {
+		if existing.sentAt.IsZero() {
+			existing.spare = &update
+		}
+		s.orderSeenMu.Unlock()
 		return
 	}
-	log.Printf("published order update shard=%d order=%s status=%s", shardID, order.OrderID, order.Status)
+	entry := &orderPublication{}
+	s.orderSeen[key] = entry
+	s.orderSeenMu.Unlock()
+
+	for {
+		err := s.publisher.PublishOrderUpdate(context.Background(), update)
+		s.orderSeenMu.Lock()
+		if err == nil {
+			entry.sentAt, entry.spare = time.Now(), nil
+			s.orderSeenMu.Unlock()
+			log.Printf("published order update shard=%d order=%s status=%s", update.ShardID, order.OrderID, order.Status)
+			return
+		}
+		spare := entry.spare
+		entry.spare = nil
+		if spare == nil {
+			delete(s.orderSeen, key)
+		}
+		s.orderSeenMu.Unlock()
+		log.Printf("publish order update shard=%d order=%s status=%s: %T", update.ShardID, order.OrderID, order.Status, err)
+		if spare == nil {
+			return
+		}
+		update = *spare
+	}
 }
 
 func (s *Service) tokenWatcher(ctx context.Context) {

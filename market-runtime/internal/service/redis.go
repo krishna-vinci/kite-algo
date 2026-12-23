@@ -96,7 +96,11 @@ func (p *RedisPublisher) PublishOrderUpdate(ctx context.Context, update OrderUpd
 	if err != nil {
 		return err
 	}
-	return p.client.Publish(ctx, orderUpdatesChannel, payload).Err()
+	listeners, err := p.client.Publish(ctx, orderUpdatesChannel, payload).Result()
+	if err == nil && listeners == 0 {
+		return fmt.Errorf("order update had no Redis subscribers")
+	}
+	return err
 }
 
 func (p *RedisPublisher) PublishStatus(ctx context.Context, status RuntimeStatus) error {

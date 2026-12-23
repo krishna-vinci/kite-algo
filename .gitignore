@@ -58,6 +58,7 @@ scripts/
 scripts/*
 !scripts/release_authority.sql
 !scripts/check_worker_sdk_version_refs.py
+!scripts/lazy_kite_ticker.py
 !scripts/autonomy_qualification.py
 !scripts/sdk_worker_certification.py
 !scripts/live_worker_e2e_validation.py

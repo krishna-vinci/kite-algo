@@ -2,7 +2,7 @@ import asyncio
 import unittest
 from datetime import datetime, timezone
 from importlib.util import find_spec
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 
 if find_spec("redis") is not None:
@@ -426,6 +426,37 @@ class OrderedFeedTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen, [1, 2, 3, 4])
         self.assertEqual(self.runtime.latest_ticks[9]["sequence"], 4)
         self.assertEqual(self.runtime.tick_status_meta()["feed_gaps"], 4)
+
+    async def test_buffered_redis_burst_allows_ordered_reader_to_drain(self):
+        runtime = self.runtime
+        stream = runtime.subscribe_ordered_ticks(max_age_seconds=5, maxsize=128)
+        wire = AsyncMock()
+        runtime.redis.pubsub = Mock(return_value=wire)
+        seen = []
+        runtime.add_tick_listener(lambda _, tick: seen.append(tick["sequence"]))
+
+        async def buffered(**kwargs):
+            sequence = len(seen) + 1
+            if sequence == 512:
+                runtime._running = False
+            return {"type": "message", "data": self.tick(sequence, depth={"buy": [sequence]})}
+
+        wire.get_message.side_effect = buffered
+        runtime._running = True
+        producer = asyncio.create_task(runtime._ticks_loop())
+        await asyncio.sleep(0)
+        try:
+            for sequence in range(1, 513):
+                tick = await stream.get()
+                self.assertEqual(tick["sequence"], sequence)
+                tick["depth"]["buy"].clear()
+            self.assertEqual(runtime.latest_ticks[9]["depth"]["buy"], [512])
+            self.assertEqual(seen, list(range(1, 513)))
+            self.assertEqual(stream.dropped, 0)
+        finally:
+            runtime._running = False
+            await producer
+            stream.close()
 
     async def test_replay_is_contiguous_and_never_fed_to_live_listeners(self):
         import json

@@ -119,6 +119,8 @@ Sources: `backend/app/schedulers.py:50-417`, `backend/broker_api/broker_api.py:1
 **Runtime efficiency (finance-app).** The [NIFTY checklist](../backend/assistant/nifty_report.py) imports the SDK indicators on first use. A checklist or worker indicator request can load pandas for the remaining process lifetime. The tick and option-snapshot JSON paths use `orjson` through `backend/shared/fastjson.py`.
 Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc at two arenas via
 `MALLOC_ARENA_MAX=2`, and startup performs `gc.collect()` followed by `gc.freeze()` before serving.
+The API image defers the Python KiteTicker import until explicitly requested. The [build helper](../scripts/lazy_kite_ticker.py)
+checks the installed kiteconnect 5.2.2 initializer against a known digest. A different version or file keeps the upstream imports.
 
 ## 2. Market data
 
@@ -134,8 +136,15 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     (1 and 3 at the default/maximum three connections).
     Owner subscriptions have a 90 s lease, and the access token is polled from Postgres every 5 s by default
     (`internal/config/config.go:38-48,59`, `internal/service/service.go:215-268`, `allocator.go:34-50,107-127`).
-  - Every account websocket receives the same order postbacks, so identical order/status/filled/timestamp events
-    are deduplicated for 30 s before publishing (`internal/service/service.go:317-348`).
+  - Multiple connections can deliver the same order update. Go keeps one concurrent copy during publication.
+    A Redis error or zero subscribers allows another copy through. The 30-second suppression period starts
+    after a successful publish with a listener. Matching includes account, order ID, status, exchange update
+    time, quantities and prices. Redis subscriber count cannot prove processing. REST book reconciliation
+    and the fill ledger still handle missed and repeated notifications. This path never submits an order
+    (`internal/service/service.go:335-386`, `internal/service/redis.go`, `backend/broker_api/orders/order_runtime.py`).
+  - Each tick still uses its own Redis SET and PUBLISH pipeline. The [API subscriber](../backend/broker_api/orders/market_runtime_client.py)
+    yields every 64 messages so a buffered burst gives other tasks time to run. Ordered readers drain ready
+    messages without starting a timer for each tick. Freshness, sequence, replay and overflow checks still apply.
   - The Go handler refuses the legacy `/ws/marketwatch` upgrade and browser-originated requests carrying
     Origin or Sec-Fetch-* outside health. The authenticated browser stream uses `/api/alerts/market/ws`
     (`internal/service/http.go`, `backend/api/routers/alerts_market_ws.py`). Header checks alone do not

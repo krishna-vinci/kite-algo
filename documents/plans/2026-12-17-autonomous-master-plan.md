@@ -2370,3 +2370,13 @@ git diff --check
 Release f091d74 passed 711/711 top bar price comparisons in a production browser. Three concurrent reads found the Practice setup using a 17.8–35.8 second older mark than the strategy. The owner approved a frontend-only correction. Linked setups subscribe to the same parent detail query as the strategy page. Direct links discover the parent first. The header takes today, total and time from the newer matching setup or overview and respects unavailable overview figures during reconciliation. Controls remain on the overview.
 
 68 targeted tests passed including direct links, linked navigation, price refresh with unchanged strategy metadata, older marks and mismatched modes. ESLint and TypeScript passed. Production evidence belongs in the local release receipt.
+
+### 5.84 Order notifications, market delivery and API memory · 23 December 2026 IST
+
+Local work against 1b70636. The Go feed retains one concurrent matching order postback and starts its 30-second suppression period only when Redis reports a listener. No broker write retries. A synthetic duplicate, late OPEN and REST check retained terminal state with one applied fill. If every copy fails, reconciliation remains necessary.
+
+Rejected the experimental 16-tick publisher after a maximum reconnect burst dropped 4,480 replay entries. Retained per-tick publication. The API gives scheduled tasks regular turns during Redis bursts and drains buffered ordered ticks without per-item timers. In the final Python 3.14 loopback comparison, each version delivered all 57,000 ticks and 1,000 distinct order notifications, with zero replay drops. Median burst p99 for priority prices fell from 621 to 423 ms with replay off and 414 to 275 ms with replay on. Order notification p99 fell from 82 to 17 ms and 76 to 22 ms respectively. These are callback timings under synthetic saturation. An isolated Go notification p99 increased from 158 to 165 µs. API import PSS fell from 244.9 to 237.1 MiB by deferring the pinned ticker import in the API image.
+
+See `_local/fast2312/receipt.md` for the tests, timing boundaries and residual uncertainty. The exit scheduler, watchdog, trading authority and writer are unchanged. No production rollout or live test.
+
+All 276 simulated exits per version produced exactly one tested buyback. The expanded 102-sample scenarios measured single-exit p50 130.8 → 138.2 ms, p95 161.2 → 172.9 ms and p99 284.9 → 283.1 ms from scheduler input to fake venue. Three concurrent exits measured p99 703.0 → 636.2 ms. These mixed timings establish no writer speedup. Both disposable services were stopped.

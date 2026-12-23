@@ -12,6 +12,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY backend/requirements.txt backend/constraints.txt ./
 RUN pip install --no-cache-dir -r requirements.txt -c constraints.txt
 
+# Go owns the feed. Defer the Python SDK's optional ticker stack in this image.
+COPY scripts/lazy_kite_ticker.py ./
+RUN python lazy_kite_ticker.py
+
 # ── Stage 2: Runtime ──────────────────────────────────────────
 FROM python:3.14-slim
 

@@ -261,14 +261,23 @@ class OrderedTickSubscription(TickSubscription):
                     or not 0 <= (now - stamp).total_seconds() <= self._max_age_seconds):
                 self._fail("stale_or_invalid_timestamp")
                 raise FeedGap(self.gap)
-        return deepcopy(tick)
+        # Normalized JSON scalars and parsed timestamps are immutable.
+        # Isolate every nested container from the live cache and other readers.
+        return {key: deepcopy(value) if isinstance(value, (dict, list)) else value
+                for key, value in tick.items()}
 
     async def get(self, *, poll_seconds=None) -> Dict[str, Any] | list[Dict[str, Any]]:
         if self.gap:
             raise FeedGap(self.gap)
         try:
             timeout = min(self._max_age_seconds, poll_seconds) if poll_seconds is not None else self._max_age_seconds
-            tick = await asyncio.wait_for(self._queue.get(), timeout=timeout)
+            # Buffered bursts need no timer or extra task per tick. Both
+            # paths still pass through replay and freshness checks below.
+            if self._queue.empty():
+                async with asyncio.timeout(timeout):
+                    tick = await self._queue.get()
+            else:
+                tick = self._queue.get_nowait()
         except asyncio.TimeoutError:
             if timeout < self._max_age_seconds:
                 raise  # SSE polls for disconnects only while waiting for input.
@@ -609,6 +618,7 @@ class MarketDataRuntime:
     async def _pubsub_loop(self, *, channels: list[str], on_message, loop_name: str) -> None:
         pubsub = None
         retry_delay = 1.0
+        burst = 0
         try:
             while self._running:
                 try:
@@ -622,6 +632,12 @@ class MarketDataRuntime:
                     raw_payload = message.get("data")
                     payload = fastjson.loads(raw_payload) if isinstance(raw_payload, str) else raw_payload
                     await on_message(payload)
+                    # Redis can return many messages without suspending.
+                    # Give protection, orders and ordered consumers a turn.
+                    burst += 1
+                    if burst == 64:
+                        burst = 0
+                        await asyncio.sleep(0)
                 except RedisConnectionError:
                     if loop_name in {"ticks", "status"}:
                         self._feed_gap("redis_disconnect")

@@ -395,3 +395,52 @@ async def test_enabled_live_restart_wakes_ingest_without_delivery_holdings(monke
     monkeypatch.setattr(background, "heartbeat", Mock())
     await asyncio.wait_for(background._account_ingest_loop(app), timeout=2)
     assert [call.args for call in ingest.await_args_list] == [(["kite:A"],), (["kite:A"],)]
+
+
+def test_api_image_defers_only_ticker_import(tmp_path):
+    import importlib.metadata
+    import shutil
+    import subprocess
+    import sys
+
+    from scripts.lazy_kite_ticker import defer_ticker
+
+    sdk = importlib.metadata.distribution("kiteconnect")
+    package = shutil.copytree(sdk.locate_file("kiteconnect"), tmp_path / "kiteconnect", ignore=shutil.ignore_patterns("__pycache__"))
+    defer_ticker(package / "__init__.py", sdk.version)
+    # A fresh interpreter is required: the test runner already imported the SDK.
+    subprocess.run([sys.executable, "-I", "-B", "-c", """
+import sys
+from unittest.mock import Mock
+sys.path.insert(0, sys.argv[1])
+from kiteconnect import KiteConnect, exceptions
+assert 'kiteconnect.ticker' not in sys.modules
+assert 'twisted' not in sys.modules and 'autobahn' not in sys.modules
+client = KiteConnect(api_key='synthetic')
+expired = Mock()
+client.set_session_expiry_hook(expired)
+response = Mock(status_code=403, headers={'content-type': 'application/json'})
+response.json.return_value = {'error_type': 'TokenException', 'message': 'expired'}
+client.reqsession.request = Mock(return_value=response)
+try:
+    client.profile()
+except exceptions.TokenException:
+    expired.assert_called_once_with()
+else:
+    raise AssertionError('expected the SDK session exception')
+assert 'kiteconnect.ticker' not in sys.modules
+from kiteconnect import KiteTicker
+from kiteconnect.ticker import KiteTicker as Original
+assert KiteTicker is Original
+""", str(tmp_path)], check=True)
+
+
+def test_unrecognized_sdk_initializer_is_untouched(tmp_path):
+    from scripts.lazy_kite_ticker import defer_ticker
+
+    init = tmp_path / "__init__.py"
+    source = "from kiteconnect.ticker import KiteTicker\n"
+    init.write_text(source)
+    with pytest.warns(UserWarning, match="Keeping upstream imports"):
+        defer_ticker(init, "5.2.2")
+    assert init.read_text() == source
