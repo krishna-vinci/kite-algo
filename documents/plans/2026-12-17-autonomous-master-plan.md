@@ -2347,3 +2347,20 @@ PAPER_EXEC_PG_URL=$DATABASE_URL .venv/bin/python -m pytest tests/integration/tes
 (cd market-runtime && go test -v ./internal/instruments/...)
 .venv/bin/python _local/minute-2312/burst.py
 ```
+
+### 5.82 Strategy P&L and price freshness · 23 December 2026 IST
+
+The Practice portfolio overview used prior closing prices for a second result. At the same observation, the journal's opening loss plus the gain today reconciled exactly to current gross P&L. The list, strategy and setup now use the journal for the headline. Practice and real money are separate, and the comparison identifies closed results after charges. Dated closes remain available for individual holdings.
+
+Read-only probes of the five production screens saw NIFTY 50 median gaps of 250–252 ms at the server-side browser. The reported intermittent slowdown on the user device remains unconfirmed. The local browser hub now batches every 100 ms, falls back per symbol, releases obsolete subscriptions first and reconnects after heartbeat loss. The badge tracks the pinned indices. In a synthetic 75-tick check per setting, median queue wait fell from 125.0 to 54.4 ms. This measures one stage only.
+
+230 Python and 93 frontend tests passed. ESLint, TypeScript and six synthetic desktop and phone layouts passed. No migration or change to trading controls. Owner approved commit and deployment after safety checks. Verify quote freshness and journal totals after deployment.
+
+```sh
+source _local/minute-2312/testvars.sh
+.venv/bin/python -m pytest tests/api/test_alerts_market_ws.py tests/platform/test_strategy_ideas.py tests/api/test_strategies_api.py tests/journaling/ -q -x --tb=short --disable-warnings --show-capture=no
+(cd frontend-next && npx vitest run features/alerts/lib/market-stream.test.ts features/live/hooks.test.tsx features/live/merge.test.ts features/ideas/ features/market/components/index-strip.test.tsx features/alerts/components/alerts-list-page.test.tsx features/strategies/components/hosted-strategy-detail-page.test.tsx features/options/components/options-chain-page.test.tsx)
+(cd frontend-next && npx eslint features/live/live-badge.tsx features/alerts/lib/market-stream{,.test}.ts features/ideas/components/{idea-page,ideas-list-page}{,.test}.tsx features/live/hooks.ts features/live/hooks.test.tsx features/market/hooks/use-market-queries.ts features/strategies/components/{hosted-strategy-detail-page.test,strategy-detail-header,strategy-overview-tab}.tsx lib/strategy-ideas/types.ts)
+(cd frontend-next && npx tsc --noEmit)
+git diff --check
+```

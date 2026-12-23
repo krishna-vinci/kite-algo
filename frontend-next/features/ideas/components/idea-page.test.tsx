@@ -1,0 +1,134 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it, vi } from "vitest";
+
+import { IdeaPage } from "@/features/ideas/components/idea-page";
+import type { CompareRow, IdeaBook, IdeaDetail, IdeaRow, SetupRow } from "@/lib/strategy-ideas/types";
+
+const state = vi.hoisted(() => ({ query: {} as Record<string, unknown> }));
+
+vi.mock("next/navigation", () => ({ useSearchParams: () => new URLSearchParams() }));
+vi.mock("next/link", async () => {
+  const react = await import("react");
+  return { default: ({ children, ...props }: React.ComponentProps<"a">) => react.createElement("a", props, children) };
+});
+vi.mock("@/features/ideas/hooks/use-ideas", () => ({
+  useIdea: () => state.query,
+  useIdeas: () => ({}),
+  usePatchIdea: () => ({ mutateAsync: vi.fn(), isPending: false }),
+}));
+vi.mock("@/features/strategies/hooks/use-strategies-v2", () => ({ useStrategiesV2: () => ({}) }));
+vi.mock("@/lib/owner/queries", () => ({ useNow: () => new Date("2026-01-15T06:00:00Z") }));
+
+const book = (over: Partial<IdeaBook> = {}): IdeaBook => ({
+  mode: "live", setup_count: 1, open_run_count: 0, pnl_today: 100, pnl_total: 200, as_of: "2026-01-15T05:00:00Z", state: "idle", ...over,
+});
+
+const setup = (over: Partial<SetupRow> = {}): SetupRow => ({
+  id: "hs_1", label: "Setup A", underlying: "NIFTY", entry: { kind: "time", at: "09:20" }, exits: null, lots: 1, mode: "live",
+  trades: 4, win_rate: 0.5, net: 60, state: "idle", open_run: null, next_run_at: null, pnl_today: 11, pnl_total: 22, ...over,
+});
+
+const compare = (setup_id: string, net: number): CompareRow => ({
+  setup_id, trades: 4, wins: 2, win_rate: 0.5, net, expectancy: 15, max_drawdown: 30, equity_curve: { per_trade: [], per_day: [] },
+});
+
+function show({ books, setups, rows = [], idea = {} }: { books?: IdeaBook[]; setups: SetupRow[]; rows?: CompareRow[]; idea?: Partial<IdeaRow> }) {
+  const detail = {
+    idea: {
+      id: "idea_1", name: "Synthetic one", kind: "options", structure: null, notes: null, status: "active", created_at: "", updated_at: "",
+      setup_count: setups.length, open_run_count: 0, pnl_today: 777777, pnl_total: 888888, win_rate: 0.5, state: "idle", books, ...idea,
+    },
+    setups,
+    compare: rows,
+    // Mixed figures the page must not show.
+    performance: { trades: 99, win_rate: 0.5, expectancy: 666666, max_drawdown: 666666, net: 666666 },
+  } as unknown as IdeaDetail;
+  state.query = { data: detail, isLoading: false, isError: false, refetch: vi.fn() };
+  const html = renderToStaticMarkup(createElement(IdeaPage, { ideaId: "idea_1" }));
+  for (const mixed of ["7,77,777", "8,88,888", "6,66,666"]) expect(html).not.toContain(mixed);
+  return html;
+}
+
+const section = (html: string, label: string) => html.split(`<section aria-label="${label}"`)[1]?.split("</section>")[0] ?? "";
+
+describe("strategy page", () => {
+  it("distinguishes the opening loss from the current total", () => {
+    const html = show({
+      books: [book({ mode: "paper", pnl_at_start: -300.25, pnl_today: 700.75, pnl_total: 400.50 })],
+      setups: [setup({ mode: "paper" })],
+    });
+    expect(html).toContain("Started at −₹300.25");
+    expect(html).toContain("+₹700.75");
+    expect(html).toContain("+₹400.50");
+  });
+
+  it("keeps Real money and Practice apart, comparison included", () => {
+    const html = show({
+      books: [book({ pnl_total: 1500 }), book({ mode: "paper", pnl_total: 9000 })],
+      setups: [setup(), setup({ id: "hs_2", label: "Setup B", mode: "paper" })],
+      rows: [compare("hs_1", 61), compare("hs_2", 62)],
+    });
+    const real = section(html, "Real money");
+    const practice = section(html, "Practice");
+    expect(real).toContain("+₹1,500");
+    expect(real).toContain("+₹61");
+    expect(real).not.toContain("Setup B");
+    expect(practice).toContain("+₹9,000");
+    expect(practice).toContain("+₹62");
+    expect(practice).not.toContain("Setup A");
+    expect(html).not.toContain(">Best<");
+  });
+
+  it("shows money per setup only when the section has several", () => {
+    const one = show({ books: [book()], setups: [setup()] });
+    expect(one).toContain("+₹200");
+    expect(one).not.toContain("+₹22<");
+    const two = show({ books: [book({ setup_count: 2 })], setups: [setup(), setup({ id: "hs_2", label: "Setup B", pnl_total: 33 })] });
+    expect(two).toContain("+₹22<");
+    expect(two).toContain("+₹33<");
+    expect(two).toContain("Compare setups");
+  });
+
+  it("labels closed-trade results as after charges and marks the best setup", () => {
+    const html = show({
+      books: [book({ setup_count: 2 })],
+      setups: [setup(), setup({ id: "hs_2", label: "Setup B" })],
+      rows: [compare("hs_1", 61), compare("hs_2", 62)],
+    });
+    expect(html).toContain("Closed trades only, after charges");
+    expect(html).toContain("Before charges");
+    expect(html).toContain(">Best<");
+  });
+
+  it("makes no total up for an older server", () => {
+    const html = show({ setups: [setup({ pnl_today: undefined, pnl_total: undefined })] });
+    const real = section(html, "Real money");
+    expect(real).toContain("Real money total is not available");
+    expect(real.split("<details")[0]).not.toContain("₹");
+    expect(real).toContain("Not available");
+  });
+
+  it("does not call an unknown mode Practice", () => {
+    const html = show({ books: [], setups: [setup({ mode: "test_only" })] });
+    expect(section(html, "Practice")).toBe("");
+    const unknown = section(html, "Mode not known");
+    expect(unknown).toContain("Setup A");
+    expect(unknown).not.toContain("₹");
+  });
+
+  it("links to the setup and to approvals when one is waiting", () => {
+    const html = show({ books: [book()], setups: [setup({ state: "waiting", entry: { kind: "one_off" } })] });
+    expect(html).toContain('href="/strategies/hs_1?idea=idea_1"');
+    expect(html).toContain("Needs approval");
+    expect(html).toContain('href="/strategies/approvals"');
+  });
+
+  it("keeps the main action and the menu", () => {
+    const options = show({ books: [book()], setups: [setup()] });
+    expect(options).toContain("New run");
+    expect(options).toContain('aria-label="More actions"');
+    const code = show({ books: [book()], setups: [setup()], idea: { kind: "code" } });
+    expect(code).toContain("tab=advanced#strategy-code");
+  });
+});

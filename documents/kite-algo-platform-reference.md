@@ -140,6 +140,7 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     Origin or Sec-Fetch-* outside health. The authenticated browser stream uses `/api/alerts/market/ws`
     (`internal/service/http.go`, `backend/api/routers/alerts_market_ws.py`). Header checks alone do not
     authenticate services. See the [access inventory](operations/autonomy-access.md) before rollout.
+  - The [browser quote hub](../backend/alerts/market_stream.py) batches the latest price per instrument every 100 ms by default (`ALERTS_MARKET_FLUSH_MS`). This only affects display. [Live quotes](../frontend-next/features/live/hooks.ts) check arrival lag and silence separately per instrument, using runtime receipt time when no exchange timestamp is available. Index requests return to normal polling when a requested price is missing or late. The [browser socket](../frontend-next/features/alerts/lib/market-stream.ts) reconnects after missing heartbeats and releases removed instruments before subscribing to replacements.
   - With `MARKET_RUNTIME_REQUIRE_AUTH=1`, the Python service signs requests and Go verifies the account-bound
     signature, owner namespace for subscriptions, body, timestamp and nonce in memory and Redis. Health probes
     stay unsigned. Default is off. Finance-app registers signed standalone alert subscriptions from the
@@ -1259,9 +1260,10 @@ nothing else. The phone header links entry status to Safety independently of rea
 | Route | What it shows |
 | --- | --- |
 | `/dashboard` | Market charts and movers, with sigma, options, global markets and events below (`features/market/components/market-page.tsx`) |
-| `/strategies` | Status tabs and money and type filters. The summary labels the P&L book and account funds separately. Pending approvals show the money mode and an expandable request reference. A failed initial load shows a retry without a zero summary. |
+| `/strategies` | [Strategy list](../frontend-next/features/ideas/components/ideas-list-page.tsx) separates Real money and Practice. Each shows today's change and total gross P&L including open trades. Filter with `?mode=paper` or `?mode=live`. One New strategy menu, approvals when pending, archived strategies folded unless open. |
+| `/strategies/ideas/[ideaId]` | [Strategy detail](../frontend-next/features/ideas/components/idea-page.tsx) shows the same amounts by mode, with the opening balance of cumulative P&L when nonzero. Closed-trade results after charges are under each mode's comparison. See [Ideas API](plans/api/strategy-ideas.md). |
 | `/strategies/new` | Ready-made Nifty trend or own code; paper by default |
-| `/strategies/[id]` | Overview, Setup, Performance, Timeline, Schedule, Money and Advanced. In mixed books the page labels positions and Exit now separately from the selector for the options list, history, performance and Flatten. A live position row also triggers the real-order warning. |
+| `/strategies/[id]` | The header shows journal P&L today and total before charges. Individual Practice holdings can use dated closes without recalculating the strategy result. Overview, Setup, Performance, Timeline, Schedule, Money and Advanced. In mixed books the page labels positions and Exit now separately from the selector for the options list, history, performance and Flatten. A live position row also triggers the real-order warning. |
 | `/strategies/[id]/jobs/[jobId]` | One run: log, stop, clear a held run |
 | `/strategies/approvals` | The request reference expands to the full ID. Approval names the money mode. When available, margin shows the time of the check and the observed shortfall. |
 | `/portfolio` | Holdings, positions and today's orders from Kite, with the strategy that owns each part. Saved snapshots show the date and IST time when known. |

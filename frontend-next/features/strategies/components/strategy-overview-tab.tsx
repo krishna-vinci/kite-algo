@@ -10,7 +10,7 @@ import { pageBudget } from "@/features/live/keys";
 import { productName } from "@/features/portfolio/order-text";
 import { KeepOvernight, UnknownKeeps } from "@/features/strategies/components/keep-overnight";
 import { useAdmissionPolicy } from "@/features/strategies/hooks/use-hosted-strategies-queries";
-import { runMessage, strategyResult } from "@/features/strategies/lib/overview";
+import { runMessage } from "@/features/strategies/lib/overview";
 import {
   dayAndTime,
   dayName,
@@ -66,10 +66,6 @@ export function StrategyOverviewTab({ strategy }: Readonly<{ strategy: StrategyO
     if (paper && row.problem) return undefined;
     return prices.get(paper ? `${row.exchange}:${row.symbol}` : row.symbol);
   }
-  const result = updating ? null : strategyResult(strategy, prices);
-  const resultNote = result?.complete
-    ? (closes.size ? "Includes closing prices, before charges" : "Before charges")
-    : (paper ? "Partial result, before charges" : "Closed trades only, before charges");
   const run = strategy.last_run;
   const value = strategy.holding.reduce<number | null>((sum, row) => {
     const last = lastPrice(row);
@@ -81,19 +77,14 @@ export function StrategyOverviewTab({ strategy }: Readonly<{ strategy: StrategyO
       {updating ? <p role="status">Updating Practice holdings from fills. This page refreshes automatically.</p> : null}
       <Figures>
         <Figure
-          label="Result so far"
-          value={updating ? "Updating" : result ? signedRupees(result.value) : strategy.fills === 0 || !run ? "No trades yet" : "Not known"}
-          tone={result ? gainClass(result.value) : undefined}
-          note={result ? resultNote : undefined}
+          label="Holdings"
+          value={updating ? "Updating" : strategy.holding.length}
+          note={updating ? undefined : strategy.holding.length > 0 ? "Open positions" : strategy.fills === 0 ? "No trades yet" : undefined}
         />
         <Figure
-          label="Holds now"
+          label="Holdings value"
           value={updating ? "Updating" : strategy.holding.length === 0 ? "Nothing" : value == null ? "Value not known" : rupees(value)}
-          note={
-            !updating && strategy.holding.length > 0
-              ? strategy.holding.map((row) => `${units(row.quantity)} ${row.symbol}`).join(", ")
-              : undefined
-          }
+          note={closes.size ? "Includes closing prices" : undefined}
         />
         <Figure
           label="May use up to"

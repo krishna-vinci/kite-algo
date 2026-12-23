@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { AlertsMarketStreamProvider } from "@/features/alerts/hooks/use-market-stream";
 import { AlertsMarketStream, type SocketLike } from "@/features/alerts/lib/market-stream";
-import { useInstrumentLimit, useLiveOk, useLiveQuote } from "@/features/live/hooks";
+import { useInstrumentLimit, useLiveOk, useLiveQuote, useLiveQuotes } from "@/features/live/hooks";
 import { LiveBadge } from "@/features/live/live-badge";
 import { liveIndexQuote } from "@/features/live/merge";
 import type { IndexQuote } from "@/features/market/types";
@@ -139,6 +139,8 @@ describe("live stream with a fallback to polling", () => {
 
     const again = await connect();
     expect(again).not.toBe(socket);
+    expect(result.current.live).toBe(false);
+    expect(result.current.merged).toBe(rest);
     await act(async () => again.frame(tickFrame(25810)));
     expect(result.current.live).toBe(true);
     expect(result.current.merged?.ltp).toBe(25810);
@@ -170,6 +172,49 @@ describe("live stream with a fallback to polling", () => {
     expect(result.current.merged?.ltp).toBe(25805);
   });
 
+  it("keeps an independent price and polling fallback for each symbol", async () => {
+    const bank = "NSE:NIFTY BANK";
+    const { result } = renderHook(() => ({
+      spot: useLiveQuote(NIFTY), bank: useLiveQuote(bank),
+      both: useLiveOk([NIFTY, bank]), batch: useLiveQuotes([NIFTY, bank]),
+    }), { wrapper });
+    const socket = await connect();
+    await act(async () => {
+      socket.frame(tickFrame(25800));
+      socket.frame(tickFrame(54000, { instrument_key: bank, exchange_timestamp: null }));
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    expect(result.current.both).toBe(true);
+    expect(result.current.batch.size).toBe(2);
+    await act(async () => {
+      socket.frame(tickFrame(25700, { exchange_timestamp: "2026-12-14T04:59:40Z" }));
+      socket.frame(tickFrame(54005, { instrument_key: bank, exchange_timestamp: null }));
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    expect(result.current.spot).toBeUndefined();
+    expect(result.current.bank?.last_price).toBe(54005);
+    expect(result.current.both).toBe(false);
+    expect([...result.current.batch.keys()]).toEqual([bank]);
+    await act(async () => {
+      socket.frame(tickFrame(25805));
+      socket.frame({ type: "state", instruments: { [bank]: { freshness: "STALE" } } });
+    });
+    expect(result.current.spot?.last_price).toBe(25805);
+    expect(result.current.bank).toBeUndefined();
+  });
+
+  it("uses fresh option ticks even without a session calendar, and rejects late receipts", async () => {
+    const key = "NFO:EXAMPLE";
+    const { result } = renderHook(() => useLiveQuote(key), { wrapper });
+    const socket = await connect();
+    const option = { instrument_key: key, session_state: "unknown", freshness: "DELAYED", exchange_timestamp: null };
+    await act(async () => socket.frame(tickFrame(21, option)));
+    expect(result.current?.last_price).toBe(21);
+    expect(result.current?.session_state).toBe("unknown");
+    await act(async () => socket.frame(tickFrame(15, { ...option, received_at: "2026-12-14T04:59:40Z" })));
+    expect(result.current).toBeUndefined();
+  });
+
   it("reads the server's instrument cap from its welcome frame", async () => {
     const { result } = renderHook(() => useInstrumentLimit(), { wrapper });
     expect(result.current).toBe(25);
@@ -179,7 +224,7 @@ describe("live stream with a fallback to polling", () => {
     expect(result.current).toBe(40);
   });
 
-  it("shows Live while ticks flow and Delayed when the market is open and they do not", async () => {
+  it("shows Live only when all top bar indices are current", async () => {
     render(
       <>
         <LiveProbe />
@@ -193,6 +238,11 @@ describe("live stream with a fallback to polling", () => {
     expect(screen.getByText("Delayed")).toBeInTheDocument();
     const socket = await connect();
     await act(async () => socket.frame(tickFrame(25800)));
+    expect(screen.getByText("Delayed")).toBeInTheDocument();
+    await act(async () => {
+      socket.frame(tickFrame(54000, { instrument_key: "NSE:NIFTY BANK" }));
+      socket.frame(tickFrame(13, { instrument_key: "NSE:INDIA VIX" }));
+    });
     expect(screen.getByText("Live")).toBeInTheDocument();
     expect(screen.queryByText("Delayed")).not.toBeInTheDocument();
     await act(async () => socket.drop());
@@ -213,5 +263,7 @@ describe("live stream with a fallback to polling", () => {
 /** Something on the page that wants a price, so the stream opens a socket. */
 function LiveProbe() {
   useLiveQuote(NIFTY);
+  useLiveQuote("NSE:NIFTY BANK");
+  useLiveQuote("NSE:INDIA VIX");
   return null;
 }

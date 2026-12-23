@@ -13,6 +13,7 @@ import {
   fetchVolatility,
 } from "@/features/market/api";
 import type { ChartRange, MarketEnvelope, MarketSource, MoversPeriod } from "@/features/market/types";
+import { indexKey } from "@/features/live/keys";
 import { useLiveOk } from "@/features/live/hooks";
 import { rangeRequest } from "@/features/market/lib/candles";
 import { pollEvery } from "@/lib/owner/market";
@@ -67,7 +68,7 @@ const MINUTE = 60_000;
 
 /** 5 s while the market is open, a minute otherwise. */
 export function useIndices(symbols: string[]) {
-  const live = useLiveOk();
+  const live = useLiveOk(symbols.map(indexKey));
   return toResult(
     useQuery({
       queryKey: marketKeys.indices(symbols),
@@ -83,7 +84,7 @@ export function useIndices(symbols: string[]) {
 /** Candles on demand; the last bar refreshes every 5 s on intraday intervals while the market is open. */
 export function useCandles(symbol: string, range: ChartRange, minPollMs = 0) {
   const intraday = range !== "1D" && range !== "1M" && range !== "1Y";
-  const live = useLiveOk();
+  const live = useLiveOk([symbol.includes(":") ? symbol : indexKey(symbol)]);
   return toResult(
     useQuery({
       queryKey: marketKeys.candles(symbol, range),
@@ -102,7 +103,7 @@ export function useCandles(symbol: string, range: ChartRange, minPollMs = 0) {
 
 /** Today's moves poll every 5 s while the market is open; longer periods change slowly, so every minute. */
 export function useMovers(index: string, period: MoversPeriod = "1D") {
-  const live = useLiveOk();
+  const live = useLiveOk([indexKey(index)]);
   return toResult(
     useQuery({
       queryKey: marketKeys.movers(index, period),

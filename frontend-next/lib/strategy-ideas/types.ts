@@ -10,6 +10,21 @@ export type IdeaStatus = "active" | "archived";
 export type IdeaState = "open" | "waiting" | "paused" | "idle" | "archived";
 export type SetupMode = "paper" | "live";
 
+/**
+ * One strategy's result in one book. Money is before charges: `pnl_today` is today's change, `pnl_total` is lifetime including open trades.
+ * The only source for a strategy's Real or Practice P&L.
+ */
+export type IdeaBook = {
+  mode: SetupMode;
+  setup_count: number;
+  open_run_count: number;
+  pnl_today: number | null;
+  pnl_total: number | null;
+  pnl_at_start?: number | null;
+  as_of: string | null;
+  state: IdeaState;
+};
+
 export type IdeaRow = {
   id: string;
   name: string;
@@ -21,10 +36,14 @@ export type IdeaRow = {
   updated_at: string;
   setup_count: number;
   open_run_count: number;
+  /** Real and Practice together. Do not show it; use `books`. */
   pnl_today: number | null;
+  /** Real and Practice together. Do not show it; use `books`. */
   pnl_total: number | null;
   win_rate: number | null;
   state: IdeaState;
+  /** Absent on an older server. Absent or empty means unclassified or no setup: show no money. */
+  books?: IdeaBook[];
 };
 
 export type IdeaList = { items: IdeaRow[] };
@@ -42,9 +61,15 @@ export type SetupRow = {
   exits: Record<string, unknown> | null;
   lots: number | null;
   mode: SetupMode | string;
+  /** `trades`, `win_rate` and `net` cover closed trades only, after charges. */
   trades: number;
   win_rate: number | null;
   net: number | null;
+  /** Today's change, before charges. */
+  pnl_today?: number | null;
+  /** Lifetime including the open trade, before charges. */
+  pnl_total?: number | null;
+  as_of?: string | null;
   state: IdeaState | string;
   open_run: { id: string; option_run_id: string | null; opened_at: string | null; net: number | null } | null;
   next_run_at: string | null;
@@ -64,7 +89,8 @@ export type CompareRow = {
 export type IdeaDetail = {
   idea: IdeaRow;
   setups: SetupRow[];
-  performance: PerformanceMetrics;
+  /** All setups together, so it can mix Real and Practice. Use `compare` per setup instead. */
+  performance: PerformanceMetrics | null;
   compare: CompareRow[];
 };
 

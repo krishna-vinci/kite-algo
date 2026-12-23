@@ -172,6 +172,37 @@ def _setup_mode(strategy, hosted):
         return None
 
 
+def _activity(idea, setups):
+    states = {item[0]["state"] for item in setups}
+    open_count = sum(item[3] for item in setups)
+    state = "idle"
+    if idea.status == "archived":
+        state = "archived"
+    elif open_count:
+        state = "open"
+    elif "waiting" in states:
+        state = "waiting"
+    elif states and states <= {"paused", "archived"}:
+        state = "paused"
+    return {"setup_count": len(setups), "open_run_count": open_count, "state": state}
+
+
+def _book_summary(idea, setups):
+    active = [pnl["as_of"] for _, pnl, trades, *_ in setups
+              if any(trade["status"] in {"open", "unreconciled"} for trade in trades)]
+    # An open book is only as current as its oldest contributing mark.
+    as_of = max((item[1]["as_of"] for item in setups if item[1]["as_of"]), default=None)
+    if active:
+        as_of = min(active) if None not in active else None
+    today = sum_pnl(item[1]["today"] for item in setups)
+    total = sum_pnl(item[1]["total"] for item in setups)
+    return {
+        **_activity(idea, setups), "as_of": as_of,
+        "pnl_today": today, "pnl_total": total,
+        "pnl_at_start": total - today if total is not None and today is not None else None,
+    }
+
+
 def read_ideas(db, owner, ideas, *, detail=False, now=None):
     if not ideas:
         return []
@@ -220,7 +251,7 @@ def read_ideas(db, owner, ideas, *, detail=False, now=None):
             strategy, schedule, open_runs,
             sid in pending or (job is not None and job.status in {"queued", "starting", "running"}),
         )
-        setup = {"id": sid, "state": state}
+        setup = {"id": sid, "state": state, "mode": mode}
         metrics = None
         if detail:
             underlying = params.get("underlying") or next((
@@ -230,7 +261,8 @@ def read_ideas(db, owner, ideas, *, detail=False, now=None):
             metrics = performance_metrics(trades)
             setup.update(
                 label=strategy.name, underlying=underlying, entry=entry, exits=params.get("exits"),
-                lots=params.get("lots"), mode=mode, trades=metrics["trades"],
+                lots=params.get("lots"), trades=metrics["trades"],
+                pnl_today=pnl["today"], pnl_total=pnl["total"], as_of=pnl["as_of"],
                 win_rate=metrics["win_rate"], net=metrics["net"],
                 open_run=max(open_runs, key=lambda run: run["opened_at"], default=None),
                 next_run_at=next_run_at(schedule, now=now)
@@ -241,23 +273,19 @@ def read_ideas(db, owner, ideas, *, detail=False, now=None):
     for idea in ideas:
         setups = grouped[idea.id]
         trades = [trade for row in setups for trade in row[2]]
-        performance = performance_metrics(trades)
-        states = {row[0]["state"] for row in setups}
-        open_count = sum(row[3] for row in setups)
-        state = "idle"
-        if idea.status == "archived":
-            state = "archived"
-        elif open_count:
-            state = "open"
-        elif "waiting" in states:
-            state = "waiting"
-        elif states and states <= {"paused", "archived"}:
-            state = "paused"
+        books = []
+        for mode in ("live", "paper"):
+            members = [item for item in setups if item[0]["mode"] == mode]
+            if members:
+                books.append({"mode": mode, **_book_summary(idea, members)})
+        # Old clients must never show a combined amount for two different books.
+        scoped = len(books) == 1 and books[0]["setup_count"] == len(setups)
+        performance = performance_metrics(trades) if scoped or not setups else None
         row = {
-            **idea_view(idea), "setup_count": len(setups), "open_run_count": open_count,
-            "pnl_today": sum_pnl(setup[1]["today"] for setup in setups),
-            "pnl_total": sum_pnl(setup[1]["total"] for setup in setups),
-            "win_rate": performance["win_rate"], "state": state,
+            **idea_view(idea), **_activity(idea, setups), "books": books,
+            "pnl_today": books[0]["pnl_today"] if scoped else None,
+            "pnl_total": books[0]["pnl_total"] if scoped else None,
+            "win_rate": performance["win_rate"] if scoped else None,
         }
         if detail:
             row = {

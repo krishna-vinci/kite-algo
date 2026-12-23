@@ -16,7 +16,8 @@ import { rowActions, stateView } from "@/features/strategies/lib/v2-model";
 import type { StrategyRowV2 } from "@/lib/owner/strategies-v2";
 import type { SetupInfo } from "@/features/ideas/hooks/use-ideas";
 import { lotsText } from "@/features/ideas/lib/model";
-import { percentOf } from "@/lib/journal/format";
+import { dayAndTime } from "@/lib/format";
+import { useNow } from "@/lib/owner/queries";
 import type { ReactNode } from "react";
 
 /**
@@ -56,6 +57,7 @@ export function StrategyDetailHeader({
   stopControl?: ReactNode;
   fallbackActions: ReactNode;
 }>) {
+  const now = useNow();
   const pause = usePauseResume();
   const archive = useArchiveActions();
   const actions = row ? rowActions(row) : null;
@@ -125,25 +127,8 @@ export function StrategyDetailHeader({
           actions={
             loading ? (
               <Skeleton className="h-12 w-52" />
-            ) : setup ? (
-              <dl className="flex flex-wrap gap-x-7 gap-y-2 tabular-nums" aria-label="Result of this setup">
-                <div>
-                  <dt className="text-xs text-muted-foreground">Net</dt>
-                  <dd className="text-xl font-semibold">
-                    <Pnl value={setup.setup.net} />
-                  </dd>
-                </div>
-                <div>
-                  <dt className="text-xs text-muted-foreground">Win rate</dt>
-                  <dd className="text-xl font-semibold tabular-nums">{percentOf(setup.setup.win_rate, 0)}</dd>
-                </div>
-                <div>
-                  <dt className="text-xs text-muted-foreground">Trades</dt>
-                  <dd className="text-xl font-semibold tabular-nums">{setup.setup.trades}</dd>
-                </div>
-              </dl>
             ) : row ? (
-              <dl className="flex gap-7 tabular-nums" aria-label="Result so far">
+              <dl className="grid grid-cols-2 gap-x-7 gap-y-1 tabular-nums" aria-label="Result of this setup">
                 <div>
                   <dt className="text-xs text-muted-foreground">P&amp;L today</dt>
                   <dd className="text-xl font-semibold">
@@ -151,10 +136,14 @@ export function StrategyDetailHeader({
                   </dd>
                 </div>
                 <div>
-                  <dt className="text-xs text-muted-foreground">Total</dt>
+                  <dt className="text-xs text-muted-foreground">Total P&amp;L</dt>
                   <dd className="text-xl font-semibold">
                     <Pnl value={row.pnl.total} />
                   </dd>
+                </div>
+                <div className="col-span-2 text-xs text-muted-foreground">
+                  <dt className="sr-only">Basis</dt>
+                  <dd>Before charges{row.pnl.as_of ? ` · As of ${dayAndTime(row.pnl.as_of, now)}` : ""}</dd>
                 </div>
               </dl>
             ) : null

@@ -94,7 +94,7 @@ def _env_float(name: str, default: float) -> float:
 @dataclass(frozen=True)
 class StreamLimits:
     max_instruments: int = 25
-    flush_ms: int = 250
+    flush_ms: int = 100
     queue_max: int = 256
     live_max_s: float = 5.0
     delayed_max_s: float = 30.0
@@ -107,7 +107,7 @@ class StreamLimits:
     def from_env(cls) -> "StreamLimits":
         return cls(
             max_instruments=max(1, _env_int(ENV_MAX_INSTRUMENTS, 25)),
-            flush_ms=max(50, _env_int(ENV_FLUSH_MS, 250)),
+            flush_ms=max(50, _env_int(ENV_FLUSH_MS, cls.flush_ms)),
             queue_max=max(16, _env_int(ENV_QUEUE_MAX, 256)),
             live_max_s=max(0.5, _env_float(ENV_LIVE_MAX_S, 5.0)),
             delayed_max_s=max(1.0, _env_float(ENV_DELAYED_MAX_S, 30.0)),

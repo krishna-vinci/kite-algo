@@ -646,6 +646,33 @@ def test_idea_rollup_preserves_trade_identity_and_pnl(disposable_db):
     assert len(detail["compare"]) == 2
     assert all(len(row["equity_curve"]["per_trade"]) == 1 for row in detail["compare"])
 
+    _seed_strategy(sf, "sim", account="kite:paper-a", mode="paper")
+    seed_paper_account(sf)
+    seed_paper_order(sf, run_id="r-sim")
+    seed_paper_trade(sf, qty=2, at="2026-12-16T04:01:00Z")
+    _exec(sf, "UPDATE public.strategies SET idea_id = 'si_test' WHERE id = 'sim'")
+    _exec(sf, """
+        INSERT INTO public.paper_positions
+            (account_scope, instrument_token, product, net_quantity, average_price, unrealized_pnl, updated_at)
+        VALUES ('kite:paper-a', 738561, 'CNC', 2, 100, -42, :at)
+    """, {"at": NOW})
+    with sf() as db:
+        ideas = [db.get(StrategyIdea, "si_test")]
+        listing = read_ideas(db, OWNER, ideas, now=NOW)[0]
+        mixed = read_ideas(db, OWNER, ideas, detail=True, now=NOW)[0]
+    assert listing == mixed["idea"]
+    assert listing["pnl_today"] is listing["pnl_total"] is listing["win_rate"] is None
+    assert mixed["performance"] is None
+    real, practice = listing["books"]
+    assert real == detail["idea"]["books"][0]
+    assert real["mode"] == "live" and real["pnl_total"] == detail["idea"]["pnl_total"]
+    assert practice == {
+        "mode": "paper", "state": "open", "setup_count": 1, "open_run_count": 1,
+        "pnl_today": -42, "pnl_total": -42, "pnl_at_start": 0, "as_of": NOW,
+    }
+    setup = next(row for row in mixed["setups"] if row["mode"] == "paper")
+    assert setup["pnl_today"] == setup["pnl_total"] == -42
+
 
 def test_strategy_idea_routes_merge_and_archive_with_owner_scope(disposable_db):
     from fastapi import FastAPI

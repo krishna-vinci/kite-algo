@@ -100,8 +100,8 @@ export class AlertsMarketStream {
   private openTimer: ReturnType<typeof setTimeout> | null = null;
   private attempts = 0;
   private lastMessageAt: number | null = null;
-  private lastTickAt: number | null = null;
-  private lastTickLagMs: number | null = null;
+  private tickTimes = new Map<string, { at: number; lag: number }>();
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private destroyed = false;
 
   constructor(options: StreamOptions) {
@@ -175,9 +175,18 @@ export class AlertsMarketStream {
     };
   }
 
-  /** Age of the newest tick by its exchange timestamp when it arrived, or null when none carried one. */
-  tickLagMs(): number | null {
-    return this.lastTickLagMs;
+  /** A fresh price for this instrument on this connection only. */
+  liveQuote(key: string, silenceMs: number, lagMs: number): MarketQuote | undefined {
+    const tick = this.tickTimes.get(key);
+    const quote = this.quotes.get(key);
+    if (!this.isLive() || !tick || tick.lag > lagMs || quote?.origin !== "tick") return;
+    // The session calendar doesn't cover every venue (e.g. NFO). A new tick
+    // can still update its price without changing the server's session label.
+    const unknownSession = quote.session_state === "unknown" && quote.freshness === "DELAYED"
+      && quote.age_ms != null && quote.age_ms <= lagMs;
+    if (quote.freshness !== "LIVE" && !unknownSession) return;
+    if ((this.options.now?.() ?? Date.now()) - tick.at >= silenceMs) return;
+    return quote;
   }
 
   /** Called on every real tick, for any instrument. Cheap callbacks only (it is a flag check, not a render). */
@@ -254,6 +263,13 @@ export class AlertsMarketStream {
       }
       this.attempts = 0;
       this.lastMessageAt = this.options.now?.() ?? Date.now();
+      // A half-open socket can stop delivering frames without firing onclose.
+      this.heartbeatTimer = setInterval(() => {
+        if (this.socket === socket && this.looksSilent()) {
+          this.teardownSocket();
+          this.scheduleReconnect();
+        }
+      }, HEARTBEAT_GRACE_MS / 3);
       this.setStatus({ state: "live", error: null });
       // Replay the full desired set: a reconnect must not lose subscriptions,
       // and the client's own view must match what it just asked for.
@@ -290,6 +306,9 @@ export class AlertsMarketStream {
   }
 
   private teardownSocket(): void {
+    if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = null;
+    this.tickTimes.clear();
     if (this.openTimer) {
       clearTimeout(this.openTimer);
       this.openTimer = null;
@@ -314,13 +333,17 @@ export class AlertsMarketStream {
     const desired = this.registeredKeys();
     const toAdd = desired.filter((key) => !this.requested.has(key));
     const toRemove = [...this.requested].filter((key) => !this.refcounts.has(key));
+    // Release capacity before requesting the next set at the subscription cap.
+    if (toRemove.length > 0) {
+      this.send({ type: "unsubscribe", instruments: toRemove });
+      for (const key of toRemove) {
+        this.requested.delete(key);
+        this.tickTimes.delete(key);
+      }
+    }
     if (toAdd.length > 0) {
       this.send({ type: "subscribe", instruments: toAdd });
       for (const key of toAdd) this.requested.add(key);
-    }
-    if (toRemove.length > 0) {
-      this.send({ type: "unsubscribe", instruments: toRemove });
-      for (const key of toRemove) this.requested.delete(key);
     }
   }
 
@@ -410,10 +433,10 @@ export class AlertsMarketStream {
     };
     this.quotes.set(key, quote);
     if (quote.origin === "tick") {
-      this.lastTickAt = this.options.now?.() ?? Date.now();
-      // How old the exchange says the tick already is when it reaches us. Not every instrument carries a time.
-      const stamped = quote.exchange_timestamp ? Date.parse(quote.exchange_timestamp) : Number.NaN;
-      if (Number.isFinite(stamped)) this.lastTickLagMs = Math.max(0, this.lastTickAt - stamped);
+      const at = this.options.now?.() ?? Date.now();
+      // Quote-mode instruments may only carry the runtime receipt timestamp.
+      const stamped = Date.parse(quote.exchange_timestamp ?? quote.received_at ?? "");
+      this.tickTimes.set(key, { at, lag: Number.isFinite(stamped) ? Math.max(0, at - stamped) : 0 });
       for (const listener of this.tickListeners) listener();
     }
     this.evictIfNeeded();
@@ -465,6 +488,7 @@ export class AlertsMarketStream {
     for (const key of removable) {
       if (this.quotes.size <= this.options.maxQuotes) break;
       this.quotes.delete(key);
+      this.tickTimes.delete(key);
     }
   }
 
@@ -496,12 +520,6 @@ export class AlertsMarketStream {
   silenceMs(): number | null {
     if (this.lastMessageAt === null) return null;
     return (this.options.now?.() ?? Date.now()) - this.lastMessageAt;
-  }
-
-  /** Milliseconds since the last real tick (not a snapshot or heartbeat), or null when none has arrived. */
-  tickSilenceMs(): number | null {
-    if (this.lastTickAt === null) return null;
-    return (this.options.now?.() ?? Date.now()) - this.lastTickAt;
   }
 
   /** True when the socket is open but silent for longer than the grace. */

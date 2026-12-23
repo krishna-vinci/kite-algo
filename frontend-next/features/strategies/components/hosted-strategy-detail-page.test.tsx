@@ -215,7 +215,9 @@ describe("Practice holdings", () => {
     expect(screen.getByText(/Close ·/)).toBeInTheDocument();
     expect(screen.getAllByText(/₹105\.00/)).toHaveLength(2);
     expect(screen.getByText("₹210")).toBeInTheDocument();
-    expect(screen.getAllByText("+₹10")).toHaveLength(2);
+    expect(screen.getByText("+₹10")).toBeInTheDocument();
+    expect(screen.queryByText("Result so far")).toBeNull();
+    expect(screen.getByText("Includes closing prices")).toBeInTheDocument();
     expect(fetchPortfolio).not.toHaveBeenCalled();
   });
 
@@ -237,7 +239,9 @@ describe("Practice holdings", () => {
     const other = strategyOverview({ fills: 2, holding: [share, { ...share, exchange: "BSE" }] });
     renderPage(<StrategyOverviewTab strategy={other} />);
     expect(await screen.findByText("₹424")).toBeInTheDocument();
-    expect(screen.getByText("+₹24")).toBeInTheDocument();
+    expect(screen.getByText("+₹20")).toBeInTheDocument();
+    expect(screen.getByText("+₹4")).toBeInTheDocument();
+    expect(screen.queryByText("+₹24")).toBeNull();
     expect(screen.queryByText("Why this portfolio?")).not.toBeInTheDocument();
     vi.mocked(useLiveQuotes).mockReturnValue(new Map());
   });

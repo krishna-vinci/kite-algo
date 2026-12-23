@@ -130,6 +130,21 @@ describe("AlertsMarketStream", () => {
     stream.destroy();
   });
 
+  it("releases the previous symbol before asking for its replacement at the cap", async () => {
+    const { stream, sockets } = makeStream();
+    const release = stream.register("NSE:ABC");
+    await vi.advanceTimersByTimeAsync(1);
+    sockets[0].open();
+    release();
+    stream.register("NSE:XYZ");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sockets[0].messages().slice(-2)).toEqual([
+      { type: "unsubscribe", instruments: ["NSE:ABC"] },
+      { type: "subscribe", instruments: ["NSE:XYZ"] },
+    ]);
+    stream.destroy();
+  });
+
   it("does not unsubscribe while another registration for the key is held", async () => {
     const { stream, sockets } = makeStream();
     const first = stream.register("MCX:GOLD26DECFUT");
@@ -286,7 +301,7 @@ describe("AlertsMarketStream", () => {
     stream.destroy();
   });
 
-  it("detects a silent socket", async () => {
+  it("reconnects a silent socket and resubscribes", async () => {
     const { stream, sockets, now } = makeStream();
     stream.register("MCX:GOLD26DECFUT");
     await vi.advanceTimersByTimeAsync(1);
@@ -294,6 +309,10 @@ describe("AlertsMarketStream", () => {
     expect(stream.looksSilent()).toBe(false);
     now.value += 60_000;
     expect(stream.looksSilent()).toBe(true);
+    await vi.advanceTimersByTimeAsync(15_010);
+    expect(sockets).toHaveLength(2);
+    sockets[1].open();
+    expect(sockets[1].messages()).toContainEqual({ type: "subscribe", instruments: ["MCX:GOLD26DECFUT"] });
     stream.destroy();
   });
 });

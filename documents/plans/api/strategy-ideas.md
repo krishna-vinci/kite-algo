@@ -24,6 +24,10 @@ Status accepts `active` (default), `archived`, or `all`. `structure` optionally 
       "updated_at": "2026-12-17T04:00:00Z",
       "setup_count": 2,
       "open_run_count": 1,
+      "books": [
+        {"mode":"paper","setup_count":2,"open_run_count":1,"state":"open","pnl_today":412.5,
+         "pnl_at_start":1337.75,"pnl_total":1750.25,"as_of":"2026-12-17T04:01:00Z"}
+      ],
       "pnl_today": 412.5,
       "pnl_total": 1750.25,
       "win_rate": 0.6,
@@ -34,6 +38,10 @@ Status accepts `active` (default), `archived`, or `all`. `structure` optionally 
 ```
 
 States are `open`, `waiting`, `paused`, `idle`, and `archived`. The two P&L rollups use journal-backed gross P&L, including marked open runs when available. Win rate uses finalized trades with known net P&L.
+
+Use `books` on the list and detail pages. Each entry contains only setups in that execution mode. `pnl_at_start` is cumulative gross P&L at the start of the IST day. Adding `pnl_today` gives `pnl_total`. Unknown inputs propagate as null. For open trades, `as_of` is the oldest contributing mark and is null if one is missing.
+
+An idea with mixed or unclassified setups has null top-level P&L, win rate and detail `performance`. Group its `compare` rows by matching each `setup_id` to its setup mode. A strategy without setups has an empty `books` list and no monetary rollup. Each detail setup reports gross `pnl_today`, `pnl_total` and `as_of` alongside its closed-trade net results.
 
 ## Create, rename, archive, and merge
 
@@ -70,12 +78,15 @@ Unknown or other-owner IDs return 404. Incompatible ideas and an archived target
   "idea": {
     "id":"si_01","name":"Bull Call Spread","kind":"options","structure":"bull_call_spread",
     "notes":null,"status":"active","created_at":"2026-12-17T04:00:00Z","updated_at":"2026-12-17T04:00:00Z",
+    "books":[{"mode":"paper","setup_count":1,"open_run_count":1,"state":"open","pnl_today":412.5,
+              "pnl_at_start":1337.75,"pnl_total":1750.25,"as_of":"2026-12-17T04:01:00Z"}],
     "setup_count":1,"open_run_count":1,"pnl_today":412.5,"pnl_total":1750.25,"win_rate":1.0,"state":"open"
   },
   "setups": [
     {
       "id":"hs_01","label":"NIFTY · 09:20 · time exit 15:10","underlying":"NIFTY",
       "entry":{"kind":"time","at":"09:20"},"exits":{"time_exit":"15:10"},"lots":1,"mode":"paper",
+      "pnl_today":412.5,"pnl_total":1750.25,"as_of":"2026-12-17T04:01:00Z",
       "trades":1,"win_rate":1.0,"net":120.0,"state":"open",
       "open_run":{"id":"jt_02","option_run_id":"or_02","opened_at":"2026-12-17T03:50:00Z","net":36.5},
       "next_run_at":null
