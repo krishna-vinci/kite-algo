@@ -139,12 +139,11 @@ def momentum_units(ranking, prices, capital):
     return {k: units[k] for k in selected}
 
 
-def needs_resize(state, selection, prices, capital, budget):
+def needs_resize(state, selection, prices, capital):
     amounts = [Decimal(str(prices[k])) * n for k, n in state.get("momentum", {}).items()]
     # Do not churn every momentum holding on a small gain between monthly
     # selections. Its marked value still reduces cash available to pullbacks.
-    return (selection["resize"] or sum(amounts) > Decimal(str(budget))
-            or any(amount > capital / 10 for amount in amounts))
+    return selection["resize"] or any(amount > capital / 10 for amount in amounts)
 
 
 def allocate(state, selection, prices, budget):
@@ -154,25 +153,40 @@ def allocate(state, selection, prices, budget):
     day = selection["day"]
     momentum = dict(state.get("momentum", {}))
     capital = Decimal(str(budget)) * Decimal(str(exposure))
-    if needs_resize(state, selection, prices, capital, budget):
+    resize = needs_resize(state, selection, prices, capital)
+    if resize:
         momentum = momentum_units(selection.get("ranking", selection["names"]), prices, capital)
 
     # A skipped momentum slot cannot enlarge the pullback risk budget.
     marked = sum(Decimal(str(prices[k])) * n for k, n in momentum.items())
-    slot = (Decimal(str(budget)) - max(capital, marked)) / 5
+    available = max(Decimal(0), Decimal(str(budget)) - max(capital, marked))
+    slot = available / 5
     pullback, entries = {}, {}
+    # Reserve retained positions first, irrespective of the JSON key order.
     for key, prior in selection["entries"].items():
-        units = int(slot // Decimal(str(prices[key])))
+        if prior and not resize:
+            units = state["pullback"][key]
+            pullback[key], entries[key] = units, prior
+            available -= units * Decimal(str(prices[key]))
+    for key, prior in selection["entries"].items():
+        if key in entries or available <= 0:
+            continue
+        price = Decimal(str(prices[key]))
+        units = int(min(slot, available) // price)
         if units:
             pullback[key] = units
             entries[key] = prior or dict(day=day, price=prices[key])
+            available -= units * price
 
     result = dict(selection, momentum=momentum, pullback=pullback, entries=entries)
     if exposure:
         result["names"] = list(momentum)
     book = combined(result)
-    require(math.fsum(n * prices[k] for k, n in book.items()) <= budget + 1e-7,
-            "Portfolio exceeds allocation")
+    # Appreciation alone is not a cash inflow or a reason to trade.
+    old = combined(state)
+    if any(n > old.get(k, 0) for k, n in book.items()):
+        require(math.fsum(n * prices[k] for k, n in book.items()) <= budget + 1e-7,
+                "Portfolio exceeds allocation")
     result["marks"] = {k: prices[k] for k in book}
     # Reference-price attribution only. Actual broker P&L belongs to the platform.
     for sleeve in ("momentum", "pullback"):
@@ -364,7 +378,7 @@ def snapshot(ctx, state, day):
     if capital and choice["resize"]:
         active.update(choice["ranking"][:15])
     fresh, stamp = marks(ctx, {k: tokens[k] for k in active})
-    if capital and needs_resize(state, choice, fresh, capital, ctx.params["budget_inr"]):
+    if capital and needs_resize(state, choice, fresh, capital):
         # Only quote deeper ranks when a whole-share minimum displaces a pick.
         for start in range(0, len(choice["ranking"]), 15):
             prefix = choice["ranking"][:start + 15]
@@ -449,7 +463,7 @@ def report_target(ctx, result, data, state, target, reason=None, *, held=False):
         if not reason:
             reason = ("Index removal. Reduce the removed stock first." if "removed" in data
                       else "Ranking refreshed or momentum allocation changed." if data["selection"]["resize"]
-                      else "Daily sizing or pullback change.")
+                      else "Momentum concentration limit or pullback change.")
         old, book = combined(state), combined(target)
         prices, skips = data["prices"], {}
         if "removed" not in data:
@@ -457,7 +471,7 @@ def report_target(ctx, result, data, state, target, reason=None, *, held=False):
             metrics.update({"Breadth": f"{target['breadth']:.2%}",
                             "Index average": f"{200 if state.get('exposure') == 1 else 150} sessions",
                             "Momentum allocation": f"{target['exposure']:.0%}"})
-            if capital and needs_resize(state, data["selection"], prices, capital, data["budget"]):
+            if capital and needs_resize(state, data["selection"], prices, capital):
                 for key in target["ranking"][:15]:
                     if key not in target["momentum"]:
                         skips[key] = ("Above 10% cap" if Decimal(str(prices[key])) > capital / 10
@@ -465,7 +479,7 @@ def report_target(ctx, result, data, state, target, reason=None, *, held=False):
             for key in data["selection"]["entries"].keys() - target["pullback"].keys():
                 skips[key] = "Above pullback slot"
             cost = math.fsum(prices[k] * n for k, n in book.items())
-            metrics["Est. unused allocation (INR)"] = round(data["budget"] - cost, 2)
+            metrics["Est. unused allocation (INR)"] = round(max(0, data["budget"] - cost), 2)
         rows = []
         for key in sorted(old.keys() | book.keys() | skips.keys()):
             before, after = old.get(key, 0), book.get(key, 0)

@@ -319,3 +319,30 @@ def test_report_handles_breadth_boundary_replacement_and_no_report_sdk():
     assert "rows" not in ctx.report.call_args.kwargs
     stocks[names[0]]["trend"] = False
     assert dual.select({}, [day], [100]*199 + [101], stocks)["exposure"] == 0
+
+
+def test_appreciation_above_budget_holds_shares_until_monthly_review():
+    names = [f"NSE:S{i}" for i in range(15)]
+    prices = dict.fromkeys(names, 100)
+    pick = dict(day="2026-12-01", names=names, exposure=1, resize=True, entries={})
+    start = dual.allocate({}, pick, prices, 150000)
+    prices[names[0]] = 110
+    hold = dual.plan(dict(before=start, selection=dict(pick, day="2026-12-02", resize=False),
+                          prices=prices, tokens=dict(zip(names, range(1, 16))),
+                          budget=150000, day="2026-12-02"))
+    assert hold["proposal"] is None
+    assert hold["next_state"]["target"]["momentum_gross_inr"] == 1000
+    reviewed = dual.allocate(start, dict(pick, day="2027-01-01"), prices, 150000)
+    assert reviewed["momentum"][names[0]] < start["momentum"][names[0]]
+
+
+def test_retained_pullbacks_drift_without_spending_gains_on_new_entries():
+    prices = dict.fromkeys("ABCDE", 100)
+    pick = dict(day="2026-12-01", names=[], exposure=0, resize=True, entries=dict.fromkeys("ABCD"))
+    start = dual.allocate({}, pick, prices, 100000)
+    prices["A"] = 190
+    tomorrow = dict(pick, day="2026-12-02", resize=False, entries={"E": None, **start["entries"]})
+    target = dual.allocate(start, tomorrow, prices, 100000)
+    assert target["pullback"] == {**start["pullback"], "E": 20}
+    prices["A"] = 220
+    assert dual.allocate(start, tomorrow, prices, 100000)["pullback"] == start["pullback"]

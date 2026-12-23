@@ -194,7 +194,8 @@ class SessionDecisions:
             SELECT {fields} FROM public.hosted_session_decisions WHERE {_SCOPE}
             ORDER BY revision DESC LIMIT 1
         """), self.scope).mappings().first()
-        if row and (row.schema_version != _SCHEMA or row.version_id != self.job.version_id):
+        if row and (row.schema_version != _SCHEMA or (
+                row.version_id != self.job.version_id and not self._paper_successor(db, row))):
             _reject("DECISION_STATE_MIGRATION_REQUIRED")
         if row and (row.occurrence_key == self.job.occurrence_key or row.status in ("pending", "claimed")):
             # Only the checkpoint can cross a proven retry. Writes and trigger
@@ -203,6 +204,40 @@ class SessionDecisions:
                 return row
             self._verify_binding(row)
         return row
+
+    def _paper_successor(self, db, row):
+        """Carry state forward only for the reviewed Practice portfolio upgrade.
+
+        The new job still proves its own binding and grant. No prior decision,
+        trigger or request becomes replayable. The worker checks the actual book
+        against both snapshots before using the inherited state.
+        """
+        if (self.job.execution_mode != "paper" or row.status not in ("noop", "delivered")
+                or row.occurrence_key == self.job.occurrence_key or row.job_id == self.job.id):
+            return False
+        from backend.strategies import portfolio_versions
+
+        return bool(db.scalar(_statement("""
+            SELECT 1 FROM public.strategy_jobs j
+            JOIN public.hosted_strategy_versions old ON old.id=j.version_id
+            JOIN public.hosted_strategy_versions successor ON successor.strategy_id=old.strategy_id
+            JOIN public.hosted_execution_grants g ON g.version_id=successor.id
+            WHERE j.id=:prior_job AND j.version_id=:prior_version AND j.run_id=:prior_run
+              AND j.owner_id=:owner_id AND j.strategy_id=:strategy_id AND j.account_scope=:account_id
+              AND j.execution_mode='paper' AND j.status='stopped' AND j.reconciled_at IS NOT NULL
+              AND old.strategy_id=:strategy_id AND old.source_sha256=:original
+              AND successor.id=:version_id AND successor.source_sha256=:monthly
+              AND g.owner_id=:owner_id AND g.strategy_id=:strategy_id AND g.account_id=:account_id
+              AND g.execution_environment='paper' AND g.source_sha256=:monthly AND g.status='active'
+              AND (g.expires_at IS NULL OR g.expires_at>now())
+              AND NOT EXISTS (
+                  SELECT FROM public.hosted_execution_requests r
+                  WHERE r.strategy_id=:strategy_id AND r.execution_environment='paper'
+                    AND (r.status NOT IN ('executed','rejected','refused')
+                         OR r.hold_status IN ('active','renewed','action_required')))
+        """), {**self.scope, "prior_job": row.job_id, "prior_run": row.run_id,
+               "prior_version": row.version_id, "original": portfolio_versions.ORIGINAL,
+               "monthly": portfolio_versions.MONTHLY}))
 
     def _completed_predecessor(self, db, row):
         if row.attempt + 1 != self.job.attempt or row.lease_epoch + 1 != self.job.lease_epoch:

@@ -588,11 +588,9 @@ def strategies_overview(
 
 # Only interpret the rules of the reviewed NIFTY 500 example. A renamed setup
 # still works, while an edited strategy cannot inherit an old explanation.
-_NIFTY500_SOURCE = "660f7038497d035ebac351039781c95314e7cc64777e3582b74d4e28efb002f5"
-
-
 def _portfolio_reason(decision, held):
-    if not decision or decision.source_sha256 != _NIFTY500_SOURCE:
+    from backend.strategies import portfolio_versions
+    if not decision or decision.source_sha256 not in (portfolio_versions.ORIGINAL, portfolio_versions.MONTHLY):
         return None
     state = decision.next_state or {}
     target = state.get("target") or {}
