@@ -2222,3 +2222,23 @@ cd frontend-next
 npx --no-install vitest run lib/server/assistant/pi.test.ts app/internal/assistant/infer/route.test.ts
 npx --no-install eslint lib/server/assistant/pi.ts lib/server/assistant/pi.test.ts
 ```
+
+### 5.76 December 16 settlement diagnosis · 23 December 2026
+
+One sale of 65 units had an audited journal transfer from the 09:54 setup to the 09:55 setup. Attribution honored the transfer. The settlement query still netted the original links, reporting an extra long lot on the destination and a short lot on the source. That disagreement blocked proof even after the projection refresh. The first PostgreSQL regression run reproduced it. A valid transfer now follows the exact physical fill, with matching account, order, trade, original worker, live destination and owner. A mismatched order blocks proof on both sides. The original fills, links, journal and order ownership remain intact.
+
+A read-only process ran the new query against the same three live books. The 09:54, 09:55 and 09:59 folds had four, two and two facts respectively. All three had zero projected exposure, anomalies, unresolved identities and in-flight items. This check did not record a proof or unblock an attempt. The 09:52 setup is a separate case with a recovery action pending. Preserve that hold.
+
+Before operational cleanup, back up the database, recheck broker and application state, disable only the two enabled expired 22 December spread schedules, verify the change and use the normal owner reconciliation route on the specific 09:55 job with the corrected code. Preserve the attempt and lease checks. Do not bypass an outstanding action or write a proof by hand. The two previously disabled schedules remain disabled. No live qualification credit.
+
+**Checks.** 1,409 strategy tests passed, plus 76 subtests. The two skipped isolation tests passed separately, including the cross-UID check in an isolated container. The first collection used SQLite and failed to import `aiosqlite`. Using the disposable PostgreSQL URL resolved collection. Both API files passed 77 tests. The PostgreSQL suites passed 20 and five tests. Commands below use the isolated test server on 127.0.0.1 port 15433.
+
+```sh
+export PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test
+.venv/bin/python -m pytest tests/strategies/ -q --tb=short --disable-warnings
+HOSTED_ISOLATION_TEST=1 .venv/bin/python -m pytest tests/strategies/test_supervisor_process.py::test_isolated_child_only_sees_own_files_and_worker_gateway -q --tb=short --disable-warnings
+bash _local/finish-2312/identity.sh
+DATABASE_URL=sqlite:///:memory: .venv/bin/python -m pytest tests/api/test_reconciliation_api.py tests/api/test_strategy_owner_and_binding.py -q --tb=short --disable-warnings
+SETTLEMENT_PG_URL=$DATABASE_URL .venv/bin/python -m pytest tests/integration/test_settlement_barrier_postgres.py -q -x --tb=short --disable-warnings
+RECONCILIATION_PG_ADMIN=postgresql://postgres:testonly@127.0.0.1:15433/postgres .venv/bin/python -m pytest tests/integration/test_reconciliation_barrier_toctou_postgres.py -q -x --tb=short --disable-warnings
+```

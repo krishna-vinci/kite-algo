@@ -452,6 +452,7 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
     ledger both prove it flat. The finaliser respects the owner action and requires terminal stage
     receipts and accounted fills. Audited reassignments count toward this flat-run proof
     (`backend/options/protection/staged_exit.py`).
+  - The 23 December [settlement check](../backend/strategies/settlement.py) applies audited journal corrections at trade level to both affected live books. A mismatched order, original run, actor or destination binding prevents the proof. This leaves the original worker link and broker fill intact. The owner reconciliation endpoint still checks for other work and validates the current proof inside its transaction.
   - See [Strategies v2 API](plans/api/strategies-v2.md) for request and response examples.
 - **UI** (`frontend-next/features/strategies/components/*`):
   - A composer with a source textarea, readiness check, a schema field builder, capabilities and job kind.

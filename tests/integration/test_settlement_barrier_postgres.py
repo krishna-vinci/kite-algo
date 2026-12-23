@@ -619,6 +619,46 @@ def test_owner_adjustments_apply_once_per_book_and_never_cross_coordinates(dispo
     assert [(item.kind, item.ref) for item in result.inflight] == [("order_non_terminal", "run-2:run-2")]
 
 
+def test_only_an_exact_audited_fill_moves_between_live_books(disposable_db):
+    sf = disposable_db
+    for sid, run in [(STRATEGY, "run-1"), ("stg-2", "run-2")]:
+        seed_strategy(sf, sid=sid)
+        seed_run(sf, run_id=run)
+        seed_binding(sf, run_id=run, sid=sid)
+        _exec(sf, """INSERT INTO option_run_states (strategy_run_id, strategy_name, product, status)
+                     VALUES (:run, 'spread', 'NRML', 'exited')""", {"run": run})
+
+    def fill(run, trade, side):
+        order = f"order-{trade}"
+        seed_order_state(sf, order_id=order, status="COMPLETE")
+        seed_fill(sf, order_id=order, trade_id=trade, side=side, qty=65)
+        seed_link(sf, order_id=order, trade_id=trade, run_id=run)
+
+    def proof(sid):
+        return ExecutionBarrier(session_factory=sf).record_proof(
+            account_id=ACCOUNT, strategy_id=sid, execution_environment="live")
+
+    fill("run-1", "a", "BUY")
+    fill("run-2", "b", "BUY")
+    fill("run-1", "c", "SELL")
+    fill("run-1", "d", "SELL")
+    assert not proof(STRATEGY).recorded and not proof("stg-2").recorded
+    move = """INSERT INTO journal_fill_reassignments
+        (account_id, trade_id, order_id, original_worker_run_id, from_option_run_id,
+         to_option_run_id, to_worker_run_id, to_leg_id, actor, reason, evidence)
+        VALUES (:account, :trade, :order, 'run-1', 'run-1', 'run-2', 'run-2',
+                'leg', :actor, 'verified close', '{}')"""
+    _exec(sf, move, dict(account=ACCOUNT, actor=OWNER, trade="d", order="order-d"))
+    assert proof(STRATEGY).recorded and proof("stg-2").recorded
+
+    # A correction with a different physical order cannot transfer ownership.
+    _exec(sf, move, dict(account=ACCOUNT, actor=OWNER, trade="c", order="wrong"))
+    for sid in (STRATEGY, "stg-2"):
+        refused = proof(sid)
+        assert not refused.recorded
+        assert any(item.kind == "execution_link_unresolved" for item in refused.inflight)
+
+
 def test_delayed_fill_after_a_terminal_order_is_caught_after_the_proof(disposable_db):
     """D-5 late fill: proof records, the fill is admitted (work_created), the
     barrier bumps, and every prior proof is invalid by version arithmetic."""

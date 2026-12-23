@@ -101,6 +101,12 @@ def session_factory():
         cursor = dbapi_connection.cursor()
         cursor.execute("ATTACH DATABASE ':memory:' AS public")
         cursor.execute(
+            """CREATE TABLE public.journal_fill_reassignments (
+                account_id TEXT, trade_id TEXT, order_id TEXT, original_worker_run_id TEXT,
+                to_worker_run_id TEXT, actor TEXT, PRIMARY KEY (account_id, trade_id)
+            )"""
+        )
+        cursor.execute(
             """
             CREATE TABLE public.worker_live_execution_links (
                 link_id INTEGER PRIMARY KEY AUTOINCREMENT, strategy_run_id TEXT NOT NULL,

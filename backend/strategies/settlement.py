@@ -186,11 +186,21 @@ def _live_book_execution_inflight(
                 """
                 WITH quantities AS (
                     SELECT otf.exchange, otf.tradingsymbol, otf.product,
-                           CASE WHEN otf.quantity > 0 THEN
+                           CASE
+                             -- A journal transfer moves one physical fill, never its whole order.
+                             -- Invalid evidence leaves both books unresolved (NULL in the sum).
+                             WHEN j.trade_id IS NOT NULL AND (
+                                 j.order_id IS DISTINCT FROM wl.broker_order_id
+                                 OR j.original_worker_run_id <> wl.strategy_run_id
+                                 OR j.actor <> b.owner_id
+                                 OR dest.strategy_id IS NULL
+                                 OR dest.owner_id <> b.owner_id
+                             ) THEN NULL
+                             WHEN otf.quantity > 0 THEN
                                CASE UPPER(otf.transaction_type)
                                    WHEN 'BUY' THEN otf.quantity
                                    WHEN 'SELL' THEN -otf.quantity
-                               END
+                               END * CASE WHEN dest.strategy_id <> :strategy_id THEN 0 ELSE 1 END
                            END AS signed_quantity
                     FROM public.worker_live_execution_links wl
                     JOIN strategy_run_bindings b
@@ -198,7 +208,12 @@ def _live_book_execution_inflight(
                     LEFT JOIN public.order_trade_fills otf
                       ON otf.account_id = wl.account_id AND otf.trade_id = wl.trade_id
                      AND otf.order_id = wl.broker_order_id
-                    WHERE b.account_id = :account_id AND b.strategy_id = :strategy_id
+                    LEFT JOIN public.journal_fill_reassignments j
+                      ON j.account_id = wl.account_id AND j.trade_id = wl.trade_id
+                    LEFT JOIN strategy_run_bindings dest
+                      ON dest.strategy_run_id = j.to_worker_run_id AND dest.account_id = wl.account_id
+                     AND dest.execution_environment = 'live'
+                    WHERE b.account_id = :account_id AND :strategy_id IN (b.strategy_id, dest.strategy_id)
                       AND b.execution_environment = 'live' AND wl.trade_id IS NOT NULL
                     UNION ALL
                     SELECT al.exchange, al.tradingsymbol, al.product, al.quantity_delta
