@@ -1,6 +1,9 @@
+import type { Analysis } from "@/features/assistant/components/analysis-fields";
+
 export type Skill = "breadth" | "events" | "news" | "nifty";
 
 export type Card = {
+  table?: { columns: string[]; rows: (string | number | null)[][] };
   title: string;
   as_of: string;
   source: string;
@@ -37,9 +40,9 @@ export type Report = {
 };
 
 /** `request` is the user's canonical wording including the schedule; prefer it over `title` when editing or cloning. */
-export type Recipe = { title: string; request?: string; schedule: "morning" | "close" | "interval" | "weekly" | "manual"; minutes?: number | null; consecutive?: number | null };
+export type Recipe = { kind?: string; placement?: "mine" | "draft"; title: string; request?: string; schedule: "morning" | "close" | "interval" | "weekly" | "manual"; minutes?: number | null; consecutive?: number | null };
 export type WorkflowResult = { summary: string; report?: Report | null; card?: Card | null; matched?: unknown };
-export type Workflow = { id: string; version: number; recipe: Recipe; paused: boolean; next_run: string | null; last_run: string | null; last_status: string | null };
+export type Workflow = { history?: WorkflowNotice[]; id: string; version: number; recipe: Recipe; paused: boolean; next_run: string | null; last_run: string | null; last_status: string | null };
 export type WorkflowNotice = { id: string; workflow_id: string; version: number; logical_at: string; summary: string };
 export type WorkflowRun = { id: string; workflow_id: string; version: number; logical_at: string; summary: string; result: WorkflowResult; recipe: Recipe };
 export type WorkflowPreview = {
@@ -50,6 +53,9 @@ export type WorkflowPreview = {
 };
 
 export type Turn = {
+  analysis_gap?: boolean;
+  recipe?: Analysis;
+  strategy_id?: string;
   message_id: string;
   thread_id: string;
   text: string;
@@ -64,7 +70,7 @@ export type Turn = {
   workflow_request?: string | null;
 };
 
-export type Status = { enabled: boolean; chat: boolean; jev: boolean; watches: boolean; memory?: boolean };
+export type Status = { delivery?: boolean; enabled: boolean; chat: boolean; jev: boolean; watches: boolean; memory?: boolean };
 
 const WRITE = { "Content-Type": "application/json", "X-Kite-Assistant": "1" };
 
@@ -100,8 +106,10 @@ export const getWorkflows = () => call<{ workflows: Workflow[]; notices: Workflo
 export const getWorkflowRun = (id: string) => call<WorkflowRun>(`workflows/runs/${enc(id)}`);
 export const previewWorkflow = (text: string, edit?: { workflow_id: string; version: number }) =>
   call<WorkflowPreview>("workflows/preview", post({ text, ...edit }));
+export const previewAnalysis = (recipe: Analysis & { title?: string; consecutive?: number }, edit?: { workflow_id: string; version: number }) =>
+  call<WorkflowPreview>("workflows/preview", post({ recipe, ...edit }));
 export const confirmWorkflow = (preview_id: string) => call<Workflow>("workflows/confirm", post({ preview_id }));
-export const workflowAction = <T = unknown>(id: string, action: "pause" | "resume" | "archive" | "clone" | "run", version: number) =>
+export const workflowAction = <T = unknown>(id: string, action: "pause" | "resume" | "archive" | "clone" | "run" | "promote", version: number) =>
   call<T>(`workflows/${enc(id)}/${action}`, post({ version }));
 
 export const getWatches = () => call<{ watches: WatchRow[]; notifications: WatchNotice[] }>("watches");
@@ -136,13 +144,24 @@ export type JournalAsk = {
   mode: "live" | "paper"; date?: string; period?: "day" | "week" | "range"; from_date?: string;
   strategy?: string; trade_id?: string; as_of?: string; question?: string;
 };
+export type JournalEvidence = {
+  settled: number; wins: number; losses: number; flat: number;
+  excluded: Record<string, number>; // open | unreconciled | cancelled | unpriced
+  small_sample: boolean;
+  counter_basis: string;
+  counterexamples: { id: string; label: string; date: string; url: string; net: number }[] | null; // null = nothing to test against
+  comparison: { label: string; settled: number; wins: number; net: number | null; excluded: number } | null;
+};
+
 export type JournalAnswer = {
+  evidence?: JournalEvidence | null;
   summary: string; card: Card; trades: { id: string; label: string; date: string; url: string; chart_url?: string | null }[];
   metrics?: Record<string, unknown> | null; previous?: Record<string, unknown> | null; watch_request?: string | null;
 };
 export const askJournal = (req: JournalAsk, signal?: AbortSignal) => call<JournalAnswer>("journal", { ...post(req), signal });
 
 export type MemoryItem = {
+  revoked?: boolean;
   id: string; kind: "lesson" | "principle"; text: string; scope: string; source_id: string; created_at: string;
   status: "saved" | "suggested"; citations: string[]; synced: boolean;
 };
@@ -150,6 +169,6 @@ export type Memory = { items: MemoryItem[]; pending_cleanup: number; remote_enab
 export const getMemory = () => call<Memory>("memory");
 export const saveMemory = (m: { kind: "lesson" | "principle"; text: string; scope?: string; source_id?: string }) =>
   call<Memory>("memory", post({ ...m, approved: true }));
-export const memoryAction = (id: string, action: "edit" | "approve" | "reject" | "forget", text?: string) =>
+export const memoryAction = (id: string, action: "edit" | "approve" | "reject" | "revoke" | "forget", text?: string) =>
   call<Memory>(`memory/${enc(id)}/${action}`, post(action === "edit" ? { text, approved: true } : {}));
 export const reflectMemory = () => call<Memory>("memory/reflect", post({}));

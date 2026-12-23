@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { PortfolioDecision } from "./portfolio-decision";
 
 import { Figure, Figures, LoadError, LoadingRows, Section, Surface } from "@/components/shared/page";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -30,19 +31,8 @@ function PortfolioReason({ reason }: { reason: NonNullable<PracticeHoldings["rea
   const { breadth, momentum_fraction: fraction, trend_sessions: sessions, pullbacks } = reason;
   return (
     <Section title="Why this portfolio?" note={reason.day}>
-      <Surface className="space-y-2 p-4 text-sm">
-        <p>
-          <strong>{(breadth * 100).toFixed(2)}%</strong> of eligible NIFTY 500 stocks closed above their
-          200-day average. {fraction === 0
-            ? "Breadth fell below 40%, so the momentum target was zero."
-            : `Breadth met the 40% cutoff. The index closed ${fraction === 1 ? "above" : "at or below"} its ${sessions}-day average, setting a ${fraction * 100}% momentum target.`}
-        </p>
-        <p className="text-muted-foreground">
-          {fraction > 0 ? "Momentum selects up to 15 affordable stocks by 252-session return. " : null}
-          {fraction === 1
-            ? "Full momentum allocation left no budget for pullbacks."
-            : `${pullbacks.length} of 5 pullback slots used from the remaining budget.`}
-        </p>
+      <Surface>
+        <PortfolioDecision breadth={breadth} fraction={fraction} sessions={sessions} pullbackCount={pullbacks.length} />
       </Surface>
     </Section>
   );

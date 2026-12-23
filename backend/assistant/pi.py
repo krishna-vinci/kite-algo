@@ -1,16 +1,56 @@
 """Only the private Pi endpoint sees the question. No browser headers or account data."""
 
 import os
-from typing import Literal
+import re
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
+
+# Applied only when the question does not state a value.
+ANALYSIS_DEFAULTS = dict(
+    windows=[60], direction="all", emas=[8, 16, 50], rsi=14, lookback=30
+)
+
+
+def distinct(values):
+    if len(set(values)) != len(values):
+        raise ValueError("Repeated value")
+    return sorted(values)
+
+
+class Analysis(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    analysis: Literal["movement", "technicals"]
+    sector: str | None = Field(None, pattern=r"^\w[\w &/.,-]{0,59}$")
+    windows: Annotated[
+        list[Annotated[int, Field(ge=1, le=300)]],
+        Field(min_length=1, max_length=5),
+        AfterValidator(distinct),
+    ] = ANALYSIS_DEFAULTS["windows"]
+    direction: Literal["all", "gainers", "losers"] = ANALYSIS_DEFAULTS["direction"]
+    emas: Annotated[
+        list[Annotated[int, Field(ge=2, le=200)]],
+        Field(min_length=1, max_length=5),
+        AfterValidator(distinct),
+    ] = ANALYSIS_DEFAULTS["emas"]
+    rsi: int = Field(ANALYSIS_DEFAULTS["rsi"], ge=2, le=100)
+    lookback: int = Field(ANALYSIS_DEFAULTS["lookback"], ge=1, le=50)
 
 
 class Intent(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    skill: Literal["breadth", "news", "events", "nifty", "workflow", "unsupported"]
+    skill: Literal[
+        "breadth", "news", "events", "nifty", "workflow", "analysis", "unsupported"
+    ]
     scope: str = Field(pattern=r"^[A-Z0-9][A-Z0-9&.-]{0,29}$")
     detail: Literal["overview", "advances", "declines", "results", "changes"] = (
         "overview"
@@ -18,6 +58,139 @@ class Intent(BaseModel):
     follow: bool = False
     workflow: str | None = Field(None, min_length=1, max_length=300)
     below: int | None = Field(None, ge=1, le=50)
+    analysis: dict[str, Any] | None = None
+
+    @field_validator("analysis")
+    @classmethod
+    def complete_analysis(cls, value):
+        return None if value is None else Analysis.model_validate(value).model_dump()
+
+    @model_validator(mode="after")
+    def exact_analysis(self):
+        if (self.skill == "analysis") != (self.analysis is not None):
+            raise ValueError("Analysis fields and skill must match")
+        if self.analysis and (
+            self.scope != "NIFTY"
+            or self.follow
+            or self.detail != "overview"
+            or self.workflow is not None
+            or self.below is not None
+        ):
+            raise ValueError("Analysis is an on-demand NIFTY check")
+        return self
+
+
+# Conditions, schedules and metrics that the analysis fields cannot represent.
+UNSUPPORTED = re.compile(
+    r"[<>%]|\d\.\d|\b(?:above|below|under|cross\w*|greater|at least|at most"
+    r"|(?:more|less|fewer|higher|lower) than|oversold|overbought|yesterday"
+    r"|alert\w*|notif\w*|remind\w*|monitor\w*|schedul\w*|hourly|weekly|monthly"
+    r"|(?:every|each)\b(?! (?:stock|sector|member|compan))|(?:tell me|let me know) (?:when|if)"
+    r"|bank ?nifty|buy|sell|recommend\w*|predict\w*|forecast\w*"
+    r"|macd|vwap|sma|adx|bollinger|volumes?|oi|open interest)(?!\w)"
+)
+TECHNICAL = re.compile(
+    r"(?<![a-z])(?:emas?|exponential|rsi|technicals?|indicators?)(?![a-z])"
+)
+EMA = re.compile(r"(?<![a-z])(?:emas?|exponential)(?![a-z])")
+UP = re.compile(
+    r"\b(?:gain\w*|up(?! (?:to|with)\b)|ris(?:e|es|ing|en)|rose|advanc\w*"
+    r"|rall(?:y|ies|ied|ying)|climb\w*|jump\w*|green)\b"
+)
+DOWN = re.compile(
+    r"\b(?:los(?:e|er|ers|es|ing|s|ses)|lost|down|fall\w*|fell|declin\w*|drop\w*|red)\b"
+)
+DURATION = re.compile(
+    r"(\d+(?:-? ?(?:, ?and|,|/|&|and|or) ?\d+)*)[ -]?(m|mins?|minutes?|h|hrs?|hours?)\b"
+)
+NUMBERS = dict(two=2, three=3, five=5, ten=10, fifteen=15, twenty=20, thirty=30)
+
+
+def stated(text):
+    """Read the values a question states. None if it asks for anything else."""
+    s = " ".join(text.lower().split())
+    if UNSUPPORTED.search(s):
+        return None
+    s = re.sub(r"\bnifty ?50\b", "nifty", s)
+    s = re.sub(rf"\b(?:{'|'.join(NUMBERS)})\b", lambda m: str(NUMBERS[m[0]]), s)
+    s = re.sub(r"\bhalf(?:[ -]an)?[ -]hour\b", "30 minutes", s)
+    s = re.sub(r"\b(?:an|one|last|past) hour\b", "60 minutes", s)
+    windows = set()
+
+    def duration(match):
+        scale = 60 if match[2].startswith("h") else 1
+        windows.update(int(n) * scale for n in re.findall(r"\d+", match[1]))
+        return " "
+
+    def take(*patterns):
+        nonlocal s
+        for pattern in patterns:
+            if match := re.search(pattern, s):
+                s = s[: match.start()] + " " + s[match.end() :]
+                return int(match[1])
+        return None
+
+    s = DURATION.sub(duration, s)
+    if not TECHNICAL.search(s):
+        # Movement covers minutes only. Any other number or period is a lost condition.
+        if re.search(r"\d", s) or (
+            not windows
+            and re.search(r"\b(?:today|days?|sessions?|week|month|year|since)\b", s)
+        ):
+            return None
+        up, down = bool(UP.search(s)), bool(DOWN.search(s))
+        return dict(
+            ANALYSIS_DEFAULTS,
+            analysis="movement",
+            windows=sorted(windows) or ANALYSIS_DEFAULTS["windows"],
+            direction="all" if up == down else "gainers" if up else "losers",
+        )
+    # Technicals are daily and unfiltered. "Rising EMA20" has no field to hold it.
+    if windows or UP.search(s) or DOWN.search(s):
+        return None
+    lookback = take(
+        r"\blook[ -]?back(?: period)?(?: of)?[ =:]*(\d+)",
+        r"(\d+)[ -]?(?:trading )?(?:day|session|bar)s?[ -]look[ -]?back\b",
+        r"(\d+)[ -]?(?:trading )?(?:sessions?|bars?)\b",
+        r"\b(?:last|past) (\d+) (?:trading )?days?\b(?! (?:ema|rsi))",
+    )
+    rsi = take(
+        r"(?<![a-z])rsi(?: period| length)?(?: of)?[ =:(-]*(\d+)",
+        r"(\d+)[ -]?(?:period|day)?[ -]?rsi(?![a-z])",
+    )
+    emas = sorted({int(n) for n in re.findall(r"\d+", s)})
+    if emas and not EMA.search(s):
+        return None
+    return dict(
+        ANALYSIS_DEFAULTS,
+        analysis="technicals",
+        emas=emas or ANALYSIS_DEFAULTS["emas"],
+        rsi=ANALYSIS_DEFAULTS["rsi"] if rsi is None else rsi,
+        lookback=ANALYSIS_DEFAULTS["lookback"] if lookback is None else lookback,
+    )
+
+
+def grounded(text, analysis):
+    """Accept provider fields only when they match the original question."""
+    from backend.assistant import analysis_parser
+
+    normalized = analysis_parser._normalize(text)
+    if any(re.search(pattern, normalized) for pattern, _ in analysis_parser.UNSUPPORTED):
+        return False
+    fields = dict(analysis)
+    sector = fields.pop("sector")
+    mentioned = [name for name, pattern in analysis_parser.SECTORS.items()
+                 if re.search(rf"\b(?:{pattern})\b", normalized)]
+    if len(mentioned)>1 or (mentioned and not sector):
+        return False
+    if not sector and not re.search(r"\b(nifty|niftyfifty|stocks|sectors?|breadth|members|shares)\b",normalized):
+        return False
+    if sector and not re.search(
+        rf"(?<!\w){re.escape(' '.join(sector.lower().split()))}(?!\w)",
+        " ".join(text.lower().split()),
+    ):
+        return False
+    return fields == stated(text)
 
 
 async def request(kind, **values):
@@ -73,9 +246,12 @@ async def parse(message, previous):
         previous=prior,
     )
     try:
-        return Intent.model_validate(data)
+        intent = Intent.model_validate(data)
     except ValueError:
         return None
+    if intent.analysis and not grounded(message.text, intent.analysis):
+        return None
+    return intent
 
 
 async def labels(items):

@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { History, MessageSquarePlus, Send, Square, X } from "lucide-react";
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode, type RefObject } from "react";
 
 import { Evidence, istTime } from "@/features/assistant/components/evidence";
 import { Follow } from "@/features/assistant/components/follow";
@@ -34,8 +34,26 @@ function TurnView({ turn, follow, workflows, onWorkflow }: Readonly<{ turn: Turn
         </span>
       </div>
       <p className="text-sm whitespace-pre-wrap">{turn.answer}</p>
-      {turn.card ? <Evidence card={turn.card} /> : null}
+      {turn.analysis_gap ? (
+        <details className="text-[13px] text-muted-foreground">
+          <summary className="cursor-pointer">What would this screener need?</summary>
+          <p className="mt-1">Example input for the developer · {turn.text}</p>
+          <p>Check the requested universe, period and filters. {turn.answer}</p>
+          <p>Return the matching symbols, values, count and IST cutoff. Test a missing baseline and a stock that rose in the interval but fell on the day. Report gaps separately.</p>
+        </details>
+      ) : null}
+      {turn.strategy_id ? (
+        <Link href={`/strategies/${encodeURIComponent(turn.strategy_id)}?ask=1#ask-strategy`} className={cn(button, "self-start")}>
+          Ask about this strategy
+        </Link>
+      ) : null}
+      {turn.card ? <Evidence card={turn.card} compact={Boolean(turn.card.table)} /> : null}
       {turn.report ? <NiftyReport report={turn.report} /> : null}
+      {workflows && turn.recipe?.kind === "analysis" ? (
+        <Link href={`/alerts/screeners?draft=${encodeURIComponent(JSON.stringify(turn.recipe))}`} className={cn(button, "self-start")}>
+          Save to Screeners
+        </Link>
+      ) : null}
       {prefill ? (
         <button type="button" onClick={() => onWorkflow(prefill)} className={cn(button, "h-auto min-h-7 self-start py-1 text-left")}>
           {turn.workflow_request ? "Preview workflow" : "Schedule"}: {prefill}
@@ -44,6 +62,81 @@ function TurnView({ turn, follow, workflows, onWorkflow }: Readonly<{ turn: Turn
       {follow && turn.watch ? <Follow watch={turn.watch} /> : null}
       {turn.skill === "news" ? <ResultsPreference scope={turn.scope} /> : null}
     </li>
+  );
+}
+
+type QuestionBoxProps = Readonly<{
+  text: string;
+  onText: (text: string) => void;
+  /** Called after a question is handed to the conversation. */
+  onSent?: () => void;
+  inputRef?: RefObject<HTMLTextAreaElement | null>;
+  /** Extra controls beside the scope. */
+  tools?: ReactNode;
+  className?: string;
+}>;
+
+/** The one question box: scope, message and what leaves this server. Used by the conversation and by Today. */
+export function QuestionBox({ text, onText, onSent, inputRef, tools, className }: QuestionBoxProps) {
+  const a = useAssistant();
+  const id = useId();
+  if (!a?.status) return null;
+  const { status, scope, outgoing } = a;
+  const busy = Boolean(outgoing && !outgoing.failure);
+
+  function submit(event: Pick<FormEvent, "preventDefault">) {
+    event.preventDefault();
+    if (!a || !text.trim() || busy) return;
+    a.send(text.trim());
+    onText("");
+    onSent?.();
+  }
+
+  return (
+    <form onSubmit={submit} className={cn("flex flex-col gap-2", className)}>
+      <div className="flex flex-wrap items-start gap-1.5">
+        <label className="sr-only" htmlFor={`${id}-scope`}>Scope</label>
+        <select
+          id={`${id}-scope`}
+          value={scope}
+          onChange={(e) => a.setScope(e.target.value)}
+          className="h-7 rounded-md border bg-card px-1.5 text-[13px]"
+        >
+          {(SCOPES.includes(scope) ? SCOPES : [...SCOPES, scope]).map((s) => <option key={s}>{s}</option>)}
+        </select>
+        {tools}
+      </div>
+      <div className="flex items-end gap-2">
+        <label className="sr-only" htmlFor={`${id}-text`}>Ask about {scope}</label>
+        <textarea
+          id={`${id}-text`}
+          ref={inputRef}
+          value={text}
+          rows={2}
+          maxLength={800}
+          aria-describedby={`${id}-privacy`}
+          placeholder={`Ask about ${scope}…`}
+          onChange={(e) => onText(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) submit(e);
+          }}
+          className="min-h-14 min-w-0 flex-1 resize-none rounded-md border bg-card px-2.5 py-1.5 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        />
+        <button
+          type="submit"
+          disabled={!text.trim() || busy}
+          className="inline-flex h-9 items-center gap-1.5 rounded-md bg-primary px-3 text-[13px] font-medium text-primary-foreground disabled:opacity-50"
+        >
+          <Send className="size-3.5" aria-hidden />
+          Send
+        </button>
+      </div>
+      <p id={`${id}-privacy`} className="text-xs text-dim">
+        Questions, scope and the previous topic may be sent to DeepSeek.{status.jev ? " Only public headlines go to Jev, for classification." : ""}{" "}
+        Do not type positions, balances or journal details here: use{" "}
+        <Link href="/assistant?tab=tools" className="underline underline-offset-2">Ask Journal</Link>, which stays local.
+      </p>
+    </form>
   );
 }
 
@@ -91,14 +184,6 @@ export function AssistantChat({ onClose, headerExtra, autoFocus = false }: ChatP
     <button type="button" onClick={() => openFlow("")} className={button}>Workflow</button>
   ) : null;
 
-  function submit(event: Pick<FormEvent, "preventDefault">) {
-    event.preventDefault();
-    if (!a || !text.trim() || busy) return;
-    a.send(text.trim());
-    setText("");
-    input.current?.focus();
-  }
-
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <header className="flex items-center gap-1.5 border-b px-3 py-2">
@@ -121,7 +206,7 @@ export function AssistantChat({ onClose, headerExtra, autoFocus = false }: ChatP
 
       <div role="log" aria-live="polite" aria-label="Conversation" className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-3 py-3">
         {!status.chat ? (
-          <p role="status" className="text-[13px] text-muted-foreground">Chat is unavailable. You can still check a source directly.</p>
+          <p role="status" className="text-[13px] text-muted-foreground">Model unavailable. Local screeners and quick checks still work.</p>
         ) : visible.length === 0 && !outgoing ? (
           <p className="text-[13px] text-muted-foreground">Ask a factual question about {scope}. Answers show the evidence behind them.</p>
         ) : null}
@@ -154,60 +239,34 @@ export function AssistantChat({ onClose, headerExtra, autoFocus = false }: ChatP
       </div>
 
       {!status.chat ? (
+        <>
+        <QuestionBox text={text} onText={setText} onSent={() => input.current?.focus()} inputRef={input} className="border-t p-3" />
         <div className="flex flex-wrap gap-2 border-t p-3">
           {SKILLS.map((s) => <button key={s.value} type="button" className={button} disabled={busy} onClick={() => direct(s)}>{s.label}</button>)}
           {flowChip}
         </div>
+        </>
       ) : (
-        <form onSubmit={submit} className="flex flex-col gap-2 border-t p-3">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <label className="sr-only" htmlFor="assistant-scope">Scope</label>
-            <select
-              id="assistant-scope"
-              value={scope}
-              onChange={(e) => a.setScope(e.target.value)}
-              className="h-7 rounded-md border bg-card px-1.5 text-[13px]"
-            >
-              {(SCOPES.includes(scope) ? SCOPES : [...SCOPES, scope]).map((s) => <option key={s}>{s}</option>)}
-            </select>
-            {SKILLS.map((s) => (
-              <button key={s.value} type="button" disabled={busy} onClick={() => direct(s)} className={button}>
-                {s.label}
-              </button>
-            ))}
-            {flowChip}
-          </div>
-          <p id="assistant-privacy" className="text-xs text-dim">
-            Questions, scope and the previous topic are sent to DeepSeek.{status.jev ? " Only public headlines go to Jev, for classification." : ""}{" "}
-            Do not type positions, balances or journal details here: use{" "}
-            <Link href="/assistant?tab=tools" className="underline underline-offset-2">Ask Journal</Link>, which stays local.
-          </p>
-          <div className="flex items-end gap-2">
-            <label className="sr-only" htmlFor="assistant-text">Ask about {scope}</label>
-            <textarea
-              id="assistant-text"
-              ref={input}
-              value={text}
-              rows={2}
-              maxLength={800}
-              aria-describedby="assistant-privacy"
-              placeholder={`Ask about ${scope}…`}
-              onChange={(e) => setText(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) submit(e);
-              }}
-              className="min-h-14 flex-1 resize-none rounded-md border bg-card px-2.5 py-1.5 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            />
-            <button
-              type="submit"
-              disabled={!text.trim() || busy}
-              className="inline-flex h-9 items-center gap-1.5 rounded-md bg-primary px-3 text-[13px] font-medium text-primary-foreground disabled:opacity-50"
-            >
-              <Send className="size-3.5" aria-hidden />
-              Send
-            </button>
-          </div>
-        </form>
+        <QuestionBox
+          text={text}
+          onText={setText}
+          onSent={() => input.current?.focus()}
+          inputRef={input}
+          className="border-t p-3"
+          tools={
+            <details className="min-w-0">
+              <summary className={cn(button, "cursor-pointer")}>Quick checks</summary>
+              <div className="flex flex-wrap gap-1.5 pt-1.5">
+                {SKILLS.map((s) => (
+                  <button key={s.value} type="button" disabled={busy} onClick={() => direct(s)} className={button}>
+                    {s.label}
+                  </button>
+                ))}
+                {flowChip}
+              </div>
+            </details>
+          }
+        />
       )}
 
       {a.turns.length ? (

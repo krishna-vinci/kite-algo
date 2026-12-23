@@ -37,6 +37,7 @@ import {
 import { HostedSchedulePanel } from "@/features/strategies/components/hosted-schedule-panel";
 import { HostedSetupGuide } from "@/features/strategies/components/hosted-setup-guide";
 import { RunNow } from "@/features/strategies/components/run-now-dialog";
+import { StrategyAssistant } from "@/features/strategies/components/strategy-assistant";
 import { OptionsOverview } from "@/features/strategies/components/options-overview";
 import { StrategyDetailHeader } from "@/features/strategies/components/strategy-detail-header";
 import { StrategyOverviewTab } from "@/features/strategies/components/strategy-overview-tab";
@@ -287,7 +288,8 @@ function OnOff({ strategy }: Readonly<{ strategy: HostedStrategy }>) {
 
 export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: string }>) {
   const now = useNow();
-  const interventionRunId = useSearchParams().get("intervention")?.trim();
+  const search = useSearchParams();
+  const interventionRunId = search.get("intervention")?.trim();
   const strategyQuery = useHostedStrategy(strategyId);
   const versionsQuery = useHostedVersions(strategyId);
   const jobsQuery = useHostedJobs(strategyId);
@@ -558,6 +560,7 @@ export function HostedStrategyDetailPage({ strategyId }: Readonly<{ strategyId: 
       {interventionRunId ? (
         <ManualInterventionPanel key={interventionRunId} strategyId={strategyId} optionRunId={interventionRunId} deepLink />
       ) : null}
+      <StrategyAssistant initiallyOpen={search.get("ask") === "1"} strategyId={strategyId} mode={scope} jobs={jobs} />
       <UrlTabs tabs={tabs} label="Strategy" />
       <ExitNowDialog
         row={exiting && live ? live : null}

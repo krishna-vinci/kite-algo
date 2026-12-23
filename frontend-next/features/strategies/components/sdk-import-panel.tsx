@@ -9,6 +9,7 @@ import Link from "next/link";
 import { useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
+import { SdkDraftGuide } from "./sdk-draft-guide";
 import { Panel } from "@/components/operator/panel";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -171,8 +172,9 @@ export function SdkImportPanel({ classify }: Readonly<{ classify: Classify }>) {
     <Panel title="Import from your computer">
       <div className="flex flex-col gap-3 text-sm">
         <p className="text-muted-foreground">
-          Open a .kite.json file from the SDK. It is saved to a new Practice setup and is not started.
+          Choose a .kite.json file to review its code and permissions before saving a new Practice setup.
         </p>
+        {!file ? <SdkDraftGuide /> : null}
         <Label htmlFor="sdk-file">Choose a .kite.json file</Label>
         <Input
           id="sdk-file"
@@ -198,9 +200,12 @@ export function SdkImportPanel({ classify }: Readonly<{ classify: Classify }>) {
               {file.source}
             </pre>
             <p>
-              Permissions: read data {file.capabilities.data ? "yes" : "no"} · trade{" "}
+              Permissions: read data {file.capabilities.data ? "yes" : "no"} · request trades{" "}
               {file.capabilities.trade ? "yes" : "no"} · alerts {file.capabilities.notify ? "yes" : "no"}
             </p>
+            {file.capabilities.trade ? (
+              <p className="text-muted-foreground">Permission to request trades gives no live trading approval.</p>
+            ) : null}
             <p className="font-medium">Settings and risk policy</p>
             <pre className="max-h-48 overflow-auto rounded-md border p-3 text-xs">
               {JSON.stringify({ parameters_schema: file.parameters_schema, risk_policy: file.risk_policy }, null, 2)}

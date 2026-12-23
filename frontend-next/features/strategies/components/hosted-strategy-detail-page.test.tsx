@@ -7,6 +7,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { HostedStrategyDetailPage } from "./hosted-strategy-detail-page";
 import { StrategyOverviewTab } from "./strategy-overview-tab";
 import { useLiveQuotes } from "@/features/live/hooks";
+import { PortfolioDecision } from "./portfolio-decision";
 import { fetchPortfolio, fetchPracticeHoldings } from "@/lib/owner/api";
 import { strategyOverview } from "@/tests/strategy-overview";
 import { hostedKeys } from "@/features/strategies/hooks/keys";
@@ -14,6 +15,16 @@ import { ApiClientError } from "@/lib/api/client";
 import type { AuthorizationStatus, HostedJobSummary, HostedSchedule, HostedStrategy, HostedStrategyOptions, SourceReadiness } from "@/lib/hosted-strategies/types";
 
 const searchMock = vi.hoisted(() => ({ value: "" }));
+
+it("keeps the recorded target and distinguishes a near miss from the exact breadth cutoff", () => {
+  const { rerender } = render(<PortfolioDecision breadth={0.39999} fraction={0} sessions={150} pullbackCount={2} />);
+  expect(screen.getByText("Just under 40%")).toBeInTheDocument();
+  expect(screen.getByText("0% momentum")).toBeInTheDocument();
+  rerender(<PortfolioDecision breadth={0.4} fraction={0.5} sessions={200} pullbackCount={1} />);
+  expect(screen.getByText("Minimum met")).toBeInTheDocument();
+  expect(screen.getByText("50% momentum")).toBeInTheDocument();
+  expect(screen.getByText(/at or below its 200-day average/)).toBeInTheDocument();
+});
 
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ replace: vi.fn(), push: vi.fn() }),

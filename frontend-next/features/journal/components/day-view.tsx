@@ -8,8 +8,10 @@ import { Stat, StatGrid } from "@/components/shared/stat-grid";
 import { useAssistant } from "@/features/assistant/components/assistant-provider";
 import { useRunDrawer } from "@/features/ideas/components/run-drawer";
 import { outcomeParts, runNet } from "@/features/ideas/lib/run";
+import { NetResult } from "@/features/journal/components/net-result";
 import { useJournalDay } from "@/features/journal/hooks/use-journal-v3";
 import { clock, incidentText, reviewLines } from "@/features/journal/lib/day-model";
+import { fromDay } from "@/features/journal/lib/net-result";
 import { Pnl, StateLabel } from "@/features/strategies/components/strategy-parts";
 import { istDate } from "@/features/journal/lib/ranges";
 import { gainClass, rupees } from "@/lib/format";
@@ -112,6 +114,8 @@ export function DayView({ environment, date }: Readonly<{ environment: JournalEn
   const { summary, review, incidents, trades } = query.data;
   const { closed, open, cancelled } = groupTrades(trades);
   const preview = review?.status === "preview";
+  const result = summary.closed > 0 ? fromDay(environment, query.data) : null;
+  const missingCharges = result != null && (result.basis === "unknown" || result.incomplete);
 
   if (trades.length === 0 && !review?.text) {
     return (
@@ -125,7 +129,14 @@ export function DayView({ environment, date }: Readonly<{ environment: JournalEn
     <div className="flex flex-col gap-6 pb-8">
       <p className="text-muted-foreground">Written by the app. One trade for each run.</p>
       <StatGrid label="The day in numbers">
-        <Stat label="Net P&L after charges" note={`${signedOrDash(summary.gross)} before ${summary.charges == null ? "charges" : `${rupees(summary.charges)} charges`}`}>
+        <Stat
+          label={missingCharges ? "Net P&L, charges incomplete" : "Net P&L after charges"}
+          note={
+            missingCharges
+              ? `${signedOrDash(summary.gross)} gross, some charges are missing`
+              : `${signedOrDash(summary.gross)} before ${summary.charges == null ? "charges" : `${rupees(summary.charges)} charges`}`
+          }
+        >
           <Pnl value={summary.net} />
         </Stat>
         <Stat label="Trades" note="a condor is one trade">
@@ -139,6 +150,8 @@ export function DayView({ environment, date }: Readonly<{ environment: JournalEn
           <span className="text-xs font-normal text-dim">/ trade</span>
         </Stat>
       </StatGrid>
+
+      {result ? <NetResult facts={result} title={summary.open > 0 ? "Net result of closed trades" : "How the net result is worked out"} /> : null}
 
       <section aria-label="Daily review" className="border-b pb-4">
         <h2 className="text-[15px] font-semibold">

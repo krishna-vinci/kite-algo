@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { parseSdkFile } from "./sdk-import";
 import { SdkImportPanel } from "./sdk-import-panel";
+import { SdkDraftGuide } from "./sdk-draft-guide";
 import { ApiClientError } from "@/lib/api/client";
 import {
   checkSourceReadiness,
@@ -106,6 +107,25 @@ describe("parseSdkFile", () => {
   ])("rejects %s", async (_label, text) => {
     await expect(parseSdkFile(text)).rejects.toThrow();
   });
+});
+
+it("copies the local SDK steps without submitting the surrounding form", async () => {
+  const writeText = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("blocked"));
+  const submit = vi.fn((event) => event.preventDefault());
+  vi.stubGlobal("navigator", { clipboard: { writeText } });
+  try {
+    render(<form onSubmit={submit}><SdkDraftGuide /></form>);
+    fireEvent.click(screen.getByText("Create a review file with the Python SDK"));
+    const copy = screen.getByRole("button", { name: "Copy commands" });
+    fireEvent.click(copy);
+    expect(await screen.findByText("Commands copied.")).toBeInTheDocument();
+    expect(writeText).toHaveBeenCalledWith(screen.getByRole("region", { name: /Commands to create/ }).textContent);
+    fireEvent.click(copy);
+    expect(await screen.findByText(/Copy was blocked/)).toBeInTheDocument();
+    expect(submit).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
 
 describe("SdkImportPanel", () => {

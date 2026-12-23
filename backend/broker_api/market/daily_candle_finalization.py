@@ -13,6 +13,7 @@ import logging
 import os
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
+from time import monotonic
 from typing import Any, Awaitable, Callable, Iterable, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
@@ -31,6 +32,8 @@ from backend.broker_api.session.kite_session import build_kite_client, get_syste
 logger = logging.getLogger(__name__)
 IST = ZoneInfo("Asia/Kolkata")
 DEFAULT_RUN_AT = time(16, 0)
+PREOPEN_REFRESH = time(8, 45)
+PREOPEN_CUTOFF = time(9, 5)
 DEFAULT_FINALITY_DELAY = timedelta(minutes=15)
 DEFAULT_RETRY_DELAYS = (2.0, 10.0)
 
@@ -242,7 +245,9 @@ async def finalize_daily_candles(
     if not tail_sessions:
         raise ValueError("tail_sessions cannot be empty")
     from_date = datetime.combine(min(tail_sessions), time.min, tzinfo=IST).astimezone(timezone.utc)
-    to_date = datetime.combine(session_date + timedelta(days=1), time.min, tzinfo=IST).astimezone(timezone.utc)
+    # Historical requests include their end date. Do not ingest the next
+    # session's partial daily bar when correcting an earlier close.
+    to_date = datetime.combine(session_date, time(23, 59, 59), tzinfo=IST).astimezone(timezone.utc)
     results: list[dict[str, Any]] = []
     for index, instrument in enumerate(instruments):
         if index:
@@ -293,7 +298,7 @@ async def run_daily_candle_finalization(
     # insert-only gap recovery spans all indexes unless explicitly restricted.
     default_scope = not source_lists and "CANDLE_FINALIZATION_SOURCE_LISTS" not in os.environ
     source_lists = [normalize_source_list(name) for name in source_lists] if source_lists else _configured_source_lists()
-    sessions = _load_calendar(today=now_ist.date())
+    sessions = await asyncio.to_thread(_load_calendar, today=now_ist.date())
     decision = decide_finalization_window(
         sessions,
         now=now_ist,
@@ -361,13 +366,40 @@ async def run_daily_candle_finalization(
     return result
 
 
+async def _refresh_previous_close(now: datetime, run_fn: Callable[..., Awaitable[dict[str, Any]]]) -> None:
+    """Re-read the previous completed session after overnight price revisions."""
+    started = monotonic()
+    sessions = await asyncio.to_thread(_load_calendar, today=now.date())
+    today = next((s for s in sessions if str(s["session_date"]) == now.date().isoformat()), None)
+    if not (today and today.get("verified") and today["session_type"] in {"REGULAR", "SPECIAL"}
+            and today.get("opens_at")):
+        return
+    opening = _parse_time(today["opens_at"], PREOPEN_CUTOFF)
+    deadline = min(datetime.combine(now.date(), PREOPEN_CUTOFF, tzinfo=IST),
+                   datetime.combine(now.date(), opening, tzinfo=IST) - timedelta(minutes=10))
+    # A 500-member pass normally takes several minutes. Avoid launching a
+    # partial refresh in the last minutes before the session.
+    remaining = (deadline - now).total_seconds() - (monotonic() - started)
+    if remaining < 600:
+        return
+    # Reuse the historical limiter, roster and holiday-aware recovery window.
+    # Never repeat the post-close history warm-up in the morning.
+    try:
+        await asyncio.wait_for(
+            run_fn(require_current_session=False, tail_session_count=1, now=now),
+            timeout=remaining,
+        )
+    except asyncio.TimeoutError as exc:
+        raise RuntimeError("Previous close refresh timed out") from exc
+
+
 async def schedule_daily_candle_finalization(
     *,
     now_fn: Callable[[], datetime] | None = None,
     sleep_fn: Callable[[float], Awaitable[Any]] = asyncio.sleep,
     run_fn: Callable[..., Awaitable[dict[str, Any]]] = run_daily_candle_finalization,
 ) -> None:
-    """Run once per day at 16:00 IST; special sessions wait until final.
+    """Recheck the previous close before trading, then finalize at 16:00 IST.
 
     Starting the service after 16:00 still runs that day's pass.  A transient
     setup failure is retried after one minute instead of silently deferring the
@@ -375,18 +407,29 @@ async def schedule_daily_candle_finalization(
     """
     now_fn = now_fn or (lambda: datetime.now(IST))
     processed_date: date | None = None
+    checked_date: date | None = None
     set_component_status("daily_candle_finalization", "healthy", detail="Daily candle finalization scheduler started")
     while True:
         try:
             now = now_fn().astimezone(IST)
+            check_at = datetime.combine(now.date(), PREOPEN_REFRESH, tzinfo=IST)
+            if now < check_at:
+                await sleep_fn((check_at - now).total_seconds())
+                continue
+            if checked_date != now.date() and now.time() < PREOPEN_CUTOFF:
+                await _refresh_previous_close(now, run_fn)
+                checked_date = now.date()
+                continue
             run_at = datetime.combine(now.date(), DEFAULT_RUN_AT, tzinfo=IST)
             if now < run_at:
                 heartbeat("daily_candle_finalization", detail="Waiting for post-close finalization", meta={"next_run": run_at.isoformat()})
                 await sleep_fn(max(1.0, (run_at - now).total_seconds()))
+                continue
             elif processed_date == now.date():
-                next_run = datetime.combine(now.date() + timedelta(days=1), DEFAULT_RUN_AT, tzinfo=IST)
-                heartbeat("daily_candle_finalization", detail="Waiting for post-close finalization", meta={"next_run": next_run.isoformat()})
+                next_run = check_at + timedelta(days=1)
+                heartbeat("daily_candle_finalization", detail="Waiting for previous close check", meta={"next_run": next_run.isoformat()})
                 await sleep_fn(max(1.0, (next_run - now).total_seconds()))
+                continue
 
             decision = await run_fn(require_current_session=True, now=now_fn())
             if decision.get("status") == "wait" and decision.get("final_at"):

@@ -6,7 +6,7 @@ import { useRef, useState } from "react";
 import { useAssistant } from "@/features/assistant/components/assistant-provider";
 import { Evidence } from "@/features/assistant/components/evidence";
 import { WorkflowComposer } from "@/features/assistant/components/workflows";
-import { askJournal, saveMemory, type JournalAnswer, type JournalAsk } from "@/features/assistant/lib/api";
+import { askJournal, saveMemory, type JournalAnswer, type JournalAsk, type JournalEvidence } from "@/features/assistant/lib/api";
 import { cn } from "@/lib/utils";
 
 const btn = "inline-flex h-8 items-center rounded-md border px-2.5 text-[13px] outline-none hover:bg-secondary focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50";
@@ -31,6 +31,47 @@ function Metrics({ title, data }: Readonly<{ title: string; data?: Record<string
           </div>
         ))}
       </dl>
+    </section>
+  );
+}
+
+const rupees = (n: number) => `₹${n.toLocaleString("en-IN", { maximumFractionDigits: 2 })}`;
+
+/** How much the answer rests on, and what argues the other way. */
+function Support({ data }: Readonly<{ data: JournalEvidence }>) {
+  const excluded = Object.entries(data.excluded).map(([reason, n]) => `${n} ${reason}`).join(", ");
+  const other = data.comparison;
+  return (
+    <section aria-label="What this rests on" className="flex flex-col gap-1.5 rounded-md border p-3 text-[13px]">
+      <h4 className="text-xs font-medium text-dim">What this rests on</h4>
+      <p className="tabular-nums">
+        Sample: {data.settled} settled · {data.wins} won · {data.losses} lost · {data.flat} flat. Excluded: {excluded || "none"}.
+      </p>
+      {data.small_sample ? <p className="text-warn">Small sample. Read these as individual outcomes, not a pattern.</p> : null}
+      {other ? (
+        <p className="tabular-nums">
+          {other.label}: {other.settled} settled, {other.wins} won, net {other.net === null ? "unknown" : rupees(other.net)}, {other.excluded} excluded.
+        </p>
+      ) : null}
+      <div>
+        <p className="text-muted-foreground">{data.counter_basis}{data.counterexamples ? ":" : "."}</p>
+        {data.counterexamples?.length ? (
+          <ul aria-label="Counterexamples" className="flex flex-col gap-1">
+            {data.counterexamples.map((t) => {
+              const url = safeLocal(t.url);
+              return (
+                <li key={t.id} className="flex flex-wrap gap-x-3">
+                  {url ? <Link href={url} className="underline underline-offset-2">{t.label}</Link> : <span>{t.label}</span>}
+                  <span className="text-dim">{t.date}</span>
+                  <span className="tabular-nums">{rupees(t.net)}</span>
+                </li>
+              );
+            })}
+          </ul>
+        ) : data.counterexamples ? (
+          <p>None in this sample. That does not show there are none.</p>
+        ) : null}
+      </div>
     </section>
   );
 }
@@ -164,6 +205,7 @@ export function AskJournal({ defaultMode, initial = {} }: Props) {
       {answer ? (
         <div className="flex flex-col gap-3 border-t pt-3">
           <p className="text-sm whitespace-pre-wrap">{answer.data.summary}</p>
+          {answer.data.evidence ? <Support data={answer.data.evidence} /> : null}
           <Evidence card={answer.data.card} />
           <Metrics title="Results" data={answer.data.metrics} />
           <Metrics title="Previous period" data={answer.data.previous} />

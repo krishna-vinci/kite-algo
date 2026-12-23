@@ -72,6 +72,10 @@ def specialist_request(text):
 
 
 def validate(values):
+    if isinstance(values, dict) and values.get("kind") == "analysis":
+        from backend.assistant import analysis
+
+        return analysis.validate(values)
     if (
         isinstance(values, dict)
         and isinstance(values.get("kind"), str)
@@ -288,6 +292,10 @@ async def check_condition(deps, r):
 
 async def evaluate(factory, owner, recipe, now):
     r = validate(recipe)
+    if r["kind"] == "analysis":
+        from backend.assistant import analysis
+
+        return await analysis.evaluate(factory, r, now)
     if r["kind"] in SPECIALISTS:
         from backend.assistant import research
 
@@ -362,11 +370,34 @@ async def preview(factory, owner, body, now):
         except workflows.NoCalendar:
             raise ValueError("No verified calendar for this schedule.") from None
     sample = await evaluate(factory, owner, r, now)
+    if r["kind"] == "analysis":
+        import json
+
+        timing["interval"] = (
+            f"Poll completed minute candles every {r['minutes']} minutes during verified sessions"
+        )
+        if r["schedule"] == "interval":
+            if r["retention"]:
+                timing["interval"] += (
+                    ". Enables shared minute capture for the index and all 50 stocks "
+                    "(up to 19,125 bars per normal session). Shared bars follow market history retention, "
+                    "separate from saved results. A full window needs that many minutes of data"
+                )
+            else:
+                timing["interval"] += ". Uses existing minute bars only. Coverage may be missing"
+        runs = 375 // r["minutes"] if r["schedule"] == "interval" else 1
+        retention = r["retention"]
+        estimate = len(json.dumps(sample).encode()) * runs * retention
+        timing[r["schedule"]] += (
+            f". Keep snapshots for {retention} days (~{estimate / 1024:.0f} KiB of results at this sample size over {runs * retention} runs, excluding DB overhead)"
+            if retention and r["schedule"] != "manual"
+            else ". No automatic recording"
+        ) + ". Uses dated membership"
     matches, sessions = await asyncio.to_thread(historical, factory, r)
     return dict(
         recipe=r,
         sample=sample,
-        description=f"{r['title']}. {timing[r['schedule']]}. IST · in-app only.",
+        description=f"{r['title']}. {timing[r['schedule']]}. IST · shown in app. Push follows your Updates settings.",
         historical_matches=matches,
         historical_sessions=sessions,
     )

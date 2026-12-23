@@ -11,6 +11,7 @@ from alembic.operations import Operations
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
 
+from backend.assistant import intraday, technicals
 from backend.assistant.market_history import (
     capture_earnings,
     capture_members,
@@ -92,6 +93,9 @@ def test_dated_market_inputs(db, monkeypatch):
     assert day == date(2026, 1, 6)
     args = load_history(db, as_of=now, session=day)
     assert args["candles"]["NIFTY 50"][day]["low"] == 98
+    daily = technicals.run(db, dict(lookback=1, emas=[2], sector="BANK"), now)
+    assert len(daily["card"]["table"]["rows"]) == 50
+    assert daily["card"]["table"]["rows"][0][0] == "S1"
     assert args["members"][day][0]["symbol"] == "S1"
     assert args["members"][day][0]["weight_pct"] == 2
     assert args["members"][day][0]["in_bank"] is True
@@ -174,6 +178,73 @@ def test_daily_snapshot_does_not_extend_stale_membership(db, monkeypatch):
     now = datetime(2026, 1, 6, 12, tzinfo=timezone.utc)
     data = load_history(db, as_of=now, session=now.date())
     assert list(data["members"]) == [date(2026, 1, 5)]
+
+
+def test_intraday_uses_completed_minutes_and_dated_members(db, monkeypatch):
+    monkeypatch.setenv("KITE_ASSISTANT_ENABLED", "1")
+    with db.connection().connection.cursor() as cur:
+        capture_members(cur)
+        cur.execute(
+            "UPDATE assistant_nifty_history SET observed_at='2026-01-04 10:00+00'"
+        )
+        # A later universe must not replace the one known at the open.
+        cur.execute(
+            "UPDATE kite_ticker_tickers SET tradingsymbol='NEW' WHERE instrument_token=1"
+        )
+        capture_members(cur)
+        cur.execute("UPDATE historical_candles SET close=1000")
+        cur.execute("""
+            INSERT INTO historical_candles
+                (instrument_token, interval, ts, updated_at, open, high, low, close)
+            SELECT n, 'minute', t, t + interval '1 minute', p, p, p, p
+            FROM (SELECT n, '2026-01-06 03:45+00'::timestamptz + m * interval '1 minute' t,
+                      CASE WHEN n <= 30 OR n = 100 THEN 1000 + m ELSE 1000 - m END p
+                  FROM generate_series(1,100) n, generate_series(0,374) m) bars
+        """)
+    recipe = dict(windows=[60, 120], sector=None, direction="gainers")
+    now = datetime(2026, 1, 6, 12, tzinfo=timezone.utc)
+    result = intraday.run(db, recipe, now)
+    assert result["card"]["as_of"] == "2026-01-06T15:30:00+05:30"
+    assert "30 of 50 NIFTY 50 stocks rose, 20 fell" in result["summary"]
+    assert len(result["cohort"]) == 30
+    first = next(m for m in result["cohort"] if m["symbol"] == "S1")
+    assert first["return_pct"] == pytest.approx(60 / 1314 * 100)
+    assert first["day_pct"] == pytest.approx(37.4)
+    values = {r["label"]: r["value"] for r in result["card"]["rows"]}
+    assert "50 of 50 stocks, 100.0% of index weight" in values["Estimated points, 60m"]
+    assert "actual +60.00, residual" in values["Estimated points, 60m"]
+    assert result["card"]["rows"][3]["value"].startswith("BANK ")
+
+    # Mid-session, later bars are invisible and a longer window is not stretched overnight.
+    live = intraday.run(db, recipe, now.replace(hour=5, minute=30))
+    assert live["card"]["as_of"] == "2026-01-06T11:00:00+05:30"
+    assert any("120m" in w for w in live["card"]["warnings"])
+
+    # Before the open, the prior session has no verified predecessor here.
+    with pytest.raises(ValueError, match="calendar"):
+        intraday.run(db, recipe, now.replace(hour=3))
+    # Bars last written before their minute ended are provisional.
+    db.execute(
+        text(
+            "UPDATE historical_candles SET updated_at=ts "
+            "WHERE instrument_token=50 AND interval='minute'"
+        )
+    )
+    result = intraday.run(db, recipe, now)
+    assert "30 of 49 priced NIFTY 50 stocks rose, 19 fell" in result["summary"]
+    assert any("1 of 50" in w and "S50" in w for w in result["card"]["warnings"])
+    assert not any("residual" in r["value"] for r in result["card"]["rows"])
+    db.execute(
+        text(
+            "UPDATE historical_candles SET updated_at=ts "
+            "WHERE instrument_token BETWEEN 45 AND 50 AND interval='minute'"
+        )
+    )
+    with pytest.raises(ValueError, match="6 of 50 stocks"):
+        intraday.run(db, recipe, now)
+    db.execute(text("DELETE FROM assistant_nifty_history WHERE observed_at < '2026-01-06'"))
+    with pytest.raises(ValueError, match="membership"):
+        intraday.run(db, recipe, now)
 
 
 def test_capture_off_or_unmigrated_does_not_break_ingestion(db, monkeypatch, caplog):

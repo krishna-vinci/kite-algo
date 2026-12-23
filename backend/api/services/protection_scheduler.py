@@ -45,6 +45,7 @@ class ProtectionScheduler:
         self._next_pass: dict[str, float] = {}
         self._received_at: dict[str, float] = {}
         self._refresh_generation = 0
+        self._applied_generation = 0
 
     def refresh_tokens(self) -> None:
         """Rebuild token routing without blocking the caller's event loop."""
@@ -57,7 +58,7 @@ class ProtectionScheduler:
             logger.warning("protection token refresh failed", exc_info=True)
             return
         if not inspect.isawaitable(token_result):
-            self._apply_token_map(token_result)
+            self._apply_token_map(token_result, generation)
             return
 
         async def finish_refresh(
@@ -65,8 +66,7 @@ class ProtectionScheduler:
         ) -> None:
             try:
                 tokens_by_run = await pending
-                if generation == self._refresh_generation:
-                    self._apply_token_map(tokens_by_run)
+                self._apply_token_map(tokens_by_run, generation)
             except Exception:  # noqa: BLE001 - refresh failure is retried by watchdog
                 logger.warning("protection token refresh failed", exc_info=True)
 
@@ -74,19 +74,26 @@ class ProtectionScheduler:
         self._refresh_tasks.add(task)
         task.add_done_callback(self._refresh_tasks.discard)
 
-    def _apply_token_map(self, tokens_by_run: Any) -> None:
+    def _apply_token_map(self, tokens_by_run: Any, generation: int) -> None:
+        # A newer request can still be waiting on the database or fail. Only
+        # a newer completed refresh supersedes this one.
+        if generation <= self._applied_generation:
+            return
+        if not isinstance(tokens_by_run, Mapping):
+            logger.warning("invalid protection token map, keeping previous routing")
+            return
         routed: dict[int, set[str]] = {}
-        if isinstance(tokens_by_run, Mapping):
-            for key, tokens in tokens_by_run.items():
-                run = str(key)
-                if not run:
+        for key, tokens in tokens_by_run.items():
+            run = str(key)
+            if not run:
+                continue
+            for token in tokens or set():
+                try:
+                    routed.setdefault(int(token), set()).add(run)
+                except (TypeError, ValueError):
                     continue
-                for token in tokens or set():
-                    try:
-                        routed.setdefault(int(token), set()).add(run)
-                    except (TypeError, ValueError):
-                        continue
         self._token_runs = routed
+        self._applied_generation = generation
         now = self.clock()
         self._next_pass = {key: at for key, at in self._next_pass.items() if at > now}
 
@@ -175,4 +182,5 @@ class ProtectionScheduler:
             }
             if not tasks:
                 return
-            await asyncio.gather(*tasks, return_exceptions=True)
+            # A timeout in the caller must not cancel an exit in progress.
+            await asyncio.wait(tasks)

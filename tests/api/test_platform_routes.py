@@ -681,10 +681,12 @@ async def test_watchdog_restart_clears_previous_sweep_before_first_evaluation(mo
 
     runtime = SimpleNamespace(evaluate_once=first_sweep)
     monkeypatch.setattr(protection_runtime, "WorkerProtectionRuntime", Mock(return_value=runtime))
-    monkeypatch.setattr(protection_scheduler, "ProtectionScheduler", Mock())
+    scheduler = Mock(drain=AsyncMock())
+    monkeypatch.setattr(protection_scheduler, "ProtectionScheduler", Mock(return_value=scheduler))
     monkeypatch.setattr(background, "ensure_attribution_state", lambda _: None)
     app = SimpleNamespace(state=SimpleNamespace(algo_worker_repository=object()))
     await asyncio.wait_for(background._worker_protection_loop(app), timeout=1)
+    scheduler.drain.assert_awaited_once_with()
     assert observed[0]["state"] == "unknown"
     assert observed[0]["evaluated"] is None and observed[0]["errors"] is None
 

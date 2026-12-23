@@ -153,6 +153,12 @@ export function ComparisonTable({
           </tfoot>
         </table>
       </div>
+      <p className="px-3 py-2 text-xs text-dim">
+        {environment === "paper"
+          ? "Charges are the app's practice estimate. No broker charged them."
+          : "Charges are what the journal recorded. These totals do not say which are estimates or final."}{" "}
+        A zero charge on a closed trade means none was recorded.
+      </p>
     </Surface>
   );
 }

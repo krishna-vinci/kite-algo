@@ -346,10 +346,16 @@ async def _worker_protection_loop(app: FastAPI):
                 set_component_status("worker_protection", "degraded", detail=str(exc))
                 await asyncio.sleep(interval)
     finally:
-        loss_task.cancel()
-        await asyncio.gather(loss_task, return_exceptions=True)
         for remove_listener in unsubscribe:
             remove_listener()
+        loss_task.cancel()
+        await asyncio.gather(loss_task, return_exceptions=True)
+        # Let already scheduled evaluations finish while the writer still owns
+        # its lock. Timing out this wait must not cancel a pending exit.
+        try:
+            await asyncio.wait_for(scheduler.drain(), timeout=5)
+        except asyncio.TimeoutError:
+            logging.error("Protection shutdown timed out with work pending. Reconcile before resuming.")
 
 async def _notify_option_run_owner(request: Any, *, run: Dict[str, Any], text: str, subject: str, idempotency_key: str) -> bool:
     """Notify a hosted option run's app OWNER, on its own enabled channels.

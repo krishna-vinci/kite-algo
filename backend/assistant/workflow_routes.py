@@ -80,7 +80,7 @@ def build_router(watch_owner, factory):
     @router.post("/{workflow_id}/{action}")
     async def update(
         workflow_id: str,
-        action: Literal["run", "clone", "archive", "pause", "resume"],
+        action: Literal["run", "clone", "archive", "pause", "resume", "promote"],
         body: Version,
         user=Depends(watch_owner),
         db=Depends(factory),

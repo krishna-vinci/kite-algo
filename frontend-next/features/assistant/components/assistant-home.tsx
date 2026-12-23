@@ -6,6 +6,7 @@ import type { ReactNode } from "react";
 
 import { getInitialMode } from "@/components/workspace/workspace-provider";
 import { useAssistant } from "@/features/assistant/components/assistant-provider";
+import { Delivery } from "./delivery";
 import { AskJournal } from "@/features/assistant/components/journal-ask";
 import { MemoryTab } from "@/features/assistant/components/memory";
 import { ResearchTools } from "@/features/assistant/components/research";
@@ -42,7 +43,7 @@ function Notice({ children, action }: Readonly<{ children: string; action?: Reac
   );
 }
 
-/** The Assistant page: what changed, conversations, workflows, specialist tools and memory. */
+/** The Assistant page: today's finding and question box first; conversations, workflows, tools and memory behind tabs. */
 export function AssistantHome() {
   const a = useAssistant();
   const params = useSearchParams();
@@ -61,7 +62,7 @@ export function AssistantHome() {
   const tabs = [
     { id: "today", label: "Today" },
     { id: "chat", label: "Chat" },
-    ...(status.watches ? [{ id: "workflows", label: "Workflows" }] : []),
+    ...(status.watches || status.delivery ? [{ id: "workflows", label: status.watches ? "Workflows" : "Updates" }] : []),
     { id: "tools", label: "Tools" },
     ...(status.memory ? [{ id: "memory", label: "Memory" }] : []),
   ];
@@ -73,7 +74,7 @@ export function AssistantHome() {
     <div className="flex flex-col gap-4 pb-8">
       <div>
         <h1 className="text-xl font-semibold tracking-tight">Assistant</h1>
-        <p className="mt-1 text-muted-foreground">What changed, your conversations and schedules, and tools that read only your own data. Nothing here places orders.</p>
+        <p className="mt-1 text-muted-foreground">See what changed and ask about it. Nothing here places orders.</p>
       </div>
       <nav aria-label="Assistant sections" className="flex gap-1 overflow-x-auto border-b">
         {tabs.map((t) => (
@@ -97,8 +98,12 @@ export function AssistantHome() {
       {tab === "chat" ? <ChatTab /> : null}
       {tab === "workflows" ? (
         <div className="rounded-xl border bg-card/60 p-4 text-[13px]">
-          <p className="mb-2 text-muted-foreground">The same workflows appear in Alerts. Preview before saving; pausing here or there changes the same record.</p>
+          {status.watches ? <>
+          <p className="mb-2 text-muted-foreground">These are the same workflows as in Alerts. Preview before saving.</p>
+          <Link className="underline" href="/alerts/screeners">Open saved screeners</Link>
           <AssistantWorkflows />
+          </> : null}
+          {status.delivery ? <Delivery /> : null}
         </div>
       ) : null}
       {tab === "tools" ? (

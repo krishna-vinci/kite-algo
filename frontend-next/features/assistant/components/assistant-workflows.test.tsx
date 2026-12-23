@@ -145,6 +145,7 @@ describe("workflows", () => {
     const user = userEvent.setup();
     render(app());
     await user.click(await screen.findByRole("button", { name: "Ask about INFY" }));
+    await user.click(screen.getByText("Quick checks"));
     await user.click(screen.getByRole("button", { name: "Workflow" }));
     await user.type(screen.getByRole("textbox", { name: "Describe a workflow" }), "sometimes");
     await user.click(screen.getByRole("button", { name: "Preview" }));

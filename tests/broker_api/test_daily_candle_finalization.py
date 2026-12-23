@@ -137,7 +137,71 @@ class DailyCandleFinalizationTests(unittest.IsolatedAsyncioTestCase):
         first_kwargs = ingestion.calls[0][2]
         self.assertTrue(first_kwargs["force_refresh"])
         self.assertEqual(first_kwargs["from_date"].astimezone(IST).date(), date(2026, 9, 2))
-        self.assertEqual(first_kwargs["to_date"].astimezone(IST).date(), date(2026, 9, 5))
+        self.assertEqual(first_kwargs["to_date"].astimezone(IST),
+                         datetime(2026, 9, 4, 23, 59, 59, tzinfo=IST))
+
+    async def test_preopen_rechecks_friday_on_monday_and_keeps_afternoon_pass(self):
+        from unittest.mock import patch
+        from backend.broker_api.market import daily_candle_finalization as finalizer
+
+        now = datetime(2026, 9, 6, 17, tzinfo=IST)
+        calls = []
+
+        async def sleep(seconds):
+            nonlocal now
+            now += timedelta(seconds=seconds)
+            if now.date() > date(2026, 9, 7):
+                raise asyncio.CancelledError()
+
+        async def run(**kwargs):
+            window = decide_finalization_window(
+                sessions, now=kwargs["now"], require_current_session=kwargs["require_current_session"]
+            )
+            calls.append((now.strftime("%a %H:%M"), window.session_date, kwargs.get("tail_session_count")))
+            return {"status": "success"}
+
+        sessions = [_session("2026-09-04"), _session("2026-09-07")]
+        with patch.object(finalizer, "_load_calendar", return_value=sessions):
+            with self.assertRaises(asyncio.CancelledError):
+                await finalizer.schedule_daily_candle_finalization(
+                    now_fn=lambda: now, sleep_fn=sleep, run_fn=run,
+                )
+        self.assertEqual(calls, [
+            ("Sun 17:00", None, None),
+            ("Mon 08:45", date(2026, 9, 4), 1),
+            ("Mon 16:00", date(2026, 9, 7), None),
+        ])
+
+    async def test_preopen_skips_unverified_holiday_and_too_late_starts(self):
+        from unittest.mock import AsyncMock, patch
+        from backend.broker_api.market import daily_candle_finalization as finalizer
+
+        run = AsyncMock()
+        today = _session("2026-09-07")
+        for session, hour, minute in (
+            (dict(today, verified=False), 8, 45),
+            (_session("2026-09-07", "HOLIDAY"), 8, 45),
+            (dict(today, opens_at="08:50:00"), 8, 45),
+            (today, 9, 1),
+        ):
+            with patch.object(finalizer, "_load_calendar", return_value=[session]):
+                await finalizer._refresh_previous_close(datetime(2026, 9, 7, hour, minute, tzinfo=IST), run)
+        with (
+            patch.object(finalizer, "_load_calendar", return_value=[today]),
+            patch.object(finalizer, "monotonic", side_effect=[0, 660]),
+        ):
+            await finalizer._refresh_previous_close(datetime(2026, 9, 7, 8, 45, tzinfo=IST), run)
+        run.assert_not_awaited()
+
+    async def test_preopen_timeout_is_reported_without_an_empty_error(self):
+        from unittest.mock import AsyncMock, patch
+        from backend.broker_api.market import daily_candle_finalization as finalizer
+
+        run = AsyncMock(side_effect=asyncio.TimeoutError())
+        with patch.object(finalizer, "_load_calendar", return_value=[_session("2026-09-07")]):
+            with self.assertRaisesRegex(RuntimeError, "Previous close refresh timed out"):
+                await finalizer._refresh_previous_close(datetime(2026, 9, 7, 8, 45, tzinfo=IST), run)
+        run.assert_awaited_once()
 
     async def test_retries_are_bounded_and_failure_is_reported(self):
         ingestion = _FakeIngestion({

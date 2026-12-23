@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -109,6 +110,72 @@ def test_straddle_comparison_includes_counterexample_and_splits_modes(monkeypatc
     assert result["watch_request"] == "Paper journal review after close"
     with pytest.raises(ValueError, match="unavailable"):
         jr.build(None, "app:a", jr.JournalQuery(mode="paper", trade_id=uuid4()), NOW)
+
+
+def test_evidence_reports_sample_exclusions_and_opposing_outcomes(monkeypatch):
+    args = dict(index={"symbol": "NIFTY"}, environment="paper")
+    a, b, c, d, e = (
+        trade("80", **args),
+        trade("60", 5, **args),
+        trade("-50", 10, **args),
+        trade("10", 15, **args),
+        trade("-90", 20, **args),
+    )
+    d["status"] = "unreconciled"
+    e["template_key"] = "NIFTY:short_strangle"
+    monkeypatch.setattr(jr, "load_trades", lambda *x, **kw: ([a, b, c, d, e], []))
+    result = jr.build(
+        None, "app:a", jr.JournalQuery(mode="paper", question="My straddles"), NOW
+    )
+    proof = result["evidence"]
+    assert (proof["settled"], proof["wins"], proof["losses"]) == (3, 2, 1)
+    assert proof["excluded"] == {"unreconciled": 1} and proof["small_sample"]
+    assert [t["id"] for t in proof["counterexamples"]] == [c["id"]]
+    assert proof["comparison"]["settled"] == 1 and proof["comparison"]["net"] == -90
+    assert any("Small sample" in w for w in result["card"]["warnings"])
+
+
+def test_selected_trade_uses_only_earlier_outcomes_and_marks_hindsight(monkeypatch):
+    args = dict(
+        index={"symbol": None},
+        environment="paper",
+        entry={"parameters": {}, "reason": None},
+        legs=[],
+        incidents=[],
+    )
+    selected = trade("80", notes=[dict(note_id="n", text="Looks obvious now")], **args)
+    earlier = trade("-40", -3 * 1440, **args)
+    later = trade("-70", 30, **args)
+    unrelated = trade("-20", -2 * 1440, **args)
+    unrelated["strategy_id"] = "other"
+    monkeypatch.setattr(
+        jr, "load_trades", lambda *x, **kw: ([selected, earlier, later, unrelated], [])
+    )
+    monkeypatch.setattr(jr, "decisions", lambda *x, **kw: [])
+    monkeypatch.setattr(jr, "market_context", lambda *x, **kw: "Unknown")
+    edited = SimpleNamespace(
+        note_type="thesis",
+        created_at=selected["opened_at"] - timedelta(minutes=5),
+        updated_at=selected["closed_at"],
+    )
+    monkeypatch.setattr(jr, "note_times", lambda *x: {"n": edited})
+    query = jr.JournalQuery(mode="paper", trade_id=selected["id"])
+    result = jr.build(None, "app:a", query, NOW)
+    proof = result["evidence"]
+    assert proof["settled"] == 1 and proof["comparison"]["settled"] == 1
+    assert [t["id"] for t in proof["counterexamples"]] == [earlier["id"]]
+    rows = {r["label"]: r["value"] for r in result["card"]["rows"]}
+    assert rows["Thesis"] == "None timestamped before entry"
+    assert rows["Journal note · added or edited after entry"] == "Looks obvious now"
+    edited.updated_at = edited.created_at
+    rows = str(jr.build(None, "app:a", query, NOW)["card"]["rows"])
+    assert "Thesis · recorded before entry" in rows
+    assert "None timestamped" not in rows
+    # A trade closed before the selected day stays unavailable despite the lookback.
+    with pytest.raises(ValueError, match="unavailable"):
+        jr.build(
+            None, "app:a", jr.JournalQuery(mode="paper", trade_id=earlier["id"]), NOW
+        )
 
 
 def test_trade_timeline_keeps_original_note_and_exit_evidence(monkeypatch):

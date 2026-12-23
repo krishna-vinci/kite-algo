@@ -10,6 +10,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ModeTag } from "@/features/ideas/components/parts";
 import { legRows, outcomeParts, runNet } from "@/features/ideas/lib/run";
+import { NetResult } from "@/features/journal/components/net-result";
+import { fromJournalTrade } from "@/features/journal/lib/net-result";
 import { useJournalDay } from "@/features/journal/hooks/use-journal-v3";
 import { entryText, exitText, incidentText, whenText } from "@/features/journal/lib/day-model";
 import { istDate } from "@/features/journal/lib/ranges";
@@ -122,13 +124,14 @@ function NoteBox({ trade }: Readonly<{ trade: JournalTrade }>) {
 function RunBody({ trade, onExit }: Readonly<{ trade: JournalTrade; onExit: (strategyId: string) => void }>) {
   const open = trade.status === "open" || trade.status === "unreconciled";
   const outcome = outcomeParts(trade);
+  const facts = fromJournalTrade(trade);
   const row = useStrategiesV2().data?.strategies.find((item) => item.strategy_id === trade.strategy_id);
   return (
     <>
       <div className="flex flex-1 flex-col gap-4 overflow-y-auto px-4 pb-4">
         <div className="flex flex-wrap items-center gap-3">
           <span className="text-2xl font-semibold">
-            <Pnl value={runNet(trade)} />
+            <Pnl value={open ? runNet(trade) : facts.net} />
           </span>
           {open ? <StateLabel tone="ok">Open</StateLabel> : <span className="text-muted-foreground">{outcome?.reason ?? "Closed"}</span>}
           <ModeTag mode={String(trade.environment)} />
@@ -141,6 +144,7 @@ function RunBody({ trade, onExit }: Readonly<{ trade: JournalTrade; onExit: (str
           <h3 className="mb-1 text-xs font-medium text-dim">Legs</h3>
           <LegsTable trade={trade} open={open} />
         </section>
+        <NetResult facts={facts} />
         <section aria-label="Story">
           <h3 className="mb-1 text-xs font-medium text-dim">Story</h3>
           <Story trade={trade} />

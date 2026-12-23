@@ -59,6 +59,71 @@ def test_reflection_and_corrections(client, monkeypatch):
     )
 
 
+def test_withdraw_stops_recall_until_approved_again(client, monkeypatch, sessions):  # noqa: F811
+    monkeypatch.setenv("KITE_ASSISTANT_MEMORY_REVIEWED", "1")
+    deleted = []
+
+    async def remote(owner, path, payload=None, **kwargs):
+        if payload is None:
+            deleted.append(path)
+        return {"success": True, "results": []}
+
+    monkeypatch.setattr(preferences, "memory", remote)
+    for source in ("one", "two"):
+        client.post(
+            "/memory",
+            json=dict(
+                kind="lesson", text="Watch events", source_id=source, approved=True
+            ),
+        ).raise_for_status()
+    state = client.post("/memory/reflect", json={}).json()
+    proposal = next(x for x in state["items"] if x["status"] == "suggested")
+    assert not proposal["revoked"]
+    # Only a saved entry has an approval to withdraw.
+    assert (
+        client.post("/memory/" + proposal["id"] + "/revoke", json={}).status_code == 422
+    )
+    state = client.post("/memory/" + proposal["id"] + "/approve", json={}).json()
+    lesson = next(x for x in state["items"] if x["source_id"] == "one")
+    path = "/memory/" + lesson["id"] + "/revoke"
+    client.app.dependency_overrides[require_app_user] = lambda: AppUser("two")
+    assert client.post(path, json={}).status_code == 404
+    client.app.dependency_overrides[require_app_user] = lambda: AppUser("one")
+
+    state = client.post(path, json={}).json()
+    revoked = next(x for x in state["items"] if x["revoked"])
+    assert revoked["id"] != lesson["id"] and revoked["text"] == "Watch events"
+    assert revoked["created_at"] == lesson["created_at"] and not revoked["synced"]
+    assert len(state["items"]) == 2  # The derived principle is gone.
+    assert not state["pending_cleanup"]
+    assert {"/documents/" + lesson["id"], "/documents/" + proposal["id"]} <= set(
+        deleted
+    )
+    recalled = asyncio.run(learning.recall(sessions, "app:one", "ALL"))
+    assert [x["source_id"] for x in recalled] == ["two"]
+
+    state = client.post("/memory/" + revoked["id"] + "/approve", json={}).json()
+    restored = next(x for x in state["items"] if x["id"] == revoked["id"])
+    assert restored["status"] == "saved" and restored["synced"]
+    assert not restored["revoked"]
+    assert len(asyncio.run(learning.recall(sessions, "app:one", "ALL"))) == 2
+
+
+def test_reapproval_without_a_topic_stays_local(client, monkeypatch):
+    monkeypatch.setenv("KITE_ASSISTANT_MEMORY_REVIEWED", "1")
+
+    async def deny(*args, **kwargs):
+        raise AssertionError("Nothing here has a shareable topic")
+
+    monkeypatch.setattr(preferences, "memory", deny)
+    item = client.post(
+        "/memory", json=dict(kind="principle", text="Be patient", approved=True)
+    ).json()["items"][0]
+    item = client.post("/memory/" + item["id"] + "/revoke", json={}).json()["items"][0]
+    state = client.post("/memory/" + item["id"] + "/approve", json={}).json()
+    assert state["warning"] is None and not state["items"][0]["synced"]
+
+
 def test_provider_failure_and_revocation(client, monkeypatch, sessions):  # noqa: F811
     monkeypatch.setenv("KITE_ASSISTANT_MEMORY_REVIEWED", "1")
     calls = []

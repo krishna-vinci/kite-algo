@@ -92,7 +92,7 @@ def build_router(active, factory):
             result = await journal_review.review(db, user, body, now)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
-        if strict:
+        if strict or body.date:
             return result
         return await contextualize(db, user, result, body.strategy or "ALL", "journal")
 

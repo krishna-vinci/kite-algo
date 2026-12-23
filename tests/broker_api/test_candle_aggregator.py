@@ -183,8 +183,7 @@ class CandleAggregatorAlertTokenTests(unittest.IsolatedAsyncioTestCase):
         from sqlalchemy.orm import sessionmaker
         from sqlalchemy.pool import StaticPool
 
-        from backend.workflows import advanced_repository  # noqa: F401 (tables)
-        from backend.workflows.repository import Base
+        from backend.workflows.repository import AlertSubscription, Base, Workflow, WorkflowRevision
 
         engine = create_engine(
             "sqlite+pysqlite:///:memory:",
@@ -200,7 +199,10 @@ class CandleAggregatorAlertTokenTests(unittest.IsolatedAsyncioTestCase):
             cursor.execute("ATTACH DATABASE ':memory:' AS public")
             cursor.close()
 
-        Base.metadata.create_all(engine)
+        # The shared metadata also contains unrelated execution tables.
+        Base.metadata.create_all(engine, tables=[
+            Workflow.__table__, WorkflowRevision.__table__, AlertSubscription.__table__,
+        ])
         return engine, sessionmaker(bind=engine, expire_on_commit=False)
 
     def _seed(self, factory, *, candle_clock=True, archived=False):

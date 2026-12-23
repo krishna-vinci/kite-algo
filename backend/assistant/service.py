@@ -2,8 +2,21 @@
 
 from datetime import datetime
 import re
+import asyncio
 
-from backend.assistant import evidence, newsy, pi, preferences, recipes, store, watches
+from sqlalchemy import text
+
+from backend.assistant import (
+    analysis,
+    analysis_parser,
+    evidence,
+    newsy,
+    pi,
+    preferences,
+    recipes,
+    store,
+    watches,
+)
 from backend.market import calendar, movers
 from backend.market.market_hours import IST
 
@@ -84,6 +97,36 @@ def compare(card, prior):
     )
 
 
+def _strategy_link(factory,owner,name):
+    # Resolve only an exact, unambiguous name. Context and account checks run again on open.
+    from backend.assistant.strategy_context import setup
+
+    with factory() as db:
+        ids = db.scalars(text("""
+            SELECT id FROM strategies WHERE owner_id=:owner AND lower(name)=lower(:name) LIMIT 2
+        """),dict(owner=owner,name=name)).all()
+        if len(ids)!=1:
+            return dict(answer="I need an exact, unique setup name. You can also open the setup in Strategies.")
+        strategy = setup(db,owner,ids[0])
+        return dict(strategy_id=strategy.id,answer=f"Open {strategy.name} to choose a run and review its decisions locally.")
+
+
+async def _screen(result, factory, values):
+    try:
+        recipe = analysis.validate(values)
+    except ValueError as exc:
+        return dict(result, answer=str(exc))
+    sample = await analysis.evaluate(factory, recipe, store.now())
+    return dict(
+        result,
+        skill="analysis",
+        scope="NIFTY",
+        recipe=recipe,
+        answer=sample.pop("summary"),
+        **sample,
+    )
+
+
 async def answer(message, history, deps, factory, owner):
     recipe = None
     if message.skill is None:
@@ -96,6 +139,11 @@ async def answer(message, history, deps, factory, owner):
         "created_at": store.now().isoformat(),
         "skill": "unsupported",
     }
+    if not recipe and re.search(r"\bstrateg(?:y|ies)\b",message.text,re.I):
+        named = re.fullmatch(r"(?:ask about|explain|open|review) (?:my )?strategy[ :]+(.{1,180}?)\??",message.text,re.I)
+        if named:
+            return dict(result,**await asyncio.to_thread(_strategy_link,factory,owner,named[1]))
+        return dict(result,answer="Type “Explain strategy” followed by the exact setup name, or open the strategy and choose Ask about this strategy.")
     # Private reviews are explicit local tools and never provider-selected.
     if not recipe and re.search(
         r"\b(journal|holdings|my holding|what did i know|what was known|i (?:bought|sold|lost|earned)|positions?|portfolio|trades?|orders?|setups?|account|my strategy|p\s*&?\s*l|pnl|losses|my notes|my lessons?)\b",
@@ -106,6 +154,26 @@ async def answer(message, history, deps, factory, owner):
             result,
             answer="Open local Ask Journal or Portfolio events in AI to review private records.",
         )
+    prior = history[-1] if history else {}
+    if not recipe and message.skill is None:
+        refined = analysis.refine(message.text, prior)
+        if refined:
+            return dict(result, skill="analysis", scope="NIFTY", **refined)
+        try:
+            parsed = analysis_parser.parse_question(
+                message.text, prior.get("recipe") or prior.get("reference")
+            )
+        except ValueError as exc:
+            return dict(result, answer=str(exc), analysis_gap=True)
+        if parsed:
+            if message.scope != "NIFTY" and not re.search(
+                r"\bnifty ?50\b", message.text, re.I
+            ):
+                return dict(
+                    result,
+                    answer="These screeners cover NIFTY 50. Select NIFTY or name the index explicitly.",
+                )
+            return await _screen(result, factory, parsed)
     if recipe and recipe["kind"] in recipes.SPECIALISTS:
         result.update(
             skill=recipe["kind"],
@@ -144,6 +212,24 @@ async def answer(message, history, deps, factory, owner):
         return dict(
             result,
             answer="Couldn’t interpret that question. Select NIFTY brief, Breadth, News or Events for a direct check.",
+        )
+    if intent.skill == "analysis":
+        if message.scope != "NIFTY" and not re.search(r"\bnifty ?50\b", message.text, re.I):
+            return dict(result, answer="Select NIFTY or name NIFTY 50 explicitly for this screener.")
+        return await _screen(result, factory, dict(kind="analysis", **intent.analysis))
+    if (
+        message.skill is None
+        and intent.skill in {"breadth", "nifty", "workflow"}
+        and re.search(
+            r"\b(?:hours?|hrs?|mins?|minutes?|ema|rsi)\b|\d+\s*[mh]\b",
+            message.text,
+            re.I,
+        )
+        and not recipe
+    ):
+        return dict(
+            result,
+            answer="I couldn't verify that interval or indicator. Try NIFTY 50 gainers over the last 60 minutes.",
         )
     scope = intent.scope
     if intent.skill in ("nifty", "workflow"):

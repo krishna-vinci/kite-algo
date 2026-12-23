@@ -82,6 +82,15 @@ describe("Journal day view", () => {
     expect(await screen.findByText("Position unverified")).toBeVisible();
   });
 
+  it("does not call the day's result net when a closed trade has no charges", async () => {
+    const fill = { trade_id: "f1", order_id: "o1", side: "BUY", quantity: 1, price: 100, reference_price: null, charges: 0, at: "2026-12-16T04:36:00Z" };
+    const legs = [{ symbol: "X", exchange: "NSE", product: "CNC", open_quantity: 0, fills: [fill] }];
+    vi.mocked(fetchJournalDay).mockResolvedValue(day({ trades: [trade({ legs })] }));
+    renderWithQueryClient(<DayView environment="live" date="2026-12-16" />);
+    expect(await screen.findByText("Net P&L, charges incomplete")).toBeInTheDocument();
+    expect(screen.getByText(/net result is not known/)).toBeInTheDocument();
+  });
+
   it("says so for an empty day and for a day that cannot be loaded", async () => {
     vi.mocked(fetchJournalDay).mockResolvedValue(day({ trades: [], review: null, incidents: [] }));
     const first = renderWithQueryClient(<DayView environment="live" date="2026-12-15" />);

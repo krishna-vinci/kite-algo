@@ -5,6 +5,8 @@ venue latency and fills. They are diagnostics, never an autonomy qualification.
 Set PROTECTION_LATENCY_WITH_DECISIONS=1 to add a same-process workload of
 SDK callbacks and durable decision commits. This bypasses HTTP and hosted
 child processes and does not replace the independent mixed-setup load gate.
+PROTECTION_LATENCY_WITH_PLAN_READS=1 overlaps each wave with both real
+plan-detail routes via ASGI and a 500-member frozen plan on the same pool.
 """
 import asyncio
 import json
@@ -50,6 +52,62 @@ def _seed(factory, preview, index):
 def _percentiles(samples):
     ordered = sorted(samples)
     return {f"p{p}": round(ordered[math.ceil(len(ordered) * p / 100) - 1] / 1e6, 3) for p in (50, 95, 99)}
+
+
+def _plan_reader(factory, monkeypatch):
+    from uuid import uuid4
+
+    import httpx
+    from fastapi import FastAPI
+    from backend.api.routers import strategies
+    from tests.integration import test_proposals_plans_postgres as plans
+
+    case = plans.TestTargetWeightsPlan()
+    case.INSTRUMENTS = {**case.INSTRUMENTS, **{f"EXTRA{i}": str(uuid4()) for i in range(497)}}
+    case._seed(factory)
+    plan = case._submit(factory)["plan"]
+    # Proposal fixtures seed the accounting identity. The owner API also
+    # requires a matching hosted setup.
+    plans._exec(factory, """
+        INSERT INTO hosted_strategies (id,owner_id,name,template_id,default_account_scope,
+            max_duration_s,progress_deadline_s,stale_exit_policy)
+        VALUES ('stg-W','app:o','Portfolio','hosted:stg-W','kite:A',3600,300,'none')
+    """)
+    plans.seed_generation(factory, plans.G2, plans.T2)
+    app = FastAPI()
+    app.include_router(strategies.router)
+    app.state.strategies_session_factory = factory
+    app.dependency_overrides[strategies.require_strategy_owner] = lambda: "app:o"
+    monkeypatch.setenv("HOSTED_STRATEGY_ACCOUNT_SCOPES", "kite:A")
+
+    async def requests():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            for path in ("by-id/" + plan["plan_id"], plan["proposal_id"]):
+                started = perf_counter_ns()
+                response = await client.get("/strategies/stg-W/plans/" + path)
+                assert response.status_code == 200, response.text[:240]
+                windows.append((started, perf_counter_ns()))
+                row = response.json()
+                assert row["plan_hash"] == plan["plan_hash"]
+                assert len(row["resolved_plan"]["legs"]) == 500
+                assert row["invalidation_state"]["reason"] == "CATALOG_GENERATION_UNRELATED"
+
+    async def read():
+        # Include response rendering. The earlier SQL-only probe omitted it.
+        task = asyncio.create_task(requests())
+        try:
+            while not task.done():
+                before = perf_counter_ns()
+                await asyncio.wait([task], timeout=0.010)
+                spacing.append(perf_counter_ns() - before)
+            await task
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    windows, spacing = [], []
+    return read, windows, spacing
 
 
 async def _run_decision_load(setups, ready, stop, periods):
@@ -127,6 +185,9 @@ async def test_tick_to_committed_claim_and_writer(pg, monkeypatch):
     decision_stop = asyncio.Event()
     decision_periods = []
     try:
+        read_plan = None
+        if os.getenv("PROTECTION_LATENCY_WITH_PLAN_READS") == "1":
+            read_plan, read_windows, spacing = _plan_reader(factory, monkeypatch)
         runs = [_seed(factory, preview, i) for i in range(2 * width * rounds)]
         decision_setups = []
         if os.getenv("PROTECTION_LATENCY_WITH_DECISIONS") == "1":
@@ -202,14 +263,17 @@ async def test_tick_to_committed_claim_and_writer(pg, monkeypatch):
         overlaps = 0
         for batch in (1, width):
             claim_ns, handoff_ns = [], []
-            claim_overlaps = handoff_overlaps = 0
+            claim_overlaps = handoff_overlaps = plan_overlaps = 0
             for _ in range(rounds * width // batch):
                 wave = [runs.pop() for _ in range(batch)]
                 for run, token, _ in wave:
                     marks[token] = 6.4
                     starts[run] = perf_counter_ns()
                     scheduler.on_tick(token, await tick(token))
-                await asyncio.wait_for(scheduler.drain(), timeout=60)
+                if read_plan:
+                    await asyncio.wait_for(asyncio.gather(scheduler.drain(), read_plan()), timeout=60)
+                else:
+                    await asyncio.wait_for(scheduler.drain(), timeout=60)
                 for run, token, symbol in wave:
                     state = fixture._protection_state(pg, run)
                     assert state.get("triggered_rule") == "option:premium_stop", state
@@ -220,6 +284,10 @@ async def test_tick_to_committed_claim_and_writer(pg, monkeypatch):
                     assert starts[run] <= stamp <= sent
                     claim_ns.append(stamp - starts[run])
                     handoff_ns.append(sent - starts[run])
+                    if read_plan:
+                        plan_overlaps += any(
+                            begin <= stamp and end >= starts[run] for begin, end in read_windows
+                        )
                     if decision_task is not None:
                         concurrent = [
                             begin for begin, end in decision_periods if end is None or end >= starts[run]
@@ -230,11 +298,19 @@ async def test_tick_to_committed_claim_and_writer(pg, monkeypatch):
                 concurrent_breaches=batch, samples=len(claim_ns), debounce_ms=scheduler.debounce_ms,
                 tick_to_claim_ms=_percentiles(claim_ns), tick_to_fake_venue_ms=_percentiles(handoff_ns),
             )
+            if read_plan:
+                assert plan_overlaps, "no plan read overlapped a tick-to-claim interval"
+                metrics["claim_samples_overlapping_plan_read"] = plan_overlaps
             if decision_task is not None:
                 metrics["claim_samples_overlapping_decision"] = claim_overlaps
                 metrics["handoff_samples_overlapping_decision"] = handoff_overlaps
                 overlaps += claim_overlaps
             print("PROTECTION_LATENCY", json.dumps(metrics), flush=True)
+        if read_plan:
+            read_ns = [end - begin for begin, end in read_windows]
+            assert len(read_ns) == 2 * rounds * (width + 1)
+            print("PLAN_READS", len(read_ns), _percentiles(read_ns))
+            print("PLAN_LOOP_MAX_INTERVAL_MS", round(max(spacing) / 1_000_000, 3))
         assert len(sends) == len(claims) == len(starts) == 2 * rounds * width
         with factory() as db:
             assert db.scalar(text("SELECT count(*) FROM worker_live_execution_links")) == len(sends)

@@ -6,18 +6,21 @@ Lightweight, resilient, and handles edge cases properly.
 import logging
 import asyncio
 import json
-from datetime import datetime, timezone
+import time
+from datetime import date, datetime, timezone
 from typing import List, Dict, Any, Optional, Set, Tuple
 from dataclasses import dataclass
 from uuid import uuid4
 
 import httpx
+from psycopg2.extras import execute_values
 from redis.exceptions import ConnectionError as RedisConnectionError
 
 from .candle_storage import CandleStorage, IST
 from backend.broker_api.core.redis_events import get_redis
 from backend.broker_api.orders.market_runtime_client import get_market_runtime_client, market_runtime_enabled
-from backend.app.database import get_db
+from backend.app.database import get_db, get_db_connection
+from backend.market.market_hours import IST as SESSION_TZ  # fixed offset, not pytz
 from sqlalchemy import text
 
 logger = logging.getLogger(__name__)
@@ -35,6 +38,21 @@ INTERVAL_SECONDS: Dict[str, int] = {
 }
 
 SUPPORTED_INTERVALS = set(INTERVAL_SECONDS.keys())
+
+# Assistant movement capture: one write per minute, 30 minutes of retry buffer.
+CAPTURE_FLUSH_SECOND = 5
+CAPTURE_MAX_ROWS = 51 * 30
+# Replaces provisional bars only (last written before their minute ended).
+CAPTURE_SQL = """
+    INSERT INTO historical_candles
+        (instrument_token, interval, ts, open, high, low, close, volume, oi)
+    VALUES %s
+    ON CONFLICT (instrument_token, interval, ts) DO UPDATE SET
+        open = EXCLUDED.open, high = EXCLUDED.high, low = EXCLUDED.low,
+        close = EXCLUDED.close, volume = EXCLUDED.volume, oi = EXCLUDED.oi,
+        updated_at = NOW()
+    WHERE historical_candles.updated_at < historical_candles.ts + interval '1 minute'
+"""
 
 
 @dataclass
@@ -81,6 +99,11 @@ class CandleAggregator:
         self._candles_since_summary = 0
         self._persisted_since_summary = 0
         self.external_token_sources: Dict[str, Set[int]] = {}
+        # Nifty 50 + index, only while a saved movement rule asks for it.
+        self._capture_tokens: Set[int] = set()
+        self._capture_only: Set[int] = set()  # no watchlist/alert/external use
+        self._capture_pending: Dict[Tuple[int, datetime], tuple] = {}  # -> SQL row
+        self._session_windows: Dict[date, Optional[tuple]] = {}
         self._subscription_lock = asyncio.Lock()
         self.candle_states: Dict[Tuple[int, str], CandleState] = {}  # (token, interval) -> state
         
@@ -131,6 +154,7 @@ class CandleAggregator:
         self.tasks['persist_loop'] = asyncio.create_task(self._persist_loop())
         self.tasks['runtime_ticks'] = asyncio.create_task(self._market_runtime_tick_loop())
         self.tasks['runtime_lease'] = asyncio.create_task(self._market_runtime_lease_loop())
+        self.tasks['capture_flush'] = asyncio.create_task(self._capture_flush_loop())
         
         logger.info(f"Aggregator started for intervals: {self.intervals}")
     
@@ -160,10 +184,14 @@ class CandleAggregator:
         
         # Final persistence of any remaining candles
         await self._persist_pending_candles()
+        await self._flush_capture()
         
         # Clear state
         self.candle_states.clear()
         self.subscribed_tokens.clear()
+        self._capture_tokens.clear()
+        self._capture_only.clear()
+        self._capture_pending.clear()
         
         logger.info("Aggregator stopped")
     
@@ -177,6 +205,7 @@ class CandleAggregator:
             'subscribed_tokens': len(self.subscribed_tokens),
             'external_token_count': len(self._external_tokens()),
             'external_owner_count': len(self.external_token_sources),
+            'assistant_capture_tokens': len(self._capture_tokens),
             'active_candles': len(self.candle_states),
             'stats': self.stats
         }
@@ -200,7 +229,7 @@ class CandleAggregator:
                 tick_ts = self._normalize_tick_timestamp(tick.get("exchange_timestamp"))
                 
                 # Process tick for each configured interval
-                for interval in self.intervals:
+                for interval in self._intervals_for(token):
                     await self._update_candle(token, tick, tick_ts, interval)
                     
             except Exception as e:
@@ -320,6 +349,9 @@ class CandleAggregator:
         key = (token, interval)
         bucket_start = self._get_bucket_start(tick_ts, interval)
         current_state = self.candle_states.get(key)
+        quiet = self._quiet(token, interval)
+        if quiet and current_state and bucket_start < current_state.bucket_start_ts:
+            return  # A late tick must not reopen a completed capture minute.
         
         # Check if we need to finalize current candle and start a new one
         if current_state and current_state.bucket_start_ts != bucket_start:
@@ -359,7 +391,8 @@ class CandleAggregator:
             current_state.tick_count += 1
         
         # Write forming candle to Redis
-        await self._write_forming_candle_to_redis(token, interval, self.candle_states[key])
+        if not quiet:
+            await self._write_forming_candle_to_redis(token, interval, self.candle_states[key])
     
     def _get_bucket_start(self, ts: datetime, interval: str) -> datetime:
         """Calculate the bucket start timestamp for an interval."""
@@ -405,6 +438,10 @@ class CandleAggregator:
     
     async def _finalize_candle(self, token: int, interval: str, state: CandleState):
         """Finalize a completed candle: write to Redis, publish, and mark for persistence."""
+        if interval == 'minute' and int(token) in self._capture_tokens:
+            self._buffer_capture(int(token), state)
+        if self._quiet(token, interval):
+            return
         try:
             candle_data = [
                 state.bucket_start_ts.isoformat().replace('+00:00', 'Z'),
@@ -484,7 +521,8 @@ class CandleAggregator:
         """
         try:
             # For each subscribed token and interval, check for latest candle
-            for token in list(self.subscribed_tokens):
+            # Capture-only tokens never use Redis; _flush_capture stores them.
+            for token in list(self.subscribed_tokens - self._capture_only):
                 for interval in self.intervals:
                     try:
                         latest_key = f"candle:{token}:{interval}:latest"
@@ -554,6 +592,147 @@ class CandleAggregator:
         except Exception as e:
             logger.error(f"Error in persist_pending_candles: {e}", exc_info=True)
     
+    # ===== Assistant Movement Capture =====
+
+    def _intervals_for(self, token: int) -> List[str]:
+        token = int(token)
+        if token in self._capture_only:
+            return ['minute']
+        if token in self._capture_tokens and 'minute' not in self.intervals:
+            return [*self.intervals, 'minute']
+        return self.intervals
+
+    def _quiet(self, token: int, interval: str) -> bool:
+        """Candles that exist only for capture never touch Redis."""
+        token = int(token)
+        return token in self._capture_only or (
+            token in self._capture_tokens and interval == 'minute' and 'minute' not in self.intervals
+        )
+
+    def _buffer_capture(self, token: int, state: CandleState) -> None:
+        """Keep every completed minute for the next batched write."""
+        self._capture_pending[(token, state.bucket_start_ts)] = (
+            token, state.bucket_start_ts,
+            float(state.open), float(state.high), float(state.low), float(state.close),
+            int(state.volume), None if state.oi is None else int(state.oi),
+        )
+        while len(self._capture_pending) > CAPTURE_MAX_ROWS:
+            del self._capture_pending[next(iter(self._capture_pending))]
+
+    async def _capture_flush_loop(self):
+        while self.running:
+            try:
+                # Once a minute, after the next minute's ticks have closed the bars.
+                await asyncio.sleep((CAPTURE_FLUSH_SECOND - time.time()) % 60 or 60)
+                await self._flush_capture()
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"Error in capture flush loop: {e}", exc_info=True)
+
+    async def _flush_capture(self) -> None:
+        batch = dict(self._capture_pending)
+        if not batch:
+            return
+        try:
+            saved = await asyncio.to_thread(self._save_capture_batch, list(batch.values()))
+        except Exception as e:
+            self.stats['persist_errors'] += 1
+            self.stats['last_persist_error'] = str(e)
+            logger.warning("Failed to store captured minutes; will retry", exc_info=True)
+            return
+        for key, row in batch.items():
+            if self._capture_pending.get(key) is row:
+                del self._capture_pending[key]
+        self.stats['candles_persisted'] += saved
+        self._persisted_since_summary += saved
+
+    def _save_capture_batch(self, rows: List[tuple]) -> int:
+        """Write all tokens in one statement, off the event loop.
+
+        Only bars inside a verified NSE session are stored. A date whose
+        calendar cannot be verified is discarded.
+        """
+        from backend.strategies.market_session import verified_session_window
+
+        local_times = [row[1].astimezone(SESSION_TZ) for row in rows]
+        for day in {local.date() for local in local_times} - self._session_windows.keys():
+            try:
+                self._session_windows[day] = verified_session_window("NSE", day)
+            except Exception:
+                logger.warning("Unverified NSE calendar for %s; minute bars discarded", day, exc_info=True)
+        keep = []
+        for row, local in zip(rows, local_times):
+            hours = self._session_windows.get(local.date())
+            if hours and hours[0] <= local.time() < hours[1]:
+                keep.append(row)
+        if not keep:
+            return 0
+        conn = get_db_connection()
+        try:
+            with conn, conn.cursor() as cur:  # commits, or rolls back on error
+                execute_values(
+                    cur, CAPTURE_SQL, keep,
+                    template="(%s, 'minute', %s, %s, %s, %s, %s, %s, %s)",
+                    page_size=len(keep),
+                )
+                return cur.rowcount
+        finally:
+            conn.close()
+
+    async def _get_capture_tokens(self) -> Set[int]:
+        """Nifty 50 + index tokens, only while an owner-confirmed rule needs them.
+
+        Requires the assistant and watches flags and an unpaused saved
+        analysis/movement/interval rule with retention > 0. An incomplete
+        universe or a failed read captures nothing.
+        """
+        try:
+            from backend.assistant import watches
+
+            if not watches.enabled():
+                return set()
+            db_session = next(get_db())
+            try:
+                rows = db_session.execute(text(
+                    "SELECT recipe FROM assistant_workflows WHERE NOT paused AND NOT archived"
+                )).fetchall()
+                if not any(self._wants_capture(row[0]) for row in rows):
+                    return set()
+                members = db_session.execute(text(
+                    "SELECT instrument_token FROM kite_ticker_tickers "
+                    "WHERE source_list = 'Nifty50' AND exchange = 'NSE'"
+                )).fetchall()
+                index = db_session.execute(text(
+                    "SELECT instrument_token FROM kite_indices "
+                    "WHERE tradingsymbol = 'NIFTY 50' AND exchange = 'NSE'"
+                )).fetchall()
+            finally:
+                db_session.close()
+            tokens = {int(row[0]) for row in [*members, *index] if row[0]}
+            if len(members) != 50 or len(index) != 1 or len(tokens) != 51:
+                logger.warning("Assistant minute capture skipped: NIFTY 50 universe incomplete")
+                return set()
+            return tokens
+        except Exception as e:
+            logger.warning("Failed to read assistant capture opt-in: %s", e, exc_info=True)
+            return set()
+
+    @staticmethod
+    def _wants_capture(recipe: Any) -> bool:
+        try:
+            if isinstance(recipe, str):
+                recipe = json.loads(recipe)
+            return (
+                recipe.get('kind') == 'analysis'
+                and recipe.get('analysis') == 'movement'
+                and recipe.get('schedule') == 'interval'
+                and type(recipe.get('retention')) is int
+                and recipe['retention'] > 0
+            )
+        except (ValueError, AttributeError):
+            return False
+
     # ===== Watchlist Management =====
     
     async def _watchlist_refresh_loop(self):
@@ -575,9 +754,25 @@ class CandleAggregator:
                 desired_tokens = await self._get_watchlist_tokens()
                 desired_tokens.update(await self._get_alert_tokens())
                 desired_tokens.update(self._external_tokens())
-                if desired_tokens or self._runtime_has_subscriptions:
-                    await self._sync_market_runtime_subscriptions(desired_tokens)
-                self.subscribed_tokens = desired_tokens
+                capture_tokens = await self._get_capture_tokens()
+                capture_only = capture_tokens - desired_tokens
+                combined = desired_tokens | capture_only
+                if combined or self._runtime_has_subscriptions:
+                    try:
+                        await self._sync_market_runtime_subscriptions(combined)
+                    except httpx.HTTPError:
+                        if not capture_only:
+                            raise
+                        # Optional capture must never block watchlist or alert tokens.
+                        capture_tokens, capture_only, combined = set(), set(), desired_tokens
+                        await self._sync_market_runtime_subscriptions(combined)
+                # A forming bar for a dropped token would be stale if it returned.
+                for token in self._capture_tokens - combined:
+                    for interval in SUPPORTED_INTERVALS:
+                        self.candle_states.pop((token, interval), None)
+                self._capture_tokens = capture_tokens
+                self._capture_only = capture_only
+                self.subscribed_tokens = combined
                 self.stats['last_subscription_refresh'] = datetime.now(timezone.utc).isoformat()
 
             except Exception as e:

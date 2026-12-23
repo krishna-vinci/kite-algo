@@ -4,6 +4,7 @@ import { useState } from "react";
 
 import { LoadError, LoadingRows, Section, Surface } from "@/components/shared/page";
 import { Stat, StatGrid } from "@/components/shared/stat-grid";
+import { fromTotals } from "@/features/journal/lib/net-result";
 import { Pnl } from "@/features/strategies/components/strategy-parts";
 import { EquityCurve } from "@/features/strategies/components/equity-curve";
 import { exitReasonLabel, duration, moneyOrDash, percentOf, ratio, signedOrDash } from "@/lib/journal/format";
@@ -44,6 +45,7 @@ export function PerformanceMetricsView({ metrics, environment }: Readonly<{ metr
   const points = metrics.equity_curve[curve];
   const reasons = Object.entries(metrics.by_exit_reason).sort(([, a], [, b]) => b.trades - a.trades);
   const money = environment === "live" ? "real money" : "practice";
+  const costs = fromTotals({ environment, gross: metrics.gross, charges: metrics.charges, net: metrics.net, trades: metrics.trades });
 
   if (metrics.trades === 0) {
     return (
@@ -63,7 +65,14 @@ export function PerformanceMetricsView({ metrics, environment }: Readonly<{ metr
   return (
     <div className="flex flex-col gap-6">
       <StatGrid label="Results" columns="four">
-        <Stat label="Net result" note={`${signedOrDash(metrics.gross)} before ${moneyOrDash(metrics.charges)} charges`}>
+        <Stat
+          label="Net result"
+          note={
+            costs.basis === "unknown"
+              ? `${signedOrDash(metrics.gross)} gross, charges not recorded`
+              : `${signedOrDash(metrics.gross)} before ${moneyOrDash(metrics.charges)} charges`
+          }
+        >
           <Pnl value={metrics.net} />
         </Stat>
         <Stat label="Trades" note={`${metrics.wins} won`}>
@@ -101,6 +110,12 @@ export function PerformanceMetricsView({ metrics, environment }: Readonly<{ metr
           <Pnl value={metrics.worst_trade?.net} />
         </Stat>
       </StatGrid>
+
+      <p className="-mt-3 text-[13px] text-muted-foreground">
+        {costs.basis === "unknown"
+          ? "No charges were recorded, so these results have nothing taken off and are not a true net."
+          : `Charges: ${costs.source}`}
+      </p>
 
       {metrics.excluded_trades ? (
         <p role="note" className="-mt-3 text-[13px] text-muted-foreground">

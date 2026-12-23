@@ -1,6 +1,7 @@
 """Crash after the session decision commit, before the worker receives a proposal result."""
 
 import asyncio
+import os
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from uuid import uuid4
@@ -15,7 +16,7 @@ from tests.integration.test_hosted_supervisor_lifecycle_postgres import (
 
 
 @pytest.mark.parametrize("case", ["never_delivered", "lost_ack", "delivered", "conflict", "unproven"])
-def test_restart_resolves_only_the_retired_attempts_exact_envelope(env, monkeypatch, case):
+def test_restart_resolves_only_the_retired_attempts_exact_envelope(env, monkeypatch, case, request):
     from backend.api.repositories.algo_worker_repo import SqlAlchemyAlgoWorkerRepository
     from backend.api.routers.worker_proposals import _submit_envelope
     from backend.strategies.execution_requests import ExecutionRequestConflict, ExecutionRequestService
@@ -31,7 +32,7 @@ def test_restart_resolves_only_the_retired_attempts_exact_envelope(env, monkeypa
     app.state.strategies_session_factory = factory
     app.state.algo_worker_repository = worker = SqlAlchemyAlgoWorkerRepository(factory)
     app.state.journal_service = StubJournalService()
-    request = make_request(app)
+    web_request = make_request(app)
     now = datetime.now(timezone.utc)
     schedule = uuid4().hex
     occurrence = f"{schedule}:{now.date()}"
@@ -65,7 +66,7 @@ def test_restart_resolves_only_the_retired_attempts_exact_envelope(env, monkeypa
             """), dict(gen=str(uuid4()), iid=str(uuid4()), mid=str(uuid4())))
 
     auth = dict(strategy_repo=repo, worker_repo=worker, job_id=seed.id, lease_owner="sup-A", lease_epoch=1, attempt=1)
-    launch = asyncio.run(hosted_lifecycle.prepare_launch(request, **auth))
+    launch = asyncio.run(hosted_lifecycle.prepare_launch(web_request, **auth))
     first = repo.get_job_by_id(seed.id)
     ledger = SessionDecisions(factory, first, first.token_id, launch["session_nonce"])
     trigger = Begin(strategy_run_id=first.run_id, trigger_key="tick:1", snapshot={}, watermark={"slot": 1})
@@ -97,9 +98,16 @@ def test_restart_resolves_only_the_retired_attempts_exact_envelope(env, monkeypa
             ledger.deliver(claim.evaluation_id, submit)
     elif case == "delivered":
         ledger.deliver(claim.evaluation_id, submit)
+    drill = None
+    exit_code = 1
+    if os.getenv("KITE_TEST_COMPOSE_RUNNER_IMAGE"):
+        from tests.support.compose_recovery import ComposeRecovery
+
+        drill = ComposeRecovery(app, request)
+        exit_code = drill.run(launch)
     if case != "unproven":
         assert repo.report_process_cleanup(seed.id, state="confirmed", actor="sup-A", expected_attempt=1)
-    result = asyncio.run(hosted_lifecycle.release(**auth, completion="exited", exit_code=1))
+    result = asyncio.run(hosted_lifecycle.release(**auth, completion="exited", exit_code=exit_code))
     with factory() as db:
         data = dict(strategy=first.strategy_id)
         row = db.execute(text("SELECT * FROM hosted_session_decisions WHERE strategy_id=:strategy"), data).mappings().one()
@@ -123,10 +131,13 @@ def test_restart_resolves_only_the_retired_attempts_exact_envelope(env, monkeypa
 
     assert repo.claim_job(seed.id, lease_owner="sup-B", expected_attempt=2, expected_lease_epoch=1,
                           lease_until=now + timedelta(minutes=10))
-    retry = asyncio.run(hosted_lifecycle.prepare_launch(request, **dict(auth, attempt=2, lease_epoch=2, lease_owner="sup-B")))
+    retry = asyncio.run(hosted_lifecycle.prepare_launch(web_request, **dict(auth, attempt=2, lease_epoch=2, lease_owner="sup-B")))
     second = repo.get_job_by_id(seed.id)
     resumed = SessionDecisions(factory, second, second.token_id, retry["session_nonce"])
     assert second.token_id != first.token_id and retry["session_nonce"] != launch["session_nonce"]
+    if drill:
+        drill.check_retired(launch)
+        assert drill.run(retry) == 0
     # A delayed delivery from the dead worker cannot acknowledge, submit or
     # re-open a decision after credential rotation, even with the exact ID.
     with pytest.raises(HTTPException) as stale:

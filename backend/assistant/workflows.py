@@ -165,6 +165,21 @@ def _current(db, owner, workflow_id, version):
 def action(factory, owner, workflow_id, version, verb, now):
     with factory.begin() as db:
         recipe = _current(db, owner, workflow_id, version)
+        if verb == "promote":
+            if recipe["kind"] != "analysis" or recipe["placement"] != "draft":
+                raise Stale
+            # Placement is presentation only. Preserve paused state, cursor and evidence.
+            updated = db.execute(
+                text("""
+                UPDATE assistant_workflows SET recipe=jsonb_set(recipe,'{placement}','"mine"'),
+                    version=version+1, lease_until=NULL
+                WHERE owner=:owner AND id=:id AND version=:version AND NOT archived
+            """),
+                dict(owner=owner, id=workflow_id, version=version),
+            )
+            if not updated.rowcount:
+                raise Stale
+            return {"ok": True}
         if verb in ("clone", "run"):
             return recipe
         due = next_run(recipe, now) if verb == "resume" else None
@@ -213,8 +228,23 @@ def listing(factory, owner):
             .mappings()
             .all()
         )
+        items = list(map(dict, rules))
+        analyses = {r["id"]: r for r in items if r["recipe"]["kind"] == "analysis"}
+        if analyses:
+            rows = db.execute(
+                text("""
+                SELECT id,workflow_id,version,logical_at,summary FROM (
+                    SELECT id,workflow_id,version,logical_at,summary,
+                    row_number() OVER(PARTITION BY workflow_id ORDER BY logical_at DESC) AS n
+                    FROM assistant_workflow_runs WHERE owner=:owner AND workflow_id=ANY(:ids)
+                ) ranked WHERE n<=20 ORDER BY logical_at DESC
+            """),
+                dict(owner=owner, ids=list(analyses)),
+            ).mappings()
+            for row in rows:
+                analyses[row["workflow_id"]].setdefault("history", []).append(dict(row))
         return {
-            "workflows": list(map(dict, rules)),
+            "workflows": items,
             "notices": list(map(dict, notices)),
         }
 
@@ -258,6 +288,8 @@ def claim(factory, now):
 def _decision(job, slot, result):
     if not slot or result.get("matched", True) is None:
         return 0, job["notified"], False
+    if job["recipe"]["kind"] == "analysis":
+        return 0, False, False
     if job["recipe"]["kind"] != "divergence":
         return 0, False, True
     if result.get("matched") is not True:
@@ -338,6 +370,16 @@ def record(factory, job, slot, result, now):
         )
         if not changed.rowcount or not slot:
             return
+        from backend.assistant import delivery
+
+        run_id = uuid4().hex
+        if job["recipe"]["kind"] == "analysis" and result.get("card"):
+            # A passive screener has one update per session. The card shows later refreshes.
+            group = "screener refresh"
+            delivery.record_run(db, job, run_id if job["recipe"]["retention"] else None,
+                                slot, result, now, material=group)
+        if job["recipe"].get("retention") == 0:
+            return
         payload = jsonable_encoder(dict(result, missed_checks=gap, observed_at=now))
         db.execute(
             text("""
@@ -346,24 +388,22 @@ def record(factory, job, slot, result, now):
         """),
             dict(
                 params,
-                run_id=uuid4().hex,
+                run_id=run_id,
                 recipe=json.dumps(job["recipe"]),
                 result=json.dumps(payload, allow_nan=False),
                 notice=notice,
             ),
         )
+        if notice:
+            delivery.record_run(db, job, run_id, slot, result, now)
         db.execute(
             text("""
             DELETE FROM assistant_workflow_runs
-            WHERE owner=:owner AND workflow_id=:id AND logical_at<:cutoff
+            WHERE owner=:owner AND workflow_id=:id AND logical_at<:now - make_interval(days =>
+                CASE WHEN recipe->>'kind'='analysis' THEN (recipe->>'retention')::int
+                     WHEN recipe->>'schedule'='interval' THEN 30 ELSE 180 END)
         """),
-            dict(
-                params,
-                cutoff=now
-                - timedelta(
-                    days=30 if job["recipe"]["schedule"] == "interval" else 180
-                ),
-            ),
+            params,
         )
 
 
@@ -390,6 +430,7 @@ async def run_once(factory):
                 )
                 if job["recipe"]["schedule"] != "interval" and (
                     result.get("matched", True) is None
+                    or result.get("pending_close")
                     or result.get("report", {}).get("pending_close")
                 ):
                     await asyncio.to_thread(
@@ -413,9 +454,24 @@ async def run_once(factory):
     return True
 
 
+def expire_snapshots(factory, now):
+    """Paused and archived analyses still honour their original recording period."""
+    with factory.begin() as db:
+        db.execute(text("""
+            DELETE FROM assistant_workflow_runs
+            WHERE recipe->>'kind'='analysis'
+              AND logical_at < :now - make_interval(days => (recipe->>'retention')::int)
+        """), dict(now=now))
+
+
 async def run(factory):
+    next_cleanup = None
     while watches.enabled():
         try:
+            now = store.now()
+            if next_cleanup is None or now >= next_cleanup:
+                next_cleanup = now + timedelta(days=1)
+                await asyncio.to_thread(expire_snapshots, factory, now)
             if not await run_once(factory):
                 await asyncio.sleep(10)
         except Exception as exc:

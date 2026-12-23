@@ -237,7 +237,7 @@ export function AssistantWorkflows() {
   }
 
   const row = (w: Workflow, action: "pause" | "resume" | "archive") => act(w.id, async () => void (await workflowAction(w.id, action, w.version)));
-  const workflows = data?.workflows ?? [];
+  const workflows = data?.workflows.filter(w => w.recipe.kind !== 'analysis') ?? [];
 
   return (
     <section aria-label="Workflows" className="flex flex-col gap-2 border-t pt-3">

@@ -1,0 +1,21 @@
+# Only for the opt-in paper test. No host networking, published ports or Docker socket.
+services:
+  worker:
+    image: ${PAPER_RUNNER_IMAGE:?supply the local runner image}
+    pull_policy: never
+    network_mode: none
+    read_only: true
+    restart: "on-failure:1"
+    pids_limit: 64
+    mem_limit: 512m
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID, DAC_OVERRIDE]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /work:size=16777216,uid=10002,gid=10002,mode=0700
+    volumes:
+      - ./compose_attempt.py:/attempt.py:ro
+      - ${PAPER_DRILL_DIR:?}/control:/control:ro
+      - ${PAPER_DRILL_DIR:?}/api:/worker.sock:ro
+    entrypoint: ["python", "-I", "/attempt.py"]
+    command: []

@@ -57,7 +57,8 @@ def listing(factory, owner):
         items = (
             db.execute(
                 text("""
-            SELECT id,kind,body AS text,scope,source_id,created_at,status,citations,synced
+            SELECT id,kind,body AS text,scope,source_id,created_at,status,citations,synced,
+                   (status='suggested' AND left(id,2)='rv') AS revoked
             FROM assistant_memory WHERE owner=:owner AND status!='rejected'
             ORDER BY created_at DESC
         """),
@@ -189,8 +190,8 @@ def _change(factory, owner, action, ident, values):
         ).first()
         if not row:
             raise LookupError
-        if action == "edit" and row.status != "saved":
-            raise ValueError("Approve the suggestion before editing")
+        if action in ("edit", "revoke") and row.status != "saved":
+            raise ValueError("Approve the suggestion first")
         if action in ("approve", "reject"):
             if row.status != "suggested":
                 raise ValueError("Suggestion has already changed")
@@ -199,7 +200,10 @@ def _change(factory, owner, action, ident, values):
                     text(
                         "UPDATE assistant_memory SET status='saved',share=:share WHERE owner=:owner AND id=:id"
                     ),
-                    dict(params, share=preferences.remote_enabled()),
+                    dict(
+                        params,
+                        share=preferences.remote_enabled() and bool(topic(row.body)),
+                    ),
                 )
             else:
                 db.execute(
@@ -230,6 +234,28 @@ def _change(factory, owner, action, ident, values):
                 VALUES(:owner,:id,'principle','ALL','','rejected') ON CONFLICT DO NOTHING
             """),
                 dict(owner=owner, id=_proposal_id(row.citations)),
+            )
+        if action == "revoke":
+            # Keep the text locally, awaiting approval. A new ID means a late
+            # remote write or delete for the old one cannot affect a re-approval.
+            revoked = "rv" + uuid4().hex[:30]
+            if not _insert(
+                db,
+                owner,
+                row.kind,
+                row.scope,
+                row.body,
+                row.source_id,
+                citations=row.citations,
+                proposal=revoked,
+            ):
+                raise ValueError("Could not withdraw approval")
+            # Withdrawal is not a new observation for the weekly review.
+            db.execute(
+                text(
+                    "UPDATE assistant_memory SET created_at=:at WHERE owner=:owner AND id=:id"
+                ),
+                dict(owner=owner, id=revoked, at=row.created_at),
             )
         if action == "edit":
             return _insert(

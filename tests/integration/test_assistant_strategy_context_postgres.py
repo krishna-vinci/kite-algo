@@ -1,0 +1,246 @@
+"""Opt in with SESSION_DECISION_PG_TEST=1. Uses a unique disposable database."""
+
+import os
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from sqlalchemy import text
+
+from tests.integration.test_session_decisions_postgres import pg, worker  # noqa: F401
+
+pytestmark = pytest.mark.skipif(
+    os.getenv("SESSION_DECISION_PG_TEST") != "1", reason="disposable PG opt-in"
+)
+BASE = "/api/assistant/strategies/setup"
+READ = BASE + "/context?mode=paper"
+
+
+def decide(db, revision, status, snapshot="{}", trigger=None):
+    proposed = status == "delivered"
+    db.execute(
+        text("""
+        INSERT INTO hosted_session_decisions (
+            owner_id,strategy_id,account_id,execution_environment,occurrence_key,trigger_key,
+            evaluation_id,job_id,run_id,version_id,lease_epoch,attempt,revision,sequence,
+            schema_version,snapshot,watermark,state_before,next_state,decision_hash,proposal,
+            proposal_result,status,decision_time,committed_at,delivered_at)
+        VALUES ('owner','setup','kite:paper','paper','day',:trigger,:evaluation,'job','run','v1',
+            1,1,:revision,:revision,1,CAST(:snapshot AS jsonb),'{}','{}','{}','hash',
+            CAST(:proposal AS jsonb),CAST(:result AS jsonb),:status,
+            clock_timestamp(),clock_timestamp(),
+            CASE WHEN :proposed THEN clock_timestamp() END)
+    """),
+        dict(
+            trigger=trigger or f"t{revision}",
+            evaluation=f"e{revision}",
+            revision=revision,
+            snapshot=snapshot,
+            status=status,
+            proposed=proposed,
+            proposal='{"target_kind":"single_instrument","payload":{}}'
+            if proposed
+            else None,
+            result='{"status":"validated"}' if proposed else None,
+        ),
+    )
+
+
+@pytest.fixture
+def client(worker, monkeypatch):  # noqa: F811
+    from backend.assistant import router
+
+    monkeypatch.setenv("HOSTED_STRATEGY_ACCOUNT_SCOPES", "kite:paper")
+    app, factory, _, _ = worker
+    app.include_router(router.router)
+    app.dependency_overrides[router.factory] = lambda: factory
+    app.dependency_overrides[router.active] = lambda: "owner"
+    http = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://context.test"
+    )
+    return app, factory, http
+
+
+@pytest.mark.asyncio
+async def test_exact_run_never_inherits_or_guesses(client, monkeypatch):
+    import backend.assistant
+    from backend.assistant import router, strategy_context
+
+    app, factory, http = client
+    async with http:
+        body = (await http.get(READ)).json()
+        assert body["scope"]["job_id"] == "job" and body["decision"] is None
+        assert "no_decision" in [m["code"] for m in body["missing"]]
+        assert body["daily"]["status"] != "hold"
+
+        with factory.begin() as db:
+            decide(db, 1001, "noop", '{"input":{"kind":"fill"}}')
+            decide(db, 1002, "noop", trigger="rebuild:x")
+        assert (await http.get(READ)).json()["decision"] is None
+
+        # State-only triggers do not count as a decision for a finished run either.
+        status = text("UPDATE strategy_jobs SET status=:status WHERE id='job'")
+        with factory.begin() as db:
+            before = db.scalar(text("SELECT status FROM strategy_jobs WHERE id='job'"))
+            db.execute(status, dict(status="stopped"))
+        daily = (await http.get(READ)).json()["daily"]
+        assert daily["status"] == "missing" and daily["truncated"] is False
+        assert "no_decision" in [e["code"] for e in daily["exceptions"]]
+
+        with factory.begin() as db:
+            db.execute(status, dict(status=before))
+            decide(db, 1003, "noop")
+        body = (await http.get(READ)).json()
+        assert body["decision"]["outcome"] == body["daily"]["status"] == "hold"
+        assert body["execution"]["status"] == "not_applicable"
+
+        with factory.begin() as db:
+            decide(db, 1004, "delivered")
+            db.execute(
+                text("""
+                INSERT INTO strategy_plans (proposal_id,plan_id,strategy_id,account_id,job_id,
+                    strategy_run_id,evaluation_id,evaluation_kind,target_kind,payload,payload_sha256,
+                    proposal_status,plan_kind,plan_hash,logical_plan,resolved_plan,pinned_catalog_generation)
+                SELECT gen_random_uuid(),gen_random_uuid(),'setup','kite:paper','job','run','e1004',
+                       'session_occurrence','single_instrument','{}','test','validated',
+                       'single_instrument','hash','{}','{}',id
+                FROM instrument_catalog_generations LIMIT 1;
+                INSERT INTO strategy_plan_execution_events(id,plan_id,step_no,event,actor_id,detail)
+                SELECT gen_random_uuid(),plan_id,n,'submitted','executor',
+                       jsonb_build_object('tradingsymbol','TEST'||n,'side','BUY','quantity',10)
+                FROM strategy_plans CROSS JOIN generate_series(1,2) n;
+                INSERT INTO strategy_plan_execution_events
+                    (id,plan_id,step_no,event,actor_id,filled_quantity,paper_order_id)
+                SELECT gen_random_uuid(),plan_id,n,status,'executor',filled,'order'||n
+                FROM strategy_plans CROSS JOIN
+                    (VALUES (1,'filled',10),(2,'partially_filled',2)) o(n,status,filled);
+                INSERT INTO paper_order_fill_progress
+                    (account_scope,paper_order_id,filled_quantity,remaining_quantity,status)
+                VALUES ('kite:paper','order2',4,6,'partially_filled')
+            """)
+            )
+        body = (await http.get(READ)).json()
+        assert body["scope"]["evaluation_id"] == "e1004"
+        assert body["decision"]["outcome"] == "proposed"
+        assert body["execution"]["status"] == "partial"
+        assert [
+            (s["symbol"], s["filled_quantity"], s["pending_quantity"])
+            for s in body["execution"]["steps"]
+        ] == [("TEST2", 4, 6), ("TEST1", 10, 0)]
+        assert body["daily"]["status"] == "acted"
+        assert "partial_fill" in [e["code"] for e in body["daily"]["exceptions"]]
+
+        calls = []
+        entry = SimpleNamespace(
+            for_job=lambda db, job_id, now: calls.append(job_id) or {"title": "Entry"}
+        )
+        monkeypatch.setattr(backend.assistant, "since_entry", entry, raising=False)
+        assert (await http.get(READ)).json()["since_entry"] is None and not calls
+        body = (await http.get(READ + "&include_entry=true")).json()
+        assert body["since_entry"] == {"title": "Entry"} and calls == ["job"]
+
+        with factory.begin() as db:
+            db.execute(
+                text("""
+                INSERT INTO order_request_steps
+                    (submission_id,plan_id,step_no,step_ref,strategy_id,account_id,
+                     execution_environment,state,detail)
+                SELECT 'live'||n,plan_id,n,'live'||n,'setup','kite:paper','live',state,
+                       CAST('{"released_quantity": 10}' AS jsonb) || CAST(detail AS jsonb)
+                FROM strategy_plans CROSS JOIN (VALUES
+                    (1,'partial',:timeout),(2,'repair_required',:residual)) o(n,state,detail)
+            """),
+                dict(
+                    timeout='{"cursor":{"filled_quantity":0},"limit_timeout":{"filled_quantity":4}}',
+                    residual='{"filled_quantity":3}',
+                ),
+            )
+            plan = db.scalar(text("SELECT CAST(plan_id AS text) FROM strategy_plans"))
+            scope = dict(sid="setup", account="kite:paper", mode="live")
+            steps = strategy_context._steps(db, scope, [plan])[plan]
+        assert [
+            (s["status"], s["filled_quantity"], s["pending_quantity"], s["needs_action"])
+            for s in steps
+        ] == [("partial", 4, 6, False), ("partial", 3, 0, True)]
+
+        older = (await http.get(READ + "&evaluation_id=e1003")).json()
+        assert older["decision"]["outcome"] == "hold"
+        assert older["execution"]["steps"] == []
+
+        for query in ("&job_id=missing", "&job_id=job&version_id=v2", "&evaluation_id=x"):
+            assert (await http.get(READ + query)).status_code == 404
+        live = READ.replace("paper", "live")
+        assert (await http.get(live + "&job_id=job")).status_code == 404
+        body = (await http.get(live)).json()
+        assert body["job"] is None and body["missing"][0]["code"] == "no_run"
+
+        body = (await http.post(BASE + "/compare", json={})).json()
+        assert not body["comparable"] and body["live"] is None
+        assert body["paper"]["sample"]["decisions"] == 2
+        assert [m["kind"] for m in body["mismatches"]] == ["missing_side"]
+
+        with factory.begin() as db:
+            db.execute(
+                text("""
+                UPDATE strategy_jobs SET lease_until=now()-interval '1 second' WHERE id='job';
+                INSERT INTO strategy_jobs
+                    (id,strategy_id,version_id,owner_id,account_scope,job_kind,execution_mode,
+                     occurrence_key,status,max_duration_s,progress_deadline_s,created_at)
+                VALUES ('next','setup','v2','owner','kite:paper','continuous','paper',
+                        'next','queued',3600,300,clock_timestamp())
+            """)
+            )
+        body = (await http.get(READ)).json()
+        assert body["scope"]["job_id"] == "next" and body["scope"]["version_id"] == "v2"
+        assert body["decision"] is None and body["decisions"] == []
+        assert body["execution"]["steps"] == [] and body["since_entry"] is None
+        exact = (await http.get(READ + "&job_id=job")).json()
+        assert exact["scope"]["selection"] == "exact"
+        assert exact["decision"]["evaluation_id"] == "e1004"
+
+        app.dependency_overrides[router.active] = lambda: "other"
+        assert (await http.get(READ)).status_code == 404
+        assert (await http.post(BASE + "/compare", json={})).status_code == 404
+        app.dependency_overrides[router.active] = lambda: "owner"
+        monkeypatch.setenv("HOSTED_STRATEGY_ACCOUNT_SCOPES", "kite:other")
+        assert (await http.get(READ)).status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_duties_need_a_current_preview_and_stay_with_the_version(client):
+    from backend.assistant import router
+
+    app, factory, http = client
+    draft = dict(mode="paper", version_id="v1", duties=["daily_exceptions"])
+    async with http:
+
+        async def preview(**changes):
+            response = await http.post(
+                BASE + "/duties/preview", json={**draft, **changes}
+            )
+            assert response.status_code == 200, response.text
+            return {"preview_id": response.json()["preview_id"]}
+
+        async def confirm(body):
+            return await http.post(BASE + "/duties/confirm", json=body)
+
+        first, second = await preview(), await preview(duties=["since_entry"])
+        assert (await http.get(READ)).json()["duties"]["selected"] == []
+        app.dependency_overrides[router.active] = lambda: "other"
+        assert (await confirm(first)).status_code == 404
+        app.dependency_overrides[router.active] = lambda: "owner"
+        assert (await confirm(first)).json()["selected"] == ["daily_exceptions"]
+        for stale in (first, second):
+            assert (await confirm(stale)).status_code == 409
+
+        body = (await http.get(READ + "&version_id=v1")).json()["duties"]
+        assert body["available"] and body["selected"] == ["daily_exceptions"]
+        body = (await http.get(READ + "&version_id=v2")).json()["duties"]
+        assert body["selected"] == [] and body["saved_for_other_version"]
+        assert (await confirm(await preview(duties=[]))).json()["selected"] == []
+        response = await http.post(
+            BASE + "/duties/preview", json={**draft, "version_id": "missing"}
+        )
+        assert response.status_code == 404
+        with factory() as db:
+            assert db.scalar(text("SELECT count(*) FROM hosted_execution_grants")) == 0

@@ -5,6 +5,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Section, Surface } from "@/components/shared/page";
 import { useNow } from "@/lib/owner/queries";
 import { apiFetch } from "@/lib/api/client";
+import { ResearchExport } from "@/features/strategies/components/research-export";
 
 type Scalar = string | number | boolean | null;
 
@@ -176,6 +177,8 @@ function Report({ report, now }: Readonly<{ report: StrategyReport; now: Date }>
           {rows.length > MAX_ROWS ? <p className="mt-1 text-xs text-muted-foreground">Showing the first {MAX_ROWS} of {rows.length} rows.</p> : null}
         </div>
       ) : null}
+
+      {report.decision_id ? <ResearchExport report={report} /> : null}
 
       <footer className="text-xs break-all text-muted-foreground">
         Run {short(report.run_id)} · job {short(report.job_id)} · version {short(report.version_id)}

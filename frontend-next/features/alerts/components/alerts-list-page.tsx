@@ -33,6 +33,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { useAssistant } from "@/features/assistant/components/assistant-provider";
 import { AssistantWatches } from "@/features/assistant/components/assistant-watches";
 import { ScopeSelect } from "@/features/alerts/components/scope-select";
 import {
@@ -363,6 +364,7 @@ export function AlertsListPage() {
 }
 
 function AlertsListPageInner() {
+  const research = useAssistant()?.status?.watches;
   const searchParams = useSearchParams();
   const router = useRouter();
   const pathname = usePathname();
@@ -442,6 +444,11 @@ function AlertsListPageInner() {
           <Button asChild size="sm" variant="outline">
             <Link href="/alerts/universes">Share lists</Link>
           </Button>
+          {research ? (
+            <Button asChild size="sm" variant="outline">
+              <Link href="/alerts/screeners">My screeners</Link>
+            </Button>
+          ) : null}
           <Button asChild size="sm" variant="outline">
             <Link href="/alerts/screeners/new">
               <PlusIcon className="size-4" aria-hidden />

@@ -21,6 +21,52 @@ class _Runtime:
 
 
 class ProtectionSchedulerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_refresh_uses_newest_completed_map_while_another_is_pending(self):
+        runtime = _Runtime()
+        scheduler = ProtectionScheduler(runtime, debounce_ms=0)
+        first, second, third = [asyncio.get_running_loop().create_future() for _ in range(3)]
+        refreshes = iter([first, second, third])
+        runtime.run_tokens = lambda: next(refreshes)
+        scheduler.refresh_tokens()
+        scheduler.refresh_tokens()
+        first.set_result({"run-a": {1}})
+        await asyncio.sleep(0)
+        scheduler.on_tick(1, {})
+        scheduler.refresh_tokens()
+        third.set_result({"run-b": {2}})
+        await asyncio.sleep(0)
+        second.set_result({"stale": {3}})
+        await scheduler.drain()
+        runtime.run_tokens = lambda: None
+        scheduler.refresh_tokens()
+        for token in (1, 2, 3):
+            scheduler.on_tick(token, {})
+        await scheduler.drain()
+        self.assertEqual(runtime.calls, [{"run-a"}, {"run-b"}])
+
+    async def test_cancelled_drain_leaves_pending_evaluation_running(self):
+        runtime = _Runtime()
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def evaluate(keys):
+            started.set()
+            await release.wait()
+            runtime.calls.append(keys)
+            return runtime.result
+
+        runtime.evaluate_runs = evaluate
+        scheduler = ProtectionScheduler(runtime)
+        scheduler.schedule("run-a")
+        await started.wait()
+        waiter = asyncio.create_task(scheduler.drain())
+        await asyncio.sleep(0)
+        waiter.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await waiter
+        release.set()
+        await scheduler.drain()
+        self.assertEqual(runtime.calls, [{"run-a"}])
+
     async def test_leading_tick_is_immediate_then_burst_gets_one_trailing_pass(self):
         runtime = _Runtime()
         scheduler = ProtectionScheduler(runtime, debounce_ms=100)

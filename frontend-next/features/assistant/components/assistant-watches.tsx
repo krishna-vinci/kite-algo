@@ -72,7 +72,7 @@ export function AssistantWatches() {
       </summary>
       <div className="flex flex-col gap-3 border-t px-4 py-3 text-sm">
         <p className="text-xs text-muted-foreground">
-          Checked every minute during the NSE session (breadth) or every 5 minutes (news, events). In-app only.
+          Checked every minute during the NSE session (breadth) or every 5 minutes (news, events). Shown in app. Push follows your Updates settings.
         </p>
         {failed ? <p role="alert" className="text-warn">{failed}</p> : null}
         {data && watches.length === 0 ? <p className="text-muted-foreground">No follows yet. Use Follow on an assistant answer.</p> : null}

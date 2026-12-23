@@ -213,11 +213,11 @@ def _account(factory, owner):
     return None
 
 
-def _positions(factory, owner, account, now):
+def _positions(factory, owner, account, now, symbol=None):
     with factory() as db:
         return db.execute(
             text("""
-            SELECT s.name, p.tradingsymbol, p.net_quantity, p.product, p.updated_at,
+            SELECT s.id AS strategy_id, s.name, p.tradingsymbol, p.net_quantity, p.product, p.updated_at,
                 CASE WHEN p.identity_kind='canonical' AND p.unresolved_reason IS NULL THEN
                     CASE WHEN p.exchange='NFO' THEN i.underlying
                          WHEN p.exchange IN ('NSE','BSE') THEN p.tradingsymbol END
@@ -237,9 +237,13 @@ def _positions(factory, owner, account, now):
              AND i.tradingsymbol=p.tradingsymbol AND i.lifecycle_status='active'
             WHERE s.owner_id=:owner AND p.account_id=:account
               AND p.execution_environment='live' AND p.net_quantity<>0 AND p.updated_at<=:now
+              AND (CAST(:symbol AS text) IS NULL OR (
+                p.identity_kind='canonical' AND p.unresolved_reason IS NULL AND
+                CASE WHEN p.exchange='NFO' THEN i.underlying
+                     WHEN p.exchange IN ('NSE','BSE') THEN p.tradingsymbol END = :symbol))
             ORDER BY s.name, p.tradingsymbol LIMIT 51
         """),
-            dict(owner=owner, account=account, now=now),
+            dict(owner=owner, account=account, now=now, symbol=symbol),
         ).all()
 
 

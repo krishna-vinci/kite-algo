@@ -32,7 +32,7 @@ install_dependency_stubs()
 
 from alembic import command  # noqa: E402
 from alembic.config import Config  # noqa: E402
-from sqlalchemy import create_engine, text  # noqa: E402
+from sqlalchemy import create_engine, event, text  # noqa: E402
 from sqlalchemy.orm import sessionmaker  # noqa: E402
 
 from backend.strategies.proposals import (  # noqa: E402
@@ -752,7 +752,7 @@ class TestTargetWeightsPlan(_PgTestCase):
 
     def _seed(self, sf):
         seed_generation(sf, G1, T1)
-        for index, member in enumerate(("RELIANCE", "INFY", "TCS")):
+        for index, member in enumerate(self.INSTRUMENTS):
             instrument_id = self.INSTRUMENTS[member]
             seed_record(sf, instrument_id, symbol=member, generation=G1)
             seed_mapping(sf, instrument_id, token=100 + index, symbol=member, valid_from=G1)
@@ -768,11 +768,12 @@ class TestTargetWeightsPlan(_PgTestCase):
             "INSERT INTO public.universe_revisions "
             "(id, universe_id, revision, expression, members, member_count, "
             " source_generation, coverage) "
-            "VALUES (:id, :uid, 1, '{}'::jsonb, :members, 3, :gen, '{}'::jsonb)",
+            "VALUES (:id, :uid, 1, '{}'::jsonb, :members, :size, :gen, '{}'::jsonb)",
             {
                 "id": self.REV,
                 "uid": universe_id,
-                "members": ["RELIANCE", "INFY", "TCS"],
+                "members": list(self.INSTRUMENTS),
+                "size": len(self.INSTRUMENTS),
                 "gen": G1,
             },
         )
@@ -820,7 +821,20 @@ class TestTargetWeightsPlan(_PgTestCase):
         seed_generation(sf, G2, T2)
         seed_record(sf, INST_NEW, symbol="WIPRO", generation=G2)
         seed_mapping(sf, INST_NEW, token=900, symbol="WIPRO", valid_from=G2)
-        state = plan_invalidation_state(plan, session_factory=sf)
+        # The owner can open a 500-member plan while protection is running.
+        # A new catalog must cost one lookup per exchange, not two per member.
+        statements = []
+        engine = sf.kw["bind"]
+
+        def capture(conn, cursor, statement, parameters, context, executemany):
+            statements.append(statement)
+
+        event.listen(engine, "before_cursor_execute", capture)
+        try:
+            state = plan_invalidation_state(plan, session_factory=sf)
+        finally:
+            event.remove(engine, "before_cursor_execute", capture)
+        assert len(statements) <= 3  # Latest generation, pin and joined mappings.
         assert state["state"] == "valid", state
         assert state["reason"] == "CATALOG_GENERATION_UNRELATED"
 

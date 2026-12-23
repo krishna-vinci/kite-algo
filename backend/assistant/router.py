@@ -11,12 +11,15 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from backend.app.auth import require_app_user
 from backend.assistant import (
+    delivery,
+    delivery_routes,
     memory_routes,
     pi,
     preferences,
     research,
     service,
     store,
+    strategy_routes,
     threads,
     watches,
     workflow_routes,
@@ -85,6 +88,7 @@ async def status(user=Depends(owner)):
     caps = await pi.request("status") if enabled else {}
     return dict(
         enabled=enabled,
+        delivery=delivery.enabled(),
         chat=caps.get("chat") is True,
         jev=caps.get("jev") is True,
         watches=watches.enabled(),
@@ -181,7 +185,9 @@ async def forget(scope: str, user=Depends(memory_owner), db=Depends(factory)):
     return await asyncio.to_thread(preferences_list, user, db)
 
 
+router.include_router(delivery_routes.build_router(active, factory))
 router.include_router(workflow_routes.build_router(watch_owner, factory))
 router.include_router(threads.build_router(active, factory))
 router.include_router(research.build_router(active, factory))
+router.include_router(strategy_routes.build_router(active, factory))
 router.include_router(memory_routes.build_router(memory_owner, factory))

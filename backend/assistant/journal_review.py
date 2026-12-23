@@ -1,6 +1,7 @@
 """Local, read-only Journal v3 questions. Never send a question or ledger row to Pi."""
 
 import asyncio
+from collections import Counter
 from datetime import date as Day, datetime, time, timedelta
 import re
 from typing import Literal
@@ -12,6 +13,10 @@ from sqlalchemy import text
 from backend.journaling.strategy_analytics import performance_metrics
 from backend.journaling.strategy_journal import load_trades
 from backend.market.market_hours import IST
+
+# Below this many settled trades, an outcome split is not presented as a pattern.
+SMALL_SAMPLE = 10
+PRIOR_DAYS = 90
 
 
 class JournalQuery(BaseModel):
@@ -95,6 +100,84 @@ def metrics(trades):
         },
         "excluded": len(trades) - m["trades"],
     }
+
+
+def settled(trades):
+    return [t for t in trades if t["status"] == "closed" and t["pnl"]["net"] is not None]
+
+
+def exclusions(trades):
+    return dict(
+        Counter(
+            "unpriced" if t["status"] == "closed" else t["status"]
+            for t in trades
+            if t["status"] != "closed" or t["pnl"]["net"] is None
+        )
+    )
+
+
+def evidence(cohort, mode, *, selected=None, priors=(), other=None):
+    """Sample, exclusions and the outcomes that argue the other way. No inference."""
+    closed = settled(cohort)
+    wins = sum(t["pnl"]["net"] > 0 for t in closed)
+    losses = sum(t["pnl"]["net"] < 0 for t in closed)
+    if selected:
+        net = closed[0]["pnl"]["net"] if closed else 0
+        direction, pool = (net > 0) - (net < 0), priors
+        basis = "Earlier trades of this strategy that ended the other way"
+        other = (
+            f"Same strategy, closed in the {PRIOR_DAYS} days before this entry",
+            priors,
+        )
+    else:
+        direction, pool = (wins > losses) - (wins < losses), closed
+        basis = "Trades that ended against the majority outcome"
+    counter = None
+    if direction:
+        opposite = [t for t in settled(pool) if t["pnl"]["net"] * direction < 0]
+        opposite.sort(key=lambda t: abs(t["pnl"]["net"]), reverse=True)
+        counter = []
+        for t in opposite[:3]:
+            ref = trade_ref(t, mode)
+            ref.pop("chart_url")
+            counter.append(dict(ref, net=t["pnl"]["net"]))
+    else:
+        basis = "No majority or settled outcome to test against"
+    comparison = None
+    if other:
+        label, trades = other
+        m = metrics(trades)
+        comparison = dict(
+            label=label,
+            settled=m["trades"],
+            wins=m["wins"],
+            net=m["net"] if m["trades"] else None,
+            excluded=m["excluded"],
+        )
+    return dict(
+        settled=len(closed),
+        wins=wins,
+        losses=losses,
+        flat=len(closed) - wins - losses,
+        excluded=exclusions(cohort),
+        small_sample=len(closed) < SMALL_SAMPLE,
+        counter_basis=basis,
+        counterexamples=counter,
+        comparison=comparison,
+    )
+
+
+def prior_trades(trades, selected):
+    # Only outcomes already closed when the selected trade was opened.
+    old = selected["opened_at"] - timedelta(days=PRIOR_DAYS)
+    return [
+        t
+        for t in trades
+        if t["id"] != selected["id"]
+        and t["strategy_id"] == selected["strategy_id"]
+        and t["closed_at"]
+        and old <= t["closed_at"] <= selected["opened_at"]
+    ]
 
 
 def diverged(report):
@@ -333,11 +416,49 @@ def trade_ref(t, mode):
     )
 
 
+def note_times(db, notes):
+    # Ids come from the owner-scoped trade. Episode notes have no time of their own.
+    ids = [n["note_id"] for n in notes if n.get("note_id")]
+    if not ids:
+        return {}
+    rows = db.execute(
+        text("""
+        SELECT id,note_type,created_at,updated_at FROM public.journal_notes
+        WHERE id = ANY(CAST(:ids AS uuid[]))
+    """),
+        dict(ids=ids),
+    )
+    return {str(r.id): r for r in rows}
+
+
+def note_label(info, opened_at):
+    if not info:
+        return "Journal note · time not recorded", False
+    # An edit after entry may carry hindsight, even if the note was created before.
+    if max(info.created_at, info.updated_at) > opened_at:
+        return "Journal note · added or edited after entry", False
+    kind = "Thesis" if info.note_type == "thesis" else "Journal note"
+    return f"{kind} · recorded before entry", True
+
+
 def timeline(db, t, rows, decision_events):
     def add(label, value):
         rows.append(dict(label=label, value=value))
 
     params = t["entry"]["parameters"]
+    times = note_times(db, t["notes"])
+    notes = [
+        (*note_label(times.get(n.get("note_id")), t["opened_at"]), n["text"][:500])
+        for n in t["notes"]
+        if n["text"]
+    ]
+    thesis = None
+    if isinstance(params, dict):
+        thesis = params.get("thesis") or params.get("rationale")
+    if isinstance(thesis, str) and thesis.strip():
+        add("Thesis · recorded with the decision", thesis.strip()[:500])
+    elif not any(before for _, before, _ in notes):
+        add("Thesis", "None timestamped before entry")
     if isinstance(params, dict):
         fields = [
             f"{k}={params[k]}"
@@ -377,7 +498,7 @@ def timeline(db, t, rows, decision_events):
         )
     events = list(decision_events)
     if t["entry"]["reason"]:
-        add("Entry evidence", str(t["entry"]["reason"])[:300])
+        add("Entry decision record", str(t["entry"]["reason"])[:300])
     for leg in t["legs"]:
         for f in leg["fills"]:
             repair = " · reassigned" if f["reassignment_id"] else ""
@@ -412,9 +533,8 @@ def timeline(db, t, rows, decision_events):
         add(stamp(at), value)
     if len(events) > 60:
         add("Timeline", "First 60 events shown. Open Journal for all fills.")
-    for note in t["notes"]:
-        if note["text"]:
-            add("Journal note", note["text"][:500])
+    for label, _, value in notes:
+        add(label, value)
 
 
 def describe(m):
@@ -426,7 +546,8 @@ def describe(m):
 def build(db, owner, q, now):
     start, end, strict = window(q, now)
     rows, warnings, refs = [], [], []
-    current = previous = selected = None
+    current = previous = selected = proof = None
+    priors = []
     question = q.question.lower()
     card = dict(
         title=f"{q.mode.title()} journal · {start:%d %b} – {end.astimezone(IST):%d %b}",
@@ -443,7 +564,8 @@ def build(db, owner, q, now):
             environment=q.mode,
             owner=owner,
             cutoff=end,
-            day_start=start - timedelta(days=7 if week else 0),
+            day_start=start
+            - timedelta(days=PRIOR_DAYS if q.trade_id else 7 if week else 0),
             historical=end < now,
         )
         if q.strategy:
@@ -454,9 +576,23 @@ def build(db, owner, q, now):
                 in (t["strategy_id"], t["strategy_name"], t.get("idea_id"))
             ]
         if q.trade_id:
-            selected = next((t for t in trades if t["id"] == str(q.trade_id)), None)
+            selected = next(
+                (
+                    t
+                    for t in trades
+                    if t["id"] == str(q.trade_id)
+                    and (not t["closed_at"] or t["closed_at"] >= start)
+                ),
+                None,
+            )
             if not selected:
                 raise ValueError("Trade unavailable in the selected journal")
+            priors = prior_trades(trades, selected)
+            # The longer lookback is for prior outcomes only, not for this timeline.
+            if not strict:
+                selected["incidents"] = [
+                    i for i in selected["incidents"] if i["first_at"] >= start
+                ]
             trades = [selected]
     if strict:
         warnings.append(
@@ -475,6 +611,7 @@ def build(db, owner, q, now):
             )
         )
     else:
+        pool = trades
         if not selected and "straddle" in question:
             trades = [
                 t for t in trades if (t["template_key"] or "").endswith("straddle")
@@ -514,6 +651,32 @@ def build(db, owner, q, now):
                     "Only saved proposals and recorded steps for this day. Exceptions can overlap. "
                     "Missing evidence may mean pending approval. Charges cover settled trades separately."
                 )
+        other = None
+        if not selected and (divergence or "straddle" in question):
+            matched = {t["id"] for t in cohort}
+            other = (
+                "Other trades in this period (condition not met or unknown)",
+                [
+                    t
+                    for t in pool
+                    if t["id"] not in matched
+                    and (not t["closed_at"] or t["closed_at"] >= start)
+                ],
+            )
+        proof = evidence(cohort, q.mode, selected=selected, priors=priors, other=other)
+        if proof["excluded"]:
+            rows.append(
+                dict(
+                    label="Excluded from returns",
+                    value=" · ".join(
+                        f"{n} {k}" for k, n in sorted(proof["excluded"].items())
+                    ),
+                )
+            )
+        if proof["settled"] and proof["small_sample"]:
+            warnings.append(
+                f"Small sample: {proof['settled']} settled. Not enough to show a pattern."
+            )
         if week:
             previous = metrics(
                 [t for t in trades if t["closed_at"] and t["closed_at"] < start]
@@ -582,6 +745,7 @@ def build(db, owner, q, now):
         trades=refs,
         metrics=current,
         previous=previous,
+        evidence=proof,
         watch_request="Tell me if NIFTY stays green while fewer than 25 stocks advance for two consecutive five-minute checks."
         if divergence
         else f"{q.mode.title()} journal review after close",

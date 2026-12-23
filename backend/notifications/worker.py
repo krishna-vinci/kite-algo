@@ -189,6 +189,21 @@ def make_resolver(
         else:
             # Workflow-level event (no alert subscription exists): the context
             # lives entirely in the evidence, discriminated by message_kind.
+            expires_at = None
+            if event.run_id == "assistant-delivery":
+                # Opt-in assistant pushes are sent only while the owner's stored
+                # confirmation still covers this message, channel and time.
+                from backend.assistant.delivery import push_deadline
+
+                expires_at = push_deadline(
+                    notification_repo.session_factory,
+                    event.owner_id,
+                    channel,
+                    event.occurrence_key,
+                    _as_utc(event.fired_at),
+                )
+                if expires_at is None:
+                    return None
             evidence = dict(event.evidence or {})
             kind = evidence.get("message_kind")
             ist_str, utc_str = format_event_time(event.fired_at)
@@ -238,7 +253,7 @@ def make_resolver(
             ),
             "subject": subject,
             "body": body,
-            "expires_at": expires_at if event.subscription_id is not None else None,
+            "expires_at": expires_at,
         }
 
     return resolve

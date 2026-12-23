@@ -70,7 +70,8 @@ export function MemoryTab() {
     }
   }
 
-  const suggested = mem?.items.filter((i) => i.status === "suggested") ?? [];
+  const suggested = mem?.items.filter((i) => i.status === "suggested" && !i.revoked) ?? [];
+  const withdrawn = mem?.items.filter((i) => i.status === "suggested" && i.revoked) ?? [];
   const saved = mem?.items.filter((i) => i.status === "saved") ?? [];
 
   const row = (i: MemoryItem) => (
@@ -95,17 +96,22 @@ export function MemoryTab() {
           <p className="whitespace-pre-wrap">{i.text}</p>
           <p className="text-xs text-dim">
             {i.kind === "lesson" ? "Lesson" : "Principle"} · {i.scope || "general"} · {istTime(i.created_at)} · {i.synced ? "Synced" : "Local only"}
+            {i.source_id ? ` · from trade or source ${i.source_id.slice(0, 8)}` : ""}
           </p>
           {i.citations.length ? <p className="text-xs text-muted-foreground">Based on: {i.citations.join(", ")}</p> : null}
           <div className="flex flex-wrap gap-1.5">
-            {i.status === "suggested" ? (
+            {i.revoked ? (
+              <button type="button" disabled={!!busy} onClick={() => void act(i.id, () => memoryAction(i.id, "approve"))} className={btn}>Still valid, approve again</button>
+            ) : null}
+            {i.status === "suggested" && !i.revoked ? (
               <>
                 <button type="button" disabled={!!busy} onClick={() => void act(i.id, () => memoryAction(i.id, "approve"))} className={btn}>Approve and save</button>
                 <button type="button" disabled={!!busy} onClick={() => void act(i.id, () => memoryAction(i.id, "reject"))} className={btn}>Reject</button>
               </>
             ) : null}
             {i.status === "saved" ? <button type="button" disabled={!!busy} onClick={() => setEditing({ id: i.id, text: i.text })} className={btn}>Edit</button> : null}
-            {i.status === "saved" ? (
+            {i.status === "saved" ? <button type="button" disabled={!!busy} onClick={() => void act(i.id, () => memoryAction(i.id, "revoke"))} className={btn}>Withdraw approval</button> : null}
+            {i.status === "saved" || i.revoked ? (
               <button
                 type="button"
                 disabled={!!busy}
@@ -128,7 +134,8 @@ export function MemoryTab() {
         {mem?.remote_enabled
           ? "Remote memory is on. Only topic labels and opaque IDs sync; the text of a lesson stays in Kite."
           : "Remote memory is off. Everything stays in Kite."}{" "}
-        Nothing is saved unless you approve it, and memory never changes a workflow.
+        Nothing is saved unless you approve it, and memory never changes a workflow. Only saved entries are recalled. Withdraw one to
+        stop recall until you check it again; forget one to delete its text. Either also removes principles based on it.
       </p>
       {mem?.warning ? <p role="status" className="text-[13px] text-warn">{mem.warning}</p> : null}
       {mem && mem.pending_cleanup > 0 ? (
@@ -155,6 +162,7 @@ export function MemoryTab() {
           <Group title="Saved">
             {saved.length ? <ul className="flex flex-col gap-2">{saved.map(row)}</ul> : <p className="text-[13px] text-muted-foreground">Nothing saved yet. Save a lesson from Ask Journal or add a principle below.</p>}
           </Group>
+          {withdrawn.length ? <Group title="Withdrawn, not recalled"><ul className="flex flex-col gap-2">{withdrawn.map(row)}</ul></Group> : null}
         </>
       ) : null}
 

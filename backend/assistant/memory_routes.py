@@ -42,7 +42,7 @@ def build_router(memory_owner, factory):
     @router.post("/{ident}/{action}")
     async def change(
         ident: str,
-        action: Literal["approve", "reject", "edit", "forget"],
+        action: Literal["approve", "reject", "edit", "revoke", "forget"],
         body: dict,
         user=Depends(memory_owner),
         db=Depends(factory),

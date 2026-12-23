@@ -778,14 +778,21 @@ def plan_invalidation_state(
     except ValidationRefusal:
         return {**base, "state": "valid", "reason": "CATALOG_GENERATION_CURRENT"}
 
+    # One query per exchange, including omitted portfolio members. The mapping
+    # query joins each coordinate to its current instrument record, so the
+    # identity and lifecycle checks see the same snapshot.
+    legs = [
+        (str(leg["instrument_id"]), (
+            str(leg.get("broker_exchange") or "").upper(),
+            str(leg.get("broker_symbol") or "").upper(),
+        ))
+        for leg in plan.get("resolved_plan", {}).get("legs", [])
+        if leg.get("instrument_id")
+    ]
+    mappings = latest.resolve_symbols([key for _, key in legs])
     relevant: list = []
-    for leg in plan.get("resolved_plan", {}).get("legs", []):
-        instrument_id = str(leg.get("instrument_id") or "")
-        if not instrument_id:
-            continue
-        now = latest.resolve_symbol(
-            str(leg.get("broker_exchange") or ""), str(leg.get("broker_symbol") or "")
-        )
+    for instrument_id, key in legs:
+        now = mappings.get(key)
         if now is None:
             relevant.append({"instrument_id": instrument_id, "reason": "COORDINATE_UNMAPPED"})
             continue
@@ -798,8 +805,8 @@ def plan_invalidation_state(
                 }
             )
             continue
-        lifecycle = latest.lifecycle(instrument_id)
-        if lifecycle is None:
+        lifecycle = now["lifecycle_status"]
+        if not lifecycle:
             relevant.append({"instrument_id": instrument_id, "reason": "INSTRUMENT_RECORD_MISSING"})
         elif lifecycle != "active":
             relevant.append(

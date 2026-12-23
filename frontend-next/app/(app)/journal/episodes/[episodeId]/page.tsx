@@ -15,8 +15,9 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
-import { Separator } from "@/components/ui/separator";
 import { Textarea } from "@/components/ui/textarea";
+import { NetResult } from "@/features/journal/components/net-result";
+import { fromEpisode } from "@/features/journal/lib/net-result";
 import {
   Table,
   TableBody,
@@ -58,15 +59,6 @@ function fmtDt(value: string | null | undefined): string {
     minute: "2-digit",
     second: "2-digit",
   });
-}
-
-function pnlTone(value: string | number | null): "positive" | "danger" | "neutral" {
-  if (value === null || value === undefined) return "neutral";
-  const n = typeof value === "string" ? parseFloat(value) : value;
-  if (isNaN(n)) return "neutral";
-  if (n > 0) return "positive";
-  if (n < 0) return "danger";
-  return "neutral";
 }
 
 function episodeStatusTone(status: string): "positive" | "warning" | "danger" | "neutral" {
@@ -158,7 +150,7 @@ function LegsTable({ legs }: { legs: JournalV2EpisodeLegView[] }) {
 // Fills table
 // ---------------------------------------------------------------------------
 
-function FillsTable({ fills }: { fills: JournalV2ExecutionFillView[] }) {
+function FillsTable({ fills, practice }: { fills: JournalV2ExecutionFillView[]; practice: boolean }) {
   if (!fills.length) {
     return (
       <p className="text-sm text-muted-foreground">No fill records for this trade.</p>
@@ -211,10 +203,11 @@ function FillsTable({ fills }: { fills: JournalV2ExecutionFillView[] }) {
                 {fmt(fill.taxes_amount)}
               </TableCell>
               <TableCell className="text-right tabular-nums text-sm text-muted-foreground">
-                {fmt(fill.stt)}
+                {practice ? "—" : fmt(fill.stt)}
               </TableCell>
               <TableCell className="text-right tabular-nums text-sm text-muted-foreground">
-                {fmt(fill.brokerage)}
+                {/* A practice estimate is one amount, not brokerage. */}
+                {practice ? "—" : fmt(fill.brokerage)}
               </TableCell>
               <TableCell>
                 {fill.charges_status ? (
@@ -496,52 +489,12 @@ function EpisodeDetailContent({ params }: EpisodeDetailPageProps) {
               </div>
             </div>
 
-            {/* KPI grid */}
             {/* Until a trade is closed its "result" is only the money spent. */}
             {outcome && episode.status !== "open" ? (
-              <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
-                <KpiCard
-                  label="Net P&L"
-                  value={`₹${fmt(outcome.net_pnl)}`}
-                />
-                <KpiCard
-                  label="P&L before charges"
-                  value={`₹${fmt(outcome.gross_pnl)}`}
-                />
-                <KpiCard
-                  label="Charges"
-                  value={`₹${fmt(outcome.total_charges)}`}
-                />
-                <KpiCard
-                  label="Realized P&L"
-                  value={`₹${fmt(outcome.realized_pnl)}`}
-                />
-              </div>
-            ) : null}
-
-            {/* Cost breakdown */}
-            {outcome?.cost_breakdown ? (
-              <div className="rounded-lg border border-border/60 bg-background/30 px-4 py-3">
-                <p className="mb-2 text-xs text-dim">
-                  Cost breakdown
-                </p>
-                <div className="flex flex-wrap gap-4 text-xs text-muted-foreground">
-                  {[
-                    ["Brokerage", outcome.cost_breakdown.brokerage],
-                    ["Exchange charges", outcome.cost_breakdown.exchange_txn_charge],
-                    ["STT", outcome.cost_breakdown.stt],
-                    ["Stamp duty", outcome.cost_breakdown.stamp_duty],
-                    ["SEBI", outcome.cost_breakdown.sebi_charge],
-                    ["GST", outcome.cost_breakdown.gst],
-                    ["Total taxes", outcome.cost_breakdown.total_taxes],
-                  ].map(([label, val]) => (
-                    <span key={label as string} className="flex gap-1.5">
-                      <span className="text-dim">{label as string}</span>
-                      <span className="tabular-nums">₹{fmt(val as string | number)}</span>
-                    </span>
-                  ))}
-                </div>
-              </div>
+              <>
+                <NetResult facts={fromEpisode(displayDetail?.environment.mode ?? "", outcome, fills)} />
+                <KpiCard label="Realized P&L" value={`₹${fmt(outcome.realized_pnl)}`} />
+              </>
             ) : null}
           </div>
         ) : null}
@@ -566,7 +519,7 @@ function EpisodeDetailContent({ params }: EpisodeDetailPageProps) {
             {isLoading ? (
               <Skeleton className="h-32 w-full rounded-lg" />
             ) : (
-              <FillsTable fills={fills} />
+              <FillsTable fills={fills} practice={displayDetail?.environment.mode === "paper"} />
             )}
           </Panel>
         </div>

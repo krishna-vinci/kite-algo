@@ -309,3 +309,105 @@ def test_question_to_saved_morning_brief_and_friday_screen(database, monkeypatch
     assert len(bank["sample"]["report"]["members"]) == 3
     app.dependency_overrides[require_app_user] = lambda: AppUser("bob")
     assert client.get(url + "/runs/" + notice["id"]).status_code == 404
+
+
+def test_hourly_question_refine_save_promote_and_revise(database, monkeypatch):
+    """Real turn storage, validation, confirmation and scheduled result against minute data."""
+    from uuid import uuid4
+    from backend.assistant import intraday, pi
+
+    app = FastAPI()
+    app.include_router(router.router)
+    app.dependency_overrides[router.factory] = lambda: database
+    app.dependency_overrides[require_app_user] = lambda: AppUser("alice")
+    monkeypatch.setattr(router, "get_market_deps", lambda: object())
+    monkeypatch.setattr(
+        pi, "request", AsyncMock(side_effect=AssertionError("must stay local"))
+    )
+    prices = {s: {m: 90.0 for m in range(1, 201)} for s in ["A", "B", "C", "NIFTY 50"]}
+    prices["A"][120], prices["A"][180] = 99, 100
+    prices["B"][180], prices["C"][180] = 105, 89
+    data = dict(
+        opens=START - timedelta(minutes=1),
+        closes=START + timedelta(hours=6),
+        members=[dict(symbol=s, sector="IT", weight_pct=None) for s in "ABC"],
+        previous={"A": 105, "B": 100, "C": 100},
+        prices=prices,
+    )
+    monkeypatch.setattr(intraday, "_load", lambda *_: data)
+    now = START + timedelta(minutes=179)
+    monkeypatch.setattr(store, "now", lambda: now)
+    thread = str(uuid4())
+    api = "/api/assistant"
+    client = TestClient(app, headers={"X-Kite-Assistant": "1"})
+
+    def ask(question, tid=thread):
+        reply = client.post(
+            api + "/turn",
+            json=dict(
+                text=question, thread_id=tid, message_id=str(uuid4()), scope="NIFTY"
+            ),
+        )
+        assert reply.status_code == 200, reply.text
+        return reply.json()
+
+    unsupported = ask("Nifty 50 stocks with EMA 8 and SMA 16", str(uuid4()))
+    assert unsupported["analysis_gap"] and "recipe" not in unsupported
+    first = ask("In last one hour how much stocks gained in nifty 50?")
+    assert first["recipe"]["windows"] == [60]
+    assert [r["symbol"] for r in first["cohort"]] == ["B", "A"]
+    assert first["cohort"][1]["return_pct"] == pytest.approx(100 / 99)
+    assert first["cohort"][1]["day_pct"] == pytest.approx(-500 / 105)
+    prices["A"][180] = 110
+    follow = "Which of those are still down today?"
+    assert "cohort" not in ask(follow, str(uuid4()))
+    second = ask(follow)
+    assert [r["symbol"] for r in second["cohort"]] == ["A"]
+    assert second["card"]["as_of"] == first["card"]["as_of"]
+    changed = ask("Make that 30 minutes")
+    assert (
+        changed["recipe"]["windows"] == [30]
+        and changed["recipe"]["direction"] == "gainers"
+    )
+    draft = dict(changed["recipe"], schedule="interval", retention=7)
+    url = api + "/workflows"
+    preview = client.post(url + "/preview", json=dict(recipe=draft)).json()
+    assert "sample" in preview and not client.get(url).json()["workflows"]
+    confirm = dict(preview_id=preview["preview_id"])
+    saved = client.post(url + "/confirm", json=confirm).json()
+    assert client.post(url + "/confirm", json=confirm).status_code == 409
+    now += timedelta(minutes=5)
+    assert asyncio.run(workflows.run_once(database))
+    listing = client.get(url).json()
+    assert not listing["notices"]
+    rule = listing["workflows"][0]
+    assert len(rule["history"]) == 1
+    run = rule["history"][0]["id"]
+    path = url + "/" + saved["id"]
+    assert client.post(path + "/promote", json={"version": 1}).status_code == 200
+    promoted = client.get(url).json()["workflows"][0]
+    assert (
+        promoted["recipe"]["placement"] == "mine"
+        and promoted["next_run"] == rule["next_run"]
+    )
+    edit = client.post(
+        url + "/preview",
+        json=dict(
+            recipe=dict(promoted["recipe"], windows=[15], retention=0),
+            workflow_id=saved["id"],
+            version=2,
+        ),
+    ).json()
+    updated = client.post(
+        url + "/confirm", json=dict(preview_id=edit["preview_id"])
+    ).json()
+    assert updated["version"] == 3
+    now += timedelta(minutes=5)
+    assert asyncio.run(workflows.run_once(database))
+    assert len(client.get(url).json()["workflows"][0]["history"]) == 1
+    assert client.get(url + "/runs/" + run).json()["recipe"]["windows"] == [30]
+    app.dependency_overrides[require_app_user] = lambda: AppUser("bob")
+    assert client.get(url + "/runs/" + run).status_code == 404
+    workflows.expire_snapshots(database, now + timedelta(days=8))
+    app.dependency_overrides[require_app_user] = lambda: AppUser("alice")
+    assert client.get(url + "/runs/" + run).status_code == 404

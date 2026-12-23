@@ -1024,11 +1024,15 @@ async def _app_lifespan(app: FastAPI, writer_changed: asyncio.Event, token_recov
     start_reduction_recovery(app)
 
     assistant_tasks = []
+    if os.getenv("KITE_ASSISTANT_ENABLED") == "1" and os.getenv("KITE_ASSISTANT_DELIVERY") == "1":
+        from backend.assistant import delivery
+
+        assistant_tasks.append(asyncio.create_task(delivery.run(SessionLocal), name="assistant-delivery"))
     if os.getenv("KITE_ASSISTANT_ENABLED") == "1" and os.getenv("KITE_ASSISTANT_WATCHES") == "1":
         from backend.assistant import briefs, watches, workflows
         from backend.market.deps import get_market_deps
 
-        assistant_tasks = [
+        assistant_tasks += [
             asyncio.create_task(watches.run(SessionLocal, get_market_deps()), name="assistant-watches"),
             asyncio.create_task(workflows.run(SessionLocal), name="assistant-workflows"),
             asyncio.create_task(briefs.collect(SessionLocal, app), name="assistant-observations"),

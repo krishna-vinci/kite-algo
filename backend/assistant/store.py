@@ -189,6 +189,11 @@ def claim(factory):
 
 def record(factory, job, status, notices):
     stamp = now()
+    from backend.assistant import attention, delivery
+
+    extra = ()
+    if notices and job["rule"]["skill"] == "news" and delivery.enabled():
+        extra = attention.links(factory, job["owner"], job["rule"]["scope"], stamp)
     delay = 60 if job["rule"]["skill"] == "breadth" else 300
     with factory.begin() as db:
         updated = db.execute(
@@ -208,7 +213,7 @@ def record(factory, job, status, notices):
         if not updated.rowcount:
             return
         for key, payload in notices:
-            db.execute(
+            added = db.execute(
                 text("""
                 INSERT INTO assistant_notices (owner,watch_id,id,created_at,payload)
                 VALUES (:owner,:watch,:key,:stamp,CAST(:data AS jsonb)) ON CONFLICT DO NOTHING
@@ -223,6 +228,8 @@ def record(factory, job, status, notices):
                     ),
                 ),
             )
+            if added.rowcount == 1:
+                delivery.record_watch(db, job, key, payload, stamp, extra)
         db.execute(
             text("""
             DELETE FROM assistant_notices WHERE owner=:owner AND watch_id=:watch AND created_at<:cutoff

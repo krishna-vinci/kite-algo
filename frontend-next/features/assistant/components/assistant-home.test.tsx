@@ -5,8 +5,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { AssistantHome } from "@/features/assistant/components/assistant-home";
 import { AssistantProvider } from "@/features/assistant/components/assistant-provider";
 
-const nav = vi.hoisted(() => ({ params: new URLSearchParams() }));
-vi.mock("next/navigation", () => ({ useSearchParams: () => nav.params, usePathname: () => "/assistant" }));
+const nav = vi.hoisted(() => ({ params: new URLSearchParams(), push: vi.fn() }));
+vi.mock("next/navigation", () => ({ useSearchParams: () => nav.params, usePathname: () => "/assistant", useRouter: () => ({ push: nav.push }) }));
 
 const NOW = "2026-12-21T04:42:00Z";
 const ON = { enabled: true, chat: true, jev: false, watches: true, memory: true };
@@ -43,6 +43,7 @@ function renderHome(search: string) {
 
 afterEach(() => {
   cleanup();
+  nav.push.mockClear();
   vi.unstubAllGlobals();
 });
 
@@ -99,6 +100,58 @@ describe("Today", () => {
     await user.click(screen.getByRole("button", { name: "Refresh" }));
     expect((await screen.findByRole("alert")).textContent).toMatch(/Could not refresh: Source unavailable/);
     expect(screen.getByText("NIFTY is broadly higher.")).toBeTruthy();
+    expect(screen.getByText("Stale")).toBeTruthy();
+  });
+
+  // A current as_of, so these cases do not turn stale with the calendar.
+  const fresh = new Date().toISOString();
+  const quiet = { ...today, as_of: fresh, changes: [], warnings: [], notices: [], next_runs: [] };
+  const serve = (value: object) => (url: string) => (url.endsWith("/today") ? reply(value) : undefined);
+
+  it.each([
+    ["Quiet", ON, quiet, /Nothing new since your last visit/],
+    ["Unknown", ON, { ...quiet, warnings: ["No saved close yet."] }, /not an all-clear/],
+    ["Unknown", ON, { summary: "Partial", as_of: fresh, previous_visit: NOW }, /not an all-clear/],
+    ["Paused", { ...ON, watches: false }, quiet, /no new watch or workflow results/],
+  ])("says %s rather than guessing", async (state, status, value, text) => {
+    mockApi(status, serve(value));
+    renderHome("");
+    expect(await screen.findByText(text)).toBeTruthy();
+    expect(screen.getByText(state)).toBeTruthy();
+    if (state !== "Quiet") expect(screen.queryByText(/Nothing new since/)).toBeNull();
+  });
+
+  it("does not present an already seen result as new", async () => {
+    mockApi(ON, serve({ ...quiet, notices: [{ id: "old", kind: "watch", summary: "Old result", logical_at: "2026-12-19T10:00:00Z" }] }));
+    renderHome("");
+    const finding = await screen.findByRole("region", { name: "Latest finding" });
+    expect(within(finding).getByText(/Nothing new since/)).toBeTruthy();
+    expect(within(finding).queryByText(/Old result/)).toBeNull();
+    expect(screen.getByText("More updates (1)")).toBeTruthy();
+  });
+
+  it("leads with one finding and keeps the rest folded", async () => {
+    mockApi(ON, serve({ ...today, as_of: fresh, notices: [...today.notices, { id: "w2", kind: "watch", summary: "Second result", logical_at: NOW }] }));
+    renderHome("");
+    const finding = await screen.findByRole("region", { name: "Latest finding" });
+    expect(within(finding).getByText(/Morning report ready/)).toBeTruthy();
+    expect(within(finding).queryByText(/Second result|INFY newly qualified/)).toBeNull();
+    expect(screen.getByText("More updates (2)").closest("details")!.open).toBe(false);
+  });
+
+  it("has one question box, which sends and opens the conversation", async () => {
+    const f = mockApi(ON, (url, init) =>
+      url.endsWith("/today") ? reply(quiet)
+      : url.endsWith("/turn") ? reply({ ...JSON.parse(init.body as string), answer: "ok", created_at: NOW, skill: "news" })
+      : undefined,
+    );
+    const user = renderHome("");
+    await screen.findByText(/Nothing new since/);
+    expect(screen.getAllByRole("textbox")).toHaveLength(1);
+    await user.type(screen.getByRole("textbox", { name: "Ask about NIFTY" }), "Is it broad?{Enter}");
+    await waitFor(() => expect(calls(f, "/turn", "POST")).toHaveLength(1));
+    expect(body(calls(f, "/turn", "POST")[0])).toMatchObject({ text: "Is it broad?", scope: "NIFTY" });
+    expect(nav.push).toHaveBeenCalledWith("/assistant?tab=chat");
   });
 
   it("offers a retry when there is nothing to show yet", async () => {
@@ -141,6 +194,33 @@ describe("Chat", () => {
     await user.click(screen.getByRole("button", { name: "Confirm delete Morning check" }));
     await waitFor(() => expect(calls(f, "/threads/t1", "DELETE")).toHaveLength(1));
     await waitFor(() => expect(screen.queryByText("32 of 48 are up.")).toBeNull());
+  });
+});
+
+describe("Save to Screeners", () => {
+  const recipe = { kind: "analysis", title: "Banks & IT > 50%" };
+
+  async function askWith(status: object, value: object) {
+    mockApi(status, (url, init) =>
+      url.endsWith("/turn") ? reply({ ...JSON.parse(init.body as string), answer: "Ranked.", created_at: NOW, skill: "news", recipe: value }) : undefined,
+    );
+    const user = renderHome("tab=chat");
+    await user.type(await screen.findByRole("textbox", { name: /Ask about/ }), "rank{Enter}");
+    await screen.findByText("Ranked.");
+  }
+
+  it("links an analysis answer to a screener draft", async () => {
+    await askWith(ON, recipe);
+    const href = screen.getByRole("link", { name: "Save to Screeners" }).getAttribute("href")!;
+    expect(href).toBe(`/alerts/screeners?draft=${encodeURIComponent(JSON.stringify(recipe))}`);
+  });
+
+  it.each([
+    ["workflows are off", { ...ON, watches: false }, recipe],
+    ["the recipe is not an analysis", ON, { kind: "screen", title: "Screen" }],
+  ])("is absent when %s", async (_, status, value) => {
+    await askWith(status, value);
+    expect(screen.queryByRole("link", { name: "Save to Screeners" })).toBeNull();
   });
 });
 

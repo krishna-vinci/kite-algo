@@ -2071,7 +2071,7 @@ async def list_strategy_proposals(
 
 
 @router.get("/{strategy_id}/plans/by-id/{plan_id}", response_model=PlanResponse)
-async def get_strategy_plan_by_id(
+def get_strategy_plan_by_id(
     strategy_id: str,
     plan_id: str,
     request: Request,
@@ -2098,7 +2098,7 @@ async def get_strategy_plan_by_id(
 
 
 @router.get("/{strategy_id}/plans/{proposal_id}", response_model=PlanResponse)
-async def get_strategy_plan(
+def get_strategy_plan(
     strategy_id: str,
     proposal_id: str,
     request: Request,

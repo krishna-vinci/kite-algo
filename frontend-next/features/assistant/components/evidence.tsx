@@ -1,3 +1,4 @@
+import { AnalysisTable } from "./analysis-table";
 import type { Card } from "@/features/assistant/lib/api";
 
 /** IST, e.g. "10:12 IST". Falls back to the raw text when the server sends something unparseable. */
@@ -9,10 +10,11 @@ export function istTime(value: string): string {
 
 const safeUrl = (url?: string | null) => (url && /^https?:\/\//i.test(url) ? url : null);
 
-export function Evidence({ card }: Readonly<{ card: Card }>) {
+export function Evidence({ card, compact = false }: Readonly<{ card: Card; compact?: boolean }>) {
   return (
-    <details className="rounded-md border bg-card text-[13px]" open={card.rows.length <= 6 || card.warnings.length > 0}>
-      <summary className="cursor-pointer px-3 py-2 font-medium">{card.title}</summary>
+    <details className="rounded-md border bg-card text-[13px]" open={!compact && (card.rows.length <= 6 || card.warnings.length > 0)}>
+      <summary className="cursor-pointer px-3 py-2 font-medium">{card.title}{card.table ? " · View table" : ""}</summary>
+      {card.table ? <div className="p-2"><AnalysisTable {...card.table} /></div> : null}
       <dl className="divide-y border-t">
         {card.rows.map((row, i) => {
           const url = safeUrl(row.url);
