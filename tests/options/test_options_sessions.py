@@ -827,6 +827,37 @@ def test_forward_instruments_are_cached_for_the_same_candidate_strikes():
     assert manager.instrument_repo.calls == 1
 
 
+def test_instrument_cache_releases_expired_windows_without_extending_ttl(monkeypatch):
+    session = OptionsSession("NIFTY", cast(Any, _ManagerStub({})))
+    now = 0.0
+    monkeypatch.setattr(sessions_module, "time", types.SimpleNamespace(monotonic=lambda: now))
+    read = session._get_cached_instruments
+    empty = read("old", list)
+    now = 59.9
+    assert read("old", lambda: pytest.fail("early refetch")) is empty
+    current = read("current", lambda: [{"lot_size": 65}])
+    now = 60.0
+    read("next", list)
+    assert "old" not in session._instrument_cache
+    assert read("current", list) is current
+    assert read("old", lambda: [1]) == [1]
+
+
+def test_expired_instruments_are_not_returned_when_refresh_fails(monkeypatch):
+    session = OptionsSession("NIFTY", cast(Any, _ManagerStub({})))
+    now = 0.0
+    monkeypatch.setattr(sessions_module, "time", types.SimpleNamespace(monotonic=lambda: now))
+    session._get_cached_instruments("window", lambda: [1])
+    now = 60.0
+
+    def unavailable():
+        raise TimeoutError()
+
+    with pytest.raises(TimeoutError):
+        session._get_cached_instruments("window", unavailable)
+    assert session._get_cached_instruments("window", lambda: [2]) == [2]
+
+
 def test_missing_spot_reuses_last_value_but_reports_not_live():
     session = OptionsSession("NIFTY", cast(Any, _ManagerStub({})))
     session.spot_token = 256265

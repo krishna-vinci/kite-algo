@@ -2208,3 +2208,17 @@ export PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql:
 ASSISTANT_TEST_PG=1 .venv/bin/python -m pytest tests/integration/test_assistant_candles_postgres.py -q -x --tb=short --disable-warnings
 .venv/bin/ruff check backend/broker_api/market/index_history.py tests/integration/test_assistant_candles_postgres.py --output-format concise
 ```
+
+### 5.75 Memory and Pi-Bolt investigation · 23 December 2026
+
+[Report, benchmark design and follow-up measurements](../research/2026-12-23-memory-and-pi-bolt.md). Two passes in the same Pi Opus 5.6 High session. The options session now evicts obsolete catalog windows on a cache miss, retaining six of 200 synthetic windows with unchanged fetch count. The Pi adapter uses the narrower models export. Median incremental RSS for isolated Node registry setup fell from 13.66 to 7.30 MiB across seven runs per variant. Neither measurement predicts production RSS. Retain the current SDK and Go boundaries. No change to live feeds, broker authority or protection rules. Pending release.
+
+49 options tests and four frontend tests passed. ESLint passed. Local synthetic benchmarks used `_local/finish-2312/cache_bench.py` and `_local/finish-2312/pi-bench.sh`.
+
+```sh
+export PYTHON_DOTENV_DISABLED=1 PYTHONPATH=sdk/python:. DATABASE_URL=postgresql://postgres:testonly@127.0.0.1:15433/kite_test
+.venv/bin/python -m pytest tests/options/test_options_sessions.py tests/options/test_options_session_tiering.py -q -x --tb=short --disable-warnings
+cd frontend-next
+npx --no-install vitest run lib/server/assistant/pi.test.ts app/internal/assistant/infer/route.test.ts
+npx --no-install eslint lib/server/assistant/pi.ts lib/server/assistant/pi.test.ts
+```

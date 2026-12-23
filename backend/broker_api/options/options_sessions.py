@@ -3,7 +3,7 @@ import logging
 import math
 import os
 import time
-from datetime import date, datetime, timezone, timedelta
+from datetime import date, datetime, timezone
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set
 from zoneinfo import ZoneInfo
 import numpy as np
@@ -192,9 +192,8 @@ class OptionsSession:
         self.last_expiry_refresh_ts: Optional[datetime] = None
         
         # Instrument cache
-        self._instrument_cache: Dict[Any, Any] = {}
-        self._cache_ts: Dict[Any, datetime] = {}
-        self._cache_ttl = timedelta(seconds=60)
+        self._instrument_cache: Dict[Any, tuple[float, Any]] = {}
+        self._cache_ttl = 60.0
         self._max_pain_cache: Dict[str, tuple[float, Optional[float]]] = {}
 
         # REST-sourced rows for expiries that are not streamed.
@@ -420,15 +419,17 @@ class OptionsSession:
         Retrieves data from the in-memory cache or executes the fetch function
         if the cache is stale or the key does not exist.
         """
-        now = datetime.now(timezone.utc)
-        if cache_key in self._instrument_cache and cache_key in self._cache_ts:
-            if now - self._cache_ts[cache_key] < self._cache_ttl:
-                return self._instrument_cache[cache_key]
-        
-        # Cache miss or stale, fetch and cache
+        now = time.monotonic()
+        entry = self._instrument_cache.get(cache_key)
+        if entry is not None and now - entry[0] < self._cache_ttl:
+            return entry[1]
+
+        # A moving strike window may never request its old key again.
+        for key, (stamp, _) in self._instrument_cache.copy().items():
+            if now - stamp >= self._cache_ttl:
+                self._instrument_cache.pop(key, None)
         data = fetch_func()
-        self._instrument_cache[cache_key] = data
-        self._cache_ts[cache_key] = now
+        self._instrument_cache[cache_key] = (now, data)
         return data
 
     async def _refresh_expiries(self):

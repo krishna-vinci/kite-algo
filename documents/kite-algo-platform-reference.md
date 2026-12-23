@@ -176,6 +176,7 @@ Uvicorn runs with its standard extras (uvloop and httptools), compose caps glibc
   - An `OptionsSession` per underlying recomputes on its contract ticks at least every configured minimum interval
     (default **1 s**), with the configured cadence (default **5 s**) as the ceiling. Tick-driven computation can be
     disabled live through the owner settings API. Expiries refresh every 60 s.
+  - The [instrument cache](../backend/broker_api/options/options_sessions.py) in the 23 December source expires strike windows after 60 seconds and evicts stale entries on the next miss. See the [memory measurements](research/2026-12-23-memory-and-pi-bolt.md).
   - Subscription tiering streams the nearest `OPTIONS_STREAM_EXPIRIES` (default 2) expiries at
     `OPTIONS_STREAM_STRIKES` (default 15) strikes each side of ATM. Later expiries are REST-tier: when read, their
     strikes are fetched through the shared `kite.quote` batcher, refreshed at most every 5 s for 60 s after the read,
