@@ -1259,6 +1259,16 @@ analysis context when the requested symbol changes. A candle interval does not s
 
 **Setup decisions and holdings.** Overview shows the latest decision and collapses earlier decisions. The [read-only journal](../backend/platform/decision_journal.py) selects at most 20 records from recent scoped decisions and plans, with linked strategy summaries when recorded. Compare saved share targets against the published book. An approval, proposed change or target never proves a fill. Check individual order steps for other structures. Unconfirmed holdings and missing evidence stay unknown. [Strategy status](../backend/platform/strategy_overview.py) gives unresolved orders and exits priority over approvals. An autonomous mode label alone does not prove permission to execute.
 
+**Strategy chat · 24 December 2026.** [Ask about this strategy](../frontend-next/features/strategies/components/strategy-chat.tsx)
+uses signed-in [history, question and confirmation routes](../backend/assistant/strategy_routes.py).
+[Local conversations](../backend/assistant/strategy_chat.py) use a separate owner namespace and a server-derived
+selection key for setup, mode, version, job, run, decision and exception day. [Masked question interpretation](../backend/assistant/strategy_ai.py)
+uses the existing Pi endpoint with a local fallback. [Answers](../backend/assistant/strategy_answers.py) can combine three evidence reads.
+General AI context is labelled. No strategy source, journal rows, position records or raw notes are submitted to the chat model.
+[Confirmed monitors](../backend/assistant/strategy_monitor.py) run inside the existing watches loop and skip external delivery.
+Confirmation checks the scheduled version again. A monitor cannot change a strategy or its orders.
+See the [walkthrough](operations/2026-12-22-ai-workspace.md#study-one-strategy) for scope and data limitations.
+
 **Decision and adjustment review · 24 December.** [Selected decisions](../backend/assistant/strategy_context.py)
 can show NIFTY 50 moves after recorded holds and refusals using three exact minute closes in one verified session.
 A missed run and a missed profit are different claims. [Since entry](../backend/assistant/since_entry.py) compares

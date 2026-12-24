@@ -72,7 +72,19 @@ Optional Updates require the delivery feature and a separate owner confirmation.
 
 ## Study one strategy
 
-Open **Ask about this strategy** on the setup. Check mode, version, job and run. Decision evidence, daily exceptions and missing data are local. Saved priorities affect display for that version only. **Since entry** uses the recorded option contracts and available samples. A quote is not a fill. Practice versus live comparison checks compatibility before interpreting results. Journal and the run drawer distinguish estimated, recorded and unknown charges. A missing charge schedule cannot establish final broker costs.
+Open **Strategies → your setup → Ask about this strategy**. Type a question or select a suggestion. Enter sends and Shift+Enter starts a new line. Check the mode, version, run and decision above the conversation. **Change mode, run or decision** selects another record. Its date field applies to daily exceptions. To investigate an earlier trade, pick its run and decision explicitly.
+
+Try a short conversation.
+
+1. “Why did we buy despite weak breadth?” Check the recorded reason separately from the market context. Missing decision inputs stay unknown.
+2. “What if we had waited 30 minutes?” This compares recorded NIFTY levels where available. It cannot reconstruct alternative option fills or P&L.
+3. “Which holdings are losing momentum?” This reads the current setup book and compares completed closes over one, five and twenty sessions. The setup book can span multiple runs. “How did this strategy perform over the last 30 days?” reviews closed trades in the selected mode, across versions.
+4. “Remember to check breadth before entry.” Review the note and confirm to keep it for this version and mode. It cannot change entry rules. Only topic labels from approved notes are eligible for Hindsight. The original text stays local.
+5. “Notify me if a run fails.” Confirm to monitor the version named in the preview. Checks run about every five minutes and notices stay in the app. You can also watch refusals, daily exceptions or unusual run times and refusal counts. Historical comparisons require at least eight prior runs. They do not monitor investment returns. “Stop monitoring” requires confirmation and stops these checks for this setup and mode.
+
+Chat keeps the last 40 messages and their answers per selection. A new run, decision, mode, version or exception day opens a separate history. Clearing assistant history also removes strategy conversations. AI can interpret a masked question and supply labelled general context. The app reads the evidence locally. When the model is unavailable, local question matching covers common requests. The chat cannot trade, approve orders, run strategy code or change a trading schedule.
+
+Expand **Records and settings** for the original structured checks. Decision evidence, daily exceptions and missing data are local. Saved priorities affect display for that version only. **Since entry** uses the recorded option contracts and available samples. A quote is not a fill. Practice versus live comparison checks compatibility before interpreting results. Journal and the run drawer distinguish estimated, recorded and unknown charges. A missing charge schedule cannot establish final broker costs.
 
 Open **What didn’t trade, and why?** to separate holds, refusals and unfinished work. Pick a recorded hold or refusal to check NIFTY 50 at the first minute close at or after that decision and 15 and 60 minutes later. The comparison needs exact local bars in one verified session. It gives market context only. It cannot establish an order price or missed profit.
 
