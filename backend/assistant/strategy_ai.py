@@ -48,6 +48,7 @@ _LOCAL = [(intent, re.compile(pattern)) for intent, pattern in (
                  r"|\blot size\b|\bversion\b|\benabled\b|\bwhen does it run\b|\b(?:paper|practice|live) mode\b"),
     ("entry", r"\bsince (?:the )?(?:entry|entering|it entered|we entered|i entered)\b|\bentry\b|\biv\b"
               r"|\bvolatility\b|\btheta\b|\bdecay\w*|\bvega\b|\bgreeks?\b|\bpremium\b|\badjustments?\b"),
+    ("momentum", r"\b(?:losing|gaining|lost|gained) momentum\b"),
     ("performance", r"\bperform\w*|\bpnl\b|\bprofit\w*|\bloss(?:es)?\b|\blosing\b|\bmade money\b|\bmaking money\b"
                     r"|\bwin rate\b|\bdraw ?down\b|\breturns?\b|\bresults?\b|\bcharges\b"
                     r"|\bhow (?:is|has|did|are) (?:it|this|my strategy|the strategy|we) (?:do\w*|been doing)\b"),

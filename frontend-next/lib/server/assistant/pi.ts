@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { opencodeGoProvider } from "@earendil-works/pi-ai/providers/opencode-go";
 
@@ -91,7 +92,8 @@ function general(note: unknown): string {
 }
 
 export async function planStrategy(input: { text: string; previous: string | null; previous_text: string | null }, signal: AbortSignal) {
-  const reply = await complete(strategyPrompt, input, { signal });
+  // OpenCode Go requires a routing ID. Keep it independent of the owner and conversation.
+  const reply = await complete(strategyPrompt, input, { signal, sessionId: randomBytes(16).toString("hex") });
   const found: unknown = reply?.intents;
   if (!Array.isArray(found) || found.length < 1 || found.length > 3 || !found.every(isIntent)) throw Error("Unknown intent");
   return { intents: [...new Set(found)], explanation: general(reply.explanation) };

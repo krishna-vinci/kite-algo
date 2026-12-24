@@ -32,6 +32,7 @@ def says(*intents, explanation=""):
         ("What are my holdings?", "positions"),
         ("what does it own right now", "positions"),
         ("How strong is the momentum?", "momentum"),
+        ("Which holdings are losing momentum?", "momentum"),
         ("How is my strategy doing?", "performance"),
         ("Show my P&L this month", "performance"),
         ("What are the exit rules?", "rules"),

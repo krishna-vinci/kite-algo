@@ -53,7 +53,9 @@ it("plans listed intents in order, once each, from the redacted text only", asyn
   const [, context, options] = completeSimple.mock.calls[0];
   expect(Object.keys(context).sort()).toEqual(["messages", "systemPrompt"]);
   expect(JSON.parse(context.messages[0].content)).toEqual(question);
-  expect(options).not.toHaveProperty("sessionId");
+  expect(options.sessionId).toMatch(/^[a-f0-9]{32}$/);
+  await planned();
+  expect(completeSimple.mock.calls[1][2].sessionId).not.toEqual(options.sessionId);
 });
 
 it.each([{ intents: ["buy"] }, { intents: ["toString"] }, { intents: "rules" }, { intents: [] }, { intents: ["rules", "entry", "market", "memory"] }, {}, null])(
