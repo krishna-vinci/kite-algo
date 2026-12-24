@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import { IdeaPage } from "@/features/ideas/components/idea-page";
 import type { CompareRow, IdeaBook, IdeaDetail, IdeaRow, SetupRow } from "@/lib/strategy-ideas/types";
 
-const state = vi.hoisted(() => ({ query: {} as Record<string, unknown>, live: {} as Record<string, unknown> }));
+const state = vi.hoisted(() => ({ query: {} as Record<string, unknown>, live: {} as Record<string, unknown>, list: {} as Record<string, unknown> }));
 
 vi.mock("next/navigation", () => ({ useSearchParams: () => new URLSearchParams() }));
 vi.mock("next/link", async () => {
@@ -14,7 +14,7 @@ vi.mock("next/link", async () => {
 });
 vi.mock("@/features/ideas/hooks/use-ideas", () => ({
   useIdea: () => state.query,
-  useIdeas: () => ({}),
+  useIdeas: () => state.list,
   usePatchIdea: () => ({ mutateAsync: vi.fn(), isPending: false }),
 }));
 vi.mock("@/features/strategies/hooks/use-strategies-v2", () => ({ useStrategiesV2: () => state.live }));
@@ -61,11 +61,45 @@ describe("strategy page", () => {
       expect(html).toContain("−₹6.50");
       expect(html).toContain("+₹93.50");
       expect(html).toContain("As of 10:30:13");
-      const group = show({ books: [book({ setup_count: 2 })], setups: [setup(), setup({ id: "hs_2" })] });
-      expect(group).toContain("+₹200");
-      expect(group).not.toContain("+₹93.50");
+      // The total stays the server's. The setup row matches its own page and shows its own time.
+      const group = show({ books: [book({ setup_count: 2 })], setups: [setup(), setup({ id: "hs_2", pnl_total: 33 })] });
+      const [totals, rows] = group.split('aria-label="Real money setups"');
+      expect(totals).toContain("+₹200");
+      expect(totals).toContain("As of 10:30:00");
+      expect(totals).not.toContain("+₹93.50");
+      expect(rows).toContain("+₹93.50");
+      expect(rows).toContain("As of 10:30:13");
+      expect(rows).toContain("+₹33<");
     } finally {
       state.live = {};
+    }
+  });
+
+  it("refreshes the only setup of each mode and keeps the last amounts after a failed refresh", () => {
+    state.live = { isError: true, refetch: vi.fn(), data: { strategies: [{ strategy_id: "hs_1", mode: "live",
+      pnl: { today: -6.5, total: 93.5, as_of: "2026-01-15T05:00:13Z" } }] } };
+    try {
+      const html = show({
+        books: [book(), book({ mode: "paper", pnl_total: 9000 })],
+        setups: [setup(), setup({ id: "hs_2", label: "Setup B", mode: "paper" })],
+      });
+      expect(section(html, "Real money")).toContain("+₹93.50");
+      expect(section(html, "Real money")).toContain("As of 10:30:13");
+      expect(section(html, "Practice")).toContain("+₹9,000");
+    } finally {
+      state.live = {};
+    }
+  });
+
+  it("does not step back from a newer figure in the cached list", () => {
+    const listed = { id: "idea_1", setup_count: 1, sole_setup_id: "hs_1", books: [book({ pnl_total: 250, as_of: "2026-01-15T05:00:20Z" })] };
+    state.list = { data: { items: [listed] } };
+    try {
+      const html = show({ books: [book()], setups: [setup()] });
+      expect(html).toContain("+₹250");
+      expect(html).toContain("As of 10:30:20");
+    } finally {
+      state.list = {};
     }
   });
 

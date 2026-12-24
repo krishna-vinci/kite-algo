@@ -89,6 +89,7 @@ describe("ScreenerPage", () => {
     expect(rows[1]).toHaveTextContent("NSE:SECOND");
     expect(screen.getByRole("heading", { name: "Latest matches" })).toBeInTheDocument();
     expect(screen.getByText(/Finished .* · Data as of/)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Classic screeners" })).toHaveAttribute("href", "/alerts/screeners?view=classic&scope=owner");
     expect(screen.getByText("Below threshold")).toBeInTheDocument();
     expect(table.compareDocumentPosition(history()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 

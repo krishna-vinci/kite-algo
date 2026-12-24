@@ -20,6 +20,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { screenerLinks } from "@/features/alerts/lib/screener-links";
 import { AlertsPageHeader } from "@/features/alerts/components/alerts-page-header";
 import {
   useAlertsCapabilities,
@@ -498,6 +499,7 @@ export function ScreenerPage({
   workflowId,
   scope,
 }: Readonly<{ workflowId: string; scope: string | null }>) {
+  const { classic, scopeQuery } = screenerLinks(scope);
   const workflowQuery = useAlertsWorkflow(workflowId, scope);
   const capabilitiesQuery = useAlertsCapabilities(scope);
   const runsQuery = useAlertsScreenerRuns(workflowId, scope);
@@ -574,10 +576,9 @@ export function ScreenerPage({
     <div className="flex flex-col gap-5 pb-8">
       <div>
         <AlertsPageHeader
-          backHref="/alerts"
+          backHref={classic}
           trail={[
-            { label: "Alerts", href: "/alerts" },
-            { label: "Screeners", href: "/alerts/screeners" },
+            { label: "Classic screeners", href: classic },
             { label: workflow.name },
           ]}
         />
@@ -592,10 +593,10 @@ export function ScreenerPage({
               {trigger.isPending ? "Starting…" : "Run now"}
             </Button>
             <Button asChild size="sm" variant="outline">
-              <Link href={`/alerts/screeners/${workflowId}/edit`}>Edit screener</Link>
+              <Link href={`/alerts/screeners/${workflowId}/edit${scopeQuery}`}>Edit screener</Link>
             </Button>
             <Button asChild size="sm" variant="outline">
-              <Link href={`/alerts/${workflowId}`}>Open definition</Link>
+              <Link href={`/alerts/${workflowId}${scopeQuery}`}>Open definition</Link>
             </Button>
           </div>
         </div>

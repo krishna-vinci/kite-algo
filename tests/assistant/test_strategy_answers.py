@@ -1,12 +1,14 @@
+import asyncio
 from contextlib import nullcontext
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException
 
 from backend.assistant import journal_review as jr
-from backend.assistant import market_history, since_entry
+from backend.assistant import market_history, since_entry, store, strategy_chat
 from backend.assistant import strategy_answers as sa
 from backend.assistant import strategy_context as sc
 
@@ -271,6 +273,81 @@ def test_rules_come_from_text_with_lines_and_no_secrets():
     assert db.asked[0][1] == dict(version="v3", sid="s", owner="app:a")
     assert "could not be read as Python" in ask(context(), "rules", db=Db("def ("))[0]
     assert "No saved code" in ask(context(), "rules", db=Db(None))[0]
+
+
+GUARDS = '''
+def decide(ctx, target, held):
+    if target == held:
+        return
+    if not ctx.ready:
+        return
+    for row in ctx.rows:
+        if row.price is None:
+            continue
+        if score(row) > row.limit:
+            exit_all(row)
+'''
+
+
+def test_rules_are_restated_from_recognized_code_only():
+    text, _ = ask(context(), "rules", db=Db(GUARDS))
+    prose = "\n".join(line for line in text.splitlines() if line.startswith("• "))
+    assert "Returns early if target equals held (line 3), or if ctx.ready is false" in prose
+    assert "Skips to the next item if row.price has no value (line 8)" in prose
+    assert "not restated here: 1" in prose and "score" not in prose
+    assert "Line 3: if target == held then return" in text and "not proof" in text
+
+
+DUMP = dict(
+    answer="Conditions in the saved code:\n- Line 3: if target == held then return\n"
+    "- Line 9: if side == '[text]' then return\nThis is what the code says."
+    "\n\nGeneral AI context · Decay is gradual.\n\nYour note · secret lesson",
+    sources=["Practice · version 3", "Saved code", "Approved strategy memory"],
+    intent="rules",
+    as_of="2026-12-20T04:30:00+00:00",
+)
+
+
+@pytest.mark.parametrize(
+    "question",
+    ["Summarise properly", "summarize that please", "Explain that in simple words", "tl;dr"],
+)
+def test_a_summary_reads_only_the_earlier_answer(question):
+    offer = dict(answer="Save this note?", sources=[], intent="unsupported", preview={})
+    offer["preview"] = dict(kind="memory", label="private")
+    refusal = dict(answer="I couldn't answer.", sources=[], intent="unsupported")
+    turn = sa.follow_up(question, [DUMP, refusal, offer])
+    assert "Returns early if target equals held (line 3), or if side equals hidden text" in turn["answer"]
+    assert "- Line 3: if target == held then return" in turn["answer"]
+    assert not any(word in turn["answer"] for word in ("secret", "Decay", "private", "Save"))
+    assert turn["as_of"] == DUMP["as_of"] and turn["engine"] == "local"
+    assert turn["sources"] == ["Practice · version 3", "Saved code"]
+    again = sa.follow_up(question, [DUMP, turn])
+    assert again["answer"] == turn["answer"]
+
+
+def test_a_summary_is_not_a_new_subject_or_a_guess():
+    for question in ("summarise my positions", "short version 4 rules", "sell it and summarise", "why?"):
+        assert sa.follow_up(question, [DUMP]) is None
+    assert "no earlier answer" in sa.follow_up("summarise", [])["answer"]
+    failed = dict(answer="Not read.", sources=[], intent="positions")
+    assert "no earlier answer" in sa.follow_up("summarise", [DUMP, failed])["answer"]
+    notes = dict(answer="secret", sources=[sa.MEMORY], intent="memory")
+    assert "secret" not in sa.follow_up("summarise", [notes])["answer"]
+
+
+def test_chat_summarises_without_a_model_or_a_record_read(monkeypatch):
+    saved = []
+    monkeypatch.setattr(strategy_chat, "_context", lambda *a: dict(context(), as_of=NOW, scheduled=None))
+    monkeypatch.setattr(store, "reserve", lambda *a: ("stamp", None))
+    monkeypatch.setattr(store, "history", lambda *a: [dict(DUMP, question="rules")])
+    monkeypatch.setattr(store, "finish", lambda *a: saved.append(a) or True)
+    monkeypatch.setattr(strategy_chat.strategy_ai, "plan", None)
+    monkeypatch.setattr(sa, "answer", None)
+    body = strategy_chat.Question(mode="paper", message_id=uuid4(), question="Summarise properly")
+    turn = asyncio.run(strategy_chat.ask(None, "app:a", "s", body))
+    assert "target equals held" in turn["answer"] and turn["as_of"] == DUMP["as_of"]
+    assert len(saved) == 1
 
 
 def test_settings_show_only_listed_plain_values():

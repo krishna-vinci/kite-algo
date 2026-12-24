@@ -6,17 +6,18 @@ import type { ReactNode } from "react";
 
 import { getInitialMode } from "@/components/workspace/workspace-provider";
 import { useAssistant } from "@/features/assistant/components/assistant-provider";
-import { Delivery } from "./delivery";
 import { AskJournal } from "@/features/assistant/components/journal-ask";
 import { MemoryTab } from "@/features/assistant/components/memory";
+import { Notebook } from "@/features/assistant/components/notebook";
 import { ResearchTools } from "@/features/assistant/components/research";
 import { ChatTab } from "@/features/assistant/components/threads";
 import { TodayView } from "@/features/assistant/components/today";
-import { AssistantWorkflows } from "@/features/assistant/components/workflows";
+import { PLACES } from "@/features/assistant/components/workflows";
 import type { JournalAsk } from "@/features/assistant/lib/api";
 import { cn } from "@/lib/utils";
 
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
+const away = "inline-flex min-h-11 items-center underline underline-offset-2 lg:min-h-7";
 
 /** Reads an Ask Journal prefill from the link a journal day or trade sends. Anything malformed is ignored. */
 function journalPrefill(p: URLSearchParams): Partial<JournalAsk> {
@@ -43,7 +44,7 @@ function Notice({ children, action }: Readonly<{ children: string; action?: Reac
   );
 }
 
-/** The Assistant page: today's finding and question box first; conversations, workflows, tools and memory behind tabs. */
+/** The Assistant page: today's finding and question box first. Conversations, tools and memory sit behind tabs. */
 export function AssistantHome() {
   const a = useAssistant();
   const params = useSearchParams();
@@ -59,16 +60,20 @@ export function AssistantHome() {
   }
 
   const { status } = a;
-  const tabs = [
+  // `href` leaves the page. The old ?tab=workflows address still resolves, to links only.
+  const tabs: { id: string; label: string; href?: string }[] = [
     { id: "today", label: "Today" },
     { id: "chat", label: "Chat" },
-    ...(status.watches || status.delivery ? [{ id: "workflows", label: status.watches ? "Workflows" : "Updates" }] : []),
+    { id: "research", label: "Research" },
+    ...(status.watches ? [{ id: "screeners", label: "Screeners", href: PLACES.screeners.href }] : []),
+    ...(status.watches || status.delivery ? [{ id: "workflows", label: status.watches ? "Reports & rules" : "Updates", href: PLACES.updates.href }] : []),
     { id: "tools", label: "Tools" },
     ...(status.memory ? [{ id: "memory", label: "Memory" }] : []),
   ];
   const wanted = params?.get("tab");
-  const tab = tabs.find((t) => t.id === wanted)?.id ?? "today";
+  const tab = tabs.find((t) => t.id === wanted && t.id !== "screeners")?.id ?? "today";
   const prefill = params ? journalPrefill(params) : {};
+  const note = params?.get("note") ?? "";
 
   return (
     <div className="flex flex-col gap-4 pb-8">
@@ -80,9 +85,9 @@ export function AssistantHome() {
         {tabs.map((t) => (
           <Link
             key={t.id}
-            href={`/assistant?tab=${t.id}`}
-            replace
-            scroll={false}
+            href={t.href ?? `/assistant?tab=${t.id}`}
+            replace={!t.href}
+            scroll={Boolean(t.href)}
             aria-current={t.id === tab ? "page" : undefined}
             className={cn(
               "-mb-px min-h-11 shrink-0 border-b-2 px-3 py-2.5 text-[13px] font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring lg:min-h-9 lg:py-2",
@@ -96,14 +101,17 @@ export function AssistantHome() {
 
       {tab === "today" ? <TodayView /> : null}
       {tab === "chat" ? <ChatTab /> : null}
+      {tab === "research" ? <Notebook noteId={/^[\w-]{1,64}$/.test(note) ? note : null} templates={status.watches} memory={Boolean(status.memory)} /> : null}
       {tab === "workflows" ? (
-        <div className="rounded-xl border bg-card/60 p-4 text-[13px]">
-          {status.watches ? <>
-          <p className="mb-2 text-muted-foreground">These are the same workflows as in Alerts. Preview before saving.</p>
-          <Link className="underline" href="/alerts/screeners">Open saved screeners</Link>
-          <AssistantWorkflows />
-          </> : null}
-          {status.delivery ? <Delivery /> : null}
+        <div className="flex flex-col items-start gap-1 rounded-xl border bg-card/60 p-4 text-[13px]">
+          <p className="text-muted-foreground">{status.watches ? "Manage these in Alerts and Screeners." : "Manage updates in Alerts."}</p>
+          <Link className={away} href={PLACES.updates.href}>{status.watches ? "Reports, rules and follows" : "Updates and delivery"}</Link>
+          {status.watches ? (
+            <>
+              <Link className={away} href={PLACES.rankings.href}>Rankings</Link>
+              <Link className={away} href={PLACES.screeners.href}>Saved screeners</Link>
+            </>
+          ) : null}
         </div>
       ) : null}
       {tab === "tools" ? (

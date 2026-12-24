@@ -11,7 +11,7 @@ import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { ModeTag } from "@/features/ideas/components/parts";
 import { currentBook, markTime } from "@/features/ideas/lib/pnl";
-import { useIdeas } from "@/features/ideas/hooks/use-ideas";
+import { useCachedMarks, useIdeas } from "@/features/ideas/hooks/use-ideas";
 import { attentionWord, stateTone, stateWord } from "@/features/ideas/lib/model";
 import { Pnl, StateLabel } from "@/features/strategies/components/strategy-parts";
 import { useStrategiesV2 } from "@/features/strategies/hooks/use-strategies-v2";
@@ -342,6 +342,9 @@ function IdeasList() {
   const all = useIdeas("all");
   const approvals = useStrategiesV2();
   const overview = approvals.data?.strategies ?? [];
+  const marks = useCachedMarks(
+    (all.data?.items ?? []).filter((idea) => idea.sole_setup_id || idea.books?.some((book) => book.sole_setup_id)).map((idea) => idea.id),
+  );
   const waiting = overview.filter(canApprove).length;
   // Real-money problems also show in the Practice view, so a filter never hides them.
   const problems = overview
@@ -350,7 +353,8 @@ function IdeasList() {
 
   const items = (all.data?.items ?? []).map((idea) => ({
     ...idea,
-    books: idea.books?.map((book) => currentBook(idea, book, approvals.isError ? [] : overview)),
+    // After a failed refresh the last overview still counts. Its own time decides, as on the setup page.
+    books: idea.books?.map((book) => currentBook(idea, book, overview, marks)),
   }));
   const active = items.filter((idea) => idea.status !== "archived");
   const unsorted = active.filter((idea) => !isSorted(idea));

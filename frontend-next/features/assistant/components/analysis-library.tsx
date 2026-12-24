@@ -1,8 +1,7 @@
 "use client";
 
-import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type RefObject } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type ReactNode, type RefObject } from "react";
 import { flushSync } from "react-dom";
 
 import { Button } from "@/components/ui/button";
@@ -41,7 +40,10 @@ const EXAMPLES: { name: string; about: string; recipe: Partial<ScreenerRecipe> }
     recipe: { windows: [60], direction: "gainers" },
   },
 ];
-const TABS: [Tab, string][] = [["mine", "My screeners"], ["draft", "AI drafts"]];
+const TABS: [Tab, string][] = [["mine", "My screeners"], ["draft", "Drafts"]];
+/** Other parts of the Screeners page. They share the one row of tabs. */
+export type LibrarySection = "rankings" | "classic";
+const SECTIONS: [LibrarySection, string][] = [["rankings", "Rankings"], ["classic", "Classic"]];
 const msg = (e: unknown) => (e instanceof Error ? e.message : "Something went wrong.");
 const when = (v: string | null) => (v ? istTime(v) : "not scheduled");
 const kept = (days: number) => (days ? `Scheduled history kept ${days} days` : "Scheduled history not kept");
@@ -371,7 +373,7 @@ function ScreenerForm({ initial, edit, paused, examples, box, onSaved, onClose }
               </select>
             </label>
             <p id={hint} className="mt-1 text-xs text-muted-foreground">
-              {EXAMPLES[example] ? `${EXAMPLES[example].about} Change anything below, then Preview. If you confirm, it is saved under AI drafts. ` : ""}
+              {EXAMPLES[example] ? `${EXAMPLES[example].about} Change anything below, then Preview. If you confirm, it is saved under Drafts. ` : ""}
               {touched ? "Examples are off now, so your edits are kept." : ""}
             </p>
           </div>
@@ -543,7 +545,16 @@ function ScreenerCard({ workflow, recipe, results = [], locked, hasForm, onResul
 
 type Editor = { key: number; initial: ScreenerRecipe; edit?: { workflow_id: string; version: number }; copyOf?: string; link?: string };
 
-export function AnalysisLibrary({ draft = null, onDraftClose }: Readonly<{ draft?: string | null; onDraftClose?: () => void }>) {
+type LibraryProps = Readonly<{
+  draft?: string | null;
+  onDraftClose?: () => void;
+  /** While set, `children` replaces the screener lists. An open form stays mounted, hidden. */
+  section?: LibrarySection | null;
+  onSection?: (section: LibrarySection | null) => void;
+  children?: ReactNode;
+}>;
+
+export function AnalysisLibrary({ draft = null, onDraftClose, section = null, onSection, children }: LibraryProps) {
   const focus = useSearchParams()?.get("workflow") ?? null;
   // A chosen tab holds until the link changes; otherwise the linked card decides.
   const [choice, setChoice] = useState<{ focus: string | null; tab: Tab | null }>({ focus, tab: draft ? "draft" : null });
@@ -586,10 +597,11 @@ export function AnalysisLibrary({ draft = null, onDraftClose }: Readonly<{ draft
   }, []);
 
   useEffect(() => {
+    if (section) return;
     const start = setTimeout(() => void load(), 0);
     const timer = setInterval(() => !document.hidden && void load(), REFRESH_MS);
     return () => { clearTimeout(start); clearInterval(timer); };
-  }, [load]);
+  }, [load, section]);
 
   const box = useRef<HTMLDivElement>(null);
   /** Applies the change, then moves focus to the form, which also scrolls to it. */
@@ -635,15 +647,21 @@ export function AnalysisLibrary({ draft = null, onDraftClose }: Readonly<{ draft
       <div className="flex flex-wrap items-end justify-between gap-2">
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Screeners</h1>
-          <p className="text-[13px] text-muted-foreground">Read-only research. It never places orders.</p>
+          <p className="text-[13px] text-muted-foreground">Screeners never place orders.</p>
         </div>
-        <Button size="sm" disabled={!!editor} onClick={() => { setTab("mine"); open({ initial: BLANK }); }}>New screener</Button>
+        {section ? null : <Button size="sm" disabled={!!editor} onClick={() => { setTab("mine"); open({ initial: BLANK }); }}>New screener</Button>}
       </div>
-      <div role="tablist" aria-label="Screener lists" className="flex gap-2">
-        {TABS.map(([value, label]) => (
-          <Button key={value} role="tab" aria-selected={tab === value} size="sm" variant={tab === value ? "outline" : "ghost"} onClick={() => setTab(value)}>{label}</Button>
-        ))}
+      <div role="tablist" aria-label="Screener lists" className="flex flex-wrap gap-1">
+        {TABS.map(([value, label]) => {
+          const on = !section && tab === value;
+          return <Button key={value} role="tab" aria-selected={on} size="sm" variant={on ? "outline" : "ghost"} onClick={() => { setTab(value); if (section) onSection?.(null); }}>{label}</Button>;
+        })}
+        {onSection ? SECTIONS.map(([value, label]) => (
+          <Button key={value} role="tab" aria-selected={section === value} size="sm" variant={section === value ? "outline" : "ghost"} onClick={() => onSection(value)}>{label}</Button>
+        )) : null}
       </div>
+      {section ? children : null}
+      <div hidden={!!section} className={section ? "hidden" : "flex min-w-0 flex-col gap-3"}>
       {editor ? (
         <p role="status" ref={waiting ? reveal : undefined} className={`text-[13px] break-words ${waiting ? "font-medium" : "text-muted-foreground"}`}>
           Finish or close {editor.initial.title ? `“${editor.initial.title}”` : "the open form"}{" "}
@@ -660,7 +678,7 @@ export function AnalysisLibrary({ draft = null, onDraftClose }: Readonly<{ draft
       {!workflows && !loadError ? <p className="text-[13px] text-muted-foreground">Loading screeners…</p> : null}
       {workflows && !shown.length ? (
         <p className="text-[13px] text-muted-foreground">
-          {tab === "mine" ? "No saved screeners yet. New screener can start from an example, or move an AI draft here." : "No AI drafts yet. Open a screener link from the assistant to review one."}
+          {tab === "mine" ? "No saved screeners yet. Start with New screener." : "No drafts yet. Open a screener link from the assistant."}
         </p>
       ) : null}
       {analyses.length > rows.length ? (
@@ -670,7 +688,7 @@ export function AnalysisLibrary({ draft = null, onDraftClose }: Readonly<{ draft
         {listed.map(({ workflow, recipe }) => (
           <li key={workflow.id} hidden={recipe.placement !== tab} ref={workflow.id === focus || workflow.id === saved ? reveal : undefined} aria-current={workflow.id === focus ? "true" : undefined}
             className={`${recipe.placement === tab ? "flex" : "hidden"} min-w-0 flex-col gap-2 ${workflow.id === focus ? "rounded-md ring-2 ring-ring" : ""}`}>
-            {recipe.placement === tab ? (
+            {recipe.placement === tab && !section ? (
               <ScreenerCard workflow={workflow} recipe={recipe} results={results[workflow.id]} locked={!!editor} hasForm={workflow.id === formAt} onResult={keep} onChanged={load} onPromote={() => setTab("mine")}
                 onEdit={() => open({ initial: recipe, edit: { workflow_id: workflow.id, version: workflow.version } })}
                 onCopy={() => open({ initial: { ...recipe, title: `${recipe.title} (copy)`.trim().slice(0, 200) }, copyOf: workflow.id })} />
@@ -679,10 +697,7 @@ export function AnalysisLibrary({ draft = null, onDraftClose }: Readonly<{ draft
           </li>
         ))}
       </ul>
-      <p className="border-t pt-3 text-xs text-muted-foreground">
-        Classic screeners are still in <Link href="/alerts" className="underline underline-offset-2">Alerts</Link>.{" "}
-        <Link href="/alerts/screeners/new" className="underline underline-offset-2">New classic screener</Link>
-      </p>
+      </div>
     </div>
   );
 }

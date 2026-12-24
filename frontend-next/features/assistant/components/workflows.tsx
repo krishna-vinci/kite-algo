@@ -8,7 +8,7 @@ import { Evidence, istTime } from "@/features/assistant/components/evidence";
 import { NiftyReport } from "@/features/assistant/components/report";
 import {
   confirmWorkflow, getWorkflowRun, getWorkflows, previewWorkflow, workflowAction,
-  type Recipe, type Workflow, type WorkflowNotice, type WorkflowPreview, type WorkflowResult,
+  type Place, type Recipe, type Workflow, type WorkflowNotice, type WorkflowPreview, type WorkflowResult,
 } from "@/features/assistant/lib/api";
 
 const btn = "inline-flex h-7 items-center rounded-md border px-2 text-[13px] outline-none hover:bg-secondary focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50";
@@ -19,6 +19,26 @@ const EXAMPLES = [
   "Tell me if NIFTY stays green while fewer than 15 stocks advance for two consecutive five-minute checks.",
 ];
 const msg = (e: unknown) => (e instanceof Error ? e.message : "Something went wrong.");
+
+export const PLACES: Record<Place, { href: string; label: string }> = {
+  alerts: { href: "/alerts", label: "Open Alerts" },
+  screeners: { href: "/alerts/screeners", label: "Open Screeners" },
+  updates: { href: "/alerts#updates", label: "Open reports and rules" },
+  rankings: { href: "/alerts/screeners?view=rankings", label: "Open rankings" },
+};
+/** Where a saved recipe is managed. */
+const homeOf = (kind?: string): Place => (kind === "screen" ? "rankings" : kind === "analysis" ? "screeners" : "updates");
+const HOME_NAME: Partial<Record<Place, string>> = { rankings: "Rankings", screeners: "Screeners", updates: "Reports and rules" };
+
+export type WorkflowSection = "rankings" | "updates";
+const SECTIONS = {
+  updates: { title: "Scheduled reports and rules", noun: "report or rule", add: "New report or rule", empty: "No reports or rules yet.", results: "Report and rule results" },
+  rankings: { title: "Rankings", noun: "ranking", add: "New ranking", empty: "No rankings yet.", results: "Ranking results" },
+} as const;
+/** Analysis recipes belong to Screeners, notebook templates to Research, ranked screens to Rankings, everything else to reports and rules. */
+const inSection = (kind: string | undefined, section?: WorkflowSection) =>
+  kind !== "analysis" && kind !== "notebook" && (!section || (section === "rankings") === (kind === "screen"));
+
 /** The count is of complete matching sessions among the saved closes, not all market history. */
 const history = (p: WorkflowPreview) => {
   if (p.historical_matches == null) return "Saved-close history unavailable: how often this would have matched is unknown.";
@@ -55,10 +75,12 @@ type ComposerProps = Readonly<{
   preview?: WorkflowPreview | null;
   onSaved?: () => void;
   onClose?: () => void;
+  noun?: "report or rule" | "ranking";
 }>;
 
-/** Describe a workflow in plain words, read the exact preview, and only then confirm. Nothing saves before Confirm. */
-export function WorkflowComposer({ initial = "", edit, preview: first = null, onSaved, onClose }: ComposerProps) {
+/** Describe a schedule in plain words, read the exact preview, and only then confirm. Nothing saves before Confirm. */
+export function WorkflowComposer({ initial = "", edit, preview: first = null, onSaved, onClose, noun = "report or rule" }: ComposerProps) {
+  const examples = noun === "ranking" ? [EXAMPLES[1]] : EXAMPLES;
   const [text, setText] = useState(initial);
   const [preview, setPreview] = useState<WorkflowPreview | null>(first);
   const [stage, setStage] = useState<"idle" | "busy" | "saved">("idle");
@@ -110,16 +132,17 @@ export function WorkflowComposer({ initial = "", edit, preview: first = null, on
   }
 
   if (stage === "saved") {
+    const home = homeOf(saved?.recipe.kind ?? preview?.recipe.kind);
     return (
       <div role="status" className="flex flex-wrap items-center gap-2 text-[13px] text-muted-foreground">
-        <span>Saved “{saved?.recipe.title ?? preview?.recipe.title}”. Next run {when(saved?.next_run ?? preview?.next_run ?? null)}. Manage it in <Link href="/alerts" className="underline underline-offset-2">Alerts</Link>.</span>
+        <span>Saved “{saved?.recipe.title ?? preview?.recipe.title}”. Next run {when(saved?.next_run ?? preview?.next_run ?? null)}. Manage it in <Link href={PLACES[home].href} className="underline underline-offset-2">{HOME_NAME[home]}</Link>.</span>
         {onClose ? <button type="button" onClick={onClose} className={btn}>Close</button> : null}
       </div>
     );
   }
   return (
     <div
-      aria-label="Workflow"
+      aria-label="Schedule"
       role="group"
       onKeyDown={(e) => {
         if (e.key !== "Escape" || !onClose) return;
@@ -129,14 +152,14 @@ export function WorkflowComposer({ initial = "", edit, preview: first = null, on
       className="flex flex-col gap-2 rounded-md border bg-card p-3 text-[13px]"
     >
       <form onSubmit={run} className="flex flex-col gap-2">
-        <label htmlFor="workflow-text" className="font-medium">Describe a workflow</label>
+        <label htmlFor="workflow-text" className="font-medium">Describe a {noun}</label>
         <textarea
           id="workflow-text"
           ref={field}
           value={text}
           rows={3}
           maxLength={800}
-          placeholder="e.g. NIFTY 50 report every morning"
+          placeholder={noun === "ranking" ? EXAMPLES[1] : "e.g. NIFTY 50 report every morning"}
           onChange={(e) => {
             seq.current++;
             setText(e.target.value);
@@ -148,7 +171,7 @@ export function WorkflowComposer({ initial = "", edit, preview: first = null, on
         <details className="text-xs text-muted-foreground">
           <summary className="cursor-pointer">Examples</summary>
           <ul className="mt-1 flex flex-col gap-1">
-            {EXAMPLES.map((x) => (
+            {examples.map((x) => (
               <li key={x}>
                 <button type="button" onClick={() => { seq.current++; setText(x); setPreview(null); field.current?.focus(); }} className="text-left underline underline-offset-2">{x}</button>
               </li>
@@ -162,7 +185,7 @@ export function WorkflowComposer({ initial = "", edit, preview: first = null, on
       </form>
       {error ? <p role="alert" className="text-warn">{error}</p> : null}
       {preview ? (
-        <section aria-label="Workflow preview" className="flex flex-col gap-2 border-t pt-2">
+        <section aria-label="Schedule preview" className="flex flex-col gap-2 border-t pt-2">
           <p className="font-medium">{preview.recipe.title}</p>
           <p>{preview.description}</p>
           <p className="text-xs text-muted-foreground">
@@ -188,8 +211,9 @@ export function WorkflowComposer({ initial = "", edit, preview: first = null, on
 type Composer = { key: number; initial: string; edit?: { workflow_id: string; version: number }; preview?: WorkflowPreview };
 type Viewing = { title: string; at?: string; result: WorkflowResult };
 
-/** Saved workflows and their recent notices, for the Alerts page. */
-export function AssistantWorkflows() {
+/** Saved schedules and their recent results. `section` splits rankings from reports and rules. */
+export function AssistantWorkflows({ section }: Readonly<{ section?: WorkflowSection }> = {}) {
+  const copy = SECTIONS[section ?? "updates"];
   const [data, setData] = useState<{ workflows: Workflow[]; notices: WorkflowNotice[] } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -207,9 +231,9 @@ export function AssistantWorkflows() {
       setData({ workflows: next?.workflows ?? [], notices: next?.notices ?? [] });
       setError((e) => (e?.startsWith("Could not load") ? null : e));
     } catch (e) {
-      if (id === latest.current) setError(`Could not load workflows. ${msg(e)}`);
+      if (id === latest.current) setError(`Could not load ${section === "rankings" ? "rankings" : "reports and rules"}. ${msg(e)}`);
     }
-  }, []);
+  }, [section]);
 
   useEffect(() => {
     void load();
@@ -237,16 +261,20 @@ export function AssistantWorkflows() {
   }
 
   const row = (w: Workflow, action: "pause" | "resume" | "archive") => act(w.id, async () => void (await workflowAction(w.id, action, w.version)));
-  const workflows = data?.workflows.filter(w => w.recipe.kind !== 'analysis') ?? [];
+  const workflows = data?.workflows.filter((w) => inSection(w.recipe.kind, section)) ?? [];
+  const kinds = new Map(data?.workflows.map((w) => [w.id, w.recipe.kind] as const));
+  // A result whose schedule is no longer listed stays with reports and rules, so it is not lost.
+  const notices = data?.notices.filter((n) => kinds.get(n.workflow_id) !== "notebook" &&
+    (!section || (kinds.has(n.workflow_id) ? inSection(kinds.get(n.workflow_id), section) : section === "updates"))) ?? [];
 
   return (
-    <section aria-label="Workflows" className="flex flex-col gap-2 border-t pt-3">
-      <div className="flex items-center justify-between gap-2">
-        <h3 className="text-xs font-medium text-dim">Workflows</h3>
-        <Button size="xs" variant="outline" onClick={() => open({ initial: "" })}>Describe a workflow</Button>
+    <section aria-label={copy.title} className="flex flex-col gap-2 border-t pt-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-xs font-medium text-dim">{copy.title}</h3>
+        <Button size="xs" variant="outline" onClick={() => open({ initial: "" })}>{copy.add}</Button>
       </div>
       {error ? <p role="alert" className="text-warn">{error}</p> : null}
-      {data && workflows.length === 0 ? <p className="text-muted-foreground">No workflows yet.</p> : null}
+      {data && workflows.length === 0 ? <p className="text-muted-foreground">{copy.empty}</p> : null}
       <ul className="flex flex-col divide-y">
         {workflows.map((w) => (
           <li key={w.id} className="flex flex-wrap items-center gap-x-3 gap-y-1.5 py-2">
@@ -274,9 +302,9 @@ export function AssistantWorkflows() {
           </li>
         ))}
       </ul>
-      {data?.notices.length ? (
-        <ul aria-label="Workflow results" className="flex flex-col gap-1">
-          {data.notices.map((n) => (
+      {notices.length ? (
+        <ul aria-label={copy.results} className="flex flex-col gap-1">
+          {notices.map((n) => (
             <li key={n.id} className="flex flex-wrap items-center gap-2">
               <span className="min-w-0 flex-1 basis-48">{n.summary} <span className="text-xs text-dim">{istTime(n.logical_at)}</span></span>
               <Button size="xs" variant="outline" disabled={!!busy} onClick={() => act(n.id, async () => {
@@ -296,7 +324,7 @@ export function AssistantWorkflows() {
           <ResultView result={viewing.result} />
         </div>
       ) : null}
-      {composer ? <WorkflowComposer key={composer.key} initial={composer.initial} edit={composer.edit} preview={composer.preview} onSaved={() => void load()} onClose={() => setComposer(null)} /> : null}
+      {composer ? <WorkflowComposer key={composer.key} noun={copy.noun} initial={composer.initial} edit={composer.edit} preview={composer.preview} onSaved={() => void load()} onClose={() => setComposer(null)} /> : null}
     </section>
   );
 }

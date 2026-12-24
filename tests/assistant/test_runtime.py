@@ -559,3 +559,36 @@ def test_public_context_route_keeps_owner_and_assistant_gates(monkeypatch):
     assert response.json()["rows"] == []
     assert response.json()["warnings"] == ["India calendar unavailable.", "Broker bulletins unavailable."]
     assert "private details" not in response.text
+
+
+@pytest.mark.parametrize("text,destination", [
+    ("Show me my alerts", "alerts"),
+    ("Pause all my screeners", "screeners"),
+    ("What scheduled reports do I have?", "updates"),
+    ("Show my rankings", "rankings"),
+    ("Pause it", None),
+    ("How much did I make on that straddle?", None),
+    ("What changed?", None),
+])
+def test_private_and_management_questions_stay_local(monkeypatch, text, destination):
+    request = AsyncMock(return_value={})
+    monkeypatch.setattr(pi, "request", request)
+    msg = Message(text=text, scope="NIFTY", thread_id=uuid4(), message_id=uuid4())
+    result = asyncio.run(service.answer(msg, [], None, None, "app:test"))
+    request.assert_not_called()
+    assert result.get("open") == destination
+    assert result["answer"] and not result.get("watch") and not result.get("workflow_request")
+
+
+def test_missing_provider_only_routes_exact_checks(monkeypatch):
+    monkeypatch.setattr(pi, "request", AsyncMock(return_value={}))
+
+    def parse(text):
+        return asyncio.run(pi.parse(question().model_copy(update={"text": text}), None))
+
+    assert parse("Show Nifty 50 market breadth?").scope == "NIFTY"
+    assert parse("Bank Nifty breadth").scope == "BANKNIFTY"
+    assert parse("Latest news").scope == "INFY"
+    assert parse("India economic events").skill == "events"
+    assert parse("Nifty breadth in the last hour") is None
+    assert parse("notify me about news every morning") is None

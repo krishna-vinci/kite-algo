@@ -318,6 +318,8 @@ def parse_question(question: str, previous: dict | None = None) -> dict | None:
     edit = (
         isinstance(previous, dict)
         and previous.get("kind") == "analysis"
+        # "What changed in the last hour?" names a new window, not the last sector or filter.
+        and not (windows and has(r"^(?:what|which stocks) changed (?:in |over |during )?(?:the )?(?:last|past)\b"))
         and parsed
         and not set(re.findall(r"[a-z]+", rest)) - FILLER
         and (cue or not fresh)

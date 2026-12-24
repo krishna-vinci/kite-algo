@@ -9,6 +9,7 @@ const state = vi.hoisted(() => ({
   search: "",
   ideas: {} as Record<string, unknown>,
   approvals: {} as Record<string, unknown>,
+  marks: [] as unknown[],
 }));
 
 vi.mock("next/navigation", () => ({ useSearchParams: () => new URLSearchParams(state.search) }));
@@ -16,7 +17,7 @@ vi.mock("next/link", async () => {
   const react = await import("react");
   return { default: ({ children, ...props }: React.ComponentProps<"a">) => react.createElement("a", props, children) };
 });
-vi.mock("@/features/ideas/hooks/use-ideas", () => ({ useIdeas: () => state.ideas }));
+vi.mock("@/features/ideas/hooks/use-ideas", () => ({ useIdeas: () => state.ideas, useCachedMarks: () => state.marks }));
 vi.mock("@/features/strategies/hooks/use-strategies-v2", () => ({ useStrategiesV2: () => state.approvals }));
 vi.mock("@/lib/owner/queries", () => ({ useNow: () => new Date("2026-01-15T06:00:00Z") }));
 
@@ -43,6 +44,7 @@ const section = (html: string, label: string) => html.split(`<section aria-label
 
 beforeEach(() => {
   state.search = "";
+  state.marks = [];
   state.approvals = { data: { strategies: [] }, isError: false };
 });
 
@@ -64,6 +66,38 @@ describe("strategies list", () => {
     expect(render([{ ...row, mode: "live" }])).toContain("+₹200");
     expect(render([{ ...row, pnl: { ...pnl, as_of: "2026-01-15T04:59:59Z" } }])).toContain("+₹200");
     expect(render([{ ...row, pnl: { ...pnl, today: null, total: null } }])).toContain("Not available");
+  });
+
+  it("keeps the newest amounts after a failed overview refresh and after visiting the strategy", () => {
+    const item = idea({ sole_setup_id: "s", books: [book({ open_run_count: 1 })] });
+    const pnl = { as_of: "2026-01-15T05:00:13Z", today: -6.5, total: 93.5 };
+    state.approvals = { data: { strategies: [{ strategy_id: "s", mode: "live", pnl }] }, isError: true };
+    const failed = section(show([item]), "Real money");
+    expect(failed).toContain("+₹93.50");
+    expect(failed).toContain("As of 10:30:13");
+    state.marks = [{ id: "s", mode: "live", pnl_today: 5, pnl_total: 105, as_of: "2026-01-15T05:00:20Z" }];
+    const visited = section(show([item]), "Real money");
+    expect(visited).toContain("+₹105");
+    expect(visited).toContain("As of 10:30:20");
+  });
+
+  it("refreshes each mode of a mixed strategy from its own setup and still links to the strategy", () => {
+    const item = idea({ setup_count: 2, sole_setup_id: null, books: [
+      book({ sole_setup_id: "s1" }),
+      book({ mode: "paper", sole_setup_id: "s2", pnl_total: 4000 }),
+    ] });
+    const at = "2026-01-15T05:00:13Z";
+    state.approvals = { data: { strategies: [
+      { strategy_id: "s1", mode: "live", pnl: { today: -6.5, total: 93.5, as_of: at } },
+      { strategy_id: "s2", mode: "paper", pnl: { today: null, total: null, as_of: at } },
+    ] }, isError: false };
+    const html = show([item]);
+    expect(section(html, "Real money")).toContain("+₹93.50");
+    expect(section(html, "Practice")).toContain("Not available");
+    expect(section(html, "Practice")).not.toContain("₹");
+    expect(html).toContain('href="/strategies/ideas/idea_1"');
+    expect(html).not.toContain('href="/strategies/s1');
+    expect(html).not.toContain('href="/strategies/s2');
   });
 
   it("opens a sole setup by ID and keeps the filter without guessing from names", () => {

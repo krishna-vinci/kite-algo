@@ -10,7 +10,7 @@ import { QuestionBox } from "@/features/assistant/components/chat";
 import { Evidence, istTime } from "@/features/assistant/components/evidence";
 import { MarketContext } from "@/features/assistant/components/market-context";
 import { NiftyReport } from "@/features/assistant/components/report";
-import { ResultView } from "@/features/assistant/components/workflows";
+import { PLACES, ResultView } from "@/features/assistant/components/workflows";
 import { getToday, getWorkflowRun, markSeen, type Today, type TodayNotice, type WorkflowRun } from "@/features/assistant/lib/api";
 import { cn } from "@/lib/utils";
 
@@ -193,7 +193,6 @@ export function TodayView() {
           <div className="mt-2 flex flex-col gap-3">
             {otherChanges.length ? <ul className="list-disc pl-5">{otherChanges.map((c) => <li key={c}>{c}</li>)}</ul> : null}
             {otherNotices.length ? <ul className="flex flex-col gap-3">{otherNotices.map((n) => <li key={n.id}><Notice n={n} /></li>)}</ul> : null}
-            <p className="text-xs text-muted-foreground">Saved results stay in <Link href="/alerts" className={link}>Alerts</Link>.</p>
           </div>
         </details>
       ) : null}
@@ -216,7 +215,7 @@ export function TodayView() {
           {next
             ? `Next check: ${next.title} · ${next.next_run ? istTime(next.next_run) : "time unknown"}${later.length ? ` (+${later.length} more)` : ""}`
             : paused ? "Scheduled checks are paused." : "No scheduled workflow is active: none saved, or all paused."}
-          {paused ? null : <> · <Link href="/assistant?tab=workflows" className={link}>Manage workflows</Link></>}
+          {paused ? null : <> · <Link href={PLACES.updates.href} className={link}>Manage reports and rules</Link> · <Link href={PLACES.screeners.href} className={link}>Manage screeners</Link></>}
         </p>
         <p className="flex flex-wrap gap-x-4 gap-y-1">
           <Link href="/alerts" className={link}>Alerts</Link>

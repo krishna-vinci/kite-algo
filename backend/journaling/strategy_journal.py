@@ -154,6 +154,7 @@ def _scope_lock(db):
 def load_trades(
     db, *, environment, cutoff, owner=None, strategy_id=None, idea_id=None,
     day_start=None, historical=False, persist=False, observations=True, open_costs=None, open_costs_by_setup=None,
+    include_worker_ids=False,
 ):
     trades, incidents = [], []
     if persist:
@@ -229,7 +230,8 @@ def load_trades(
                 ]
         for trade in account_trades:
             trade.pop("_key")
-            trade.pop("_worker_ids")
+            if not include_worker_ids:
+                trade.pop("_worker_ids")
         trades.extend(account_trades)
     return trades, sorted(incidents, key=lambda incident: incident["first_at"])
 

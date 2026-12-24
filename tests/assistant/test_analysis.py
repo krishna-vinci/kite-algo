@@ -769,3 +769,11 @@ def test_explicit_daily_filters_join_by_symbol_before_screening(monkeypatch, int
     assert result["card"]["as_of"] == FRESH["card"]["as_of"]
     with pytest.raises(ValueError):
         analysis.validate({**recipe, "filters": ["rsi_gt_55", "rsi_lt_50"]})
+
+
+def test_broad_window_question_resets_earlier_sector_and_direction():
+    prior = parse_question("NIFTY 50 IT losers over the last 15 minutes")
+    fresh = parse_question("What changed in the last hour?", prior)
+    assert (fresh["windows"], fresh["sector"], fresh["direction"]) == ([60], None, "all")
+    edit = parse_question("Change that to 30 minutes", prior)
+    assert (edit["windows"], edit["sector"], edit["direction"]) == ([30], "tech", "losers")

@@ -79,17 +79,16 @@ def test_chat_and_preference_boundaries(sessions, monkeypatch):
     assert first.status_code == 200, first.text
     assert "1 of 1" in first.json()["answer"]
     assert client.post(url + "/turn", json=body).json() == first.json()
-    assert calls == [
-        (
-            "interpret",
-            dict(
-                session=body["thread_id"].replace("-", ""),
-                text="Breadth?",
-                scope="NIFTY",
-                previous=None,
-            ),
-        )
-    ]
+    assert [kind for kind, _ in calls] == ["interpret", "explain"]
+    session = calls[0][1]["session"]
+    assert session != body["thread_id"].replace("-", "")
+    assert len(bytes.fromhex(session)) == 16
+    assert calls[0][1] == dict(
+        session=session, text="Breadth?", scope="NIFTY", previous=None
+    )
+    assert set(calls[1][1]) == {"facts", "question"}
+    for key in ("thread_id", "message_id"):
+        assert body[key] not in str(calls)
     assert (
         client.post(url + "/turn", json={**body, "owner": "other"}).status_code == 422
     )

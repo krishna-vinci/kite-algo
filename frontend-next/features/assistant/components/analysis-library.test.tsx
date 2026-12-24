@@ -54,7 +54,7 @@ describe("AnalysisLibrary", () => {
     expect(screen.queryByText("Idea")).not.toBeInTheDocument();
     expect(screen.queryByText("Morning brief")).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole("tab", { name: "AI drafts" }));
+    await user.click(screen.getByRole("tab", { name: "Drafts" }));
     await user.click(screen.getByRole("button", { name: "Move to My screeners" }));
 
     expect(workflowAction).toHaveBeenCalledWith("b", "promote", 3);
@@ -285,7 +285,7 @@ describe("AnalysisLibrary", () => {
     expect(await screen.findByRole("article", { name: "Idea" })).toHaveTextContent(/Last scheduled check .* 4 movers/);
     expect(screen.queryByRole("link", { name: "Screeners" })).not.toBeInTheDocument(); // the way back is named Alerts
     for (const link of screen.getAllByRole("link", { name: "Alerts" })) expect(link).toHaveAttribute("href", "/alerts");
-    expect(screen.getByRole("tab", { name: "AI drafts" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tab", { name: "Drafts" })).toHaveAttribute("aria-selected", "true");
     expect(workflowAction).not.toHaveBeenCalled();
   });
 
@@ -551,7 +551,7 @@ describe("AnalysisLibrary", () => {
       await user.click(screen.getByRole("button", { name: "Preview" }));
       await screen.findByRole("region", { name: "Screener preview" });
 
-      await user.click(screen.getByRole("tab", { name: "AI drafts" }));
+      await user.click(screen.getByRole("tab", { name: "Drafts" }));
       expect(screen.getAllByRole("article")).toHaveLength(1);
       expect(screen.queryByRole("group", { name: "Edit screener" })).not.toBeInTheDocument();
       for (const action of ["New screener", "Edit", "Save as copy"]) expect(screen.getByRole("button", { name: action })).toBeDisabled();
@@ -572,7 +572,7 @@ describe("AnalysisLibrary", () => {
       list(row("a", { schedule: "interval", placement: "draft" }));
       const user = userEvent.setup();
       render(<AnalysisLibrary />);
-      await user.click(screen.getByRole("tab", { name: "AI drafts" }));
+      await user.click(screen.getByRole("tab", { name: "Drafts" }));
       const actions = ["Move to My screeners", "Pause", "Archive"];
       await user.click(await screen.findByRole("button", { name: "Edit" }));
       for (const action of actions) expect(screen.getByRole("button", { name: action })).toBeDisabled();

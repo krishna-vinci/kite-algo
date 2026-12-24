@@ -13,16 +13,37 @@ export async function POST(request: Request) {
   const token = Buffer.from(request.headers.get("authorization") ?? "");
   const expected = Buffer.from(`Bearer ${secret}`);
   if (token.length !== expected.length || !timingSafeEqual(token, expected)) return failure(403);
-  if (busy >= 2) return failure(429);
   const length = Number(request.headers.get("content-length"));
   if (!Number.isInteger(length) || length <= 0 || length > 8192) return failure(413);
   const body = await request.json().catch(() => null);
   if (!body || typeof body !== "object") return failure(400);
-  busy++;
+  const inference = body.kind !== "status";
+  if (inference && busy >= 2) return failure(429);
+  if (inference) busy++;
   try {
     const pi = await import("@/lib/server/assistant/pi");
     const signal = AbortSignal.any([request.signal, AbortSignal.timeout(15000)]);
     if (body.kind === "status") return Response.json(pi.capabilities());
+    if (body.kind === "explain") {
+      const { question, facts } = body;
+      if (typeof question !== "string" || !question.trim() || question.length > 300 ||
+          !Array.isArray(facts) || facts.length < 3 || facts.length > 12 ||
+          !facts.every(pi.isFact) || new Set(facts.map(f => f.id)).size !== facts.length) return failure(400);
+      return Response.json(await pi.explain(question, facts, signal));
+    }
+    if (body.kind === "plan_research" && Object.keys(body).length === 2 && pi.isToolList(body.topics)) {
+      return Response.json(await pi.planResearch(body.topics, signal));
+    }
+    if (body.kind === "synthesise") {
+      const { facts } = body;
+      if (Object.keys(body).length !== 2 || !Array.isArray(facts) || facts.length < 2 || facts.length > 12 ||
+          !facts.every(pi.isResearchFact) || new Set(facts.map(f => f.id)).size !== facts.length) return failure(400);
+      return Response.json(await pi.synthesise(facts, signal));
+    }
+    if (body.kind === "notebook" && Object.keys(body).length === 2 && typeof body.instruction === "string" &&
+        body.instruction.trim() && body.instruction.length <= 800) {
+      return Response.json(await pi.suggestNotebook(body.instruction, signal));
+    }
     if (body.kind === "interpret" && typeof body.session === "string" && /^[a-f0-9]{32}$/.test(body.session) && typeof body.text === "string" && body.text.length <= 800) {
       const { text, scope, previous } = body;
       return Response.json(await pi.interpret({ text, scope, previous }, signal, body.session));
@@ -42,6 +63,6 @@ export async function POST(request: Request) {
   } catch {
     return failure(503);
   } finally {
-    busy--;
+    if (inference) busy--;
   }
 }

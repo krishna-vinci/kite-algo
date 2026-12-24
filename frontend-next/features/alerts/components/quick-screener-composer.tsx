@@ -19,7 +19,7 @@ import Link from "next/link";
 import { AlertCircleIcon, CheckIcon, InfoIcon, PlayIcon } from "lucide-react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useRouter } from "next/navigation";
-import { useRef, useState } from "react";
+import { useState } from "react";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -33,6 +33,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { screenerLinks } from "@/features/alerts/lib/screener-links";
 import { AlertsPageHeader } from "@/features/alerts/components/alerts-page-header";
 import { useDirtyGuard } from "@/features/alerts/lib/use-dirty-guard";
 import { ConditionEditor } from "@/features/alerts/components/condition-editor";
@@ -66,6 +67,7 @@ function generatedName(universeNames: string[], condition: string, topN: number)
 
 export function QuickScreenerComposer({ scope }: { scope: string | null }) {
   const router = useRouter();
+  const { classic, scopeQuery, advanced } = screenerLinks(scope);
   const capabilitiesQuery = useAlertsCapabilities(scope);
   const channelsQuery = useAlertsChannels(scope);
 
@@ -158,7 +160,7 @@ export function QuickScreenerComposer({ scope }: { scope: string | null }) {
           reason: alertsErrorMessage(error, "activation was refused"),
         };
       }
-      router.push(`/alerts/screeners/${created.workflow_id}`);
+      router.push(`/alerts/screeners/${created.workflow_id}${scopeQuery}`);
       return { kind: "saved" as const, workflowId: created.workflow_id };
     },
     onSuccess: (result) => {
@@ -187,11 +189,10 @@ export function QuickScreenerComposer({ scope }: { scope: string | null }) {
   return (
     <div className="flex flex-col gap-5 pb-8">
       <AlertsPageHeader
-        backHref="/alerts"
+        backHref={classic}
         onBack={attemptExit}
         trail={[
-          { label: "Alerts", href: "/alerts" },
-          { label: "Screeners", href: "/alerts/screeners" },
+          { label: "Classic screeners", href: classic },
           { label: "New screener" },
         ]}
       />
@@ -205,7 +206,7 @@ export function QuickScreenerComposer({ scope }: { scope: string | null }) {
           <AlertTitle>Draft saved</AlertTitle>
           <AlertDescription>
             It will not run until you switch it on.{" "}
-            <Link className="underline" href={`/alerts/screeners/${outcome.workflowId}`}>
+            <Link className="underline" href={`/alerts/screeners/${outcome.workflowId}${scopeQuery}`}>
               Open the screener
             </Link>
           </AlertDescription>
@@ -217,7 +218,7 @@ export function QuickScreenerComposer({ scope }: { scope: string | null }) {
           <AlertTitle>Saved as a draft. Turning it on failed</AlertTitle>
           <AlertDescription className="flex flex-col gap-2">
             <span>{outcome.reason}</span>
-            <Link className="underline" href={`/alerts/screeners/${outcome.workflowId}`}>
+            <Link className="underline" href={`/alerts/screeners/${outcome.workflowId}${scopeQuery}`}>
               Open the draft to retry activation
             </Link>
           </AlertDescription>
@@ -444,7 +445,7 @@ export function QuickScreenerComposer({ scope }: { scope: string | null }) {
           </Button>
           <Link
             className="text-xs underline text-muted-foreground"
-            href="/alerts/screeners/new?mode=advanced"
+            href={advanced}
           >
             Need more conditions, attachments or a different clock? Use the advanced editor
           </Link>

@@ -80,6 +80,22 @@ describe("follow-ups", () => {
     return { user, sent, from, send };
   }
 
+  it("shows local checks on quota loss and recovers on the next successful question without a reload", async () => {
+    const status = { ...ON };
+    const { from, send, sent } = await start(({ text }) => {
+      status.chat = text !== "unavailable";
+      return { skill: status.chat ? "breadth" : "unsupported" };
+    }, status);
+    await from("NIFTY");
+    await send("unavailable");
+    expect(await screen.findByText(/AI is unavailable/)).toBeTruthy();
+    expect(screen.getByText("NIFTY brief").closest("details")).toBeNull();
+    await send("recovered");
+    await waitFor(() => expect(screen.queryByText(/AI is unavailable/)).toBeNull());
+    expect(screen.getByText("Answer to unavailable")).toBeTruthy();
+    expect(sent.map((m) => m.text)).toEqual(["unavailable", "recovered"]);
+  });
+
   it("stays in the chat for the same instrument and starts a new one for another", async () => {
     const { sent, from, send } = await start();
     await from("INFY");
@@ -181,7 +197,7 @@ describe("follow-ups", () => {
       // The quick checks are folded only when the model can answer.
       expect(Boolean(screen.getByText("NIFTY brief").closest("details"))).toBe(status.chat);
       expect([...fold.querySelectorAll("button")].map((b) => b.textContent)).toEqual([
-        HOUR, "NIFTY 50 price velocity over 15 minutes, 1 hour, 2 hours, 5 hours", "NIFTY 50 IT stocks EMA 8, 16, 50 and RSI 14", SESSION, "Show Zerodha bulletins",
+        HOUR, "Investigate NIFTY 50 breadth and what drove the last hour", "NIFTY 50 price velocity over 15 minutes, 1 hour, 2 hours, 5 hours", "NIFTY 50 IT stocks EMA 8, 16, 50 and RSI 14", SESSION, "Show Zerodha bulletins",
       ]);
       await user.click(examples()!);
       await user.click(screen.getByRole("button", { name: HOUR }));
@@ -226,7 +242,7 @@ describe("follow-ups", () => {
       expect(examples()).toBeTruthy();
 
       await user.click(screen.getByText("Quick checks"));
-      await user.click(screen.getByRole("button", { name: "Workflow" }));
+      await user.click(screen.getByRole("button", { name: "New schedule" }));
       expect(examples()).toBeNull();
     });
   });
@@ -459,7 +475,7 @@ describe("assistant", () => {
     const user = userEvent.setup();
     render(app());
     await user.click(await screen.findByRole("button", { name: "Ask about INFY" }));
-    expect(screen.getByText(/sent to DeepSeek.*public headlines go to Jev/)).toBeTruthy();
+    expect(screen.getByText(/DeepSeek may receive.*public market figures.*public headlines go to Jev/)).toBeTruthy();
     await user.type(screen.getByRole("textbox", { name: "Ask about INFY" }), "Is it broad?{Enter}");
 
     expect(await screen.findByText("2 missing")).toBeTruthy();
@@ -538,7 +554,7 @@ describe("assistant", () => {
     const fetchMock = mockApi(ON, (url, init) => (init.method === "PATCH" ? json({}) : url.endsWith("/watches") ? json({ watches: [row], notifications: [] }) : undefined));
     const user = userEvent.setup();
     render(app());
-    await user.click(await screen.findByText(/Assistant follows/));
+    await user.click(await screen.findByText("Reports, rules and follows"));
     await user.click(await screen.findByRole("button", { name: "Pause" }));
     const [url, init] = find(fetchMock, "/watches/w1", "PATCH")!;
     expect(url).toContain("/api/assistant/watches/w1");
@@ -549,7 +565,7 @@ describe("assistant", () => {
     const timers = vi.spyOn(globalThis, "setInterval");
     const fetchMock = mockApi(ON);
     render(app());
-    await screen.findByText(/Assistant follows/);
+    await screen.findByText("Reports, rules and follows");
     const watchGets = () => fetchMock.mock.calls.filter(([url, init]) => url.endsWith("/watches") && !init?.method).length;
     expect(watchGets()).toBe(1);
     // Follows and workflows each poll on their own timer.

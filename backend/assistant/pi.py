@@ -2,6 +2,7 @@
 
 import os
 import re
+import secrets
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
@@ -49,13 +50,14 @@ class Analysis(BaseModel):
 class Intent(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     skill: Literal[
-        "breadth", "news", "events", "nifty", "workflow", "analysis", "unsupported"
+        "breadth", "news", "events", "nifty", "workflow", "analysis", "explain", "unsupported"
     ]
     scope: str = Field(pattern=r"^[A-Z0-9][A-Z0-9&.-]{0,29}$")
     detail: Literal["overview", "advances", "declines", "results", "changes"] = (
         "overview"
     )
     follow: bool = False
+    angle: Literal["summary", "explain", "standout", "drivers", "offsets", "breadth", "contrast"] | None = None
     workflow: str | None = Field(None, min_length=1, max_length=300)
     below: int | None = Field(None, ge=1, le=50)
     analysis: dict[str, Any] | None = None
@@ -67,6 +69,10 @@ class Intent(BaseModel):
 
     @model_validator(mode="after")
     def exact_analysis(self):
+        if (self.skill == "explain") != (self.angle is not None):
+            raise ValueError("Explanation angle and skill must match")
+        if self.angle and (self.follow or self.detail != "overview" or self.workflow or self.below):
+            raise ValueError("Explanations cannot include actions")
         if (self.skill == "analysis") != (self.analysis is not None):
             raise ValueError("Analysis fields and skill must match")
         if self.analysis and (
@@ -215,7 +221,7 @@ async def request(kind, **values):
         return {}
     try:
         async with httpx.AsyncClient(
-            timeout=2 if kind == "status" else 17, trust_env=False
+            timeout=httpx.Timeout(2 if kind == "status" else 17, connect=1), trust_env=False
         ) as client:
             response = await client.post(
                 origin + "/internal/assistant/infer",
@@ -226,6 +232,24 @@ async def request(kind, **values):
             return data if isinstance(data, dict) else {}
     except (httpx.HTTPError, ValueError):
         return {}
+
+
+def _direct_check(message):
+    """Only exact equivalents of the local buttons. Never drop a time window or filter."""
+    question = " ".join(message.text.lower().split()).strip(" .?!")
+    question = re.sub(r"^(?:please )?(?:show|check|get)(?: me)? (?:the )?", "", question)
+    if question in {"news", "latest news", "stock news"}:
+        return Intent(skill="news", scope=message.scope)
+    if question in {"events", "india events", "india economic events", "economic calendar"}:
+        return Intent(skill="events", scope="IN")
+    if question in {"nifty brief", "nifty 50 brief"}:
+        return Intent(skill="nifty", scope="NIFTY")
+    match = re.fullmatch(r"(?:(nifty(?: 50)?|bank ?nifty|nifty bank) )?(?:market )?breadth", question)
+    if match:
+        index = match[1]
+        scope = ("BANKNIFTY" if "bank" in index else "NIFTY") if index else message.scope
+        return Intent(skill="breadth", scope=scope)
+    return None
 
 
 async def parse(message, previous):
@@ -240,14 +264,21 @@ async def parse(message, previous):
     )
     data = await request(
         "interpret",
-        session=message.thread_id.hex,
+        session=secrets.token_hex(16),
         text=message.text,
         scope=message.scope,
         previous=prior,
     )
+    if not data:
+        return _direct_check(message)
     try:
         intent = Intent.model_validate(data)
     except ValueError:
+        return None
+    if intent.angle and (
+        intent.scope != message.scope or UNSUPPORTED.search(message.text.lower())
+        or re.search(r"\d|\b(?:today|now|hours?|minutes?|days?|weeks?|months?|last|latest|refresh)\b", message.text, re.I)
+    ):
         return None
     if intent.analysis and not grounded(message.text, intent.analysis):
         return None

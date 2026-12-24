@@ -3,7 +3,7 @@ import { fireEvent, render, screen, within } from "@testing-library/react";
 import type { ReactElement } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { AlertsListPage } from "./alerts-list-page";
+import { AlertsListPage, ClassicScreeners } from "./alerts-list-page";
 import type { AlertsWorkflowSummary } from "@/features/alerts/types";
 
 const replaceMock = vi.fn();
@@ -107,8 +107,19 @@ function workflow(partial: Partial<AlertsWorkflowSummary> = {}): AlertsWorkflowS
   };
 }
 
+const screener = () =>
+  workflow({
+    workflow_id: "s-1",
+    name: "Gap scan",
+    kind: "screener",
+    instruments: [],
+    instrument_summary: "NIFTY 50",
+    has_universe: true,
+  });
+
 beforeEach(() => {
   vi.clearAllMocks();
+  window.history.pushState({}, "", "/");
   vi.mocked(fetchAlertsScopes).mockResolvedValue({
     ok: true,
     scopes: [{ scope: "paper-a", is_default: true, has_data: true }],
@@ -227,6 +238,54 @@ describe("AlertsListPage", () => {
 
     expect(await screen.findByText("Could not load alerts")).toBeInTheDocument();
     expect(screen.getByText("boom")).toBeInTheDocument();
+  });
+
+  it("leaves screeners to the Screeners page and links there", async () => {
+    vi.mocked(fetchAlertsWorkflows).mockResolvedValue({
+      ok: true,
+      scope: "paper-a",
+      workflows: [workflow(), screener()],
+    } as never);
+
+    renderPage();
+
+    expect(await screen.findByText("NIFTY breakout")).toBeInTheDocument();
+    expect(screen.queryByText("Gap scan")).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Screeners" })).toHaveAttribute("href", "/alerts/screeners");
+    expect(screen.queryByRole("link", { name: /new screener/i })).not.toBeInTheDocument();
+  });
+
+  it("lists only the chosen account's classic screeners, with links that keep it", async () => {
+    window.history.pushState({}, "", "/alerts/screeners?view=classic&scope=paper-b");
+    vi.mocked(fetchAlertsScopes).mockResolvedValue({
+      ok: true,
+      scopes: [
+        { scope: "paper-a", is_default: true, has_data: true },
+        { scope: "paper-b", is_default: false, has_data: true },
+      ],
+      note: "",
+    } as never);
+    vi.mocked(fetchAlertsWorkflows).mockResolvedValue({
+      ok: true,
+      scope: "paper-b",
+      workflows: [workflow(), screener()],
+    } as never);
+
+    renderPage(<ClassicScreeners />);
+
+    expect(await screen.findByRole("link", { name: "Gap scan" })).toHaveAttribute(
+      "href",
+      "/alerts/screeners/s-1?scope=paper-b",
+    );
+    expect(screen.getByRole("link", { name: /new classic screener/i })).toHaveAttribute(
+      "href",
+      "/alerts/screeners/new?scope=paper-b",
+    );
+    expect(screen.queryByText("NIFTY breakout")).not.toBeInTheDocument();
+    expect(screen.queryByRole("tablist")).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { level: 1 })).not.toBeInTheDocument();
+    expect(fetchAlertsWorkflows).toHaveBeenCalledTimes(1);
+    expect(fetchAlertsWorkflows).toHaveBeenCalledWith({ scope: "paper-b", includeArchived: false });
   });
 
   it("exposes the archived toggle and the new-alert entry point", async () => {

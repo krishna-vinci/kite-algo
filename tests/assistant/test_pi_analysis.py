@@ -143,3 +143,12 @@ def test_prior_private_fields_are_not_sent(monkeypatch):
     for skill in ("journal", "exposure", "analysis"):
         _, infer = ask(monkeypatch, text, fields, dict(prior, skill=skill))
         assert infer.await_args.kwargs["previous"] is None
+
+
+def test_explanation_cannot_replace_a_new_period_scope_or_action(monkeypatch):
+    intent = dict(skill="explain", scope="NIFTY", angle="offsets")
+    text = "Which names were pulling in the other direction?"
+    assert ask(monkeypatch, text, None, **intent)[0].angle == "offsets"
+    assert ask(monkeypatch, "Show the last hour", None, **intent)[0] is None
+    for extra in [dict(scope="BANKNIFTY"), dict(follow=True), dict(angle="trade")]:
+        assert ask(monkeypatch, text, None, **(intent | extra))[0] is None

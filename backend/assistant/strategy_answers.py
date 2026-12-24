@@ -400,6 +400,194 @@ def _source_rules(source):
     return sorted(rules)
 
 
+# Plain words for recognized code shapes only. Anything else stays as code.
+
+_COMPARE = {
+    ast.Eq: "equals", ast.NotEq: "differs from", ast.Lt: "is below", ast.LtE: "is at most",
+    ast.Gt: "is above", ast.GtE: "is at least", ast.In: "is in", ast.NotIn: "is not in",
+}
+_HEADING = "What the saved code checks:"
+_MATCHING = "Matching lines, in plain words:"
+# The last two head answers saved before plain words were added.
+_HEADS = (_HEADING, _MATCHING, "Conditions in the saved code:", "Matching lines in the saved code:")
+
+
+def _operand(node):
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        base = _operand(node.value) if isinstance(node.value, (ast.Name, ast.Attribute)) else None
+        return base and f"{base}.{node.attr}"
+    if isinstance(node, ast.Constant):
+        if node.value == "[text]":
+            return "hidden text"
+        return repr(node.value) if type(node.value) in (str, int, float, bool, type(None)) else None
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        value = _operand(node.operand)
+        return value and f"-{value}"
+    if isinstance(node, ast.Tuple):
+        values = [_operand(v) for v in node.elts]
+        return f"({', '.join(values)})" if values and all(values) else None
+    if isinstance(node, ast.Call) and _operand(node.func) == "len" and len(node.args) == 1:
+        value = _operand(node.args[0])
+        return value and f"the count of {value}"
+    return None
+
+
+def _condition(node, nested=False):
+    if isinstance(node, ast.BoolOp) and not nested:
+        parts = [_condition(v, True) for v in node.values]
+        joiner = " and " if isinstance(node.op, ast.And) else " or "
+        return joiner.join(parts) if all(parts) else None
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        value = _operand(node.operand)
+        return value and f"{value} is false, zero or empty"
+    if isinstance(node, ast.Compare) and len(node.ops) == 1:
+        op, left, right = node.ops[0], _operand(node.left), _operand(node.comparators[0])
+        if left is None or right is None:
+            return None
+        if isinstance(op, (ast.Is, ast.IsNot)):
+            if right != "None":
+                return None
+            return f"{left} has {'no' if isinstance(op, ast.Is) else 'a'} value"
+        return f"{left} {_COMPARE[type(op)]} {right}"
+    if isinstance(node, (ast.Name, ast.Attribute)) and (value := _operand(node)):
+        return f"{value} is true or not empty"
+    return None
+
+
+def _lead(step):
+    """How the first step under a condition reads."""
+    if isinstance(step, ast.Continue):
+        return "Skips to the next item if"
+    if isinstance(step, ast.Break):
+        return "Ends a loop if"
+    value = getattr(step, "value", None)
+    called = _operand(value.func) if isinstance(value, ast.Call) else None
+    if isinstance(step, ast.Return):
+        if value is None or (isinstance(value, ast.Constant) and value.value is None):
+            return "Returns early if"
+        return f"Calls {called} and returns if" if called else "Returns a result if"
+    if isinstance(step, ast.Expr) and called:
+        return f"Calls {called} if"
+    targets = getattr(step, "targets", None) or [getattr(step, "target", None)]
+    name = _operand(targets[0]) if len(targets) == 1 else None
+    return f"Updates {name} if" if name else "Runs a step if"
+
+
+def _restate(rule):
+    """(lead, phrase) for a recognized line, else None."""
+    if rule.endswith("..."):  # Cut short, so its meaning is not known.
+        return None
+    try:
+        if not rule.startswith("if "):
+            node = ast.parse(rule).body[0]
+            return ("Fixed values:", rule) if isinstance(node, (ast.Assign, ast.AnnAssign)) else None
+        test, _, step = rule[3:].partition(" then ")
+        condition = _condition(ast.parse(test, mode="eval").body)
+        if not condition:
+            return None
+        return _lead(ast.parse(step).body[0]) if step else "Checks whether", condition
+    except (SyntaxError, ValueError, IndexError, RecursionError, MemoryError):
+        return None
+
+
+def _plain_rules(rules, heading):
+    """A short reading of which checks exist. It never says that one was met."""
+    groups, used = {}, 0
+    for number, rule in rules:
+        if used < 6 and (found := _restate(rule)):
+            groups.setdefault(found[0], []).append(f"{found[1]} (line {number})")
+            used += 1
+    joiners = {"Fixed values:": ", ", "Checks whether": ", or whether "}
+    lines = [heading]
+    lines += [f"• {lead} {joiners.get(lead, ', or if ').join(found)}." for lead, found in groups.items()]
+    if not used:
+        lines.append("• These lines are too complex to restate safely. See the code lines.")
+    elif len(rules) > used:
+        lines.append(f"• Other code lines not restated here: {len(rules) - used}.")
+    if any(rule.startswith("if ") for _, rule in rules):
+        lines.append("• Some checks may apply only after earlier ones.")
+    return lines
+
+
+# A request to shorten the last answer, with no new subject in it.
+_PLAINLY = r"(?:in )?(?:plain|simple) (?:english|words|terms|language)"
+_SUMMARY = re.compile(
+    r"(?:(?:please|can you|could you|just|ok|okay|and|so|now) )*"
+    r"(?:(?:summari[sz]e|simplify|shorten|recap)(?: (?:it|this|that|the (?:last )?answer|the above))?"
+    r"|(?:explain|say|put|write)(?: (?:it|this|that))?(?: more)? (?:simply|briefly|" + _PLAINLY + r")"
+    r"|" + _PLAINLY +
+    r"|(?:(?:give me|i need|can i have) )?(?:a )?(?:(?:short|brief|proper|simple|quick) )?summary"
+    r"|(?:a )?(?:short|brief|simple|simpler|shorter) version"
+    r"|(?:make (?:it|this|that) )?(?:simpler|shorter)"
+    r"|tl ?dr)"
+    r"(?: (?:properly|please|again|briefly|simply|better|for me|" + _PLAINLY + r"))*"
+)
+_CODE_LINE = re.compile(r"- Line (\d+): (.*)")
+_FROM = "From the earlier answer:"
+MEMORY = "Approved strategy memory"
+
+
+def _shorten(block):
+    lines = block.split("\n")
+    code = [(i, int(m[1]), m[2]) for i, line in enumerate(lines) if (m := _CODE_LINE.fullmatch(line))]
+    if code:
+        def kept(part):
+            return [x for x in part if not x.startswith("• ") and x not in _HEADS and not _CODE_LINE.fullmatch(x)]
+
+        first = code[0][0]
+        heading = _MATCHING if any(x.startswith("Matching lines") for x in lines) else _HEADING
+        return "\n".join([
+            *kept(lines[:first]),
+            *_plain_rules([(n, rule) for _, n, rule in code], heading),
+            *(lines[i] for i, _, _ in code),
+            *kept(lines[first:]),
+        ])
+    # Headlines and caveats all stay. Only long lists are cut.
+    short, items = [], 0
+    for line in lines:
+        items += line.startswith("- ")
+        if not (line.startswith("- ") and items > 4):
+            short.append(line)
+    if items > 4:
+        short.append(f"{items - 4} more are in the earlier answer.")
+    return "\n".join(short)
+
+
+def follow_up(question, turns):
+    """A shorter reading of the last answer in this thread, or None for any other question.
+
+    Only the saved text is used. No record, code, market data or model is read again.
+    """
+    if not _SUMMARY.fullmatch(" ".join(re.sub(r"[^a-z0-9]+", " ", question.lower()).split())):
+        return None
+    # Refusals and offers to save are passed over. A failed read is not.
+    prior = next((
+        t for t in reversed(turns)
+        if t.get("answer") and not t.get("preview")
+        and (t.get("sources") or t.get("intent") not in (None, "unsupported"))
+    ), None)
+    nothing = dict(sources=[], intent="unsupported", engine="local")
+    if not prior or not prior.get("sources"):
+        return dict(nothing, answer="There is no earlier answer to summarise here. Ask about rules, a decision or holdings first.")
+    sources = [s for s in prior["sources"] if s != MEMORY]
+    if prior.get("intent") == "memory" or not sources:
+        return dict(nothing, answer="Saved notes are not repeated in summaries.")
+    blocks = prior["answer"].split("\n\nYour note · ")[0].split("\n\n")
+    skip = (_FROM, "General AI context · ", "Saved research notes")
+    body = [_shorten(b) for b in blocks if not b.startswith(skip)]
+    turn = dict(
+        answer=redact_text("\n\n".join([_FROM, *body])),
+        sources=sources,
+        intent=prior.get("intent", "unsupported"),
+        engine="local",
+    )
+    if prior.get("as_of"):
+        turn["as_of"] = prior["as_of"]
+    return turn
+
+
 def _rules(db, ctx, owner, scope, question):
     source = db.scalar(
         text("""
@@ -419,11 +607,12 @@ def _rules(db, ctx, owner, scope, question):
         return ["The saved code could not be read as Python."], ["Saved code"]
     if not rules:
         return ["No simple condition was found in the saved code."], ["Saved code"]
-    skip = {"what", "when", "does", "rule", "rules", "strategy", "that", "this", "with", "then"}
+    skip = {"what", "when", "does", "rule", "rules", "strategy", "that", "this", "with", "then",
+            "summarise", "summarize", "explain", "simple", "plain", "words", "properly"}
     words = set(re.findall(r"[a-z]{4,}", question.lower())) - skip
     matched = [r for r in rules if any(w in r[1].lower() for w in words)]
     shown = matched or rules
-    lines = ["Matching lines in the saved code:" if matched else "Conditions in the saved code:"]
+    lines = _plain_rules(shown[:12], _MATCHING if matched else _HEADING)
     lines += [f"- Line {n}: {rule}" for n, rule in shown[:12]]
     if len(shown) > 12:
         lines.append(f"{len(shown) - 12} more are not shown.")

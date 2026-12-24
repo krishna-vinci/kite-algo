@@ -42,11 +42,34 @@ const REMEMBER = "Remember ";
 const chip = "inline-flex min-h-9 items-center rounded-md border px-2.5 py-1 text-left text-[13px] text-muted-foreground outline-none hover:bg-secondary hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 sm:min-h-8";
 const reason = (error: unknown) => (error instanceof RequestError ? error.message : "The assistant could not be reached.");
 
+const CODE_LINE = /^- Line \d+: /;
+
+/** Prose stays in view. Quoted code lines are folded away until asked for. */
+function Body({ text }: Readonly<{ text: string }>) {
+  const parts: { code: boolean; lines: string[] }[] = [];
+  for (const line of text.split("\n")) {
+    const code = CODE_LINE.test(line);
+    const part = parts.at(-1);
+    if (part?.code === code) part.lines.push(line);
+    else parts.push({ code, lines: [line] });
+  }
+  return parts.map(({ code, lines }, index) => code ? (
+    <details key={index} className="min-w-0 rounded-md border px-2.5">
+      <summary className="min-h-9 cursor-pointer content-center text-[13px] text-muted-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring">
+        Code lines ({lines.length})
+      </summary>
+      <p className="pb-2 font-mono text-xs whitespace-pre-wrap wrap-anywhere">{lines.join("\n")}</p>
+    </details>
+  ) : (
+    <p key={index} className="text-sm whitespace-pre-wrap wrap-anywhere">{lines.join("\n")}</p>
+  ));
+}
+
 function Answer({ turn }: Readonly<{ turn: Turn }>) {
   return (
     <>
       <p className="self-end rounded-lg bg-secondary px-3 py-2 whitespace-pre-wrap wrap-anywhere">{turn.question}</p>
-      <p className="text-sm whitespace-pre-wrap wrap-anywhere">{turn.answer}</p>
+      <Body text={turn.answer} />
       <p className="text-xs wrap-anywhere text-muted-foreground">
         <span className="font-medium">{turn.engine === "ai" ? "AI read the question" : "Local, no AI"}</span>
         {" · as of "}{istTime(turn.as_of)}{" · "}

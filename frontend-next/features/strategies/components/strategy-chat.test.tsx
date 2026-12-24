@@ -156,6 +156,17 @@ it("confirms only the newest offer, and only when pressed", async () => {
   expect(screen.getByRole("button", { name: "Stop monitoring" })).toBeInTheDocument();
 });
 
+it("shows prose first and folds quoted code lines away", async () => {
+  const answer = "What the saved code checks:\n• Returns early if target equals held (line 4).\n- Line 4: if target == held then return\n- Line 6: if not ready then return\nThis is what the code says.";
+  mockChat({ load: () => json({ turns: [turn("rules", { answer })], monitor: null }) });
+  const { user } = view();
+  expect(await screen.findByText(/Returns early if target equals held/)).toBeVisible();
+  const code = screen.getByText(/Line 4: if target == held then return/);
+  expect(code).not.toBeVisible();
+  await user.click(screen.getByText("Code lines (2)"));
+  expect(code).toBeVisible();
+});
+
 it("starts a memory in the box without sending it", async () => {
   const posts = mockChat();
   const { user } = view();

@@ -1184,6 +1184,48 @@ npx tsc --noEmit
 
 **Acceptance.** Demonstrate one unscripted market question with two follow-ups, one scoped strategy explanation, one version mismatch, one saved and corrected analysis, one grouped alert and one data outage. Verify all numbers have evidence, private data stays local, no unauthorized cross-scope results appear, no writes to trading systems occur and app performance remains within the existing protection gates. No promotion based on mock responses alone.
 
+### 4.20 Assistant, Screeners, Alerts and the research notebook · 24 December 2026
+
+**Goal.** Ask a question once, save the evidence and personal view, then revisit what happened. Keep one place to manage each kind of saved work. This section tracks the next release and extends §4.19, especially AI4. Earlier open checks remain open until verified.
+
+#### Release status
+
+| Area | Status | What the user can do |
+|---|---|---|
+| Earlier Assistant workspace | Previously deployed, see §5.95 and the [platform reference](../kite-algo-platform-reference.md) | Use the earlier chat, research, screening and scheduled checks. No fresh production inspection in this planning pass. |
+| Screeners | Implemented, §5.96 | Open My screeners, Drafts, Rankings and Classic in one [library](../../frontend-next/features/alerts/components/screener-library.tsx). Classic keeps the selected account and works with Assistant disabled. |
+| Alerts | Implemented, §5.96 | Manage price alerts and open [Updates](../../frontend-next/features/assistant/components/assistant-watches.tsx) for follows, scheduled reports, rules and delivery. Old workflow links still work. |
+| Assistant and strategy chat | Implemented, §§5.96–97 | Follow up on eligible evidence, summarise the selected strategy answer and open the right controls. [Runtime skills](../../frontend-next/lib/server/assistant/skills.ts) guide DeepSeek and Jev. [Investigations](../../backend/assistant/investigation.py) combine up to three NIFTY checks. Chat management shortcuts require the user to make changes in the destination controls. |
+| Make note | Implemented, §5.97 | [Open a draft](../../frontend-next/features/assistant/components/research-note.tsx) on a supported public reply, switch chart metrics, write a view and download Markdown. Leaving the chat can discard unsaved text. |
+| Persistent Research workspace | Implemented, §§5.99–102 | Multiple saved notes, editable templates, recurring notes, period reviews, outcome links, approved memory, close comparisons and NIFTY range checks. |
+
+**Release first.** Codex reviews the combined local changes and new files listed in the [unification plan](2026-12-24-assistant-unification.md) and [walkthrough](../operations/2026-12-22-ai-workspace.md). Recheck the affected assistant and alerts suites together, then check desktop and mobile navigation, account switching, disabled Assistant, a provider timeout and Markdown export. Commit and deploy only with the required approvals. Verify the released revision, old links, existing schedules and a public question with two follow-ups. Record the result in §5. The unification work alone needs no migration. The combined release requires `20261224_assistant_notebook`. Preserve trading permissions, existing records and delivery choices.
+
+#### N1 · Save, find and reopen notes
+
+- [x] **Backend, Codex.** Add owner-scoped notebook storage, routes and a migration under `backend/alembic/versions/`. Accept a saved answer ID or a blank note. Resolve the original answer on the server and preserve a dated snapshot of the relevant figures, source, units, coverage and warnings. Keep personal text, AI interpretation and later outcomes distinct. A retry of one save returns the same note. A deliberate second note on the same date or answer gets its own ID.
+- [x] **Frontend, Claude.** Extend Make note with **Save to Research** and **Add to existing note** alongside Download Markdown. Offer **New note** in Research. Support title, body, tags, search and links by date, company or strategy. Use a single note with multiple views. Keep simple text entry available without AI. Show unsaved edits and flag a version conflict before overwriting.
+- [ ] **Acceptance.** Save morning, intraday and closing notes on the same IST date. Reload on a second device, find all three, edit one view, export, and confirm a newer quote or cleared chat does not rewrite the saved evidence. Explain separate note retention before saving. Verify owner isolation and concurrent edits.
+
+#### N2 · Teach the assistant a preferred format
+
+- [x] **AI and UI, Claude with Codex review.** Turn instructions such as “Every trading morning, show weighted breadth, contribution leaders, upcoming India events and only material changes since yesterday” into an editable template. Preview a sample and list any unsupported source, comparison or timing. Allow reordering, hiding and adding sections in plain language. Ask separately before saving a reusable format or enabling a schedule.
+- [x] **Backend, Codex.** Reuse validated research checks and the existing workflow preview, confirmation and run history. Store the template version with each generated note. Deduplicate by owner, schedule and logical run on retry. For an unavailable source mark the gap and preserve the rest. Separate saving a note from sending a notification.
+- [ ] **Acceptance.** The same data renders as brief text, a table or an interactive chart without fetching it again. Render only trusted components. No executable model output. Pause and resume a template, retry a failed run, and verify one note per intended run and no surprise delivery.
+
+#### N3 · Daily, weekly, monthly and yearly reviews
+
+- [x] **Codex and Claude.** Provide calendar views and optional summaries. Group notes by IST date. Default to the trading day, calendar week, month and year. Use the exchange calendar for trading sessions. Manual notes can also be dated on holidays. Daily notes stay independent of a daily summary. Link summaries to their sources so higher periods can drill down without copying each table.
+- [x] **Review skill.** Compare morning expectations with the close, then show recurring evidence and exceptions across longer periods. Compute counts and performance from dated records. State the denominator, missing days and unresolved outcomes. Keep Practice and live results separate. Label partial periods. Corrections create a dated revision and flag dependent summaries for review.
+- [ ] **Acceptance.** Check a holiday, a month spanning a weekend, a year boundary, missing sessions and duplicate reruns. A yearly conclusion must be traceable back to the original note and evidence.
+
+#### N4 · Link outcomes and learn with permission
+
+- [x] **Codex, independent privacy review by Claude.** Link an original thesis to an authorised Journal entry, setup version, mode and subsequent outcome. Preserve the original timestamp and add later commentary separately. Start with the question “When I expected a range-bound session, what happened by the close?” Require a measurable definition before scoring.
+- [x] **Memory and privacy.** Keep private records local. Offer reviewable lessons and template preferences through the existing memory controls. Send only explicitly approved, redacted items to Hindsight when enabled. Test withdrawal, corrections, cross-owner denial and private-data exclusion from model requests. No notebook action grants trading authority.
+
+**Resource budget.** Store text, bounded data and chart settings. Render charts on demand. Avoid copying candle histories, screenshots or model calls per tick. The existing six-stock example was 2,719 bytes. A synthetic 50-row version of the same table was 3,924 bytes. At 10–30 KB per note, five notes per session across 250 sessions plus 12 monthly reviews and one yearly review would use roughly 13–38 MB of content per year. Additional reviews, revisions, indexes, backups and attachments are extra. Measure a representative saved notebook before setting retention defaults.
+
 ## 5. Implementation progress
 | Date | Item | Status | Commit / evidence |
 |---|---|---|---|
@@ -2470,3 +2512,40 @@ Local checks and exact commands are in `_local/open-2412/fixes.md`. Deployment a
 API and web release `6db96b271d74` matches the application changes in `3377b7d`. The API switched at 14:18 and the frontend at 14:20. The market runtime stayed up. The oldest sampled Practice protection mark reached 20.57 seconds during restart. All three Practice structures resumed. Over four minutes after restart, 141 of 141 sampled valuations were available, compared with 130 of 144 in the morning sample. This is a short observation. No migration, grant, schedule or historical charge edits. Morning entries and subsequent Practice fills use different fee estimates. Compare both sides under one calculation at close.
 
 One strategy detail request returned HTTP 500 with a proxy socket hang-up. Both browser probes passed on repeat. Across 14 samples each screen matched its latest applicable response, but all three displayed identical amounts only six times. The screens still have separate refreshes. Seven live and ten Practice setups passed mode checks. The 15:01 handoff and intraday exits remain separate checks. No funded options proof. Commands and results are in `_local/release-2412-mark/receipt.md`.
+
+### 5.96 Assistant integration and navigation · 24 December 2026
+
+Local candidate only. [Opus review](../research/2026-12-24-assistant-integration.md) and [implementation](2026-12-24-assistant-unification.md). DeepSeek can select verified public evidence and resolve paraphrases. Strategy summaries stay local. Screeners and Alerts host their respective controls. Passed 643 Python and 206 frontend tests, lint, types, isolated build and 12 synthetic browser checks. No migration, restart, schedule, trading or permission changes.
+
+### 5.97 Public investigations and local notes · 24 December 2026
+
+Local candidate. [Walkthrough](../operations/2026-12-22-ai-workspace.md#investigate-a-move-and-keep-a-research-note). Opus 5.6 High worked on three slices covering runtime skills, NIFTY research and notes. Pi selects instructions for the task. The combined check can read previous-close participation, hourly movement and daily technicals. Shortened the synthesis prompt after reproducing reasoning exhaustion. A synthetic DeepSeek test returned a plan in 1.28s and a cited observation in 4.05s. Jev labelled eight synthetic headlines correctly. These are spot checks. Interactive charts and Markdown export use the saved answer. No new storage, service, trading or schedule changes. Passed 559 Python and 192 frontend tests, lint, types, isolated build and mobile and desktop checks. No release.
+
+### 5.98 Research notebook scope and release inventory · 24 December 2026
+
+Added §4.20 to distinguish released functionality, the two locally tested changes in §§5.96–97 and the proposed persistent notebook. The checkout still contains uncommitted changes. N1–N4 are planned. This was a documentation pass only. No new tests, commit, migration, service restart or production inspection.
+
+
+### 5.99 Research notebook implementation and checks · 24 December 2026
+
+Local release candidate. [Walkthrough](../operations/2026-12-22-ai-workspace.md#keep-more-than-one-note-on-the-same-day). Opus 5.6 High via Pi handled the notebook UI, template editor, runtime skill and market sections. One of those sessions also reviewed the backend for privacy. Codex integrated PostgreSQL, Journal links, reviews, timing and the existing workflow lease. Fixed strict request ID validation and prevented oversized notes from blocking subsequent scheduled work.
+
+A clean disposable PostgreSQL instance reached `20261224_assistant_notebook`. The focused Assistant and PostgreSQL run passed 944 tests, Journal passed 165 plus 9 legacy database tests, and the affected web suites passed 671. TypeScript, targeted lint and an isolated Next build passed. Chrome at 390 and 1366 pixels saved synthetic evidence, edited and reopened notes against the test API, exported Markdown and opened Templates. Two six-stock samples averaged 1,025 bytes of JSON and 1,422 bytes per database row before indexes and revisions. A synthetic Pi prompt returned the requested three morning sections. Material-change filtering remains unavailable.
+
+The scored comparison uses the user's own measurable rule and Journal assessment. Automatic scoring against the closing price is outside this implementation. Reviews include original source versions and the latest assessment per note and trade. Keep the acceptance items open for a real scheduled cycle, cross-device use and production checks. No commit, push, production write, restart, trading change or external delivery in this pass.
+
+### 5.100 AI quota resilience · 24 December 2026
+
+Local candidate. DeepSeek and Jev now back off independently and resume on new demand. No queued prompts or polling. Exact quick checks remain available locally. An accelerated ten-day provider outage and recovery passed, including concurrent recovery requests. Across ten synthetic trading sessions the disposable PostgreSQL test recorded ten scheduled reviews, no duplicate runs, no notices and no model requests during scheduled processing. Focused checks passed 336 backend and 143 frontend tests. See [operating instructions](../operations/2026-12-22-ai-workspace.md#when-ai-quota-runs-out). No changes to execution, production or schedules.
+
+### 5.101 End-of-day evidence · 24 December 2026 IST
+
+The 15:47 read-only snapshot closes the session checks left open in §5.95. The 15:01 Practice portfolio held its 15 names without a request. Both intraday Practice structures exited all legs by 15:10:10. The weekly Practice condor remained active. The journal recorded 16 Practice fills and two closed trades, with no net calculation errors, unresolved orders or active approvals in that sample. No live fills occurred. The two fee methods used during the day limit direct comparison of the displayed net results.
+
+The 390 market-hours samples showed 1,090.7 MiB median and 1,213.8 MiB maximum across nine services. The sub-1 GiB goal remains open. The local main tracking ref at `2e54d86` contains the eight commits through `e225e3b`. The later Assistant changes remain local. No new deployment or trading qualification in this review.
+
+### 5.102 Notebook and strategy display checks · 25 December 2026 IST
+
+Opus 5.6 High and Sonnet 5.6 High worked through Pi. Integrated the assistant, screeners and alerts changes with the [Research workflow](../operations/2026-12-22-ai-workspace.md#reuse-a-format). Changes only compares two consecutive closes. Opt-in NIFTY range checks use the previous and current closing prices. Scheduled market templates wait for unfinished close data under the existing retry window. Reopening an older review checks for new sources, edits and changed scores. Practice and live figures share a cache selection rule per setup and mode. No change to execution or accounting.
+
+Tests covered unavailable providers, missing calendar dates, locked thresholds, late prices, a single note after a retry, owner separation, period reviews, multiple browser contexts and mobile export. Production history at the time of the check covered 50 of 50 breadth readings and 4 of 30 complete attribution sessions. Leave incomplete comparisons visible. The optimization experiment saved about 15 MiB on a warm cache with inconsistent timings. It stays out of this release. Market-hours RAM, a real recurring cycle and live trading qualification remain open.

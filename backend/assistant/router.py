@@ -15,6 +15,7 @@ from backend.assistant import (
     delivery_routes,
     market_context,
     memory_routes,
+    notebook_routes,
     pi,
     preferences,
     research,
@@ -197,3 +198,5 @@ router.include_router(threads.build_router(active, factory))
 router.include_router(research.build_router(active, factory))
 router.include_router(strategy_routes.build_router(active, factory))
 router.include_router(memory_routes.build_router(memory_owner, factory))
+
+router.include_router(notebook_routes.build_router(active, watch_owner, factory))

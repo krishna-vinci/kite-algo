@@ -25,6 +25,8 @@ export type IdeaActivity = {
  */
 export type IdeaBook = IdeaActivity & {
   mode: SetupMode;
+  /** The only setup in this mode, null when there is not exactly one. Absent on older servers. */
+  sole_setup_id?: string | null;
   setup_count: number;
   open_run_count: number;
   pnl_today: number | null;

@@ -6,6 +6,7 @@ import { AskButton } from "@/features/assistant/components/ask-button";
 import { AssistantPanel } from "@/features/assistant/components/assistant-panel";
 import { AssistantProvider } from "@/features/assistant/components/assistant-provider";
 import { AssistantWatches } from "@/features/assistant/components/assistant-watches";
+import { AssistantWorkflows } from "@/features/assistant/components/workflows";
 
 vi.mock("@/features/ideas/components/run-drawer", () => ({ useRunDrawer: () => ({ openRun: () => undefined, active: false }) }));
 
@@ -70,6 +71,8 @@ async function ask(text: string) {
 
 afterEach(() => {
   cleanup();
+  window.history.replaceState(null, "", "/");
+  delete (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView;
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -117,7 +120,7 @@ describe("NIFTY brief", () => {
     const f = mockApi(ON, (url, init) => (url.endsWith("/turn") ? turn(init, { report }) : undefined));
     const user = await ask("brief");
     await user.click(await screen.findByRole("button", { name: /^Schedule:/ }));
-    expect((screen.getByRole("textbox", { name: "Describe a workflow" }) as HTMLTextAreaElement).value).toBe("NIFTY 50 report every morning");
+    expect((screen.getByRole("textbox", { name: "Describe a report or rule" }) as HTMLTextAreaElement).value).toBe("NIFTY 50 report every morning");
     expect(calls(f, "/workflows/preview", "POST")).toHaveLength(0);
   });
 });
@@ -131,7 +134,7 @@ describe("workflows", () => {
       : undefined,
     );
     const user = await ask("banks");
-    await user.click(await screen.findByRole("button", { name: /^Preview workflow:/ }));
+    await user.click(await screen.findByRole("button", { name: /^Preview schedule:/ }));
     expect(calls(f, "/workflows/preview", "POST")).toHaveLength(0);
     await user.click(screen.getByRole("button", { name: "Preview" }));
 
@@ -143,6 +146,7 @@ describe("workflows", () => {
 
     await user.click(screen.getByRole("button", { name: "Confirm and save" }));
     expect(await screen.findByText(/Saved “Friday bank ranking”/)).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Reports and rules" }).getAttribute("href")).toBe("/alerts#updates");
     expect(body(calls(f, "/workflows/confirm", "POST")[0][1])).toEqual({ preview_id: "p1" });
   });
 
@@ -153,8 +157,8 @@ describe("workflows", () => {
     render(app());
     await user.click(await screen.findByRole("button", { name: "Ask about INFY" }));
     await user.click(screen.getByText("Quick checks"));
-    await user.click(screen.getByRole("button", { name: "Workflow" }));
-    await user.type(screen.getByRole("textbox", { name: "Describe a workflow" }), "sometimes");
+    await user.click(screen.getByRole("button", { name: "New schedule" }));
+    await user.type(screen.getByRole("textbox", { name: "Describe a report or rule" }), "sometimes");
     await user.click(screen.getByRole("button", { name: "Preview" }));
     expect((await screen.findByRole("alert")).textContent).toBe("Unsupported schedule");
     expect(screen.queryByRole("button", { name: "Confirm and save" })).toBeNull();
@@ -163,7 +167,7 @@ describe("workflows", () => {
     await user.click(screen.getByRole("button", { name: "Preview" }));
     await screen.findByRole("button", { name: "Confirm and save" });
     expect(screen.getByText(/matched in 4 of 20 complete sessions among the saved closes \(not all market history\)/)).toBeTruthy();
-    await user.type(screen.getByRole("textbox", { name: "Describe a workflow" }), "!");
+    await user.type(screen.getByRole("textbox", { name: "Describe a report or rule" }), "!");
     expect(screen.queryByRole("button", { name: "Confirm and save" })).toBeNull();
   });
 
@@ -177,7 +181,7 @@ describe("workflows", () => {
     );
     const user = userEvent.setup();
     render(app());
-    await user.click(await screen.findByText(/Assistant follows/));
+    await user.click(await screen.findByText("Reports, rules and follows"));
     await user.click(await screen.findByRole("button", { name: "Pause" }));
     expect(body(calls(f, "/workflows/wf1/pause", "POST")[0][1])).toEqual({ version: 3 });
     expect((await screen.findByText(/Workflow changed elsewhere/)).textContent).toMatch(/list was refreshed/);
@@ -189,6 +193,79 @@ describe("workflows", () => {
     expect(await screen.findByText("Ran just now")).toBeTruthy();
 
     await user.click(screen.getByRole("button", { name: "Edit" }));
-    expect((screen.getByRole("textbox", { name: "Describe a workflow" }) as HTMLTextAreaElement).value).toBe("NIFTY 50 report every morning");
+    expect((screen.getByRole("textbox", { name: "Describe a report or rule" }) as HTMLTextAreaElement).value).toBe("NIFTY 50 report every morning");
+  });
+});
+
+describe("one place per kind", () => {
+  const of = (id: string, title: string, kind: string) => ({ ...workflow, id, recipe: { ...workflow.recipe, title, kind } });
+  const lists = {
+    workflows: [of("a", "Daily report", "report"), of("b", "Bank ranking", "screen"), of("c", "Saved screener", "analysis")],
+    notices: ["a", "b", "c"].map((id) => ({ id: `r-${id}`, workflow_id: id, version: 3, logical_at: NOW, summary: `Result ${id}` })),
+  };
+
+  it.each([
+    ["rankings", "Bank ranking", "Result b"],
+    ["updates", "Daily report", "Result a"],
+  ] as const)("shows only %s with their results", async (section, title, result) => {
+    mockApi(ON, (url) => (url.endsWith("/workflows") ? reply(lists) : undefined));
+    render(<AssistantWorkflows section={section} />);
+    expect(await screen.findByText(title)).toBeTruthy();
+    expect(screen.getByText(result)).toBeTruthy();
+    expect(screen.getAllByRole("button", { name: "Run now" })).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "View" })).toHaveLength(1);
+  });
+
+  it("opens and scrolls to the records for a link, after the status loads", async () => {
+    const scroll = vi.fn();
+    HTMLElement.prototype.scrollIntoView = scroll;
+    window.history.replaceState(null, "", "/alerts#updates");
+    mockApi(ON, (url) => (url.endsWith("/workflows") ? reply(lists) : undefined));
+    render(<AssistantProvider><AssistantWatches /></AssistantProvider>);
+    expect(await screen.findByText("Daily report")).toBeTruthy();
+    const section = document.getElementById("updates") as HTMLDetailsElement;
+    expect(section.open).toBe(true);
+    expect(scroll).toHaveBeenCalled();
+  });
+
+  it("keeps delivery when watches are off, without follow or schedule requests", async () => {
+    const f = mockApi({ ...ON, watches: false, delivery: true }, (url) =>
+      url.endsWith("/delivery") ? reply({ active: false, status: "Off", settings: null, channels: [], unread: 0, events: [], digests: [] }) : undefined,
+    );
+    render(<AssistantProvider><AssistantWatches /></AssistantProvider>);
+    expect(await screen.findByText("Updates and delivery")).toBeTruthy();
+    expect(await screen.findByText("Updates and digests")).toBeTruthy();
+    expect(f.mock.calls.some(([url]) => url.endsWith("/watches") || url.endsWith("/workflows"))).toBe(false);
+  });
+});
+
+describe("answer extras", () => {
+  const card = { title: "Breadth", as_of: NOW, source: "Synthetic", warnings: [], rows: [{ label: "Up", value: "32" }] };
+
+  it.each([
+    [{ open: "rankings", explained_by: "deepseek" }, "Open rankings", "/alerts/screeners?view=rankings", "Facts selected by DeepSeek"],
+    [{ open: "updates", explained_by: "local" }, "Open reports and rules", "/alerts#updates", "Local summary"],
+  ])("links to a fixed page and names the summary %#", async (extra, name, href, label) => {
+    const f = mockApi(ON, (url, init) => (url.endsWith("/turn") ? turn(init, extra) : undefined));
+    await ask("where");
+    expect((await screen.findByRole("link", { name })).getAttribute("href")).toBe(href);
+    expect(screen.getByText(label)).toBeTruthy();
+    expect(f.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1); // only the question
+  });
+
+  it("ignores an unknown destination and claims no provider", async () => {
+    mockApi(ON, (url, init) => (url.endsWith("/turn") ? turn(init, { open: "https://evil.example" }) : undefined));
+    await ask("where");
+    await screen.findByText("Done.");
+    expect(screen.getByText("Done.").closest("li")!.querySelector("a")).toBeNull();
+    expect(screen.queryByText(/verified figures|Local summary/)).toBeNull();
+  });
+
+  it("fills Summarise this for a market card without sending it", async () => {
+    const f = mockApi(ON, (url, init) => (url.endsWith("/turn") ? turn(init, { skill: "breadth", scope: "INFY", card }) : undefined));
+    const user = await ask("breadth");
+    await user.click(await screen.findByRole("button", { name: "Summarise this" }));
+    expect((screen.getByRole("textbox", { name: "Ask about INFY" }) as HTMLTextAreaElement).value).toBe("Summarise this");
+    expect(calls(f, "/turn", "POST")).toHaveLength(1);
   });
 });

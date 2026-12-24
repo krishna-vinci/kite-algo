@@ -252,7 +252,7 @@ async def _reply(factory, owner, ctx, question, previous):
                         + ("Your note · " if intent != "memory" else "")
                         + "\n".join(notes[: 5 if "memory" in intents else 1])
                     )
-                    sources = [*sources, "Approved strategy memory"]
+                    sources = [*sources, strategy_answers.MEMORY]
                 elif "memory" in intents:
                     answer += (
                         "\nNo approved notes here yet. Type “Remember …” to add one."
@@ -287,14 +287,19 @@ async def ask(factory, owner, sid, body):
         raise HTTPException(409, "Message in progress or already used")
     try:
         rows = await asyncio.to_thread(store.history, factory, private, thread)
-        async with asyncio.timeout(35):
-            turn = await _reply(
-                factory, owner, ctx, body.question, rows[-1] if rows else None
-            )
+        # Shortening the last answer needs no model and keeps its own data time.
+        turn = strategy_answers.follow_up(body.question, rows)
+        if turn:
+            turn["suggestions"] = _HINTS.get(turn["intent"], [])
+        else:
+            async with asyncio.timeout(35):
+                turn = await _reply(
+                    factory, owner, ctx, body.question, rows[-1] if rows else None
+                )
+        turn.setdefault("as_of", ctx["as_of"].isoformat())
         turn.update(
             id=str(body.message_id),
             question=body.question,
-            as_of=ctx["as_of"].isoformat(),
             text=body.question,
             scope="strategy",
         )

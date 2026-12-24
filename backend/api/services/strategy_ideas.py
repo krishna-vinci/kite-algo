@@ -246,6 +246,7 @@ def _book_summary(idea, setups):
     authority = {item[0]["authorization_mode"] for item in setups}
     return {
         **_activity(idea, setups), "as_of": as_of,
+        "sole_setup_id": setups[0][0]["id"] if len(setups) == 1 else None,
         # Setups that differ have no single answer. Each setup reports its own.
         "authorization_mode": next(iter(authority)) if len(authority) == 1 else None,
         "pnl_today": today, "pnl_total": total,

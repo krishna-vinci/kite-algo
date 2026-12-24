@@ -6,6 +6,7 @@ import json
 import logging
 from uuid import uuid4
 
+from fastapi import HTTPException
 from fastapi.encoders import jsonable_encoder
 from sqlalchemy import text
 
@@ -25,11 +26,28 @@ class Stale(Exception):
     pass
 
 
+def _last_session(day, cadence):
+    from backend.assistant.notebook_reviews import bounds
+
+    start, end = bounds(day, {"weekly": "week", "monthly": "month", "yearly": "year"}[cadence])
+    for offset in range(min(14, (end - start).days + 1)):
+        candidate = end - timedelta(days=offset)
+        try:
+            if verified_session_window("NSE", candidate):
+                return candidate
+        except Exception as exc:
+            raise NoCalendar from exc
+    raise NoCalendar
+
+
 def _slots(recipe, day):
     if recipe.get("expiry") and day.isoformat() > recipe["expiry"]:
         return
     cadence = recipe["schedule"]
-    if cadence == "weekly" and day.weekday() != 4:
+    if recipe.get("kind") == "notebook" and cadence in ("weekly", "monthly", "yearly"):
+        if day != _last_session(day, cadence):
+            return
+    elif cadence == "weekly" and day.weekday() != 4:
         return
     try:
         hours = verified_session_window("NSE", day)
@@ -40,7 +58,7 @@ def _slots(recipe, day):
     start, end = (datetime.combine(day, t, IST) for t in hours)
     if cadence == "morning":
         yield start - timedelta(minutes=15), start
-    elif cadence in ("close", "weekly"):
+    elif cadence in ("close", "weekly", "monthly", "yearly"):
         yield (
             end + timedelta(minutes=15),
             end.replace(hour=0, minute=0, second=0) + timedelta(days=1),
@@ -59,6 +77,17 @@ def next_run(recipe, now):
     if recipe["schedule"] == "manual":
         return None
     day = now.astimezone(IST).date()
+    cadence = recipe["schedule"]
+    if recipe.get("kind") == "notebook" and cadence in ("weekly", "monthly", "yearly"):
+        from backend.assistant.notebook_reviews import bounds
+
+        for _ in range(2):
+            last = _last_session(day, cadence)
+            for slot, _ in _slots(recipe, last):
+                if slot > now:
+                    return slot
+            day = bounds(day, {"weekly": "week", "monthly": "month", "yearly": "year"}[cadence])[1] + timedelta(days=1)
+        raise NoCalendar
     for offset in range(22):
         candidate = day + timedelta(days=offset)
         if recipe.get("expiry") and candidate.isoformat() > recipe["expiry"]:
@@ -84,7 +113,9 @@ def preview(factory, owner, recipe, now, workflow_id=None, version=None):
     )
     with factory.begin() as db:
         if workflow_id:
-            _current(db, owner, workflow_id, version)
+            current = _current(db, owner, workflow_id, version)
+            if (current["kind"] == "notebook") != (recipe["kind"] == "notebook"):
+                raise Stale
         db.execute(
             text(
                 "DELETE FROM assistant_workflow_previews WHERE owner=:owner AND expires_at<=:now"
@@ -107,7 +138,7 @@ def preview(factory, owner, recipe, now, workflow_id=None, version=None):
     return record
 
 
-def confirm(factory, owner, preview_id, now):
+def confirm(factory, owner, preview_id, now, notebook=False):
     with factory.begin() as db:
         row = (
             db.execute(
@@ -120,7 +151,7 @@ def confirm(factory, owner, preview_id, now):
             .mappings()
             .first()
         )
-        if not row or next_run(row["recipe"], now) != row["next_run"]:
+        if not row or (row["recipe"]["kind"] == "notebook") != notebook or next_run(row["recipe"], now) != row["next_run"]:
             raise Stale
         params = dict(
             owner=owner,
@@ -165,6 +196,8 @@ def _current(db, owner, workflow_id, version):
 def action(factory, owner, workflow_id, version, verb, now):
     with factory.begin() as db:
         recipe = _current(db, owner, workflow_id, version)
+        if recipe["kind"] == "notebook" and verb not in ("archive", "pause", "resume"):
+            raise Stale
         if verb == "promote":
             if recipe["kind"] != "analysis" or recipe["placement"] != "draft":
                 raise Stale
@@ -288,7 +321,7 @@ def claim(factory, now):
 def _decision(job, slot, result):
     if not slot or result.get("matched", True) is None:
         return 0, job["notified"], False
-    if job["recipe"]["kind"] == "analysis":
+    if job["recipe"]["kind"] in ("analysis", "notebook"):
         return 0, False, False
     if job["recipe"]["kind"] != "divergence":
         return 0, False, True
@@ -373,6 +406,23 @@ def record(factory, job, slot, result, now):
         from backend.assistant import delivery
 
         run_id = uuid4().hex
+        if job["recipe"]["kind"] == "notebook":
+            from backend.assistant.notebook_routes import generate
+
+            key = f"scheduled:{job['id']}:{slot.isoformat()}"
+            try:
+                note_id = generate(db, job["owner"], key, job["id"], job["version"],
+                                   job["recipe"], result, now)
+            except HTTPException as exc:
+                if exc.status_code != 422:
+                    raise
+                params["status"] = "Note too large. Try a shorter review or fewer sections."
+                db.execute(text("""
+                    UPDATE assistant_workflows SET last_status=:status WHERE owner=:owner AND id=:id
+                """), params)
+                result = {"summary": params["status"]}
+            else:
+                result = {"summary": status, "note_id": note_id}
         if job["recipe"]["kind"] == "analysis" and result.get("card"):
             # A passive screener has one update per session. The card shows later refreshes.
             group = "screener refresh"
@@ -425,9 +475,12 @@ async def run_once(factory):
     if slot:
         try:
             async with asyncio.timeout(60):
-                result = await recipes.evaluate(
-                    factory, job["owner"], job["recipe"], now
-                )
+                if job["recipe"]["kind"] == "notebook":
+                    from backend.assistant.notebook_routes import evaluate
+
+                    result = await evaluate(factory, job["owner"], job["recipe"], now, scheduled=True)
+                else:
+                    result = await recipes.evaluate(factory, job["owner"], job["recipe"], now)
                 if job["recipe"]["schedule"] != "interval" and (
                     result.get("matched", True) is None
                     or result.get("pending_close")

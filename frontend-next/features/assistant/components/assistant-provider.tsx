@@ -129,6 +129,7 @@ export function AssistantProvider({ children }: Readonly<{ children: ReactNode }
     setScope(chosen.current);
   }, []);
 
+  const statusRequest = useRef(0);
   const post = useCallback((message: Outgoing, thread: string) => {
     const controller = new AbortController();
     abort.current = controller;
@@ -138,6 +139,15 @@ export function AssistantProvider({ children }: Readonly<{ children: ReactNode }
         if (abort.current !== controller) return;
         abort.current = null;
         setTurns((all) => merge(all, [turn]));
+        // Status checks only read local configuration and cooldowns. Never retry a question.
+        const seq = ++statusRequest.current;
+        if (!status?.chat || turn.skill === "unsupported" || turn.explained_by === "local" || turn.skill === "news") {
+          getStatus().then((next) => {
+            if (live.current && statusRequest.current === seq && next.enabled) {
+              setStatus((prior) => prior && { ...prior, chat: next.chat, jev: next.jev });
+            }
+          }).catch(() => undefined);
+        }
         setScope((current) => current === message.scope ? turn.scope : current);
         setOutgoing(null);
       })
@@ -146,7 +156,7 @@ export function AssistantProvider({ children }: Readonly<{ children: ReactNode }
         abort.current = null;
         setOutgoing({ ...message, failure: controller.signal.aborted ? "Cancelled" : error instanceof Error ? error.message : "Failed" });
       });
-  }, []);
+  }, [status?.chat]);
 
   const value = useMemo<Assistant>(
     () => ({

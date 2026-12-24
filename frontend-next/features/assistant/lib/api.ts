@@ -55,7 +55,13 @@ export type WorkflowPreview = {
   preview_id: string; next_run: string | null; expires_at: string;
 };
 
+/** A page the server may point an answer to. The page maps each name to its own fixed link. */
+export type Place = "alerts" | "screeners" | "updates" | "rankings";
+
 export type Turn = {
+  open?: Place | null;
+  /** How the displayed facts were selected. Absent when nothing was summarised. */
+  explained_by?: "deepseek" | "local" | null;
   analysis_gap?: boolean;
   recipe?: Analysis;
   strategy_id?: string;
@@ -77,7 +83,7 @@ export type Status = { delivery?: boolean; enabled: boolean; chat: boolean; jev:
 
 const WRITE = { "Content-Type": "application/json", "X-Kite-Assistant": "1" };
 
-async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
+export async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
   const response = await fetch(`/api/assistant/${path}`, { credentials: "same-origin", ...init });
   if (!response.ok) {
     const detail = await response.json().then((b: { detail?: unknown }) => b?.detail, () => undefined);
@@ -103,7 +109,7 @@ export const forgetPreference = (scope: string) =>
   call<{ scopes: string[] }>(`preferences/${encodeURIComponent(scope)}`, { method: "DELETE", headers: WRITE });
 
 const enc = encodeURIComponent;
-const post = (body: unknown) => ({ method: "POST", headers: WRITE, body: JSON.stringify(body) });
+export const post = (body: unknown) => ({ method: "POST", headers: WRITE, body: JSON.stringify(body) });
 
 export const getWorkflows = () => call<{ workflows: Workflow[]; notices: WorkflowNotice[] }>("workflows");
 export const getWorkflowRun = (id: string) => call<WorkflowRun>(`workflows/runs/${enc(id)}`);

@@ -1,8 +1,9 @@
-"""Turn public, validated evidence into answers. Model output never reaches the UI verbatim."""
+"""Build answers from verified public figures and label optional model interpretations."""
 
 from datetime import datetime
 import re
 import asyncio
+import time
 
 from sqlalchemy import text
 
@@ -10,6 +11,8 @@ from backend.assistant import (
     analysis,
     analysis_parser,
     evidence,
+    explanation,
+    investigation,
     market_context,
     newsy,
     pi,
@@ -149,7 +152,50 @@ def _last_analysis(history, scope):
     return {}
 
 
+async def _explain(message, kind, prior, started):
+    if (
+        prior.get("skill") == "investigation"
+        and prior.get("card")
+        and prior.get("scope") == message.scope
+    ):
+        return investigation.follow_up(message, kind, prior)
+    return await explanation.follow_up(message, kind, prior, started)
+
+
 async def answer(message, history, deps, factory, owner):
+    started = time.monotonic()
+    # An explanation adds no new evidence. Keep edits tied to the source card.
+    history = [turn for turn in history if not turn.get("explains")]
+    if not message.skill and (kind := explanation.wanted(message.text)):
+        return await _explain(message, kind, history[-1] if history else {}, started)
+    result = await _answer(message, history, deps, factory, owner, started)
+    if result.get("explains"):
+        return result
+    return await explanation.enrich(message, result, started)
+
+
+def _destination(question):
+    """Offer existing controls. No provider receives names or chooses an action."""
+    text = " ".join(question.casefold().split()).strip(" .?!")
+    if re.fullmatch(r"(?:please )?(?:pause|resume|stop|disable|delete)(?: it| that| this)?", text):
+        return dict(answer="Which alert or screener do you mean? Nothing changed. Select it in Alerts or Screeners.")
+    if not re.match(
+        r"^(?:(?:please|can you|could you) )*(?:show|list|view|open|manage|find|what|which|where|how many|"
+        r"pause|resume|enable|disable|stop|archive|delete|remove|edit|change|update|turn off|turn on)\b", text
+    ):
+        return None
+    for pattern, destination, label in (
+        (r"rankings?", "rankings", "Rankings"),
+        (r"screeners?|saved scans?", "screeners", "Screeners"),
+        (r"scheduled reports?|workflows?|follows?|delivery settings|notifications?", "updates", "Reports and rules"),
+        (r"alerts?", "alerts", "Alerts"),
+    ):
+        if re.search(rf"\b(?:{pattern})\b", text):
+            return dict(open=destination, answer=f"Open {label} to review or change the saved items. Nothing changed.")
+    return None
+
+
+async def _answer(message, history, deps, factory, owner, started):
     recipe = None
     if message.skill is None:
         try:
@@ -161,17 +207,18 @@ async def answer(message, history, deps, factory, owner):
         "created_at": store.now().isoformat(),
         "skill": "unsupported",
     }
+    if not recipe and message.skill is None:
+        if destination := _destination(message.text):
+            return dict(result, **destination)
+        if re.fullmatch(r"what changed[?.! ]*", message.text, re.I):
+            return dict(result, answer="Which period should I compare? Try the last hour, or ask about the previous close.")
     if not recipe and re.search(r"\bstrateg(?:y|ies)\b",message.text,re.I):
         named = re.fullmatch(r"(?:ask about|explain|open|review) (?:my )?strategy[ :]+(.{1,180}?)\??",message.text,re.I)
         if named:
             return dict(result,**await asyncio.to_thread(_strategy_link,factory,owner,named[1]))
         return dict(result,answer="Type “Explain strategy” followed by the exact setup name, or open the strategy and choose Ask about this strategy.")
     # Private reviews are explicit local tools and never provider-selected.
-    if not recipe and re.search(
-        r"\b(journal|holdings|my holding|what did i know|what was known|i (?:bought|sold|lost|earned)|positions?|portfolio|trades?|orders?|setups?|account|my strategy|p\s*&?\s*l|pnl|losses|my notes|my lessons?)\b",
-        message.text,
-        re.I,
-    ):
+    if not recipe and private_question(message.text):
         return dict(
             result,
             answer="Open local Ask Journal or Portfolio events in AI to review private records.",
@@ -186,6 +233,8 @@ async def answer(message, history, deps, factory, owner):
             return dict(result, skill="notices", answer=card.pop("summary"), card=card)
         if day := session_questions.wanted(message.text):
             return dict(result, skill="sessions", **await session_questions.lookup(day, store.now()))
+        if found := await investigation.answer(message, deps, factory, started):
+            return dict(result, **found)
     # A user can change the symbol in the composer without starting a new
     # thread. Never reuse another scope's cohort, window or model topic.
     if history and history[-1].get("scope") != message.scope:
@@ -261,6 +310,8 @@ async def answer(message, history, deps, factory, owner):
             result,
             answer="Couldn’t interpret that question. Select NIFTY brief, Breadth, News or Events for a direct check.",
         )
+    if intent.skill == "explain":
+        return await _explain(message, intent.angle, prior, started)
     if intent.skill == "analysis":
         if analysis.needs_last_group(message.text, last):
             return dict(result, skill="analysis", answer=analysis.GROUP_HELP)
@@ -386,3 +437,13 @@ async def answer(message, history, deps, factory, owner):
 
 def data_stale(card):
     return any("stale" in warning.lower() for warning in card["warnings"])
+
+
+def private_question(value: str) -> bool:
+    return bool(re.search(
+        r"\b(journal|holdings|my holding|what did i know|what was known|i (?:bought|sold|lost|earned|made)|"
+        r"did i (?:make|earn|lose|spend)|positions?|portfolio|trades?|orders?|setups?|account|my strategy|"
+        r"p\s*&?\s*l|pnl|losses|my notes|my lessons?)\b",
+        value,
+        re.I,
+    ))

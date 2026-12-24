@@ -13,13 +13,13 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { Input } from "@/components/ui/input";
 import { ModeHeading, MODES, Money, MoneyHeader, MoneyRow, PlainRow, StaleNotice } from "@/features/ideas/components/ideas-list-page";
 import { Sparkline } from "@/features/ideas/components/parts";
-import { useIdea, usePatchIdea } from "@/features/ideas/hooks/use-ideas";
+import { useIdea, useIdeas, usePatchIdea } from "@/features/ideas/hooks/use-ideas";
 import { attentionWord, bestIndex, curveValues, entryText, exitsText, lotsText, nextText, stateTone, stateWord, withLiveAttention } from "@/features/ideas/lib/model";
 import { StateLabel } from "@/features/strategies/components/strategy-parts";
 import { useStrategiesV2 } from "@/features/strategies/hooks/use-strategies-v2";
 import { hostedErrorMessage } from "@/features/strategies/lib/format";
 import { authorityLabel } from "@/features/strategies/lib/modes";
-import { currentBook, markTime } from "@/features/ideas/lib/pnl";
+import { currentBook, currentSetup, listMarks, markTime } from "@/features/ideas/lib/pnl";
 import { signedRupees } from "@/lib/format";
 import { moneyOrDash, percentOf } from "@/lib/journal/format";
 import { useNow } from "@/lib/owner/queries";
@@ -138,7 +138,12 @@ function BookSection({
   const asOf = book ? markTime(book.as_of, now) : "";
   const started = book?.pnl_at_start ? `Started at ${signedRupees(book.pnl_at_start)}` : null;
   // A sole setup's figures are the book's figures, so they show once, in its row.
-  const sole = book?.setup_count === 1 && setups.length === 1 ? book : null;
+  const sole = book?.setup_count === 1 && setups.length === 1 && (book.sole_setup_id === undefined || book.sole_setup_id === setups[0].id) ? book : null;
+  // A setup can be newer than the server's total, so it then shows its own time.
+  const ownTime = (setup: SetupRow) => {
+    const time = sole ? "" : markTime(setup.as_of, now);
+    return time && time !== asOf ? <span className="block">As of {time}</span> : null;
+  };
   return (
     <section aria-label={title}>
       <ModeHeading mode={mode} aside={`Before charges, open trades included${asOf ? ` · As of ${asOf}` : ""}`} />
@@ -168,6 +173,7 @@ function BookSection({
                     <>
                       {setupMeta(setup)}
                       {sole && started ? <span className="block">{started} today</span> : null}
+                      {ownTime(setup)}
                     </>
                   }
                   status={<SetupStatus setup={setup} />}
@@ -222,6 +228,8 @@ export function IdeaPage({ ideaId }: Readonly<{ ideaId: string }>) {
   const links = useStrategyLinks();
   const query = useIdea(ideaId);
   const live = useStrategiesV2();
+  // Cache only, so opening a strategy never steps back from a newer figure in the list.
+  const list = useIdeas("all", undefined, false);
   const patch = usePatchIdea();
   const now = useNow();
   const [renaming, setRenaming] = useState(false);
@@ -245,9 +253,12 @@ export function IdeaPage({ ideaId }: Readonly<{ ideaId: string }>) {
     );
   }
   const { idea, compare } = detail;
-  const overview = live.isError ? [] : (live.data?.strategies ?? []);
-  const setups = detail.setups.map((setup) => withLiveAttention(setup, overview));
-  const books = idea.books?.map((book) => currentBook(idea, book, overview));
+  const rows = live.data?.strategies ?? [];
+  // Old problems are not repeated after a failed refresh. Old amounts carry their own time, so the newest still counts.
+  const overview = live.isError ? [] : rows;
+  const setups = detail.setups.map((setup) => withLiveAttention(currentSetup(setup, rows), overview));
+  const marks = listMarks(list.data?.items ?? []);
+  const books = idea.books?.map((book) => currentBook(idea, book, rows, marks, detail.setups));
   const archived = idea.status === "archived";
   const waiting = idea.state === "waiting" || setups.some(needsApproval);
   // Each setup shows its own state. The title carries only what applies to the whole page.

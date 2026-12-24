@@ -5,6 +5,7 @@ import { useMemo } from "react";
 
 import { fetchIdea, fetchIdeas, launchIdea, matchSetup, patchIdea } from "@/lib/strategy-ideas/api";
 import type { IdeaDetail, LaunchBody, SetupMatchBody, SetupRow } from "@/lib/strategy-ideas/types";
+import { detailMarks, listMarks, newestMark, type Mark } from "@/features/ideas/lib/pnl";
 import { strategyPoll } from "@/lib/owner/market";
 
 export const ideaKeys = {
@@ -32,6 +33,18 @@ export function useIdea(ideaId: string) {
   });
 }
 
+/** P&L snapshots from strategy pages already loaded here. Reads the cache only and never fetches. */
+export function useCachedMarks(ideaIds: string[]): Mark[] {
+  const details = useQueries({
+    queries: ideaIds.map((id) => ({
+      queryKey: ideaKeys.detail(id),
+      queryFn: ({ signal }: { signal: AbortSignal }) => fetchIdea(id, signal),
+      enabled: false,
+    })),
+  });
+  return details.flatMap(({ data }) => (data ? detailMarks(data) : []));
+}
+
 export type SetupInfo = { ideaId: string; ideaName: string; kind: string; setup: SetupRow };
 
 /** Linked setups share the strategy page's query. Direct links first need to find their parent. */
@@ -39,10 +52,13 @@ export function useSetup(strategyId: string, parent: string | null): SetupInfo |
   const { index } = useSetupIndex(!parent);
   const ideaId = parent || index.get(strategyId)?.ideaId || "";
   const detail = useIdea(ideaId);
+  // Cache only, so opening a setup never steps back from a newer figure in the list.
+  const list = useIdeas("all", undefined, false);
   const setup = detail.data?.setups.find((item) => item.id === strategyId);
   if (detail.isError || !setup || detail.data?.idea.id !== ideaId) return null;
   const { name, kind } = detail.data.idea;
-  return { ideaId, ideaName: name, kind, setup };
+  const own = detailMarks(detail.data).find((mark) => mark.id === strategyId) ?? setup;
+  return { ideaId, ideaName: name, kind, setup: { ...setup, ...newestMark(own, listMarks(list.data?.items ?? [])) } };
 }
 
 /**

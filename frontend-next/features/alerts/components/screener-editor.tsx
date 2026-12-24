@@ -1,7 +1,7 @@
 "use client";
 
 import { AlertCircleIcon, CheckIcon, PlusIcon, Trash2Icon } from "lucide-react";
-import { useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
@@ -20,6 +20,7 @@ import {
 } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
+import { screenerLinks } from "@/features/alerts/lib/screener-links";
 import { AlertsPageHeader } from "@/features/alerts/components/alerts-page-header";
 import { useDirtyGuard } from "@/features/alerts/lib/use-dirty-guard";
 import { ConditionEditor } from "@/features/alerts/components/condition-editor";
@@ -64,6 +65,7 @@ type ScreenerEditorProps = Readonly<{
 
 export function ScreenerEditor({ scope, initialDraft, baseDocument, edit }: ScreenerEditorProps) {
   const router = useRouter();
+  const { classic, scopeQuery } = screenerLinks(scope);
   const capabilitiesQuery = useAlertsCapabilities(scope);
   const channelsQuery = useAlertsChannels(scope);
 
@@ -106,7 +108,7 @@ export function ScreenerEditor({ scope, initialDraft, baseDocument, edit }: Scre
       return response.workflow_id;
     },
     onMutate: () => setConflict(false),
-    onSuccess: (workflowId) => router.push(`/alerts/screeners/${workflowId}`),
+    onSuccess: (workflowId) => router.push(`/alerts/screeners/${workflowId}${scopeQuery}`),
     onError: (error) => {
       if (error instanceof ApiClientError && error.status === 409) setConflict(true);
     },
@@ -126,6 +128,7 @@ export function ScreenerEditor({ scope, initialDraft, baseDocument, edit }: Scre
     );
   }
 
+  const backHref = isEditing ? `/alerts/screeners/${edit!.workflowId}${scopeQuery}` : classic;
   const acceptedExchanges = capabilities.session_exchanges[draft.session] ?? [];
   const storedFields = capabilities.screener.stored_data_fields;
   const schedulerCalendars = capabilities.screener.schedule_calendars;
@@ -137,21 +140,12 @@ export function ScreenerEditor({ scope, initialDraft, baseDocument, edit }: Scre
   return (
     <div className="flex flex-col gap-6 pb-8">
       <AlertsPageHeader
-        backHref={isEditing ? `/alerts/screeners/${edit!.workflowId}` : "/alerts"}
+        backHref={backHref}
         onBack={attemptExit}
-        trail={
-          isEditing
-            ? [
-                { label: "Alerts", href: "/alerts" },
-                { label: "Screeners", href: "/alerts/screeners" },
-                { label: draft.name || "Edit screener" },
-              ]
-            : [
-                { label: "Alerts", href: "/alerts" },
-                { label: "Screeners", href: "/alerts/screeners" },
-                { label: "New screener" },
-              ]
-        }
+        trail={[
+          { label: isEditing ? "Screener" : "Classic screeners", href: backHref },
+          { label: isEditing ? draft.name || "Edit screener" : "New screener" },
+        ]}
       />
       <p className="text-sm text-muted-foreground">
         A scheduled ranked scan. Results persist as runs; attachments notify on the transitions you

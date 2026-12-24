@@ -33,7 +33,6 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { useAssistant } from "@/features/assistant/components/assistant-provider";
 import { AssistantWatches } from "@/features/assistant/components/assistant-watches";
 import { ScopeSelect } from "@/features/alerts/components/scope-select";
 import {
@@ -162,13 +161,14 @@ function describeTargetLine(
 function WorkflowRow({
   workflow,
   scope,
-}: Readonly<{ workflow: AlertsWorkflowSummary; scope: string | null }>) {
+  scopeQuery,
+}: Readonly<{ workflow: AlertsWorkflowSummary; scope: string | null; scopeQuery: string }>) {
   // Screeners have their own inspection surface (runs + attachment baselines);
   // sending them to the generic definition view would hide the run history.
   const href =
-    workflow.kind === "screener"
+    (workflow.kind === "screener"
       ? `/alerts/screeners/${workflow.workflow_id}`
-      : `/alerts/${workflow.workflow_id}`;
+      : `/alerts/${workflow.workflow_id}`) + scopeQuery;
   const { ref, inViewport } = useInViewport<HTMLTableRowElement>();
   const single = !workflow.has_universe && workflow.instruments.length === 1;
   const { quote } = useMarketQuote(inViewport ? (single ? workflow.instruments[0] : null) : null);
@@ -239,7 +239,7 @@ function WorkflowRow({
             ) : null}
             {workflow.kind !== "screener" ? (
               <Button asChild size="xs" variant="outline">
-                <Link href={`/alerts/${workflow.workflow_id}/edit`}>Edit</Link>
+                <Link href={`/alerts/${workflow.workflow_id}/edit${scopeQuery}`}>Edit</Link>
               </Button>
             ) : null}
             <Button size="xs" variant="outline" onClick={() => setDialog("frequency")}>
@@ -355,21 +355,30 @@ function WorkflowRow({
  * when the first visible row registers an instrument.
  */
 export function AlertsListPage() {
+  return <WorkflowList screeners={false} />;
+}
+
+/** The account's classic screeners, shown inside the Screeners page. */
+export function ClassicScreeners() {
+  return <WorkflowList screeners />;
+}
+
+function WorkflowList({ screeners }: Readonly<{ screeners: boolean }>) {
   const { scope } = useAlertsScope();
   return (
     <AlertsMarketStreamProvider scope={scope}>
-      <AlertsListPageInner />
+      <WorkflowListInner screeners={screeners} />
     </AlertsMarketStreamProvider>
   );
 }
 
-function AlertsListPageInner() {
-  const research = useAssistant()?.status?.watches;
+function WorkflowListInner({ screeners }: Readonly<{ screeners: boolean }>) {
+  const noun = screeners ? "screener" : "alert";
   const searchParams = useSearchParams();
   const router = useRouter();
   const pathname = usePathname();
   const includeArchived = searchParams?.get("archived") === "true";
-  const initialFilter = (searchParams?.get("filter") as Filter | null) ?? "active";
+  const initialFilter = (searchParams?.get("filter") as Filter | null) ?? (screeners ? "all" : "active");
   const [filter, setFilter] = useState<Filter>(initialFilter);
   const [search, setSearch] = useState("");
   const {
@@ -387,7 +396,12 @@ function AlertsListPageInner() {
   const workflowsQuery = useAlertsWorkflows(scope, wantArchived);
   const queryClient = useQueryClient();
 
-  const workflows = workflowsQuery.data?.workflows ?? [];
+  // Links keep an explicitly chosen account. Without one, every page resolves the same default.
+  const scopeQuery =
+    scope && searchParams?.get("scope") === scope ? `?scope=${encodeURIComponent(scope)}` : "";
+  const workflows = (workflowsQuery.data?.workflows ?? []).filter(
+    (workflow) => (workflow.kind === "screener") === screeners,
+  );
   const visible = workflows.filter((workflow) => {
     const lifecycle = deriveLifecycle(workflow);
     if (filter === "active" && lifecycle !== "active") return false;
@@ -425,44 +439,51 @@ function AlertsListPageInner() {
     },
   });
 
+  const scopeSelect =
+    scopes.length > 1 ? (
+      <ScopeSelect scopes={scopes} value={scope} onChange={setScope} disabled={scopesLoading} />
+    ) : null;
+
   return (
-    <div className="flex flex-col gap-6 pb-8">
-      <div className="flex flex-wrap items-end justify-between gap-3">
-        <div className="max-w-2xl">
-          <h1 className="text-xl font-semibold tracking-tight">Alerts</h1>
-          <p className="mt-1 text-muted-foreground">
-            Messages when a price or a scan meets your rule. Alerts never place orders.
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          {scopes.length > 1 ? (
-            <ScopeSelect scopes={scopes} value={scope} onChange={setScope} disabled={scopesLoading} />
-          ) : null}
-          <Button asChild size="sm" variant="outline">
-            <Link href="/alerts/operations">Delivery and health</Link>
-          </Button>
-          <Button asChild size="sm" variant="outline">
-            <Link href="/alerts/universes">Share lists</Link>
-          </Button>
-          {research ? (
-            <Button asChild size="sm" variant="outline">
-              <Link href="/alerts/screeners">My screeners</Link>
-            </Button>
-          ) : null}
-          <Button asChild size="sm" variant="outline">
-            <Link href="/alerts/screeners/new">
-              <PlusIcon className="size-4" aria-hidden />
-              New screener
-            </Link>
-          </Button>
+    <div className={screeners ? "flex min-w-0 flex-col gap-3" : "flex flex-col gap-6 pb-8"}>
+      {screeners ? (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>{scopeSelect}</div>
           <Button asChild size="sm">
-            <Link href="/alerts/new">
+            <Link href={`/alerts/screeners/new${scopeQuery}`}>
               <PlusIcon className="size-4" aria-hidden />
-              New alert
+              New classic screener
             </Link>
           </Button>
         </div>
-      </div>
+      ) : (
+        <div className="flex flex-wrap items-end justify-between gap-3">
+          <div className="max-w-2xl">
+            <h1 className="text-xl font-semibold tracking-tight">Alerts</h1>
+            <p className="mt-1 text-muted-foreground">
+              Messages when a price or a scan meets your rule. Alerts never place orders.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {scopeSelect}
+            <Button asChild size="sm" variant="outline">
+              <Link href="/alerts/operations">Delivery and health</Link>
+            </Button>
+            <Button asChild size="sm" variant="outline">
+              <Link href="/alerts/universes">Share lists</Link>
+            </Button>
+            <Button asChild size="sm" variant="outline">
+              <Link href={`/alerts/screeners${scopeQuery}`}>Screeners</Link>
+            </Button>
+            <Button asChild size="sm">
+              <Link href="/alerts/new">
+                <PlusIcon className="size-4" aria-hidden />
+                New alert
+              </Link>
+            </Button>
+          </div>
+        </div>
+      )}
 
       {fellBack ? (
         <Alert>
@@ -475,26 +496,40 @@ function AlertsListPageInner() {
       ) : null}
 
       <div className="flex flex-wrap items-center gap-3">
-        <div role="tablist" aria-label="Filter alerts" className="flex flex-wrap gap-2">
-          {FILTERS.map((option) => (
-            <button
-              key={option.value}
-              type="button"
-              role="tab"
-              aria-selected={filter === option.value}
-              onClick={() => setFilter(option.value)}
-              className={
-                filter === option.value
-                  ? "rounded-full border border-primary/60 bg-primary/10 px-3 py-1 text-xs text-primary"
-                  : "rounded-full border border-border/60 px-3 py-1 text-xs text-muted-foreground hover:text-foreground"
-              }
-            >
-              {option.label}
-            </button>
-          ))}
-        </div>
+        {screeners ? (
+          // A select, so the page keeps one row of tabs.
+          <select
+            aria-label="Filter screeners"
+            className="h-8 rounded-md border border-border/60 bg-background px-2 text-sm"
+            value={filter}
+            onChange={(event) => setFilter(event.target.value as Filter)}
+          >
+            {FILTERS.map((option) => (
+              <option key={option.value} value={option.value}>{option.label}</option>
+            ))}
+          </select>
+        ) : (
+          <div role="tablist" aria-label="Filter alerts" className="flex flex-wrap gap-2">
+            {FILTERS.map((option) => (
+              <button
+                key={option.value}
+                type="button"
+                role="tab"
+                aria-selected={filter === option.value}
+                onClick={() => setFilter(option.value)}
+                className={
+                  filter === option.value
+                    ? "rounded-full border border-primary/60 bg-primary/10 px-3 py-1 text-xs text-primary"
+                    : "rounded-full border border-border/60 px-3 py-1 text-xs text-muted-foreground hover:text-foreground"
+                }
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
+        )}
         <Input
-          aria-label="Search alerts by name or instrument"
+          aria-label={`Search ${noun}s by name or instrument`}
           className="max-w-xs"
           placeholder="Search name or instrument"
           value={search}
@@ -528,7 +563,7 @@ function AlertsListPageInner() {
         // would read as "you have no alerts".
         <Alert variant="destructive">
           <AlertCircleIcon />
-          <AlertTitle>Could not load alerts</AlertTitle>
+          <AlertTitle>Could not load {noun}s</AlertTitle>
           <AlertDescription>
             {alertsErrorMessage(scopesErrorValue, "Could not load accounts.")}
           </AlertDescription>
@@ -536,19 +571,23 @@ function AlertsListPageInner() {
       ) : workflowsQuery.error ? (
         <Alert variant="destructive">
           <AlertCircleIcon />
-          <AlertTitle>Could not load alerts</AlertTitle>
+          <AlertTitle>Could not load {noun}s</AlertTitle>
           <AlertDescription>
             {alertsErrorMessage(workflowsQuery.error, "Unknown error")}
           </AlertDescription>
         </Alert>
       ) : workflows.length === 0 ? (
-        <EmptyState />
+        screeners ? (
+          <p className="text-[13px] text-muted-foreground">No classic screeners in this account.</p>
+        ) : (
+          <EmptyState />
+        )
       ) : visible.length === 0 ? (
         <Alert>
           <AlertCircleIcon />
-          <AlertTitle>No alerts match this filter</AlertTitle>
+          <AlertTitle>No {noun}s match this filter</AlertTitle>
           <AlertDescription>
-            You have {workflows.length} alert{workflows.length === 1 ? "" : "s"}, but none
+            You have {workflows.length} {noun}{workflows.length === 1 ? "" : "s"}, but none
             match “{filter}”{search.trim() ? ` with “${search.trim()}”` : ""}.
           </AlertDescription>
         </Alert>
@@ -557,8 +596,8 @@ function AlertsListPageInner() {
           <Table>
             <TableHeader className="hidden md:table-header-group">
               <TableRow>
-                <TableHead>Alert</TableHead>
-                <TableHead>Price and target</TableHead>
+                <TableHead>{screeners ? "Screener" : "Alert"}</TableHead>
+                <TableHead>{screeners ? "Coverage" : "Price and target"}</TableHead>
                 <TableHead>State</TableHead>
                 <TableHead>Actions</TableHead>
               </TableRow>
@@ -569,13 +608,14 @@ function AlertsListPageInner() {
                   key={workflow.workflow_id}
                   workflow={workflow}
                   scope={scope}
-                        />
+                  scopeQuery={scopeQuery}
+                />
               ))}
             </TableBody>
           </Table>
         </div>
       )}
-      <AssistantWatches />
+      {screeners ? null : <AssistantWatches />}
     </div>
   );
 }

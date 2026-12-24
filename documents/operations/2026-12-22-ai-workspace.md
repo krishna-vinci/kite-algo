@@ -1,6 +1,12 @@
 # Asking a market question and keeping the result
 
-The signed-in workspace launched on 23 December. The 24 December changes are described below. Check the master log for deployment status. The examples use synthetic prices. No trading permission is needed to ask questions. The assistant cannot place orders, change a setup, acknowledge a risk warning or approve a trade.
+The signed-in workspace launched on 23 December. The 25 December changes are described below. Check the master log for deployment status. The examples use synthetic prices. No trading permission is needed to ask questions. The assistant cannot place orders, change a setup, acknowledge a risk warning or approve a trade.
+
+## When AI quota runs out
+
+Leave Assistant and scheduled checks enabled. The app can still run existing screeners, price alerts, scheduled research, notebook reviews and Journal queries. Open **Quick checks** for NIFTY reports, breadth, news and calendar events. News may lack categories and questions that require interpretation may need simpler wording. A missing market data source still limits what can be calculated.
+
+DeepSeek and Jev recover independently. The first failed call can take time. The next eligible request tries again after 30 seconds, doubling the wait after each failure up to five minutes. Only one request per model per web process tests recovery. Idle periods use no model calls. A successful request clears the wait. Previous questions are never replayed. A web restart resets the in-memory cooldown. A missing or invalid key still needs to be configured.
 
 ## Start with a question
 
@@ -8,8 +14,64 @@ Open **AI** and ask “In last one hour how much stocks gained in Nifty 50?” R
 
 1. Ask “Which of those are still down today?” in the same conversation. This uses the original group and cutoff even if prices have changed.
 2. Ask “Make that 30 minutes” to run a new calculation. Expand the table for the individual stocks.
-3. Choose **Save to Screeners**. A link always starts as an unsaved manual draft. Review the sample, choose when to check and how much history to keep, then confirm. **AI drafts** holds saved drafts. **Move to My screeners** keeps the same history and schedule. A scheduled draft can already run before promotion.
+3. Choose **Save to Screeners**. A link always starts as an unsaved manual draft. Review the sample, choose when to check and how much history to keep, then confirm. **Drafts** holds saved drafts. **Move to My screeners** keeps the same history and schedule. A scheduled draft can already run before promotion.
 4. Refresh a saved card to compare the new result with its previous sample. The two on-screen samples disappear on reload. Scheduled recordings can be opened from History. Editing creates a new version, so check the definition shown with each result.
+
+## Follow up and manage saved work
+
+In the [25 December update](../research/2026-12-24-assistant-integration.md), try “What drove that?” and “What offset that?” after a market result. The answer refers to the original time. **Facts selected by DeepSeek** means the model selected facts from the displayed market evidence. The app calculates the figures. A **Local summary** uses the same evidence without a successful model selection. To get current figures, run the check again.
+
+Open **Screeners** from Assistant or Alerts. Use **My screeners** for saved analyses, **Drafts** for work in progress, **Rankings** for ranked lists and **Classic** for existing account scans. Use **Alerts** for price alerts. Its updates section holds scheduled reports, rules, follows and delivery when enabled. “Show my alerts” in chat opens a shortcut. Change an item in its own controls.
+
+In strategy chat, try “Summarise properly” after a rules answer. Open **Code lines** to see the redacted source. Use a run or decision question to check what actually happened.
+
+## Investigate a move and keep a research note
+
+In **Assistant → Chat** select **NIFTY**. Under **Try a question**, choose “Investigate NIFTY 50 breadth and what drove the last hour” and send. For a broader check, ask “Investigate Nifty participation, intraday leadership and daily trend”.
+
+The investigation can combine three different questions.
+
+| Check | What the figures mean |
+|---|---|
+| Breadth | How many members are above, below or unchanged from the previous close |
+| Last hour | Movement, participation and estimated point contributions over the most recent 60 completed session minutes |
+| Daily trend | EMA 8, 16 and 50, RSI 14 and estimated contributions over 30 sessions, using daily closes |
+
+Read the times and coverage for each check. The last daily close can be older than the intraday sample. Failed checks are shown separately. The optional **DeepSeek interpretation** compares supplied facts and names the supporting rows. Check those rows yourself. A valid reference does not guarantee that the model interpreted it correctly. If the model times out, the figures still work.
+
+Use “What offset that?” to reuse the original investigation. A new investigation requests new evidence. Use an ordinary screener for other intraday windows and sector filters. The combined investigation cannot be scheduled as a new workflow.
+
+### Keep the reasoning you had at the time
+
+1. Choose **Make note** on an investigation, movement or technical result, breadth card or NIFTY report. The note uses the existing answer. Opening it never requests another quote or model reply.
+2. When stock values are available, compare the biggest positive and negative moves. Switch between estimated contributions and percentage changes where available. The investigation uses the intraday table first, then daily data if no intraday table is available.
+3. In **My view**, write what you think the evidence means and what would change your mind. For example, “Check whether participation improved by the close.” Keep your opinion separate from the recorded figures.
+4. Choose **Save to Research**, **Add to existing note** or **Download Markdown**. Leaving the chat can discard an unsaved draft. A saved note keeps a separate copy of the evidence even if you clear the chat. The Markdown file includes your view and can contain private information.
+
+### Keep more than one note on the same day
+
+Open **Assistant → Research → New note**. Choose an IST date, including a holiday, and optionally give the note a title. Write your thesis, add tags such as `INFY` or `range-bound`, then save. You can keep morning, intraday and closing views separate or add later evidence to the first note. Use the date filter or search for a title, phrase, tag, saved scope or linked strategy. A newer edit from another device requires you to check the newer version before saving.
+
+### Reuse a format
+
+1. Open **Templates → New template**. For a public example, type “Every trading morning show NIFTY 50 breadth, contribution leaders and upcoming India events. Only show material changes since yesterday.” **Suggest format** can send this instruction to DeepSeek. Keep private information out of the prompt. You can also choose the sections directly.
+2. Check the gaps. The market choices are breadth at the last completed close, estimated contribution over 30 sessions, India events and stocks near a 40-session low. Tick **Changes only** to compare the two most recent verified closes, even on a weekly schedule. Breadth needs a net change of at least five advancing stocks with the same 50 members. Leaders need a different biggest contributor or detractor over 30 sessions. Near lows needs a new name in the closest ten. The app lists missing coverage separately and keeps India events unfiltered. Reorder or hide sections and give the template a name.
+3. **Preview sample** shows the data and sources available now. **Save template** creates a manual format. Run it on demand or use **Set schedule**. Preview the timing and **Confirm schedule** separately. Scheduled notes stay in Research. To stop future runs, pause or archive the template.
+4. Morning runs use the 15 minutes before the verified NSE open. Close runs start 15 minutes after close. Weekly, monthly and yearly templates use the last verified trading day of that period. Missing calendar coverage can block scheduling. No extra service is needed.
+
+### Check an expectation later
+
+To test a range idea, open **New note** before today's verified NSE close and expand **Check a NIFTY 50 closing range**. Enter a percentage from 0.01 to 20. For example, 0.5 means the closing index must be within ±0.5% of the previous trading close. Exactly 0.5% counts. A large intraday swing can still end inside the range. This measures the close alone and makes no claim about a trade's profit.
+
+The threshold locks when the note is created. Reopen it after the close to see the signed move and result. A missing session or an unfinished daily candle keeps the check pending. Updated prices can change the result when you reopen the note. Reopen a review and choose **Update review** to incorporate it.
+
+
+1. Open a saved note and expand **Journal outcomes**. Choose Practice or live, find the trade for that date and record a measurable criterion such as “Absolute closing move within 0.5%”. Leave open trades unscored. For settled trades, enter your own assessment and a comment. A later score for the same trade and note supersedes the earlier one in reviews. The original entries remain visible.
+2. Use **New review** for a day, Monday–Sunday week, month or year. A review counts original notes by date and links to their saved evidence. Counts show missing sessions, partial periods and unresolved assessments. Results are split by mode and count each linked closed trade once for net P&L. These are snapshots at linking time. You score linked trades yourself. Automatic NIFTY checks appear separately.
+3. Reopen a source to check the original view. An older review shows a warning when its sources or results change. **Update review** refreshes it. Reviews are read-only. For recurring reviews choose the period as the template format.
+4. A lesson worth keeping goes through **Memory** and its approval controls. The notebook never sends saved text, Journal records or evidence to Hindsight. The existing opt-in sync shares approved labels and opaque identifiers.
+
+The notebook requires migration `20261224_assistant_notebook`. Notes have no automatic expiry. A note holds up to 12 saved answers and 512 KiB of JSON, with a 16,000-character body. Reviews accept up to 2,500 source notes within that size limit. Downgrade refuses to discard saved notebook data.
 
 ## Two ways to study a move
 

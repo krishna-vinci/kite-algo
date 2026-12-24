@@ -63,9 +63,27 @@ describe("assistant page states", () => {
     mockApi({ ...ON, watches: false, memory: false });
     renderHome("tab=memory");
     await screen.findByRole("link", { name: "Today" });
-    expect(screen.queryByRole("link", { name: "Workflows" })).toBeNull();
+    expect(screen.queryByRole("link", { name: /^(Reports & rules|Updates)$/ })).toBeNull();
     expect(screen.queryByRole("link", { name: "Memory" })).toBeNull();
     expect(screen.getByRole("link", { name: "Today" }).getAttribute("aria-current")).toBe("page"); // unknown tab falls back
+  });
+
+  it("links to the one management place and keeps the old address as links only", async () => {
+    const f = mockApi({ ...ON, delivery: true });
+    renderHome("tab=workflows");
+    expect((await screen.findByRole("link", { name: "Reports & rules" })).getAttribute("href")).toBe("/alerts#updates");
+    expect(screen.getByRole("link", { name: "Reports, rules and follows" }).getAttribute("href")).toBe("/alerts#updates");
+    expect(screen.getByRole("link", { name: "Rankings" }).getAttribute("href")).toBe("/alerts/screeners?view=rankings");
+    expect(screen.getByRole("link", { name: "Screeners" }).getAttribute("href")).toBe("/alerts/screeners");
+    expect(screen.getByRole("link", { name: "Saved screeners" }).getAttribute("href")).toBe("/alerts/screeners");
+    expect(f.mock.calls.some(([url]) => /\/(workflows|watches|delivery)$/.test(url))).toBe(false);
+  });
+
+  it("offers only updates when delivery is on without watches", async () => {
+    mockApi({ ...ON, watches: false, delivery: true });
+    renderHome("tab=workflows");
+    expect((await screen.findByRole("link", { name: "Updates and delivery" })).getAttribute("href")).toBe("/alerts#updates");
+    expect(screen.queryByRole("link", { name: "Rankings" })).toBeNull();
   });
 });
 
@@ -90,6 +108,8 @@ describe("Today", () => {
     expect(screen.getByText("Weights are stale for 2 members")).toBeTruthy();
     expect(screen.getByText("Data gaps (partial)")).toBeTruthy();
     expect(screen.getByText(/Friday bank ranking/)).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Manage reports and rules" }).getAttribute("href")).toBe("/alerts#updates");
+    expect(screen.getByRole("link", { name: "Manage screeners" }).getAttribute("href")).toBe("/alerts/screeners");
     await waitFor(() => expect(calls(f, "/today/seen", "POST")).toHaveLength(1));
     expect(body(calls(f, "/today/seen", "POST")[0])).toEqual({ as_of: NOW });
 
@@ -375,7 +395,7 @@ describe("Tools", () => {
     expect(body(calls(f, "/memory", "POST")[0])).toEqual({ kind: "lesson", text: "Wait for the second hour", scope: "iron", source_id: "abc-123", approved: true });
 
     await user.click(screen.getByRole("button", { name: "Watch this next time" }));
-    expect((screen.getByRole("textbox", { name: "Describe a workflow" }) as HTMLTextAreaElement).value).toBe("Tell me when this setup repeats");
+    expect((screen.getByRole("textbox", { name: "Describe a report or rule" }) as HTMLTextAreaElement).value).toBe("Tell me when this setup repeats");
   });
 
   it("validates before asking, and a range needs its first day", async () => {
@@ -407,7 +427,7 @@ describe("Tools", () => {
     expect(await within(company).findByText("company summary")).toBeTruthy();
     expect(body(calls(f, "/research", "POST")[0])).toEqual({ kind: "company", symbol: "INFY" });
     await user.click(within(company).getByRole("button", { name: "Schedule: INFY company report every morning" }));
-    expect((within(company).getByRole("textbox", { name: "Describe a workflow" }) as HTMLTextAreaElement).value).toBe("INFY company report every morning");
+    expect((within(company).getByRole("textbox", { name: "Describe a report or rule" }) as HTMLTextAreaElement).value).toBe("INFY company report every morning");
 
     const exposure = screen.getByRole("region", { name: "Portfolio exposure" });
     await user.click(within(exposure).getByRole("button", { name: "Check exposure" }));
