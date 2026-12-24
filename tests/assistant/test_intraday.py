@@ -451,6 +451,37 @@ def test_interactive_respects_local_closes_and_reports_outages(data, monkeypatch
     assert "missing" in blocked["summary"] and "private" not in blocked["summary"]
 
 
+def test_interactive_recovers_prior_path_from_history_and_cache(data, monkeypatch):
+    import asyncio
+    from contextlib import nullcontext
+    from copy import deepcopy
+    from backend.assistant import minute_history
+
+    expected = run(windows=[15])
+    data["tokens"] = {s: i for i, s in enumerate(data["prices"], 1)}
+    # The prior interval has both endpoints, but lacks the path between them.
+    for minute in range(346, 360):
+        del data["prices"]["A"][minute]
+    monkeypatch.setattr(intraday, "_load", lambda db, now: deepcopy(data))
+    monkeypatch.setattr(minute_history, "_cache", {})
+    calls = []
+
+    class Reader:
+        async def fetch_raw_records(self, token, interval, start, end):
+            calls.append(token)
+            return [
+                dict(date=OPEN + timedelta(minutes=m - 1), close=1000 + m)
+                for m in range(346, 360)
+            ]
+
+    monkeypatch.setattr(minute_history, "_reader", lambda factory: Reader())
+    for _ in range(2):
+        result = asyncio.run(intraday.interactive(nullcontext, {"windows": [15]}, CLOSE))
+        for name in ("Prior travel %", "Prior volatility %"):
+            assert column(result, name) == column(expected, name)
+    assert calls == [data["tokens"]["A"]]
+
+
 def test_history_excludes_unfinished_invalid_and_conflicting_bars():
     from backend.assistant.minute_history import _closes
 

@@ -57,6 +57,11 @@ async def supplement(factory, data, symbols, windows, last, max_lag):
     usable = [w for w in windows if w < last]
     wanted = set(range(last - max(usable), last + 1))
     wanted.update(last - 2 * w for w in usable if last > 2 * w)
+    # Travel and realised volatility need every minute of the first window's
+    # comparison period, including when we reuse a longer cached answer.
+    first = windows[0]
+    if last > 2 * first:
+        wanted.update(range(last - 2 * first, last - first))
     # If the last minute is delayed, _endpoint can move both endpoints back.
     # Only ask for that extra context when a requested minute is missing.
     extra = set()
